@@ -41,8 +41,6 @@ from .config import SSHConfig, TargetConfig, TransportConfig
 from .ssh_backend import (
     SSHError,
     FactorPrompter,
-    InteractiveSSHClient,
-    _empty_known_hosts,
     dial_route,
     make_factor_prompter,
     with_channel_open_retry,
@@ -243,6 +241,8 @@ async def _resolve_route(
     identityfiles: list[str] = []
     proxyjump = ""
     proxycommand = ""
+    agent_path = None
+    identities_only = False
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -264,6 +264,10 @@ async def _resolve_route(
             proxyjump = value
         elif key == "proxycommand":
             proxycommand = value
+        elif key == "identityagent":
+            agent_path = _unquote(value)
+        elif key == "identitiesonly":
+            identities_only = value == "yes"
 
     if proxycommand:
         raise TunnelError(
@@ -293,6 +297,8 @@ async def _resolve_route(
         "port": port if port is not None else 22,
         "identityfiles": tuple(identityfiles),
         "jumps": tuple(jumps),
+        "agent_path": agent_path,
+        "identities_only": identities_only,
     }
 
 
@@ -335,23 +341,19 @@ async def _apply_configured_proxy_jump(
     return merged
 
 
-def _route_client_keys(info: dict) -> list[str]:
-    """Build the route key list from the resolved ssh-config identities.
+def _route_client_keys(target: TargetConfig, info: dict) -> list[str]:
+    """Select route identities, never the container's separate credential.
 
-    Every hop's ``IdentityFile`` entries are collected (jump hosts first).  The
-    local ``ssh -G`` reports the OpenSSH default identity filenames whether or
-    not they exist; OpenSSH ignores missing ones, asyncssh raises on them, so
-    skip non-existent inherited identities.
-
-    ``target.client_key`` is deliberately NOT part of this list: it is the
-    gateway -> container key and must not be offered to the login node.  Doing
-    so adds a rejected publickey attempt to every route login, which counts as
-    a failed authentication on some sites, and merges the two credential
-    scopes.  A bad container key still fails loudly on the container dial.
+    Legacy mode pools existing IdentityFiles across the route. Agent mode
+    selects only this hop's identities and accepts public-only selectors.
+    Missing OpenSSH default identity filenames are ignored in either mode.
     """
     keys: list[str] = []
-    for hop in _iter_hops(info):
+    agent_mode = target.agent_path is not None
+    for hop in (info,) if agent_mode else _iter_hops(info):
         for path in hop.get("identityfiles", ()):
+            if agent_mode and not os.path.isfile(path):
+                path += ".pub"
             if os.path.isfile(path) and path not in keys:
                 keys.append(path)
     return keys
@@ -378,6 +380,7 @@ async def _dial_hop(
     fallback_user: str,
     passphrase: str | None = None,
     connect_timeout: float | None = None,
+    agent_path: str | None = None,
 ) -> asyncssh.SSHClientConnection:
     """Dial one route hop, optionally through an already-open jump connection.
 
@@ -393,55 +396,24 @@ async def _dial_hop(
     # asyncssh's "unset" sentinel is (), not None: passing None crashes in
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
-    keys = list(client_keys) if client_keys else None
-    if tunnel is None:
-        # First hop: use the dedicated route primitive (pin + prompter aware).
-        return await dial_route(
-            name=name,
-            host=host,
-            port=port,
-            username=username,
-            client_keys=keys,
-            passphrase=passphrase,
-            prompter=prompter,
-            host_key_sha256=pin,
-            known_hosts=None,
-            host_key_algorithms=(),
-            host_key_check="on",
-            connect_timeout=ssh_timeout,
-            keepalive_interval=ssh.server_alive_interval,
-            keepalive_count_max=ssh.server_alive_count_max,
-        )
-
-    # Subsequent hop: asyncssh forwards the TCP connection over ``tunnel``.
-    # ``dial_route`` does not expose asyncssh's ``tunnel=`` keyword, so mirror
-    # its client factory / host-key contract here (same pin, prompter, keys).
-    # When a pin is set, pass an empty trusted-key set so asyncssh still drives
-    # the client hook (which validates the pin) instead of silently disabling
-    # validation.  Without a pin, defer to asyncssh's ~/.ssh/known_hosts.
-    known_hosts = _empty_known_hosts if pin else ()
-    client_factory = lambda: InteractiveSSHClient(  # noqa: E731
-        pin, prompter, accept_any=False
+    return await dial_route(
+        name=name,
+        host=host,
+        port=port,
+        username=username,
+        client_keys=client_keys,
+        agent_path=(info.get("agent_path") or agent_path) if agent_path is not None else None,
+        identities_only=info.get("identities_only", False),
+        passphrase=passphrase,
+        prompter=prompter,
+        host_key_sha256=pin,
+        known_hosts=None,
+        host_key_algorithms=(),
+        tunnel=tunnel,
+        connect_timeout=ssh_timeout,
+        keepalive_interval=ssh.server_alive_interval,
+        keepalive_count_max=ssh.server_alive_count_max,
     )
-    try:
-        return await asyncssh.connect(
-            host,
-            port=port,
-            username=username,
-            client_keys=keys,
-            passphrase=passphrase,
-            known_hosts=known_hosts,
-            client_factory=client_factory,
-            server_host_key_algs=(),
-            tunnel=tunnel,
-            connect_timeout=ssh_timeout,
-            keepalive_interval=ssh.server_alive_interval,
-            keepalive_count_max=ssh.server_alive_count_max,
-        )
-    except (asyncssh.Error, OSError) as exc:
-        raise SSHError(
-            f"SSH route connection to {name!r} failed: {exc}"
-        ) from exc
 
 
 def _probe_once(host: str, port: int) -> bool:
@@ -747,7 +719,6 @@ class TunnelManager:
                 route, route_info, proxy_jump, self.ssh
             )
 
-        client_keys = _route_client_keys(route_info)
         pin = target.route_host_key_sha256 or None
 
         opened: list[asyncssh.SSHClientConnection] = []
@@ -758,7 +729,10 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=client_keys,
+                    client_keys=_route_client_keys(
+                        target, hop if target.agent_path is not None else route_info,
+                    ),
+                    agent_path=target.agent_path,
                     prompter=None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -809,7 +783,9 @@ class TunnelManager:
         if transport.kind == "direct":
             if not await probe(transport.remote_host, transport.remote_port):
                 raise TunnelError(
-                    f"direct endpoint {transport.remote_host}:{transport.remote_port} unreachable"
+                    f"Cannot reach target {target.name!r} at "
+                    f"{transport.remote_host}:{transport.remote_port}. "
+                    "Check network connectivity and the configured address/port, then retry."
                 )
             return RouteTunnel(
                 target=target, route=None, local_port=transport.remote_port
@@ -822,7 +798,6 @@ class TunnelManager:
                 route, route_info, proxy_jump, self.ssh
             )
 
-        client_keys = _route_client_keys(route_info)
         if prompter is None and factor is not None:
             prompter = make_factor_prompter(factor)
         pin = target.route_host_key_sha256 or None
@@ -839,7 +814,10 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=client_keys,
+                    client_keys=_route_client_keys(
+                        target, hop if target.agent_path is not None else route_info,
+                    ),
+                    agent_path=target.agent_path,
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
