@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 import asyncio
@@ -2933,7 +2934,9 @@ async def test_refresh_target_runs_close_command(monkeypatch):
 async def test_refresh_interactive_no_factor_does_not_run_close_without_route(
     monkeypatch,
 ):
-    """A missing/closed route still reports the factor need before close."""
+    """A lost route cannot confirm cleanup merely by requesting another factor."""
+    from compute_mcp.tunnel import TunnelError
+
     gw = make_gateway()
     target = _tunnel_target(interactive_auth=True, close_command=("scancel",))
     gw.config = dataclasses.replace(
@@ -2947,12 +2950,13 @@ async def test_refresh_interactive_no_factor_does_not_run_close_without_route(
     reprovision_rec = {"calls": []}
     _install_fake_reprovision(monkeypatch, gw, reprovision_rec)
 
-    result = await gw.refresh_target("hal", factor=None)
+    with pytest.raises(TunnelError, match="manual cleanup required"):
+        await gw.refresh_target("hal", factor=None)
 
     # A skipped refresh must not release the still-active allocation.
     assert calls == []
     assert reprovision_rec["calls"] == []
-    assert result["awaiting_factor"] is True
+    assert "manual cleanup required" in gw.runtimes["hal"].last_error
     assert gw.runtimes["hal"].tunnel is None
 
 
@@ -3057,7 +3061,7 @@ async def test_stop_target_does_not_dial_interactive_auth_route(
     The key-only route connection cannot supply the second factor, so dialing
     it would only produce a guaranteed login failure that can trip fail2ban /
     account lockout policies.  The gateway must skip the factor-less reconnect
-    for such targets without raising, and log the manual scancel hint.
+    for such targets without raising, and log the manual cleanup hint.
     """
     import logging
 
@@ -3095,8 +3099,8 @@ async def test_stop_target_does_not_dial_interactive_auth_route(
     assert gw.runtimes["hal"].state == "disconnected"
     messages = [r.getMessage() for r in caplog.records]
     assert any(
-        "interactive_auth requires a second factor" in m
-        and "manual scancel" in m
+        "needs a live authenticated route" in m
+        and "manual cleanup required" in m
         for m in messages
     )
 
@@ -3219,7 +3223,7 @@ async def test_close_command_skipped_without_live_connection(monkeypatch, caplog
 
     # The close was not invoked because the short-lived route dial failed.
     assert calls == []
-    assert "could not open a route connection" in caplog.text
+    assert "close_command route failed" in caplog.text
     assert result["state"] == "disconnected"
 
 
@@ -3238,20 +3242,23 @@ async def test_failing_close_command_still_stops(monkeypatch, caplog):
     assert result["state"] == "disconnected"
 
 
-async def test_failing_close_command_still_refreshes(monkeypatch, caplog):
+async def test_failing_close_command_aborts_refresh(monkeypatch):
+    from compute_mcp.tunnel import TunnelError
+
     gw, target = _close_gateway()
-    monkeypatch.setattr(gw.backend, "disconnect", _async_noop)
-    monkeypatch.setattr(gw.sessions, "close_for_target", _async_noop_kw)
     rec = {"calls": []}
     _install_fake_reprovision(monkeypatch, gw, rec)
-    _connect_fake_tunnel(gw, target, object())
+    live = _connect_fake_tunnel(gw, target, object())
     _record_close(gw, monkeypatch, boom=True)
 
-    with caplog.at_level("WARNING"):
-        result = await gw.refresh_target("hal")
+    with pytest.raises(TunnelError, match="close_command failed: close boom"):
+        await gw.refresh_target("hal")
 
-    assert "close_command failed" in caplog.text
-    assert result["state"] == "connected"
+    assert rec["calls"] == []
+    assert gw.runtimes["hal"].tunnel is None
+    assert live.stopped
+    assert gw.runtimes["hal"].state == "failed"
+    assert "close boom" in gw.runtimes["hal"].last_error
 
 
 async def test_factor_not_leaked_on_route_dial_failure(monkeypatch, caplog):
@@ -4667,3 +4674,47 @@ async def test_refresh_live_forward_failure_reports_forward_stage(monkeypatch):
     assert "forward" in (runtime.last_error or "")
     assert runtime.tunnel is None
     assert runtime.awaiting_factor is True
+
+
+async def test_refresh_aborts_when_stop_route_is_unreachable(monkeypatch):
+    from compute_mcp.tunnel import TunnelError
+
+    gw, _ = _close_gateway()
+    rec = {"calls": []}
+    _install_fake_connect(monkeypatch, gw, rec)
+
+    async def unreachable(*args, **kwargs):
+        raise OSError("login node unreachable")
+
+    monkeypatch.setattr(gw.tunnels, "open_route_connection", unreachable)
+    with pytest.raises(TunnelError, match="close_command route failed"):
+        await gw.refresh_target("hal")
+    assert rec["calls"] == []
+    assert "login node unreachable" in gw.runtimes["hal"].last_error
+
+
+@pytest.mark.parametrize("factor", [None, "OPERATOR-FACTOR"])
+async def test_refresh_lost_interactive_route_requires_manual_cleanup(monkeypatch, factor):
+    """A factor cannot authorize provisioning before unconfirmed cleanup."""
+    from compute_mcp.tunnel import TunnelError
+
+    gw, target = _close_gateway()
+    target = dataclasses.replace(target, interactive_auth=True)
+    gw.config = dataclasses.replace(
+        gw.config, targets={**gw.config.targets, "hal": target}
+    )
+    rec = {"calls": []}
+    _install_fake_connect(monkeypatch, gw, rec)
+    calls = _record_close(gw, monkeypatch)
+
+    async def no_dial(*args, **kwargs):
+        pytest.fail("must not dial a fresh route for interactive cleanup")
+
+    monkeypatch.setattr(gw.tunnels, "open_route_connection", no_dial)
+    with pytest.raises(TunnelError, match="manual cleanup required"):
+        await gw.refresh_target("hal", factor=factor)
+    assert rec["calls"] == []
+    assert calls == []
+    assert gw.runtimes["hal"].state == "disconnected"
+    assert "connect first" not in gw.runtimes["hal"].last_error
+    assert "OPERATOR-FACTOR" not in gw.runtimes["hal"].last_error

@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Gateway daemon: target state machine, HTTP API and interactive console."""
@@ -655,16 +656,22 @@ class Gateway:
                     name, target, runtime, plan, effective, provision_env
                 )
             else:
-                # Missing/closed route (or direct transport, which has no
-                # retained login connection): preserve the old behaviour.  An
-                # interactive target without a factor is refused before any
-                # teardown or close command.
-                if target.interactive_auth and factor is None:
+                # Without a retained route, cleanup must still precede any
+                # new allocation. A missing factor may defer a hook-free target;
+                # interactive cleanup instead requires manual recovery.
+                if (
+                    target.interactive_auth and factor is None
+                    and not (target.close_command or target.bundle)
+                ):
                     return self._interactive_skip(runtime)
                 # Release the old allocation before provisioning a new one.
                 # The route connection (if any) is still alive here.
                 runtime.route_epoch += 1
-                await self._run_close_command(name)
+                try:
+                    await self._run_close_command(name)
+                except TunnelError as exc:
+                    runtime.last_error = str(exc)
+                    raise
                 await self._stop_locked(name)
                 # Drop the cached container connection so the next exec/session
                 # dials the freshly provisioned endpoint.
@@ -858,9 +865,12 @@ class Gateway:
     async def stop_target(self, name: str) -> dict:
         self._target(name)
         async with self._lock(name):
-            # Explicit stop and gateway shutdown both go through here; release
-            # the remote allocation while the route connection is still alive.
-            await self._run_close_command(name)
+            # Explicit stop and shutdown must still tear down local state if
+            # the remote allocation cannot be released.
+            try:
+                await self._run_close_command(name)
+            except Exception as exc:  # noqa: BLE001 - best-effort stop boundary
+                log.warning("target %s: close_command failed: %s", name, exc)
             await self._stop_locked(name)
         await self.backend.disconnect(name)
         await self.sessions.close_for_target(name, reason="target stopped")
@@ -869,9 +879,8 @@ class Gateway:
     async def _run_close_command(self, name: str) -> None:
         """Run the target's trusted ``close_command`` on the live route.
 
-        Advisory: a missing connection, a non-zero exit or a timeout is logged
-        and swallowed so teardown still proceeds.  Deliberately NOT part of
-        ``_stop_locked``: config-reload removal uses ``_stop_locked`` directly
+        Failures propagate; only the explicit stop/shutdown caller may treat
+        them as best-effort. Config-reload removal uses ``_stop_locked`` instead
         and must not release the allocation.
         """
         target = self.config.targets.get(name)
@@ -887,9 +896,7 @@ class Gateway:
         route = runtime.active_route or (
             target.transport.ssh_targets[0] if target.transport.ssh_targets else "direct"
         )
-        # The derived bundle `stop` needs the same COMPUTEMCP_* contract as the
-        # provision path; build it from the target (best-effort) so teardown
-        # never crashes on a missing allocation.
+        # The derived bundle stop needs the provision path's COMPUTEMCP_* contract.
         provision_env = (
             self._target_provision_env(target) if target.bundle is not None else None
         )
@@ -903,43 +910,22 @@ class Gateway:
             )
             return
 
-        # No live tunnel: at shutdown (or after a lost route) the route
-        # connection is gone, but the login node is the only place that can
-        # scancel.  Open a short-lived route connection and run the close over
-        # it, bounded so a dead login node cannot stall shutdown.  Direct
-        # transport has no separate login node to dial, so keep the old no-op.
-        # An interactive_auth target is deliberately NOT dialed here: the key-only
-        # route connection cannot supply the second factor, so the dial would only
-        # produce a guaranteed login failure that can trip fail2ban / account
-        # lockout policies.  The config already tells us a factor is required, so
-        # we skip the factor-less reconnect and log the manual scancel.
+        # A non-interactive lost route can be reopened for cleanup. Never
+        # attempt a factor-less dial or a new allocation to recover a 2FA route.
         if target.transport.kind == "direct":
-            log.warning(
-                "target %s: close_command skipped, no live route connection",
-                name,
-            )
-            return
+            raise TunnelError(f"target {name}: close_command has no live route connection")
         if target.interactive_auth:
-            log.warning(
-                "target %s: close_command skipped, interactive_auth requires a "
-                "second factor and the route connection is gone; the allocation "
-                "may need a manual scancel",
-                name,
+            raise TunnelError(
+                f"target {name}: close_command needs a live authenticated route; "
+                "manual cleanup required. Inspect and stop any existing remote allocation "
+                "before reconnecting; a new connection may provision another allocation"
             )
-            return
-        short_route = None
         try:
             short_route = await self.tunnels.open_route_connection(
                 target, route, connection_timeout=_CLOSE_ROUTE_TIMEOUT
             )
-        except Exception as exc:  # noqa: BLE001 - advisory, never fatal
-            log.warning(
-                "target %s: close_command skipped, could not open a route "
-                "connection: %s",
-                name,
-                exc,
-            )
-            return
+        except Exception as exc:  # noqa: BLE001 - preserve operation context
+            raise TunnelError(f"target {name}: close_command route failed: {exc}") from exc
         try:
             await self._run_close_on_connection(
                 name, target, route, short_route, close_kwargs
@@ -955,13 +941,15 @@ class Gateway:
         connection: Any,
         close_kwargs: dict[str, Any],
     ) -> None:
-        """Run the close command over ``connection``; advisory, never raises."""
+        """Run the close command, preserving operation context on failure."""
         try:
             await self.tunnels.run_close_command(
                 target, route, connection=connection, **close_kwargs
             )
-        except Exception as exc:  # noqa: BLE001 - advisory, never fatal
-            log.warning("target %s: close_command failed: %s", name, exc)
+        except TunnelError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve operation context
+            raise TunnelError(f"target {name}: close_command failed: {exc}") from exc
 
     async def _close_route_connection(self, connection: Any) -> None:
         """Close a short-lived route connection; failures are swallowed."""

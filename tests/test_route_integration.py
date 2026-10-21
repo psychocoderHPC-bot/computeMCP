@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import dataclasses
 import os
+import shlex
 
 import pytest
 
@@ -971,7 +972,9 @@ async def test_live_refresh_reuses_login_connection_and_one_channel(
         assert login.state["close_count"] == 1
         assert login.state["provision_count"] == 2
         assert login.state["max_channels"] == 1
-        assert login.state["commands"] == ["provision", "close", "provision"]
+        assert [shlex.split(command)[-1] for command in login.state["commands"]] == [
+            "provision", "close", "provision",
+        ]
         assert runtime.provisioned_endpoint == f"127.0.0.1:{ports[1]}"
         # The same outer login connection is retained, not a new login.
         assert runtime.tunnel.connection is old_conn
@@ -1059,13 +1062,13 @@ async def test_refresh_route_loss_mid_refresh_reports_stage_without_retry(
         )
         login.state["drop_on_close"] = True
         with pytest.raises(
-            TunnelError, match="refresh provision stage failed"
+            TunnelError, match="refresh close stage failed"
         ):
             await asyncio.wait_for(
                 gw.refresh_target("hal", factor=None), 30
             )
         assert runtime.state == "failed"
-        assert "provision" in (runtime.last_error or "")
+        assert "close" in (runtime.last_error or "")
         assert runtime.tunnel is None
         assert runtime.awaiting_factor is True
         # No OTP replay or second allocation: one login and one provision.
@@ -1173,7 +1176,7 @@ async def test_dial_started_during_refresh_teardown_does_not_use_old_forward(
             gw.refresh_target("hal", factor=None)
         )
         for _ in range(500):
-            if "close" in login.state["commands"]:
+            if any(shlex.split(command)[-1] == "close" for command in login.state["commands"]):
                 break
             await asyncio.sleep(0.01)
         else:
