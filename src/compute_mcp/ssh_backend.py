@@ -720,6 +720,11 @@ class SSHBackend:
         for key in list(self._job_connections):
             await self._drop_job_key(key, reason="shutdown")
 
+    def has_connection(self, target: str) -> bool:
+        """Whether an open container connection is cached for ``target``."""
+        cached = self._connections.get(target)
+        return cached is not None and not cached[0].is_closed()
+
     def known_targets(self) -> list[str]:
         return list(self._connections)
 

@@ -410,6 +410,24 @@ def _probe_once(host: str, port: int) -> bool:
         return False
 
 
+async def answers_ssh(port: int, timeout: float = 10.0) -> bool:
+    """Whether an SSH server answers behind a forwarded loopback port.
+
+    The forward accepts connections even when nothing listens at its far end, so
+    only the server's greeting tells that the container is up.
+    """
+    writer = None
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            return (await reader.readexactly(4)) == b"SSH-"
+    except (OSError, asyncio.IncompleteReadError, TimeoutError):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+
+
 async def probe(host: str, port: int, timeout: float = 8.0) -> bool:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -488,6 +506,73 @@ def _forwarded_tcp_channels(connection) -> list:
     return [channel for channel in live if isinstance(channel, tcp_cls)]
 
 
+class _Shared:
+    """Something several environments use at once; the last one closes it."""
+
+    def __init__(self, value, route: str | None) -> None:
+        self.value = value
+        self.route = route
+        self.holders = 0
+        self.closed = False
+
+
+class _Lease:
+    """One holder's handle on a shared object; behaves like the object itself."""
+
+    def __init__(self, shared: _Shared) -> None:
+        self._shared = shared
+        self._held = True
+        shared.holders += 1
+
+    def __getattr__(self, name: str):
+        return getattr(self._shared.value, name)
+
+    @property
+    def route(self) -> str | None:
+        return self._shared.route
+
+    def _release(self) -> bool:
+        """Give up the lease; true when the caller now has to close the object."""
+        if not self._held:
+            return False
+        self._held = False
+        self._shared.holders -= 1
+        if self._shared.holders or self._shared.closed:
+            return False
+        self._shared.closed = True
+        return True
+
+
+class LoginLease(_Lease):
+    """An environment's share of an SSH login.
+
+    It stands in for the connection: closing it gives up this share only, and
+    the login itself closes together with its last share.
+    """
+
+    def is_closed(self) -> bool:
+        return not self._held or self._shared.value.is_closed()
+
+    def close(self) -> None:
+        if self._release():
+            self._shared.value.close()
+
+    async def wait_closed(self) -> None:
+        if self._shared.closed:
+            await self._shared.value.wait_closed()
+
+
+class JobRouteLease(_Lease):
+    """An environment's share of a login's single mux helper channel."""
+
+    def is_alive(self) -> bool:
+        return self._held and self._shared.value.is_alive()
+
+    async def stop(self, *, close_connection: bool = True) -> None:
+        if self._release():
+            await self._shared.value.stop(close_connection=close_connection)
+
+
 def _supports_accept_handler(forward_local_port) -> bool:
     """Whether a connection's forwarder accepts an ``accept_handler``.
 
@@ -539,6 +624,17 @@ class RouteTunnel:
         conn = self.connection
         return conn is not None and not conn.is_closed()
 
+    def _forwarded_channels(self) -> list:
+        """The forwarded channels of this tunnel, not those of other holders."""
+        channels = _forwarded_tcp_channels(self.connection)
+        if not isinstance(self.connection, LoginLease):
+            return channels
+        return [
+            channel
+            for channel in channels
+            if channel.get_extra_info("remote_peername") == self.provisioned_endpoint
+        ]
+
     async def fence_forward(self) -> None:
         """Stop accepting forwarded connections immediately.
 
@@ -580,7 +676,7 @@ class RouteTunnel:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
         while True:
-            channels = _forwarded_tcp_channels(connection)
+            channels = self._forwarded_channels()
             if not channels:
                 await self._wait_forward_listener()
                 return
@@ -626,7 +722,7 @@ class RouteTunnel:
         deadline = loop.time() + max(0.0, timeout)
         quiet_since: float | None = None
         while True:
-            channels = _forwarded_tcp_channels(connection)
+            channels = self._forwarded_channels()
             now = loop.time()
             if channels:
                 quiet_since = None
@@ -733,6 +829,76 @@ class TunnelManager:
     def __init__(self, ssh: SSHConfig) -> None:
         self.ssh = ssh
         self._reserved: set[int] = set()
+        # SSH logins and mux helpers used by several environments, by login name.
+        self._logins: dict[str, _Shared] = {}
+        self._job_routes: dict[str, _Shared] = {}
+        self._login_locks: dict[str, asyncio.Lock] = {}
+        self._job_route_locks: dict[str, asyncio.Lock] = {}
+        self._deploy_locks: dict[str, asyncio.Lock] = {}
+        # Extra leases that keep logins open during shutdown, None otherwise.
+        self._kept: list[LoginLease] | None = None
+
+    def _live_login(self, target: TargetConfig) -> _Shared | None:
+        shared = self._logins.get(target.login) if target.login else None
+        if shared is None or shared.closed or shared.value.is_closed():
+            return None
+        return shared
+
+    def has_login(self, target: TargetConfig) -> bool:
+        """Whether a sibling environment already holds an open login."""
+        return self._live_login(target) is not None
+
+    def keep_logins(self) -> None:
+        """Keep every shared login open until :meth:`release_logins`.
+
+        Stopping all environments one after the other would otherwise close the
+        login in between and open a new one for the next container.
+        """
+        if self._kept is None:
+            self._kept = [
+                LoginLease(shared)
+                for shared in self._logins.values()
+                if not shared.closed
+            ]
+
+    async def release_logins(self) -> None:
+        kept, self._kept = self._kept or [], None
+        for lease in kept:
+            await _close_connection(lease)
+
+    def _deploy_lock(self, target: TargetConfig):
+        """Environments share one deploy directory, so they upload in turn."""
+        if not target.login:
+            return contextlib.nullcontext()
+        return self._deploy_locks.setdefault(target.login, asyncio.Lock())
+
+    async def _lease_login(self, target: TargetConfig, route: str, dial) -> LoginLease:
+        """Share the open login of ``target``, or open it with ``dial``."""
+        lock = self._login_locks.setdefault(target.login, asyncio.Lock())
+        async with lock:
+            shared = self._live_login(target)
+            if shared is None:
+                shared = _Shared(await dial(), route)
+                self._logins[target.login] = shared
+                if self._kept is not None:
+                    self._kept.append(LoginLease(shared))
+            return LoginLease(shared)
+
+    async def lease_job_route(self, target: TargetConfig, opener) -> JobRouteLease:
+        """Share the mux helper of ``target``'s login, or open it with ``opener``."""
+        lock = self._job_route_locks.setdefault(target.login, asyncio.Lock())
+        async with lock:
+            shared = self._job_routes.get(target.login)
+            if shared is None or shared.closed or not shared.value.is_alive():
+                tunnel = await opener()
+                if shared is not None and not shared.closed:
+                    # The helper died while others still held it.  They reconnect
+                    # on their own; nobody else closes the dead one.
+                    shared.closed = True
+                    await shared.value.stop()
+                shared = _Shared(tunnel, tunnel.route)
+                self._job_routes[target.login] = shared
+            return JobRouteLease(shared)
 
     async def open_route_connection(
         self,
@@ -763,7 +929,33 @@ class TunnelManager:
             raise TunnelError(
                 f"target {target.name!r}: no route connection for direct transport"
             )
+        if target.login:
+            return await self._lease_login(
+                target,
+                route,
+                lambda: self._dial_route(
+                    target, route, connection_timeout, factor, prompter
+                ),
+            )
+        return await self._dial_route(
+            target, route, connection_timeout, factor, prompter
+        )
 
+    async def _dial_route(
+        self,
+        target: TargetConfig,
+        route: str,
+        connection_timeout: float | None,
+        factor: str | None,
+        prompter: FactorPrompter | None,
+    ) -> asyncssh.SSHClientConnection:
+        """Dial the hop chain of ``route`` and return the final connection."""
+        if target.login and target.interactive_auth and not (factor or prompter):
+            # The caller counted on a sibling's login, which closed meanwhile.
+            raise TunnelError(
+                f"target {target.name!r}: the shared login closed; a new login "
+                "requires a second factor"
+            )
         route_info = await _resolve_route(route, self.ssh)
         proxy_jump = target.transport.proxy_jump
         if proxy_jump:
@@ -911,6 +1103,12 @@ class TunnelManager:
                 target=target, route=None, local_port=transport.remote_port
             )
 
+        if target.login:
+            return await self._open_on_login(
+                target, route, local_port, transport, factor, prompter,
+                provision, provision_env,
+            )
+
         route_info = await _resolve_route(route, self.ssh)
         proxy_jump = transport.proxy_jump or target.transport.proxy_jump
         if proxy_jump:
@@ -979,6 +1177,36 @@ class TunnelManager:
                 await _close_connection(opened_conn)
             raise
 
+    async def _open_on_login(
+        self,
+        target: TargetConfig,
+        route: str,
+        local_port: int,
+        transport: TransportConfig,
+        factor: str | None,
+        prompter: FactorPrompter | None,
+        provision: bool,
+        provision_env: dict[str, str] | None,
+    ) -> RouteTunnel:
+        """:meth:`open_for_route` over the login shared by the environments."""
+        login = await self.open_route_connection(
+            target, route, factor=factor, prompter=prompter
+        )
+        try:
+            if provision:
+                endpoint = await self._provision_on_connection(
+                    target, login.route, login, transport, provision_env
+                )
+            else:
+                endpoint = (transport.remote_host, transport.remote_port, None)
+            return await self._establish_forward(
+                target, login.route, local_port, login, *endpoint
+            )
+        except BaseException:
+            # A failed or cancelled environment must not keep the login open.
+            login.close()
+            raise
+
     async def reprovision_on_route(
         self,
         target: TargetConfig,
@@ -1037,9 +1265,10 @@ class TunnelManager:
             # content marker matches; explicit provision_command or
             # close_command still take precedence over the bundle.
             try:
-                resolved_dir = await bundle_module.ensure_deployed(
-                    connection, target
-                )
+                async with self._deploy_lock(target):
+                    resolved_dir = await bundle_module.ensure_deployed(
+                        connection, target
+                    )
             except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
                 raise TunnelError(
                     f"target {target.name!r} bundle deploy on route "
@@ -1321,7 +1550,8 @@ class TunnelManager:
             return tunnel
 
         last_error: Exception | None = None
-        for route in target.transport.ssh_targets:
+        login = self._live_login(target)
+        for route in (login.route,) if login else target.transport.ssh_targets:
             local_port = allocate_loopback_port(self.ssh, self._reserved)
             try:
                 tunnel = await self.open_for_route(

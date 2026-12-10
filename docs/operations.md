@@ -119,6 +119,36 @@ running gateway then needs to see the new file.
 The interactive console of a running `computeMCP-gateway` offers the same verbs
 without a separate CLI call.
 
+## Environments
+
+The environments of a target (see
+[Configuration](configuration.md#several-environments-targetsnameenvironmentsenv))
+have separate containers but use one SSH login:
+
+- The first one to connect logs in. The others join without a second factor.
+- `target-stop gpu-host.project-a` stops that container only. The login closes
+  with the last environment; `gpu-host` is the default one and not special.
+- After a lost connection the gateway logs in once and reconnects every
+  environment that was connected. If the login needs a second factor, it does so
+  as soon as `target-connect --2fa` renewed it for one of them.
+- The gateway checks the containers every 30 seconds. One that stopped is started
+  again. If it does not answer for five minutes, it is stopped, its login share is
+  released, and `last_error` tells why.
+- With `idle_stop`, an unused container is stopped as well. Files are kept, and
+  the next command starts it again.
+
+The last two rules apply to all environments of such a target, the default one
+included. A target without environments keeps its container until it is stopped.
+
+On a Slurm target the environments also share the single mux channel. Each has
+its own sandbox, shared job, and `job_limits` entry. `target-refresh` reopens the
+route only if no other environment is using it.
+
+A login host that limits `MaxSessions` must allow one session per environment
+that is being provisioned at the same time. If a connected target gets its first
+environment through a reload, that environment logs in itself; both share one
+login after the target was reconnected.
+
 ## Multi-job Slurm workflow
 
 A target that has both `[targets.X.slurm]` and `[targets.X.bundle]` uses the

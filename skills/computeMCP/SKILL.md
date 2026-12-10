@@ -63,6 +63,11 @@ Then, optionally, inspect one:
 computeMCP_status(target)      # state, active route, clients, sharing, node_info, agent, last_error
 ```
 
+A name such as `gpu-host.project-a` is one of several separate containers on the
+same machine; `environment_of` then names the target it belongs to. They do not
+see each other's files or processes, but they share the CPU and GPU, which
+matters for benchmarks.
+
 Each target also carries a **`sharing`** field, which matters for benchmarks:
 
 - `"exclusive"` — the system is dedicated to this task (e.g. a Slurm

@@ -183,6 +183,11 @@ The registry maps a `job_id` to a loopback relay endpoint and is rewritten when
 a job becomes ready or is cancelled. Relay ports stay internal to the gateway
 and helper.
 
+The environments of one target share the route connection and, on Slurm, the
+helper. `TunnelManager` hands out a lease to each of them, and the last released
+lease closes the connection. Everything else, such as runtime state, container,
+and SSH cache, is kept per environment as if it were a target.
+
 The registry file is `<state_root>/mux/<target>.json`. The gateway writes it on
 the gateway host and the helper reads it on the login node, so `state_root` must
 be the same absolute path on both. A missing or unreadable file makes the helper
