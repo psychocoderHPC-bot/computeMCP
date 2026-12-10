@@ -1219,25 +1219,27 @@ def _token_hashes_from_file_table(table: dict) -> dict[str, str]:
     return result
 
 
-def _flatten_table(body: dict, prefix: tuple[str, ...] = ()) -> dict[str, object]:
-    """Flatten a nested table into ``'a.b.c' -> scalar`` leaf paths.
+def _flatten_table(
+    body: dict, prefix: tuple[str, ...] = ()
+) -> dict[tuple[str, ...], object]:
+    """Flatten a nested table into ``('a', 'b', 'c') -> scalar`` leaf paths.
 
-    Empty inner tables are omitted so a file that contributes nothing
-    (e.g. only comments) never collides with another.
+    Paths are tuples because a quoted key may contain a dot.  Empty inner tables
+    are omitted so a file that contributes nothing (e.g. only comments) never
+    collides with another.
     """
-    out: dict[str, object] = {}
+    out: dict[tuple[str, ...], object] = {}
     for key, value in body.items():
         path = prefix + (str(key),)
         if isinstance(value, dict):
             out.update(_flatten_table(value, path))
         else:
-            out[".".join(path)] = value
+            out[path] = value
     return out
 
 
-def _set_leaf(root: dict, dotted: str, value: object) -> None:
-    """Rebuild ``root[dotted.split('.')] = value`` in place, creating tables."""
-    parts = dotted.split(".")
+def _set_leaf(root: dict, parts: tuple[str, ...], value: object) -> None:
+    """Set the value at path ``parts`` in place, creating tables."""
     cur = root
     for part in parts[:-1]:
         nxt = cur.get(part)
@@ -1248,7 +1250,8 @@ def _set_leaf(root: dict, dotted: str, value: object) -> None:
     leaf = parts[-1]
     if leaf in cur and cur[leaf] != value:
         raise ConfigError(
-            f"duplicate configuration value {dotted!r} (internal merge conflict)"
+            f"duplicate configuration value {'.'.join(parts)!r} "
+            "(internal merge conflict)"
         )
     cur[leaf] = value
 
@@ -1269,7 +1272,7 @@ def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
     include-free configuration it is empty.
     """
     merged: dict = {}
-    sources: dict[str, str] = {}
+    sources: dict[tuple[str, ...], str] = {}
     order: list[Path] = []
     visiting: list[Path] = []
     seen: set[Path] = set()
@@ -1306,7 +1309,7 @@ def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
             if leaf in sources:
                 prev = sources[leaf]
                 raise ConfigError(
-                    f"duplicate configuration value {leaf!r}: "
+                    f"duplicate configuration value {'.'.join(leaf)!r}: "
                     f"defined in both {prev} and {p}"
                 )
             sources[leaf] = str(p)
