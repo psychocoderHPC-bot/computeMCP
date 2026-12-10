@@ -140,6 +140,100 @@ async def test_agent_only_connection_without_private_file(agent, hop):
             assert not conn.is_closed()
 
 
+@asynccontextmanager
+async def offer_recording_server(key):
+    """Accept one client key and record every public key a client offers."""
+    offered = []
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return True
+
+        def public_key_auth_supported(self):
+            return True
+
+        def validate_public_key(self, username, candidate):
+            offered.append(candidate.public_data)
+            return candidate.public_data == key.public_data
+
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=Server, server_host_keys=[host_key],
+    ) as listener:
+        yield listener.get_port(), host_key.get_fingerprint(), offered
+
+
+def _key_file(tmp_path, name):
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    private = tmp_path / name
+    private.write_bytes(key.export_private_key())
+    private.chmod(0o600)
+    (tmp_path / (name + ".pub")).write_bytes(key.export_public_key())
+    return key, str(private)
+
+
+def _container(port, pin, **overrides):
+    return TargetConfig(
+        name="test",
+        user="tester",
+        host_key_sha256=pin,
+        transport=TransportConfig(kind="direct", remote_host=LOCALHOST, remote_port=port),
+        **overrides,
+    )
+
+
+async def test_container_key_dial_never_offers_the_ambient_agent(agent, tmp_path):
+    """Legacy mode: SSH_AUTH_SOCK holds other keys; only client_key reaches the sshd."""
+    _, add, _ = agent
+    add("unrelated")
+    key, private = _key_file(tmp_path, "container")
+    async with offer_recording_server(key) as (port, pin, offered):
+        conn = await SSHBackend()._dial(_container(port, pin, client_key=private), LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
+async def test_opted_in_agent_supplies_only_the_container_key(agent, tmp_path):
+    """agent_path + client_key: the agent may sign for that key, but offers no other."""
+    _, add, command = agent
+    add("unrelated")
+    key, private = _key_file(tmp_path, "container")
+    command(private)
+    async with offer_recording_server(key) as (port, pin, offered):
+        target = _container(port, pin, client_key=private, agent_path="SSH_AUTH_SOCK")
+        conn = await SSHBackend()._dial(target, LOCALHOST, port)
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+
+
+async def test_container_dial_without_key_follows_agent_opt_in(agent, monkeypatch):
+    """No client_key: the agent is used only with agent_path, and never forwarded."""
+    _, add, _ = agent
+    loaded, _ = add("loaded")
+    seen = []
+
+    async def capture(*args, **kwargs):
+        seen.append(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(asyncssh, "connect", capture)
+    backend = SSHBackend()
+    await backend._dial(_container(TEST_PORT, "SHA256:" + "a" * 43), LOCALHOST, TEST_PORT)
+    await backend._dial(
+        _container(TEST_PORT, "SHA256:" + "a" * 43, agent_path="SSH_AUTH_SOCK"),
+        LOCALHOST,
+        TEST_PORT,
+    )
+    legacy, opted_in = seen
+    assert legacy["client_keys"] is None
+    assert [key.public_data for key in opted_in["client_keys"]] == [loaded.public_data]
+    for options in seen:
+        assert options["agent_path"] is None
+        assert options["agent_forwarding"] is False
+
+
 def _add_encrypted_identity(agent_path, tmp_path, passphrase):
     """Create a passphrase-protected key, add it to the isolated agent."""
     if not shutil.which("ssh-keygen"):
