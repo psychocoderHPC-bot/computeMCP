@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -732,6 +732,18 @@ class TargetConfig:
     root_mode: str = "fakeroot"
     clean_home: str | None = None
     home_base: str | None = None
+    # Name of the target whose SSH login this one uses together with its
+    # siblings: set on every environment and on the target that declares them.
+    # None means the target has a login of its own.
+    login: str | None = None
+    # Seconds without a command or session after which an environment's
+    # container is stopped.  0 never stops it.
+    idle_stop: float = 0.0
+
+    @property
+    def environment_of(self) -> str | None:
+        """The target that declares this environment, None for a plain target."""
+        return self.login if self.login != self.name else None
 
     def __post_init__(self) -> None:
         if self.provision_command and self.transport.kind != "tunnel":
@@ -795,6 +807,8 @@ class TargetConfig:
                     f"target {self.name!r} container_user must match "
                     "'^[a-z_][a-z0-9_-]*$' and must not be 'root'"
                 )
+        if self.idle_stop < 0:
+            raise ConfigError(f"target {self.name!r} idle_stop must not be negative")
         if self.connect_mode not in ("shared", "dedicated"):
             raise ConfigError(
                 f"target {self.name!r} connect_mode must be 'shared' or 'dedicated'"
@@ -1059,6 +1073,98 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
     )
 
 
+# What an environment may set.  Everything else describes the machine or the
+# login and therefore comes from the target.
+_ENVIRONMENT_CONTAINER_KEYS = frozenset(
+    {"image", "gpus", "host-home", "sandbox", "build-location"}
+)
+_ENVIRONMENT_TARGET_KEYS = frozenset(
+    {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}
+)
+# What an environment must not inherit: the commands and the key pin belong to
+# the target's own container, and a shared host home would join what the
+# environments separate.
+_NOT_INHERITED = frozenset(
+    {
+        "environments",
+        "auto_connect",
+        "close_command",
+        "connect_command",
+        "connect_command_mode",
+        "host_key_sha256",
+        "provision_command",
+    }
+)
+
+
+def _environment_tables(target: str, value: object) -> dict[str, dict]:
+    """Return ``full name -> table`` for the environments a target declares."""
+    tables = value.get("environments", {}) if isinstance(value, dict) else {}
+    if not isinstance(tables, dict):
+        raise ConfigError(f"[targets.{target}.environments] must be a table")
+    return {f"{target}.{name}": table for name, table in tables.items()}
+
+
+def _configured_names(raw: dict) -> list[str]:
+    """Every name a client can be given: targets and their environments."""
+    names: list[str] = []
+    for target, value in _require_table(raw, "targets").items():
+        names += [target, *_environment_tables(target, value)]
+    return names
+
+
+def _load_environment(
+    name: str, table: dict, base: TargetConfig, base_raw: dict, ssh: SSHConfig
+) -> TargetConfig:
+    """Build one environment: the target's settings with its own container."""
+    where = f"environment {name!r}"
+    if not isinstance(table, dict):
+        raise ConfigError(f"{where} must be a table")
+    unknown = set(table) - _ENVIRONMENT_CONTAINER_KEYS - _ENVIRONMENT_TARGET_KEYS
+    if unknown:
+        raise ConfigError(f"{where} has unknown key(s): {', '.join(sorted(unknown))}")
+    raw = {k: v for k, v in base_raw.items() if k not in _NOT_INHERITED}
+    raw.update({k: v for k, v in table.items() if k in _ENVIRONMENT_TARGET_KEYS})
+    raw["container"] = {
+        **{k: v for k, v in base_raw["container"].items() if k != "host-home"},
+        **{k: v for k, v in table.items() if k in _ENVIRONMENT_CONTAINER_KEYS},
+    }
+    if base.home_base:
+        raw.pop("home-base", None)
+        raw["home_base"] = f"{base.home_base.rstrip('/')}/{name}"
+    return replace(
+        _load_target(name, raw, ssh),
+        login=base.name,
+        idle_stop=_float(raw.get("idle_stop"), f"{where} idle_stop", 0.0),
+    )
+
+
+def _load_targets(raw: dict, ssh: SSHConfig) -> dict[str, TargetConfig]:
+    """Load every target and, as targets of their own, its environments."""
+    targets: dict[str, TargetConfig] = {}
+    names = _configured_names(raw)
+    for name in names:
+        if names.count(name) > 1:
+            raise ConfigError(
+                f"{name!r} names more than one target or environment; "
+                "each needs a unique name"
+            )
+    for name, value in _require_table(raw, "targets").items():
+        target = _load_target(name, value, ssh)
+        environments = _environment_tables(name, value)
+        if environments and (target.bundle is None or target.container is None):
+            raise ConfigError(
+                f"target {name!r} environments require a [targets.{name}.container] "
+                f"and a [targets.{name}.bundle] block"
+            )
+        targets[name] = replace(target, login=name) if environments else target
+        for full_name, table in environments.items():
+            targets[full_name] = _load_environment(
+                full_name, table, target, value, ssh
+            )
+    return targets
+
+
 def _coerce_job_limit(value: object, where: str) -> int:
     """Validate one ``job_limits`` value: a non-negative integer, not a bool."""
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -1219,19 +1325,24 @@ def _token_hashes_from_file_table(table: dict) -> dict[str, str]:
     return result
 
 
+def _is_environment_path(path: tuple[str, ...]) -> bool:
+    return len(path) == 4 and path[0] == "targets" and path[2] == "environments"
+
+
 def _flatten_table(
     body: dict, prefix: tuple[str, ...] = ()
 ) -> dict[tuple[str, ...], object]:
     """Flatten a nested table into ``('a', 'b', 'c') -> scalar`` leaf paths.
 
-    Paths are tuples because a quoted key may contain a dot.  Empty inner tables
-    are omitted so a file that contributes nothing (e.g. only comments) never
-    collides with another.
+    Paths are tuples because a quoted key may contain a dot, as the name of an
+    environment does.  Empty inner tables are omitted so a file that contributes
+    nothing (e.g. only comments) never collides with another.  An environment is
+    the exception: an empty one means "everything as in the target".
     """
     out: dict[tuple[str, ...], object] = {}
     for key, value in body.items():
         path = prefix + (str(key),)
-        if isinstance(value, dict):
+        if isinstance(value, dict) and (value or not _is_environment_path(path)):
             out.update(_flatten_table(value, path))
         else:
             out[path] = value
@@ -1402,9 +1513,7 @@ def parse_config(
         ),
     )
 
-    targets: dict[str, TargetConfig] = {}
-    for name, value in _require_table(raw, "targets").items():
-        targets[name] = _load_target(name, value, ssh)
+    targets = _load_targets(raw, ssh)
 
     auth_raw = _require_table(raw, "auth")
     # Resolution order: explicit --token-file, then [auth] token_file, then the
@@ -1601,7 +1710,7 @@ def append_client(
     if client_id in merged.get("clients", {}):
         raise ConfigError(f"client {client_id!r} already exists in {path}")
 
-    known = set(merged.get("targets", {}))
+    known = set(_configured_names(merged))
     for target in targets:
         if target != "*" and target not in known:
             raise ConfigError(

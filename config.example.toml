@@ -265,6 +265,17 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # host_key_sha256 = "SHA256:..."
 # client_key = "/home/USER/.ssh/computemcp_container"
 
+# Several containers behind one login: a target with a [container] and a
+# [bundle] block can have environments.  Each has its own container, home and
+# packages, and is used as "<target>.<environment>", for example in a client's
+# targets list.  Everything not set here comes from the target.
+# [targets.gpu-host.environments.project-a]
+#
+# [targets.gpu-host.environments.rocm]
+# image = "rocm/dev-ubuntu-24.04"
+# gpus = ["amd"]
+# idle_stop = 86400       # stop after a day without use; 0 (default) = never
+
 # ---------------------------------------------------------------------------
 # Slurm target: Apptainer container inside the allocation
 #

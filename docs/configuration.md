@@ -72,6 +72,8 @@ key) to precede the first table. If `include` is present:
 - Two files that define the same leaf `dotted.key` raise
   `duplicate configuration value '<leaf>': defined in both <prev> and <p>` —
   duplicates are rejected, never silently overridden.
+- Empty tables are ignored, except for an empty
+  `[targets.<name>.environments.<env>]`, which takes everything from its target.
 - The `include` key itself is stripped from the merged body before the rest
   of the configuration is processed; comment-only files contribute nothing
   and therefore never collide.
@@ -515,6 +517,49 @@ or compute node. `runtime` is the only required key.
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
 `COMPUTEMCP_*` provisioner contract is built (see [Gateway to provisioner contract](#18-gateway-to-provisioner-contract)).
+
+### Several environments: `[targets.<name>.environments.<env>]`
+
+A target describes a connection and one container behind it, the default
+environment. `environments` adds further containers behind the same connection:
+
+```toml
+[targets.gpu-host.environments.project-a]   # everything as in the target
+
+[targets.gpu-host.environments.rocm]
+image = "rocm/dev-ubuntu-24.04"
+gpus = ["amd"]
+idle_stop = 86400
+
+[clients.client-a]
+targets = ["gpu-host.project-a"]
+```
+
+An environment is used like a target, under the name `<target>.<env>`, in the
+client ACLs, `job_limits`, the CLI, the HTTP API, and the MCP tools. Access to
+`gpu-host` does not include its environments; `"*"` includes them. The name must
+not be taken by another target or environment.
+
+| Keyword | Type | Description | Default |
+|---|---|---|---|
+| `image`, `gpus`, `sandbox`, `build-location` | as in `[container]` | Override the target's container. | the target's value |
+| `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
+| `host_key_sha256` | string | Key pin of this environment's container. | not set |
+| `node_info` | array of strings | Operator hints. | the target's value |
+| `auto_connect` | bool | Connect at gateway startup. | `false` |
+| `idle_stop` | number (seconds) | Stop the container after this time without a command, file transfer, or session. Work started in the background does not count as use. `0` never stops it. Ignored on Slurm targets. | `0` |
+
+Other keys are a load error: everything else describes the connection and comes
+from the target. The target needs a `[container]` and a `[bundle]` block. Its
+`provision_command`, `connect_command`, and `close_command` act on the default
+environment only. With `home_base`, an environment uses `<home_base>/<target>.<env>`.
+
+The container of an environment is created once and then reused, like that of a
+target. A changed `image` takes effect after the old container was removed on
+the host.
+
+How environments share the connection is described in
+[Operations](operations.md#environments).
 
 ## 13. `[targets.<name>.bundle]`
 

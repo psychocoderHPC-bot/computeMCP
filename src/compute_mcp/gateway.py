@@ -86,12 +86,20 @@ from .tunnel import (
     Tunnel,
     TunnelError,
     TunnelManager,
+    answers_ssh,
     mux_helper_argv,
 )
 
 log = logging.getLogger("compute_mcp.gateway")
 
 RECOVERY_POLL_SECONDS = 5.0
+
+# How often the containers of a shared login are checked, and how long one may
+# stay silent before it is stopped and gives up its share of the login.  The
+# container runtime restarts a crashed container by itself, so most are back
+# well within the grace period.
+ENVIRONMENT_POLL_SECONDS = 30.0
+CRASH_GRACE_SECONDS = 300.0
 
 # A close command may need a short-lived route connection when the live tunnel
 # is already gone (gateway shutdown after a lost route).  Bound the dial so
@@ -338,6 +346,13 @@ class TargetRuntime:
     # disturbing the route and again after adopting the new one, so the dial
     # cannot hand out a connection on the old forward or stale endpoint.
     route_epoch: int = 0
+    # Set when an interactive login shared by several environments was lost:
+    # this one reconnects as soon as any of them supplied a new factor.
+    restore: bool = False
+    # Event-loop times used to release an environment nobody needs any more.
+    silent_since: float | None = None
+    last_used: float = 0.0
+    active_requests: int = 0
 
     def public(self, clients: int = 0) -> dict:
         return {
@@ -1141,6 +1156,7 @@ class Gateway:
         }
         self._locks: dict[str, asyncio.Lock] = {}
         self._watch_task: asyncio.Task | None = None
+        self._environment_task: asyncio.Task | None = None
         self._stopping = False
         # Interactive-authentication plumbing for the console.
         self._interactive = False
@@ -1496,15 +1512,21 @@ class Gateway:
         self._ensure_jobs()
         directory = self.state_root / "mux"  # type: ignore[operator]
         directory.mkdir(parents=True, exist_ok=True)
-        return directory / f"{target_name}.json"
+        return directory / f"{self._login_name(target_name)}.json"
+
+    def _login_name(self, target_name: str) -> str:
+        """The name environments share; a plain target's own name."""
+        target = self.config.targets.get(target_name)
+        return (target.login if target is not None else None) or target_name
 
     def _route_registry(self, target_name: str) -> dict[str, str]:
-        """Every non-terminal endpoint currently usable for this target."""
+        """Every non-terminal endpoint reachable over this target's mux helper."""
         mapping: dict[str, str] = {}
+        login = self._login_name(target_name)
         if self.job_store is None:
             return mapping
         for record in self.job_store.scan():
-            if record.target != target_name:
+            if self._login_name(record.target) != login:
                 continue
             if record.state == jobcore.TERMINAL:
                 continue
@@ -1604,6 +1626,7 @@ class Gateway:
     async def start(self) -> None:
         self.sessions.start()
         self._watch_task = asyncio.create_task(self._watch_tunnels())
+        self._environment_task = asyncio.create_task(self._watch_environments())
         if any(self._is_multijob(target) for target in self.config.targets.values()):
             self._ensure_jobs()
             self._start_job_monitor()
@@ -1624,11 +1647,17 @@ class Gateway:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watch_task
             self._watch_task = None
+        if self._environment_task is not None:
+            self._environment_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._environment_task
+            self._environment_task = None
         if self._job_monitor_task is not None:
             self._job_monitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._job_monitor_task
             self._job_monitor_task = None
+        self.tunnels.keep_logins()
         for name in list(self.runtimes):
             target = self.config.targets.get(name)
             if target is not None and self._is_multijob(target):
@@ -1638,6 +1667,7 @@ class Gateway:
             else:
                 with contextlib.suppress(Exception):
                     await self.stop_target(name)
+        await self.tunnels.release_logins()
         if self.jobs is not None:
             with contextlib.suppress(Exception):
                 await self.jobs.detach_all()
@@ -1836,7 +1866,7 @@ class Gateway:
         *,
         overrides: dict[str, Any] | None = None,
     ) -> TargetRuntime:
-        if target.interactive_auth and factor is None:
+        if self._needs_factor(target, factor):
             # Fail closed before dialing.  Without a factor the route login is
             # guaranteed to fail, and every such attempt counts as a failed
             # authentication at the site.  Only connect_target/refresh_target
@@ -1879,7 +1909,12 @@ class Gateway:
             runtime.active_route = None
             runtime.local_port = None
             raise
+        replaced = runtime.tunnel
         runtime.tunnel = tunnel
+        if replaced is not None:
+            # A silent container was provisioned again; see _check_environment.
+            await replaced.stop()
+            self._release_tunnel(replaced)
         runtime.active_route = tunnel.route
         runtime.local_port = tunnel.local_port
         # Endpoint lifecycle: after a successful provision (or a static direct
@@ -1908,7 +1943,21 @@ class Gateway:
         # after this point is ``state == "connected"`` and
         # ``awaiting_factor is False`` together.
         runtime.awaiting_factor = False
+        runtime.silent_since = None
+        runtime.last_used = asyncio.get_running_loop().time()
+        self._restore_siblings(target)
         return runtime
+
+    def _restore_siblings(self, target: TargetConfig) -> None:
+        """Reconnect the environments that lost the login ``target`` renewed."""
+        self.runtimes[target.name].restore = False
+        if target.login is None:
+            return
+        for name, runtime in self.runtimes.items():
+            sibling = self.config.targets.get(name)
+            if runtime.restore and sibling and sibling.login == target.login:
+                runtime.restore = False
+                asyncio.create_task(self._safe_connect(name))
 
     def _release_tunnel(self, tunnel: Any) -> None:
         """Release a reserved loopback port for a legacy forwarding tunnel.
@@ -1924,6 +1973,10 @@ class Gateway:
         runtime.route_epoch += 1
         if runtime.tunnel is not None:
             self._release_tunnel(runtime.tunnel)
+            target = self.config.targets.get(runtime.name)
+            if target is not None and target.login:
+                # Give up the share, or the login never closes.
+                asyncio.create_task(runtime.tunnel.stop())
             runtime.tunnel = None
         runtime.state = "disconnected"
         runtime.active_route = None
@@ -1991,7 +2044,7 @@ class Gateway:
                     # Effective settings are equal: no-op, allocation preserved.
                 return runtime.public(self.sessions.count_for_target(name))
             warning = self._factor_warning(target, factor)
-            if target.interactive_auth and factor is None:
+            if self._needs_factor(target, factor):
                 return self._interactive_skip(runtime)
             if warning is not None:
                 factor = None  # key-only downstream
@@ -2065,7 +2118,7 @@ class Gateway:
                 # retained login connection): preserve the old behaviour.  An
                 # interactive target without a factor is refused before any
                 # teardown or close command.
-                if target.interactive_auth and factor is None:
+                if self._needs_factor(target, factor):
                     return self._interactive_skip(runtime)
                 # Release the old allocation before provisioning a new one.
                 # The route connection (if any) is still alive here.
@@ -2276,6 +2329,17 @@ class Gateway:
                 )
         return result
 
+    def _needs_factor(self, target: TargetConfig, factor: str | None) -> bool:
+        """Whether connecting needs a second factor that was not supplied.
+
+        An environment whose sibling already logged in needs none.
+        """
+        return (
+            target.interactive_auth
+            and factor is None
+            and not self.tunnels.has_login(target)
+        )
+
     def _factor_warning(self, target: TargetConfig, factor: str | None) -> str | None:
         """Return a user-facing warning for a mismatched factor, never the secret."""
         if not target.interactive_auth and factor is not None:
@@ -2398,7 +2462,7 @@ class Gateway:
                 name,
             )
             return
-        if target.interactive_auth:
+        if self._needs_factor(target, None):
             log.warning(
                 "target %s: close_command skipped, interactive_auth requires a "
                 "second factor and the route connection is gone; the allocation "
@@ -2472,6 +2536,91 @@ class Gateway:
         runtime.provisioned_endpoint = None
         runtime.connected_since = None
         runtime.awaiting_factor = False
+        runtime.restore = False
+        runtime.silent_since = None
+
+    # -- environments ------------------------------------------------------
+    @contextlib.contextmanager
+    def _using(self, name: str):
+        """Mark a target as in use while a command or transfer runs."""
+        runtime = self.runtimes[name]
+        runtime.active_requests += 1
+        try:
+            yield
+        finally:
+            runtime.active_requests -= 1
+            runtime.last_used = asyncio.get_running_loop().time()
+
+    @contextlib.asynccontextmanager
+    async def _used_sftp(self, name: str, conn: Any):
+        with self._using(name):
+            async with self.backend.sftp_client(conn) as sftp:
+                yield sftp
+
+    async def _watch_environments(self) -> None:
+        """Release environments that crashed or that nobody uses.
+
+        Only containers behind a shared login are watched: a target without
+        environments keeps its container and its login until it is stopped.
+        Slurm ends its jobs itself.
+        """
+        while not self._stopping:
+            await asyncio.sleep(ENVIRONMENT_POLL_SECONDS)
+            names = [
+                name
+                for name, target in self.config.targets.items()
+                if target.login
+                and target.transport.kind != "direct"
+                and not self._is_multijob(target)
+            ]
+            results = await asyncio.gather(
+                *(self._check_environment(name) for name in names),
+                return_exceptions=True,
+            )
+            for name, result in zip(names, results):
+                if isinstance(result, Exception):
+                    log.warning("environment %s: check failed: %s", name, result)
+
+    async def _check_environment(self, name: str) -> None:
+        target = self.config.targets[name]
+        runtime = self.runtimes[name]
+        tunnel = runtime.tunnel
+        if tunnel is None or not tunnel.is_alive():
+            return  # Not in use, or the route was lost; that is recovery's job.
+        now = asyncio.get_running_loop().time()
+        if runtime.state == "connected" and (
+            self.backend.has_connection(name) or await answers_ssh(tunnel.local_port)
+        ):
+            runtime.silent_since = None
+            if runtime.active_requests or self.sessions.count_for_target(name):
+                runtime.last_used = now
+            elif target.idle_stop and now - runtime.last_used >= target.idle_stop:
+                log.info("environment %s: unused, stopping its container", name)
+                await self.stop_target(name)
+            return
+        if runtime.tunnel is not tunnel or self._lock(name).locked():
+            return  # Connected, refreshed or stopped while the check ran.
+        if runtime.silent_since is None:
+            runtime.silent_since = now
+            return
+        silent = now - runtime.silent_since
+        if silent >= CRASH_GRACE_SECONDS:
+            reason = f"the container did not answer for {silent:.0f} s; stopped"
+            log.warning("environment %s: %s", name, reason)
+            await self.stop_target(name)
+            runtime.last_error = reason
+            return
+        # Provisioning starts a stopped container and reports the port of a
+        # restarted one, which may have changed.
+        async with self._lock(name):
+            if runtime.tunnel is not tunnel:
+                return
+            try:
+                await self._connect_locked(
+                    target, runtime, overrides=(runtime.resolved_overrides or None)
+                )
+            except TunnelError as exc:
+                log.warning("environment %s: still not answering: %s", name, exc)
 
     # -- recovery ----------------------------------------------------------
     def _schedule_recovery(self, name: str, runtime: TargetRuntime) -> None:
@@ -2521,6 +2670,7 @@ class Gateway:
                 # Fail closed: reconnecting needs a second factor that only a
                 # new target-connect request can supply.  Do not auto-reconnect.
                 runtime.awaiting_factor = True
+                runtime.restore = target.login is not None
                 runtime.last_error = (
                     "connection lost; reconnect requires a second factor, run "
                     "target-connect --2fa"
@@ -2661,6 +2811,7 @@ class Gateway:
         raises :class:`InteractiveAuthRequired` with the actionable command.
         """
         target = self._target(name)
+        self.runtimes[name].last_used = asyncio.get_running_loop().time()
         try:
             await self.ensure_connected(name)
         except (TunnelError, SSHError, HostKeyError):
@@ -2841,6 +2992,7 @@ class Gateway:
         status = self.runtimes[name].public(self.sessions.count_for_target(name))
         target = self.config.targets.get(name)
         if target is not None:
+            status["environment_of"] = target.environment_of
             status["sharing"] = target.sharing
             status["node_info"] = list(target.node_info)
             status["agent"] = [
@@ -2970,6 +3122,18 @@ class Gateway:
         factor: str | None,
         generation: int = 0,
     ) -> Any:
+        """Open the route for Slurm jobs; environments share a single one."""
+
+        async def opener() -> Any:
+            return await self._dial_route_transport(target, route, factor, generation)
+
+        if target.login:
+            return await self.tunnels.lease_job_route(target, opener)
+        return await opener()
+
+    async def _dial_route_transport(
+        self, target: TargetConfig, route: str, factor: str | None, generation: int
+    ) -> Any:
         if self.route_opener is not None:
             return await _maybe_await(self.route_opener(target, route, factor))
         # The durable multi-job path is the single-channel mux transport: one
@@ -2997,7 +3161,7 @@ class Gateway:
             if runtime.tunnel.is_alive():
                 return
             self._mark_lost(runtime, "route connection closed")
-        if target.interactive_auth and factor is None:
+        if self._needs_factor(target, factor):
             # Fail closed before dialing: a factorless login is a guaranteed
             # site-side authentication failure.
             runtime.awaiting_factor = True
@@ -3040,6 +3204,7 @@ class Gateway:
         runtime.state = "connected"
         runtime.last_error = None
         runtime.awaiting_factor = False
+        self._restore_siblings(target)
 
     async def open_target(
         self,
@@ -3530,14 +3695,15 @@ class Gateway:
             raise web.HTTPBadRequest(text="'env' must be an object of strings")
         env = {str(k): str(v) for k, v in env.items()} if env else None
         try:
-            result = await self.backend.run(
-                conn,
-                command,
-                cwd=body.get("cwd"),
-                timeout=float(timeout),
-                env=env,
-                stdin=body.get("stdin"),
-            )
+            with self._using(name):
+                result = await self.backend.run(
+                    conn,
+                    command,
+                    cwd=body.get("cwd"),
+                    timeout=float(timeout),
+                    env=env,
+                    stdin=body.get("stdin"),
+                )
         finally:
             # A job connection is cached per (job, generation) and shared by
             # that job's exec/SFTP/PTY; only the legacy dedicated mode is
@@ -3972,7 +4138,7 @@ class Gateway:
         target, conn = await self._connection_provider(target_name)
         owned = target.connect_mode == "dedicated"
         try:
-            async with self.backend.sftp_client(conn) as sftp:
+            async with self._used_sftp(target_name, conn) as sftp:
                 yield sftp
         finally:
             if owned:
@@ -4023,7 +4189,7 @@ class Gateway:
             target, conn = await self._connection_provider(target_name)
             owned = target.connect_mode == "dedicated"
             try:
-                async with self.backend.sftp_client(conn) as sftp:
+                async with self._used_sftp(target_name, conn) as sftp:
                     info = await files_stat(sftp, path)
                     if info["type"] != "file":
                         raise web.HTTPBadRequest(text="not a regular file")
