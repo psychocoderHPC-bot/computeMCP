@@ -1107,6 +1107,11 @@ class SSHBackend:
             # The bytes come from a mux stream pumped into this socket; the
             # host/port still drive host-key checking and the reported peer.
             extra["sock"] = sock
+        if client_keys:
+            # The container accepts this key.  AsyncSSH would offer every key of
+            # SSH_AUTH_SOCK before it, and with many keys there the container's
+            # sshd refuses the login (MaxAuthTries) before its turn comes.
+            extra["agent_path"] = None
         try:
             return await asyncssh.connect(
                 host,
