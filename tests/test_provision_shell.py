@@ -355,6 +355,9 @@ case "$CMD" in
                 case "$FORMAT" in
                     *owner-uid*) cat "$(ctr_dir "$NAME")/owner" ;;
                     *org.computemcp.system*) cat "$(ctr_dir "$NAME")/system" ;;
+                    *HostConfig.NanoCpus*)
+                        printf '%s\n' "${DOCKER_STUB_LIMITS:-1000000000 21474836480}"
+                        ;;
                     *State.Running*)
                         if [ -f "$(ctr_dir "$NAME")/running" ]; then echo true; else echo false; fi
                         ;;
@@ -3155,6 +3158,91 @@ def test_docker_build_collapses_doubled_docker_prefix(tmp_path, stubs):
         assert "docker://" not in dockerfile, dockerfile
     finally:
         _cleanup()
+
+
+def _docker_limit_calls(tmp_path, stubs, *, existing=None, **limits):
+    """Provision once or, with ``existing`` limits, again; the docker calls of the last run."""
+    container_port = _free_port()
+    workdir = tmp_path / "limits"
+    workdir.mkdir()
+    env = _base_env("limitstest", workdir / "storage", container_port)
+    env["DOCKER_STUB_PUBLISHED_PORT"] = str(_published_port(container_port))
+    env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
+    env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
+    env["PATH"] = stubs.direct.shell_path
+    runs = [("provision", limits)]
+    if existing is not None:
+        # A running container is reused as it is; limits apply at the next start.
+        runs = [("provision", {}), ("stop", {}), *runs]
+    try:
+        for action, extra in runs:
+            (workdir / "docker.log").write_text("")
+            result = subprocess.run(
+                ["bash", str(PROVISION), action],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env={**env, **extra, "DOCKER_STUB_LIMITS": existing or "0 0"},
+                cwd=workdir,
+            )
+            assert result.returncode == 0, (result.returncode, result.stderr)
+        return (workdir / "docker.log").read_text().splitlines()
+    finally:
+        _cleanup()
+
+
+@pytest.mark.parametrize(
+    "limits, present, absent",
+    [
+        ({}, ["--cpus 1", "--memory 20G"], []),
+        (
+            {"COMPUTEMCP_CONTAINER_CPUS": "8", "COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536"},
+            ["--cpus 8", "--memory 65536m"],
+            [],
+        ),
+        (
+            {"COMPUTEMCP_CONTAINER_CPUS": "0", "COMPUTEMCP_CONTAINER_MEMORY_MIB": "0"},
+            [],
+            ["--cpus", "--memory"],
+        ),
+    ],
+    ids=["default", "limited", "no-limit"],
+)
+def test_docker_create_uses_the_configured_limits(
+    tmp_path, stubs, limits, present, absent
+):
+    log = _docker_limit_calls(tmp_path, stubs, **limits)
+    create = next(line for line in log if line.startswith("docker create"))
+    assert all(part in create for part in present), create
+    assert not any(part in create for part in absent), create
+
+
+@pytest.mark.parametrize(
+    "limits, update",
+    [
+        ({}, None),
+        ({"COMPUTEMCP_CONTAINER_CPUS": "1"}, None),
+        ({"COMPUTEMCP_CONTAINER_CPUS": "8"}, "--cpus 8"),
+        (
+            {"COMPUTEMCP_CONTAINER_MEMORY_MIB": "65536"},
+            "--memory 65536m --memory-swap 131072m",
+        ),
+        # ``docker update --cpus 0`` would change nothing.
+        ({"COMPUTEMCP_CONTAINER_CPUS": "0"}, f"--cpus {os.cpu_count()}"),
+    ],
+    ids=["not-configured", "same", "cpus", "memory", "no-limit"],
+)
+def test_docker_existing_container_gets_changed_limits(tmp_path, stubs, limits, update):
+    """A container is kept, so a changed limit has to reach the existing one."""
+    log = _docker_limit_calls(
+        tmp_path, stubs, existing="1000000000 21474836480", **limits
+    )
+    assert not any(line.startswith("docker create") for line in log)
+    updates = [line for line in log if line.startswith("docker update")]
+    if update is None:
+        assert updates == []
+    else:
+        assert len(updates) == 1 and f"docker update {update} " in updates[0], updates
 
 
 # --- Dynamic relay-port allocation -----------------------------------------

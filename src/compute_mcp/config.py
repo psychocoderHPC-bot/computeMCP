@@ -268,6 +268,9 @@ class ContainerConfig:
     required on an architecture-mismatched partition (e.g. an ARM partition
     whose login nodes are x86-64) and requires Slurm.  ``"compute-node"`` is an
     accepted alias and is normalized to ``"compute"``.
+
+    ``cpus`` and ``memory_mib`` limit a Docker container; ``0`` means no limit
+    and ``None`` leaves the helper's default.
     """
 
     runtime: str
@@ -277,6 +280,8 @@ class ContainerConfig:
     host_home: str | None = None
     sandbox: bool = False
     build_location: str = "login"
+    cpus: int | None = None
+    memory_mib: int | None = None
 
     def __post_init__(self) -> None:
         if self.runtime not in ("apptainer", "docker"):
@@ -601,6 +606,8 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
             "host-home",
             "sandbox",
             "build-location",
+            "cpus",
+            "memory",
         }
     )
     if unknown:
@@ -616,7 +623,31 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
         host_home=value.get("host-home"),
         sandbox=bool(value.get("sandbox", False)),
         build_location=value.get("build-location", "login"),
+        cpus=_container_cpus(key, runtime, value.get("cpus")),
+        memory_mib=_container_memory(key, runtime, value.get("memory")),
     )
+
+
+def _container_cpus(key: str, runtime: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if runtime != "docker":
+        raise ConfigError(f"{key} cpus requires runtime = 'docker'")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"{key} cpus must be a number of cores, or 0 for no limit")
+    return value
+
+
+def _container_memory(key: str, runtime: str, value: object) -> int | None:
+    from .allocation import parse_memory_mib  # allocation imports this module
+
+    if value is None:
+        return None
+    if runtime != "docker":
+        raise ConfigError(f"{key} memory requires runtime = 'docker'")
+    if value == "0" or (value == 0 and not isinstance(value, bool)):
+        return 0
+    return parse_memory_mib(value, where=f"{key} memory")
 
 
 def _load_bundle_config(name: str, value: dict | None) -> BundleConfig | None:
@@ -1091,7 +1122,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
 # What an environment may set.  Everything else describes the machine or the
 # login and therefore comes from the target.
 _ENVIRONMENT_CONTAINER_KEYS = frozenset(
-    {"image", "gpus", "host-home", "sandbox", "build-location"}
+    {"image", "gpus", "host-home", "sandbox", "build-location", "cpus", "memory"}
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
     {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}

@@ -581,6 +581,11 @@ or compute node. `runtime` is the only required key.
 | `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. | e.g. `"/home/alice"` | not set (no default; pass-through) |
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). `"compute-node"` is an accepted alias normalized to `"compute"`. | `"login"` / `"compute"` (alias `"compute-node"`) | `"login"` |
+| `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
+| `memory` | optional | string | Memory a Docker container may use, in the units of `node.memory`. `"0"` means no limit. Same scope as `cpus`. | e.g. `"64G"`, `"0"` | not set → 20 GiB |
+
+A changed `cpus` or `memory` reaches an existing container at its next start.
+Removing the key keeps the container's current limit.
 
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
@@ -610,7 +615,7 @@ not be taken by another target or environment.
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |

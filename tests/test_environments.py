@@ -95,6 +95,39 @@ def test_environments_inherit_the_target_but_own_their_container(config_file):
     assert (a.idle_stop, b.idle_stop) == (0, 60)
 
 
+def test_container_limits_are_inherited_and_overridden(config_file):
+    from compute_mcp.gateway import _container_env_fields
+
+    def limits(target):
+        fields = _container_env_fields(target)
+        return (
+            fields["COMPUTEMCP_CONTAINER_CPUS"],
+            fields["COMPUTEMCP_CONTAINER_MEMORY_MIB"],
+        )
+
+    text = config_file.read_text()
+    assert {limits(t) for t in load_config(config_file).targets.values()} == {("", "")}
+    config_file.write_text(
+        text.replace(
+            "[targets.host.container]\n",
+            '[targets.host.container]\ncpus = 16\nmemory = "64G"\n',
+        ).replace("idle_stop = 60\n", 'idle_stop = 60\ncpus = 0\nmemory = "0"\n')
+    )
+    default, a, b = load_config(config_file).targets.values()
+    assert limits(default) == limits(a) == ("16", "65536")
+    assert limits(b) == ("0", "0")
+
+
+@pytest.mark.parametrize(
+    "line", ["cpus = -1", "cpus = true", 'cpus = "4"', 'memory = "64"', "memory = -1"]
+)
+def test_invalid_container_limits_are_a_load_error(config_file, line):
+    text = config_file.read_text()
+    config_file.write_text(text.replace("idle_stop = 60\n", f"idle_stop = 60\n{line}\n"))
+    with pytest.raises(ConfigError, match=line.split(" ")[0]):
+        load_config(config_file)
+
+
 def test_access_to_environments_is_explicit(config_file):
     clients = load_config(config_file).clients
     assert clients["one"].may_access("host.a")
@@ -456,6 +489,10 @@ async def test_shutdown_stops_all_containers_over_one_login(machine, make_gatewa
 async def test_status_names_the_machine_of_an_environment(machine, make_gateway):
     gateway = await make_gateway()
     assert gateway.public_status("host.a")["environment_of"] == "host"
+    assert gateway.public_status("host.a")["container_limits"] == {
+        "cpus": None,
+        "memory_mib": None,
+    }
     assert gateway.public_status("host")["environment_of"] is None
 
 
