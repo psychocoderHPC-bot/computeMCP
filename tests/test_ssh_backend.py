@@ -154,6 +154,24 @@ async def _capture_dial_route(monkeypatch, **kwargs):
     return seen
 
 
+@pytest.mark.parametrize(
+    "given, passed",
+    [((), ()), ([], ()), (["/keys/id_login"], ["/keys/id_login"]), (None, None)],
+    ids=["unset", "empty", "files", "disabled"],
+)
+async def test_dial_route_keeps_the_meaning_of_client_keys(
+    monkeypatch, given, passed
+):
+    """No key files means "agent and default keys", not "no key auth".
+
+    Only an explicit ``None`` may reach asyncssh as ``None``, because that
+    disables public key authentication together with the SSH agent.
+    """
+    seen = await _capture_dial_route(monkeypatch, client_keys=given)
+    assert seen["client_keys"] == passed
+    assert (seen["client_keys"] is None) == (passed is None)
+
+
 async def test_dial_route_pin_uses_empty_trusted_set(monkeypatch):
     from compute_mcp.ssh_backend import _empty_known_hosts
 

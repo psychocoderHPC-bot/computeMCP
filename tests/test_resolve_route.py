@@ -236,6 +236,26 @@ def test_iter_hops_yields_jumps_first_then_route():
     assert [h["alias"] for h in _iter_hops(route)] == ["jump2", "jump1", "route"]
 
 
+async def test_resolve_route_reads_pubkey_authentication(monkeypatch):
+    """``PubkeyAuthentication no`` is kept, so the dial can skip key auth."""
+    outputs = {
+        "default": _g_output(hostname="a.example.org"),
+        "on": _g_output(hostname="b.example.org", pubkeyauthentication="true"),
+        "off": _g_output(hostname="c.example.org", pubkeyauthentication="false"),
+        "old-off": _g_output(hostname="d.example.org", pubkeyauthentication="no"),
+    }
+
+    async def fake_ssh_g(alias, ssh):
+        return outputs[alias]
+
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+    seen = {
+        alias: (await _resolve_route(alias, SSHConfig()))["pubkey"]
+        for alias in outputs
+    }
+    assert seen == {"default": True, "on": True, "off": False, "old-off": False}
+
+
 # ---------------------------------------------------------------------------
 # _route_client_keys filtering
 # ---------------------------------------------------------------------------

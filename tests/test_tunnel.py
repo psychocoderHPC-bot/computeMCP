@@ -1172,6 +1172,59 @@ async def test_dial_hop_empty_user_uses_asyncssh_sentinel(monkeypatch):
     assert seen["username"] == ()
 
 
+async def _dial_hop_client_keys(monkeypatch, info, client_keys, *, tunnel=None):
+    """Return the ``client_keys`` value ``_dial_hop`` hands to the SSH dial."""
+    from compute_mcp import tunnel as tunnel_module
+    from compute_mcp.config import SSHConfig
+
+    seen = {}
+
+    async def fake_dial(*args, **kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(tunnel_module, "dial_route", fake_dial)
+    monkeypatch.setattr(tunnel_module.asyncssh, "connect", fake_dial)
+    await tunnel_module._dial_hop(
+        {"hostname": "127.0.0.1", "port": 22, "user": "agent", **info},
+        tunnel=tunnel,
+        client_keys=client_keys,
+        prompter=None,
+        pin=None,
+        ssh=SSHConfig(),
+        name="route",
+        fallback_user="",
+    )
+    return seen["client_keys"]
+
+
+@pytest.mark.parametrize("tunnel", [None, object()], ids=["first-hop", "jumped-hop"])
+async def test_dial_hop_without_identity_file_keeps_key_auth(monkeypatch, tunnel):
+    """A hop without ``IdentityFile`` must reach asyncssh as (), never None.
+
+    asyncssh reads ``client_keys=None`` as "no public key authentication" and
+    then also ignores the SSH agent.  ``ssh`` logs in to such a host with an
+    agent key, so the gateway has to leave the choice of keys to asyncssh.
+    """
+    keys = await _dial_hop_client_keys(monkeypatch, {}, [], tunnel=tunnel)
+    assert keys == ()
+    assert keys is not None
+
+
+async def test_dial_hop_passes_identity_files_on(monkeypatch):
+    keys = await _dial_hop_client_keys(monkeypatch, {}, ["/keys/id_login"])
+    assert keys == ["/keys/id_login"]
+
+
+@pytest.mark.parametrize("client_keys", [[], ["/keys/id_login"]])
+async def test_dial_hop_honours_disabled_key_auth(monkeypatch, client_keys):
+    """``PubkeyAuthentication no`` still switches key authentication off."""
+    keys = await _dial_hop_client_keys(
+        monkeypatch, {"pubkey": False}, client_keys
+    )
+    assert keys is None
+
+
 # ---------------------------------------------------------------------------
 # Live-refresh primitives: fenced listener, drained forwarding channels, and
 # re-provision on a retained authenticated connection.

@@ -535,6 +535,10 @@ async def dial_route(
     *route* host key (``host_key_sha256`` here) independently of the container
     pin.
 
+    ``client_keys`` follows asyncssh: a list names the key files, ``()`` uses
+    the SSH agent and the default key files, and ``None`` disables public key
+    authentication.
+
     ``prompter`` supplies a per-request second factor.  Authentication /
     2FA failures are wrapped in :class:`SSHError` with a message that says so
     when a prompter or passphrase was supplied.
@@ -563,7 +567,7 @@ async def dial_route(
             host,
             port=port,
             username=username,
-            client_keys=list(client_keys) if client_keys else None,
+            client_keys=client_keys if client_keys is None else list(client_keys) or (),
             passphrase=passphrase,
             known_hosts=selected_known_hosts,
             client_factory=client_factory,
