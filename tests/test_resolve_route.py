@@ -256,6 +256,24 @@ async def test_resolve_route_reads_pubkey_authentication(monkeypatch):
     assert seen == {"default": True, "on": True, "off": False, "old-off": False}
 
 
+async def test_resolve_route_reads_identities_only(monkeypatch):
+    outputs = {
+        "default": _g_output(hostname="a.example.org"),
+        "off": _g_output(hostname="b.example.org", identitiesonly="no"),
+        "on": _g_output(hostname="c.example.org", identitiesonly="yes"),
+    }
+
+    async def fake_ssh_g(alias, ssh):
+        return outputs[alias]
+
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+    seen = {
+        alias: (await _resolve_route(alias, SSHConfig()))["identities_only"]
+        for alias in outputs
+    }
+    assert seen == {"default": False, "off": False, "on": True}
+
+
 # ---------------------------------------------------------------------------
 # _route_client_keys filtering
 # ---------------------------------------------------------------------------

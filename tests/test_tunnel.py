@@ -1172,8 +1172,8 @@ async def test_dial_hop_empty_user_uses_asyncssh_sentinel(monkeypatch):
     assert seen["username"] == ()
 
 
-async def _dial_hop_client_keys(monkeypatch, info, client_keys, *, tunnel=None):
-    """Return the ``client_keys`` value ``_dial_hop`` hands to the SSH dial."""
+async def _dial_hop_arguments(monkeypatch, info, client_keys, *, tunnel=None):
+    """Return the arguments ``_dial_hop`` hands to the SSH dial."""
     from compute_mcp import tunnel as tunnel_module
     from compute_mcp.config import SSHConfig
 
@@ -1195,7 +1195,32 @@ async def _dial_hop_client_keys(monkeypatch, info, client_keys, *, tunnel=None):
         name="route",
         fallback_user="",
     )
+    return seen
+
+
+async def _dial_hop_client_keys(monkeypatch, info, client_keys, *, tunnel=None):
+    seen = await _dial_hop_arguments(monkeypatch, info, client_keys, tunnel=tunnel)
     return seen["client_keys"]
+
+
+@pytest.mark.parametrize("tunnel", [None, object()], ids=["first-hop", "jumped-hop"])
+async def test_dial_hop_honours_identities_only(monkeypatch, tmp_path, tunnel):
+    """Both dial paths limit the agent for an alias with ``IdentitiesOnly yes``."""
+    import asyncssh
+
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    path = str(tmp_path / "id_login")
+    key.write_private_key(path)
+    key.write_public_key(path + ".pub")
+
+    seen = await _dial_hop_arguments(
+        monkeypatch, {"identities_only": True}, [path], tunnel=tunnel
+    )
+    # The first hop hands the flag to dial_route, a jumped hop dials itself.
+    assert seen.get("identities_only") or "agent_identities" in seen
+
+    seen = await _dial_hop_arguments(monkeypatch, {}, [path], tunnel=tunnel)
+    assert not seen.get("identities_only") and "agent_identities" not in seen
 
 
 @pytest.mark.parametrize("tunnel", [None, object()], ids=["first-hop", "jumped-hop"])

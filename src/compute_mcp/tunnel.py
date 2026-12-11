@@ -46,6 +46,7 @@ from .ssh_backend import (
     RouteMuxTransport,
     _empty_known_hosts,
     dial_route,
+    identity_agent_options,
     make_factor_prompter,
     with_channel_open_retry,
 )
@@ -184,7 +185,7 @@ async def _resolve_route(
 
     Returns a dict with ``hostname``, ``user`` (or ``None``), ``port``,
     ``identityfiles`` (expanded, all repetitions), ``pubkey`` (False for
-    ``PubkeyAuthentication no``) and ``jumps``: an ordered
+    ``PubkeyAuthentication no``), ``identities_only`` and ``jumps``: an ordered
     tuple of recursively resolved :func:`_resolve_route` results for the
     ``ProxyJump`` chain, client-nearest first.  Nothing is cached, so a config
     reload takes effect on the next call.
@@ -201,6 +202,7 @@ async def _resolve_route(
     port: int | None = None
     identityfiles: list[str] = []
     pubkey = True
+    identities_only = False
     proxyjump = ""
     proxycommand = ""
 
@@ -223,6 +225,8 @@ async def _resolve_route(
         elif key == "pubkeyauthentication":
             # ``ssh -G`` prints "false" for no; older releases print "no".
             pubkey = value.lower() not in ("false", "no")
+        elif key == "identitiesonly":
+            identities_only = value.lower() in ("yes", "true")
         elif key == "proxyjump":
             proxyjump = value
         elif key == "proxycommand":
@@ -256,6 +260,7 @@ async def _resolve_route(
         "port": port if port is not None else 22,
         "identityfiles": tuple(identityfiles),
         "pubkey": pubkey,
+        "identities_only": identities_only,
         "jumps": tuple(jumps),
     }
 
@@ -363,6 +368,7 @@ async def _dial_hop(
     keys: list[str] | tuple[()] | None = list(client_keys) if client_keys else ()
     if not info.get("pubkey", True):
         keys = None
+    identities_only = bool(info.get("identities_only")) and keys is not None
     if tunnel is None:
         # First hop: use the dedicated route primitive (pin + prompter aware).
         return await dial_route(
@@ -380,6 +386,7 @@ async def _dial_hop(
             connect_timeout=ssh_timeout,
             keepalive_interval=ssh.server_alive_interval,
             keepalive_count_max=ssh.server_alive_count_max,
+            identities_only=identities_only,
         )
 
     # Subsequent hop: asyncssh forwards the TCP connection over ``tunnel``.
@@ -406,6 +413,7 @@ async def _dial_hop(
             connect_timeout=ssh_timeout,
             keepalive_interval=ssh.server_alive_interval,
             keepalive_count_max=ssh.server_alive_count_max,
+            **identity_agent_options(keys, identities_only),
         )
     except (asyncssh.Error, OSError) as exc:
         raise SSHError(

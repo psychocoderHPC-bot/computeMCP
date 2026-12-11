@@ -172,6 +172,51 @@ async def test_dial_route_keeps_the_meaning_of_client_keys(
     assert (seen["client_keys"] is None) == (passed is None)
 
 
+def _key_pair(tmp_path, name: str, *, public_file: bool = True) -> str:
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    path = tmp_path / name
+    key.write_private_key(str(path))
+    if public_file:
+        key.write_public_key(f"{path}.pub")
+    return str(path)
+
+
+def test_identity_agent_options_limit_the_agent_to_the_route_keys(tmp_path):
+    from compute_mcp.ssh_backend import identity_agent_options
+
+    with_pub = _key_pair(tmp_path, "id_login")
+    without_pub = _key_pair(tmp_path, "id_jump", public_file=False)
+    expected = [
+        asyncssh.read_public_key(f"{with_pub}.pub").public_data,
+        asyncssh.read_private_key(without_pub).public_data,
+    ]
+
+    options = identity_agent_options([with_pub, without_pub], True)
+    assert [key.public_data for key in options["agent_identities"]] == expected
+    # Without IdentitiesOnly nothing changes: every agent key may be offered.
+    assert identity_agent_options([with_pub], False) == {}
+
+
+@pytest.mark.parametrize("client_keys", [(), [], ["/keys/missing"]])
+def test_identity_agent_options_without_a_readable_key_leave_the_agent_out(
+    client_keys,
+):
+    """An empty identity list would mean "no restriction" to asyncssh."""
+    from compute_mcp.ssh_backend import identity_agent_options
+
+    assert identity_agent_options(client_keys, True) == {"agent_path": None}
+
+
+async def test_dial_route_passes_the_identity_restriction(monkeypatch, tmp_path):
+    key = _key_pair(tmp_path, "id_login")
+    seen = await _capture_dial_route(
+        monkeypatch, client_keys=[key], identities_only=True
+    )
+    assert len(seen["agent_identities"]) == 1
+    seen = await _capture_dial_route(monkeypatch, client_keys=[key])
+    assert "agent_identities" not in seen and "agent_path" not in seen
+
+
 async def test_dial_route_pin_uses_empty_trusted_set(monkeypatch):
     from compute_mcp.ssh_backend import _empty_known_hosts
 
