@@ -358,6 +358,18 @@ async def test_container_dial_honors_env_override(monkeypatch):
     assert seen["username"] == "siteagent"
 
 
+async def test_container_dial_with_client_key_skips_the_ssh_agent(monkeypatch):
+    """A full agent must not use up the container's MaxAuthTries."""
+    seen = await _capture_container_dial(
+        monkeypatch, _container_target(client_key="/keys/container")
+    )
+    assert seen["client_keys"] == ["/keys/container"]
+    assert seen["agent_path"] is None
+    # Without a key of its own, the agent stays the way in.
+    seen = await _capture_container_dial(monkeypatch, _container_target())
+    assert "agent_path" not in seen
+
+
 # -- in-process container acceptance: the wrong account fails, the container
 #    account succeeds.  This stands up a real asyncssh server whose
 #    ``validate_public_key`` mirrors the container sshd's ``AllowUsers``.
