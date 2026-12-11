@@ -510,6 +510,31 @@ def _b64_normalize(value: str) -> str:
     return value.rstrip("=")
 
 
+def identity_agent_options(
+    client_keys: list[str] | tuple[str, ...] | None, identities_only: bool
+) -> dict:
+    """asyncssh arguments that keep the SSH agent to the configured identities.
+
+    asyncssh offers every key of the SSH agent before the key files.  A server
+    counts each offer, so an agent with many keys can use up ``MaxAuthTries``
+    before the right key has its turn.  With ``IdentitiesOnly yes`` only the
+    agent keys that belong to ``client_keys`` are offered, as ``ssh`` does.
+    The public half is read from ``<key>.pub``, or from the key file itself.
+    """
+    if not identities_only:
+        return {}
+    identities = []
+    for path in client_keys or ():
+        for candidate in (f"{path}.pub", path):
+            try:
+                identities.append(asyncssh.read_public_key(candidate))
+                break
+            except (OSError, asyncssh.KeyImportError):
+                continue
+    # asyncssh reads an empty list as "no restriction", so leave the agent out.
+    return {"agent_identities": identities} if identities else {"agent_path": None}
+
+
 async def dial_route(
     *,
     name: str,
@@ -526,6 +551,7 @@ async def dial_route(
     connect_timeout: float = 10.0,
     keepalive_interval: int = 30,
     keepalive_count_max: int = 3,
+    identities_only: bool = False,
 ) -> asyncssh.SSHClientConnection:
     """Dial the gateway -> login/route host (the hop before the container).
 
@@ -534,6 +560,12 @@ async def dial_route(
     connection parameters instead of a :class:`TargetConfig`, and pins the
     *route* host key (``host_key_sha256`` here) independently of the container
     pin.
+
+    ``client_keys`` follows asyncssh: a list names the key files, ``()`` uses
+    the SSH agent and the default key files, and ``None`` disables public key
+    authentication.
+    ``identities_only`` limits the SSH agent to the keys of
+    ``client_keys`` (see :func:`identity_agent_options`).
 
     ``prompter`` supplies a per-request second factor.  Authentication /
     2FA failures are wrapped in :class:`SSHError` with a message that says so
@@ -563,7 +595,7 @@ async def dial_route(
             host,
             port=port,
             username=username,
-            client_keys=list(client_keys) if client_keys else None,
+            client_keys=client_keys if client_keys is None else list(client_keys) or (),
             passphrase=passphrase,
             known_hosts=selected_known_hosts,
             client_factory=client_factory,
@@ -575,6 +607,7 @@ async def dial_route(
             connect_timeout=connect_timeout,
             keepalive_interval=keepalive_interval,
             keepalive_count_max=keepalive_count_max,
+            **identity_agent_options(client_keys, identities_only),
         )
     except (asyncssh.Error, OSError) as exc:
         if prompter is not None or passphrase is not None:

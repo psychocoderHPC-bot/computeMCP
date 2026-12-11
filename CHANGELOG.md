@@ -4,6 +4,20 @@ All notable changes to computeMCP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- A route host whose SSH alias names no usable `IdentityFile` is reached with
+  the keys of the SSH agent again. The gateway passed the empty key list on as
+  "no public key authentication", which also disabled the agent, so a login
+  that works with `ssh` ended in `Permission denied`. `PubkeyAuthentication no`
+  of the alias is honoured instead.
+- `IdentitiesOnly yes` of a route alias is honoured: only the agent keys that
+  belong to the route's `IdentityFile` entries are offered. An agent with many
+  keys no longer uses up the server's authentication tries before the right
+  key.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import dataclasses
 import os
+import shutil
 
 import pytest
 
@@ -402,11 +403,14 @@ class _LoginServer(asyncssh.SSHServer):
         password: str | None = None,
         kbdint: str | None = None,
         pubkey: bool = False,
+        authorized: bytes | None = None,
     ) -> None:
         self.state = state
         self.password = password
         self.kbdint = kbdint
         self.pubkey = pubkey
+        # Public data of the one key that may log in; None accepts every key.
+        self.authorized = authorized
         self.seen_passwords: list[str] = []
 
     def connection_made(self, conn) -> None:
@@ -440,6 +444,9 @@ class _LoginServer(asyncssh.SSHServer):
         return self.pubkey
 
     async def validate_public_key(self, username, key) -> bool:
+        self.state.setdefault("offered", []).append(key.public_data)
+        if self.authorized is not None:
+            return key.public_data == self.authorized
         return self.pubkey
 
     def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
@@ -744,6 +751,119 @@ def _write_encrypted_key(tmp_path_factory, passphrase: bytes) -> str:
     with open(key_path, "wb") as handle:
         handle.write(pem)
     return key_path
+
+
+@pytest.fixture
+async def ssh_agent(tmp_path_factory, monkeypatch):
+    """A private SSH agent, with ``HOME`` pointing at an empty directory.
+
+    Yields a coroutine function that loads keys into the agent.  No key file
+    exists in the home directory, so a login key comes from the agent or from
+    a file the test names itself.
+    """
+    binary = shutil.which("ssh-agent")
+    if binary is None:
+        pytest.skip("ssh-agent is not installed")
+    sock = os.path.join(str(tmp_path_factory.mktemp("agent")), "sock")
+    agent = await asyncio.create_subprocess_exec(
+        binary, "-D", "-a", sock,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def add(keys) -> None:
+        async with asyncssh.connect_agent(sock) as client:
+            await client.add_keys(keys)
+
+    try:
+        for _ in range(100):
+            if os.path.exists(sock):
+                break
+            await asyncio.sleep(0.05)
+        monkeypatch.setenv("SSH_AUTH_SOCK", sock)
+        monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+        yield add
+    finally:
+        agent.terminate()
+        await agent.wait()
+
+
+async def test_route_login_uses_the_agent_without_identity_file(
+    tmp_path_factory, monkeypatch, ssh_agent
+):
+    """A key that only the SSH agent holds logs in to a key-only route host.
+
+    The alias names no ``IdentityFile`` and no default key file exists, which
+    is how ``ssh`` works for a user who keeps all keys in the agent.  The
+    gateway used to turn the empty key list into "no public key
+    authentication" and got "Permission denied" from a host that ``ssh``
+    reached.
+    """
+    await ssh_agent([asyncssh.generate_private_key("ssh-ed25519")])
+    login = await _start_login(tmp_path_factory, pubkey=True)
+    try:
+        _route_alias(monkeypatch, login)
+
+        mgr = TunnelManager(SSHConfig())
+        tunnel = await _open(mgr, _target(login), factor=None)
+        try:
+            assert tunnel.is_alive()
+            assert login.state["auths"] == 1
+        finally:
+            await tunnel.stop()
+            mgr.release(tunnel)
+    finally:
+        await login.close()
+
+
+@pytest.mark.parametrize("identities_only", [False, True])
+async def test_identities_only_offers_just_the_route_key_from_a_full_agent(
+    tmp_path_factory, monkeypatch, ssh_agent, identities_only
+):
+    """``IdentitiesOnly yes`` keeps the other keys of the agent off the wire.
+
+    The agent holds seven foreign keys in front of the route's own key.  By
+    default all of them are offered first, which a server with the usual limit
+    of six tries answers with "Too many authentication failures".  With
+    ``IdentitiesOnly yes`` the login host sees only the key of the alias.
+    """
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    key_path = os.path.join(str(tmp_path_factory.mktemp("keys")), "id_login")
+    key.write_private_key(key_path)
+    key.write_public_key(key_path + ".pub")
+    foreign = [asyncssh.generate_private_key("ssh-ed25519") for _ in range(7)]
+    await ssh_agent([*foreign, key])
+
+    login = await _start_login(
+        tmp_path_factory, pubkey=True, authorized=key.public_data
+    )
+    try:
+        async def fake_resolve(alias, ssh, _seen=None):
+            return {
+                "alias": alias,
+                "hostname": "127.0.0.1",
+                "user": "agent",
+                "port": login.port,
+                "identityfiles": (key_path,),
+                "identities_only": identities_only,
+                "jumps": (),
+            }
+
+        monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+
+        mgr = TunnelManager(SSHConfig())
+        tunnel = await _open(mgr, _target(login), factor=None)
+        try:
+            offered = set(login.state["offered"])
+            if identities_only:
+                assert offered == {key.public_data}
+            else:
+                assert len(offered) == 8
+        finally:
+            await tunnel.stop()
+            mgr.release(tunnel)
+    finally:
+        await login.close()
 
 
 async def test_encrypted_client_key_unlocked_with_factor(
