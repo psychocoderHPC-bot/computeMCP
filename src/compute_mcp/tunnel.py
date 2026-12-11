@@ -183,7 +183,8 @@ async def _resolve_route(
     """Resolve an OpenSSH alias into connection parameters via ``ssh -G``.
 
     Returns a dict with ``hostname``, ``user`` (or ``None``), ``port``,
-    ``identityfiles`` (expanded, all repetitions) and ``jumps``: an ordered
+    ``identityfiles`` (expanded, all repetitions), ``pubkey`` (False for
+    ``PubkeyAuthentication no``) and ``jumps``: an ordered
     tuple of recursively resolved :func:`_resolve_route` results for the
     ``ProxyJump`` chain, client-nearest first.  Nothing is cached, so a config
     reload takes effect on the next call.
@@ -199,6 +200,7 @@ async def _resolve_route(
     user: str | None = None
     port: int | None = None
     identityfiles: list[str] = []
+    pubkey = True
     proxyjump = ""
     proxycommand = ""
 
@@ -218,6 +220,9 @@ async def _resolve_route(
                 port = int(value)
         elif key == "identityfile" and value:
             identityfiles.append(os.path.expanduser(_unquote(value)))
+        elif key == "pubkeyauthentication":
+            # ``ssh -G`` prints "false" for no; older releases print "no".
+            pubkey = value.lower() not in ("false", "no")
         elif key == "proxyjump":
             proxyjump = value
         elif key == "proxycommand":
@@ -250,6 +255,7 @@ async def _resolve_route(
         "user": user,
         "port": port if port is not None else 22,
         "identityfiles": tuple(identityfiles),
+        "pubkey": pubkey,
         "jumps": tuple(jumps),
     }
 
@@ -351,7 +357,12 @@ async def _dial_hop(
     # asyncssh's "unset" sentinel is (), not None: passing None crashes in
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
-    keys = list(client_keys) if client_keys else None
+    # asyncssh tells "not given" from None: () tries the SSH agent and the
+    # default key files, as ssh does for a host without IdentityFile, while
+    # None switches public key authentication off, agent included.
+    keys: list[str] | tuple[()] | None = list(client_keys) if client_keys else ()
+    if not info.get("pubkey", True):
+        keys = None
     if tunnel is None:
         # First hop: use the dedicated route primitive (pin + prompter aware).
         return await dial_route(

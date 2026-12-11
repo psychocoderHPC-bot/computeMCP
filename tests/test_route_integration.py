@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import dataclasses
 import os
+import shutil
 
 import pytest
 
@@ -744,6 +745,64 @@ def _write_encrypted_key(tmp_path_factory, passphrase: bytes) -> str:
     with open(key_path, "wb") as handle:
         handle.write(pem)
     return key_path
+
+
+@pytest.fixture
+async def agent_only_key(tmp_path_factory, monkeypatch):
+    """An SSH agent that holds the only key, with no key file on disk.
+
+    ``HOME`` points at an empty directory, so the agent is the one place a
+    login key can come from.
+    """
+    binary = shutil.which("ssh-agent")
+    if binary is None:
+        pytest.skip("ssh-agent is not installed")
+    sock = os.path.join(str(tmp_path_factory.mktemp("agent")), "sock")
+    agent = await asyncio.create_subprocess_exec(
+        binary, "-D", "-a", sock,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(100):
+            if os.path.exists(sock):
+                break
+            await asyncio.sleep(0.05)
+        async with asyncssh.connect_agent(sock) as client:
+            await client.add_keys([asyncssh.generate_private_key("ssh-ed25519")])
+        monkeypatch.setenv("SSH_AUTH_SOCK", sock)
+        monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+        yield sock
+    finally:
+        agent.terminate()
+        await agent.wait()
+
+
+async def test_route_login_uses_the_agent_without_identity_file(
+    tmp_path_factory, monkeypatch, agent_only_key
+):
+    """A key that only the SSH agent holds logs in to a key-only route host.
+
+    The alias names no ``IdentityFile`` and no default key file exists, which
+    is how ``ssh`` works for a user who keeps all keys in the agent.  The
+    gateway used to turn the empty key list into "no public key
+    authentication" and got "Permission denied" from a host that ``ssh``
+    reached.
+    """
+    login = await _start_login(tmp_path_factory, pubkey=True)
+    try:
+        _route_alias(monkeypatch, login)
+
+        mgr = TunnelManager(SSHConfig())
+        tunnel = await _open(mgr, _target(login), factor=None)
+        try:
+            assert tunnel.is_alive()
+            assert login.state["auths"] == 1
+        finally:
+            await tunnel.stop()
+            mgr.release(tunnel)
+    finally:
+        await login.close()
 
 
 async def test_encrypted_client_key_unlocked_with_factor(
