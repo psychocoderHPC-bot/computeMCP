@@ -140,6 +140,67 @@ async def test_agent_only_connection_without_private_file(agent, hop):
             assert not conn.is_closed()
 
 
+def _add_encrypted_identity(agent_path, tmp_path, passphrase):
+    """Create a passphrase-protected key, add it to the isolated agent."""
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("ssh-keygen is required")
+    key_path = tmp_path / "encrypted"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-f", str(key_path)],
+        check=True,
+        timeout=TIMEOUT,
+    )
+    askpass = tmp_path / "askpass.sh"
+    askpass.write_text("#!/bin/sh\nprintf '%s\\n' \"$TEST_ASKPASS\"\n", encoding="utf-8")
+    askpass.chmod(0o755)
+    env = {
+        **os.environ,
+        "SSH_AUTH_SOCK": agent_path,
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "DISPLAY": ":0",
+        "TEST_ASKPASS": passphrase,
+    }
+    subprocess.run(
+        ["ssh-add", str(key_path)],
+        env=env,
+        check=True,
+        timeout=TIMEOUT,
+        start_new_session=True,
+    )
+    return key_path, asyncssh.read_public_key(str(key_path.with_suffix(".pub")))
+
+
+async def test_agent_unlocks_encrypted_identity_without_using_factor_as_passphrase(
+    agent, tmp_path
+):
+    """An encrypted key in the agent is not decrypted with the --2fa value.
+
+    The route key keeps its own passphrase and stays encrypted on disk.  The
+    per-request factor is the interactive second factor, not that passphrase;
+    the agent supplies the signature.  This is the passphrase + 2FA case.
+    """
+    agent_path, _, _ = agent
+    key_path, key = _add_encrypted_identity(agent_path, tmp_path, "KEYPASS")
+    async with login_server(key) as (port, host_key):
+        conn = await dial_route(
+            name="test",
+            host=LOCALHOST,
+            port=port,
+            username="tester",
+            client_keys=[str(key_path)],
+            passphrase="OTP",
+            prompter=None,
+            host_key_sha256=host_key.get_fingerprint(),
+            known_hosts=None,
+            agent_path="SSH_AUTH_SOCK",
+            host_key_algorithms=(),
+            connect_timeout=TIMEOUT,
+        )
+        async with conn:
+            assert not conn.is_closed()
+
+
 async def test_unselected_agent_identity_is_not_offered(agent):
     _, add, _ = agent
     accepted, _ = add("accepted")

@@ -307,6 +307,13 @@ The gateway never forwards the agent in this mode. Services need the socket
 in their own environment or an explicit path; see
 [SSH agents under systemd](operations.md#ssh-agents-under-systemd).
 
+If the route key has its own passphrase and the site also asks for a second
+factor, load the key into the agent and set `agent_path`. In agent mode the
+`--2fa` value answers the interactive challenge; it is not used as the key
+passphrase. computeMCP prompts for one secret only, so a key that is not
+available in the agent cannot combine its passphrase with a separate 2FA token
+in one request.
+
 In setup, enter `-` at **Private key path**, then supply the public key and socket.
 Connection errors prompt a generic connectivity check; no VPN management is added.
 

@@ -132,6 +132,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # Without agent_path, existing authentication and key fallback are unchanged.
 # agent_path = "SSH_AUTH_SOCK"  # or a socket path; route IdentityAgent overrides
 # client_public_key = "/home/USER/.ssh/computemcp_container.pub"
+# A passphrase-protected route key belongs in the agent too: set agent_path and
+# enter only the second factor at --2fa.  The factor is not the key passphrase.
 # "shared" (default) multiplexes all exec/sessions over one SSH connection.
 # "dedicated" opens a fresh connection per exec/session, bypassing the remote
 # sshd's per-connection MaxSessions limit (commonly 10) at the cost of more
@@ -164,7 +166,9 @@ sharing = "unknown"
 # never persisted or logged.  interactive_auth overrides and ignores
 # auto_connect: such a target does NOT connect at startup or on config reload.
 # A request without --2fa logs a warning and changes nothing.  The container hop
-# stays key-based.
+# stays key-based.  A key that has its own passphrase and a separate second
+# factor must come from an SSH agent (agent_path); one --2fa value cannot supply
+# both.
 interactive_auth = false
 # Start this target automatically at gateway startup and on config reload.
 # Ignored when interactive_auth = true.

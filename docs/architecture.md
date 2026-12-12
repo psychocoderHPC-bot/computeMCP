@@ -53,7 +53,9 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 - **Second factors are ephemeral.** A `--2fa` prompt value is used once per
   request, never persisted or logged, and never replayed on a re-prompt;
   interactive targets fail closed on route loss rather than reusing a rotated
-  factor. The token is not accepted on the command line.
+  factor. The token is not accepted on the command line. A route key with its
+  own passphrase is an agent credential (`agent_path`); the `--2fa` value is
+  then only the interactive factor.
 - **Commands and recovery scripts are operator TOML, never client input.**
   `provision_command`, `close_command`, and `connect_command` run on the remote
   machine over the authenticated route connection and come only from the

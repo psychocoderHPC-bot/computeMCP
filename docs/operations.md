@@ -296,6 +296,13 @@ interactive target also refuses `exec`, session and file requests without
 dialing. When `interactive_auth` is false and `--2fa` is given, the gateway
 warns, ignores the factor, and proceeds with a key-based connect.
 
+If the login key is passphrase-protected, load it into an SSH agent and set
+`agent_path` on the target. The hidden `--2fa` prompt is then only the second
+factor; the agent supplies the key signature and computeMCP does not ask for the
+key passphrase. Do not enter the key passphrase at the `--2fa` prompt. A key that
+is neither in the agent nor usable without its passphrase cannot be combined
+with a separate second factor in one request.
+
 ### Allocation overrides (`--set`) and previews (`--dry-run`)
 
 `target-connect` and `target-refresh` accept repeatable `--set KEY=VALUE`
