@@ -233,7 +233,9 @@ infrastructure detail, not an operator hint.
 |---|---|---|---|---|---|
 | `user` | optional | string | *Route* login account used for the gateway → route hop. Empty (or absent) defers the user to the SSH alias or local account. Must be a string. | e.g. `"alice"`, `""` | not set → loader falls back to `""` |
 | `container_user` | optional (conditionally mandatory — see note) | string | Container login account (see note above). Required to be valid and non-root when set; `root` is rejected. | e.g. `"ubuntu"`, `"test"` | not set → resolves to `$COMPUTEMCP_SSH_USER` else `"ubuntu"` |
-| `client_key` | optional (conditionally mandatory when `[bundle]` is present) | string | Path (local, to the gateway host) of the private key used to dial the **container**. A bundle derives the container's public authorized key from it, so a bundle without `client_key` is a load error. Route authentication does not use this key; it uses the `IdentityFile` entries of the `ssh_targets` alias. | e.g. `"~/.ssh/computemcp_ed25519"` | not set |
+| `client_key` | optional | string | Container private-key path on the gateway. A bundle requires this or `client_public_key`. Route authentication uses the SSH alias identities, never this key. | e.g. `"~/.ssh/computemcp_ed25519"` | not set |
+| `client_public_key` | optional | string | Public-key path selecting the container agent identity and supplying bundle `authorized_keys`. | e.g. `"~/.ssh/computemcp_ed25519.pub"` | not set |
+| `agent_path` | optional | string | Opt into agent authentication; route `IdentityAgent` overrides this socket. | `"SSH_AUTH_SOCK"`, socket path, or `"none"` | not set → legacy authentication |
 | `known_hosts` | optional | string | Path to a known-hosts file. Used when `host_key_sha256` is not set and `host_key_check = "on"`. | e.g. `"~/.ssh/computemcp_known_hosts"` | not set |
 | `host_key_sha256` | optional (conditionally mandatory when `host_key_check = "on"` and `known_hosts` is unset) | string | Exact SHA-256 host key fingerprint pinning the **container** host. Must start with `SHA256:` and be at least 12 characters long. | e.g. `"SHA256:aaa…"` (real fingerprint) | not set |
 | `route_host_key_sha256` | optional | string | Exact SHA-256 fingerprint pinning the **route/login** host, checked before any container dial. Same shape constraint as `host_key_sha256`. | e.g. `"SHA256:bbb…"` | not set |
@@ -246,9 +248,9 @@ infrastructure detail, not an operator hint.
 | `interactive_auth` | optional | bool | Whether the target requires interactive authentication (e.g. a second factor via `--2fa`). Targets with `interactive_auth` skip auto-connect, and a disconnected one refuses `exec`/session/file requests without dialing; connect it with `target-connect --2fa`. | `true` / `false` | `false` |
 | `auto_connect` | optional | bool | Connect the target at gateway start rather than lazily on first use. Interaction rule: targets with `interactive_auth` are never auto-connected. | `true` / `false` | `false` |
 | `provision_command` | optional (conditionally mandatory — requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route (login) host** over the authenticated route connection, after the tunnel is opened and before the container is dialed; its first `host:port` token on stdout becomes the forwarded endpoint. Not run through a shell; each element is `shlex`-quoted. Use it for a custom provisioner instead of `[bundle]`. | e.g. `["/home/USER/.config/computeMCP-gateway/myTargetHost-provision.sh"]` | `()` (no provisioner) |
-| `provision_timeout` | optional | number (seconds) | Timeout for `provision_command`. | `900.0` | `900.0` |
-| `close_command` | optional (conditionally mandatory — requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route host** over the live route connection when the target is stopped (explicit stop, gateway shutdown, or before a refresh). Advisory: a non-zero exit or timeout is logged and teardown proceeds. | e.g. `["scancel", "--signal=KILL"]` | `()` (no stop hook) |
-| `close_command_timeout` | optional | number (seconds) | Timeout for `close_command`. | `120.0` | `120.0` |
+| `provision_timeout` | optional | number (seconds) | Remote process-group deadline for `provision_command` (requires GNU `timeout` and Bash on the route host). | `900.0` | `900.0` |
+| `close_command` | optional (conditionally mandatory — requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route host** over the live route connection when the target is stopped (explicit stop, gateway shutdown, or before a refresh). A failure aborts refresh; explicit stop and shutdown log it and continue gateway-side teardown. | e.g. `["scancel", "--signal=KILL"]` | `()` (no stop hook) |
+| `close_command_timeout` | optional | number (seconds) | Remote process-group deadline for `close_command`; the SSH reply has an additional 5 s allowance. | `120.0` | `120.0` |
 | `connect_command` | optional (conditionally mandatory — requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route host** (through the base alias) when the tunnel probe fails. It is a recovery hook (e.g. start a stopped container) and never moves the endpoint. | e.g. `["docker", "start", "dev"]` | `()` (no recovery hook) |
 | `connect_command_timeout` | optional | number (seconds) | Timeout for `connect_command`. | `120.0` | `120.0` |
 | `connect_command_mode` | optional | string | When `connect_command` is run: `"on_failure"` (default) only when the initial tunnel probe fails; `"always"` before every connect attempt (the script must be a no-op when the container already runs). | `"on_failure"` / `"always"` | `"on_failure"` |
@@ -278,6 +280,42 @@ Transport validation (`__post_init__`):
 The `--transport` CLI flag of `computeMCP-gateway` forces the kind for **all**
 targets after load. When forcing `tunnel` into a target that has no
 `ssh_targets`, the target name becomes the single route entry.
+
+### SSH-agent authentication (opt-in)
+
+Omitting `agent_path` preserves existing authentication and key fallback behavior.
+Agent support uses the SSH-agent protocol, not a GCR-specific API. OpenSSH
+`ssh-agent`, GCR and compatible agents can supply keys, subject to their key
+support and unlock/confirmation policies. To check the current shell's agent:
+
+```bash
+ssh-add -l
+computeMCP-gateway
+```
+
+Add these fields to the target (replace `USER`; omit `client_key` for agent-only use):
+
+```toml
+agent_path = "SSH_AUTH_SOCK"  # or an absolute socket path
+client_public_key = "/home/USER/.ssh/computemcp_container.pub"
+```
+
+The public key selects the container identity and supplies bundle `authorized_keys`.
+In agent mode, each route hop uses its own `IdentityFile` and `IdentitiesOnly`;
+its `IdentityAgent` overrides the target socket. `"none"` disables agent use.
+The gateway never forwards the agent in this mode. Services need the socket
+in their own environment or an explicit path; see
+[SSH agents under systemd](operations.md#ssh-agents-under-systemd).
+
+If the route key has its own passphrase and the site also asks for a second
+factor, load the key into the agent and set `agent_path`. In agent mode the
+`--2fa` value answers the interactive challenge; it is not used as the key
+passphrase. computeMCP prompts for one secret only, so a key that is not
+available in the agent cannot combine its passphrase with a separate 2FA token
+in one request.
+
+In setup, enter `-` at **Private key path**, then supply the public key and socket.
+Connection errors prompt a generic connectivity check; no VPN management is added.
 
 ## 9. `[targets.<name>.node]`
 
@@ -456,7 +494,7 @@ alone (no node/allocation/slurm) still makes `_env_configured` true so the
 Names the helper bundle the gateway deploys to provision the container.
 Requires `transport = "tunnel"` (also `provision-env`). A bundle without
 `deploy-dir` and without `container.storage-root` is a load error; a bundle
-without `client_key` is a load error.
+without `client_key` or `client_public_key` is a load error.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
@@ -466,7 +504,7 @@ without `client_key` is a load error.
 | `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote **before** the container runtime is used. Non-empty; no NUL or carriage return. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
 
 Unknown keys under `[targets.<name>.bundle]` are a load error. When the bundle
-is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (derived from `client_key`) and
+is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (from `client_public_key` or `client_key`) and
 `COMPUTEMCP_PROVISION_ENV` (joined `provision-env` lines) are entered into the
 provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provisioner-contract).
 
@@ -657,7 +695,7 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` — the resolved container dial account. Emitted **only** when a container or bundle block is present. |
-| `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key derived from `client_key`. Emitted **only** when a bundle block is present **and** the derived public key is non-empty. |
+| `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key from `client_public_key` or derived from `client_key`. Emitted **only** when a bundle block is present **and** the public key is non-empty. |
 | `COMPUTEMCP_PROVISION_ENV` | `bundle.provision_env` lines joined by newline. Emitted **only** when a bundle block is present. An empty tuple yields `""`. |
 
 Out of the gateway → provisioner contract (managed by the bundle, not the

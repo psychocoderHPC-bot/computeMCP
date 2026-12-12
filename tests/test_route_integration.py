@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """In-process asyncssh integration tests for the route-first tunnel.
@@ -18,6 +19,7 @@ import asyncio
 import contextlib
 import dataclasses
 import os
+import shlex
 
 import pytest
 
@@ -695,7 +697,6 @@ async def test_proxyjump_nonfinal_hop_dialed_without_route_pin(
 ):
     """The jump hop gets no route pin; the final route hop does."""
     dialed = []
-    final_calls = []
 
     async def fake_resolve(alias, ssh, _seen=None):
         if alias == "route":
@@ -727,10 +728,7 @@ async def test_proxyjump_nonfinal_hop_dialed_without_route_pin(
 
     async def fake_dial_route(**kwargs):
         dialed.append(kwargs.get("host_key_sha256"))
-        return _FakeRouteConn()
-
-    async def fake_connect(host, **kwargs):
-        final_calls.append(kwargs)
+        assert (kwargs["tunnel"] is None) == (len(dialed) == 1)
         return _FakeRouteConn()
 
     async def fake_probe(host, port, timeout=8.0):
@@ -738,7 +736,6 @@ async def test_proxyjump_nonfinal_hop_dialed_without_route_pin(
 
     monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
     monkeypatch.setattr("compute_mcp.tunnel.dial_route", fake_dial_route)
-    monkeypatch.setattr("compute_mcp.tunnel.asyncssh.connect", fake_connect)
     monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
 
     pin = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
@@ -756,13 +753,7 @@ async def test_proxyjump_nonfinal_hop_dialed_without_route_pin(
         mgr.open_for_route(target, "route", local_port), CONNECT_TIMEOUT
     )
     try:
-        # The non-final (jump) hop through dial_route must have no pin.
-        assert dialed == [None]
-        # The final hop goes through asyncssh.connect with a pin-bearing client.
-        assert len(final_calls) == 1
-        client_factory = final_calls[0]["client_factory"]
-        client = client_factory()
-        assert client._pin is not None
+        assert dialed == [None, pin]
     finally:
         await tunnel.stop()
         mgr.release(tunnel)
@@ -802,11 +793,8 @@ async def test_proxyjump_factor_is_used_only_on_the_final_hop(monkeypatch):
         }
 
     async def fake_dial_route(**kwargs):
-        jump_calls.append(kwargs)
-        return _FakeRouteConn()
-
-    async def fake_connect(host, **kwargs):
-        final_calls.append(kwargs)
+        calls = jump_calls if kwargs["tunnel"] is None else final_calls
+        calls.append(kwargs)
         return _FakeRouteConn()
 
     async def fake_probe(host, port, timeout=8.0):
@@ -814,7 +802,6 @@ async def test_proxyjump_factor_is_used_only_on_the_final_hop(monkeypatch):
 
     monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
     monkeypatch.setattr("compute_mcp.tunnel.dial_route", fake_dial_route)
-    monkeypatch.setattr("compute_mcp.tunnel.asyncssh.connect", fake_connect)
     monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
 
     target = TargetConfig(
@@ -837,8 +824,9 @@ async def test_proxyjump_factor_is_used_only_on_the_final_hop(monkeypatch):
         assert jump_calls[0]["prompter"] is None
         assert jump_calls[0]["passphrase"] is None
         assert final_calls[0]["passphrase"] == "SECRET"
-        client = final_calls[0]["client_factory"]()
-        assert client._prompter is not None
+        assert final_calls[0]["prompter"] is not None
+        assert await final_calls[0]["prompter"]("OTP:", False) == "SECRET"
+        assert await final_calls[0]["prompter"]("OTP:", False) is None
     finally:
         await tunnel.stop()
         mgr.release(tunnel)
@@ -971,7 +959,9 @@ async def test_live_refresh_reuses_login_connection_and_one_channel(
         assert login.state["close_count"] == 1
         assert login.state["provision_count"] == 2
         assert login.state["max_channels"] == 1
-        assert login.state["commands"] == ["provision", "close", "provision"]
+        assert [shlex.split(command)[-1] for command in login.state["commands"]] == [
+            "provision", "close", "provision",
+        ]
         assert runtime.provisioned_endpoint == f"127.0.0.1:{ports[1]}"
         # The same outer login connection is retained, not a new login.
         assert runtime.tunnel.connection is old_conn
@@ -1059,13 +1049,13 @@ async def test_refresh_route_loss_mid_refresh_reports_stage_without_retry(
         )
         login.state["drop_on_close"] = True
         with pytest.raises(
-            TunnelError, match="refresh provision stage failed"
+            TunnelError, match="refresh close stage failed"
         ):
             await asyncio.wait_for(
                 gw.refresh_target("hal", factor=None), 30
             )
         assert runtime.state == "failed"
-        assert "provision" in (runtime.last_error or "")
+        assert "close" in (runtime.last_error or "")
         assert runtime.tunnel is None
         assert runtime.awaiting_factor is True
         # No OTP replay or second allocation: one login and one provision.
@@ -1173,7 +1163,7 @@ async def test_dial_started_during_refresh_teardown_does_not_use_old_forward(
             gw.refresh_target("hal", factor=None)
         )
         for _ in range(500):
-            if "close" in login.state["commands"]:
+            if any(shlex.split(command)[-1] == "close" for command in login.state["commands"]):
                 break
             await asyncio.sleep(0.01)
         else:

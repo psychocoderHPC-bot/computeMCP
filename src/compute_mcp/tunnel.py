@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Route-first SSH tunneling for the gateway.
@@ -40,8 +41,6 @@ from .config import SSHConfig, TargetConfig, TransportConfig
 from .ssh_backend import (
     SSHError,
     FactorPrompter,
-    InteractiveSSHClient,
-    _empty_known_hosts,
     dial_route,
     make_factor_prompter,
     with_channel_open_retry,
@@ -56,6 +55,50 @@ class TunnelError(RuntimeError):
 
 class ForwardError(TunnelError):
     """The retained route could not install or probe the new forward."""
+
+
+# Let the remote deadline fire before the SSH-side safety deadline.
+_REMOTE_REPLY_GRACE = 5
+
+
+async def _run_bounded_command(
+    connection: asyncssh.SSHClientConnection,
+    command: str,
+    timeout: float,
+) -> asyncssh.SSHCompletedProcess[bytes]:
+    """Bound the remote process group, not just the SSH client's wait.
+
+    GNU timeout kills the helper group at its deadline even if SSH disconnects.
+    Detached runtime monitors and scheduler allocations are not in this group.
+    """
+    wrapped = shlex.join(
+        [
+            "exec",
+            "timeout",
+            "--signal=KILL",
+            f"{timeout:g}s",
+            "bash",
+            "-c",
+            command,
+        ]
+    )
+    try:
+        result = await connection.run(
+            wrapped,
+            check=False,
+            encoding=None,
+            timeout=timeout + _REMOTE_REPLY_GRACE,
+        )
+    except TimeoutError as exc:
+        raise TunnelError(
+            f"remote command exceeded {timeout:g}s; cleanup could not be confirmed"
+        ) from exc
+    signal_name = (getattr(result, "exit_signal", None) or (None,))[0]
+    if result.exit_status in (124, 137) or signal_name == "KILL":
+        raise TunnelError(
+            f"remote command timed out or was killed (timeout limit: {timeout:g}s)"
+        )
+    return result
 
 
 # Mirrors ``gateway._parse_provision_endpoint``.  Duplicated here (rather than
@@ -198,6 +241,8 @@ async def _resolve_route(
     identityfiles: list[str] = []
     proxyjump = ""
     proxycommand = ""
+    agent_path = None
+    identities_only = False
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -219,6 +264,10 @@ async def _resolve_route(
             proxyjump = value
         elif key == "proxycommand":
             proxycommand = value
+        elif key == "identityagent":
+            agent_path = _unquote(value)
+        elif key == "identitiesonly":
+            identities_only = value == "yes"
 
     if proxycommand:
         raise TunnelError(
@@ -248,6 +297,8 @@ async def _resolve_route(
         "port": port if port is not None else 22,
         "identityfiles": tuple(identityfiles),
         "jumps": tuple(jumps),
+        "agent_path": agent_path,
+        "identities_only": identities_only,
     }
 
 
@@ -290,23 +341,19 @@ async def _apply_configured_proxy_jump(
     return merged
 
 
-def _route_client_keys(info: dict) -> list[str]:
-    """Build the route key list from the resolved ssh-config identities.
+def _route_client_keys(target: TargetConfig, info: dict) -> list[str]:
+    """Select route identities, never the container's separate credential.
 
-    Every hop's ``IdentityFile`` entries are collected (jump hosts first).  The
-    local ``ssh -G`` reports the OpenSSH default identity filenames whether or
-    not they exist; OpenSSH ignores missing ones, asyncssh raises on them, so
-    skip non-existent inherited identities.
-
-    ``target.client_key`` is deliberately NOT part of this list: it is the
-    gateway -> container key and must not be offered to the login node.  Doing
-    so adds a rejected publickey attempt to every route login, which counts as
-    a failed authentication on some sites, and merges the two credential
-    scopes.  A bad container key still fails loudly on the container dial.
+    Legacy mode pools existing IdentityFiles across the route. Agent mode
+    selects only this hop's identities and accepts public-only selectors.
+    Missing OpenSSH default identity filenames are ignored in either mode.
     """
     keys: list[str] = []
-    for hop in _iter_hops(info):
+    agent_mode = target.agent_path is not None
+    for hop in (info,) if agent_mode else _iter_hops(info):
         for path in hop.get("identityfiles", ()):
+            if agent_mode and not os.path.isfile(path):
+                path += ".pub"
             if os.path.isfile(path) and path not in keys:
                 keys.append(path)
     return keys
@@ -333,6 +380,7 @@ async def _dial_hop(
     fallback_user: str,
     passphrase: str | None = None,
     connect_timeout: float | None = None,
+    agent_path: str | None = None,
 ) -> asyncssh.SSHClientConnection:
     """Dial one route hop, optionally through an already-open jump connection.
 
@@ -348,55 +396,24 @@ async def _dial_hop(
     # asyncssh's "unset" sentinel is (), not None: passing None crashes in
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
-    keys = list(client_keys) if client_keys else None
-    if tunnel is None:
-        # First hop: use the dedicated route primitive (pin + prompter aware).
-        return await dial_route(
-            name=name,
-            host=host,
-            port=port,
-            username=username,
-            client_keys=keys,
-            passphrase=passphrase,
-            prompter=prompter,
-            host_key_sha256=pin,
-            known_hosts=None,
-            host_key_algorithms=(),
-            host_key_check="on",
-            connect_timeout=ssh_timeout,
-            keepalive_interval=ssh.server_alive_interval,
-            keepalive_count_max=ssh.server_alive_count_max,
-        )
-
-    # Subsequent hop: asyncssh forwards the TCP connection over ``tunnel``.
-    # ``dial_route`` does not expose asyncssh's ``tunnel=`` keyword, so mirror
-    # its client factory / host-key contract here (same pin, prompter, keys).
-    # When a pin is set, pass an empty trusted-key set so asyncssh still drives
-    # the client hook (which validates the pin) instead of silently disabling
-    # validation.  Without a pin, defer to asyncssh's ~/.ssh/known_hosts.
-    known_hosts = _empty_known_hosts if pin else None
-    client_factory = lambda: InteractiveSSHClient(  # noqa: E731
-        pin, prompter, accept_any=False
+    return await dial_route(
+        name=name,
+        host=host,
+        port=port,
+        username=username,
+        client_keys=client_keys,
+        agent_path=(info.get("agent_path") or agent_path) if agent_path is not None else None,
+        identities_only=info.get("identities_only", False),
+        passphrase=passphrase,
+        prompter=prompter,
+        host_key_sha256=pin,
+        known_hosts=None,
+        host_key_algorithms=(),
+        tunnel=tunnel,
+        connect_timeout=ssh_timeout,
+        keepalive_interval=ssh.server_alive_interval,
+        keepalive_count_max=ssh.server_alive_count_max,
     )
-    try:
-        return await asyncssh.connect(
-            host,
-            port=port,
-            username=username,
-            client_keys=keys,
-            passphrase=passphrase,
-            known_hosts=known_hosts,
-            client_factory=client_factory,
-            server_host_key_algs=(),
-            tunnel=tunnel,
-            connect_timeout=ssh_timeout,
-            keepalive_interval=ssh.server_alive_interval,
-            keepalive_count_max=ssh.server_alive_count_max,
-        )
-    except (asyncssh.Error, OSError) as exc:
-        raise SSHError(
-            f"SSH route connection to {name!r} failed: {exc}"
-        ) from exc
 
 
 def _probe_once(host: str, port: int) -> bool:
@@ -702,7 +719,6 @@ class TunnelManager:
                 route, route_info, proxy_jump, self.ssh
             )
 
-        client_keys = _route_client_keys(route_info)
         pin = target.route_host_key_sha256 or None
 
         opened: list[asyncssh.SSHClientConnection] = []
@@ -713,7 +729,10 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=client_keys,
+                    client_keys=_route_client_keys(
+                        target, hop if target.agent_path is not None else route_info,
+                    ),
+                    agent_path=target.agent_path,
                     prompter=None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -764,7 +783,9 @@ class TunnelManager:
         if transport.kind == "direct":
             if not await probe(transport.remote_host, transport.remote_port):
                 raise TunnelError(
-                    f"direct endpoint {transport.remote_host}:{transport.remote_port} unreachable"
+                    f"Cannot reach target {target.name!r} at "
+                    f"{transport.remote_host}:{transport.remote_port}. "
+                    "Check network connectivity and the configured address/port, then retry."
                 )
             return RouteTunnel(
                 target=target, route=None, local_port=transport.remote_port
@@ -777,7 +798,6 @@ class TunnelManager:
                 route, route_info, proxy_jump, self.ssh
             )
 
-        client_keys = _route_client_keys(route_info)
         if prompter is None and factor is not None:
             prompter = make_factor_prompter(factor)
         pin = target.route_host_key_sha256 or None
@@ -794,7 +814,10 @@ class TunnelManager:
                 tunnel_conn = await _dial_hop(
                     hop,
                     tunnel=conn,
-                    client_keys=client_keys,
+                    client_keys=_route_client_keys(
+                        target, hop if target.agent_path is not None else route_info,
+                    ),
+                    agent_path=target.agent_path,
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -916,14 +939,11 @@ class TunnelManager:
         )
         try:
             result = await with_channel_open_retry(
-                lambda: connection.run(
-                    command,
-                    check=False,
-                    timeout=target.provision_timeout,
-                    encoding=None,
+                lambda: _run_bounded_command(
+                    connection, command, target.provision_timeout
                 )
             )
-        except (asyncssh.Error, OSError, asyncio.TimeoutError) as exc:
+        except (asyncssh.Error, OSError, TunnelError) as exc:
             raise TunnelError(
                 f"target {target.name!r} provisioning on route {route!r} "
                 f"failed: {exc}"
@@ -993,7 +1013,7 @@ class TunnelManager:
         await tunnel.wait_forward_idle()
         return tunnel
 
-    async def _run_advisory_command(
+    async def _run_route_command(
         self,
         label: str,
         argv: tuple[str, ...],
@@ -1002,22 +1022,28 @@ class TunnelManager:
         route: str,
         connection: asyncssh.SSHClientConnection | None,
         provision_env: dict[str, str] | None = None,
+        *,
+        required: bool = False,
     ) -> None:
-        """Run a trusted advisory command on the remote route host.
+        """Run a trusted stop or recovery command on the remote route host.
 
         The command runs on the REMOTE side of the live route connection (the
         machine that hosts the development container) so the gateway can
-        forward stdout/stderr.  Exit status and output are logged but never
-        fatal: the caller decides what to do next.
+        forward stdout/stderr. Required stop hooks raise on failure; recovery
+        hooks only log it.
 
         ``provision_env`` mirrors the provision path: for a bundle target the
         derived ``stop`` argv needs the same ``COMPUTEMCP_*`` environment, so it
         is rendered as shell-quoted exports and prefixed to the command.
 
         Callers must pass the live ``connection`` (the route connection stored
-        on the tunnel).  When it is missing the call is a logged no-op.
+        on the tunnel). Missing connections fail required hooks.
         """
+        if not argv:
+            return
         if connection is None:
+            if required:
+                raise TunnelError(f"target {target.name}: {label} has no live route connection")
             log.warning(
                 "target %s: %s requested without a live route connection",
                 target.name, label,
@@ -1032,14 +1058,15 @@ class TunnelManager:
         )
         try:
             result = await with_channel_open_retry(
-                lambda: connection.run(
-                    command,
-                    check=False,
-                    timeout=timeout,
-                    encoding=None,
+                lambda: _run_bounded_command(connection, command, timeout)
+                if required
+                else connection.run(
+                    command, check=False, timeout=timeout, encoding=None,
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - advisory, never fatal
+        except Exception as exc:  # noqa: BLE001 - contextualize required hooks
+            if required:
+                raise TunnelError(f"target {target.name}: {label} failed: {exc}") from exc
             log.warning(
                 "target %s: %s failed: %s", target.name, label, exc
             )
@@ -1053,6 +1080,10 @@ class TunnelManager:
             )
         if result.exit_status != 0:
             detail = stderr.decode(errors="replace").strip() or "no stderr"
+            if required:
+                raise TunnelError(
+                    f"target {target.name}: {label} exited {result.exit_status}: {detail}"
+                )
             log.warning(
                 "target %s: %s exited %s: %s",
                 target.name, label, result.exit_status, detail,
@@ -1082,7 +1113,7 @@ class TunnelManager:
         ``connection`` (the route connection stored on the tunnel).  When it is
         missing the call is a logged no-op.
         """
-        await self._run_advisory_command(
+        await self._run_route_command(
             "connect_command",
             target.connect_command,
             target.connect_command_timeout,
@@ -1103,9 +1134,8 @@ class TunnelManager:
 
         The command runs on the REMOTE side of the live route connection to
         release the target (e.g. ``scancel`` the Slurm job) before the tunnel is
-        torn down.  Exit status and output are advisory: a non-zero exit or
-        timeout is logged and teardown still proceeds.  When there is no live
-        ``connection`` the call is a logged no-op.
+        torn down. Failures raise TunnelError: refresh must not provision a new
+        allocation if the old one could not be released.
 
         ``provision_env`` carries the ``COMPUTEMCP_*`` contract for a derived
         bundle ``stop``; without it the helper would exit because an empty
@@ -1113,22 +1143,11 @@ class TunnelManager:
         """
         argv = target.close_command
         if not argv and target.bundle is not None and connection is not None:
-            # Resolve $HOME for the derived bundle stop; a failure here is
-            # advisory (teardown still proceeds).
-            try:
-                resolved = await bundle_module.resolve_remote_dir(
-                    connection, bundle_module.resolve_deploy_dir(target)
-                )
-                argv = bundle_module.provision_argv(
-                    target, "stop", deploy_dir=resolved
-                )
-            except Exception as exc:  # noqa: BLE001 - advisory, never fatal
-                log.warning(
-                    "target %s: could not resolve bundle stop path: %s",
-                    target.name, exc,
-                )
-                argv = bundle_module.provision_argv(target, "stop")
-        await self._run_advisory_command(
+            resolved = await bundle_module.resolve_remote_dir(
+                connection, bundle_module.resolve_deploy_dir(target)
+            )
+            argv = bundle_module.provision_argv(target, "stop", deploy_dir=resolved)
+        await self._run_route_command(
             "close_command",
             argv,
             target.close_command_timeout,
@@ -1136,6 +1155,7 @@ class TunnelManager:
             route,
             connection,
             provision_env,
+            required=True,
         )
 
     async def connect(

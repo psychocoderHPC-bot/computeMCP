@@ -34,12 +34,13 @@ Before changing anything, read the state:
 | Fresh bundle deploy fails with `bundle deploy ... failed: open failed`, or `No such file` during the upload | Two route-side conditions. `No such file` comes from SFTP directory creation; `open failed` is the login sshd refusing a session channel while the SFTP channel is still open. A login node can cap session channels per connection (`MaxSessions 1`, as on Frontier) | Use a build with the awaited SFTP close and the channel retry, then `target-connect --2fa`. The gateway creates the deploy directory over the exec channel first. Workaround: create the directory by hand, copy the bundle with `tar` over ssh, and pin it with `auto-deploy = false` |
 | Repeated `target-connect --2fa` failures, then the account is locked ("banned") | A one-time code was replayed or reused: an expired code, or the same code on a second attempt. Older builds answered up to three prompts with the same secret, so one bad attempt could count as several failed logins | Generate the code immediately before the request, enter it at the hidden
 `--2fa` prompt, and use it once. Current builds submit the factor at most once and abort on a re-prompt. Wait for the lock to clear or ask site support, then verify the token with a plain `ssh` login before retrying through the gateway |
+| Route login needs a key passphrase and a separate second factor | computeMCP uses one per-request secret; the legacy path treats `--2fa` as the key passphrase or the interactive factor, not both | Load the route key into an SSH agent, set `agent_path` on the target, and enter only the second factor at the `--2fa` prompt. A key outside the agent cannot combine its own passphrase with a separate 2FA token |
 | `pip install`, `apt`, or `git clone` on a compute node hangs or times out | Compute nodes commonly have no outbound internet even when DNS resolves. `curl https://pypi.org` times out from the target container | If the target has egress, install directly. Otherwise download on the login node or in the Terok container, upload with `computeMCP_file_upload`/`computeMCP_file_upload_tree`, and install with `python3 -m pip install --no-index --find-links DIR --target DIR2`. See the `computeMCP` skill section "Offline installs" |
 | `connected` + `502`, or the dial cannot reach the container at all | Stale endpoint: on a Slurm target the allocation was recycled or lost a node; on Docker a daemon restart re-published the container on a new ephemeral host port | `computeMCP-gatewayctl target-refresh <t>` re-runs provisioning, follows the new node/port, and refreshes the recorded endpoint (the helper queries the live published port instead of trusting its cached mapping). On a recreate, also update `host_key_sha256` (see "Host key not trusted" below) |
 | Target fails to connect: `no host-key verification` / `Host key is not trusted` | Missing pin or stale pin: the container was recreated (new sshd host keys), or `host_key_sha256` is still a placeholder | Read the new fingerprint from the container and set `host_key_sha256` (+ `host_key_algorithms`), then `target-refresh <t>` |
 | Target fails to connect: `Host key is not trusted for host` | Route or container key pin mismatch after recreate, or the alias now reaches a different sshd | Same as above; verify with `ssh-keygen -lf` on the key the gateway dials. Remember the pin covers the container sshd at the forwarded endpoint, not the login node |
 | Route connects, but the container never starts ("container not built") | Missing `[targets.X.bundle]` block (and no manual `provision_command`): the gateway connected the route but is not told to build the container | Add the `[targets.X.bundle]` block (with `container.storage-root` or `bundle.deploy-dir`), `reload`, then `target-connect <t>`; see [provisioning.md](provisioning.md) |
-| Bundle target fails to deploy: `bundle requires 'client_key'` / `bundle needs 'deploy-dir' or a container 'storage-root'` | Bundle validation is strict: it needs `client_key` (source of the container's authorized key) and a specific deploy location | Set `client_key` and either `bundle.deploy-dir` or `container.storage-root`; the deploy location must be visible to login and compute nodes |
+| Bundle target fails to deploy: missing client key / missing deploy directory | Requires `client_public_key` or `client_key`, and a deployment location | Set the key path and either `bundle.deploy-dir` or `container.storage-root`; login and compute nodes must see that location |
 | "Route works but nothing listens" (the provisioned endpoint never answers) | The container is not running (a stopped container keeps its files but has no listener), or the published/fetched port no longer matches the state the helper recorded after a start | Check on the remote: `docker ps -a` / `apptainer instance list`. To bring the container back automatically, set `connect_command` (a trusted remote script such as the shipped `scripts/ensure-container.sh`, or the bundle's own start path); otherwise start it by hand and run `target-refresh <t>` |
 | `multi-node not yet supported` | `--set nodes=N` with `N > 1`: the gateway computes the plan, but the shipped helper rejects multi-node today | Use `nodes = 1` until multi-node support lands; the plan itself is computed and previewed correctly, the limitation is in the helper |
 | Handshake cannot reach the gateway (connection refused/timeout from inside a Terok task) | Terok Shield is default-deny: the task cannot open the gateway endpoint until the project allows it | Add the reserved `localhost:<port>` host-service grant to the project's `project.yml` `shield.allow` (e.g. `localhost:2222`) and create a new task; a `host.containers.internal` allow alone does not open the port. See operations.md, "Terok Shield allow/override" |
@@ -89,3 +90,46 @@ Run the script by hand first for any manual `provision_command` or
 target's `last_error`. The full `provision_command` reference script (job
 reuse, wait for the node, login-node forward, `ENDPOINT` output) and the
 `connect_command` guidance live in [provisioning.md](provisioning.md), not here.
+
+## Provisioning is busy or a refresh fails
+
+The bundle waits at most **10 seconds** for its provisioning lock, independently
+of the allocation timeout. A busy error includes the lock path. Let an active
+operation finish before retrying; do not delete the lock file.
+
+Provision and stop commands require **GNU `timeout` and Bash on the route host**.
+At the configured deadline the remote helper process group is killed, including
+waiting children. Detached container monitors and scheduler allocations are not
+killed by this cleanup. The gateway allows another five seconds for the SSH
+reply; a missing reply means cleanup could not be confirmed. Partial build or
+allocation state may remain: inspect it before retrying. A failed stop aborts
+refresh rather than provisioning another allocation. Explicit stop and gateway
+shutdown still perform best-effort gateway-side teardown and log stop failures.
+
+If an interactive-authentication route is lost, refresh cannot confirm cleanup,
+even with a new second factor. Inspect and stop the old remote allocation manually
+before reconnecting; connecting may otherwise provision another allocation.
+
+For a stuck Docker/Podman target (including locks inherited by older versions):
+
+1. Stop the gateway to prevent further attempts.
+2. On the **route host**, as the provisioning user, inspect the reported lock:
+   ```bash
+   target=my-dev-target                     # your target name
+   lock="$HOME/computemcp/$target/state/provision.lock"  # adjust storage root
+   sudo fuser -v "$lock"
+   ps -u "$USER" -o pid,ppid,stat,args
+   ```
+3. If helpers are abandoned, send `kill -TERM` only to their freshly verified
+   Bash/flock PIDs. `fuser` lists open descriptors, not necessarily lock owners;
+   do not kill every listed process or kill `conmon` directly.
+4. If an old container monitor still holds the lock, stop that container normally
+   (this interrupts its workloads, but does not remove its storage):
+   ```bash
+   podman stop --time 10 "computemcp-$(id -u)-$target"  # docker for Docker targets
+   sudo fuser -v "$lock"                            # should now be empty
+   ```
+5. Install the current gateway, restart it, then run
+   `computeMCP-gatewayctl target-connect "$target"`. The updated bundle deploys
+   automatically. For Slurm, inspect the tracked allocation with the scheduler
+   instead of using the container-stop command above.

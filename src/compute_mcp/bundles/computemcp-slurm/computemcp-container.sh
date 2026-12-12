@@ -17,6 +17,10 @@
 set -euo pipefail
 umask 077
 
+# The calling job/provisioner retains its locks. Runtime monitors such as
+# conmon outlive this helper and must not inherit job (8) or provision (9) locks.
+exec 8>&- 9>&-
+
 ACTION="${1:-start}"
 
 case "$ACTION" in
@@ -616,8 +620,11 @@ apptainer_start() {
 }
 
 apptainer_stop() {
-    if command -v apptainer >/dev/null; then
-        apptainer instance stop "$NAME" || true
+    # Absence is harmless; failure to list or stop must preserve endpoint state.
+    local INSTANCES
+    INSTANCES="$(apptainer instance list)"
+    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
+        apptainer instance stop "$NAME"
     fi
     rm -f "$STATE/container.endpoint"
 }

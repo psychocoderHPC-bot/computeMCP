@@ -51,7 +51,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
-PrivateTmp=true
+PrivateTmp=false
 ```
 
 - `ExecStart` invokes the pipx shim directly, so the service needs no shell
@@ -60,8 +60,114 @@ PrivateTmp=true
 - `ExecReload` sends `SIGHUP`; the daemon re-parses the configuration and token
   file without dropping live tunnels. A malformed file is logged and the
   previous configuration is kept.
-- `NoNewPrivileges` and `PrivateTmp` keep the service from running as root and
-  from seeing other users' `/tmp`.
+- `NoNewPrivileges` prevents privilege gains through execution; it does not
+  replace running the service as a non-root user.
+- `PrivateTmp=false` preserves host file ownership as seen by SSH. In a user
+  service, enabling it implicitly enables a user namespace which can make
+  root-owned SSH configuration files appear owned by an unmapped UID.
+  `ssh -G` then rejects them with `Bad owner or permissions`. This choice
+  forgoes private `/tmp` and `/var/tmp` directories and their cleanup on stop;
+  normal filesystem permissions still apply. See
+  [systemd's namespace behavior](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#PrivateTmp=).
+
+For an already installed unit, use
+`systemctl --user edit compute-mcp-gateway.service` and add:
+
+```ini
+[Service]
+PrivateTmp=false
+```
+
+Then run `systemctl --user daemon-reload` and
+`systemctl --user restart compute-mcp-gateway.service` (interrupts connections).
+A gateway configuration reload does not apply unit changes. Do not change the
+ownership or permissions of system SSH configuration files to work around this.
+
+### SSH agents under systemd
+
+The shipped user service is agent-neutral: it neither starts an SSH agent nor
+requires GCR. Enable agent authentication explicitly in the target configuration
+(`agent_path = "SSH_AUTH_SOCK"` or an explicit socket path). Existing targets
+without `agent_path` keep their previous behavior.
+
+User services inherit the **user manager's** environment, not the shell that
+runs `systemctl`. They do not source `.bashrc` or `.profile`; `PassEnvironment=`
+is unnecessary for a user service. Check whether the desktop already supplies:
+
+```bash
+systemctl --user show-environment | grep '^SSH_AUTH_SOCK='
+```
+
+Choose one socket configuration pattern:
+
+- **Inherited:** if the manager already has the correct socket, no override is
+  needed. For a one-session setup, run `systemctl --user import-environment
+  SSH_AUTH_SOCK` from a shell with a working agent, then restart the gateway.
+  This is not persistent configuration; import only this variable, not the
+  whole shell environment. An explicit service override takes precedence.
+- **Service-specific:** use `systemctl --user edit compute-mcp-gateway.service`
+  to set `Environment=SSH_AUTH_SOCK=...` in `[Service]`. Prefer a stable socket
+  path. Alternatively, set an explicit `agent_path` in the target configuration.
+- **User-wide:** define `SSH_AUTH_SOCK` in
+  `~/.config/environment.d/60-ssh-agent.conf` if all user services should use
+  that agent. Unlike `Environment=` in a unit, this file supports variable
+  expansion, e.g. `SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/gcr/ssh`. Run
+  `systemctl --user daemon-reload` and restart affected services after changes.
+
+#### Example: GCR
+
+For an installation providing `gcr-ssh-agent.socket`, use this optional
+service drop-in (other agents need their own socket paths/unit names):
+
+```ini
+[Unit]
+Wants=gcr-ssh-agent.socket
+After=gcr-ssh-agent.socket
+
+[Service]
+Environment=SSH_AUTH_SOCK=%t/gcr/ssh
+```
+
+`%t` is the user's runtime directory. Apply and start the installed unit:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now compute-mcp-gateway.service
+# If it was already running, apply the new environment:
+systemctl --user restart compute-mcp-gateway.service
+journalctl --user -u compute-mcp-gateway.service -n 50 --no-pager
+```
+
+Stop a manually running gateway first to avoid a port conflict. Use
+`computeMCP-gatewayctl` for approvals when the service runs headless.
+
+Socket availability is not key readiness: a locked keyring, hardware token or
+confirmation-required key may need operator interaction. Starting the gateway
+before login (for example with user lingering) does not unlock those keys.
+Do not launch an agent inside the gateway, scan for arbitrary sockets, or load
+private keys automatically as a workaround.
+
+#### Agent diagnostics
+
+| Error | Check |
+| --- | --- |
+| Resolves to no socket | Set the gateway's environment or an explicit `agent_path`. |
+| Socket does not exist | Check the path and start the intended agent/socket unit. |
+| No agent is listening | The socket may be stale; check the agent service. |
+| Cannot access the socket | Run as the intended user; inspect permissions, not world-writable fixes. |
+| Agent did not respond | Check agent responsiveness; this is not a target network timeout. |
+| No identities | Load/unlock the required key in that agent. |
+| No matching identity | Check `IdentityFile`/`IdentitiesOnly` or `client_public_key` against loaded keys. |
+
+Inspect the **same socket the gateway uses** with
+`SSH_AUTH_SOCK=/path/to/agent.sock ssh-add -l`. Route `IdentityAgent` settings can
+override the target socket. A listed key can still refuse signing or be rejected
+by the server; these diagnostics do not claim every authentication failure is an
+empty agent. Agent forwarding remains disabled in opt-in agent mode.
+
+References: [systemd service environments](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment),
+[environment.d](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html),
+[manager environment commands](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#Environment%20Commands).
 
 ### Reloading
 
@@ -189,6 +295,13 @@ login without a factor fails closed (state unchanged), and a disconnected
 interactive target also refuses `exec`, session and file requests without
 dialing. When `interactive_auth` is false and `--2fa` is given, the gateway
 warns, ignores the factor, and proceeds with a key-based connect.
+
+If the login key is passphrase-protected, load it into an SSH agent and set
+`agent_path` on the target. The hidden `--2fa` prompt is then only the second
+factor; the agent supplies the key signature and computeMCP does not ask for the
+key passphrase. Do not enter the key passphrase at the `--2fa` prompt. A key that
+is neither in the agent nor usable without its passphrase cannot be combined
+with a separate second factor in one request.
 
 ### Allocation overrides (`--set`) and previews (`--dry-run`)
 
