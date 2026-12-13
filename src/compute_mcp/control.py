@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 """Operator CLI for a running computeMCP gateway.
@@ -489,8 +490,8 @@ def _emit_status(args, body: dict) -> None:
         print(json.dumps(body, indent=2))
         return
     print(
-        f"{'TARGET':<18}{'STATE':<14}{'ROUTE':<14}{'LOCAL':<8}"
-        f"{'SHARING':<11}{'NODE_INFO':<42}{'AGENT':<30}CLIENTS"
+        f"{'TARGET':<17} {'STATE':<13} {'ROUTE':<13} {'LOCAL':<7} "
+        f"{'SHARING':<10} {'NODE_INFO':<41} {'AGENT':<29} CLIENTS"
     )
     for t in body["targets"]:
         node_info = ", ".join(t.get("node_info") or []) or "-"
@@ -503,9 +504,9 @@ def _emit_status(args, body: dict) -> None:
         if len(agent) > 28:
             agent = agent[:27] + "\u2026"
         print(
-            f"{t['name']:<18}{t['state']:<14}{t.get('active_route') or '-':<14}"
-            f"{t.get('local_port') or '-':<8}{t.get('sharing', 'unknown'):<11}"
-            f"{node_info:<42}{agent or '-':<30}{t.get('clients', 0)}"
+            f"{t['name']:<17} {t['state']:<13} {t.get('active_route') or '-':<13} "
+            f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
+            f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
         )
 
 

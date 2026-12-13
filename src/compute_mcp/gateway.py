@@ -2391,8 +2391,8 @@ class Gateway:
 
     def _print_status_table(self) -> None:
         print(
-            f"{'TARGET':<16}{'STATE':<14}{'ROUTE':<14}{'LOCAL':<8}"
-            f"{'SHARING':<11}{'NODE_INFO':<42}{'AGENT':<30}{'CLIENTS':<8}UPTIME"
+            f"{'TARGET':<15} {'STATE':<13} {'ROUTE':<13} {'LOCAL':<7} "
+            f"{'SHARING':<10} {'NODE_INFO':<41} {'AGENT':<29} {'CLIENTS':<7} UPTIME"
         )
         now = datetime.now(timezone.utc)
         for name in self.config.targets:
@@ -2410,13 +2410,13 @@ class Gateway:
             if len(agent) > 28:
                 agent = agent[:27] + "\u2026"
             print(
-                f"{name:<16}{runtime.state:<14}"
-                f"{runtime.active_route or '-':<14}"
-                f"{runtime.local_port if runtime.local_port else '-':<8}"
-                f"{self.config.targets[name].sharing:<11}"
-                f"{node_info or '-':<42}"
-                f"{agent or '-':<30}"
-                f"{self.sessions.count_for_target(name):<8}{uptime}"
+                f"{name:<15} {runtime.state:<13} "
+                f"{runtime.active_route or '-':<13} "
+                f"{runtime.local_port if runtime.local_port else '-':<7} "
+                f"{self.config.targets[name].sharing:<10} "
+                f"{node_info or '-':<41} "
+                f"{agent or '-':<29} "
+                f"{self.sessions.count_for_target(name):<7} {uptime}"
             )
 
 

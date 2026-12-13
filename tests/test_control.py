@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 import pytest
@@ -122,6 +123,26 @@ async def _run_control(monkeypatch, argv, response, cfg=None):
     rc = await control_mod._run(args)
     assert rc == 0
     return calls, timeouts
+
+
+@pytest.mark.parametrize("console", [False, True], ids=["gatewayctl", "console"])
+async def test_status_separates_long_columns(monkeypatch, capsys, console):
+    from compute_mcp.gateway import Gateway
+
+    name = "long-ubuntu-nvidia-build"
+    route = "compute@login.example.org"
+    gateway = Gateway(make_config(targets={"short": {}, name: {}}))
+    gateway.runtimes[name].active_route = route
+    gateway.runtimes[name].state = "connected"
+    if console:
+        await gateway._console_command("status")
+    else:
+        targets = [gateway.public_status(t) for t in gateway.config.targets]
+        await _run_control(monkeypatch, ["status"], {"targets": targets})
+
+    header, short, long = capsys.readouterr().out.splitlines()
+    assert short.index("disconnected") == header.index("STATE")
+    assert long.split()[:4] == [name, "connected", route, "-"]
 
 
 async def test_control_target_connect_sends_factor(monkeypatch, capsys):
