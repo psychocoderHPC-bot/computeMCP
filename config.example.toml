@@ -121,11 +121,14 @@ host_key_algorithms = ["ssh-ed25519"]
 # route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_HOST_KEY_FINGERPRINT"
 # Host-key verification policy:
 #   "on"  (default) require host_key_sha256 or known_hosts; refuse otherwise.
-#   "off" disable verification and accept any host key.  Only safe when the
+#   "accept-new" omit the pin and known_hosts to trust the first key. Saves
+#         host_key_sha256 without changing the policy. To trust a new first
+#         key after recreating a container, delete the pin and reload.
+#   "off" without a pin, accept any host key.  Only safe when the
 #         forwarded endpoint itself is trusted (single-user dev box); never on
 #         a host where another user could hijack the forwarded port.
-# With "off", host_key_algorithms (above) still restricts negotiated algorithms
-# if set, but it does NOT verify the server's identity.
+# host_key_algorithms restricts negotiation, not identity. An explicit
+# host_key_sha256 always takes precedence.
 host_key_check = "on"
 client_key = "/home/USER/.ssh/computemcp_container"
 # Optional agent mode: omit client_key above for public-only authentication.

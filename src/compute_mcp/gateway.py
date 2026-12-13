@@ -42,6 +42,7 @@ from .config import (
     default_config_path,
     default_token_path,
     load_config,
+    pin_host_key,
     validate_target_name,
 )
 from .enrollment import (
@@ -1159,6 +1160,31 @@ class Gateway:
             and not self._target_connected_live(target, runtime)
         )
 
+    async def _accept_new_host_key(self, name: str) -> TargetConfig:
+        """Serialize first contact with route changes and concurrent dedicated dials."""
+        async with self._lock(name):
+            target = self._target(name)
+            if not target.needs_host_key:
+                return target  # Another dial already saved the pin.
+            host, port = self._endpoint(self.runtimes[name])
+            try:
+                # Key exchange only. Never send credentials until the new pin
+                # is durable and a normal, verified connection can use it.
+                async with asyncio.timeout(self.config.ssh.connect_timeout):
+                    key = await asyncssh.get_server_host_key(
+                        host, port, config=None, server_host_key_algs=target.host_key_algorithms or (),
+                    )
+                if key is None:
+                    raise HostKeyError(f"target {name!r} presented no SSH host key")
+                fingerprint = key.get_fingerprint("sha256")
+                self.config = pin_host_key(self.config, target, fingerprint)
+            except (asyncssh.Error, OSError, ValueError) as exc:
+                raise HostKeyError(f"target {name!r}: cannot pin first host key: {exc}") from exc
+            log.info("target %s: saved first SSH host key %s", name, fingerprint)
+            # Never reuse a connection cached under a previous trust policy.
+            await self.backend.disconnect(name)
+            return self._target(name)
+
     async def _open_container_conn(self, name: str, force_dedicated: bool = False):
         """Open the container SSH connection for a target.
 
@@ -1201,6 +1227,12 @@ class Gateway:
                 return await self.backend.open_connection(target, host, port)
             return await self.backend.connection(target, host, port)
 
+        async def dial():
+            nonlocal target
+            if target.needs_host_key:
+                target = await self._accept_new_host_key(name)
+            return await self._dial_container_guarded(name, target, dedicated, attempt)
+
         # "always": run the trusted recovery command before every open.  It must
         # be a no-op when the container already runs.
         if target.connect_command and target.connect_command_mode == "always":
@@ -1209,9 +1241,7 @@ class Gateway:
             )
 
         try:
-            conn = await self._dial_container_guarded(
-                name, target, dedicated, attempt
-            )
+            conn = await dial()
             return target, conn
         except _RouteChangedDuringDial:
             raise
@@ -1230,9 +1260,7 @@ class Gateway:
                 # Drop any cached (dead) connection before retrying.
                 await self.backend.disconnect(name)
                 try:
-                    conn = await self._dial_container_guarded(
-                        name, target, dedicated, attempt
-                    )
+                    conn = await dial()
                     return target, conn
                 except _RouteChangedDuringDial:
                     raise

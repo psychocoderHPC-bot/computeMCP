@@ -71,7 +71,7 @@ path):
 | Target name | `myTargetHost` |
 | Transport / SSH alias | `tunnel` / `myTargetHost` |
 | Private key | `~/.ssh/computemcp_container` |
-| Container host-key fingerprint | leave blank (sets `host_key_check = "off"`; pin it later) |
+| Container host-key fingerprint | `accept-new` if you trust the first connection, or supply a verified `SHA256:...` pin |
 | Should the gateway build and start this container? | **Yes** - the gateway deploys and runs the bundle |
 | Bundle deploy directory / container runtime / storage / image | accept defaults (`docker`, `$HOME/computemcp`, `ubuntu:24.04`) |
 
@@ -237,12 +237,16 @@ agent container.
 
 ## Host-key verification
 
-The wizard above starts the container with `host_key_check = "off"`, the
-recommended minimum so the first container can come up before its fingerprint is
-known; the gateway logs a warning on every connect. This is only safe on a
-trusted, single-user dev box. Once the container exists, pin it. The gateway
-pins the **container** sshd host key; `route_host_key_sha256` pins the
-**login node's** key. Read the container key with one of these:
+The wizard writes `host_key_check = "off"` if you leave the fingerprint blank.
+If you trust the first connection, enter `accept-new` at that prompt to set
+[`host_key_check = "accept-new"`](docs/configuration.md#trust-on-first-use)
+instead. The gateway saves the first fingerprint in the
+target TOML without changing the policy. It rejects a different key while
+the pin is present. If you cannot trust first contact, set a verified pin
+beforehand instead.
+
+`host_key_sha256` pins the **container** sshd host key; `route_host_key_sha256`
+pins the **login node's** key. Read the container key with one of these:
 
 ```bash
 # read from inside the container:
@@ -307,8 +311,8 @@ after recreating. Full reference in [docs/provisioning.md](docs/provisioning.md)
 
 A minimal working `~/.config/computeMCP-gateway/config.toml` for a non-Slurm
 Docker-host bundle target. Replace the `/home/USER` placeholder path. It starts
-with host-key verification off, which the wizard also does when no fingerprint
-is given; pin the container key later (see [Host-key verification](#host-key-verification)):
+with host-key verification off, as when you leave the wizard prompt blank;
+pin the container key later (see [Host-key verification](#host-key-verification)):
 
 ```toml
 [server]

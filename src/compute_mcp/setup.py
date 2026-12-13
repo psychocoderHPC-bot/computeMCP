@@ -257,9 +257,11 @@ def _validate_aliases(value: str) -> str | None:
     return None
 
 
-def _validate_sha256(value: str) -> str | None:
+def _validate_host_key(value: str) -> str | None:
+    if value == "accept-new":
+        return None
     if not value.startswith("SHA256:") or len(value) < 12:
-        return "expected a value like 'SHA256:...'"
+        return "expected 'SHA256:...' or 'accept-new'"
     return None
 
 
@@ -779,28 +781,26 @@ def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
         )
         answers.user = _normalize_user(remote_user)
 
-    answers.host_key_sha256 = wizard.ask(
+    host_key = wizard.ask(
         "Container host-key fingerprint",
-        description="pin the container sshd key as SHA256:...; leave blank to "
-        "disable host-key verification",
-        default=None,
+        description="enter SHA256:... to pin a key, 'accept-new' to trust and save "
+        "the first key, or leave blank to disable verification",
         required=False,
-        validator=_validate_sha256,
-    ) or None
-    if answers.host_key_sha256 is None:
-        answers.host_key_check = "off"
-        # host_key_check = "off" disables identity verification, not algorithm
-        # negotiation: asyncssh still negotiates a host-key algorithm and may
-        # pick one the container sshd cannot complete key exchange with.
-        # Default to the ed25519 algorithm so the rendered target always
-        # carries an explicit restriction.
+        validator=_validate_host_key,
+    )
+    if host_key in ("", "accept-new"):
+        answers.host_key_check = host_key or "off"
+        # Even without a pin, negotiate the algorithm served by the bundle's sshd.
         answers.host_key_algorithms = ("ssh-ed25519",)
         wizard.say(
-            "  Blank fingerprint: host-key verification is disabled "
+            "  The gateway will save the first fingerprint and reject later changes."
+            if host_key
+            else "  Blank fingerprint: host-key verification is disabled "
             '(host_key_check = "off"); host_key_algorithms defaults to '
             '["ssh-ed25519"].'
         )
     else:
+        answers.host_key_sha256 = host_key
         algorithms = wizard.ask(
             "Host-key algorithms",
             description="comma list of ssh-keygen key types to accept",

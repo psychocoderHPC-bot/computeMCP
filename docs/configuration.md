@@ -240,7 +240,7 @@ infrastructure detail, not an operator hint.
 | `host_key_sha256` | optional (conditionally mandatory when `host_key_check = "on"` and `known_hosts` is unset) | string | Exact SHA-256 host key fingerprint pinning the **container** host. Must start with `SHA256:` and be at least 12 characters long. | e.g. `"SHA256:aaa…"` (real fingerprint) | not set |
 | `route_host_key_sha256` | optional | string | Exact SHA-256 fingerprint pinning the **route/login** host, checked before any container dial. Same shape constraint as `host_key_sha256`. | e.g. `"SHA256:bbb…"` | not set |
 | `host_key_algorithms` | optional | array of strings | Offered host key algorithms (asyncssh negotiation order). Restrict listing changes negotiation; leave unset for the library default. | e.g. `["ssh-ed25519"]` | `()` (library default) |
-| `host_key_check` | optional | string | Host key verification policy for this target. `"on"` (default) requires `host_key_sha256` or `known_hosts` and refuses to connect otherwise. `"off"` disables verification; only safe when the forwarded endpoint is trusted. | `"on"` / `"off"` | `"on"` |
+| `host_key_check` | optional | string | `"on"` requires `host_key_sha256` or `known_hosts`. `"accept-new"` pins the first key when neither is set. `"off"` accepts any unpinned key. An explicit fingerprint always wins. | `"on"` / `"accept-new"` / `"off"` | `"on"` |
 | `connect_mode` | optional | string | How the gateway contacts this target when it is already connected: `"shared"` reuses an existing connection; `"dedicated"` opens a fresh one. | `"shared"` / `"dedicated"` | `"shared"` |
 | `sharing` | optional | string | Whether this system is dedicated to this task or shared with other users/jobs. Exposed via `computeMCP_targets()`; benchmark hygiene depends on it. | `"exclusive"` (dedicated), `"shared"`, `"unknown"` | `"unknown"` |
 | `node_info` | optional | array of strings | Free-form operator-authored hints about the system (unstructured; no fixed schema). Exposed to agents via `computeMCP_targets()` / `computeMCP_status()`. Use as a starting hypothesis only; verify actual hardware. | e.g. `["GPU nvidia A30", "x86 CPU", "100GbE"]` | `()` (no hints) |
@@ -280,6 +280,32 @@ Transport validation (`__post_init__`):
 The `--transport` CLI flag of `computeMCP-gateway` forces the kind for **all**
 targets after load. When forcing `tunnel` into a target that has no
 `ssh_targets`, the target name becomes the single route entry.
+
+### Trust on first use
+
+For a new container whose first connection you trust, omit `host_key_sha256`
+and `known_hosts`, and set the following in its target table:
+
+```toml
+host_key_check = "accept-new"
+host_key_algorithms = ["ssh-ed25519"]
+```
+
+On the first container SSH dial (not merely opening the route), the gateway
+performs a key exchange without user authentication. It writes the resulting
+`host_key_sha256` to the TOML file that declared `"accept-new"`, even when
+included from another file. It leaves `host_key_check` unchanged. Login
+proceeds only after saving the pin and checks it immediately. No reload is needed.
+If the configuration changed or cannot be written, the dial fails.
+
+This cannot detect an impostor on first contact. On shared or untrusted
+networks, provision a verified fingerprint instead. A changed key is rejected,
+never automatically replaced. If you deliberately recreate a container and
+trust its next connection, remove the `host_key_sha256` line and run
+`computeMCP-gatewayctl reload`. An empty fingerprint is invalid.
+
+For direct targets this policy applies to the direct SSH server. It never
+changes how the gateway verifies the route or jump hosts.
 
 ### SSH-agent authentication (opt-in)
 
