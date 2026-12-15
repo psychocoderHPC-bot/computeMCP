@@ -354,6 +354,10 @@ The gateway never forwards the agent in this mode. Services need the socket
 in their own environment or an explicit path; see
 [SSH agents under systemd](operations.md#ssh-agents-under-systemd).
 
+In both modes the gateway never forwards the agent to a route or jump host,
+whatever `ForwardAgent` says in `~/.ssh/config`. A route alias with
+`PubkeyAuthentication no` is offered no key file and no agent key.
+
 If the route key has its own passphrase and the site also asks for a second
 factor, load the key into the agent and set `agent_path`. In agent mode the
 `--2fa` value answers the interactive challenge; it is not used as the key
