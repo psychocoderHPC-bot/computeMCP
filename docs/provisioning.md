@@ -263,8 +263,10 @@ for. In that case every `exec` / file call fails with `502`.
 ### 2.4 `host_key_sha256` pinning
 
 `host_key_sha256` pins the **container** host key (the sshd on `remote_port`,
-usually 2222). `route_host_key_sha256` pins the **login-node** host key. Both
-are optional; when unset the gateway falls back to the local `~/.ssh/known_hosts`.
+usually 2222). `route_host_key_sha256` pins the **login-node** host key.
+Only the latter defaults to the local `~/.ssh/known_hosts`. For the container,
+set a pin, configure `known_hosts`, or explicitly opt into
+[trust on first use](configuration.md#trust-on-first-use).
 
 To obtain the container fingerprint:
 
@@ -278,8 +280,9 @@ ssh <alias> 'ssh-keyscan -t ed25519 -p 2222 127.0.0.1 2>/dev/null' | ssh-keygen 
 ```
 
 Restrict `host_key_algorithms` to the algorithm of the container's host key
-(e.g. `["ssh-ed25519"]`). A recreate of the container changes the host key;
-update the pin and `target-refresh`.
+(e.g. `["ssh-ed25519"]`). If recreating the container changes its host key,
+update the verified pin or, with `"accept-new"` and a trusted first connection,
+remove the pin. Run `computeMCP-gatewayctl reload` to apply the edit.
 
 ### 2.5 `provision_command` argv constraints
 

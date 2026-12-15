@@ -938,11 +938,12 @@ def test_collect_target_blank_fingerprint_disables_verification():
     assert answers.host_key_algorithms == ("ssh-ed25519",)
 
 
-def test_collect_target_blank_fingerprint_renders_active_algorithms(tmp_path):
+@pytest.mark.parametrize("answer, policy", [("", "off"), ("accept-new", "accept-new")])
+def test_collect_target_unpinned_host_key_round_trip(tmp_path, answer, policy):
     from compute_mcp.setup import collect_target
 
     w = _wizard(
-        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n", "y", "n", "n"]
+        ["rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", answer, "n", "y", "n", "n"]
     )
     answers = collect_target(w, set())
     block = render_target_block(answers)
@@ -968,7 +969,9 @@ def test_collect_target_blank_fingerprint_renders_active_algorithms(tmp_path):
         )
     )
     write_target_file(tmp_path, answers)
-    load_config(config_path)
+    target = load_config(config_path).targets[answers.name]
+    assert target.host_key_check == policy
+    assert target.host_key_sha256 is None
 
 
 def test_collect_target_pin_sets_algorithms():

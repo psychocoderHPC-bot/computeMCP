@@ -7,9 +7,9 @@
 Host-key verification is controlled per target by ``host_key_check``.  The
 default (``"on"``) requires an explicit ``host_key_sha256`` pin or a
 ``known_hosts`` file and refuses to connect without one, which prevents
-silently trusting whatever key appears on a local forwarded port.  A target may
-opt out with ``host_key_check = "off"``; this accepts any host key and is only
-safe when the forwarded endpoint itself is trusted (e.g. a single-user dev box).
+silently trusting whatever key appears on a local forwarded port. The gateway
+resolves ``"accept-new"`` to a saved pin before dialing. Without a pin, ``"off"``
+accepts any key and is only safe when the endpoint itself is trusted.
 """
 
 from __future__ import annotations
@@ -578,7 +578,7 @@ class SSHBackend:
         # authentication stays key/agent-only and no secret can be injected.
         active_prompter = prompter if target.interactive_auth else None
         pin = target.host_key_sha256 if target.host_key_sha256 else None
-        accept_any = target.host_key_check == "off"
+        accept_any = target.host_key_check == "off" and not pin
         if pin:
             known_hosts = _empty_known_hosts
         elif target.known_hosts:

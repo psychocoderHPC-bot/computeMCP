@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
 [build-system]
@@ -14,6 +15,7 @@ dependencies = [
     "asyncssh>=2.20",
     "aiohttp>=3.10",
     "mcp>=2,<3",
+    "tomlkit>=0.13,<1",
 ]
 
 [project.optional-dependencies]

@@ -115,7 +115,9 @@ Host-key pinning is on by default and enforced per hop:
 - `host_key_algorithms` restricts negotiation (e.g. `["ssh-ed25519"]`). It
   must be set explicitly even with `host_key_check = "off"`; otherwise asyncssh
   can pick an algorithm the server cannot complete key exchange with.
-- `host_key_check = "off"` accepts any host key. It is only safe when the
+- `host_key_check = "accept-new"` saves the first container fingerprint in
+  the target TOML before login. It enforces that pin without changing the policy.
+- `host_key_check = "off"` accepts any unpinned key. It is only safe when the
   forwarded endpoint itself is trusted (e.g. a single-user dev box); a warning
   is logged on every connect.
 - `connect_mode` controls concurrency per target: `"shared"` multiplexes

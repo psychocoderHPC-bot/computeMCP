@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+import tomlkit
 
 TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -630,8 +633,8 @@ class TargetConfig:
     route_host_key_sha256: str | None = None
     host_key_algorithms: tuple[str, ...] = ()
     # Host-key verification policy.  "on" (default) requires host_key_sha256 or
-    # known_hosts and refuses to connect otherwise.  "off" explicitly disables
-    # verification for this target and is only safe when the forwarded endpoint
+    # known_hosts. "accept-new" saves a pin only when both are absent.
+    # "off" disables verification without a pin; only safe when the forwarded endpoint
     # itself is trusted (never on a host shared with others).
     host_key_check: str = "on"
     connect_mode: str = "shared"
@@ -824,10 +827,15 @@ class TargetConfig:
                     "'SHA256:...'"
                 )
             object.__setattr__(self, "route_host_key_sha256", fp)
-        if self.host_key_check not in ("on", "off"):
+        if self.host_key_check not in ("on", "off", "accept-new"):
             raise ConfigError(
-                f"target {self.name!r} host_key_check must be 'on' or 'off'"
+                f"target {self.name!r} host_key_check must be 'on', 'off' or 'accept-new'"
             )
+
+    @property
+    def needs_host_key(self) -> bool:
+        """Only enroll a new host when there is no existing trust source."""
+        return self.host_key_check == "accept-new" and not (self.host_key_sha256 or self.known_hosts)
 
 
 @dataclass(frozen=True)
@@ -1106,7 +1114,7 @@ def _set_leaf(root: dict, dotted: str, value: object) -> None:
     cur[leaf] = value
 
 
-def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
+def _load_toml_files(root_path: Path) -> tuple[dict, list[Path], dict[str, Path]]:
     """Parse the TOML at ``root_path`` and every file its ``include`` chain
     references, and merge them into one raw table.
 
@@ -1119,10 +1127,11 @@ def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
     gateway table.  The returned ordered list contains only the *included*
     files, in first-seen preorder (the entry file is excluded because it is
     reported separately via ``GatewayConfig.config_path``); for an
-    include-free configuration it is empty.
+    include-free configuration it is empty. The source map identifies the
+    file declaring each leaf, including a target split over several files.
     """
     merged: dict = {}
-    sources: dict[str, str] = {}
+    sources: dict[str, Path] = {}
     order: list[Path] = []
     visiting: list[Path] = []
     seen: set[Path] = set()
@@ -1162,7 +1171,7 @@ def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
                     f"duplicate configuration value {leaf!r}: "
                     f"defined in both {prev} and {p}"
                 )
-            sources[leaf] = str(p)
+            sources[leaf] = p
             _set_leaf(merged, leaf, val)
         visiting.pop()
         seen.add(p)
@@ -1175,7 +1184,7 @@ def _load_toml_files(root_path: Path) -> tuple[dict, list[Path]]:
     # the back-compat guarantee that "nothing was included".
     if order and order[-1] == root_path:
         order.pop()
-    return merged, order
+    return merged, order, sources
 
 
 def load_config(
@@ -1199,7 +1208,7 @@ def load_config(
     is always the entry the operator named, not a base path for the graph.
     """
     path = Path(path) if path is not None else default_config_path()
-    merged, ordered = _load_toml_files(path)
+    merged, ordered, _ = _load_toml_files(path)
     return parse_config(
         merged,
         config_path=str(path),
@@ -1328,14 +1337,45 @@ def _toml_quote(value: str) -> str:
 def _atomic_write(path: Path, text: str, mode: int | None = None) -> None:
     """Write ``text`` to ``path`` via a temp file + rename (atomic on POSIX)."""
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(text)
-    if mode is not None:
-        try:
-            tmp.chmod(mode)
-        except OSError:
-            pass
-    os.replace(tmp, path)
+    # The config can contain tokens. Keep the temporary copy private too.
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(text.encode())
+        if mode is not None:
+            os.chmod(tmp.name, mode)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def pin_host_key(config: GatewayConfig, target: TargetConfig, fingerprint: str) -> GatewayConfig:
+    """Commit first trust to the file which opted in, never to a second key store."""
+    if not config.config_path or not target.needs_host_key:
+        raise ConfigError(f"target {target.name!r} needs a writable accept-new configuration")
+
+    raw, _, sources = _load_toml_files(Path(config.config_path))
+    if raw != config.raw or config.targets.get(target.name) != target:
+        raise ConfigError("configuration changed during host key enrollment; reload and retry")
+    path = sources[f"targets.{target.name}.host_key_check"].resolve()
+    original = path.read_bytes()
+    document = tomlkit.parse(original.decode())
+    section = document.get("targets", {}).get(target.name, {})
+    if section.get("host_key_check") != "accept-new" or "host_key_sha256" in section:
+        raise ConfigError(f"target {target.name!r} no longer accepts a new key")
+
+    changes = {"host_key_sha256": fingerprint}
+    pinned = replace(target, **changes)
+    section.update(changes)
+    updated = document.as_string()
+    expected = tomllib.loads(original.decode())
+    expected["targets"][target.name].update(changes)
+    if tomllib.loads(updated) != expected or path.read_bytes() != original:
+        raise ConfigError(f"cannot safely update host key in {path}")
+    _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
+
+    raw["targets"][target.name].update(changes)
+    return replace(config, raw=raw, targets={**config.targets, target.name: pinned})
 
 
 def append_include(config_path: str | Path, include_entry: str) -> None:
@@ -1438,7 +1478,7 @@ def append_client(
     """
     validate_target_name(client_id)
     path = Path(config_path)
-    merged, _ordered = _load_toml_files(path)
+    merged, _, _ = _load_toml_files(path)
     if client_id in merged.get("clients", {}):
         raise ConfigError(f"client {client_id!r} already exists in {path}")
 
