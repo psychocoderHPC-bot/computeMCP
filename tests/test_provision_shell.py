@@ -1448,24 +1448,35 @@ def test_job_sh_reapplies_hook_from_settings_file(tmp_path, stubs, housekeeping)
         start_new_session=True,
     )
     try:
-        # The job keeps the allocation alive forever; wait for both hook
-        # lines to land in the job shell.  If the job exits on its own
-        # still check the marker.
+        # The job keeps the allocation alive forever; wait for both hook lines
+        # and for the container start path to publish readiness.  Waiting only
+        # for the hook files races the docker stub's first invocation and sees
+        # no docker.log before container.sh has started.
+        ready_file = state_dir / "ready"
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
-            if hook_marker.exists() and hook_count.exists():
+            if (
+                hook_marker.exists()
+                and hook_count.exists()
+                and ready_file.exists()
+            ):
                 break
             if job.poll() is not None:
                 break
             time.sleep(0.1)
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
         assert hook_marker.exists(), (
             f"job.sh did not apply the compute-node hook line; "
             f"job_exited={job.poll() is not None}\n"
-            f"job stderr:\n"
-            f"{stderr_path.read_text(encoding='utf-8', errors='replace')}"
+            f"job stderr:\n{stderr}"
         )
         counts = hook_count.read_text(encoding="utf-8", errors="replace").splitlines()
         assert counts == ["applied"], counts
+        assert ready_file.exists(), (
+            "job.sh did not start the container and publish readiness; "
+            f"job_exited={job.poll() is not None}\n"
+            f"job stderr:\n{stderr}"
+        )
         # The start ran directly on the batch node: the docker stub saw the
         # container start path run (it would not appear if the start had been
         # wrapped in an srun step that exits).
@@ -1473,6 +1484,10 @@ def test_job_sh_reapplies_hook_from_settings_file(tmp_path, stubs, housekeeping)
             encoding="utf-8", errors="replace"
         )
         assert "docker container inspect computemcp-jobhook" in docker_log, docker_log
+        assert job.poll() is None, (
+            "job.sh exited instead of keeping the allocation alive; "
+            f"job stderr:\n{stderr}"
+        )
     finally:
         if job.poll() is None:
             with contextlib.suppress(OSError):
