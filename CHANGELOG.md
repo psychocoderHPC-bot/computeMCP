@@ -41,6 +41,11 @@ semantic versioning.
 - Apptainer fakeroot jobs failed at instance start when the writable sandbox
   lacked the `/computemcp-runtime` bind destination; `configure` now creates
   it with the other mount points.
+- The login-node mux helper did not restore its receive credit after consuming
+  stream data, so the first payload beyond the 256 KiB window was rejected, and
+  it sent the resulting per-stream RESET on the control stream and dropped the
+  whole mux connection. The helper now restores credit and scopes RESET to its
+  stream.
 
 ## [0.2.0] - 2026-11-27
 

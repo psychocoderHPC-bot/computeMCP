@@ -12,6 +12,7 @@ implementations, not just the gateway side against itself.
 
 import asyncio
 import importlib.util
+import json
 import pathlib
 import socket
 import subprocess
@@ -175,6 +176,58 @@ async def test_eof_propagates_through_the_helper():
     finally:
         await stop_helper(proc, mux)
         await relay.stop()
+
+
+async def test_stream_payload_larger_than_the_mux_window_round_trips():
+    """Data past the initial 256 KiB credit window must keep flowing."""
+    relay = await RelayServer(b"R:").start()
+    proc, mux = await spawn_helper()
+    try:
+        stream = await mux.open_stream(
+            "job-large", endpoint=endpoint(relay), timeout=TIMEOUT
+        )
+        assert await read_exactly(stream, 2) == b"R:"
+        payload = bytes(range(256)) * 4096  # 1 MiB
+        write_task = asyncio.create_task(stream.write(payload))
+        received = await read_exactly(stream, len(payload))
+        await asyncio.wait_for(write_task, TIMEOUT)
+        assert received == payload
+        await stream.close()
+        assert await asyncio.wait_for(stream.read(16), TIMEOUT) == b""
+    finally:
+        await stop_helper(proc, mux)
+        await relay.stop()
+
+
+async def test_helper_reset_targets_the_stream_not_the_control_stream():
+    """A per-stream RESET must carry its stream id in the frame header."""
+    module = load_helper_module()
+
+    class Writer:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data.extend(data)
+
+        async def drain(self):
+            return None
+
+    writer = Writer()
+    helper = module.Helper(None, writer)
+    await helper.send_reset(7, "stream failed")
+    raw = bytes(writer.data)
+    version, frame_type, flags, stream_id, length = module.HEADER.unpack(
+        raw[: module.HEADER_SIZE]
+    )
+    assert frame_type == module.RESET
+    assert stream_id == 7
+    assert flags == 0
+    assert length == len(raw) - module.HEADER_SIZE
+    assert json.loads(raw[module.HEADER_SIZE :].decode("utf-8"))["reason"] == (
+        "stream failed"
+    )
+    assert version == module.PROTOCOL_VERSION
 
 
 async def test_open_without_endpoint_returns_open_error():
