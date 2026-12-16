@@ -203,6 +203,10 @@ def agent(gw: Gateway):
     return gw.auth.authenticate_bearer("Bearer agent-token")
 
 
+def agent_for(gw: Gateway, name: str):
+    return gw.auth.authenticate_bearer(f"Bearer {name}-token")
+
+
 # ---------------------------------------------------------------------------
 # (a) open / auto_connect never submit
 # ---------------------------------------------------------------------------
@@ -849,4 +853,71 @@ async def test_target_changed_detects_job_transport_mode(tmp_path):
     runtime.tunnel = _MuxFakeTunnel(direct_target, "frontier")
     assert not gw._target_changed(runtime, mux_target)
     assert gw._target_changed(runtime, direct_target)
+    await gw.stop()
+
+
+async def test_route_reconnect_reattaches_ready_jobs_and_keeps_owner(tmp_path):
+    """A reconnected route recovers ready jobs without changing ownership."""
+    provisioner = FakeProvisioner()
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    who = agent(gw)
+    submitted = await gw.target_sbatch("frontier", who)
+    job_id = submitted["job_id"]
+    slurm_id = submitted["slurm_job_id"]
+    provisioner.set_state(slurm_id, "RUNNING")
+    provisioner.ready_payload[slurm_id] = {
+        "node": "cn17",
+        "relay_endpoint": "127.0.0.1:4100",
+        "generation": 1,
+    }
+    await gw.poll_jobs_once()
+    before = gw.job_store.load_record(job_id)
+    assert before.state == jobs.READY
+    assert before.owner_client_id == "agent"
+    attaches_before = provisioner.attach_calls
+
+    # Simulate the target route dropping while the Slurm job stays running.
+    gw._mark_lost(gw.runtimes["frontier"], "route connection closed")
+    assert gw.runtimes["frontier"].state == "disconnected"
+    provisioner.ready_payload[slurm_id] = {
+        "node": "cn18",
+        "container_endpoint": "cn18:2222",
+        "relay_endpoint": "127.0.0.1:4200",
+        "relay_pid": 999,
+        "generation": 2,
+    }
+
+    await gw.open_target("frontier")
+    recovered = gw.job_store.load_record(job_id)
+    assert recovered.state == jobs.READY
+    assert recovered.owner_client_id == "agent"
+    assert recovered.node == "cn18"
+    assert recovered.container_endpoint == "cn18:2222"
+    assert recovered.relay_endpoint == "127.0.0.1:4200"
+    assert recovered.relay_port == 4200
+    assert recovered.relay_pid == 999
+    assert recovered.generation == 2
+    assert provisioner.attach_calls == attaches_before + 1
+    # The original client still owns the recovered job; a foreign client does not.
+    assert gw._authorized_job(who, job_id).job_id == job_id
+    assert job_id in {job["job_id"] for job in gw.list_jobs(who, "frontier")}
+    assert job_id not in {
+        job["job_id"] for job in gw.list_jobs(agent_for(gw, "other"), "frontier")
+    }
+
+    # An idempotent open on a live route does not re-run attach.
+    await gw.open_target("frontier")
+    assert provisioner.attach_calls == attaches_before + 1
+    await gw.stop()
+
+
+async def test_mark_lost_stops_non_login_route_tunnel(tmp_path):
+    gw = make_gateway(tmp_path)
+    await gw.open_target("frontier")
+    tunnel = gw.runtimes["frontier"].tunnel
+    assert tunnel is not None and tunnel.is_alive()
+    gw._mark_lost(gw.runtimes["frontier"], "route connection closed")
+    await asyncio.sleep(0)
+    assert gw.runtimes["frontier"].tunnel is None
+    assert not tunnel.is_alive()
     await gw.stop()

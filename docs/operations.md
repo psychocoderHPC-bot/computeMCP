@@ -427,8 +427,11 @@ the scheduler alone. No `scancel` is sent. Only `job-stop` cancels a job.
 `target-stop` and `target-refresh` are operator-only on a multi-job target.
 
 After a restart, `target-open` restores the shared-job view and `job-list`
-returns surviving private jobs under their original `job_id`s. A shared job
-that terminated during the outage is replaced only by an explicit new
+returns surviving private jobs under their original `job_id`s. When a route is
+reopened after a drop or gateway restart, the gateway also re-runs the `attach`
+stage for every ready job, refreshes its relay endpoint and generation, and
+keeps the original owner, private-job rights, and quota reservation. A shared
+job that terminated during the outage is replaced only by an explicit new
 `target-shared` call, which gets a new `job_id`.
 
 ## The operator CLI (`computeMCP-gatewayctl`)
