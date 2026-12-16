@@ -89,7 +89,6 @@ from .tunnel import (
     TunnelError,
     TunnelManager,
     answers_ssh,
-    mux_helper_argv,
 )
 
 log = logging.getLogger("compute_mcp.gateway")
@@ -163,8 +162,9 @@ def _tunnel_alive(tunnel: Any) -> bool:
 def _configured_state_root(config: GatewayConfig) -> Path:
     """Durable gateway job state root, derived from the environment/config.
 
-    A temp directory is deliberately not a fallback: job records, lock files
-    and the mux relay registry must survive a gateway restart.  Production
+    A temp directory is deliberately not a fallback: job records and lock
+    files must survive a gateway restart.  The root is local to the gateway;
+    the cluster keeps its own job state under the target's storage root.  Production
     callers pass an explicit ``--state-dir`` or ``COMPUTEMCP_STATE_DIR``; a
     config file places the state next to itself.  Tests pass a ``tmp_path``
     explicitly through ``Gateway(state_root=...)``.
@@ -670,12 +670,22 @@ class BundleStageProvisioner:
                 ),
                 "COMPUTEMCP_HOME_BASE": self.target.home_base or "",
                 "COMPUTEMCP_CORRELATION_TOKEN": record.correlation_token,
-                "COMPUTEMCP_STATE_DIR": str(
-                    self._job_state_dir(record.job_id)
-                ),
             }
         )
+        env.update(self._remote_state_env(record))
         return env
+
+    def _remote_state_env(self, record: "jobcore.JobRecord") -> dict[str, str]:
+        """Where the bundle keeps this job's state on the cluster.
+
+        A new job leaves it to the bundle: ``<storage-root>/<target>/state/
+        jobs/<job_id>`` on the cluster, found again from the job id.  Only a
+        record from before ``remote_state`` existed points at the gateway's
+        own state root, where that job's cluster state already lives.
+        """
+        if record.remote_state != jobcore.REMOTE_STATE_GATEWAY:
+            return {}
+        return {"COMPUTEMCP_STATE_DIR": str(self._job_state_dir(record.job_id))}
 
     def _common_stage_env(
         self, overrides: Any = None
@@ -810,9 +820,10 @@ class BundleStageProvisioner:
         ``squeue %k`` and ``sacct`` ``Comment``.  This method runs that path
         keyed by ``COMPUTEMCP_CORRELATION_TOKEN`` (never by a Slurm id) and
         with a bounded timeout.  When the intent record is known locally its
-        state directory is passed so the helper can read the token it wrote
-        before ``sbatch``.  It never submits and never cancels.  A missing or
-        non-numeric id, a non-zero stage, or a transport error all report
+        job id is passed so the helper finds the token it wrote before
+        ``sbatch`` in that job's state directory.  It never submits and never
+        cancels.  A missing or non-numeric id, a non-zero stage, or a transport
+        error all report
         ``None`` so reconciliation can keep the record ``submission_unknown``.
         """
         token = (token or "").strip()
@@ -823,9 +834,10 @@ class BundleStageProvisioner:
         record = self._record_for_token(token)
         if record is not None:
             # The shipped helper reads the token it persisted next to the job
-            # state; point it at that directory.  The token stays the key and
-            # no Slurm id is queried.
-            env["COMPUTEMCP_STATE_DIR"] = str(self._job_state_dir(record.job_id))
+            # state; point it at that job.  The token stays the key and no
+            # Slurm id is queried.
+            env["COMPUTEMCP_JOB_ID"] = record.job_id
+            env.update(self._remote_state_env(record))
         try:
             parsed = await self._execute_with_env(
                 "observe", env, timeout=self._recover_timeout()
@@ -1146,13 +1158,6 @@ class Gateway:
             self._file_authorize_job,
             sftp_session=self.backend.sftp_client,
         )
-        # Per-route job_id -> relay endpoint registry handed to the mux helper.
-        # The helper reloads it on every OPEN, so a job that becomes ready after
-        # the helper started is still routable.
-        self._mux_registries: dict[str, dict[str, str]] = {}
-        # Test/integration hook: receives (target, mapping) after every registry
-        # write so an in-process helper can observe it without a real file.
-        self.route_registry_sink: Callable[[str, dict[str, str]], None] | None = None
         self.runtimes: dict[str, TargetRuntime] = {
             name: TargetRuntime(name=name) for name in config.targets
         }
@@ -1391,9 +1396,6 @@ class Gateway:
             raise JobNotReady(record.job_id, record.state)
         mux = await self._job_mux(record.target)
         host, port = self._job_endpoint(record, over_mux=mux is not None)
-        if mux is not None:
-            # Publish the endpoint before the helper is asked to OPEN it.
-            self._write_route_registry(record.target)
         return await self.backend.job_connection(
             target,
             record.job_id,
@@ -1499,62 +1501,6 @@ class Gateway:
             return None
         raw_job_id = request.query.get("job_id") or self._job_id_from_body(body)
         return self._resolve_file_job_id(client, target_name, raw_job_id)
-
-    # -- mux relay registry -----------------------------------------------
-    def _registry_path(self, target_name: str) -> Path:
-        """Path to this target's mux registry under the shared state root.
-
-        The gateway writes this file and ``computemcp-mux.py`` reads it on the
-        login node, so ``state_root`` must be a directory both hosts see at the
-        same absolute path (the bundle's per-job state uses the same shared
-        storage).  There is deliberately no gateway-local temp fallback: a path
-        the login node cannot see would make every ``OPEN(job_id)`` fail with
-        ``registry_unreadable``.
-        """
-        self._ensure_jobs()
-        directory = self.state_root / "mux"  # type: ignore[operator]
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory / f"{self._login_name(target_name)}.json"
-
-    def _login_name(self, target_name: str) -> str:
-        """The name environments share; a plain target's own name."""
-        target = self.config.targets.get(target_name)
-        return (target.login if target is not None else None) or target_name
-
-    def _route_registry(self, target_name: str) -> dict[str, str]:
-        """Every non-terminal endpoint reachable over this target's mux helper."""
-        mapping: dict[str, str] = {}
-        login = self._login_name(target_name)
-        if self.job_store is None:
-            return mapping
-        for record in self.job_store.scan():
-            if self._login_name(record.target) != login:
-                continue
-            if record.state == jobcore.TERMINAL:
-                continue
-            endpoint = record.relay_endpoint or record.container_endpoint
-            if endpoint:
-                mapping[record.job_id] = endpoint
-        return mapping
-
-    def _write_route_registry(self, target_name: str) -> Path:
-        path = self._registry_path(target_name)
-        mapping = self._route_registry(target_name)
-        # A unique temp name lets concurrent readiness/exec updates publish
-        # atomically without one replace invalidating another's temp file.
-        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(mapping, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path)
-        self._mux_registries[target_name] = mapping
-        if self.route_registry_sink is not None:
-            with contextlib.suppress(Exception):
-                self.route_registry_sink(target_name, dict(mapping))
-        return path
-
-    def _mux_helper_argv(self, target: TargetConfig, route: str) -> tuple[str, ...]:
-        path = self._write_route_registry(target.name)
-        deploy_dir = resolve_deploy_dir(target)
-        return mux_helper_argv(target, deploy_dir, str(path))
 
     def _resolve_clean_home(
         self,
@@ -1757,10 +1703,6 @@ class Gateway:
                         relay_pid=payload.get("relay_pid"),
                         generation=payload.get("generation"),
                     )
-                    # Publish the freshly usable endpoint to the mux registry
-                    # so the helper can OPEN this job without waiting for the
-                    # next request.
-                    self._write_route_registry(updated.target)
                 except jobcore.JobError as exc:
                     log.debug("job %s: readiness was not applied: %s", job_id, exc)
         if updated.state == jobcore.TERMINAL:
@@ -3157,12 +3099,11 @@ class Gateway:
         # authenticated route connection and exactly one persistent helper
         # channel.  Provisioning stays off the route here; per-job relays are
         # opened as mux streams addressed by job id, so route opening never
-        # submits a job or starts a container.
-        helper_argv = self._mux_helper_argv(target, route)
+        # submits a job or starts a container.  The tunnel deploys the bundle
+        # and starts its helper from the resolved remote directory.
         return await self.tunnels.open_job_route(
             target,
             route,
-            helper_argv=helper_argv,
             generation=generation,
             provision=False,
             factor=factor,
@@ -3419,8 +3360,6 @@ class Gateway:
         # The cancellation is authoritative: this job's sessions, SFTP state
         # and cached connection go away; other jobs are untouched.
         await self._cleanup_job_resources(updated.job_id, reason="job stopped")
-        with contextlib.suppress(Exception):
-            self._write_route_registry(updated.target)
         return _public_job(updated)
 
     # -- HTTP handlers -----------------------------------------------------
@@ -4815,9 +4754,8 @@ async def _error_middleware(request: web.Request, handler):
     except (HostKeyError, SSHError, TunnelError) as exc:
         raise web.HTTPBadGateway(text=str(exc)) from exc
     except MuxError as exc:
-        # The helper rejected OPEN (for example ``registry_unreadable`` when
-        # the shared state_root is not visible on the login node).  Surface its
-        # text as an upstream failure instead of a generic 500.
+        # The helper rejected OPEN (for example a relay that does not answer).
+        # Surface its text as an upstream failure instead of a generic 500.
         raise web.HTTPBadGateway(text=str(exc)) from exc
     except asyncssh.Error as exc:
         # Defense in depth: an SSH failure that escapes a handler-specific
@@ -4993,18 +4931,16 @@ def _production_route_opener(gateway: Gateway) -> Callable[..., Any]:
     """Open the single-channel mux route used by the durable job path.
 
     This is the T5/T6c transport: one authenticated route connection plus the
-    persistent ``computemcp-mux.py`` helper, whose per-route registry maps a
-    job id to its loopback relay.  It never provisions and never submits.
+    persistent ``computemcp-mux.py`` helper, which dials the loopback relay
+    each ``OPEN`` names.  It never provisions and never submits.
     """
 
     async def opener(target: TargetConfig, route: str, factor: str | None):
         runtime = gateway.runtimes.get(target.name)
         generation = runtime.route_epoch if runtime is not None else 0
-        helper_argv = gateway._mux_helper_argv(target, route)
         return await gateway.tunnels.open_job_route(
             target,
             route,
-            helper_argv=helper_argv,
             generation=generation,
             provision=False,
             factor=factor,

@@ -104,6 +104,46 @@ def test_job_id_is_opaque_unique_and_path_safe():
     assert jobs.new_correlation_token() != jobs.new_correlation_token()
 
 
+def test_remote_state_defaults_to_the_target_and_survives_a_round_trip():
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="r",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+    )
+    assert record.remote_state == jobs.REMOTE_STATE_TARGET
+    payload = record.to_dict()
+    assert payload["remote_state"] == jobs.REMOTE_STATE_TARGET
+    assert JobRecord.from_dict(payload).remote_state == jobs.REMOTE_STATE_TARGET
+
+
+def test_a_record_without_remote_state_keeps_the_gateway_layout():
+    """Records written before the field kept cluster state in the gateway's
+    (then shared) state root; reading one back must not move its job."""
+    payload = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="r",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+    ).to_dict()
+    del payload["remote_state"]
+    assert JobRecord.from_dict(payload).remote_state == jobs.REMOTE_STATE_GATEWAY
+
+
+def test_remote_state_rejects_unknown_values():
+    with pytest.raises(jobs.JobError):
+        JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="r",
+            owner_client_id="agent",
+            target="hal",
+            kind="private",
+            remote_state="elsewhere",
+        )
+
+
 def test_legal_transition_graph_and_illegal_jumps():
     record = JobRecord(
         job_id=jobs.new_job_id(),

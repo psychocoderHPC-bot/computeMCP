@@ -4,6 +4,33 @@ All notable changes to computeMCP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 semantic versioning.
 
+## [Unreleased]
+
+### Changed and compatibility breaks
+
+- Multi-job Slurm targets no longer need the gateway's state root on storage
+  the cluster shares, so a gateway on a workstation can reach a cluster. Before,
+  the login-node mux helper read `<state_root>/mux/<target>.json` and failed
+  with `registry_unreadable` when the cluster could not see that path.
+- Mux protocol version 2: every `OPEN` carries the job's loopback relay
+  `endpoint`, and `computemcp-mux.py` no longer takes `--registry`. The helper
+  checks that the endpoint is loopback before it dials. Version 1 and 2 peers
+  refuse each other in the version handshake. The route redeploys the bundle
+  before it starts the helper, so both sides change together.
+- A new job keeps its cluster-side state under
+  `<storage-root>/<target>/state/jobs/<job_id>/`; the gateway no longer sends
+  its own state path as `COMPUTEMCP_STATE_DIR`. Job records carry
+  `remote_state`; a record without it keeps the old layout until the job ends.
+
+### Fixed
+
+- The mux helper started from an unresolved `$HOME/...` bundle directory: the
+  quoted path reached Python literally and the helper exited before the
+  version handshake. The route now resolves the directory on the remote
+  account first.
+- A failed mux handshake now names what the helper wrote to stderr instead of
+  only "did not complete its version handshake".
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

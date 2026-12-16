@@ -386,10 +386,14 @@ async def test_clean_jobs_have_isolated_runtime_and_digest(tmp_path):
     )
     assert clean_env["COMPUTEMCP_ROOT_MODE"] == "clean"
     assert clean_env["COMPUTEMCP_CLEAN_HOME"] == "bench/one"
-    assert clean_env["COMPUTEMCP_STATE_DIR"] == str(clean_dir)
     assert fakeroot_env["COMPUTEMCP_ROOT_MODE"] == "fakeroot"
     assert fakeroot_env["COMPUTEMCP_CLEAN_HOME"] == ""
-    assert fakeroot_env["COMPUTEMCP_STATE_DIR"] == str(fakeroot_dir)
+    # On the cluster each job's runtime directory is
+    # <storage-root>/<target>/state/jobs/<job id>, which the bundle derives
+    # from the job id; no gateway-local path is sent.
+    assert "COMPUTEMCP_STATE_DIR" not in clean_env
+    assert "COMPUTEMCP_STATE_DIR" not in fakeroot_env
+    assert clean_env["COMPUTEMCP_JOB_ID"] != fakeroot_env["COMPUTEMCP_JOB_ID"]
     await gateway.stop()
 
 

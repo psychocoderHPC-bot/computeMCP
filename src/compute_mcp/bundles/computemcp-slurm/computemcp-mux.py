@@ -11,20 +11,15 @@ EOF and reset.
 This helper must run on a login node, so it is deliberately standard-library
 only and compatible with Python 3.8.  Usage::
 
-    computemcp-mux.py --registry /path/to/registry.json
-    computemcp-mux.py --fd 3 --registry /path/to/registry.json
+    computemcp-mux.py
+    computemcp-mux.py --fd 3
 
-The registry is a JSON object mapping a computeMCP ``job_id`` to a relay
-endpoint.  An endpoint may be ``"127.0.0.1:PORT"`` or
-``{"host": "127.0.0.1", "port": PORT}``.  Hosts must be loopback; the helper
-never dials an arbitrary destination and never shells out.
-
-The registry lives under the gateway's configured ``state_root``.  On a Slurm
-target the gateway writes it on the gateway host while this helper reads it on
-the login node, so ``state_root`` must be a directory both hosts see at the
-same absolute path.  The helper never falls back to a gateway-local path: a
-missing or unreadable registry is reported as ``registry_unreadable`` with the
-path and that sharing requirement.
+Each ``OPEN`` names the job's relay endpoint itself (protocol version 2): the
+gateway knows every job's endpoint and sends it in the frame, so the helper
+needs no file shared with the gateway host.  An endpoint may be
+``"127.0.0.1:PORT"`` or ``{"host": "127.0.0.1", "port": PORT}``.  Hosts must
+be loopback; the helper never dials an arbitrary destination and never shells
+out.
 """
 
 import argparse
@@ -32,14 +27,13 @@ import asyncio
 import contextlib
 import ipaddress
 import json
-import os
 import socket
 import struct
 import sys
 
 MIN_PYTHON = (3, 8)
-PROTOCOL_VERSION = 1
-MIN_PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+MIN_PROTOCOL_VERSION = 2
 
 HEADER = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER.size
@@ -60,33 +54,11 @@ MAX_CONTROL_PAYLOAD = 1024 * 1024
 ABSOLUTE_MAX_PAYLOAD = 16 * 1024 * 1024
 RECV_WINDOW = 256 * 1024
 CREDIT_THRESHOLD = 64 * 1024
-REGISTRY_MAX_BYTES = 4 * 1024 * 1024
-# Generous enough that the path and the shared-state_root hint survive in the
-# OPEN_ERR payload; the control payload limit is much larger.
-REGISTRY_ERROR_LIMIT = 512
 CONNECT_TIMEOUT = 10.0
 
 
 class ProtocolError(Exception):
     """The gateway violated the wire protocol."""
-
-
-class RegistryUnreadable(ValueError):
-    """The ``--registry`` path is missing, unreadable or not valid JSON.
-
-    ``str(exc)`` is a self-describing ``registry_unreadable`` message that
-    names the path and the shared ``state_root`` requirement, so the gateway
-    can surface it to the caller instead of a generic unknown-job error.
-    """
-
-    def __init__(self, path, reason):
-        self.path = path
-        self.reason = reason
-        super().__init__(
-            "registry_unreadable: cannot read %s: %s (the mux registry lives "
-            "under the shared state_root; that directory must be shared "
-            "between the gateway and login nodes)" % (path, reason)
-        )
 
 
 def check_python(version_info):
@@ -110,14 +82,14 @@ def _require_loopback(host):
         address = ipaddress.ip_address(host)
     except ValueError:
         raise ValueError(
-            "registry endpoint host must be a loopback IP literal or localhost"
+            "relay endpoint host must be a loopback IP literal or localhost"
         )
     if not address.is_loopback:
-        raise ValueError("registry endpoint host is not loopback: %s" % host)
+        raise ValueError("relay endpoint host is not loopback: %s" % host)
 
 
 def parse_endpoint(value):
-    """Return ``(host, port)`` for a registry endpoint, rejecting non-loopback."""
+    """Return ``(host, port)`` for a relay endpoint, rejecting non-loopback."""
     port_text = None
     if isinstance(value, str):
         host, sep, port_text = value.rpartition(":")
@@ -145,54 +117,6 @@ def parse_endpoint(value):
         raise ValueError("endpoint port out of range")
     _require_loopback(host)
     return host, port
-
-
-def load_registry(path):
-    """Read and validate the job_id -> relay endpoint registry.
-
-    Raises :class:`RegistryUnreadable` (a ``registry_unreadable`` message) for
-    a missing, unreadable or malformed registry so callers can report the
-    shared-``state_root`` hint instead of an unknown-job error.
-    """
-    if not path:
-        raise RegistryUnreadable("<unset>", "no registry path configured")
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(REGISTRY_MAX_BYTES + 1)
-    except OSError as exc:
-        raise RegistryUnreadable(path, str(exc))
-    if len(raw) > REGISTRY_MAX_BYTES:
-        raise RegistryUnreadable(path, "registry file is too large")
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RegistryUnreadable(path, "not valid JSON: %s" % exc)
-    if not isinstance(data, dict):
-        raise RegistryUnreadable(path, "registry must be a JSON object")
-    registry = {}
-    for job_id, endpoint in data.items():
-        if not isinstance(job_id, str) or not job_id:
-            continue
-        try:
-            registry[job_id] = parse_endpoint(endpoint)
-        except ValueError:
-            continue
-    return registry
-
-
-def preflight_registry(path):
-    """Validate the registry before the helper serves any OPEN request.
-
-    Returns ``True`` when the registry is readable JSON.  On failure the
-    actionable ``registry_unreadable`` message is written to stderr and
-    ``False`` is returned so ``main`` can exit non-zero at startup.
-    """
-    try:
-        load_registry(path)
-    except RegistryUnreadable as exc:
-        sys.stderr.write("computemcp-mux: %s\n" % exc)
-        return False
-    return True
 
 
 def encode_frame(frame_type, stream_id, payload=b""):
@@ -427,10 +351,9 @@ class HelperStream:
 
 
 class Helper:
-    def __init__(self, reader, writer, registry_path):
+    def __init__(self, reader, writer):
         self.reader = reader
         self.writer = writer
-        self.registry_path = registry_path
         self._write_lock = asyncio.Lock()
         self._streams = {}
         self._pending = set()
@@ -595,6 +518,7 @@ class Helper:
             raise ProtocolError("OPEN job_id must be a string")
         if stream_id <= 0 or stream_id > 0xFFFFFFFF:
             raise ProtocolError("OPEN stream_id out of range")
+        endpoint = body.get("endpoint")
         if stream_id in self._streams or stream_id in self._pending:
             await self.send_control(
                 OPEN_ERR,
@@ -604,37 +528,31 @@ class Helper:
             )
             return
         self._pending.add(stream_id)
-        task = asyncio.ensure_future(self._open_stream(stream_id, job_id))
+        task = asyncio.ensure_future(
+            self._open_stream(stream_id, job_id, endpoint)
+        )
         self.track(task)
 
-    async def _open_stream(self, stream_id, job_id):
+    async def _open_stream(self, stream_id, job_id, endpoint):
         relay_reader = None
         relay_writer = None
         try:
-            registry = load_registry(self.registry_path)
-            endpoint = registry.get(job_id)
             if endpoint is None:
-                raise LookupError("job %r is not in the relay registry" % job_id)
+                raise LookupError("OPEN for job %r names no relay endpoint" % job_id)
+            host, port = parse_endpoint(endpoint)
             relay_reader, relay_writer = await asyncio.wait_for(
-                asyncio.open_connection(endpoint[0], endpoint[1]),
+                asyncio.open_connection(host, port),
                 CONNECT_TIMEOUT,
             )
         except Exception as exc:  # noqa: BLE001 - reported to the gateway
             if relay_writer is not None:
                 with contextlib.suppress(Exception):
                     relay_writer.close()
-            # A registry problem is not an unknown job: keep the full
-            # ``registry_unreadable`` hint so the gateway can relay it.
-            limit = (
-                REGISTRY_ERROR_LIMIT
-                if isinstance(exc, RegistryUnreadable)
-                else 200
-            )
             await self.send_control(
                 OPEN_ERR,
                 "OPEN_ERR",
                 stream_id=stream_id,
-                error=_short(exc, limit),
+                error=_short(exc),
             )
             return
         finally:
@@ -734,7 +652,7 @@ async def _control_streams(args):
 
 async def _amain(args):
     reader, writer = await _control_streams(args)
-    helper = Helper(reader, writer, args.registry)
+    helper = Helper(reader, writer)
     try:
         await helper.run()
     finally:
@@ -746,13 +664,8 @@ def build_parser():
         description=(
             "computeMCP login-node multiplexer helper. It reads framed control "
             "messages on stdin (or --fd) and serves OPEN requests by dialing "
-            "registered loopback job relays."
+            "the loopback job relay each OPEN names."
         )
-    )
-    parser.add_argument(
-        "--registry",
-        default=os.environ.get("COMPUTEMCP_MUX_REGISTRY"),
-        help="path to the job_id -> relay endpoint registry (JSON)",
     )
     parser.add_argument(
         "--fd",
@@ -774,15 +687,6 @@ def main(argv=None):
         print("computemcp-mux protocol %d" % PROTOCOL_VERSION)
         return 0
     check_python(tuple(sys.version_info[:2]))
-    if not args.registry:
-        sys.stderr.write(
-            "computemcp-mux: --registry or COMPUTEMCP_MUX_REGISTRY is required\n"
-        )
-        return 2
-    # Fail fast at startup: a missing/unreadable/malformed registry means the
-    # gateway's state_root is not visible here, which no later OPEN can fix.
-    if not preflight_registry(args.registry):
-        return 2
     try:
         asyncio.run(_amain(args))
     except (BrokenPipeError, ConnectionResetError):

@@ -119,8 +119,9 @@ class _MuxHelperPeer:
     """In-process stand-in for ``computemcp-mux.py`` on the login node.
 
     It speaks the real gateway wire protocol with ``initiator=False`` and
-    forwards each ``OPEN(job_id)`` to the loopback endpoint in the test
-    registry.  Using the real :class:`Multiplexer` keeps the wire format and
+    forwards each ``OPEN`` to the loopback endpoint it names, as the real
+    helper does; the test's ``relay_registry`` only checks that the gateway
+    named the right one.  Using the real :class:`Multiplexer` keeps the wire format and
     flow control under test; the stdlib helper itself is covered by
     ``test_mux_helper.py``.
     """
@@ -170,10 +171,16 @@ class _MuxHelperPeer:
 
     async def _serve(self, stream) -> None:
         registry = self.state.get("relay_registry") or {}
-        endpoint = registry.get(stream.job_id)
-        if endpoint is None:
-            await stream.reset(f"job {stream.job_id!r} not registered")
+        expected = registry.get(stream.job_id)
+        if not stream.endpoint or (
+            expected is not None and stream.endpoint != "%s:%d" % expected
+        ):
+            await stream.reset(
+                f"OPEN for {stream.job_id!r} named {stream.endpoint!r}"
+            )
             return
+        host, _, port = stream.endpoint.rpartition(":")
+        endpoint = (host, int(port))
         writer = None
         relay_reader = None
         try:

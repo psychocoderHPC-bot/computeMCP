@@ -118,8 +118,8 @@ class _MuxHelperPeer:
     """Stand-in for ``computemcp-mux.py`` on the login node.
 
     Speaks the real gateway wire protocol with ``initiator=False`` and forwards
-    each ``OPEN(job_id)`` to the loopback endpoint in ``relay_registry``.  The
-    gateway writes that registry through ``route_registry_sink``.
+    each ``OPEN`` to the loopback endpoint the gateway named in it, as the real
+    helper does.  ``opened`` records the (job_id, endpoint) pairs it saw.
     """
 
     def __init__(self, session: "_LoginSession") -> None:
@@ -157,15 +157,16 @@ class _MuxHelperPeer:
                     )
 
     async def _serve(self, stream) -> None:
-        endpoint = (self.state.get("relay_registry") or {}).get(stream.job_id)
-        if endpoint is None:
-            await stream.reset(f"job {stream.job_id!r} not registered")
+        self.state.setdefault("opened", []).append((stream.job_id, stream.endpoint))
+        if not stream.endpoint:
+            await stream.reset(f"OPEN for {stream.job_id!r} names no endpoint")
             return
+        host, _, port = stream.endpoint.rpartition(":")
         writer = None
         relay_reader = None
         try:
             relay_reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(*endpoint), 5.0
+                asyncio.open_connection(host, int(port)), 5.0
             )
         except Exception:
             await stream.reset("relay unavailable")
@@ -248,6 +249,12 @@ class _LoginSession(asyncssh.SSHServerSession):
             self._mux_task = asyncio.create_task(
                 _MuxHelperPeer(self).run()
             )
+            return
+        if self._command.startswith("test -f ") and ".computemcp-bundle-" in self._command:
+            # The route confirms the bundle's marker before it starts the
+            # helper, so the helper always matches the gateway's protocol.
+            self.state["bundle_checks"] = self.state.get("bundle_checks", 0) + 1
+            self._chan.exit(0)
             return
         # Any other command is an unexpected extra outer channel; answer it so
         # the test can assert it never happens rather than hang.
@@ -333,7 +340,6 @@ async def _start_login(tmp_path) -> _Login:
         "auths": 0,
         "live_channels": 0,
         "max_channels": 0,
-        "relay_registry": {},
     }
     server = await asyncssh.listen(
         "127.0.0.1",
@@ -515,17 +521,6 @@ def _seed(gw: Gateway, label, endpoint, *, kind="private", owner="agent"):
     return record
 
 
-def _registry_sink(login: _Login):
-    def sink(_target_name: str, mapping: dict[str, str]) -> None:
-        converted = {}
-        for job_id, endpoint in mapping.items():
-            host, _, port = endpoint.rpartition(":")
-            converted[job_id] = (host, int(port))
-        login.state["relay_registry"] = converted
-
-    return sink
-
-
 @contextlib.asynccontextmanager
 async def _wired(tmp_path, monkeypatch, *, b_owner="agent", shared=True):
     """Two private jobs (A, B) plus an optional shared job (S)."""
@@ -555,7 +550,6 @@ async def _wired(tmp_path, monkeypatch, *, b_owner="agent", shared=True):
     gw = Gateway(_config(target), state_root=tmp_path / "state", job_poll_interval=0.05)
     gw._ensure_jobs()
     gw.provisioner = FakeProvisioner()
-    gw.route_registry_sink = _registry_sink(login)
 
     records = {
         "A": _seed(gw, "A", f"127.0.0.1:{containers['A'].server.get_port()}"),
@@ -657,7 +651,13 @@ async def test_two_jobs_concurrent_exec_and_transfer_single_channel(
         assert h.login.state["connections"] == 1
         assert h.login.state["max_channels"] == 1
         assert h.login.state["mux_execs"] == 1
+        assert h.login.state["bundle_checks"] == 1
         assert h.login.state.get("unexpected_commands", 0) == 0
+        # Every OPEN named the relay of its own job; nothing was looked up in
+        # a file on the login node.
+        opened = dict(h.login.state["opened"])
+        for label in ("A", "B"):
+            assert opened[h.records[label].job_id] == h.records[label].relay_endpoint
         assert h.login.state.get("forwarded_channels", 0) == 0
         assert h.login.state.get("refused_channels", 0) == 0
 

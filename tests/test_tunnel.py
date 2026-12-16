@@ -3,12 +3,13 @@
 #
 # SPDX-License-Identifier: ISC
 import asyncio
+import dataclasses
 import shlex
 import socket
 
 import pytest
 
-from compute_mcp.config import SSHConfig, TargetConfig, TransportConfig
+from compute_mcp.config import BundleConfig, SSHConfig, TargetConfig, TransportConfig
 from compute_mcp.ssh_backend import SSHError, make_factor_prompter
 from compute_mcp.tunnel import (
     JobRouteTunnel,
@@ -1558,13 +1559,64 @@ async def test_close_timeout_reports_target_operation_and_deadline(status):
 
 def test_mux_helper_argv_points_at_the_deployed_helper():
     target = make_target("t", ("route",))
-    argv = mux_helper_argv(target, "/home/agent/cfg", "/home/agent/reg.json")
-    assert argv == (
-        "python3",
-        "/home/agent/cfg/computemcp-mux.py",
-        "--registry",
-        "/home/agent/reg.json",
+    argv = mux_helper_argv(target, "/home/agent/cfg")
+    # No registry argument: every OPEN names its relay endpoint.
+    assert argv == ("python3", "/home/agent/cfg/computemcp-mux.py")
+
+
+async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
+    monkeypatch,
+):
+    """``$HOME`` in the deploy dir is resolved before it is quoted.
+
+    The helper argv is shell-quoted, so an unresolved ``$HOME`` reached
+    Python literally and the helper exited before the version handshake.
+    """
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
     )
+    conn = _FakeConn(("login", 22))
+    started = []
+    deployed = []
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs):
+            started.append(tuple(helper_argv))
+            self.connection = connection
+
+        async def start(self):
+            return 2
+
+        def is_alive(self):
+            return True
+
+        async def close(self):
+            pass
+
+    async def fake_deploy(connection, target_):
+        deployed.append((connection, target_.bundle.deploy_dir))
+        return "/data/home2/agent/cmcp"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    await mgr.open_job_route(target, "route", connection=conn, provision=False)
+    assert deployed == [(conn, "$HOME/cmcp")]
+    assert started == [("python3", "/data/home2/agent/cmcp/computemcp-mux.py")]
+    command = shlex.join(started[0])
+    assert "$HOME" not in command
+
+
+async def test_open_job_route_without_argv_needs_a_bundle():
+    target = make_target("t", ("route",))
+    mgr = TunnelManager(SSHConfig())
+    with pytest.raises(TunnelError, match="needs a bundle"):
+        await mgr.open_job_route(
+            target, "route", connection=_FakeConn(("login", 22)), provision=False
+        )
 
 
 async def test_open_job_route_reuses_supplied_connection(monkeypatch):

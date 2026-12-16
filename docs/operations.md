@@ -347,15 +347,15 @@ computeMCP-gateway --state-dir /scratch/agent/computemcp/state
 export COMPUTEMCP_STATE_DIR=/scratch/agent/computemcp/state
 ```
 
-For a Slurm target the state root MUST be on storage that the gateway and the
-login and compute nodes see at the same absolute path. The gateway writes
-`<state_root>/mux/<target>.json`; the login-node mux helper reads that exact
-path. A gateway-local or per-node `/tmp` breaks every job open.
+The state root is local to the gateway; the cluster does not need to see it.
+The login-node mux helper gets each job's relay endpoint in the `OPEN` frame,
+and the bundle keeps each job's cluster-side files under
+`<storage-root>/<target>/state/jobs/<job_id>/`. A gateway on a workstation
+therefore reaches a cluster it shares no file system with.
 
-If the helper cannot read the registry it rejects the stream with
-`registry_unreadable: cannot read <path> ...`. The gateway returns that as HTTP
-502. The fix is to put the state root on shared storage at the same path on
-both hosts. Retrying the request does not fix it.
+Jobs submitted by a gateway before this layout keep their cluster-side files
+under the gateway's state root until they end, so upgrade such a gateway with
+its state root still where the cluster sees it.
 
 ### Quotas
 

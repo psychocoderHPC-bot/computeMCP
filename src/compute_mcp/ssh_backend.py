@@ -263,6 +263,14 @@ class MuxLimits:
     handshake_timeout: float = MUX_HANDSHAKE_TIMEOUT
 
 
+def _stderr_detail(tail: bytes | bytearray, limit: int = 500) -> str:
+    """The last non-empty stderr lines of the helper, on one line."""
+    text = bytes(tail).decode("utf-8", errors="replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    detail = " | ".join(lines[-3:])
+    return detail[-limit:]
+
+
 class RouteMuxTransport:
     """One persistent helper process over a single outer SSH channel.
 
@@ -356,20 +364,42 @@ class RouteMuxTransport:
             except Exception as exc:
                 with contextlib.suppress(Exception):
                     process.close()
+                # Give the drain a moment to collect what the helper printed
+                # before it exited (a missing file, an old Python, a usage
+                # error); without it the cause never reaches the caller.
+                if self._stderr_task is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(
+                            asyncio.shield(self._stderr_task), 1.0
+                        )
+                detail = _stderr_detail(self.stderr_tail)
                 raise MuxTransportError(
                     "route mux helper did not complete its version handshake"
+                    + (f": {detail}" if detail else "")
                 ) from exc
             self.mux = mux
             self._started = True
             return version
 
-    async def open_stream(self, job_id: str, *, timeout: float | None = None):
-        """Open one inner stream addressed to *job_id*."""
+    async def open_stream(
+        self,
+        job_id: str,
+        endpoint: str,
+        *,
+        timeout: float | None = None,
+    ):
+        """Open one inner stream to *job_id*'s loopback relay *endpoint*.
+
+        The endpoint travels in the ``OPEN`` frame, so the helper needs no
+        registry file shared with the gateway host.
+        """
         if not self._started or self.mux is None:
             raise MuxTransportError("mux transport not started")
         if self.mux.closed:
             raise MuxTransportError("mux transport closed")
-        return await self.mux.open_stream(job_id, timeout=timeout)
+        return await self.mux.open_stream(
+            job_id, endpoint=endpoint, timeout=timeout
+        )
 
     async def ping(self, timeout: float = MUX_HANDSHAKE_TIMEOUT) -> None:
         """Probe the helper control stream without opening a new SSH channel."""
@@ -947,7 +977,7 @@ class SSHBackend:
         prompter: _Prompter | None,
     ) -> _JobConnection:
         """Open one mux stream and run a real container SSH client over it."""
-        stream = await transport.open_stream(job_id)
+        stream = await transport.open_stream(job_id, endpoint)
         try:
             gateway_sock, pump_sock = socket.socketpair()
         except OSError as exc:

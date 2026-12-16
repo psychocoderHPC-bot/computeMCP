@@ -3,12 +3,18 @@
 #
 # SPDX-License-Identifier: ISC
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 import asyncssh
 
-from compute_mcp.ssh_backend import InteractiveSSHClient
+from compute_mcp.ssh_backend import (
+    InteractiveSSHClient,
+    MuxLimits,
+    MuxTransportError,
+    RouteMuxTransport,
+)
 
 
 class FakeKey:
@@ -1199,3 +1205,69 @@ async def test_job_endpoint_change_redials_only_that_job(monkeypatch):
     assert a1.is_closed() is True
     assert dialed == [("127.0.0.1", 2222), ("127.0.0.1", 3001)]
     assert backend.known_jobs() == [("A", 3)]
+
+
+class _ExitedHelperWriter:
+    """stdin of a helper process that has already exited."""
+
+    def write(self, data):
+        pass
+
+    async def drain(self):
+        pass
+
+    def write_eof(self):
+        pass
+
+    def close(self):
+        pass
+
+    def is_closing(self):
+        return True
+
+
+class _ExitedHelperConnection:
+    """A route whose helper prints an error and exits before VERSION."""
+
+    def __init__(self, stderr: bytes) -> None:
+        self._stderr = stderr
+        self.commands: list[str] = []
+
+    def is_closed(self) -> bool:
+        return False
+
+    async def create_process(self, command, **kwargs):
+        self.commands.append(command)
+        stdout = asyncio.StreamReader()
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(self._stderr)
+        stderr.feed_eof()
+        return SimpleNamespace(
+            stdout=stdout,
+            stderr=stderr,
+            stdin=_ExitedHelperWriter(),
+            close=lambda: None,
+        )
+
+
+async def test_mux_handshake_failure_names_what_the_helper_printed():
+    """The helper's stderr is the only clue when it exits before VERSION."""
+    message = (
+        b"python3: can't open file '/home/u/$HOME/cmcp/computemcp-mux.py': "
+        b"[Errno 2] No such file or directory\n"
+    )
+    connection = _ExitedHelperConnection(message)
+    transport = RouteMuxTransport(
+        connection,
+        ("python3", "/home/u/cmcp/computemcp-mux.py"),
+        limits=MuxLimits(handshake_timeout=2.0),
+    )
+    with pytest.raises(MuxTransportError) as excinfo:
+        await transport.start()
+    text = str(excinfo.value)
+    assert text.startswith(
+        "route mux helper did not complete its version handshake: "
+    )
+    assert "No such file or directory" in text
+    assert connection.commands == ["python3 /home/u/cmcp/computemcp-mux.py"]

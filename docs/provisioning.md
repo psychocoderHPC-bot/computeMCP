@@ -121,9 +121,8 @@ relays over the single outer channel.
 
 The bundle ships five code files: `computemcp-provision.sh`,
 `computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`, and
-`computemcp-mux.py`. Deploy them side by side. The mux registry lives under the
-gateway state root, so that root must be shared with the login node at the same
-absolute path; see [operations.md](operations.md).
+`computemcp-mux.py`. Deploy them side by side. The gateway's state root needs
+no storage shared with the login node; see [operations.md](operations.md).
 
 ### 1.3.1 Apptainer prerequisites
 
