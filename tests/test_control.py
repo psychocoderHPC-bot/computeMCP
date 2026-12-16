@@ -83,11 +83,10 @@ def test_parser_parses_2fa_flag():
     assert args.command == "target-connect"
     assert args.use_2fa is True
     assert not hasattr(args, "factor")
-    args = parser.parse_args(
-        ["--config", "x.toml", "target-refresh", "--2fa", "hal"]
-    )
-    assert args.command == "target-refresh"
-    assert args.use_2fa is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["--config", "x.toml", "target-refresh", "--2fa", "hal"]
+        )
 
 
 async def _run_control(monkeypatch, argv, response, cfg=None):
@@ -302,14 +301,20 @@ async def test_control_target_connect_without_factor_sends_no_body(monkeypatch):
     )
     assert calls == [("POST", "/v1/targets/hal/connect", None)]
 
-async def test_control_target_refresh_sends_factor(monkeypatch):
+async def test_control_target_refresh_sends_no_factor(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
-        ["target-refresh", "hal", "--2fa"],
+        ["target-refresh", "hal"],
+        {"name": "hal", "state": "connected", "active_route": "hal"},
+    )
+    assert calls == [("POST", "/v1/targets/hal/refresh", None)]
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-refresh", "hal", "--set", "nodes=2"],
         {"name": "hal", "state": "connected", "active_route": "hal"},
     )
     assert calls == [
-        ("POST", "/v1/targets/hal/refresh", {"factor": "SECRET"}),
+        ("POST", "/v1/targets/hal/refresh", {"set": {"nodes": 2}}),
     ]
 
 async def test_control_prints_gateway_warning(monkeypatch, capsys):
@@ -578,8 +583,8 @@ def test_parser_accepts_job_surface_commands():
     base = ["--config", "x.toml"]
     for argv in (
         ["target-open", "hal", "--2fa"],
-        ["target-shared", "hal", "--2fa"],
-        ["target-sbatch", "hal", "--2fa", "--set", "nodes=2",
+        ["target-shared", "hal", "--set", "nodes=2"],
+        ["target-sbatch", "hal", "--set", "nodes=2",
          "--root-mode", "clean", "--clean-home", "/benchmarks/run-42",
          "--request-id", "r1", "--dry-run"],
         ["job-list"],
@@ -603,6 +608,14 @@ def test_parser_rejects_unknown_root_mode():
     with pytest.raises(SystemExit):
         build_parser().parse_args(
             ["--config", "x.toml", "target-sbatch", "hal", "--root-mode", "root"]
+        )
+
+
+@pytest.mark.parametrize("command", ["target-shared", "target-sbatch"])
+def test_parser_rejects_2fa_for_job_commands(command):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["--config", "x.toml", command, "hal", "--2fa"]
         )
 
 
@@ -676,10 +689,10 @@ def test_parser_accepts_target_shared_set_and_dry_run():
     assert args.dry_run is True
 
 
-async def test_control_target_shared_sends_set_and_factor(monkeypatch):
+async def test_control_target_shared_sends_set_without_factor(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
-        ["target-shared", "hal", "--2fa", "--set", "nodes=2"],
+        ["target-shared", "hal", "--set", "nodes=2"],
         {
             "name": "hal",
             "state": "connected",
@@ -690,7 +703,7 @@ async def test_control_target_shared_sends_set_and_factor(monkeypatch):
         (
             "POST",
             "/v1/targets/hal/shared",
-            {"factor": "SECRET", "set": {"nodes": 2}},
+            {"set": {"nodes": 2}},
         )
     ]
 
@@ -701,7 +714,7 @@ async def test_control_target_shared_body_forwards_root_home_and_set(
     calls, _ = await _run_control(
         monkeypatch,
         [
-            "target-shared", "hal", "--2fa",
+            "target-shared", "hal",
             "--set", "gpus-per-node=1", "--set", "nodes=2",
             "--root-mode", "clean", "--clean-home", "/benchmarks/run-42",
         ],
@@ -718,7 +731,6 @@ async def test_control_target_shared_body_forwards_root_home_and_set(
             "POST",
             "/v1/targets/hal/shared",
             {
-                "factor": "SECRET",
                 "set": {"gpus-per-node": 1, "nodes": 2},
                 "root_mode": "clean",
                 "clean_home": "/benchmarks/run-42",
@@ -732,7 +744,7 @@ async def test_control_target_shared_dry_run_uses_preview_without_factor(
 ):
     calls, _ = await _run_control(
         monkeypatch,
-        ["target-shared", "hal", "--2fa", "--dry-run", "--set", "gpus-per-node=2"],
+        ["target-shared", "hal", "--dry-run", "--set", "gpus-per-node=2"],
         {"target": "hal", "connected": False, "planned": {"plan": {}}},
     )
     # Dry-run uses the preview route and never prompts for or sends a factor.
@@ -750,7 +762,7 @@ async def test_control_target_shared_dry_run_forwards_root_home_and_set(
     calls, _ = await _run_control(
         monkeypatch,
         [
-            "target-shared", "hal", "--2fa", "--dry-run",
+            "target-shared", "hal", "--dry-run",
             "--set", "nodes=2",
             "--root-mode", "clean", "--clean-home", "/benchmarks/run-42",
         ],
@@ -777,8 +789,6 @@ async def test_control_target_shared_dry_run_forwards_root_home_and_set(
     [
         (["target-connect", "hal", "--2fa"], "/v1/targets/hal/connect"),
         (["target-open", "hal", "--2fa"], "/v1/targets/hal/open"),
-        (["target-shared", "hal", "--2fa"], "/v1/targets/hal/shared"),
-        (["target-sbatch", "hal", "--2fa"], "/v1/targets/hal/sbatch"),
     ],
 )
 async def test_control_2fa_forwarded_on_target_commands(monkeypatch, argv, path):
@@ -859,7 +869,7 @@ async def test_control_target_sbatch_body(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
         [
-            "target-sbatch", "hal", "--2fa",
+            "target-sbatch", "hal",
             "--set", "gpus-per-node=1", "--set", "nodes=2",
             "--root-mode", "clean", "--clean-home", "/benchmarks/run-42",
             "--request-id", "r1",
@@ -871,7 +881,6 @@ async def test_control_target_sbatch_body(monkeypatch):
             "POST",
             "/v1/targets/hal/sbatch",
             {
-                "factor": "SECRET",
                 "set": {"gpus-per-node": 1, "nodes": 2},
                 "root_mode": "clean",
                 "clean_home": "/benchmarks/run-42",
@@ -905,7 +914,7 @@ async def test_control_target_sbatch_dry_run_forwards_root_home_and_set(
     calls, _ = await _run_control(
         monkeypatch,
         [
-            "target-sbatch", "hal", "--2fa", "--dry-run",
+            "target-sbatch", "hal", "--dry-run",
             "--set", "gpus-per-node=1",
             "--root-mode", "clean", "--clean-home", "/benchmarks/run-42",
             "--request-id", "r1",

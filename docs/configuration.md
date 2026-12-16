@@ -766,12 +766,18 @@ Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `client-kill <name> [target]`. The subcommand is optional at parse time;
 `main` errors if neither a command nor `--add-target` is given.
 
-`target-connect`, `target-refresh`, `target-open`, `target-shared`, and
-`target-sbatch` accept:
+`target-connect` and `target-open` accept:
 
 - `--2fa`: prompt on the terminal for the second factor (password/OTP) for
   `interactive_auth` targets. Input is hidden and the token is not accepted on
-  the command line. A dry-run never prompts.
+  the command line. A dry-run never prompts. These two commands establish the
+  connection. `target-refresh`, `target-shared`, and `target-sbatch` have no
+  `--2fa`: they run on an existing live connection and refuse without one.
+  Use `target-open` or `target-connect` first.
+
+`target-connect`, `target-open`, `target-refresh`, `target-shared`, and
+`target-sbatch` also accept:
+
 - `--set KEY=VALUE` (repeatable): allocation overrides. Accepted keys are
   `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`.
   `target-open` accepts the flag for symmetry but never allocates, so it
@@ -785,12 +791,13 @@ Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `target-shared` also accepts `--root-mode {fakeroot,clean}` and
 `--clean-home PATH`. A shared job always mounts the shared home, so
 `--clean-home` changes the recorded request, not the shared-home mount.
+`target-shared` requires an already open route (`target-open` first) and never
+opens a connection.
 
 `target-sbatch` also accepts `--root-mode {fakeroot,clean}`,
 `--clean-home PATH`, and `--request-id ID` (an idempotency key; reusing it with
-different settings is rejected). Its `--2fa` factor is forwarded to route
-opening, so a single `target-sbatch --2fa` call can open an interactive route
-and submit the private job.
+different settings is rejected). It requires an already open route
+(`target-open` first) and never opens a connection.
 
 `approve` accepts repeatable `--job-limit TARGET=N` entries. The gateway writes
 the map into the new `[clients.<id>.job_limits]` block, reloads the config, and

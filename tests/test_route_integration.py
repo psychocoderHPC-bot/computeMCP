@@ -1207,7 +1207,7 @@ async def test_live_refresh_reuses_login_connection_and_one_channel(
         assert login.state["live_channels"] == 1
 
         refreshed = await asyncio.wait_for(
-            gw.refresh_target("hal", factor=None), 30
+            gw.refresh_target("hal"), 30
         )
         assert refreshed["state"] == "connected"
         assert login.state["auths"] == 1
@@ -1271,7 +1271,7 @@ async def test_container_dial_racing_refresh_uses_the_new_forward(
         # down and still finish while the racing dial is held open.
         assert login.state["live_channels"] == 1
         refreshed = await asyncio.wait_for(
-            gw.refresh_target("hal", factor=None), 30
+            gw.refresh_target("hal"), 30
         )
         assert refreshed["state"] == "connected"
         assert login.state["auths"] == 1
@@ -1308,7 +1308,7 @@ async def test_refresh_route_loss_mid_refresh_reports_stage_without_retry(
             TunnelError, match="refresh close stage failed"
         ):
             await asyncio.wait_for(
-                gw.refresh_target("hal", factor=None), 30
+                gw.refresh_target("hal"), 30
             )
         assert runtime.state == "failed"
         assert "close" in (runtime.last_error or "")
@@ -1350,7 +1350,7 @@ async def test_refresh_drains_a_raw_forward_channel(
             assert login.state["live_channels"] == 1
 
             refreshed = await asyncio.wait_for(
-                gw.refresh_target("hal", factor=None), 30
+                gw.refresh_target("hal"), 30
             )
             assert refreshed["state"] == "connected"
             assert login.state["auths"] == 1
@@ -1416,7 +1416,7 @@ async def test_dial_started_during_refresh_teardown_does_not_use_old_forward(
         await asyncio.wait_for(blocked.wait(), 10)
 
         refresh_task = asyncio.create_task(
-            gw.refresh_target("hal", factor=None)
+            gw.refresh_target("hal")
         )
         for _ in range(500):
             if any(shlex.split(command)[-1] == "close" for command in login.state["commands"]):

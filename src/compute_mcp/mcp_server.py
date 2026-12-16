@@ -532,6 +532,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         start the response carries `route` (`open`/`absent`), `route_state`,
         `job` and `job_state`. A successful submit can return a job that is
         still `pending`; use computeMCP_job_wait instead of resubmitting.
+        The target route must already be open; neither shared nor private
+        start opens a connection or accepts a second factor.
         """
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")

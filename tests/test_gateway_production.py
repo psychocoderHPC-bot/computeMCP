@@ -220,16 +220,18 @@ async def test_production_constructor_sets_wiring_and_submits(tmp_path, monkeypa
     assert gw.provisioner_factory is not None
     assert gw.route_opener is not None
 
-    record = await gw.target_sbatch("frontier", agent(gw))
-    assert record["state"] == "pending"
-    assert record["slurm_job_id"] == "4242"
-    assert record["base_digest"] == "sha256:base123"
+    # Opening the route and submitting a job are separate operations.
+    await gw.open_target("frontier")
     # The production route opener never provisioned and leaves the transport
     # choice and helper argv to the tunnel (direct by default, mux when
     # configured), which deploys the bundle from the resolved remote directory.
     assert opened["target"] == "frontier"
     assert opened["provision"] is False
     assert opened["helper_argv"] is None
+    record = await gw.target_sbatch("frontier", agent(gw))
+    assert record["state"] == "pending"
+    assert record["slurm_job_id"] == "4242"
+    assert record["base_digest"] == "sha256:base123"
     assert runner.calls
 
 
@@ -331,6 +333,10 @@ async def test_two_gateways_create_one_shared_job(tmp_path):
     second = Gateway(cfg, state_root=tmp_path / "shared", provisioner=provisioner)
     first.route_opener = _offline_route_opener
     second.route_opener = _offline_route_opener
+    await asyncio.gather(
+        first.open_target("frontier"),
+        second.open_target("frontier"),
+    )
 
     one, two = await asyncio.gather(
         first.target_shared("frontier", agent(first)),
@@ -395,26 +401,39 @@ async def test_approve_job_limits_round_trip(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# F. sbatch forwards the second factor over HTTP
+# F. shared/sbatch require an open route and reject --2fa/factor
 # ---------------------------------------------------------------------------
-async def test_sbatch_forwards_factor(tmp_path):
+async def test_job_http_commands_reject_factor_and_require_open(tmp_path):
     gw = make_gateway(tmp_path)
-    seen = {}
-
-    async def fake_open_target(name, factor=None, **kwargs):
-        seen["factor"] = factor
-        return gw.public_status(name)
-
-    gw.open_target = fake_open_target
     client = await make_client(gw)
     try:
+        for endpoint in ("shared", "sbatch"):
+            resp = await client.post(
+                f"/v1/targets/frontier/{endpoint}",
+                headers=auth("agent-token"),
+                json={"factor": "otp-1234"},
+            )
+            assert resp.status == 400, await resp.text()
+            assert "factor" in await resp.text()
+
+        # Without an open route, the job commands refuse instead of opening one.
+        for endpoint in ("shared", "sbatch"):
+            resp = await client.post(
+                f"/v1/targets/frontier/{endpoint}",
+                headers=auth("agent-token"),
+            )
+            assert resp.status == 502, await resp.text()
+            assert "target-open frontier" in await resp.text()
+
+        # Opening the route separately lets the command run without a factor.
+        await gw.open_target("frontier")
         resp = await client.post(
             "/v1/targets/frontier/sbatch",
             headers=auth("agent-token"),
-            json={"factor": "otp-1234"},
+            json={"request_id": "after-open"},
         )
         assert resp.status == 200, await resp.text()
-        assert seen["factor"] == "otp-1234"
+        assert (await resp.json())["state"] == "pending"
     finally:
         await client.close()
 
@@ -424,6 +443,7 @@ async def test_sbatch_forwards_factor(tmp_path):
 # ---------------------------------------------------------------------------
 async def test_preview_fields_present(tmp_path):
     gw = make_gateway(tmp_path)
+    await gw.open_target("frontier")
     client = await make_client(gw)
     try:
         shared = await client.post(
@@ -461,6 +481,7 @@ async def test_clean_home_default_and_symlink_escape(tmp_path):
     home_base = tmp_path / "homes"
     target = _target(clean_home="benchmarks/run-42", home_base=str(home_base))
     gw = make_gateway(tmp_path, targets={"frontier": target})
+    await gw.open_target("frontier")
 
     record = await gw.target_sbatch("frontier", agent(gw))
     assert record["home"] == "benchmarks/run-42"
@@ -522,6 +543,7 @@ async def test_multijob_recovery_is_open_only(tmp_path, monkeypatch):
 async def test_shutdown_never_scancels(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner, job_limits={"frontier": 2})
+    await gw.open_target("frontier")
     record = await gw.target_sbatch("frontier", agent(gw))
     await gw.target_shared("frontier", agent(gw))
 
@@ -674,6 +696,7 @@ async def test_find_by_token_addresses_a_known_job_by_id(tmp_path):
 async def test_ambiguous_submit_adopts_token_id_once(tmp_path):
     provisioner = TokenCrashProvisioner(recovered="55555")
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
 
     record = await gw.target_sbatch("frontier", agent(gw))
 
@@ -691,6 +714,7 @@ async def test_ambiguous_submit_adopts_token_id_once(tmp_path):
 async def test_missing_token_keeps_submission_unknown_and_quota(tmp_path):
     provisioner = TokenCrashProvisioner(miss_times=10)
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
 
     with pytest.raises(jobs.SubmissionUncertain):
         await gw.target_sbatch("frontier", agent(gw))
@@ -710,6 +734,7 @@ async def test_missing_token_keeps_submission_unknown_and_quota(tmp_path):
 async def test_reconcile_adopts_token_after_submission_unknown(tmp_path):
     provisioner = TokenCrashProvisioner(recovered="66666", miss_times=1)
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
 
     with pytest.raises(jobs.SubmissionUncertain):
         await gw.target_sbatch("frontier", agent(gw))
@@ -730,6 +755,7 @@ async def test_reconcile_adopts_token_after_submission_unknown(tmp_path):
 async def test_regular_submit_never_consults_token(tmp_path):
     provisioner = CountingProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
 
     record = await gw.target_sbatch("frontier", agent(gw))
 

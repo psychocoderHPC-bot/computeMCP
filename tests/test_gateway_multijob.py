@@ -241,6 +241,7 @@ async def test_open_and_auto_connect_submit_nothing(tmp_path):
 async def test_shared_reuse_and_conflict(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
     client = await make_client(gw)
     try:
         first = await client.post(
@@ -325,6 +326,7 @@ async def test_quota_last_slot_race(tmp_path):
         tmp_path, provisioner=provisioner, job_limits={"frontier": 1}
     )
     who = agent(gw)
+    await gw.open_target("frontier")
     results = await asyncio.gather(
         gw.target_sbatch("frontier", who, request_id="race-1"),
         gw.target_sbatch("frontier", who, request_id="race-2"),
@@ -342,12 +344,14 @@ async def test_quota_zero_disables_and_default_is_one(tmp_path):
     disabled = make_gateway(
         tmp_path / "zero", provisioner=provisioner, job_limits={"frontier": 0}
     )
+    await disabled.open_target("frontier")
     with pytest.raises(jobs.QuotaExceeded):
         await disabled.target_sbatch("frontier", agent(disabled))
     assert provisioner.submit_calls == 0
 
     default = make_gateway(tmp_path / "default", provisioner=provisioner)
     who = agent(default)
+    await default.open_target("frontier")
     await default.target_sbatch("frontier", who, request_id="one")
     with pytest.raises(jobs.QuotaExceeded):
         await default.target_sbatch("frontier", who, request_id="two")
@@ -360,6 +364,7 @@ async def test_quota_zero_disables_and_default_is_one(tmp_path):
 async def test_pending_to_ready_via_fake_scheduler(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
     record = await gw.target_sbatch("frontier", agent(gw))
     assert record["state"] == "pending"
     slurm_id = record["slurm_job_id"]
@@ -385,6 +390,7 @@ async def test_cancel_pending_and_late_ready(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
     who = agent(gw)
+    await gw.open_target("frontier")
     record = await gw.target_sbatch("frontier", who)
     slurm_id = record["slurm_job_id"]
     cancelled = await gw.cancel_job(who, record["job_id"])
@@ -417,6 +423,7 @@ async def test_outage_detach_and_restart_restore(tmp_path):
         tmp_path, provisioner=provisioner, job_limits={"frontier": 2}
     )
     who = agent(gw)
+    await gw.open_target("frontier")
     pending = await gw.target_sbatch("frontier", who, request_id="p1")
     running = await gw.target_sbatch("frontier", who, request_id="p2")
     provisioner.set_state(running["slurm_job_id"], "RUNNING")
@@ -457,6 +464,7 @@ async def test_two_clients_visibility_and_auth(tmp_path):
     gw = make_gateway(
         tmp_path, provisioner=provisioner, job_limits={"frontier": 2}
     )
+    await gw.open_target("frontier")
     client = await make_client(gw)
     try:
         a_private = await client.post(
@@ -624,6 +632,7 @@ async def test_job_poll_schedule_is_fast_until_ready_then_slow(tmp_path):
     gw = make_gateway(tmp_path, provisioner=provisioner)
     clock = {"now": 1000.0}
     gw._job_clock = lambda: clock["now"]
+    await gw.open_target("frontier")
     record = await gw.target_sbatch("frontier", agent(gw))
     job_id = record["job_id"]
     slurm_id = record["slurm_job_id"]
@@ -664,6 +673,7 @@ async def test_job_poll_schedule_is_fast_until_ready_then_slow(tmp_path):
 async def test_job_monitor_waits_when_idle_and_wakes_on_submit(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
     gw._start_job_monitor()
     try:
         await asyncio.sleep(0.06)
@@ -685,6 +695,7 @@ async def test_status_and_list_refresh_unknown_or_stale_jobs(tmp_path):
     )
     clock = {"now": 2000.0}
     gw._job_clock = lambda: clock["now"]
+    await gw.open_target("frontier")
     client = await make_client(gw)
     try:
         submitted = await client.post(
@@ -804,6 +815,7 @@ async def test_direct_job_transport_forwards_relay_and_cleans_up(tmp_path, monke
         return object()
 
     monkeypatch.setattr(gw.backend, "job_connection", fake_job_connection)
+    await gw.open_target("frontier")
     record = await gw.target_sbatch("frontier", agent(gw))
     slurm_id = record["slurm_job_id"]
     provisioner.set_state(slurm_id, "RUNNING")
@@ -861,6 +873,7 @@ async def test_route_reconnect_reattaches_ready_jobs_and_keeps_owner(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
     who = agent(gw)
+    await gw.open_target("frontier")
     submitted = await gw.target_sbatch("frontier", who)
     job_id = submitted["job_id"]
     slurm_id = submitted["slurm_job_id"]
@@ -921,3 +934,106 @@ async def test_mark_lost_stops_non_login_route_tunnel(tmp_path):
     assert gw.runtimes["frontier"].tunnel is None
     assert not tunnel.is_alive()
     await gw.stop()
+
+
+async def test_refresh_multijob_requires_live_route_and_reuses_it(tmp_path, monkeypatch):
+    """Multi-job refresh reattaches jobs on the live route and never reopens it."""
+    from compute_mcp.tunnel import TunnelError
+
+    gw = make_gateway(tmp_path)
+    await gw.open_target("frontier")
+    runtime = gw.runtimes["frontier"]
+    tunnel = runtime.tunnel
+    assert tunnel is not None and tunnel.is_alive()
+
+    calls = []
+
+    async def fake_reattach(name):
+        calls.append(name)
+
+    async def fail_open(*args, **kwargs):
+        pytest.fail("refresh must not open a route")
+
+    monkeypatch.setattr(gw, "_reattach_ready_jobs", fake_reattach)
+    monkeypatch.setattr(gw, "_open_route_transport", fail_open)
+    result = await gw.refresh_target("frontier")
+    assert result["state"] == "connected"
+    assert calls == ["frontier"]
+    assert runtime.tunnel is tunnel
+    assert not getattr(tunnel, "stopped", False)
+
+    # Without the live route, refresh refuses and points to target-open.
+    runtime.tunnel = None
+    runtime.state = "disconnected"
+    with pytest.raises(TunnelError, match="live route connection.*target-open frontier") as excinfo:
+        await gw.refresh_target("frontier")
+    assert "target-open frontier" in str(excinfo.value)
+    assert calls == ["frontier"]
+    await gw.stop()
+
+
+async def test_job_commands_require_live_route_without_opening(tmp_path):
+    """target-shared and target-sbatch never open the route themselves."""
+    from compute_mcp.tunnel import TunnelError
+
+    gw = make_gateway(tmp_path)
+    opened = []
+
+    async def opener(target, route, factor):
+        opened.append(route)
+        return _FakeTunnel(target, route)
+
+    gw.route_opener = opener
+    with pytest.raises(TunnelError, match="target-open frontier") as sbatch_exc:
+        await gw.target_sbatch("frontier", agent(gw))
+    with pytest.raises(TunnelError, match="target-open frontier") as shared_exc:
+        await gw.target_shared("frontier", agent(gw))
+    assert "target-sbatch" in str(sbatch_exc.value)
+    assert "target-shared" in str(shared_exc.value)
+    assert opened == []
+
+    interactive = dataclasses.replace(_target(), interactive_auth=True)
+    gw.config = dataclasses.replace(
+        gw.config, targets={**gw.config.targets, "frontier": interactive}
+    )
+    with pytest.raises(TunnelError, match="target-open frontier --2fa"):
+        await gw.target_sbatch("frontier", agent(gw))
+
+
+async def test_target_connect_keeps_2fa_and_open_supports_job_commands(tmp_path):
+    """target-connect opens the route with --2fa; job commands reuse it."""
+    target = dataclasses.replace(_target(), interactive_auth=True)
+    gw = make_gateway(
+        tmp_path, provisioner=FakeProvisioner(),
+        targets={"frontier": target},
+    )
+    seen = []
+
+    async def opener(target, route, factor):
+        seen.append(factor)
+        return _FakeTunnel(target, route)
+
+    gw.route_opener = opener
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/targets/frontier/connect",
+            headers=auth("agent-token"),
+            json={"factor": "otp-1234"},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["state"] == "connected"
+        assert body["job_state"] == "pending"
+        assert seen == ["otp-1234"]
+
+        # The live route is enough for standalone job commands; no factor.
+        resp = await client.post(
+            "/v1/targets/frontier/shared",
+            headers=auth("agent-token"),
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["job"]["state"] == "pending"
+        assert seen == ["otp-1234"]
+    finally:
+        await client.close()

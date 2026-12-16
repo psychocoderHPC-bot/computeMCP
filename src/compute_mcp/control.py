@@ -221,33 +221,44 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")
 
-    for name, help_ in (
-        ("target-connect", "connect a target"),
-        ("target-refresh", "refresh a target"),
-    ):
-        p = sub.add_parser(name, help=help_)
-        p.add_argument("target")
-        p.add_argument(
-            "--2fa",
-            dest="use_2fa",
-            action="store_true",
-            help="prompt for the second factor (input is hidden); "
-            "target-connect needs it for interactive_auth, target-refresh "
-            "only when no live login connection remains",
-        )
-        p.add_argument(
-            "--set", dest="overrides", action="append", default=None,
-            metavar="KEY=VALUE",
-            help="allocation override (repeatable), e.g. --set gpus-per-node=2",
-        )
-        p.add_argument("--timeout", dest="action_timeout", type=float,
-                       default=argparse.SUPPRESS, metavar="SECONDS",
-                       help="override the request timeout; default is the "
-                       "target's provision_timeout plus a margin")
-        p.add_argument(
-            "--dry-run", action="store_true",
-            help="preview the allocation without connecting (no allocation)",
-        )
+    p = sub.add_parser("target-connect", help="connect a target")
+    p.add_argument("target")
+    p.add_argument(
+        "--2fa",
+        dest="use_2fa",
+        action="store_true",
+        help="prompt for the second factor (input is hidden); "
+        "target-connect needs it for interactive_auth",
+    )
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="allocation override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument("--timeout", dest="action_timeout", type=float,
+                   default=argparse.SUPPRESS, metavar="SECONDS",
+                   help="override the request timeout; default is the "
+                   "target's provision_timeout plus a margin")
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="preview the allocation without connecting (no allocation)",
+    )
+
+    p = sub.add_parser("target-refresh", help="refresh a target")
+    p.add_argument("target")
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="allocation override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument("--timeout", dest="action_timeout", type=float,
+                   default=argparse.SUPPRESS, metavar="SECONDS",
+                   help="override the request timeout; default is the "
+                   "target's provision_timeout plus a margin")
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="preview the allocation without connecting (no allocation)",
+    )
     p = sub.add_parser("target-stop", help="stop a target")
     p.add_argument("target")
 
@@ -278,12 +289,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("target-shared", help="start or reuse a target's shared job")
     p.add_argument("target")
     p.add_argument(
-        "--2fa",
-        dest="use_2fa",
-        action="store_true",
-        help="prompt for the second factor (input is hidden)",
-    )
-    p.add_argument(
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
@@ -306,12 +311,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("target-sbatch", help="submit a private Slurm job")
     p.add_argument("target")
-    p.add_argument(
-        "--2fa",
-        dest="use_2fa",
-        action="store_true",
-        help="prompt for the second factor (input is hidden)",
-    )
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
@@ -504,7 +503,7 @@ async def _run(args: argparse.Namespace) -> int:
         elif cmd == "target-refresh":
             overrides = _parse_overrides(args.overrides)
             if getattr(args, "dry_run", False):
-                payload = _target_body(factor, overrides)
+                payload = _target_body(None, overrides)
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/preview",
                     json_body=payload,
@@ -514,7 +513,7 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/refresh",
-                    json_body=_target_body(factor, overrides),
+                    json_body=_target_body(None, overrides),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
                 _emit_target(args, body)
@@ -557,7 +556,7 @@ async def _run(args: argparse.Namespace) -> int:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/shared",
                     json_body=_submit_body(
-                        factor, overrides, args.root_mode, args.clean_home, None
+                        None, overrides, args.root_mode, args.clean_home, None
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
@@ -577,7 +576,7 @@ async def _run(args: argparse.Namespace) -> int:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/sbatch",
                     json_body=_submit_body(
-                        factor, overrides, args.root_mode, args.clean_home,
+                        None, overrides, args.root_mode, args.clean_home,
                         args.request_id,
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),

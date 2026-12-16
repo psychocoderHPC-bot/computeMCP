@@ -30,9 +30,11 @@ The console is enabled automatically on a TTY and disabled with `--no-console`
 `connect-all`, `stop-all`, `reload`, `clients`, `client <name>`,
 `client-refresh|connect|stop <name> [target]`, `client-kill <name>`,
 `sessions [target]`, `close-session <id>`, `enrollments`,
-`approve <request-id>`, `deny <request-id>`, `quit`. `connect` and `refresh`
-accept `--2fa` for an interactive target; the token is prompted on the
-terminal with hidden input, for example `connect --2fa myTargetHost`.
+`approve <request-id>`, `deny <request-id>`, `quit`. `connect` accepts `--2fa`
+for an interactive target; the token is prompted on the terminal with hidden
+input, for example `connect --2fa myTargetHost`. `open` accepts `--2fa` too.
+`refresh`, `shared`, and `sbatch` have no `--2fa` and only work while the
+target already has a live connection.
 
 The console `approve` does not accept `--job-limit`. Set job limits on the
 operator CLI instead, or edit `[clients.<id>.job_limits]` and reload.
@@ -252,8 +254,8 @@ included. A target without environments keeps its container until it is stopped.
 On a Slurm target the environments also share the route connection and, in
 mux mode, the single mux channel; with direct job transport each job has its
 own direct-tcpip forward on that route. Each environment has its own sandbox,
-shared job, and `job_limits` entry. `target-refresh` reopens the route only if
-no other environment is using it.
+shared job, and `job_limits` entry. `target-refresh` reuses the live route and
+reattaches ready jobs; if the route is gone, use `target-open` to open one.
 
 A login host that limits `MaxSessions` must allow one session per environment
 that is being provisioned at the same time. If a connected target gets its first
@@ -333,8 +335,8 @@ COMPUTEMCP_SBATCH_ARGS:
 
 `target-shared --dry-run` and `target-sbatch --dry-run` forward their
 `--root-mode` and `--clean-home` values into the preview body through
-`_preview_body`, so the preview shows the requested values. Only the 2FA factor
-and the submit `--request-id` are omitted from a preview.
+`_preview_body`, so the preview shows the requested values. The submit
+`--request-id` is omitted from a preview.
 
 ### State root
 
@@ -379,14 +381,15 @@ computeMCP-gatewayctl approve <request-id> --job-limit frontier=2 --job-limit ju
 
 ### Second factor
 
-A `target-open`, `target-shared`, `target-connect`, or `target-refresh` against
-an `interactive_auth` target needs `--2fa`. The factor is used once for a fresh
-login, never persisted or logged, and never replayed. A dry-run never prompts.
-A refresh that still has a live login connection reuses it without a factor.
+A `target-open` or `target-connect` against an `interactive_auth` target needs
+`--2fa`. The factor is used once for a fresh login, never persisted or logged,
+and never replayed. A dry-run never prompts. `target-refresh`, `target-shared`,
+and `target-sbatch` have no `--2fa`: they reuse an existing live connection
+without a factor and never open a new login.
 
-`target-sbatch --2fa` forwards the factor to route opening, so one call can
-open an interactive route and submit the private job. `target-sbatch` accepts
-the same single-use factor rules as the other connect commands.
+Opening the connection and running a job command are separate operations. Run
+`target-open <t>` (with `--2fa` when required) first; `target-connect` keeps its
+`--2fa` for the legacy connect path and for the composed multi-job connect.
 
 ### Submission uncertainty and reconciliation
 
@@ -421,9 +424,10 @@ A missing `squeue` entry alone does not prove that the submission failed.
 
 ### Detach and cancel
 
-Gateway shutdown, route loss, `target-stop`, and `target-refresh` detach a
-Slurm target. They close the route, job connections, and PTY sessions and leave
-the scheduler alone. No `scancel` is sent. Only `job-stop` cancels a job.
+Gateway shutdown, route loss, and `target-stop` detach a Slurm target. They
+close the route, job connections, and PTY sessions and leave the scheduler
+alone. No `scancel` is sent. Only `job-stop` cancels a job. `target-refresh`
+does not detach the route: it reuses the live route and reattaches ready jobs.
 `target-stop` and `target-refresh` are operator-only on a multi-job target.
 
 After a restart, `target-open` restores the shared-job view and `job-list`
@@ -464,15 +468,15 @@ plaintext token in the tokens file).
 | `client <name>` | One client: labels, short token fingerprint, ACL, sessions (admin) |
 | `sessions [target]` | The caller's sessions; `--client <name>`/`all` for admins |
 | `client-connect <name> [target]` | Connect all (or one) of a client's ACL targets |
-| `client-refresh <name> [target]` | Re-run route failover for a client's targets |
+| `client-refresh <name> [target]` | Refresh live connections for a client's targets; targets without a live connection refuse |
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
-| `target-connect <target>` | Connect a target (allocation defaults, or `--set` overrides). On a multi-job Slurm target this opens the route and gets or creates the shared job |
-| `target-refresh <target>` | Re-apply retained/`--set` settings, recreating the allocation. On a multi-job Slurm target this reopens the route and never cancels jobs |
+| `target-connect <target>` | Connect a target (allocation defaults, or `--set` overrides); accepts `--2fa`. On a multi-job Slurm target this opens the route and gets or creates the shared job |
+| `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect` |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
-| `target-shared <target>` | Get or create the target's shared job |
-| `target-sbatch <target>` | Submit one private Slurm job for the caller |
+| `target-shared <target>` | Get or create the target's shared job on an already open route; no `--2fa` |
+| `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; no `--2fa` |
 | `job-list [--target T]` | List the caller's private jobs plus each shared job |
 | `job-status <job_id>` | Show one job, its scheduler state, and effective settings |
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; the job stays intact |
@@ -488,33 +492,41 @@ hashes are never returned, only a short `sha256:` fingerprint.
 
 ### Second factor (`--2fa`)
 
-For an `interactive_auth` target, `target-connect` needs `--2fa`; the command
-prompts for the per-request second factor on the terminal without echoing it.
-A refresh only needs a factor when it cannot reuse a live login connection:
+For an `interactive_auth` target, `target-connect` and `target-open` need
+`--2fa`; the command prompts for the per-request second factor on the terminal
+without echoing it. They establish the connection. `target-refresh`,
+`target-shared`, and `target-sbatch` never accept `--2fa` and never start a new
+login; they only work while the target has an existing live connection. If the
+connection is gone, open it first:
 
 ```bash
 computeMCP-gatewayctl target-connect --2fa myTargetHost
-# live login connection: no factor, no new authentication
+computeMCP-gatewayctl target-open --2fa myTargetHost   # multi-job Slurm route
+# live connection remains: no factor and no new authentication
 computeMCP-gatewayctl target-refresh myTargetHost
-# login connection gone: a fresh login needs a new factor
-computeMCP-gatewayctl target-refresh --2fa myTargetHost
+computeMCP-gatewayctl target-shared myTargetHost
+computeMCP-gatewayctl target-sbatch myTargetHost
+# connection gone: these commands refuse; use target-open or target-connect
 ```
 
-A refresh first fences the old container forward, closes its sessions and
-connections, and reuses the authenticated login connection
-for the close/provision/forward sequence. If that login connection is usable,
-the refresh needs no factor; a supplied factor is ignored. If the connection
-is gone, the refresh reports the 2FA requirement before destructive work and
-needs a fresh factor. The token is not accepted on the command line. It is
-used once per fresh login and is never persisted or logged. The gateway
-submits it at most once: if the server asks again in the same connection, the
-attempt is aborted instead of replaying a one-time code, which would count as
-another failed login and can lock the account. An interactive target does not
-auto-connect or auto-reconnect; a connect or a refresh that needs a fresh
-login without a factor fails closed (state unchanged), and a disconnected
-interactive target also refuses `exec`, session and file requests without
-dialing. When `interactive_auth` is false and `--2fa` is given, the gateway
-warns, ignores the factor, and proceeds with a key-based connect.
+A refresh fences the old container forward, closes its sessions and
+connections, and reuses the authenticated login connection for the
+close/provision/forward sequence on the legacy path. On a multi-job Slurm
+target it reattaches ready jobs over the existing route. `target-shared` and
+`target-sbatch` likewise run only on an existing route. If the connection is
+gone, all three fail before destructive work and direct you to `target-open`
+(multi-job route) or `target-connect` (legacy target), with `--2fa` when the
+target requires it. The token is not accepted on the command line. It is used
+once per fresh login and is never persisted or logged. The gateway submits it
+at most once: if the server asks again in the same connection, the attempt is
+aborted instead of replaying a one-time code, which would count as another
+failed login and can lock the account. An interactive target does not
+auto-connect or auto-reconnect; a connect or open that needs a fresh login
+without a factor fails closed (state unchanged), the job commands refuse
+without a live connection, and a disconnected interactive target also refuses
+`exec`, session and file requests without dialing. When `interactive_auth` is
+false and `--2fa` is given, the gateway warns, ignores the factor, and proceeds
+with a key-based connect.
 
 The factor protects the target's login. While that login is open, every
 environment of the target joins it without a factor, also for other clients
@@ -564,14 +576,18 @@ Lifecycle semantics:
 - **Connected connect with differing settings**: reports a mismatch
   (`needs_refresh: true`); nothing is torn down, the existing allocation
   continues.
-- **Refresh** (`target-refresh <t> --set …`): on the non-Slurm path, applies
-  overrides to the retained resolved settings and recreates the allocation
-  (releases the old one via `close_command`, then provisions a new one). On a
-  multi-job Slurm target, refresh reopens the route only and leaves every job
-  running.
+- **Refresh** (`target-refresh <t> --set …`): requires an existing live
+  connection and never opens a new login. On the non-Slurm path, applies
+  overrides to the retained resolved settings and recreates the allocation over
+  the retained route (releases the old one via `close_command`, then provisions
+  a new one). On a multi-job Slurm target, refresh reuses the existing route,
+  reattaches ready jobs, and leaves every job running. Without a live
+  connection it fails before disrupting anything and directs to `target-open`
+  (multi-job) or `target-connect` (legacy).
 - **Recovery without overrides**: `target-refresh <t>` re-applies the target's
-  retained resolved settings, not the configured defaults, so a previous `--set`
-  request survives route loss or a restart.
+  retained resolved settings while its connection is live. After a lost
+  connection, use `target-open`/`target-connect`; previous `--set` overrides
+  survive those reconnect paths and a gateway restart.
 - **Validation**: overrides resolve before mapping; an explicit partial
   GPU/CPU request that conflicts with a `full`/`exclusive` multi-node policy is
   an error, not a silent replacement.
@@ -829,17 +845,22 @@ POST   /v1/enroll-requests/{request}/deny    # admin
 /v1/files/upload` streams the request body into SFTP without buffering; both
 support large files.
 
-`POST /v1/targets/{target}/connect` and `/refresh` accept an optional JSON body
+`POST /v1/targets/{target}/connect` accepts an optional JSON body
 `{"factor": "...", "set": {"gpus-per-node": 2, ...}}` carrying the per-request
-second factor and allocation overrides. The factor is used once, never
-persisted or logged. `POST /v1/targets/{target}/preview` accepts the same
-override body and returns the rendered plan with no connection state change.
+second factor and allocation overrides. `POST /v1/targets/{target}/refresh`
+accepts only `{"set": {...}}`; it rejects a `factor` field because refresh
+never opens a new login. Use `/open` or `/connect` to establish a connection.
+The factor is used once, never persisted or logged.
+`POST /v1/targets/{target}/preview` accepts the same override body and returns
+the rendered plan with no connection state change.
 
 `POST /v1/targets/{target}/open` accepts `{"factor": "..."}`.
-`POST /v1/targets/{target}/shared` accepts `{"factor": "...", "set": {...},
-"root_mode": "fakeroot|clean"}`. `POST /v1/targets/{target}/sbatch` accepts
-`{"factor": "...", "set": {...}, "root_mode": "...", "clean_home": "...",
-"request_id": "..."}`. `GET /v1/jobs/{job_id}?wait=true&timeout=SECONDS`
+`POST /v1/targets/{target}/shared` accepts `{"set": {...}, "root_mode":
+"fakeroot|clean", "clean_home": "..."}`. `POST /v1/targets/{target}/sbatch`
+accepts `{"set": {...}, "root_mode": "...", "clean_home": "...",
+"request_id": "..."}`. Both `/shared` and `/sbatch` reject a `factor` field
+and require an already open route; use `/open` or `/connect` first.
+`GET /v1/jobs/{job_id}?wait=true&timeout=SECONDS`
 waits for ready or terminal; a timeout returns the current state. Exec and
 every file/session endpoint accept an optional `job_id`; omitting it addresses
 only the target's current shared job.

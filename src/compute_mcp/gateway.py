@@ -2031,8 +2031,9 @@ class Gateway:
             runtime = self.runtimes[name]
             if runtime.state == "connected":
                 # A live target is by definition no longer awaiting a factor, so
-                # clear a flag left over from a factor-less refresh or a previous
-                # loss.  Otherwise the stale flag could mask a real dial failure.
+                # clear a flag left over from a failed interactive attempt or a
+                # previous loss.  Otherwise the stale flag could mask a real dial
+                # failure.
                 if target.transport.kind == "direct":
                     runtime.awaiting_factor = False
                     return runtime
@@ -2057,8 +2058,8 @@ class Gateway:
         if self._needs_factor(target, factor):
             # Fail closed before dialing.  Without a factor the route login is
             # guaranteed to fail, and every such attempt counts as a failed
-            # authentication at the site.  Only connect_target/refresh_target
-            # may supply the per-request factor.
+            # authentication at the site.  Only connect/open paths may supply
+            # the per-request factor.
             runtime.awaiting_factor = True
             runtime.last_error = (
                 "interactive authentication required; run "
@@ -2203,7 +2204,6 @@ class Gateway:
             shared = await self.target_shared(
                 name,
                 client or self._operator_client(),
-                factor=factor,
                 overrides=overrides,
             )
             result.update(shared)
@@ -2247,28 +2247,43 @@ class Gateway:
             result["warning"] = warning
         return result
 
+    def _require_live_route(self, name: str, action: str) -> TargetRuntime:
+        """Return the target runtime or refuse a command needing a login.
+
+        Opening the route is a separate operator action (``target-open`` for a
+        multi-job Slurm target, ``target-connect`` for a legacy target).  The
+        commands that run on an existing route never dial a new connection.
+        """
+        target = self._target(name)
+        runtime = self.runtimes.get(name)
+        if runtime is None or not self._target_connected_live(target, runtime):
+            factor = " --2fa" if target.interactive_auth else ""
+            raise TunnelError(
+                f"target {name!r}: {action} requires a live route connection; "
+                f"run 'target-open {name}{factor}' first"
+            )
+        return runtime
+
     async def refresh_target(
         self,
         name: str,
-        factor: str | None = None,
         *,
         overrides: dict[str, Any] | None = None,
     ) -> dict:
+        """Refresh a target over its existing live connection.
+
+        Refresh never creates a new login or prompts for a second factor.  If
+        the connection is gone, use ``target-open`` (multi-job Slurm route) or
+        ``target-connect`` (legacy target) to establish a fresh one.
+        """
         target = self._target(name)
         if self._is_multijob(target):
-            # Route-only refresh: close the login transport and reopen it.  It
-            # never scancels, so private and shared jobs survive.  Replacing a
-            # shared job is a separate explicit operator action.
-            async with self._lock(name):
-                runtime = self.runtimes[name]
-                runtime.route_epoch += 1
-                if runtime.tunnel is not None:
-                    with contextlib.suppress(Exception):
-                        await runtime.tunnel.stop()
-                    runtime.tunnel = None
-                runtime.state = "disconnected"
-                await self._open_slurm_route_locked(target, runtime, factor)
+            # Route-only refresh: keep the existing authenticated route and
+            # reattach ready jobs.  It never scancels, so private and shared
+            # jobs survive.  Replacing a shared job is a separate explicit
+            # operator action.
             self._ensure_jobs()
+            self._require_live_route(name, "refresh")
             await self._reattach_ready_jobs(name)
             result = self.public_status(name)
             shared = self._active_shared_record(name)
@@ -2287,9 +2302,6 @@ class Gateway:
             provision_env: dict[str, str] | None = None
             if effective or self._env_configured(target):
                 plan, provision_env = self._resolve_allocation(target, effective)
-            warning = self._factor_warning(target, factor)
-            if warning is not None:
-                factor = None  # key-only downstream
 
             direct = target.transport.kind == "direct"
             live = self._target_connected_live(target, runtime)
@@ -2301,23 +2313,14 @@ class Gateway:
             )
 
             if retained:
-                # A usable authenticated login connection is reused: no dial
-                # and no second factor.  A supplied factor stays unused.
+                # A usable authenticated login connection is reused.
                 await self._refresh_live_tunnel(
                     name, target, runtime, plan, effective, provision_env
                 )
-            else:
-                # Without a retained route, cleanup must still precede any
-                # new allocation. A missing factor may defer a hook-free target;
-                # interactive cleanup instead requires manual recovery.  An
-                # environment whose sibling holds the login needs no factor.
-                if (
-                    self._needs_factor(target, factor)
-                    and not (target.close_command or target.bundle)
-                ):
-                    return self._interactive_skip(runtime)
-                # Release the old allocation before provisioning a new one.
-                # The route connection (if any) is still alive here.
+            elif direct and live:
+                # Direct-transport targets have no route login to preserve;
+                # refresh may reconnect the container directly while the
+                # target is already connected.
                 runtime.route_epoch += 1
                 try:
                     await self._run_close_command(name)
@@ -2325,16 +2328,19 @@ class Gateway:
                     runtime.last_error = str(exc)
                     raise
                 await self._stop_locked(name)
-                # Drop the cached container connection so the next exec/session
-                # dials the freshly provisioned endpoint.
                 await self.backend.disconnect(name)
                 await self.sessions.close_for_target(name, reason="refresh")
                 await self._connect_locked(
-                    target, runtime, factor=factor, overrides=effective
+                    target, runtime, factor=None, overrides=effective
+                )
+            else:
+                factor = " --2fa" if target.interactive_auth else ""
+                raise TunnelError(
+                    f"target {name!r}: refresh requires an existing live "
+                    f"connection; run 'target-connect {name}{factor}' to "
+                    "establish one"
                 )
             result = runtime.public(self.sessions.count_for_target(name))
-        if warning:
-            result["warning"] = warning
         return result
 
     async def _refresh_live_tunnel(
@@ -2442,7 +2448,7 @@ class Gateway:
         runtime.awaiting_factor = target.interactive_auth
         # The retained connection may already be dead.  Close only what this
         # refresh still owns, then release the port.  A later explicit
-        # target-refresh (with a factor for an interactive target) may retry.
+        # target-open/connect (with --2fa when required) may retry.
         if new_tunnel is not None and new_tunnel is not old_tunnel:
             with contextlib.suppress(Exception):
                 await new_tunnel.stop()
@@ -2552,7 +2558,7 @@ class Gateway:
         return None
 
     def _interactive_skip(self, runtime: TargetRuntime) -> dict:
-        """Refuse a connect/refresh needing a factor without tearing anything down."""
+        """Refuse a connect needing a factor without tearing anything down."""
         message = (
             "target requires interactive authentication; run "
             f"target-connect --2fa {runtime.name}"
@@ -3465,18 +3471,21 @@ class Gateway:
         self,
         name: str,
         client: Client,
-        factor: str | None = None,
         *,
         overrides: dict[str, Any] | None = None,
         parameters: Mapping[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
     ) -> dict:
-        """Get-or-create the target's single shared job (no quota cost)."""
+        """Get-or-create the target's single shared job (no quota cost).
+
+        Requires an already open route; run ``target-open`` first (with
+        ``--2fa`` when the target requires it).
+        """
         target = self._target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
-        await self.open_target(name, factor=factor)
+        self._require_live_route(name, "target-shared")
         manager = self._ensure_jobs()
         params = dict(parameters or {})
         if overrides:
@@ -3542,15 +3551,18 @@ class Gateway:
         overrides: dict[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
-        factor: str | None = None,
     ) -> dict:
-        """Reserve a quota slot, submit one private job, return it as pending."""
+        """Reserve a quota slot, submit one private job, return it as pending.
+
+        Requires an already open route; run ``target-open`` first (with
+        ``--2fa`` when the target requires it).
+        """
         target = self._target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
             )
-        await self.open_target(name, factor=factor)
+        self._require_live_route(name, "target-sbatch")
         manager = self._ensure_jobs()
         params = dict(parameters or {})
         if overrides:
@@ -3812,10 +3824,14 @@ class Gateway:
             # is operator-only.
             raise web.HTTPForbidden(text="forbidden")
         body = await self._request_json(request)
-        factor = self._body_factor(body)
+        if "factor" in body:
+            raise web.HTTPBadRequest(
+                text="'factor' is not accepted on refresh; use target-open or "
+                "target-connect to establish a connection"
+            )
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.refresh_target(name, factor=factor, overrides=overrides)
+            await self.refresh_target(name, overrides=overrides)
         )
 
     async def h_preview(self, request: web.Request) -> web.Response:
@@ -3867,13 +3883,16 @@ class Gateway:
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
         body = await self._request_json(request)
-        factor = self._body_factor(body)
+        if "factor" in body:
+            raise web.HTTPBadRequest(
+                text="'factor' is not accepted on target-shared; run "
+                "target-open first to establish a connection"
+            )
         overrides = self._body_overrides(body)
         return web.json_response(
             await self.target_shared(
                 name,
                 client,
-                factor=factor,
                 overrides=overrides,
                 parameters=self._body_parameters(body),
                 root_mode=self._body_root_mode(body),
@@ -3888,6 +3907,11 @@ class Gateway:
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
         body = await self._request_json(request)
+        if "factor" in body:
+            raise web.HTTPBadRequest(
+                text="'factor' is not accepted on target-sbatch; run "
+                "target-open first to establish a connection"
+            )
         return web.json_response(
             await self.target_sbatch(
                 name,
@@ -3897,7 +3921,6 @@ class Gateway:
                 overrides=self._body_overrides(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
-                factor=self._body_factor(body),
             )
         )
 
@@ -4804,7 +4827,8 @@ class Gateway:
         if cmd == "help":
             print(
                 "targets | status [target] | connect [--2fa] <t> | "
-                "refresh [--2fa] <t> | reconnect <t> | stop <t> | "
+                "open [--2fa] <t> | refresh <t> | shared <t> | sbatch <t> | "
+                "reconnect <t> | stop <t> | "
                 "connect-all | stop-all | reload |\n"
                 "clients | client <name> | client-refresh <name> | "
                 "client-connect <name> | client-stop <name> | client-kill <name> |\n"
@@ -4819,10 +4843,10 @@ class Gateway:
                 print(self.public_status(args[0]))
             else:
                 self._print_status_table()
-        elif cmd in ("connect", "refresh"):
+        elif cmd == "connect":
             use_2fa, rest = self._parse_2fa_flag(list(args))
             if len(rest) != 1:
-                print(f"usage: {cmd} <target> [--2fa]")
+                print("usage: connect <target> [--2fa]")
                 return True
             factor = None
             if use_2fa:
@@ -4831,22 +4855,32 @@ class Gateway:
                 except FactorPromptError as exc:
                     print(f"error: {exc}")
                     return True
-            if cmd == "connect":
-                print(await self.connect_target(rest[0], factor=factor))
-            else:
-                print(await self.refresh_target(rest[0], factor=factor))
-        elif cmd == "open":
-            if len(args) != 1:
-                print("usage: open <target>")
+            print(await self.connect_target(rest[0], factor=factor))
+        elif cmd == "refresh":
+            if len(args) != 1 or args[0].startswith("--"):
+                print("usage: refresh <target>")
                 return True
-            print(await self.open_target(args[0]))
+            print(await self.refresh_target(args[0]))
+        elif cmd == "open":
+            use_2fa, rest = self._parse_2fa_flag(list(args))
+            if len(rest) != 1:
+                print("usage: open <target> [--2fa]")
+                return True
+            factor = None
+            if use_2fa:
+                try:
+                    factor = prompt_factor()
+                except FactorPromptError as exc:
+                    print(f"error: {exc}")
+                    return True
+            print(await self.open_target(rest[0], factor=factor))
         elif cmd == "shared":
-            if len(args) != 1:
+            if len(args) != 1 or args[0].startswith("--"):
                 print("usage: shared <target>")
                 return True
             print(await self.target_shared(args[0], self._operator_client()))
         elif cmd == "sbatch":
-            if len(args) != 1:
+            if len(args) != 1 or args[0].startswith("--"):
                 print("usage: sbatch <target>")
                 return True
             print(await self.target_sbatch(args[0], self._operator_client()))
@@ -4870,7 +4904,7 @@ class Gateway:
                 print(f"usage: {cmd} <target>")
                 return True
             if cmd == "reconnect":
-                # refresh without a factor: interactive targets warn and skip.
+                # Refresh only the existing live connection; no new login.
                 print(await self.refresh_target(args[0]))
             else:
                 print(await self.stop_target(args[0]))
