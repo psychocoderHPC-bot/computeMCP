@@ -122,9 +122,15 @@ async def connect_ssh(
     passphrase: str | None = None,
     interactive: bool = False,
     connect_timeout: float = 10.0,
+    ambient_agent: bool = True,
     **kwargs,
 ) -> asyncssh.SSHClientConnection:
-    """Authenticate through local identities and report network failures distinctly."""
+    """Authenticate through local identities and report network failures distinctly.
+
+    ``ambient_agent=False`` keeps asyncssh from adding the agent of
+    SSH_AUTH_SOCK (or an ssh_config ``IdentityAgent``) to ``client_keys`` and
+    from forwarding it, also when ``agent_path`` is not set.
+    """
     try:
         async with authentication_keys(
             client_keys or (),
@@ -140,7 +146,11 @@ async def connect_ssh(
                 client_keys=keys,
                 passphrase=passphrase,
                 connect_timeout=connect_timeout,
-                **({"agent_path": None, "agent_forwarding": False} if agent_path is not None else {}),
+                **(
+                    {"agent_path": None, "agent_forwarding": False}
+                    if agent_path is not None or not ambient_agent
+                    else {}
+                ),
                 **kwargs,
             )
     except AgentError as exc:
@@ -1190,7 +1200,13 @@ class SSHBackend:
                 username=username,
                 client_keys=client_keys,
                 agent_path=target.agent_path,
-                identities_only=bool(target.client_public_key),
+                # The container sshd is untrusted: never forward the agent to it,
+                # and never let asyncssh add the ambient agent beside the
+                # container key.  Otherwise every agent key is offered before
+                # client_key and a full agent hits the sshd's MaxAuthTries.  An
+                # opted-in agent (agent_path) only supplies the container key.
+                ambient_agent=False,
+                identities_only=bool(target.client_key or target.client_public_key),
                 passphrase=passphrase,
                 interactive=active_prompter is not None,
                 known_hosts=known_hosts,
