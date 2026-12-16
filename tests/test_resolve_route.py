@@ -317,3 +317,75 @@ async def test_route_agent_settings_require_opt_in(monkeypatch, agent_path, over
         name="test", fallback_user="tester", agent_path=agent_path,
     )
     assert result["agent_path"] == ((override or agent_path) if agent_path else None)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("false", False), ("no", False), ("true", True), (None, True)],
+)
+async def test_resolve_route_reads_pubkey_authentication(monkeypatch, value, expected):
+    fields = {"hostname": "login.example"}
+    if value is not None:
+        fields["pubkeyauthentication"] = value
+
+    async def fake_g(alias, ssh):
+        return _g_output(**fields)
+
+    monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_g)
+    info = await _resolve_route("route", SSHConfig())
+    assert info["pubkey"] is expected
+
+
+async def _dial_route_hop(monkeypatch, info, *, client_keys, agent_path):
+    """Dial one hop through the real route path and capture asyncssh.connect."""
+    import asyncssh
+    from contextlib import asynccontextmanager
+
+    class FakeAgent:
+        async def get_keys(self):
+            return [asyncssh.generate_private_key("ssh-ed25519")]
+
+    @asynccontextmanager
+    async def fake_agent(path):
+        yield FakeAgent()
+
+    seen = {}
+
+    async def fake_connect(host, **kwargs):
+        seen.update(kwargs)
+        return "connection"
+
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/nonexistent/agent.sock")
+    monkeypatch.setattr(asyncssh, "connect_agent", fake_agent)
+    monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    result = await _dial_hop(
+        info, tunnel=None, client_keys=client_keys, prompter=None, pin=None,
+        ssh=SSHConfig(), name="test", fallback_user="tester", agent_path=agent_path,
+    )
+    assert result == "connection"
+    return seen
+
+
+async def test_legacy_route_hop_never_forwards_the_agent(monkeypatch, tmp_path):
+    # asyncssh would take ForwardAgent from ~/.ssh/config when not told.
+    key = tmp_path / "route"
+    key.write_text("key")
+    seen = await _dial_route_hop(
+        monkeypatch, _route("route", identityfiles=(str(key),)),
+        client_keys=[str(key)], agent_path=None,
+    )
+    assert seen["client_keys"] == [str(key)]
+    assert seen["agent_forwarding"] is False
+
+
+@pytest.mark.parametrize("agent_path", [None, "SSH_AUTH_SOCK"])
+async def test_route_hop_without_pubkey_offers_no_key(monkeypatch, tmp_path, agent_path):
+    key = tmp_path / "route"
+    key.write_text("key")
+    seen = await _dial_route_hop(
+        monkeypatch, _route("route", identityfiles=(str(key),), pubkey=False),
+        client_keys=[str(key)], agent_path=agent_path,
+    )
+    # client_keys=None makes asyncssh skip key files and the agent alike.
+    assert seen["client_keys"] is None
+    assert seen["agent_forwarding"] is False

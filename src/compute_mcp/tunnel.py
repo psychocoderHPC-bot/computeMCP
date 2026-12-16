@@ -226,7 +226,8 @@ async def _resolve_route(
     """Resolve an OpenSSH alias into connection parameters via ``ssh -G``.
 
     Returns a dict with ``hostname``, ``user`` (or ``None``), ``port``,
-    ``identityfiles`` (expanded, all repetitions) and ``jumps``: an ordered
+    ``identityfiles`` (expanded, all repetitions), ``pubkey`` (False for
+    ``PubkeyAuthentication no``) and ``jumps``: an ordered
     tuple of recursively resolved :func:`_resolve_route` results for the
     ``ProxyJump`` chain, client-nearest first.  Nothing is cached, so a config
     reload takes effect on the next call.
@@ -242,6 +243,7 @@ async def _resolve_route(
     user: str | None = None
     port: int | None = None
     identityfiles: list[str] = []
+    pubkey = True
     proxyjump = ""
     proxycommand = ""
     agent_path = None
@@ -263,6 +265,9 @@ async def _resolve_route(
                 port = int(value)
         elif key == "identityfile" and value:
             identityfiles.append(os.path.expanduser(_unquote(value)))
+        elif key == "pubkeyauthentication":
+            # ``ssh -G`` prints "false" for no; older releases print "no".
+            pubkey = value.lower() not in ("false", "no")
         elif key == "proxyjump":
             proxyjump = value
         elif key == "proxycommand":
@@ -299,6 +304,7 @@ async def _resolve_route(
         "user": user,
         "port": port if port is not None else 22,
         "identityfiles": tuple(identityfiles),
+        "pubkey": pubkey,
         "jumps": tuple(jumps),
         "agent_path": agent_path,
         "identities_only": identities_only,
@@ -399,6 +405,12 @@ async def _dial_hop(
     # asyncssh's "unset" sentinel is (), not None: passing None crashes in
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
+    if not info.get("pubkey", True):
+        # PubkeyAuthentication no: no key file and no agent key.  Without keys
+        # and agent_path the legacy path passes client_keys=None to asyncssh,
+        # which then neither loads key files nor contacts an agent.
+        client_keys = []
+        agent_path = None
     return await dial_route(
         name=name,
         host=host,

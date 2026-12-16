@@ -641,6 +641,9 @@ async def dial_route(
             identities_only=identities_only,
             passphrase=passphrase,
             interactive=prompter is not None,
+            # Never forward the agent to a route host, whatever ssh_config
+            # says; connect_ssh already does so in agent mode.
+            **({"agent_forwarding": False} if agent_path is None else {}),
             known_hosts=selected_known_hosts,
             client_factory=client_factory,
             server_host_key_algs=host_key_algorithms or (),
