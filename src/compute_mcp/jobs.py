@@ -57,6 +57,14 @@ STOPPING = "stopping"
 TERMINAL = "terminal"
 SUBMISSION_UNKNOWN = "submission_unknown"
 
+# Where the cluster keeps a job's state directory (``remote_state``).
+# ``target``: under the target's storage root, which the bundle derives on the
+# cluster.  ``gateway``: under the gateway's own state root, the layout of
+# records written before this field existed; it needs that root on storage
+# the cluster shares.
+REMOTE_STATE_TARGET = "target"
+REMOTE_STATE_GATEWAY = "gateway"
+
 VALID_STATES = frozenset(
     {
         SUBMITTING,
@@ -329,6 +337,7 @@ class JobRecord:
     generation: int = 0
     terminal_reason: str | None = None
     correlation_token: str = field(default_factory=new_correlation_token)
+    remote_state: str = REMOTE_STATE_TARGET
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
     submitted_at: float | None = None
@@ -351,6 +360,8 @@ class JobRecord:
             raise JobError("parameters must be a dict")
         if not isinstance(self.correlation_token, str) or not self.correlation_token:
             raise JobError("correlation_token must be a non-empty string")
+        if self.remote_state not in (REMOTE_STATE_TARGET, REMOTE_STATE_GATEWAY):
+            raise JobError(f"invalid remote_state: {self.remote_state!r}")
 
     # -- serialisation ------------------------------------------------------
 
@@ -379,6 +390,7 @@ class JobRecord:
             "generation": self.generation,
             "terminal_reason": self.terminal_reason,
             "correlation_token": self.correlation_token,
+            "remote_state": self.remote_state,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "submitted_at": self.submitted_at,
@@ -419,6 +431,9 @@ class JobRecord:
             generation=int(payload.get("generation") or 0),
             terminal_reason=payload.get("terminal_reason"),
             correlation_token=payload.get("correlation_token") or new_correlation_token(),
+            # A record without the field predates it and kept its cluster state
+            # under the gateway's (then shared) state root.
+            remote_state=str(payload.get("remote_state") or REMOTE_STATE_GATEWAY),
             created_at=float(payload.get("created_at") or _now()),
             updated_at=float(payload.get("updated_at") or _now()),
             submitted_at=payload.get("submitted_at"),

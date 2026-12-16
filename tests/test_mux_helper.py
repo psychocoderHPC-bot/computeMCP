@@ -12,7 +12,6 @@ implementations, not just the gateway side against itself.
 
 import asyncio
 import importlib.util
-import json
 import pathlib
 import socket
 import subprocess
@@ -85,7 +84,7 @@ class RelayServer:
             await self._server.wait_closed()
 
 
-async def spawn_helper(registry_path):
+async def spawn_helper():
     parent, child = socket.socketpair()
     child_fd = child.fileno()
     proc = await asyncio.create_subprocess_exec(
@@ -93,8 +92,6 @@ async def spawn_helper(registry_path):
         str(HELPER),
         "--fd",
         str(child_fd),
-        "--registry",
-        str(registry_path),
         pass_fds=(child_fd,),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
@@ -117,10 +114,8 @@ async def stop_helper(proc, mux):
         await proc.wait()
 
 
-def write_registry(tmp_path, mapping):
-    path = tmp_path / "registry.json"
-    path.write_text(json.dumps(mapping), encoding="utf-8")
-    return path
+def endpoint(relay):
+    return "127.0.0.1:%d" % relay.port
 
 
 async def read_exactly(stream, size):
@@ -135,22 +130,19 @@ async def read_exactly(stream, size):
     return bytes(received)
 
 
-async def test_open_routes_to_the_right_relay_and_streams_are_isolated(tmp_path):
+async def test_open_routes_to_the_right_relay_and_streams_are_isolated():
     relay_a = await RelayServer(b"A:").start()
     relay_b = await RelayServer(b"B:").start()
-    registry = write_registry(
-        tmp_path,
-        {
-            "job-a": "127.0.0.1:%d" % relay_a.port,
-            "job-b": {"host": "127.0.0.1", "port": relay_b.port},
-        },
-    )
-    proc, mux = await spawn_helper(registry)
+    proc, mux = await spawn_helper()
     try:
-        stream_a = await mux.open_stream("job-a", timeout=TIMEOUT)
+        stream_a = await mux.open_stream(
+            "job-a", endpoint=endpoint(relay_a), timeout=TIMEOUT
+        )
         assert await read_exactly(stream_a, 2) == b"A:"
 
-        stream_b = await mux.open_stream("job-b", timeout=TIMEOUT)
+        stream_b = await mux.open_stream(
+            "job-b", endpoint=endpoint(relay_b), timeout=TIMEOUT
+        )
         assert await read_exactly(stream_b, 2) == b"B:"
 
         # A write on one stream must never surface on the other.
@@ -167,12 +159,13 @@ async def test_open_routes_to_the_right_relay_and_streams_are_isolated(tmp_path)
         await relay_b.stop()
 
 
-async def test_eof_propagates_through_the_helper(tmp_path):
+async def test_eof_propagates_through_the_helper():
     relay = await RelayServer(b"R:").start()
-    registry = write_registry(tmp_path, {"job-eof": "127.0.0.1:%d" % relay.port})
-    proc, mux = await spawn_helper(registry)
+    proc, mux = await spawn_helper()
     try:
-        stream = await mux.open_stream("job-eof", timeout=TIMEOUT)
+        stream = await mux.open_stream(
+            "job-eof", endpoint=endpoint(relay), timeout=TIMEOUT
+        )
         assert await read_exactly(stream, 2) == b"R:"
         await stream.write(b"ping")
         assert await read_exactly(stream, 4) == b"ping"
@@ -184,30 +177,57 @@ async def test_eof_propagates_through_the_helper(tmp_path):
         await relay.stop()
 
 
-async def test_unknown_job_returns_open_error(tmp_path):
-    registry = write_registry(tmp_path, {})
-    proc, mux = await spawn_helper(registry)
+async def test_open_without_endpoint_returns_open_error():
+    proc, mux = await spawn_helper()
     try:
-        with pytest.raises(OpenError):
+        with pytest.raises(OpenError) as excinfo:
             await mux.open_stream("missing-job", timeout=TIMEOUT)
+        assert "names no relay endpoint" in str(excinfo.value)
         # The helper and connection survive a rejected OPEN.
         live = await RelayServer(b"L:").start()
-        registry.write_text(
-            json.dumps({"job-live": "127.0.0.1:%d" % live.port}),
-            encoding="utf-8",
+        stream = await mux.open_stream(
+            "job-live", endpoint=endpoint(live), timeout=TIMEOUT
         )
-        stream = await mux.open_stream("job-live", timeout=TIMEOUT)
         assert await read_exactly(stream, 2) == b"L:"
         await live.stop()
     finally:
         await stop_helper(proc, mux)
 
 
-async def test_helper_exits_without_deadlock_when_the_gateway_closes(tmp_path):
+@pytest.mark.parametrize(
+    "bad",
+    ["192.0.2.1:22", "example.org:22", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:x"],
+)
+async def test_open_refuses_an_endpoint_that_is_not_a_loopback_port(bad):
+    """The helper dials loopback relays only, whatever the gateway sends."""
+    proc, mux = await spawn_helper()
+    try:
+        with pytest.raises(OpenError):
+            await mux.open_stream("job-bad", endpoint=bad, timeout=TIMEOUT)
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_open_reports_a_relay_that_does_not_answer():
+    relay = await RelayServer(b"X:").start()
+    port = relay.port
+    await relay.stop()
+    proc, mux = await spawn_helper()
+    try:
+        with pytest.raises(OpenError):
+            await mux.open_stream(
+                "job-gone", endpoint="127.0.0.1:%d" % port, timeout=TIMEOUT
+            )
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_helper_exits_without_deadlock_when_the_gateway_closes():
     relay = await RelayServer(b"D:").start()
-    registry = write_registry(tmp_path, {"job-deadlock": "127.0.0.1:%d" % relay.port})
-    proc, mux = await spawn_helper(registry)
-    stream = await mux.open_stream("job-deadlock", timeout=TIMEOUT)
+    proc, mux = await spawn_helper()
+    stream = await mux.open_stream(
+        "job-deadlock", endpoint=endpoint(relay), timeout=TIMEOUT
+    )
     assert await read_exactly(stream, 2) == b"D:"
 
     await mux.close()
@@ -220,7 +240,7 @@ async def test_helper_exits_without_deadlock_when_the_gateway_closes(tmp_path):
         await relay.stop()
 
 
-def test_version_and_help_paths_do_not_need_a_registry():
+def test_version_and_help_paths():
     version = subprocess.run(
         [sys.executable, str(HELPER), "--version"],
         capture_output=True,
@@ -228,7 +248,7 @@ def test_version_and_help_paths_do_not_need_a_registry():
         timeout=30,
     )
     assert version.returncode == 0
-    assert "protocol 1" in version.stdout
+    assert "protocol 2" in version.stdout
 
     helped = subprocess.run(
         [sys.executable, str(HELPER), "--help"],
@@ -237,7 +257,21 @@ def test_version_and_help_paths_do_not_need_a_registry():
         timeout=30,
     )
     assert helped.returncode == 0
-    assert "--registry" in helped.stdout
+    assert "--registry" not in helped.stdout
+
+
+def test_registry_option_is_gone(tmp_path):
+    """No argument names a gateway-side path, so a separate host works."""
+    result = subprocess.run(
+        [sys.executable, str(HELPER), "--registry", str(tmp_path / "r.json")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    # The option is gone: a gateway that still passes it is too old for this
+    # helper, and says so through argparse rather than a missing file.
+    assert result.returncode == 2
+    assert "unrecognized arguments: --registry" in result.stderr
 
 
 def test_old_python_check_errors_cleanly(monkeypatch, capsys):
@@ -249,95 +283,3 @@ def test_old_python_check_errors_cleanly(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "Python >=" in err
     assert "99.0" in err
-
-
-# ---------------------------------------------------------------------------
-# Registry preflight: a missing/unreadable/malformed registry is not an
-# unknown job.  The helper names the path and the shared-state_root contract,
-# fails fast at startup, and reports the same text on OPEN.
-# ---------------------------------------------------------------------------
-
-def _assert_registry_error(message, path):
-    assert "registry_unreadable" in message
-    assert str(path) in message
-    assert "state_root" in message
-    assert "shared" in message
-
-
-def test_load_registry_rejects_missing_file(tmp_path):
-    module = load_helper_module()
-    missing = tmp_path / "absent.json"
-    with pytest.raises(module.RegistryUnreadable) as excinfo:
-        module.load_registry(str(missing))
-    _assert_registry_error(str(excinfo.value), missing)
-
-
-def test_load_registry_rejects_unreadable_file(tmp_path, monkeypatch):
-    module = load_helper_module()
-    path = tmp_path / "registry.json"
-    path.write_text("{}", encoding="utf-8")
-    real_open = open
-
-    def deny(target, *args, **kwargs):
-        if str(target) == str(path):
-            raise PermissionError("permission denied")
-        return real_open(target, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.open", deny)
-    with pytest.raises(module.RegistryUnreadable) as excinfo:
-        module.load_registry(str(path))
-    _assert_registry_error(str(excinfo.value), path)
-
-
-def test_load_registry_rejects_malformed_json(tmp_path):
-    module = load_helper_module()
-    path = tmp_path / "registry.json"
-    path.write_text("{not json", encoding="utf-8")
-    with pytest.raises(module.RegistryUnreadable) as excinfo:
-        module.load_registry(str(path))
-    message = str(excinfo.value)
-    _assert_registry_error(message, path)
-    assert "not valid JSON" in message
-
-
-def test_load_registry_accepts_good_file(tmp_path):
-    module = load_helper_module()
-    path = write_registry(tmp_path, {"job-a": "127.0.0.1:1234"})
-    assert module.load_registry(str(path)) == {"job-a": ("127.0.0.1", 1234)}
-    assert module.preflight_registry(str(path)) is True
-
-
-def test_startup_exits_nonzero_when_registry_is_unreadable(tmp_path):
-    missing = tmp_path / "absent.json"
-    result = subprocess.run(
-        [sys.executable, str(HELPER), "--registry", str(missing)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode != 0
-    _assert_registry_error(result.stderr, missing)
-
-
-async def test_open_after_registry_disappears_reports_registry_unreadable(
-    tmp_path,
-):
-    registry = write_registry(tmp_path, {})
-    proc, mux = await spawn_helper(registry)
-    relay = await RelayServer(b"K:").start()
-    try:
-        registry.unlink()
-        with pytest.raises(OpenError) as excinfo:
-            await mux.open_stream("job-x", timeout=TIMEOUT)
-        _assert_registry_error(str(excinfo.value), registry)
-
-        # The helper survives the failed OPEN and re-reads the registry.
-        registry.write_text(
-            json.dumps({"job-x": "127.0.0.1:%d" % relay.port}),
-            encoding="utf-8",
-        )
-        stream = await mux.open_stream("job-x", timeout=TIMEOUT)
-        assert await read_exactly(stream, 2) == b"K:"
-    finally:
-        await stop_helper(proc, mux)
-        await relay.stop()

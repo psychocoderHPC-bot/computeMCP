@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import re
 
 import asyncssh
@@ -540,10 +539,6 @@ async def test_slurm_environments_share_one_route(config_file, tmp_path):
     names = ["host", "host.a", "host.b"]
     await asyncio.gather(*(gateway.open_target(name) for name in names))
     assert len(opened) == 1
-    # The one helper process has to find the jobs of every environment.
-    paths = {gateway._write_route_registry(name) for name in names}
-    assert [path.name for path in paths] == ["host.json"]
-    assert json.loads(paths.pop().read_text()) == {}
     for name in names[:2]:
         await gateway.stop_target(name)
     assert opened[0].alive

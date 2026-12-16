@@ -225,9 +225,11 @@ async def test_production_constructor_sets_wiring_and_submits(tmp_path, monkeypa
     assert record["slurm_job_id"] == "4242"
     assert record["base_digest"] == "sha256:base123"
     # The production route opener used the T5 mux helper and never provisioned.
+    # It leaves the helper argv to the tunnel, which deploys the bundle and
+    # runs the helper from the resolved remote directory.
     assert opened["target"] == "frontier"
     assert opened["provision"] is False
-    assert any("computemcp-mux.py" in part for part in opened["helper_argv"])
+    assert opened["helper_argv"] is None
     assert runner.calls
 
 
@@ -281,7 +283,6 @@ async def test_bundle_stage_env_contract_and_digest(tmp_path):
         "COMPUTEMCP_CLEAN_HOME",
         "COMPUTEMCP_HOME_BASE",
         "COMPUTEMCP_CORRELATION_TOKEN",
-        "COMPUTEMCP_STATE_DIR",
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_SRUN_ARGS",
     ):
@@ -292,6 +293,18 @@ async def test_bundle_stage_env_contract_and_digest(tmp_path):
     assert env["COMPUTEMCP_ROOT_MODE"] == "clean"
     assert env["COMPUTEMCP_CLEAN_HOME"] == "benchmarks/run-42"
     assert env["COMPUTEMCP_CORRELATION_TOKEN"] == "token-77"
+    # The cluster keeps the job's state under the target's storage root,
+    # which the bundle derives from the job id: no gateway path is sent.
+    assert record.remote_state == jobs.REMOTE_STATE_TARGET
+    assert "COMPUTEMCP_STATE_DIR" not in env
+    # A record from before ``remote_state`` keeps its cluster state where it
+    # was: under the gateway's state root, which it needed on shared storage.
+    record.remote_state = jobs.REMOTE_STATE_GATEWAY
+    legacy = adapter._stage_env(record)
+    assert legacy["COMPUTEMCP_STATE_DIR"] == str(
+        gw.state_root / "jobs" / record.job_id
+    )
+    record.remote_state = jobs.REMOTE_STATE_TARGET
     # The helper turns this token into sbatch --comment.
     script = (
         Path("src/compute_mcp/bundles/computemcp-slurm/computemcp-provision.sh")
@@ -622,6 +635,42 @@ async def test_bundle_find_by_token_observe_contract(tmp_path):
     assert await adapter.find_by_token("   ") is None
 
 
+async def test_find_by_token_addresses_a_known_job_by_id(tmp_path):
+    """A known intent record is found again on the cluster by its job id."""
+    target = _target()
+    gw = Gateway(
+        _config({"frontier": target}),
+        state_root=tmp_path / "state",
+        provisioner=FakeProvisioner(),
+    )
+    gw._ensure_jobs()
+    record = jobs.JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="r",
+        owner_client_id="agent",
+        target="frontier",
+        kind="private",
+        correlation_token="cmcp-token-9",
+    )
+    gw.job_store.save_record(record)
+    runner = TokenRunner("SLURM_JOB_ID 4243\nSTATE pending\n")
+    adapter = BundleStageProvisioner(
+        gw, target, run=runner, deploy_dir="/tmp/cmcp", connection=object()
+    )
+
+    assert await adapter.find_by_token("cmcp-token-9") == "4243"
+    env = runner.calls[-1]["env"]
+    assert env["COMPUTEMCP_JOB_ID"] == record.job_id
+    assert "COMPUTEMCP_STATE_DIR" not in env
+
+    # A record from before ``remote_state`` still points at its old directory.
+    record.remote_state = jobs.REMOTE_STATE_GATEWAY
+    gw.job_store.save_record(record)
+    assert await adapter.find_by_token("cmcp-token-9") == "4243"
+    env = runner.calls[-1]["env"]
+    assert env["COMPUTEMCP_STATE_DIR"] == str(gw.state_root / "jobs" / record.job_id)
+
+
 async def test_ambiguous_submit_adopts_token_id_once(tmp_path):
     provisioner = TokenCrashProvisioner(recovered="55555")
     gw = make_gateway(tmp_path, provisioner=provisioner)
@@ -693,13 +742,6 @@ async def test_regular_submit_never_consults_token(tmp_path):
 # ---------------------------------------------------------------------------
 # L. close fallback: never open a second route while a channel is live
 # ---------------------------------------------------------------------------
-def test_mux_registry_lives_under_the_shared_state_root(tmp_path):
-    """The registry path is state_root/mux/<target>.json, never a temp dir."""
-    gw = make_gateway(tmp_path)
-    path = gw._registry_path("frontier")
-    assert path == tmp_path / "state" / "mux" / "frontier.json"
-
-
 async def test_close_fallback_skips_dial_while_stale_channel_is_live(
     tmp_path, monkeypatch, caplog
 ):
@@ -748,13 +790,8 @@ async def test_close_fallback_skips_dial_while_stale_channel_is_live(
 # ---------------------------------------------------------------------------
 # M. mux OPEN_ERR text reaches the caller
 # ---------------------------------------------------------------------------
-async def test_error_middleware_surfaces_mux_registry_error():
-    message = (
-        "registry_unreadable: cannot read /shared/state/mux/frontier.json: "
-        "No such file or directory (the mux registry lives under the shared "
-        "state_root; that directory must be shared between the gateway and "
-        "login nodes)"
-    )
+async def test_error_middleware_surfaces_mux_open_error():
+    message = "[Errno 111] Connect call failed ('127.0.0.1', 40123)"
 
     async def handler(request):
         raise OpenError(message)
@@ -762,5 +799,5 @@ async def test_error_middleware_surfaces_mux_registry_error():
     with pytest.raises(web.HTTPBadGateway) as excinfo:
         await _error_middleware(SimpleNamespace(), handler)
 
-    assert "registry_unreadable" in excinfo.value.text
-    assert "/shared/state/mux/frontier.json" in excinfo.value.text
+    assert "127.0.0.1" in excinfo.value.text
+    assert "40123" in excinfo.value.text

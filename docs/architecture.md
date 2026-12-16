@@ -175,16 +175,17 @@ Stream zero carries control messages as small JSON payloads. Non-zero streams
 carry raw `DATA` frames. Flow control is credit based per stream, and `EOF` is
 ordered after queued data.
 
-For each `OPEN(job_id)`, the helper reads its loopback relay registry, dials the
-relay registered for that job, and pumps opaque container SSH bytes. The gateway
+Each `OPEN` names the job and the loopback relay endpoint (`host:port`) of that
+job. The helper checks that the endpoint is a loopback address, dials it, and
+pumps opaque container SSH bytes. The gateway
 keeps the container SSH key and host-key verification. A slow job stream cannot
 stall control messages or another job because the mux schedules streams and
 bounds every buffer.
 
 The gateway keys its inner SSH cache, locks, and cleanup by job identity and
 endpoint generation. Stopping job B never detaches job A's cached connection.
-The registry maps a `job_id` to a loopback relay endpoint and is rewritten when
-a job becomes ready or is cancelled. Relay ports stay internal to the gateway
+The gateway takes the endpoint from the job record, which the `attach` stage
+filled in when the job became ready. Relay ports stay internal to the gateway
 and helper.
 
 The environments of one target share the route connection and, on Slurm, the
@@ -192,12 +193,26 @@ helper. `TunnelManager` hands out a lease to each of them, and the last released
 lease closes the connection. Everything else, such as runtime state, container,
 and SSH cache, is kept per environment as if it were a target.
 
-The registry file is `<state_root>/mux/<target>.json`. The gateway writes it on
-the gateway host and the helper reads it on the login node, so `state_root` must
-be the same absolute path on both. A missing or unreadable file makes the helper
-reject `OPEN` with `registry_unreadable: cannot read <path> ...`. The gateway
-maps that rejection to HTTP 502. Retrying does not help; the operator must put
-the state root on shared storage.
+The helper keeps no state and reads no file of the gateway, so the gateway
+host and the login node share no storage. The route deploys the bundle (or
+confirms its marker) before it starts the helper, so the helper always speaks
+the gateway's protocol version. The deploy directory is resolved on the remote
+account first: a `$HOME` or `~` in it never reaches the helper command
+literally. When the helper exits before the version handshake, the gateway
+error carries the last lines the helper wrote to stderr.
+
+Protocol version 2 (this revision) differs from version 1 only in `OPEN`:
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| Helper command | `computemcp-mux.py --registry <state_root>/mux/<target>.json` | `computemcp-mux.py` |
+| `OPEN` payload | `{"type":"OPEN","stream_id":N,"job_id":"..."}` | `{"type":"OPEN","stream_id":N,"job_id":"...","endpoint":"127.0.0.1:PORT"}` |
+| Endpoint source | Helper reads the registry file on every `OPEN` | Gateway sends it from the job record |
+| Missing endpoint | `OPEN_ERR` "not in the relay registry" | `OPEN_ERR` "names no relay endpoint" |
+
+Both sides send `VERSION` with `version` 2 and `min_version` 2, so a version-1
+peer fails the handshake with `version mismatch` instead of misreading an
+`OPEN`.
 
 ## Shared and private jobs
 
@@ -224,9 +239,16 @@ explicit `job_id` addresses that job after target and ownership checks.
 The gateway resolves the durable state root from `--state-dir`, then
 `COMPUTEMCP_STATE_DIR`, then `<config-dir>/state`. It has no temporary
 fallback: without one of those three, startup fails with
-`no durable job state root`. For a Slurm target the root must be on storage
-visible at the same absolute path to the gateway and the login/compute nodes,
-because the mux helper reads `<state_root>/mux/<target>.json` there.
+`no durable job state root`. The root is local to the gateway.
+
+On the cluster the bundle keeps each job's runtime files (Slurm id, readiness,
+relay port, correlation token) under
+`<storage-root>/<target>/state/jobs/<job_id>/`, which it derives from
+`COMPUTEMCP_STORAGE_ROOT`, `COMPUTEMCP_SYSTEM` and `COMPUTEMCP_JOB_ID`; the
+gateway sends no path of its own. A job record written before the record field
+`remote_state` existed keeps its cluster state where it was, under the
+gateway's state root, and the gateway still sends that path for it as
+`COMPUTEMCP_STATE_DIR`.
 
 Job records live under `<state_root>/jobs/<job_id>/`. Each record holds the job
 identity, owner, request id and effective parameters, the scheduler id and

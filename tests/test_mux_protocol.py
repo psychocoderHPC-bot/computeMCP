@@ -17,6 +17,7 @@ import socket
 import pytest
 
 from compute_mcp.mux import (
+    PROTOCOL_VERSION,
     HEADER_SIZE,
     HEADER_STRUCT,
     ConnectionClosed,
@@ -44,7 +45,7 @@ class RawPeer:
         stream_id,
         payload=b"",
         *,
-        version=1,
+        version=PROTOCOL_VERSION,
         flags=0,
         length_override=None,
     ):
@@ -57,12 +58,16 @@ class RawPeer:
 
     async def send_fragmented(self, frame_type, stream_id, payload, piece=1):
         length = len(payload)
-        header = HEADER_STRUCT.pack(1, int(frame_type), 0, stream_id, length)
+        header = HEADER_STRUCT.pack(
+            PROTOCOL_VERSION, int(frame_type), 0, stream_id, length
+        )
         for chunk in _pieces(header + payload, piece):
             self.writer.write(chunk)
             await self.writer.drain()
 
-    async def send_version(self, version=1, min_version=1):
+    async def send_version(
+        self, version=PROTOCOL_VERSION, min_version=PROTOCOL_VERSION
+    ):
         body = json.dumps(
             {"type": "VERSION", "version": version, "min_version": min_version},
             separators=(",", ":"),
@@ -217,9 +222,9 @@ async def test_fragmented_header_and_coalesced_frames():
         second = b"\x00\x00second\x00"
         # Both frames arrive in a single TCP write (coalesced).
         frames = (
-            HEADER_STRUCT.pack(1, int(FrameType.DATA), 0, 7, len(first))
+            HEADER_STRUCT.pack(PROTOCOL_VERSION, int(FrameType.DATA), 0, 7, len(first))
             + first
-            + HEADER_STRUCT.pack(1, int(FrameType.DATA), 0, 7, len(second))
+            + HEADER_STRUCT.pack(PROTOCOL_VERSION, int(FrameType.DATA), 0, 7, len(second))
             + second
         )
         peer.writer.write(frames)
@@ -315,7 +320,9 @@ async def test_version_mismatch_fails_handshake():
     peer = RawPeer(peer_reader, peer_writer)
     try:
         start = asyncio.ensure_future(mux.start())
-        await peer.send_version(version=2, min_version=2)
+        await peer.send_version(
+            version=PROTOCOL_VERSION + 1, min_version=PROTOCOL_VERSION + 1
+        )
         with pytest.raises(ProtocolError):
             await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
     finally:

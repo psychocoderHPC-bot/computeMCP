@@ -795,21 +795,20 @@ Tunnel = RouteTunnel
 def mux_helper_argv(
     target: TargetConfig,
     deploy_dir: str,
-    registry_path: str,
     *,
     python: str = "python3",
 ) -> tuple[str, ...]:
     """Return the argv that launches the shipped helper from a bundle dir.
 
     The helper is a stdlib-only Python script deployed with the bundle; the
-    gateway never installs packages on the login node.  ``registry_path`` is the
-    per-route JSON registry mapping job_id to a loopback relay endpoint.
+    gateway never installs packages on the login node.  ``deploy_dir`` must be
+    the resolved remote directory: the argv is quoted, so a ``$HOME`` or ``~``
+    in it would reach the helper's Python literally.  The helper takes no
+    registry: every ``OPEN`` names the relay endpoint to dial.
     """
     return (
         python,
         posixpath.join(deploy_dir, "computemcp-mux.py"),
-        "--registry",
-        registry_path,
     )
 
 
@@ -1031,7 +1030,7 @@ class TunnelManager:
         target: TargetConfig,
         route: str,
         *,
-        helper_argv,
+        helper_argv=None,
         generation: int = 0,
         connection: asyncssh.SSHClientConnection | None = None,
         provision: bool = True,
@@ -1050,6 +1049,11 @@ class TunnelManager:
         later as mux streams.  A caller-supplied ``connection`` is reused as-is
         and is never closed by this method on failure.  The returned tunnel's
         ``generation`` fences a stale endpoint.
+
+        ``helper_argv=None`` runs the helper of the target's bundle: the bundle
+        is deployed (or its marker confirmed) over this connection first, so
+        the helper always matches this gateway's protocol, and its directory is
+        resolved on the remote account before it is quoted into the command.
         """
         if target.transport.kind == "direct":
             raise TunnelError(
@@ -1074,6 +1078,10 @@ class TunnelManager:
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
                 )
+            if helper_argv is None:
+                helper_argv = await self._bundle_helper_argv(
+                    target, route, connection
+                )
             mux_transport = RouteMuxTransport(
                 connection, helper_argv, limits=limits
             )
@@ -1095,6 +1103,29 @@ class TunnelManager:
             generation=int(generation),
             provisioned_endpoint=provisioned,
         )
+
+    async def _bundle_helper_argv(
+        self,
+        target: TargetConfig,
+        route: str,
+        connection: asyncssh.SSHClientConnection,
+    ) -> tuple[str, ...]:
+        """Deploy the target's bundle on ``connection``; argv of its helper."""
+        if target.bundle is None:
+            raise TunnelError(
+                f"target {target.name!r}: the mux helper needs a bundle"
+            )
+        try:
+            async with self._deploy_lock(target):
+                deploy_dir = await bundle_module.ensure_deployed(
+                    connection, target
+                )
+        except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
+            raise TunnelError(
+                f"target {target.name!r} bundle deploy on route "
+                f"{route!r} failed: {exc}"
+            ) from exc
+        return mux_helper_argv(target, deploy_dir)
 
     async def open_for_route(
         self,

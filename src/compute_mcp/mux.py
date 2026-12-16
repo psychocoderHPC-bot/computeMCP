@@ -68,8 +68,8 @@ log = logging.getLogger("compute_mcp.mux")
 HEADER_STRUCT = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER_STRUCT.size
 
-PROTOCOL_VERSION = 1
-MIN_PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+MIN_PROTOCOL_VERSION = 2
 
 #: Largest ``DATA`` payload this implementation accepts or emits.
 MAX_DATA_FRAME = 65536
@@ -240,11 +240,14 @@ class Stream:
         stream_id: int,
         *,
         job_id: str | None = None,
+        endpoint: str | None = None,
         outbound: bool = False,
     ) -> None:
         self._mux = mux
         self.stream_id = stream_id
         self.job_id = job_id
+        # The relay ``host:port`` the OPEN named; the accepting side dials it.
+        self.endpoint = endpoint
         self._outbound = outbound
         self._state = "opening" if outbound else "open"
 
@@ -585,10 +588,15 @@ class Multiplexer:
         self,
         job_id: str | None = None,
         *,
+        endpoint: str | None = None,
         stream_id: int | None = None,
         timeout: float | None = DEFAULT_OPEN_TIMEOUT,
     ) -> Stream:
-        """Open a stream and wait for ``OPEN_OK`` from the peer."""
+        """Open a stream and wait for ``OPEN_OK`` from the peer.
+
+        ``endpoint`` is the loopback relay (``host:port``) the login-node helper
+        dials for this stream; the helper keeps no registry of its own.
+        """
         if not self._handshake_done:
             raise MuxError("open_stream() before handshake")
         if self._closing:
@@ -601,7 +609,9 @@ class Multiplexer:
             if stream_id in self._streams:
                 raise ValueError(f"stream id {stream_id} already in use")
 
-        stream = Stream(self, stream_id, job_id=job_id, outbound=True)
+        stream = Stream(
+            self, stream_id, job_id=job_id, endpoint=endpoint, outbound=True
+        )
         self._streams[stream_id] = stream
         self.stats.open_streams = len(self._streams)
         loop = asyncio.get_running_loop()
@@ -610,6 +620,8 @@ class Multiplexer:
         fields = {"stream_id": stream_id}
         if job_id is not None:
             fields["job_id"] = job_id
+        if endpoint is not None:
+            fields["endpoint"] = endpoint
         self._enqueue_control(FrameType.OPEN, payload=_json_bytes("OPEN", **fields))
         try:
             await asyncio.wait_for(future, timeout)
@@ -888,6 +900,9 @@ class Multiplexer:
         job_id = body.get("job_id")
         if job_id is not None and not isinstance(job_id, str):
             raise ProtocolError("OPEN job_id must be a string")
+        endpoint = body.get("endpoint")
+        if endpoint is not None and not isinstance(endpoint, str):
+            raise ProtocolError("OPEN endpoint must be a string")
         if stream_id in self._streams:
             self._enqueue_control(
                 FrameType.OPEN_ERR,
@@ -896,7 +911,9 @@ class Multiplexer:
                 ),
             )
             return
-        stream = Stream(self, stream_id, job_id=job_id, outbound=False)
+        stream = Stream(
+            self, stream_id, job_id=job_id, endpoint=endpoint, outbound=False
+        )
         self._streams[stream_id] = stream
         self.stats.open_streams = len(self._streams)
         self._enqueue_control(
