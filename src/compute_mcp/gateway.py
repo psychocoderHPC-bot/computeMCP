@@ -99,8 +99,8 @@ RECOVERY_POLL_SECONDS = 5.0
 # Job monitoring is adaptive: a job that is still being submitted, queued,
 # started or stopped needs quick polls until it settles; a running job only
 # needs a slow liveness poll.  A job with no last poll is due immediately.
-DEFAULT_JOB_POLL_INTERVAL = 2.0
-DEFAULT_JOB_POLL_STEADY_INTERVAL = 60.0
+DEFAULT_JOB_POLL_INTERVAL = 30.0
+DEFAULT_JOB_POLL_STEADY_INTERVAL = 120.0
 _JOB_FAST_POLL_STATES = frozenset(
     {
         jobcore.SUBMITTING,
