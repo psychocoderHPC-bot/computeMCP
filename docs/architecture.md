@@ -312,8 +312,11 @@ accepts new submissions. Reconciliation never calls `sbatch`.
 
 After the restart, `target-open` restores the shared-job view and `job-list`
 returns the surviving private jobs under their original computeMCP ids. The
-job record keeps its scheduler id and endpoint generation, so a connection
-built on one route is not handed out for another.
+job record keeps its scheduler id, owner, and endpoint generation, so a
+connection built on one route is not handed out for another. Reopening a route
+after a drop or gateway restart re-runs the attach stage for every ready job,
+refreshes its relay endpoint and generation, and drops stale job connections
+without changing ownership or quota accounting.
 
 ## The gateway to provisioner contract (summary)
 

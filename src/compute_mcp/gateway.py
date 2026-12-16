@@ -1464,6 +1464,83 @@ class Gateway:
             transport=transport,
         )
 
+    async def _reattach_ready_jobs(self, name: str) -> None:
+        """Recover active jobs after their route connection was re-established.
+
+        A running job's login-node relay may have died with the old route or
+        moved its loopback port.  The attach stage restarts or reuses the relay
+        and reports the current endpoint; publish that endpoint and increment
+        the generation on the existing record so ownership and quota stay
+        untouched while stale job connections are fenced.
+        """
+        if self.job_store is None or not self._provisioner_available():
+            return
+        manager = self._ensure_jobs()
+        try:
+            records = [
+                record
+                for record in manager.store.scan()
+                if record.target == name and record.state == jobcore.READY
+            ]
+        except Exception:  # noqa: BLE001 - recovery must not block the route
+            return
+        for record in records:
+            async with self._job_poll_lock(record.job_id):
+                try:
+                    current = manager.store.load_record(record.job_id)
+                except Exception:  # noqa: BLE001 - record vanished or corrupted
+                    continue
+                if current.target != name or current.state != jobcore.READY:
+                    continue
+                try:
+                    payload = await _maybe_await(
+                        self._provisioner_for_target(name).attach(current)
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep other jobs going
+                    log.debug(
+                        "job %s: reattach after route reconnect failed: %s",
+                        current.job_id,
+                        exc,
+                    )
+                    continue
+                if not payload or not payload.get("relay_endpoint"):
+                    continue
+                try:
+                    updated = await manager.reattach_ready(
+                        current.job_id,
+                        node=payload.get("node"),
+                        container_endpoint=payload.get("container_endpoint"),
+                        relay_endpoint=payload.get("relay_endpoint"),
+                        relay_pid=payload.get("relay_pid"),
+                        generation=payload.get("generation"),
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep other jobs going
+                    log.warning(
+                        "job %s: could not publish reattached endpoint: %s",
+                        current.job_id,
+                        exc,
+                    )
+                    continue
+                log.info(
+                    "job %s: reattached on route %s at %s (generation %d)",
+                    updated.job_id,
+                    name,
+                    updated.relay_endpoint,
+                    updated.generation,
+                )
+                # Drop old-route resources only after the new endpoint is on
+                # disk; another request sees either old or new coherent state.
+                with contextlib.suppress(Exception):
+                    await self._close_job_forward(updated.job_id)
+                with contextlib.suppress(Exception):
+                    await self.backend.disconnect_job(updated.job_id)
+                with contextlib.suppress(Exception):
+                    await self.sessions.close_for_job(
+                        updated.job_id, reason="job reattached"
+                    )
+                with contextlib.suppress(Exception):
+                    await self.files.close_job(updated.job_id)
+
     def _job_record(self, target_name: str, job_id: str) -> "jobcore.JobRecord":
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
@@ -1938,12 +2015,18 @@ class Gateway:
             # Recovery for the durable job path is route-open only.  It must
             # never run the legacy provision command (which can submit outside
             # the registry/quota) and must never scancel an existing job.
+            runtime = self.runtimes[name]
+            reopened = False
             async with self._lock(name):
-                await self._open_slurm_route_locked(
-                    target, self.runtimes[name], None
+                was_live = self._target_connected_live(target, runtime)
+                await self._open_slurm_route_locked(target, runtime, None)
+                reopened = not was_live and self._target_connected_live(
+                    target, runtime
                 )
             self._ensure_jobs()
-            return self.runtimes[name]
+            if reopened:
+                await self._reattach_ready_jobs(name)
+            return runtime
         async with self._lock(name):
             runtime = self.runtimes[name]
             if runtime.state == "connected":
@@ -2077,13 +2160,15 @@ class Gateway:
     def _mark_lost(self, runtime: TargetRuntime, reason: str) -> None:
         # Invalidate any container dial that captured the lost route.
         runtime.route_epoch += 1
-        if runtime.tunnel is not None:
-            self._release_tunnel(runtime.tunnel)
-            target = self.config.targets.get(runtime.name)
-            if target is not None and target.login:
-                # Give up the share, or the login never closes.
-                asyncio.create_task(runtime.tunnel.stop())
+        tunnel = runtime.tunnel
+        if tunnel is not None:
             runtime.tunnel = None
+            self._release_tunnel(tunnel)
+            # Close the lost tunnel (or give up its login lease) even when the
+            # target has no shared login.  Direct job transport owns per-job
+            # forwarding listeners and ports on this object; dropping the
+            # reference without stopping it would leak them across reconnects.
+            asyncio.create_task(tunnel.stop())
         runtime.state = "disconnected"
         runtime.active_route = None
         runtime.local_port = None
@@ -2183,6 +2268,8 @@ class Gateway:
                     runtime.tunnel = None
                 runtime.state = "disconnected"
                 await self._open_slurm_route_locked(target, runtime, factor)
+            self._ensure_jobs()
+            await self._reattach_ready_jobs(name)
             result = self.public_status(name)
             shared = self._active_shared_record(name)
             result["shared_job_id"] = shared.job_id if shared else None
@@ -3358,13 +3445,19 @@ class Gateway:
         """
         target = self._target(name)
         if self._is_multijob(target):
+            runtime = self.runtimes[name]
+            reopened = False
             async with self._lock(name):
-                await self._open_slurm_route_locked(
-                    target, self.runtimes[name], factor
+                was_live = self._target_connected_live(target, runtime)
+                await self._open_slurm_route_locked(target, runtime, factor)
+                reopened = not was_live and self._target_connected_live(
+                    target, runtime
                 )
             self._ensure_jobs()
             with contextlib.suppress(Exception):
                 await self.jobs.ensure_reconciled()  # type: ignore[union-attr]
+            if reopened:
+                await self._reattach_ready_jobs(name)
             self._wake_job_monitor()
         return self.public_status(name)
 

@@ -361,3 +361,43 @@ async def test_restart_never_cancels_or_resubmits(tmp_path):
     assert scheduler.submit_calls == 1
     assert scheduler.cancel_calls == 0
     assert quota.counted("agent", "hal") == 1
+
+
+@pytest.mark.asyncio
+async def test_reattach_ready_refreshes_endpoint_and_keeps_owner(tmp_path):
+    scheduler = FakeScheduler()
+    manager, scheduler, store, quota = build(tmp_path, scheduler)
+    record = await manager.submit(request("reattach", kind="private"))
+    await manager.mark_ready(
+        record.job_id,
+        node="node-1",
+        container_endpoint="10.0.0.1:2222",
+        relay_endpoint="127.0.0.1:31001",
+        generation=1,
+    )
+    refreshed = await manager.reattach_ready(
+        record.job_id,
+        node="node-2",
+        container_endpoint="10.0.0.2:2222",
+        relay_endpoint="127.0.0.1:31002",
+        relay_pid=777,
+        generation=2,
+    )
+    assert refreshed.state == jobs.READY
+    assert refreshed.owner_client_id == "agent"
+    assert refreshed.node == "node-2"
+    assert refreshed.container_endpoint == "10.0.0.2:2222"
+    assert refreshed.relay_endpoint == "127.0.0.1:31002"
+    assert refreshed.relay_host == "127.0.0.1"
+    assert refreshed.relay_port == 31002
+    assert refreshed.relay_pid == 777
+    assert refreshed.generation == 2
+    assert store.load_record(record.job_id).owner_client_id == "agent"
+    assert store.load_ready(record.job_id)["relay_endpoint"] == "127.0.0.1:31002"
+    relay = store.load_relay(record.job_id)
+    assert relay["endpoint"] == "127.0.0.1:31002"
+    assert relay["port"] == 31002
+    assert relay["generation"] == 2
+    assert quota.counted("agent", "hal") == 1
+    assert scheduler.submit_calls == 1
+    assert scheduler.cancel_calls == 0

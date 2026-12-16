@@ -1655,6 +1655,63 @@ class JobManager:
         self._phase("after_ready_publish", record)
         return record
 
+    async def reattach_ready(
+        self,
+        job_id: str,
+        *,
+        node: str | None = None,
+        container_endpoint: str | None = None,
+        relay_endpoint: str | None = None,
+        relay_pid: int | None = None,
+        generation: int | None = None,
+    ) -> JobRecord:
+        """Refresh a ready job's endpoint after a route reconnect.
+
+        The job was already ready and is still running in the scheduler; this
+        updates only the published endpoint/generation (for example when the
+        login-node relay was restarted with a new port).  Ownership and state
+        are preserved.
+        """
+        record = self.store.load_record(job_id)
+        if record.state != READY:
+            raise IllegalTransition(record.state, READY)
+        if not relay_endpoint:
+            raise JobError("reattach_ready requires a relay endpoint")
+        host, port = _split_endpoint(relay_endpoint)
+        if generation is not None:
+            record.generation = int(generation)
+        record.node = str(node) if node else record.node
+        if container_endpoint is not None:
+            record.container_endpoint = container_endpoint
+        record.relay_endpoint = relay_endpoint
+        record.relay_host = host
+        record.relay_port = port
+        if relay_pid is not None:
+            record.relay_pid = relay_pid
+        record.updated_at = self._now()
+        published_at = self._now()
+        payload = {
+            "node": record.node,
+            "container_endpoint": record.container_endpoint,
+            "relay_endpoint": record.relay_endpoint,
+            "generation": record.generation,
+            "published_at": published_at,
+        }
+        self.store.save_ready(job_id, payload)
+        self.store.save_relay(
+            job_id,
+            {
+                "endpoint": record.relay_endpoint,
+                "host": host,
+                "port": port,
+                "pid": record.relay_pid,
+                "generation": record.generation,
+                "updated_at": published_at,
+            },
+        )
+        self.store.save_record(record)
+        return record
+
     # -- observation --------------------------------------------------------
 
     async def poll(self, job_id: str) -> JobRecord:
