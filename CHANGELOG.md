@@ -29,6 +29,10 @@ semantic versioning.
   `remote_state`; a record without it keeps the old layout until the job ends.
 - The sshd of a Docker container accepts 100 sessions per connection instead of
   10. All clients of a container share one connection.
+- The background job monitor now polls transitional jobs every 2 s, stable
+  running jobs once per minute, and waits without polling when no active job
+  exists. Status and list requests refresh stale jobs on demand, and `job-wait`
+  uses the poll interval instead of 50 ms polling.
 
 ### Fixed
 

@@ -146,6 +146,8 @@ def make_gateway(
     provisioner=None,
     job_limits=None,
     targets=None,
+    job_poll_interval=0.02,
+    job_poll_steady_interval=60.0,
 ):
     targets = targets or {"frontier": _target()}
     limit_map = dict(job_limits or {})
@@ -179,7 +181,8 @@ def make_gateway(
         cfg,
         state_root=tmp_path / "state",
         provisioner=provisioner,
-        job_poll_interval=0.02,
+        job_poll_interval=job_poll_interval,
+        job_poll_steady_interval=job_poll_steady_interval,
     )
     gw.route_opener = _offline_route_opener
     return gw
@@ -599,6 +602,115 @@ async def test_slurm_provisioner_uses_parsable_comment_and_token_lookup():
     before = len(calls)
     await provisioner.detach(record)
     assert len(calls) == before  # detach never signals the scheduler
+
+
+async def test_job_poll_schedule_is_fast_until_ready_then_slow(tmp_path):
+    provisioner = FakeProvisioner()
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    clock = {"now": 1000.0}
+    gw._job_clock = lambda: clock["now"]
+    record = await gw.target_sbatch("frontier", agent(gw))
+    job_id = record["job_id"]
+    slurm_id = record["slurm_job_id"]
+
+    assert gw._next_job_poll_delay() == 0.0
+    await gw.poll_jobs_due()
+    assert provisioner.query_calls == 1
+    assert gw._job_last_polled[job_id] == 1000.0
+    assert gw._next_job_poll_delay() == pytest.approx(0.02)
+
+    clock["now"] += 0.019
+    await gw.poll_jobs_due()
+    assert provisioner.query_calls == 1
+    clock["now"] += 0.002
+    await gw.poll_jobs_due()
+    assert provisioner.query_calls == 2
+
+    provisioner.set_state(slurm_id, "RUNNING")
+    provisioner.ready_payload[slurm_id] = {
+        "node": "cn17",
+        "relay_endpoint": "127.0.0.1:4100",
+        "generation": 2,
+    }
+    clock["now"] += 0.03
+    await gw.poll_jobs_due()
+    assert jobs.JobStore(gw.state_root).load_record(job_id).state == jobs.READY
+    assert provisioner.attach_calls == 1
+    assert gw._next_job_poll_delay() == pytest.approx(60.0)
+
+    clock["now"] += 59.0
+    await gw.poll_jobs_due()
+    assert provisioner.query_calls == 3
+    clock["now"] += 1.5
+    await gw.poll_jobs_due()
+    assert provisioner.query_calls == 4
+
+
+async def test_job_monitor_waits_when_idle_and_wakes_on_submit(tmp_path):
+    provisioner = FakeProvisioner()
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    gw._start_job_monitor()
+    try:
+        await asyncio.sleep(0.06)
+        assert provisioner.query_calls == 0
+        await gw.target_sbatch("frontier", agent(gw))
+        for _ in range(100):
+            if provisioner.query_calls:
+                break
+            await asyncio.sleep(0.01)
+        assert provisioner.query_calls >= 1
+    finally:
+        await gw.stop()
+
+
+async def test_status_and_list_refresh_unknown_or_stale_jobs(tmp_path):
+    provisioner = FakeProvisioner()
+    gw = make_gateway(
+        tmp_path, provisioner=provisioner, job_poll_interval=2.0
+    )
+    clock = {"now": 2000.0}
+    gw._job_clock = lambda: clock["now"]
+    client = await make_client(gw)
+    try:
+        submitted = await client.post(
+            "/v1/targets/frontier/sbatch", headers=auth("agent-token")
+        )
+        body = await submitted.json()
+        job_id = body["job_id"]
+        slurm_id = body["slurm_job_id"]
+        provisioner.set_state(slurm_id, "RUNNING")
+        provisioner.ready_payload[slurm_id] = {
+            "node": "cn17",
+            "relay_endpoint": "127.0.0.1:4100",
+            "generation": 2,
+        }
+        clock["now"] += 2.0
+
+        first = await client.get(
+            f"/v1/jobs/{job_id}", headers=auth("agent-token")
+        )
+        assert (await first.json())["state"] == jobs.READY
+        queries = provisioner.query_calls
+
+        clock["now"] += 1.0
+        second = await client.get(
+            f"/v1/jobs/{job_id}", headers=auth("agent-token")
+        )
+        assert (await second.json())["state"] == jobs.READY
+        assert provisioner.query_calls == queries
+
+        clock["now"] += 2.0
+        provisioner.set_state(slurm_id, "CANCELLED")
+        listing = await client.get(
+            "/v1/jobs",
+            headers=auth("agent-token"),
+            params={"target": "frontier"},
+        )
+        entries = {entry["job_id"]: entry for entry in (await listing.json())["jobs"]}
+        assert entries[job_id]["state"] == jobs.TERMINAL
+        assert provisioner.query_calls == queries + 1
+    finally:
+        await client.close()
 
 
 async def test_slurm_provisioner_against_fake_slurm(fake_slurm_env):
