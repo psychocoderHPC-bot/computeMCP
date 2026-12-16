@@ -2175,6 +2175,25 @@ def test_apptainer_configure_renames_account_to_ssh_user(tmp_path, ssh_user):
     assert "ubuntu:x:1000" in backup.read_text(encoding="utf-8")
 
 
+def test_apptainer_configure_creates_runtime_bind_destination(tmp_path):
+    """The writable sandbox must contain the /computemcp-runtime mount point.
+
+    Apptainer 1.5 with ``--writable`` does not create a missing bind destination
+    automatically, so starting the instance failed with
+    "destination /computemcp-runtime doesn't exist in container" unless the
+    directory was created by hand.  ``configure`` must create it together with
+    the other bind destinations.
+    """
+    result, sandbox, _ = _run_apptainer_configure(tmp_path, "ubuntu", _free_port())
+    assert result.returncode == 0, (
+        f"configure exited {result.returncode}\n"
+        f"stdout:{result.stdout}\nstderr:{result.stderr}"
+    )
+    runtime_dir = sandbox / "computemcp-runtime"
+    assert runtime_dir.is_dir(), runtime_dir
+    assert not runtime_dir.is_symlink(), runtime_dir
+
+
 def test_apptainer_configure_rejects_invalid_ssh_user(tmp_path):
     result, _, _ = _run_apptainer_configure(tmp_path, "root", _free_port())
     assert result.returncode == 2, result

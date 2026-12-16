@@ -30,6 +30,9 @@ semantic versioning.
   account first.
 - A failed mux handshake now names what the helper wrote to stderr instead of
   only "did not complete its version handshake".
+- Apptainer fakeroot jobs failed at instance start when the writable sandbox
+  lacked the `/computemcp-runtime` bind destination; `configure` now creates
+  it with the other mount points.
 
 ## [0.2.0] - 2026-11-27
 
