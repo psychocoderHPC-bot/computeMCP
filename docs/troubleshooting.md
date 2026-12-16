@@ -57,7 +57,7 @@ These symptoms apply to a target with both `[targets.X.slurm]` and
 | `target-open` succeeds but an exec or file call returns `job not found` or `job ... is not ready` | The route is open. `job not found` means no shared job exists. `is not ready` means the shared job is pending, starting, stopping, or terminal. Route state and job state are independent | Start or reuse the shared job with `target-shared <t>`, or submit a private job and address it by `job_id`. Then `job-list` and `job-wait` |
 | `target-connect` returns `pending` and container SSH is not yet available | On a multi-job Slurm target, connect means open the route and get or create the shared job. A queued Slurm job can stay pending for hours | Keep the `job_id` and call `job-wait <job_id>`. Do not submit again or repeat connect in a loop |
 | `job-wait` times out | The timeout is a wait bound, not a job failure. The Slurm job stays intact | Call `job-wait` again, or `job-status`, with the same `job_id` |
-| `target-stop` or `target-refresh` did not cancel a job | Both detach the route on a multi-job target. Cancellation is a separate job operation | Call `job-stop <job_id>` |
+| `target-stop` or `target-refresh` did not cancel a job | `target-stop` detaches the route; `target-refresh` reuses the live route and reattaches ready jobs. Cancellation is a separate job operation | Call `job-stop <job_id>` |
 | A running job is unreachable after the route connection dropped and was reopened | The login-node relay may have stopped or moved its loopback port with the old route | Reopen the route with `target-open <t>` (with `--2fa` when required). The gateway re-runs the job's attach stage, updates the endpoint/generation on the existing record, and keeps the original owner and quota slot |
 | A private submit is rejected with a quota error | The client reached its per-target private-job limit. Pending and uncertain jobs count | Wait for a job to finish, stop one with `job-stop`, or ask the operator to raise `job_limits`. The shared job consumes no slot |
 | `target-shared` returns the existing `job_id` with `settings_conflict` | The active shared job has different settings. The gateway never replaces it automatically | Use the existing shared job, or ask an operator to stop it and start a new one |
@@ -72,9 +72,14 @@ These symptoms apply to a target with both `[targets.X.slurm]` and
 | `Apptainer 1.x or newer is required` or `Apptainer --fakeroot is unavailable` | The helper's startup probe rejected legacy Singularity, or the Apptainer install has no working fakeroot path | Install Apptainer 1.x or newer. Provide fakeroot through root, a setuid-root install (`starter-suid`), or unprivileged user namespaces. The probe runs before `build`/`configure`/`start` |
 | `multi-node not yet supported` | The shipped helper still rejects `nodes > 1` before `sbatch` | Keep `nodes = 1` for a single job. Independent private jobs are separate submissions, not a multi-node container |
 
-`target-open`, `target-shared`, `target-connect`, `target-refresh`, and
-`target-sbatch` may require `--2fa` on an `interactive_auth` target. A dry-run
-never prompts. A refresh reuses a live login connection without a new factor.
+`target-open` and `target-connect` may require `--2fa` on an
+`interactive_auth` target. A dry-run never prompts. `target-refresh`,
+`target-shared`, and `target-sbatch` have no `--2fa`; they only work on an
+existing live connection and never start a new login. If the connection is
+gone, use `target-open` (multi-job route) or `target-connect` (legacy target),
+with `--2fa` when required. The job commands fail with
+`requires a live route connection; run 'target-open <target> first'` until
+the route is open.
 
 ## HPC / dynamic nodes
 
@@ -97,9 +102,10 @@ Troubleshooting a dynamic target:
   a node, or a Docker daemon restart re-published the container on a new
   ephemeral host port. On the legacy single-allocation path, `target-refresh
   <t>` re-runs provisioning, follows the new node/port, and refreshes the
-  recorded endpoint. On a multi-job target, refresh reopens the route and
-  leaves jobs alone; use `job-status` and `job-stop`, then submit again if the
-  job itself is gone. On a recreate, also fix the stale `host_key_sha256`.
+  recorded endpoint while the connection is live. On a multi-job target,
+  refresh reattaches ready jobs over the existing route; if the route is gone,
+  use `target-open` first, then `job-status`/`job-stop`, and submit again if
+  the job itself is gone. On a recreate, also fix the stale `host_key_sha256`.
 - **Relayed port moved**: the shipped bundle persists the concrete relay port;
   a reconnect against the same state directory reuses it while the tracked
   relay is still running. A `stop`/`close` removes the relay state, so a fresh
@@ -137,9 +143,10 @@ allocation state may remain: inspect it before retrying. A failed stop aborts
 refresh rather than provisioning another allocation. Explicit stop and gateway
 shutdown still perform best-effort gateway-side teardown and log stop failures.
 
-If an interactive-authentication route is lost, refresh cannot confirm cleanup,
-even with a new second factor. Inspect and stop the old remote allocation manually
-before reconnecting; connecting may otherwise provision another allocation.
+If an interactive-authentication route is lost, refresh refuses because it only
+works on an existing live connection. Inspect and stop the old remote allocation
+manually before reconnecting with `target-open`/`target-connect --2fa`;
+connecting may otherwise provision another allocation.
 
 For a stuck Docker/Podman target (including locks inherited by older versions):
 

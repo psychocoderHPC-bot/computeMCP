@@ -481,15 +481,15 @@ Semantic rule (**mandatory**):
 | --- | --- |
 | Explicit operator stop (`target-stop`, `client-stop`, console `stop`, `stop-all`) | **Yes** |
 | Gateway shutdown | **Yes** |
-| Refresh (`target-refresh`, `client-refresh`, console `refresh`: releases the old allocation before the new `provision_command` starts) | **Yes** |
+| Refresh (`target-refresh`, `client-refresh`, console `refresh`: requires a live connection; releases the old allocation before the new `provision_command` starts) | **Yes** |
 | Config reload that **removes** a target | **No** |
 | Config reload that **modifies** an existing target | **No** (the target is marked `needs_refresh`; release happens on the next refresh / stop) |
 
-Recovery rule: if a refresh is part of reconnect after route loss, the
-`close_command` **before** the re-provision is only run if the previous
-allocation is still tracked. A half-dead target with no tracked job just
-calls `provision_command` again (the job is no longer resolvable by name and
-an orphaned Slurm allocation typically times out or is picked up by the
+Recovery rule: refresh only runs while the target connection is live. After
+route loss, use `target-open` (multi-job) or `target-connect` (legacy) to
+establish a connection; a half-dead target with no tracked job just calls
+`provision_command` again (the job is no longer resolvable by name and an
+orphaned Slurm allocation typically times out or is picked up by the
 site's cleanup job).
 
 Behavior notes:

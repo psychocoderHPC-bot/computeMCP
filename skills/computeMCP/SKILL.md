@@ -181,6 +181,10 @@ computeMCP_job_stop(job_id)                   # cancel, safe to repeat
 
 Rules:
 
+- The target route must already be open before `computeMCP_job_start`.
+  Starting a job never opens a connection and never accepts a second factor.
+  If a call fails with `requires a live route connection`, ask the operator to
+  run `target-open <target>` (with `--2fa` when required), then retry.
 - `kind="shared"` gets or creates the target's one shared job. Any authorized
   client may start it. If the active shared job has different settings, the
   result carries `settings_conflict` and the existing `job_id`; the gateway
@@ -457,6 +461,7 @@ Run two independent benchmarks side by side and keep their job ids apart:
 
 ```
 # 1. Inspect the target. The route may be open before any job is ready.
+#    If it is absent, ask the operator to run `target-open frontier` first.
 computeMCP_status("frontier")
 
 # 2. Submit two private jobs with different clean homes. Both may stay pending.

@@ -1104,8 +1104,8 @@ async def test_connected_target_with_stale_factor_surfaces_real_dial_error(monke
 
     The invariant after a successful connect is ``state == "connected"`` and
     ``awaiting_factor is False`` together.  If a stale flag remains (e.g. from a
-    factor-less refresh), a container-dial ``SSHError`` must surface as-is rather
-    than being mapped to the 2FA 503.
+    failed interactive attempt), a container-dial ``SSHError`` must surface as-is
+    rather than being mapped to the 2FA 503.
     """
     from compute_mcp.ssh_backend import SSHError
 
@@ -2207,7 +2207,7 @@ async def test_refresh_interactive_live_no_factor_reuses_connection(monkeypatch)
     gw.runtimes["hal"].local_port = 31000
 
     monkeypatch.setattr(gw.backend, "disconnect", fake_disconnect)
-    result = await gw.refresh_target("hal", factor=None)
+    result = await gw.refresh_target("hal")
 
     assert connect_rec["calls"] == []  # no fresh dial
     assert reprovision_rec["calls"] == [
@@ -2370,15 +2370,20 @@ async def test_console_connect_factor_before_and_after_target(monkeypatch):
     assert seen == [("t", "SECRET"), ("t", "SECRET")]
 
 
-async def test_console_refresh_factor(monkeypatch):
+async def test_console_refresh_rejects_2fa_and_sends_no_factor(monkeypatch):
     gw = make_gateway()
     seen = []
-    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", lambda: "SECRET")
+    prompts = []
 
-    async def fake_refresh(name, factor=None):
-        seen.append((name, factor))
+    def fail_prompt():
+        prompts.append("prompt")
+        raise AssertionError("refresh must not prompt for a second factor")
+
+    async def fake_refresh(name):
+        seen.append(name)
         return {"state": "connected"}
 
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", fail_prompt)
     monkeypatch.setattr(gw, "refresh_target", fake_refresh)
     import io
     import contextlib
@@ -2386,8 +2391,14 @@ async def test_console_refresh_factor(monkeypatch):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         await gw._console_command("refresh --2fa t")
-    assert "SECRET" not in buf.getvalue()
-    assert seen == [("t", "SECRET")]
+    assert buf.getvalue().startswith("usage: refresh")
+    assert seen == []
+    assert prompts == []
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("refresh t")
+    assert seen == ["t"]
 
 
 async def test_console_2fa_without_target_is_usage_error(monkeypatch, capsys):
@@ -2471,7 +2482,7 @@ async def test_http_connect_factor_accepted(monkeypatch):
         await client.close()
 
 
-async def test_http_refresh_factor_accepted(monkeypatch):
+async def test_http_refresh_factor_rejected(monkeypatch):
     gw, _ = _interactive_gateway()
     rec = {"calls": []}
     _install_fake_connect(monkeypatch, gw, rec)
@@ -2483,8 +2494,9 @@ async def test_http_refresh_factor_accepted(monkeypatch):
             headers=auth("alpaka-token"),
             json={"factor": "SECRET"},
         )
-        assert resp.status == 200, await resp.text()
-        assert rec["calls"] == [{"target": "hal", "factor": "SECRET"}]
+        assert resp.status == 400
+        assert "factor" in await resp.text()
+        assert rec["calls"] == []
     finally:
         await client.close()
 
@@ -2836,16 +2848,17 @@ async def test_console_refresh_2fa_without_target_is_usage(monkeypatch, capsys):
     def fail_prompt():
         raise AssertionError("prompt must not run without a target")
 
-    async def fake_refresh(name, factor=None):
+    async def fake_refresh(name):
         called.append(name)
         return {"state": "connected"}
 
     monkeypatch.setattr("compute_mcp.gateway.prompt_factor", fail_prompt)
     monkeypatch.setattr(gw, "refresh_target", fake_refresh)
-    keep_going = await gw._console_command("refresh --2fa")
-    out = capsys.readouterr().out
-    assert keep_going is True
-    assert out.startswith("usage: refresh")
+    for line in ("refresh --2fa", "refresh --2fa t"):
+        keep_going = await gw._console_command(line)
+        out = capsys.readouterr().out
+        assert keep_going is True
+        assert out.startswith("usage: refresh")
     assert called == []
 
 
@@ -2950,13 +2963,13 @@ async def test_refresh_interactive_no_factor_does_not_run_close_without_route(
     reprovision_rec = {"calls": []}
     _install_fake_reprovision(monkeypatch, gw, reprovision_rec)
 
-    with pytest.raises(TunnelError, match="manual cleanup required"):
-        await gw.refresh_target("hal", factor=None)
+    with pytest.raises(TunnelError, match="requires an existing live connection") as excinfo:
+        await gw.refresh_target("hal")
 
-    # A skipped refresh must not release the still-active allocation.
+    # A refused refresh must not release or redial anything.
     assert calls == []
     assert reprovision_rec["calls"] == []
-    assert "manual cleanup required" in gw.runtimes["hal"].last_error
+    assert "target-connect hal --2fa" in str(excinfo.value)
     assert gw.runtimes["hal"].tunnel is None
 
 
@@ -4230,6 +4243,7 @@ async def test_connect_target_early_return_keeps_endpoint(monkeypatch):
     gw.runtimes["hal"].tunnel = _FakeTunnel(
         target, route="hal", local_port=31000,
         provisioned_endpoint=("127.0.0.1", 3010),
+        connection=object(),
     )
 
     connect_calls = 0
@@ -4252,16 +4266,13 @@ async def test_connect_target_early_return_keeps_endpoint(monkeypatch):
     assert result["provisioned_endpoint"] == "127.0.0.1:3010"
     assert connect_calls == 0, "plain connect while connected must not re-provision"
 
-    # Explicit refresh re-provisions and moves the endpoint.
+    # Explicit refresh re-provisions over the retained connection and moves the
+    # endpoint.
     _wire_refresh_noops(gw, monkeypatch)
-
-    async def fake_connect9501(t2, on_route=None, factor=None, **kwargs):
-        return _FakeTunnel(
-            t2, route="hal", local_port=31000,
-            provisioned_endpoint=("127.0.0.1", 9501),
-        )
-
-    monkeypatch.setattr(gw.tunnels, "connect", fake_connect9501)
+    rec = {"calls": []}
+    _install_fake_reprovision(
+        monkeypatch, gw, rec, endpoint=("127.0.0.1", 9501)
+    )
     result = await gw.refresh_target("hal")
     assert result["state"] == "connected"
     assert result["provisioned_endpoint"] == "127.0.0.1:9501"
@@ -4465,7 +4476,7 @@ async def test_connect_command_serializes_on_the_route_connection(monkeypatch):
 # unused factor, validation before disruption, and recoverable failures.
 # ============================================================================
 
-async def test_refresh_live_interactive_supplied_factor_is_unused(monkeypatch):
+async def test_refresh_live_interactive_reuses_connection_without_factor(monkeypatch):
     gw, _ = _interactive_gateway()
     connect_rec = {"calls": []}
     reprovision_rec = {"calls": []}
@@ -4480,12 +4491,11 @@ async def test_refresh_live_interactive_supplied_factor_is_unused(monkeypatch):
     )
     gw.runtimes["hal"].tunnel = live
 
-    result = await gw.refresh_target("hal", factor="OTP-SECRET")
+    result = await gw.refresh_target("hal")
 
-    assert connect_rec["calls"] == []  # no new login, so no factor use
+    assert connect_rec["calls"] == []  # no new login
     assert len(reprovision_rec["calls"]) == 1
     assert result["state"] == "connected"
-    assert "OTP-SECRET" not in json.dumps(result)
 
 
 async def test_refresh_invalid_override_leaves_healthy_target_untouched(
@@ -4538,7 +4548,9 @@ async def test_refresh_invalid_override_leaves_healthy_target_untouched(
     assert disrupted == []
 
 
-async def test_refresh_missing_route_with_factor_dials_a_new_login(monkeypatch):
+async def test_refresh_missing_route_refuses_new_login(monkeypatch):
+    from compute_mcp.tunnel import TunnelError
+
     gw, _ = _interactive_gateway()
     connect_rec = {"calls": []}
     reprovision_rec = {"calls": []}
@@ -4551,11 +4563,12 @@ async def test_refresh_missing_route_with_factor_dials_a_new_login(monkeypatch):
     runtime.local_port = 31000
     runtime.tunnel = None  # route already gone
 
-    result = await gw.refresh_target("hal", factor="OTP-123")
+    with pytest.raises(TunnelError, match="requires an existing live connection") as excinfo:
+        await gw.refresh_target("hal")
 
-    assert connect_rec["calls"] == [{"target": "hal", "factor": "OTP-123"}]
+    assert connect_rec["calls"] == []
     assert reprovision_rec["calls"] == []
-    assert result["state"] == "connected"
+    assert "target-connect hal --2fa" in str(excinfo.value)
 
 
 async def test_refresh_live_mid_stage_failure_is_recoverable(monkeypatch):
@@ -4668,7 +4681,7 @@ async def test_refresh_live_forward_failure_reports_forward_stage(monkeypatch):
     monkeypatch.setattr(gw.tunnels, "reprovision_on_route", boom)
 
     with pytest.raises(TunnelError, match="refresh forward stage failed"):
-        await gw.refresh_target("hal", factor=None)
+        await gw.refresh_target("hal")
 
     assert runtime.state == "failed"
     assert "forward" in (runtime.last_error or "")
@@ -4676,26 +4689,25 @@ async def test_refresh_live_forward_failure_reports_forward_stage(monkeypatch):
     assert runtime.awaiting_factor is True
 
 
-async def test_refresh_aborts_when_stop_route_is_unreachable(monkeypatch):
+async def test_refresh_without_live_connection_does_not_dial_or_close(monkeypatch):
     from compute_mcp.tunnel import TunnelError
 
     gw, _ = _close_gateway()
     rec = {"calls": []}
     _install_fake_connect(monkeypatch, gw, rec)
+    calls = _record_close(gw, monkeypatch)
 
-    async def unreachable(*args, **kwargs):
-        raise OSError("login node unreachable")
+    async def no_dial(*args, **kwargs):
+        pytest.fail("refresh without a live connection must not dial")
 
-    monkeypatch.setattr(gw.tunnels, "open_route_connection", unreachable)
-    with pytest.raises(TunnelError, match="close_command route failed"):
+    monkeypatch.setattr(gw.tunnels, "open_route_connection", no_dial)
+    with pytest.raises(TunnelError, match="requires an existing live connection"):
         await gw.refresh_target("hal")
     assert rec["calls"] == []
-    assert "login node unreachable" in gw.runtimes["hal"].last_error
+    assert calls == []
 
 
-@pytest.mark.parametrize("factor", [None, "OPERATOR-FACTOR"])
-async def test_refresh_lost_interactive_route_requires_manual_cleanup(monkeypatch, factor):
-    """A factor cannot authorize provisioning before unconfirmed cleanup."""
+async def test_refresh_lost_interactive_route_refuses_with_connect_hint(monkeypatch):
     from compute_mcp.tunnel import TunnelError
 
     gw, target = _close_gateway()
@@ -4711,10 +4723,80 @@ async def test_refresh_lost_interactive_route_requires_manual_cleanup(monkeypatc
         pytest.fail("must not dial a fresh route for interactive cleanup")
 
     monkeypatch.setattr(gw.tunnels, "open_route_connection", no_dial)
-    with pytest.raises(TunnelError, match="manual cleanup required"):
-        await gw.refresh_target("hal", factor=factor)
+    with pytest.raises(TunnelError, match="requires an existing live connection") as excinfo:
+        await gw.refresh_target("hal")
     assert rec["calls"] == []
     assert calls == []
     assert gw.runtimes["hal"].state == "disconnected"
-    assert "connect first" not in gw.runtimes["hal"].last_error
-    assert "OPERATOR-FACTOR" not in gw.runtimes["hal"].last_error
+    assert "target-connect hal --2fa" in str(excinfo.value)
+
+
+async def test_refresh_direct_target_requires_live_connection(monkeypatch):
+    from compute_mcp.tunnel import TunnelError
+
+    gw = make_gateway()
+    rec = {"calls": []}
+
+    # A disconnected direct target cannot be refreshed; connect first.
+    with pytest.raises(TunnelError, match="requires an existing live connection") as excinfo:
+        await gw.refresh_target("hal")
+    assert "target-connect hal" in str(excinfo.value)
+    assert rec["calls"] == []
+
+    # An already connected direct target may refresh its container directly.
+    async def fake_connect(t2, on_route=None, factor=None, **kwargs):
+        rec["calls"].append({"target": t2.name, "factor": factor})
+        return _FakeTunnel(
+            t2, route="direct", local_port=9,
+            provisioned_endpoint=("127.0.0.1", 9501),
+        )
+
+    monkeypatch.setattr(gw.tunnels, "connect", fake_connect)
+    _wire_refresh_noops(gw, monkeypatch)
+    gw.runtimes["hal"].state = "connected"
+    result = await gw.refresh_target("hal")
+    assert result["state"] == "connected"
+    assert result["provisioned_endpoint"] == "127.0.0.1:9501"
+    assert rec["calls"] == [{"target": "hal", "factor": None}]
+
+
+async def test_console_open_accepts_2fa_and_job_commands_reject_it(monkeypatch):
+    gw = make_gateway()
+    seen = []
+    monkeypatch.setattr("compute_mcp.gateway.prompt_factor", lambda: "SECRET")
+
+    async def fake_open(name, factor=None):
+        seen.append((name, factor))
+        return {"state": "connected"}
+
+    async def fake_refresh(name):
+        seen.append(("refresh", name))
+        return {"state": "connected"}
+
+    async def fake_shared(name, client):
+        seen.append(("shared", name))
+        return {"name": name, "state": "connected"}
+
+    async def fake_sbatch(name, client):
+        seen.append(("sbatch", name))
+        return {"state": "pending"}
+
+    monkeypatch.setattr(gw, "open_target", fake_open)
+    monkeypatch.setattr(gw, "refresh_target", fake_refresh)
+    monkeypatch.setattr(gw, "target_shared", fake_shared)
+    monkeypatch.setattr(gw, "target_sbatch", fake_sbatch)
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await gw._console_command("open --2fa t")
+    assert "SECRET" not in buf.getvalue()
+    assert seen == [("t", "SECRET")]
+
+    for line, cmd in (("refresh --2fa t", "refresh"), ("shared --2fa t", "shared"), ("sbatch --2fa t", "sbatch")):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            await gw._console_command(line)
+        assert buf.getvalue().startswith(f"usage: {cmd}")
+    assert len(seen) == 1

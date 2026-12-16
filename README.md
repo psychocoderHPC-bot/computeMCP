@@ -237,7 +237,8 @@ and [docs/provisioning.md](docs/provisioning.md).
 See [docs/operations.md](docs/operations.md) for the `target-connect` /
 `target-refresh` / `target-stop` lifecycle, `--2fa` second factors, timeout
 precedence, the enrollment lifecycle, and the MCP bridge setup inside an
-agent container.
+agent container. `target-refresh` has no `--2fa`: it only works on an existing
+live connection and points to `target-open` or `target-connect` otherwise.
 
 ## Multi-job Slurm targets
 
@@ -259,8 +260,10 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 - `target-connect` composes `target-open` and `target-shared`. On a multi-job
   Slurm target it can return `pending`; it does not promise container SSH is
   ready.
-- `target-stop`, `target-refresh`, gateway shutdown, and route loss detach the
-  route and leave Slurm jobs alone. Only `job-stop` calls `scancel`.
+- `target-stop`, gateway shutdown, and route loss detach the route and leave
+  Slurm jobs alone. `target-refresh` reuses the live route and reattaches ready
+  jobs; if the route is gone, use `target-open`. Only `job-stop` calls
+  `scancel`.
 - A private job consumes one per-client, per-target quota slot. The default is
   one. `job_limits = { frontier = 2, juwels = 0 }` raises or disables it. The
   shared job consumes no slot.
@@ -297,8 +300,9 @@ workflow, quotas, and reconciliation, and
 - On a durable multi-job Slurm target, a successful `target-connect` may return
   `pending`. It no longer promises that container SSH is immediately
   available.
-- On a durable multi-job Slurm target, gateway shutdown, `target-stop`, and
-  `target-refresh` detach jobs instead of cancelling them.
+- On a durable multi-job Slurm target, gateway shutdown and `target-stop`
+  detach jobs instead of cancelling them. `target-refresh` reuses the live
+  route and reattaches ready jobs without cancelling any job.
 - The `sbatch` stage emits implicit defaults for calculated fields when no
   mapping names them.
 
