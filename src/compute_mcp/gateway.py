@@ -21,6 +21,7 @@ import re
 import shlex
 import signal
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -94,6 +95,21 @@ from .tunnel import (
 log = logging.getLogger("compute_mcp.gateway")
 
 RECOVERY_POLL_SECONDS = 5.0
+
+# Job monitoring is adaptive: a job that is still being submitted, queued,
+# started or stopped needs quick polls until it settles; a running job only
+# needs a slow liveness poll.  A job with no last poll is due immediately.
+DEFAULT_JOB_POLL_INTERVAL = 2.0
+DEFAULT_JOB_POLL_STEADY_INTERVAL = 60.0
+_JOB_FAST_POLL_STATES = frozenset(
+    {
+        jobcore.SUBMITTING,
+        jobcore.SUBMISSION_UNKNOWN,
+        jobcore.PENDING,
+        jobcore.STARTING,
+        jobcore.STOPPING,
+    }
+)
 
 # How often the containers of a shared login are checked, and how long one may
 # stay silent before it is stopped and gives up its share of the login.  The
@@ -1130,7 +1146,8 @@ class Gateway:
         state_root: str | os.PathLike[str] | None = None,
         provisioner: Any = None,
         provisioner_factory: Callable[[TargetConfig], Any] | None = None,
-        job_poll_interval: float = 2.0,
+        job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
+        job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
     ):
         validate_config_allocations(config)
         self.config = config
@@ -1194,6 +1211,12 @@ class Gateway:
         self.provisioner_factory = provisioner_factory
         self.route_opener: Callable[..., Any] | None = None
         self.job_poll_interval = float(job_poll_interval)
+        self.job_poll_steady_interval = float(job_poll_steady_interval)
+        self._job_clock: Callable[[], float] = time.monotonic
+        self._job_last_polled: dict[str, float] = {}
+        self._job_last_cycle: float | None = None
+        self._job_poll_locks: dict[str, asyncio.Lock] = {}
+        self._job_poll_wake = asyncio.Event()
         self._job_monitor_task: asyncio.Task | None = None
         self._shared_locks: dict[str, asyncio.Lock] = {}
 
@@ -1598,6 +1621,7 @@ class Gateway:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._wake_job_monitor()
         if self._watch_task is not None:
             self._watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1663,6 +1687,34 @@ class Gateway:
                     await self.backend.disconnect_job(record.job_id)
 
     # -- background job monitor -------------------------------------------
+    def _wake_job_monitor(self) -> None:
+        self._job_poll_wake.set()
+
+    def _job_poll_lock(self, job_id: str) -> asyncio.Lock:
+        return self._job_poll_locks.setdefault(job_id, asyncio.Lock())
+
+    def _job_poll_interval(self) -> float | None:
+        if self.job_store is None:
+            return None
+        has_active = False
+        for record in self.job_store.scan():
+            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+                continue
+            has_active = True
+            if record.state in _JOB_FAST_POLL_STATES:
+                return self.job_poll_interval
+        if not has_active:
+            return None
+        return self.job_poll_steady_interval
+
+    def _next_job_poll_delay(self) -> float | None:
+        interval = self._job_poll_interval()
+        if interval is None:
+            return None
+        if self._job_last_cycle is None:
+            return 0.0
+        return max(0.0, self._job_last_cycle + interval - self._job_clock())
+
     def _start_job_monitor(self) -> None:
         if self._job_monitor_task is not None and not self._job_monitor_task.done():
             return
@@ -1671,18 +1723,42 @@ class Gateway:
     async def _job_monitor_loop(self) -> None:
         try:
             while not self._stopping:
-                await asyncio.sleep(self.job_poll_interval)
+                self._job_poll_wake.clear()
+                delay = self._next_job_poll_delay()
+                if delay is None:
+                    self._job_last_cycle = None
+                    await self._job_poll_wake.wait()
+                    continue
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(
+                            self._job_poll_wake.wait(), timeout=delay
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    else:
+                        continue
                 with contextlib.suppress(Exception):
-                    await self.poll_jobs_once()
+                    await self.poll_jobs_due()
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
+
+    async def poll_jobs_due(self) -> None:
+        """Poll the active jobs when the adaptive monitor interval elapsed."""
+        delay = self._next_job_poll_delay()
+        if delay is not None and delay > 0:
+            return
+        try:
+            await self.poll_jobs_once()
+        finally:
+            self._job_last_cycle = self._job_clock()
 
     async def poll_jobs_once(self) -> None:
         """One non-blocking scheduler pass over every non-terminal job.
 
-        There is no computeMCP queue deadline: a job may sit in ``pending`` as
-        long as Slurm keeps it.  A pending -> starting -> ready transition is
-        surfaced here, never by blocking a request.
+        This explicit pass always polls every active job; the background
+        monitor uses :meth:`poll_jobs_due` and the adaptive schedule instead.
         """
         manager = self._ensure_jobs()
         for record in manager.store.scan():
@@ -1691,31 +1767,78 @@ class Gateway:
             await self._poll_one(record.job_id)
 
     async def _poll_one(self, job_id: str) -> "jobcore.JobRecord":
+        async with self._job_poll_lock(job_id):
+            return await self._poll_one_locked(job_id)
+
+    async def _poll_one_locked(self, job_id: str) -> "jobcore.JobRecord":
         manager = self._ensure_jobs()
-        updated = await manager.poll(job_id)
-        if updated.state == jobcore.STARTING and self._provisioner_available():
-            try:
-                payload = await _maybe_await(
-                    self._provisioner_for_target(updated.target).attach(updated)
-                )
-            except Exception as exc:  # noqa: BLE001 - keep polling others
-                log.debug("job %s: attach failed: %s", job_id, exc)
-                return updated
-            if payload:
+        updated: "jobcore.JobRecord | None" = None
+        try:
+            updated = await manager.poll(job_id)
+            if updated.state == jobcore.STARTING and self._provisioner_available():
                 try:
-                    updated = await manager.mark_ready(
-                        job_id,
-                        node=str(payload.get("node") or "unknown"),
-                        container_endpoint=payload.get("container_endpoint"),
-                        relay_endpoint=payload.get("relay_endpoint"),
-                        relay_pid=payload.get("relay_pid"),
-                        generation=payload.get("generation"),
+                    payload = await _maybe_await(
+                        self._provisioner_for_target(updated.target).attach(updated)
                     )
-                except jobcore.JobError as exc:
-                    log.debug("job %s: readiness was not applied: %s", job_id, exc)
-        if updated.state == jobcore.TERMINAL:
-            await self._cleanup_job_resources(job_id, reason="job terminal")
-        return updated
+                except Exception as exc:  # noqa: BLE001 - keep polling others
+                    log.debug("job %s: attach failed: %s", job_id, exc)
+                    return updated
+                if payload:
+                    try:
+                        updated = await manager.mark_ready(
+                            job_id,
+                            node=str(payload.get("node") or "unknown"),
+                            container_endpoint=payload.get("container_endpoint"),
+                            relay_endpoint=payload.get("relay_endpoint"),
+                            relay_pid=payload.get("relay_pid"),
+                            generation=payload.get("generation"),
+                        )
+                    except jobcore.JobError as exc:
+                        log.debug(
+                            "job %s: readiness was not applied: %s", job_id, exc
+                        )
+            if updated.state == jobcore.TERMINAL:
+                await self._cleanup_job_resources(job_id, reason="job terminal")
+            return updated
+        finally:
+            if updated is not None and updated.state == jobcore.TERMINAL:
+                self._job_last_polled.pop(job_id, None)
+            else:
+                self._job_last_polled[job_id] = self._job_clock()
+
+    async def refresh_job_if_stale(self, job_id: str) -> "jobcore.JobRecord":
+        """Refresh one job on demand when its observation is stale."""
+        async with self._job_poll_lock(job_id):
+            manager = self._ensure_jobs()
+            record = manager.store.load_record(job_id)
+            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+                return record
+            last = self._job_last_polled.get(job_id)
+            if (
+                last is not None
+                and self._job_clock() - last < self.job_poll_interval
+            ):
+                return record
+            return await self._poll_one_locked(job_id)
+
+    async def refresh_jobs_if_stale(
+        self, client: Client, target: str | None = None
+    ) -> None:
+        """Refresh every visible active job on an explicit status request."""
+        self._ensure_jobs()
+        if target is not None:
+            client.require_target(target)
+            if target not in self.config.targets:
+                raise web.HTTPNotFound(text="unknown target")
+        for record in self.job_store.scan():  # type: ignore[union-attr]
+            if target is not None and record.target != target:
+                continue
+            if not client.may_access(record.target):
+                continue
+            if record.kind == "shared":
+                await self.refresh_job_if_stale(record.job_id)
+            elif client.is_admin or record.owner_client_id == client.client_id:
+                await self.refresh_job_if_stale(record.job_id)
 
     # -- allocation resolution --------------------------------------------
     @staticmethod
@@ -3202,6 +3325,7 @@ class Gateway:
             self._ensure_jobs()
             with contextlib.suppress(Exception):
                 await self.jobs.ensure_reconciled()  # type: ignore[union-attr]
+            self._wake_job_monitor()
         return self.public_status(name)
 
     async def target_shared(
@@ -3241,6 +3365,10 @@ class Gateway:
             try:
                 existing = self._active_shared_record(name)
                 if existing is not None:
+                    existing = await self.refresh_job_if_stale(existing.job_id)
+                    if existing.state == jobcore.TERMINAL:
+                        existing = None
+                if existing is not None:
                     result = self.public_status(name)
                     result["job"] = _public_job(existing)
                     result["job_id"] = existing.job_id
@@ -3263,6 +3391,7 @@ class Gateway:
                     home=home,
                 )
                 record = await manager.submit(request)
+                self._wake_job_monitor()
                 result = self.public_status(name)
                 result["job"] = _public_job(record)
                 result["job_id"] = record.job_id
@@ -3310,6 +3439,7 @@ class Gateway:
             home=home,
         )
         record = await manager.submit(request)
+        self._wake_job_monitor()
         return _public_job(record)
 
     def list_jobs(
@@ -3344,10 +3474,13 @@ class Gateway:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            record = await self._poll_one(job_id)
+            record = await self.refresh_job_if_stale(job_id)
             if record.state in (jobcore.READY, jobcore.TERMINAL):
                 break
-            await asyncio.sleep(min(0.05, max(0.0, remaining)))
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(self.job_poll_interval, remaining))
         return record
 
     async def _cleanup_job_resources(self, job_id: str, reason: str) -> None:
@@ -3376,6 +3509,7 @@ class Gateway:
         # The cancellation is authoritative: this job's sessions, SFTP state
         # and cached connection go away; other jobs are untouched.
         await self._cleanup_job_resources(updated.job_id, reason="job stopped")
+        self._wake_job_monitor()
         return _public_job(updated)
 
     # -- HTTP handlers -----------------------------------------------------
@@ -3610,6 +3744,7 @@ class Gateway:
     async def h_list_jobs(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         target = request.query.get("target")
+        await self.refresh_jobs_if_stale(client, target)
         return web.json_response({"jobs": self.list_jobs(client, target)})
 
     async def h_get_job(self, request: web.Request) -> web.Response:
@@ -3622,6 +3757,8 @@ class Gateway:
             except (TypeError, ValueError):
                 raise web.HTTPBadRequest(text="'timeout' must be a number")
             record = await self.wait_job(record.job_id, timeout=timeout)
+        else:
+            record = await self.refresh_job_if_stale(record.job_id)
         return web.json_response(_public_job(record))
 
     async def h_cancel_job(self, request: web.Request) -> web.Response:
