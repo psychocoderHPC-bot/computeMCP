@@ -431,6 +431,8 @@ array.
 | `COMPUTEMCP_HOST_HOME` | `container.host-home`. |
 | `COMPUTEMCP_SANDBOX` | `"true"` only if a container block exists and `sandbox = true`; else `"false"`. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
+| `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |
+| `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, empty when not set or on a Slurm target. |
 
 ### 3.4 Bundle-only (only with `[bundle]`)
 

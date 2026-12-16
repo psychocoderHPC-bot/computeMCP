@@ -6,6 +6,12 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- `cpus` and `memory` in `[targets.X.container]` and in environments limit a
+  Docker container, with `0` for no limit. Until now it always got one core and
+  20 GiB. A changed value reaches an existing container at its next start.
+
 ### Changed and compatibility breaks
 
 - Multi-job Slurm targets no longer need the gateway's state root on storage
@@ -21,6 +27,8 @@ semantic versioning.
   `<storage-root>/<target>/state/jobs/<job_id>/`; the gateway no longer sends
   its own state path as `COMPUTEMCP_STATE_DIR`. Job records carry
   `remote_state`; a record without it keeps the old layout until the job ends.
+- The sshd of a Docker container accepts 100 sessions per connection instead of
+  10. All clients of a container share one connection.
 
 ### Fixed
 

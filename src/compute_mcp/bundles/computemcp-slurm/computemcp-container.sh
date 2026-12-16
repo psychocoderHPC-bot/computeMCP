@@ -163,6 +163,11 @@ DOCKER_RESTART="unless-stopped"
 # corresponding COMPUTEMCP_* variable.  They never override gateway values.
 LEGACY_CPUS="${COMPUTEMCP_CPUS:-1}"
 LEGACY_MEMORY="${COMPUTEMCP_MEMORY:-20G}"
+# Configured limits of a Docker container: empty is not configured, 0 no limit.
+CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
+CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
+[[ "$CONTAINER_CPUS" =~ ^[0-9]*$ ]] || { echo "Invalid CPU limit: $CONTAINER_CPUS" >&2; exit 2; }
+[[ "$CONTAINER_MEMORY_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory limit: $CONTAINER_MEMORY_MIB" >&2; exit 2; }
 
 if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && [ "$SYSTEM" != .. ]; }; then
     echo "Invalid system name: $SYSTEM" >&2
@@ -1149,6 +1154,9 @@ AllowAgentForwarding no
 AllowTcpForwarding no
 X11Forwarding no
 PermitTunnel no
+# Every client of this container shares one connection.  The default of 10
+# refuses the eleventh command, session or file transfer running at a time.
+MaxSessions 100
 Subsystem sftp internal-sftp
 SSHD
 # Register libraries injected by NVIDIA's Docker runtime for SSH sessions.
@@ -1237,9 +1245,18 @@ docker_create_container() {
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
-    [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ] || ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
-    [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ] || { [ -z "$LEGACY_MEMORY" ] || ARGS+=(--memory "$LEGACY_MEMORY"); }
-    ARGS+=(--cpus "$CPUS")
+    if [ -n "$CONTAINER_MEMORY_MIB" ]; then
+        [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
+    elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
+        ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
+    elif [ -n "$LEGACY_MEMORY" ]; then
+        ARGS+=(--memory "$LEGACY_MEMORY")
+    fi
+    if [ -n "$CONTAINER_CPUS" ]; then
+        [ "$CONTAINER_CPUS" = 0 ] || ARGS+=(--cpus "$CONTAINER_CPUS")
+    else
+        ARGS+=(--cpus "$CPUS")
+    fi
     if has_vendor nvidia; then ARGS+=(--gpus all); fi
     local DEVICE GID
     local -A DEVICE_GROUPS=()
@@ -1283,13 +1300,44 @@ docker_endpoint() {
     printf '%s\n' "$MAPPING"
 }
 
+# Bring an existing container to the configured limits.  ``docker update`` ignores
+# 0, so "no limit" becomes the size of the host, and it refuses a memory limit
+# above the old swap limit, so both are set (twice the memory, as at creation).
+docker_update_limits() {
+    local CPUS="$CONTAINER_CPUS" MEMORY="$CONTAINER_MEMORY_MIB"
+    local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
+    [ -n "$CPUS$MEMORY" ] || return 0
+    HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$NAME")"
+    read -r HAVE_CPUS HAVE_MEMORY <<< "$HAVE"
+    # A container created without a limit already has none.
+    if [ -n "$CPUS" ] && ! { [ "$CPUS" = 0 ] && [ "$HAVE_CPUS" = 0 ]; }; then
+        [ "$CPUS" != 0 ] || CPUS="$(getconf _NPROCESSORS_ONLN)"
+        [ "$HAVE_CPUS" = "$((CPUS * 1000000000))" ] || ARGS+=(--cpus "$CPUS")
+    fi
+    if [ -n "$MEMORY" ] && ! { [ "$MEMORY" = 0 ] && [ "$HAVE_MEMORY" = 0 ]; }; then
+        [ "$MEMORY" != 0 ] || MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
+        [ "$HAVE_MEMORY" = "$((MEMORY * 1048576))" ] ||
+            ARGS+=(--memory "${MEMORY}m" --memory-swap "$((MEMORY * 2))m")
+    fi
+    [ "${#ARGS[@]}" -gt 0 ] || return 0
+    # A refused limit must not keep the container from starting.
+    "${DOCKER_CMD[@]}" update "${ARGS[@]}" "$NAME" >&2 ||
+        echo "Could not change the limits of $NAME; it keeps its old ones." >&2
+}
+
 docker_ensure_started() {
+    local EXISTED=false
     if docker_exists; then
         docker_check_owner
+        docker_update_limits
+        EXISTED=true
     else
         docker_create_container
     fi
     if [ "$("${DOCKER_CMD[@]}" container inspect --format '{{.State.Running}}' "$NAME")" != true ]; then
+        # An older container gets the current entrypoint, which writes the sshd
+        # configuration at every start.
+        [ "$EXISTED" = false ] || docker_install_entrypoint
         "${DOCKER_CMD[@]}" start "$NAME" >&2
     fi
     local HOSTENDPOINT HOSTPORT
