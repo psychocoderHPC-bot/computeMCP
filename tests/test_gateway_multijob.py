@@ -605,6 +605,16 @@ async def test_slurm_provisioner_uses_parsable_comment_and_token_lookup():
     assert len(calls) == before  # detach never signals the scheduler
 
 
+def test_default_job_poll_intervals_are_conservative():
+    from compute_mcp.gateway import (
+        DEFAULT_JOB_POLL_INTERVAL,
+        DEFAULT_JOB_POLL_STEADY_INTERVAL,
+    )
+
+    assert DEFAULT_JOB_POLL_INTERVAL == 30.0
+    assert DEFAULT_JOB_POLL_STEADY_INTERVAL == 120.0
+
+
 async def test_job_poll_schedule_is_fast_until_ready_then_slow(tmp_path):
     provisioner = FakeProvisioner()
     gw = make_gateway(tmp_path, provisioner=provisioner)
