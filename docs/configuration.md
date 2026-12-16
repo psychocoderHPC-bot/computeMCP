@@ -262,6 +262,7 @@ infrastructure detail, not an operator hint.
 | `host_key_algorithms` | optional | array of strings | Offered host key algorithms (asyncssh negotiation order). Restrict listing changes negotiation; leave unset for the library default. | e.g. `["ssh-ed25519"]` | `()` (library default) |
 | `host_key_check` | optional | string | `"on"` requires `host_key_sha256` or `known_hosts`. `"accept-new"` pins the first key when neither is set. `"off"` accepts any unpinned key. An explicit fingerprint always wins. | `"on"` / `"accept-new"` / `"off"` | `"on"` |
 | `connect_mode` | optional | string | How the gateway contacts this target when it is already connected: `"shared"` reuses an existing connection; `"dedicated"` opens a fresh one. | `"shared"` / `"dedicated"` | `"shared"` |
+| `job_transport` | optional (conditionally mandatory — `"mux"` requires `transport = "tunnel"`) | string | How a multi-job Slurm target carries per-job container SSH on its authenticated route connection. `"direct"` installs one direct-tcpip forward on that connection per active job and retires it when the job stops; it skips the mux helper and needs a login node that allows multiple forwarding channels. `"mux"` sends every job stream through one persistent `computemcp-mux.py` helper channel and is required when the login node allows one channel per connection (e.g. Frontier `MaxSessions=1`). Omitting the key selects `"direct"`. | `"direct"` / `"mux"` | `"direct"` |
 | `root_mode` | optional | string | Root filesystem mode for private Slurm container jobs. `"fakeroot"` uses the persistent writable sandbox shared by fakeroot jobs. `"clean"` starts an operator-prepared immutable base image and reports its digest. Target-level default; a submission can override it. Non-Slurm Docker targets ignore it. The key alias `root-mode` is also accepted. | `"fakeroot"` / `"clean"` | `"fakeroot"` |
 | `home_base` | optional | string | Host directory under which per-client container homes live. Shared jobs mount `<home_base>/shared/`; a private job of client X mounts `<home_base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. Unset falls back to the bundle default, normally `<system-dir>/home`. Also accepted as `home-base`. | e.g. `"/scratch/USER/computemcp/home"` | not set |
 | `clean_home` | optional | string | Default home subdirectory for a private job, resolved beneath the authenticated client's home. The request value (`target-sbatch --clean-home`, MCP `clean_home`, HTTP `clean_home`) wins over this target-level default. With neither set, the job uses the private home root `<home_base>/agents/<client>/`. A leading `/` is stripped, so `benchmarks/run-42` and `/benchmarks/run-42` name the same directory. Traversal, the home root, and symlink escapes are rejected. Shared jobs always use the shared home and reject `clean_home`. Also accepted as `clean-home`. | e.g. `"benchmarks/run-42"` | not set |
@@ -299,6 +300,9 @@ Transport validation (`__post_init__`):
 - `remote_port` outside 1..65535 is rejected.
 - `transport = "tunnel"` with empty `ssh_targets` is rejected.
 - `proxy_jump` with `transport = "direct"` is rejected.
+- `job_transport` must be `"direct"` or `"mux"`; `job_transport = "mux"` with
+  `transport = "direct"` is rejected because there is no route connection to
+  carry the helper.
 
 The `--transport` CLI flag of `computeMCP-gateway` forces the kind for **all**
 targets after load. When forcing `tunnel` into a target that has no
@@ -689,7 +693,8 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   means the dataclass field takes its annotation default (e.g.
   `container_user = None`, `client_key = None`), which the loader records as
   unset. A few keys have concrete loader defaults (e.g.
-  `host_key_check = "on"`, `connect_mode = "shared"`, `sharing = "unknown"`,
+  `host_key_check = "on"`, `connect_mode = "shared"`,
+  `job_transport = "direct"`, `sharing = "unknown"`,
   `provision_timeout = 900.0`, `auto-deploy = True`). "No default" in the
   tables above always means the loader supplies nothing.
 

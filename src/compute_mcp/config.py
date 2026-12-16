@@ -703,6 +703,15 @@ class TargetConfig:
     # itself is trusted (never on a host shared with others).
     host_key_check: str = "on"
     connect_mode: str = "shared"
+    # How per-job container SSH connections reach the job's relay endpoint:
+    # "direct" (default) installs one direct-tcpip forward on the shared route
+    # connection per active job and skips the helper; it needs a site whose
+    # login node allows several forwarding channels per connection.  "mux"
+    # tunnels every job stream through one persistent helper channel and is
+    # required when the login node allows only one channel per connection
+    # (e.g. Frontier).  "mux" requires tunnel transport; "direct" works for
+    # either transport.
+    job_transport: str = "direct"
     # Whether the underlying system is dedicated to this job or shared with
     # other users/jobs.  Relevant for benchmark trust; "unknown" when the
     # operator does not know.  Free-form but one of the three constants.
@@ -826,6 +835,15 @@ class TargetConfig:
             raise ConfigError(
                 f"target {self.name!r} connect_command_mode must be "
                 "'on_failure' or 'always'"
+            )
+        if self.job_transport not in ("mux", "direct"):
+            raise ConfigError(
+                f"target {self.name!r} job_transport must be 'mux' or 'direct'"
+            )
+        if self.job_transport == "mux" and self.transport.kind != "tunnel":
+            raise ConfigError(
+                f"target {self.name!r} job_transport = 'mux' requires "
+                "tunnel transport"
             )
         validate_target_name(self.name)
         # ``user`` may be empty: the SSH config alias or the local account then
@@ -1084,6 +1102,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
         host_key_algorithms=tuple(value.get("host_key_algorithms", ())),
         host_key_check=value.get("host_key_check", "on"),
         connect_mode=value.get("connect_mode", "shared"),
+        job_transport=value.get("job_transport", "direct"),
         sharing=value.get("sharing", "unknown"),
         node_info=tuple(value.get("node_info", ())),
         agent=value.get("agent", ()),

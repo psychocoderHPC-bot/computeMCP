@@ -77,6 +77,28 @@ def test_invalid_connect_mode_rejected():
         parse_config(base_raw(connect_mode="everyone"))
 
 
+def test_job_transport_defaults_to_direct_and_accepts_mux():
+    assert parse_config(base_raw()).targets["hal"].job_transport == "direct"
+    assert (
+        parse_config(base_raw(job_transport="mux")).targets["hal"].job_transport
+        == "mux"
+    )
+    # Direct transport targets use the direct default and need no route.
+    assert (
+        parse_config(base_raw(transport="direct", ssh_targets=[]))
+        .targets["hal"]
+        .job_transport
+        == "direct"
+    )
+
+
+def test_invalid_job_transport_rejected():
+    with pytest.raises(ConfigError, match="job_transport"):
+        parse_config(base_raw(job_transport="relay"))
+    with pytest.raises(ConfigError, match="job_transport"):
+        parse_config(base_raw(transport="direct", ssh_targets=[], job_transport="mux"))
+
+
 def test_interactive_auth_default_and_true():
     assert parse_config(base_raw()).targets["hal"].interactive_auth is False
     assert parse_config(base_raw(interactive_auth=True)).targets["hal"].interactive_auth is True

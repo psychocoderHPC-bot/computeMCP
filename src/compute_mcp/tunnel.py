@@ -32,6 +32,7 @@ import posixpath
 import re
 import shlex
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -639,6 +640,10 @@ class RouteTunnel:
     # Fence captured by the listener's accept_handler.  Once true no new
     # forwarded connection is accepted, while the outer connection stays up.
     _draining: bool = field(default=False, repr=False)
+    # The destination this forward was installed for.  A shared outer route
+    # carries several per-job forwards; draining one must only close the
+    # direct-tcpip channels addressed to this destination.
+    channel_endpoint: tuple[str, int] | None = None
 
     def _accept_forward(self, orig_host, orig_port) -> bool:
         """Listener accept handler: deny every new connection while draining."""
@@ -656,6 +661,13 @@ class RouteTunnel:
     def _forwarded_channels(self) -> list:
         """The forwarded channels of this tunnel, not those of other holders."""
         channels = _forwarded_tcp_channels(self.connection)
+        if self.channel_endpoint is not None:
+            return [
+                channel
+                for channel in channels
+                if channel.get_extra_info("remote_peername")
+                == self.channel_endpoint
+            ]
         if not isinstance(self.connection, LoginLease):
             return channels
         return [
@@ -814,39 +826,178 @@ def mux_helper_argv(
 
 @dataclass
 class JobRouteTunnel:
-    """A route connection plus its single persistent mux helper channel.
+    """A route connection plus the per-job transport that rides on it.
 
-    Unlike :class:`RouteTunnel` this owns no local forwarding: per-job relay
-    endpoints are reached through mux streams keyed by job id.  ``connection``
-    is the shared, authenticated outer route; ``mux`` is the one helper process
-    on it.  ``generation`` fences a replaced endpoint: a tunnel whose generation
-    is not the live one must not be used for new work.
+    With ``mux`` set, per-job relay endpoints are reached through streams on
+    the single persistent helper channel.  With ``mux=None`` (direct job
+    transport), the same authenticated route connection carries one
+    direct-tcpip forward per active job/generation instead; no helper process
+    is started.  ``connection`` is the shared outer route.  ``generation``
+    fences a replaced endpoint: a tunnel whose generation is not the live one
+    must not be used for new work.
     """
 
     target: TargetConfig
     route: str | None
     connection: asyncssh.SSHClientConnection
-    mux: RouteMuxTransport
+    mux: RouteMuxTransport | None
     generation: int = 0
     provisioned_endpoint: tuple[str, int] | None = None
+    _forwards: dict[tuple[str, int], RouteTunnel] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _forward_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False
+    )
+    _allocate_port: Callable[[], int] | None = field(
+        default=None, repr=False
+    )
+    _release_port: Callable[[int], None] | None = field(
+        default=None, repr=False
+    )
 
     @property
     def is_direct(self) -> bool:
-        return False
+        return self.mux is None
 
     def is_alive(self) -> bool:
-        return self.mux.is_alive()
+        if self.mux is not None:
+            return self.mux.is_alive()
+        conn = self.connection
+        if conn is None:
+            return False
+        checker = getattr(conn, "is_closed", None)
+        return not (callable(checker) and checker())
 
     def is_current(self, generation: int) -> bool:
         return self.generation == generation and self.is_alive()
 
+    async def _retire_forward(self, forward: RouteTunnel) -> None:
+        """Fence and drain one job forward without touching other jobs."""
+        await forward.fence_forward()
+        await forward.drain_forwarded_channels()
+        releaser = self._release_port
+        if releaser is not None:
+            with contextlib.suppress(Exception):
+                releaser(forward.local_port)
+
+    async def forward_job(
+        self,
+        job_id: str,
+        host: str,
+        port: int,
+        *,
+        generation: int = 0,
+    ) -> tuple[str, int]:
+        """Ensure a local direct-tcpip forward for one job generation.
+
+        The returned loopback endpoint is stable for the same job/generation
+        and destination.  A newer generation or changed endpoint retires the
+        old forward first, closing only this job's direct-tcpip channels.
+        """
+        if self.mux is not None:
+            raise TunnelError(
+                f"target {self.target.name!r}: mux transport has no direct "
+                "job forwarding"
+            )
+        job_id = str(job_id)
+        generation = int(generation)
+        key = (job_id, generation)
+        dest = (host, int(port))
+        async with self._forward_lock:
+            existing = self._forwards.get(key)
+            if (
+                existing is not None
+                and existing.channel_endpoint == dest
+                and existing.is_alive()
+            ):
+                return "127.0.0.1", existing.local_port
+            stale = [
+                (old_key, old)
+                for old_key, old in list(self._forwards.items())
+                if old_key[0] == job_id
+            ]
+            for old_key, old in stale:
+                self._forwards.pop(old_key, None)
+                await self._retire_forward(old)
+            if not self.is_alive():
+                raise TunnelError(
+                    f"target {self.target.name!r}: route connection is not alive"
+                )
+            allocator = self._allocate_port
+            if allocator is None:
+                raise TunnelError(
+                    f"target {self.target.name!r}: direct job forwarding has no "
+                    "loopback port allocator"
+                )
+            local_port = allocator()
+            forward = RouteTunnel(
+                target=self.target,
+                route=self.route,
+                local_port=local_port,
+                connection=self.connection,
+                provisioned_endpoint=dest,
+                channel_endpoint=dest,
+            )
+            try:
+                kwargs = {}
+                if _supports_accept_handler(self.connection.forward_local_port):
+                    kwargs["accept_handler"] = forward._accept_forward
+                listener = await self.connection.forward_local_port(
+                    "127.0.0.1",
+                    local_port,
+                    host,
+                    int(port),
+                    **kwargs,
+                )
+            except (OSError, asyncssh.Error) as exc:
+                if self._release_port is not None:
+                    with contextlib.suppress(Exception):
+                        self._release_port(local_port)
+                raise ForwardError(
+                    f"route {self.route!r} could not forward job {job_id!r} "
+                    f"to {host}:{port}: {exc}"
+                ) from exc
+            # The job's container SSH dial is the readiness check for this
+            # forward.  A separate probe would open a transient direct-tcpip
+            # channel and, on a login node with a low channel cap, could race
+            # the persistent job channel; direct job transport is selected for
+            # sites that allow several channels per route anyway.
+            forward.forward_listener = listener
+            self._forwards[key] = forward
+            return "127.0.0.1", local_port
+
+    async def close_job_forward(
+        self, job_id: str, *, generation: int | None = None
+    ) -> None:
+        """Fence, drain and release this job's forward(s), sparing other jobs."""
+        job_id = str(job_id)
+        async with self._forward_lock:
+            stale = [
+                (key, forward)
+                for key, forward in list(self._forwards.items())
+                if key[0] == job_id
+                and (generation is None or key[1] == int(generation))
+            ]
+            for key, _forward in stale:
+                self._forwards.pop(key, None)
+            for _key, forward in stale:
+                await self._retire_forward(forward)
+
     async def close_transport(self) -> None:
-        """Close the helper channel but keep the authenticated route open."""
-        await self.mux.close()
+        """Close the job transport but keep the authenticated route open."""
+        if self.mux is not None:
+            await self.mux.close()
+            return
+        async with self._forward_lock:
+            forwards = list(self._forwards.values())
+            self._forwards.clear()
+            for forward in forwards:
+                await self._retire_forward(forward)
 
     async def stop(self, *, close_connection: bool = True) -> None:
-        """Close the mux helper; optionally close the shared outer route."""
-        await self.mux.close()
+        """Close the job transport; optionally close the shared outer route."""
+        await self.close_transport()
         if close_connection:
             await _close_connection(self.connection)
 
@@ -1040,25 +1191,30 @@ class TunnelManager:
         connection_timeout: float | None = None,
         limits: MuxLimits | None = None,
     ) -> JobRouteTunnel:
-        """Establish the single-channel job transport for one route.
+        """Establish the job transport for one route.
 
         The sequence is: dial (or reuse) the authenticated route, run the
         bootstrap provision command if configured, wait for its sessions to
-        close, then start the persistent helper as exactly one binary session
-        channel.  No local forwarding is created; per-job endpoints are opened
-        later as mux streams.  A caller-supplied ``connection`` is reused as-is
-        and is never closed by this method on failure.  The returned tunnel's
-        ``generation`` fences a stale endpoint.
+        close, then either (default ``job_transport = "direct"``) deploy the
+        bundle without a helper and install one direct-tcpip forward per active
+        job later or (``job_transport = "mux"``) start the persistent helper as
+        exactly one binary session channel.  Both modes
+        share the same authenticated route connection.  A caller-supplied
+        ``connection`` is reused as-is and is never closed by this method on
+        failure.  The returned tunnel's ``generation`` fences a stale endpoint.
 
-        ``helper_argv=None`` runs the helper of the target's bundle: the bundle
-        is deployed (or its marker confirmed) over this connection first, so
-        the helper always matches this gateway's protocol, and its directory is
-        resolved on the remote account before it is quoted into the command.
+        ``helper_argv=None`` in mux mode runs the helper of the target's
+        bundle: the bundle is deployed (or its marker confirmed) over this
+        connection first, so the helper always matches this gateway's
+        protocol, and its directory is resolved on the remote account before
+        it is quoted into the command.  Direct job transport deploys a
+        configured bundle too, because stage commands still run from it.
         """
         if target.transport.kind == "direct":
             raise TunnelError(
-                f"target {target.name!r}: mux transport requires tunnel transport"
+                f"target {target.name!r}: job route transport requires tunnel transport"
             )
+        direct_jobs = target.job_transport == "direct"
         owns_connection = connection is None
         if connection is None:
             if prompter is None and factor is not None:
@@ -1078,18 +1234,41 @@ class TunnelManager:
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
                 )
-            if helper_argv is None:
-                helper_argv = await self._bundle_helper_argv(
-                    target, route, connection
+            mux_transport: RouteMuxTransport | None = None
+            if direct_jobs:
+                if target.bundle is not None:
+                    await self._deploy_bundle(target, route, connection)
+            else:
+                if helper_argv is None:
+                    helper_argv = await self._bundle_helper_argv(
+                        target, route, connection
+                    )
+                mux_transport = RouteMuxTransport(
+                    connection, helper_argv, limits=limits
                 )
-            mux_transport = RouteMuxTransport(
-                connection, helper_argv, limits=limits
-            )
-            await mux_transport.start()
+                await mux_transport.start()
         except Exception:
             if owns_connection:
                 await _close_connection(connection)
             raise
+        if direct_jobs:
+            log.info(
+                "target %s: direct per-job transport on route %s",
+                target.name,
+                route,
+            )
+            return JobRouteTunnel(
+                target=target,
+                route=route,
+                connection=connection,
+                mux=None,
+                generation=int(generation),
+                provisioned_endpoint=provisioned,
+                _allocate_port=lambda: allocate_loopback_port(
+                    self.ssh, self._reserved
+                ),
+                _release_port=self._reserved.discard,
+            )
         log.info(
             "target %s: single-channel mux helper started on route %s",
             target.name,
@@ -1104,6 +1283,26 @@ class TunnelManager:
             provisioned_endpoint=provisioned,
         )
 
+    async def _deploy_bundle(
+        self,
+        target: TargetConfig,
+        route: str,
+        connection: asyncssh.SSHClientConnection,
+    ) -> str:
+        """Deploy the target's bundle on ``connection`` and return its dir."""
+        if target.bundle is None:
+            raise TunnelError(
+                f"target {target.name!r}: the mux helper needs a bundle"
+            )
+        try:
+            async with self._deploy_lock(target):
+                return await bundle_module.ensure_deployed(connection, target)
+        except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
+            raise TunnelError(
+                f"target {target.name!r} bundle deploy on route "
+                f"{route!r} failed: {exc}"
+            ) from exc
+
     async def _bundle_helper_argv(
         self,
         target: TargetConfig,
@@ -1111,20 +1310,7 @@ class TunnelManager:
         connection: asyncssh.SSHClientConnection,
     ) -> tuple[str, ...]:
         """Deploy the target's bundle on ``connection``; argv of its helper."""
-        if target.bundle is None:
-            raise TunnelError(
-                f"target {target.name!r}: the mux helper needs a bundle"
-            )
-        try:
-            async with self._deploy_lock(target):
-                deploy_dir = await bundle_module.ensure_deployed(
-                    connection, target
-                )
-        except (bundle_module.BundleError, asyncssh.Error, OSError) as exc:
-            raise TunnelError(
-                f"target {target.name!r} bundle deploy on route "
-                f"{route!r} failed: {exc}"
-            ) from exc
+        deploy_dir = await self._deploy_bundle(target, route, connection)
         return mux_helper_argv(target, deploy_dir)
 
     async def open_for_route(

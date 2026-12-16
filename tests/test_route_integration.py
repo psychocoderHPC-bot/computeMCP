@@ -452,14 +452,17 @@ class _LoginServer(asyncssh.SSHServer):
         return self.pubkey
 
     def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
-        # Enforce the site's one-open-channel limit in the fixture.  A refresh
-        # that leaves an old direct-tcpip channel open cannot open its session.
-        if self.state.get("live_channels", 0) >= 1:
+        # Enforce the site's default one-open-channel limit in the fixture.  A
+        # refresh that leaves an old direct-tcpip channel open cannot open its
+        # session.  Direct job-transport tests lift this cap explicitly.
+        limit = self.state.get("max_live_channels", 1)
+        if limit is not None and self.state.get("live_channels", 0) >= limit:
             return False
         return _ForwardSession(self.state, dest_host, dest_port)
 
     def session_requested(self):
-        if self.state.get("live_channels", 0) >= 1:
+        limit = self.state.get("max_live_channels", 1)
+        if limit is not None and self.state.get("live_channels", 0) >= limit:
             return False
         return _LoginSession(self.state)
 
@@ -1511,6 +1514,7 @@ async def _mux_route(
             route_host_key_sha256=login.pin,
             host_key_sha256=container_pin,
             client_key=client_key,
+            job_transport="mux",
             provision_command=("provision",) if provision else (),
             interactive_auth=True,
         )
@@ -1749,6 +1753,139 @@ async def test_mux_route_redial_replaces_one_channel(
             assert route2.is_alive()
         finally:
             await asyncio.wait_for(route2.stop(), 10)
+
+
+async def test_direct_job_transport_forwards_per_job_on_one_route(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    """Direct job transport skips mux and gives each job its own route forward."""
+    login = await _start_login(tmp_path_factory, password="SECRET")
+    # Direct mode intentionally allows several forwarding channels per route.
+    login.state["max_live_channels"] = 3
+    servers, states, registry, container_pin, client_key = (
+        await _start_bulk_containers(tmp_path, ("A", "B"))
+    )
+    _route_alias(monkeypatch, login)
+    backend = SSHBackend()
+    route = None
+    target = TargetConfig(
+        name="slurm",
+        user="agent",
+        container_user="ubuntu",
+        transport=TransportConfig(
+            kind="tunnel",
+            ssh_targets=("login",),
+            remote_host="127.0.0.1",
+            remote_port=next(iter(registry.values()))[1],
+        ),
+        route_host_key_sha256=login.pin,
+        host_key_sha256=container_pin,
+        client_key=client_key,
+        job_transport="direct",
+        interactive_auth=True,
+    )
+    try:
+        mgr = TunnelManager(SSHConfig())
+        route = await asyncio.wait_for(
+            mgr.open_job_route(
+                target,
+                "login",
+                factor="SECRET",
+                provision=False,
+            ),
+            CONNECT_TIMEOUT,
+        )
+        assert route.is_direct
+        assert route.mux is None
+        # No helper session is started; the route is authenticated exactly once.
+        assert login.state.get("mux_execs", 0) == 0
+        assert login.state["connections"] == 1
+        assert login.state["auths"] == 1
+
+        host_a, port_a = registry["A"]
+        local_a = await asyncio.wait_for(
+            route.forward_job("A", host_a, port_a, generation=1), 10
+        )
+        host_b, port_b = registry["B"]
+        local_b = await asyncio.wait_for(
+            route.forward_job("B", host_b, port_b, generation=1), 10
+        )
+        assert local_a != local_b
+        assert local_a[1] in mgr.reserved
+        assert local_b[1] in mgr.reserved
+
+        conn_a = await asyncio.wait_for(
+            backend.job_connection(
+                target, "A", *local_a, generation=1, transport=None
+            ),
+            15,
+        )
+        conn_b = await asyncio.wait_for(
+            backend.job_connection(
+                target, "B", *local_b, generation=1, transport=None
+            ),
+            15,
+        )
+        result_a, result_b = await asyncio.wait_for(
+            asyncio.gather(
+                conn_a.run("bulk", encoding=None),
+                conn_b.run("bulk", encoding=None),
+            ),
+            20,
+        )
+        assert result_a.stdout.startswith(b"A:")
+        assert result_b.stdout.startswith(b"B:")
+        assert len(result_a.stdout) > 200 * 1024
+        assert len(result_b.stdout) > 200 * 1024
+        assert login.state["max_channels"] >= 2
+        assert login.state.get("mux_execs", 0) == 0
+        assert login.state["auths"] == 1
+        assert login.state["connections"] == 1
+        assert route.is_alive()
+        # Asking again for the same job/generation reuses its forward.
+        assert (
+            await route.forward_job("A", host_a, port_a, generation=1)
+            == local_a
+        )
+
+        # Stopping B retires only B's listener/channel and releases its port.
+        await asyncio.wait_for(route.close_job_forward("B"), 10)
+        assert await _wait_for(lambda: conn_b.is_closed())
+        assert not conn_a.is_closed()
+        assert local_b[1] not in mgr.reserved
+        assert local_a[1] in mgr.reserved
+        assert (await conn_a.run("a-after", encoding=None)).stdout == (
+            b"A:a-after\n"
+        )
+        assert login.state["live_channels"] == 1
+        await backend.disconnect_job("B")
+
+        await asyncio.wait_for(route.close_job_forward("A"), 10)
+        assert await _wait_for(lambda: conn_a.is_closed())
+        assert local_a[1] not in mgr.reserved
+        assert route.is_alive()  # closing forwards keeps the outer route
+        assert login.state["live_channels"] == 0
+
+        # Stopping the route closes every remaining forward and its port.
+        final_forward = await asyncio.wait_for(
+            route.forward_job("A", host_a, port_a, generation=3), 10
+        )
+        assert final_forward[1] in mgr.reserved
+        await asyncio.wait_for(route.stop(), 10)
+        assert final_forward[1] not in mgr.reserved
+        assert not route.is_alive()
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(backend.close_all(), 10)
+        if route is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(route.stop(), 10)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(login.close(), 5)
+        for server in servers:
+            server.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(server.wait_closed(), 5)
 
 
 async def test_mux_stream_reset_and_eof_do_not_leak_or_hang(

@@ -156,6 +156,11 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # sshd's per-connection MaxSessions limit (commonly 10) at the cost of more
 # handshakes. Use "dedicated" for many simultaneous long-running sessions.
 connect_mode = "shared"
+# Multi-job Slurm target job transport.  "direct" (default) reuses the route
+# connection with one direct-tcpip forward per active job; "mux" sends every
+# job over one persistent helper channel and is required when the login node
+# allows only one channel per connection (e.g. Frontier MaxSessions=1).
+# job_transport = "direct"
 # Is the underlying system dedicated to this task or shared with others?
 #   "exclusive" - dedicated (e.g. a whole Slurm node/container); benchmarks
 #                 are meaningful
@@ -321,6 +326,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # ---------------------------------------------------------------------------
 # [targets.myTargetHost-slurm]
 # ssh_targets = ["myTargetHost-slurm"]                # login-node alias
+# job_transport = "direct"   # use "mux" on sites with MaxSessions=1
 # user = "agent"
 # client_key = "/home/USER/.ssh/computemcp_container"
 # host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"

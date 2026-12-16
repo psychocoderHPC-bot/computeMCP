@@ -75,6 +75,10 @@ path):
 | Should the gateway build and start this container? | **Yes** - the gateway deploys and runs the bundle |
 | Bundle deploy directory / container runtime / storage / image | accept defaults (`docker`, `$HOME/computemcp`, `ubuntu:24.04`) |
 
+For a Slurm target the wizard also asks **Job transport** (default `direct`;
+choose `mux` when the login node allows one channel per connection, such as
+Frontier) and the Slurm allocation questions.
+
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml`, then exits.
 
@@ -264,8 +268,11 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   `job-list` shows the survivors under their original computeMCP ids. A job
   whose submission acknowledgement was lost stays `submission_unknown` and is
   never resubmitted automatically.
-- Slurm jobs travel over one authenticated route connection and one mux stream
-  per job. A slow or pending job cannot stall control messages or another job.
+- Slurm jobs travel over one authenticated route connection. The default
+  `job_transport = "direct"` adds one direct-tcpip forward per active job on
+  that connection; `job_transport = "mux"` sends every job through one
+  persistent mux helper channel instead. Use `"mux"` on sites that allow only
+  one channel per SSH connection, such as Frontier (`MaxSessions=1`).
 - Set a durable state root with `--state-dir` or `COMPUTEMCP_STATE_DIR`. It
   is local to the gateway and needs no storage shared with the cluster, so the
   gateway can run on a workstation. On the cluster each job keeps its state
@@ -278,7 +285,7 @@ Exec, PTY, and file tools accept an optional `job_id`. With no `job_id` they
 address the target's current shared job only.
 
 See [docs/architecture.md](docs/architecture.md) for the route/job state split
-and the mux, [docs/operations.md](docs/operations.md) for the operator
+and the job transport, [docs/operations.md](docs/operations.md) for the operator
 workflow, quotas, and reconciliation, and
 [docs/configuration.md](docs/configuration.md) for `job_limits`, `root_mode`,
 `home_base`, `clean_home`, and the mapping precedence.

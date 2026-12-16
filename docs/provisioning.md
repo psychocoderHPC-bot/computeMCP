@@ -116,8 +116,11 @@ For a durable multi-job Slurm target the same provisioner exposes the
 `attach` when the allocation runs, and calls `cancel` only for an explicit
 `job-stop`. Teardown calls `detach`, which never signals the scheduler. Each
 job gets its own `state/jobs/<job_id>/` directory, relay, container instance,
-and runtime files. A login-node `computemcp-mux.py` multiplexes those per-job
-relays over the single outer channel.
+and runtime files. By default the gateway reaches each relay through a
+direct-tcpip forward on the shared route connection; a login node that allows
+only one channel per connection uses the optional `job_transport = "mux"`,
+where a login-node `computemcp-mux.py` multiplexes those per-job relays over
+the single outer channel.
 
 The bundle ships five code files: `computemcp-provision.sh`,
 `computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`, and

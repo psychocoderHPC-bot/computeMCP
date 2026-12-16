@@ -249,9 +249,11 @@ have separate containers but use one SSH login:
 The last two rules apply to all environments of such a target, the default one
 included. A target without environments keeps its container until it is stopped.
 
-On a Slurm target the environments also share the single mux channel. Each has
-its own sandbox, shared job, and `job_limits` entry. `target-refresh` reopens the
-route only if no other environment is using it.
+On a Slurm target the environments also share the route connection and, in
+mux mode, the single mux channel; with direct job transport each job has its
+own direct-tcpip forward on that route. Each environment has its own sandbox,
+shared job, and `job_limits` entry. `target-refresh` reopens the route only if
+no other environment is using it.
 
 A login host that limits `MaxSessions` must allow one session per environment
 that is being provisioned at the same time. If a connected target gets its first
@@ -348,8 +350,9 @@ export COMPUTEMCP_STATE_DIR=/scratch/agent/computemcp/state
 ```
 
 The state root is local to the gateway; the cluster does not need to see it.
-The login-node mux helper gets each job's relay endpoint in the `OPEN` frame,
-and the bundle keeps each job's cluster-side files under
+The login-node job transport (a direct-tcpip forward per job, or the mux
+helper's `OPEN` frame in mux mode) gets each job's relay endpoint from the job
+record, and the bundle keeps each job's cluster-side files under
 `<storage-root>/<target>/state/jobs/<job_id>/`. A gateway on a workstation
 therefore reaches a cluster it shares no file system with.
 

@@ -1574,6 +1574,7 @@ async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
     """
     target = dataclasses.replace(
         make_target("t", ("route",)),
+        job_transport="mux",
         bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
     )
     conn = _FakeConn(("login", 22))
@@ -1610,8 +1611,38 @@ async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
     assert "$HOME" not in command
 
 
+async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):
+    """Direct job transport deploys stage files but starts no mux helper."""
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+    )
+    assert target.job_transport == "direct"
+    conn = _FakeConn(("login", 22))
+    deployed = []
+
+    class NoMux:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("direct job transport must not start mux")
+
+    async def fake_deploy(connection, target_):
+        deployed.append((connection, target_.bundle.deploy_dir))
+        return "/data/home2/agent/cmcp"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", NoMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(target, "route", connection=conn, provision=False)
+    assert isinstance(tunnel, JobRouteTunnel)
+    assert tunnel.is_direct and tunnel.mux is None
+    assert tunnel.connection is conn
+    assert deployed == [(conn, "$HOME/cmcp")]
+
+
 async def test_open_job_route_without_argv_needs_a_bundle():
-    target = make_target("t", ("route",))
+    target = dataclasses.replace(make_target("t", ("route",)), job_transport="mux")
     mgr = TunnelManager(SSHConfig())
     with pytest.raises(TunnelError, match="needs a bundle"):
         await mgr.open_job_route(
@@ -1621,7 +1652,7 @@ async def test_open_job_route_without_argv_needs_a_bundle():
 
 async def test_open_job_route_reuses_supplied_connection(monkeypatch):
     """A supplied authenticated route is never redialed or provisioned again."""
-    target = make_target("t", ("route",))
+    target = dataclasses.replace(make_target("t", ("route",)), job_transport="mux")
     conn = _FakeConn(("login", 22))
     started = []
 
