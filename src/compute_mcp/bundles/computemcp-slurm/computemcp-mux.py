@@ -226,6 +226,7 @@ class HelperStream:
     async def _grant_credit(self, amount):
         if amount <= 0:
             return
+        self._recv_credit += amount
         self._consumed_since_credit += amount
         if self._consumed_since_credit >= CREDIT_THRESHOLD:
             grant = self._consumed_since_credit
@@ -389,7 +390,9 @@ class Helper:
             )
 
     async def send_reset(self, stream_id, reason):
-        await self.send_control(RESET, "RESET", reason=_short(reason))
+        body = {"type": "RESET", "reason": _short(reason)}
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        await self.send_frame(RESET, stream_id, payload)
 
     def track(self, task):
         self._tasks.add(task)
