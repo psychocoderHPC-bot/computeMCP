@@ -1697,3 +1697,15 @@ def test_config_example_loads_through_real_loader():
     assert cfg.clients["alpaka"].job_limit("myTargetHost") == 2
     assert cfg.clients["alpaka"].job_limit("secondTarget") == 0
     assert cfg.clients["alpaka"].job_limit("not-configured") == 1
+
+
+def test_names_with_a_dot_survive_loading(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[targets."host.a"]\nuser = "me"\n'
+        '[clients.one]\ntoken = "one"\ntargets = ["host.a"]\n'
+        'job_limits = { "host.a" = 2 }\n'
+    )
+    config = load_config(path)
+    assert config.targets["host.a"].user == "me"
+    assert config.clients["one"].job_limit("host.a") == 2
