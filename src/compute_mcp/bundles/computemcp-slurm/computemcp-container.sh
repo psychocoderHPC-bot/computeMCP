@@ -775,7 +775,7 @@ if shadow.exists():
           stat.S_IMODE(shadow.stat().st_mode))
 
 for relative in ("root", "home/" + user, "usr/local/bin", "usr/libexec",
-                 ".singularity.d/libs", "run"):
+                 ".singularity.d/libs", "run", "computemcp-runtime"):
     target(relative).mkdir(parents=True, exist_ok=True)
 
 write(shell.lstrip("/"), '''#!/bin/sh
