@@ -224,9 +224,9 @@ async def test_production_constructor_sets_wiring_and_submits(tmp_path, monkeypa
     assert record["state"] == "pending"
     assert record["slurm_job_id"] == "4242"
     assert record["base_digest"] == "sha256:base123"
-    # The production route opener used the T5 mux helper and never provisioned.
-    # It leaves the helper argv to the tunnel, which deploys the bundle and
-    # runs the helper from the resolved remote directory.
+    # The production route opener never provisioned and leaves the transport
+    # choice and helper argv to the tunnel (direct by default, mux when
+    # configured), which deploys the bundle from the resolved remote directory.
     assert opened["target"] == "frontier"
     assert opened["provision"] is False
     assert opened["helper_argv"] is None

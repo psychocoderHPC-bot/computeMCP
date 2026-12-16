@@ -162,15 +162,31 @@ Job states are `submitting`, `pending`, `starting`, `ready`, `stopping`,
 `scheduler_state`. A job that Slurm queues for hours stays `pending`; computeMCP
 imposes no queue deadline.
 
-## One outer channel and the mux
+## One outer route: direct forwards or mux
 
 Multi-job Slurm targets run over one authenticated SSH route connection per
-target and at most one persistent outer session channel. The gateway starts the
-shipped `computemcp-mux.py` helper as a user process on the login node over that
-channel, with binary stdin and stdout, no PTY, and separately drained stderr.
+target. The target's `job_transport` chooses how per-job container SSH reaches
+the login-node relay on that connection:
 
-The gateway and helper speak one bounded length-prefixed protocol. Each frame
-has a 12-byte header: version, type, flags, stream id, and payload length.
+- `"direct"` (default) installs one local direct-tcpip forward on the route
+  connection per active job and generation, then dials the resulting loopback
+  endpoint from the container SSH backend. Each job's forward is fenced,
+  drained, and its loopback port released independently when that job stops.
+  No helper process is started and the outer connection stays open. This mode
+  needs a login node that allows multiple forwarding channels per connection.
+- `"mux"` starts the shipped `computemcp-mux.py` helper as a user process on
+  the login node over one persistent binary session channel (stdin/stdout, no
+  PTY, separately drained stderr). Every job stream rides that one channel, so
+  the login node sees exactly one channel per route. Use it on sites with
+  `MaxSessions=1`, such as Frontier.
+
+In both modes the route connection stays authenticated once, and the gateway
+never dials a second route for a job. Direct mode's per-job direct-tcpip
+channels and mux mode's streams are addressed to the job's loopback relay
+endpoint from the job record.
+
+In mux mode the gateway and helper speak one bounded length-prefixed protocol.
+Each frame has a 12-byte header: version, type, flags, stream id, and payload length.
 Stream zero carries control messages as small JSON payloads. Non-zero streams
 carry raw `DATA` frames. Flow control is credit based per stream, and `EOF` is
 ordered after queued data.
@@ -188,18 +204,20 @@ The gateway takes the endpoint from the job record, which the `attach` stage
 filled in when the job became ready. Relay ports stay internal to the gateway
 and helper.
 
-The environments of one target share the route connection and, on Slurm, the
-helper. `TunnelManager` hands out a lease to each of them, and the last released
-lease closes the connection. Everything else, such as runtime state, container,
-and SSH cache, is kept per environment as if it were a target.
+The environments of one target share the route connection and, in mux mode,
+the helper; in direct mode they share the route while each job gets its own
+forward. `TunnelManager` hands out a lease to each of them, and the last
+released lease closes the connection. Everything else, such as runtime state,
+container, and SSH cache, is kept per environment as if it were a target.
 
 The helper keeps no state and reads no file of the gateway, so the gateway
-host and the login node share no storage. The route deploys the bundle (or
-confirms its marker) before it starts the helper, so the helper always speaks
-the gateway's protocol version. The deploy directory is resolved on the remote
-account first: a `$HOME` or `~` in it never reaches the helper command
-literally. When the helper exits before the version handshake, the gateway
-error carries the last lines the helper wrote to stderr.
+host and the login node share no storage. In mux mode the route deploys the
+bundle (or confirms its marker) before it starts the helper, so the helper
+always speaks the gateway's protocol version; direct mode still deploys the
+bundle because the job stages run from it. The deploy directory is resolved on
+the remote account first: a `$HOME` or `~` in it never reaches the helper
+command literally. When the helper exits before the version handshake, the
+gateway error carries the last lines the helper wrote to stderr.
 
 Protocol version 2 (this revision) differs from version 1 only in `OPEN`:
 

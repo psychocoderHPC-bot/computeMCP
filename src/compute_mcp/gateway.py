@@ -1373,10 +1373,11 @@ class Gateway:
     ) -> tuple[str, int]:
         """The address a job connection is keyed/dialed on.
 
-        Over the mux the helper already resolves the loopback relay, so the
-        relay endpoint is authoritative; on a direct per-job endpoint the
-        container endpoint is.  Either way the value is stable per generation,
-        which is what the backend cache uses to fence a stale endpoint.
+        With a route-side job transport (mux or direct forwarding on the outer
+        route) the relay loopback endpoint is authoritative; on a gateway-side
+        direct per-job endpoint the container endpoint is.  Either way the
+        value is stable per generation, which is what the backend cache uses to
+        fence a stale endpoint.
         """
         if over_mux:
             endpoint = record.relay_endpoint or record.container_endpoint
@@ -1386,12 +1387,12 @@ class Gateway:
             raise JobNotReady(record.job_id, record.state)
         return self._split_endpoint(endpoint)
 
-    async def _job_mux(self, target_name: str):
-        """Ensure the route is open and return its mux transport.
+    async def _job_route_tunnel(self, target_name: str):
+        """Ensure the route is open and return its job-route tunnel, if any.
 
-        ``None`` means the target has no outer route to multiplex over (a direct
-        transport or a test-injected route opener); the caller then dials the
-        job endpoint directly.
+        ``None`` means the target has no outer route (a direct transport or a
+        test-injected route opener without one); the caller then dials the job
+        endpoint directly.
         """
         target = self._target(target_name)
         runtime = self.runtimes.get(target_name)
@@ -1403,13 +1404,20 @@ class Gateway:
         tunnel = runtime.tunnel
         if tunnel is None:
             return None
-        mux = getattr(tunnel, "mux", None)
-        if mux is None:
-            # A test-injected route opener (or a direct transport) has no mux.
-            return None
-        if not tunnel.is_alive():
+        if target.transport.kind != "direct" and not tunnel.is_alive():
             raise TunnelError(f"target {target_name!r} route is not alive")
-        return mux
+        return tunnel
+
+    async def _job_mux(self, target_name: str):
+        """Ensure the route is open and return its mux transport.
+
+        ``None`` means the target has no mux transport (a direct job transport,
+        a gateway-side direct target or a test-injected route opener).
+        """
+        tunnel = await self._job_route_tunnel(target_name)
+        if tunnel is None:
+            return None
+        return getattr(tunnel, "mux", None)
 
     async def _job_connection(self, record: "jobcore.JobRecord"):
         """Return the connection for exactly this job/generation.
@@ -1417,7 +1425,9 @@ class Gateway:
         Slurm jobs are never served from the target-keyed legacy cache: the
         backend cache key is ``(job_id, generation)`` so a redial or stop of one
         job cannot invalidate another.  With a mux route the container SSH bytes
-        travel over the job's stream on the one outer channel.
+        travel over the job's stream on the one outer channel.  With direct job
+        transport the same route connection carries one direct-tcpip forward per
+        active job and the backend dials its local loopback endpoint.
         """
         target = self._target(record.target)
         if record.state != jobcore.READY:
@@ -1425,15 +1435,33 @@ class Gateway:
             # dial; a queued or stopping job must not fall through to a stale
             # endpoint.
             raise JobNotReady(record.job_id, record.state)
-        mux = await self._job_mux(record.target)
-        host, port = self._job_endpoint(record, over_mux=mux is not None)
+        tunnel = await self._job_route_tunnel(record.target)
+        mux = getattr(tunnel, "mux", None) if tunnel is not None else None
+        if mux is not None:
+            host, port = self._job_endpoint(record, over_mux=True)
+            transport = mux
+        elif tunnel is not None and hasattr(tunnel, "forward_job"):
+            # A direct-mode route tunnel is authoritative for its own mode,
+            # even if a config reload changed job_transport and the route has
+            # not been refreshed yet; the reload marks the target for refresh.
+            host, port = self._job_endpoint(record, over_mux=True)
+            host, port = await tunnel.forward_job(
+                record.job_id,
+                host,
+                port,
+                generation=record.generation,
+            )
+            transport = None
+        else:
+            host, port = self._job_endpoint(record, over_mux=False)
+            transport = None
         return await self.backend.job_connection(
             target,
             record.job_id,
             host,
             port,
             generation=record.generation,
-            transport=mux,
+            transport=transport,
         )
 
     def _job_record(self, target_name: str, job_id: str) -> "jobcore.JobRecord":
@@ -1683,6 +1711,8 @@ class Gateway:
             return
         for record in records:
             if record.target == name:
+                with contextlib.suppress(Exception):
+                    await self._close_job_forward(record.job_id)
                 with contextlib.suppress(Exception):
                     await self.backend.disconnect_job(record.job_id)
 
@@ -2037,8 +2067,9 @@ class Gateway:
     def _release_tunnel(self, tunnel: Any) -> None:
         """Release a reserved loopback port for a legacy forwarding tunnel.
 
-        A :class:`~compute_mcp.tunnel.JobRouteTunnel` owns no local forward, so
-        there is no port to release; only a ``RouteTunnel`` does.
+        A :class:`~compute_mcp.tunnel.JobRouteTunnel` owns its per-job forward
+        ports itself and releases them in ``stop``/``close_job_forward``; only a
+        ``RouteTunnel`` has one ``local_port`` tracked by the manager.
         """
         if hasattr(tunnel, "local_port"):
             self.tunnels.release(tunnel)
@@ -2584,6 +2615,7 @@ class Gateway:
             with contextlib.suppress(asyncio.CancelledError):
                 await runtime.recovery_task
             runtime.recovery_task = None
+        await self._close_target_job_forwards(name)
         if runtime.tunnel is not None:
             await runtime.tunnel.stop()
             self._release_tunnel(runtime.tunnel)
@@ -3097,7 +3129,7 @@ class Gateway:
                 {"agent": agent, "model": model} for agent, model in target.agent
             ]
             if self._is_multijob(target):
-                status["job_transport"] = "mux"
+                status["job_transport"] = target.job_transport
                 shared = self._active_shared_record(name)
                 status["shared_job_id"] = shared.job_id if shared else None
         else:
@@ -3195,8 +3227,16 @@ class Gateway:
 
     def _target_changed(self, runtime: TargetRuntime, target: TargetConfig) -> bool:
         # A connected target whose route is still valid is not changed unless
-        # the configured ssh_targets no longer include the active route.
+        # the configured ssh_targets no longer include the active route or the
+        # live tunnel carries a different job transport than the new config.
         if runtime.state == "connected" and target.transport.kind == "tunnel":
+            tunnel = runtime.tunnel
+            if tunnel is not None:
+                mux = getattr(tunnel, "mux", None)
+                if target.job_transport == "mux" and mux is None:
+                    return True
+                if target.job_transport == "direct" and mux is not None:
+                    return True
             return runtime.active_route not in target.transport.ssh_targets
         return False
 
@@ -3234,12 +3274,12 @@ class Gateway:
     ) -> Any:
         if self.route_opener is not None:
             return await _maybe_await(self.route_opener(target, route, factor))
-        # The durable multi-job path is the single-channel mux transport: one
-        # authenticated route connection and exactly one persistent helper
-        # channel.  Provisioning stays off the route here; per-job relays are
-        # opened as mux streams addressed by job id, so route opening never
-        # submits a job or starts a container.  The tunnel deploys the bundle
-        # and starts its helper from the resolved remote directory.
+        # The durable multi-job path keeps one authenticated route connection.
+        # The target's job_transport selects mux (one persistent helper channel)
+        # or direct (one direct-tcpip forward per active job on that same
+        # connection).  Provisioning stays off the route here, so route opening
+        # never submits a job or starts a container.  The tunnel deploys the
+        # bundle and starts the helper only in mux mode.
         return await self.tunnels.open_job_route(
             target,
             route,
@@ -3495,7 +3535,34 @@ class Gateway:
         with contextlib.suppress(Exception):
             await self.files.close_job(job_id)
         with contextlib.suppress(Exception):
+            await self._close_job_forward(job_id)
+        with contextlib.suppress(Exception):
             await self.backend.disconnect_job(job_id)
+
+    async def _close_job_forward(self, job_id: str) -> None:
+        """Release a direct job transport forward on whichever route owns it."""
+        for runtime in list(self.runtimes.values()):
+            tunnel = runtime.tunnel
+            if tunnel is None:
+                continue
+            closer = getattr(tunnel, "close_job_forward", None)
+            if closer is None:
+                continue
+            with contextlib.suppress(Exception):
+                await closer(job_id)
+
+    async def _close_target_job_forwards(self, name: str) -> None:
+        """Release direct job forwards for one target before its route stops."""
+        if self.job_store is None:
+            return
+        try:
+            records = list(self.job_store.scan())
+        except Exception:  # noqa: BLE001 - teardown must not be blocked by disk
+            return
+        for record in records:
+            if record.target == name:
+                with contextlib.suppress(Exception):
+                    await self._close_job_forward(record.job_id)
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
         record = self._authorized_job(client, job_id)
@@ -5081,11 +5148,12 @@ def _print_route_summary(runtime: TargetRuntime) -> str:
 
 
 def _production_route_opener(gateway: Gateway) -> Callable[..., Any]:
-    """Open the single-channel mux route used by the durable job path.
+    """Open the route used by the durable job path.
 
-    This is the T5/T6c transport: one authenticated route connection plus the
-    persistent ``computemcp-mux.py`` helper, which dials the loopback relay
-    each ``OPEN`` names.  It never provisions and never submits.
+    The route always keeps one authenticated outer connection.  The target's
+    ``job_transport`` selects direct per-job forwarding (the default) or the
+    persistent ``computemcp-mux.py`` helper that carries every job stream.  It
+    never provisions and never submits.
     """
 
     async def opener(target: TargetConfig, route: str, factor: str | None):

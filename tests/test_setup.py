@@ -615,7 +615,7 @@ def test_render_direct_target_omits_tunnel_only_defaults():
 # bootstrap flow
 # ---------------------------------------------------------------------------
 
-def _bootstrap_answers():
+def _bootstrap_answers(job_transport="direct"):
     return [
         "127.0.0.1", "2222", "y",              # server + enrollment
         "y",                                   # set up a target
@@ -628,6 +628,7 @@ def _bootstrap_answers():
         "y",                                   # build/start the container? yes
         "",                                    # pre-provision environment (none)
         "y",                                   # behind a Slurm scheduler? yes
+        job_transport,                         # job transport (direct default)
         "y",                                   # slurm description
         "24", "4", "378000M", "gpu-proportional", "exclusive", "4", "gpu", "02:00:00", "proj", "none",
         "n",                                   # no more targets
@@ -659,6 +660,22 @@ def test_bootstrap_writes_slurm_account(tmp_path):
     assert 'account = "proj"' in text
     cfg = load_config(config_path)
     assert cfg.targets["rosi"].slurm.sbatch.account == "proj"
+    # The wizard's default job transport is direct and omits the active key.
+    assert cfg.targets["rosi"].job_transport == "direct"
+    active = [line for line in text.splitlines() if not line.startswith("#")]
+    assert "job_transport = " not in "\n".join(active)
+    assert '# job_transport = "direct"' in text
+
+
+def test_bootstrap_job_transport_mux_is_asked_and_rendered(tmp_path):
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(
+        config_path, wizard=_wizard(_bootstrap_answers(job_transport="mux"))
+    )
+    assert rc == 0
+    text = (tmp_path / "systems" / "rosi.toml").read_text()
+    assert 'job_transport = "mux"' in text
+    assert load_config(config_path).targets["rosi"].job_transport == "mux"
 
 
 def test_bootstrap_omits_slurm_account_when_empty(tmp_path):

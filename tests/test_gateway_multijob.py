@@ -12,6 +12,7 @@ through the stateful fake Slurm harness.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import subprocess
 import sys
 from pathlib import Path
@@ -750,3 +751,92 @@ async def test_slurm_provisioner_against_fake_slurm(fake_slurm_env):
 
     await provisioner.cancel(slurm_id)
     assert "scancel" in env.commands_logged()
+
+
+# ---------------------------------------------------------------------------
+# (i) direct job transport: relay forward on the shared route, per-job cleanup
+# ---------------------------------------------------------------------------
+async def test_direct_job_transport_forwards_relay_and_cleans_up(tmp_path, monkeypatch):
+    class DirectFakeTunnel(_FakeTunnel):
+        def __init__(self, target, route):
+            super().__init__(target, route)
+            self.mux = None
+            self.forwards = []
+            self.closed = []
+
+        async def forward_job(self, job_id, host, port, *, generation=0):
+            self.forwards.append((job_id, host, port, generation))
+            return "127.0.0.1", 4500 + len(self.forwards)
+
+        async def close_job_forward(self, job_id, *, generation=None):
+            self.closed.append((job_id, generation))
+
+    tunnel = DirectFakeTunnel(None, None)
+
+    async def opener(target, route, factor):
+        tunnel.target = target
+        tunnel.route = route
+        return tunnel
+
+    provisioner = FakeProvisioner()
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    gw.route_opener = opener
+    dials = []
+
+    async def fake_job_connection(
+        target, job_id, host, port, *, generation=0, transport=None, prompter=None
+    ):
+        dials.append((target.name, job_id, host, port, generation, transport))
+        return object()
+
+    monkeypatch.setattr(gw.backend, "job_connection", fake_job_connection)
+    record = await gw.target_sbatch("frontier", agent(gw))
+    slurm_id = record["slurm_job_id"]
+    provisioner.set_state(slurm_id, "RUNNING")
+    provisioner.ready_payload[slurm_id] = {
+        "node": "cn17",
+        "container_endpoint": "cn17:2222",
+        "relay_endpoint": "127.0.0.1:4100",
+        "generation": 3,
+    }
+    await gw.poll_jobs_once()
+    ready = gw.job_store.load_record(record["job_id"])
+    assert ready.state == jobs.READY
+    assert gw.public_status("frontier")["job_transport"] == "direct"
+
+    conn = await gw._job_connection(ready)
+    assert conn is not None
+    # The direct forward targets the route-side relay endpoint, not the compute
+    # node address, and the backend dials the resulting loopback forward.
+    assert tunnel.forwards == [
+        (ready.job_id, "127.0.0.1", 4100, 3)
+    ]
+    assert dials == [
+        ("frontier", ready.job_id, "127.0.0.1", 4501, 3, None)
+    ]
+
+    await gw._cleanup_job_resources(ready.job_id, reason="test")
+    assert tunnel.closed and tunnel.closed[0][0] == ready.job_id
+    await gw.stop()
+
+
+async def test_target_changed_detects_job_transport_mode(tmp_path):
+    """Reload refreshes a connected route whose live transport mode differs."""
+    gw = make_gateway(tmp_path)
+    await gw.open_target("frontier")
+    runtime = gw.runtimes["frontier"]
+    direct_target = _target()
+    assert direct_target.job_transport == "direct"
+    assert not gw._target_changed(runtime, direct_target)
+    mux_target = dataclasses.replace(direct_target, job_transport="mux")
+    assert gw._target_changed(runtime, mux_target)
+
+    class _MuxFakeTunnel(_FakeTunnel):
+        def __init__(self, target, route):
+            super().__init__(target, route)
+            self.mux = object()
+
+    runtime.tunnel = _MuxFakeTunnel(direct_target, "frontier")
+    assert not gw._target_changed(runtime, mux_target)
+    assert gw._target_changed(runtime, direct_target)
+    await gw.stop()

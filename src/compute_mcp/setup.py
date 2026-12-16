@@ -43,6 +43,7 @@ from .config import (
 GPU_VENDORS = ("nvidia", "amd", "intel")
 CONTAINER_RUNTIMES = ("apptainer", "docker")
 TRANSPORTS = ("tunnel", "direct")
+JOB_TRANSPORTS = ("direct", "mux")
 # OpenSSH Host aliases are arbitrary tokens; reject whitespace and glob/negation
 # metacharacters that `ssh -G` would interpret specially.
 _SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -58,6 +59,7 @@ class TargetAnswers:
 
     name: str
     transport: str = "tunnel"
+    job_transport: str = "direct"
     ssh_targets: tuple[str, ...] = ()
     direct_host: str | None = None
     direct_port: int = 2222
@@ -384,6 +386,8 @@ def render_target_block(answers: TargetAnswers) -> str:
         lines.append(f"proxy_jump = {_toml_str(answers.proxy_jump)}")
     if answers.interactive_auth:
         lines.append("interactive_auth = true")
+    if answers.job_transport != "direct":
+        lines.append(f"job_transport = {_toml_str(answers.job_transport)}")
     # The config loader defaults auto_connect to false, so the wizard default
     # (true) must be rendered explicitly to round-trip.  A target configured
     # for auto-connect needs the key present as true; omitting it (or writing
@@ -415,6 +419,7 @@ def render_target_block(answers: TargetAnswers) -> str:
             ("known_hosts", bool(answers.known_hosts)),
             ("proxy_jump", bool(answers.proxy_jump)),
             ("interactive_auth", answers.interactive_auth),
+            ("job_transport", answers.job_transport != "direct"),
             ("auto_connect", answers.auto_connect),
             ("root_mode", answers.root_mode != "fakeroot"),
             ("home_base", bool(answers.home_base)),
@@ -444,6 +449,7 @@ def render_target_block(answers: TargetAnswers) -> str:
         root_entries.append(("proxy_jump", ""))
     root_entries += [
         ("connect_mode", "shared"),
+        ("job_transport", "direct"),
         ("sharing", "unknown"),
         ("node_info", []),
         ("agent", []),
@@ -947,6 +953,15 @@ def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
             "questions; a plain container host answers no",
         )
     if answers.use_slurm:
+        answers.job_transport = wizard.ask(
+            "Job transport",
+            description="direct reuses the route connection with one forward "
+            "per active job; mux uses one persistent helper channel and is "
+            "required when the login node allows one channel per connection "
+            "(e.g. Frontier)",
+            default="direct",
+            choices=JOB_TRANSPORTS,
+        )
         wizard.section("Slurm allocation")
         if wizard.confirm(
             "Configure the Slurm node capacities and allocation policy?",

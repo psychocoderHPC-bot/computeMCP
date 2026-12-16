@@ -468,6 +468,7 @@ def _target(login: _Login, container_pin: str, client_key: str, deploy_dir: str)
         route_host_key_sha256=login.pin,
         host_key_sha256=container_pin,
         client_key=client_key,
+        job_transport="mux",
         interactive_auth=True,
         slurm=SlurmConfig(
             sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
