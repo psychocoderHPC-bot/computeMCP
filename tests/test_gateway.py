@@ -234,6 +234,39 @@ async def test_session_isolation_between_clients(monkeypatch):
         # Owner can.
         resp = await client.get(f"/v1/sessions/{sid}", headers=auth("admin-token"))
         assert resp.status == 200
+
+        # A legacy session has no job; supplying job_id is a client error, not
+        # silently ignored.
+        job_id = "job-" + "0" * 32
+        for resp in (
+            await client.post(
+                f"/v1/sessions/{sid}/write",
+                headers=auth("admin-token"),
+                json={"data": "x", "job_id": job_id},
+            ),
+            await client.post(
+                f"/v1/sessions/{sid}/resize",
+                headers=auth("admin-token"),
+                json={"columns": 80, "rows": 24, "job_id": job_id},
+            ),
+            await client.get(
+                f"/v1/sessions/{sid}",
+                headers=auth("admin-token"),
+                params={"job_id": job_id},
+            ),
+            await client.delete(
+                f"/v1/sessions/{sid}",
+                headers=auth("admin-token"),
+                params={"job_id": job_id},
+            ),
+            await client.get(
+                "/v1/sessions",
+                headers=auth("admin-token"),
+                params={"target": "hal", "job_id": job_id},
+            ),
+        ):
+            assert resp.status == 400, await resp.text()
+            assert "'job_id' is only valid on a Slurm job target" in await resp.text()
     finally:
         await client.close()
 

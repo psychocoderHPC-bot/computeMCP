@@ -299,21 +299,36 @@ class SessionManager:
             "job_id": s.job_id,
         }
 
-    def list(self, client_id: str, target: str | None = None) -> list[dict]:
+    def list(
+        self,
+        client_id: str,
+        target: str | None = None,
+        *,
+        job_id: str | None = None,
+    ) -> list[dict]:
         now = time.time()
         return [
             self._public(s, now)
             for s in self._sessions.values()
-            if s.client_id == client_id and (target is None or s.target == target)
+            if s.client_id == client_id
+            and (target is None or s.target == target)
+            and (job_id is None or s.job_id == job_id)
         ]
 
-    def list_all(self, target: str | None = None, client_id: str | None = None) -> list[dict]:
+    def list_all(
+        self,
+        target: str | None = None,
+        client_id: str | None = None,
+        *,
+        job_id: str | None = None,
+    ) -> list[dict]:
         now = time.time()
         return [
             self._public(s, now)
             for s in self._sessions.values()
             if (target is None or s.target == target)
             and (client_id is None or s.client_id == client_id)
+            and (job_id is None or s.job_id == job_id)
         ]
 
     def count_for_client(self, client_id: str) -> int:
