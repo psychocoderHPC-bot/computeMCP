@@ -1591,6 +1591,51 @@ class Gateway:
             raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
         return value
 
+    @staticmethod
+    def _query_job_id(request: web.Request) -> str | None:
+        if "job_id" not in request.query:
+            return None
+        value = request.query.get("job_id")
+        if not value:
+            raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
+        return value
+
+    def _request_job_id(
+        self, request: web.Request, body: Mapping[str, Any] | None = None
+    ) -> str | None:
+        value = self._job_id_from_body(body)
+        if value is None:
+            value = self._query_job_id(request)
+        return value
+
+    @staticmethod
+    def _validate_session_job_id(session: Any, job_id: str | None) -> None:
+        """Reject a session request whose job_id does not match the session."""
+        if job_id is None:
+            return
+        if session.job_id is None:
+            raise web.HTTPBadRequest(
+                text="'job_id' is only valid on a Slurm job target"
+            )
+        if session.job_id != job_id:
+            raise web.HTTPBadRequest(
+                text="'job_id' does not match this session's job"
+            )
+
+    def _session_for_job_check(
+        self,
+        client: Client,
+        request: web.Request,
+        body: Mapping[str, Any] | None = None,
+        *,
+        admin: bool = False,
+    ):
+        session = self.sessions.get_public(
+            request.match_info["session"], client.client_id, admin=admin
+        )
+        self._validate_session_job_id(session, self._request_job_id(request, body))
+        return session
+
     def _file_is_job_scoped(self, target_name: str | None) -> bool:
         target = self.config.targets.get(target_name) if target_name else None
         return target is not None and self._is_multijob(target)
@@ -1628,14 +1673,22 @@ class Gateway:
             self._file_client.reset(token)
 
     def _file_job_id(self, client: Client, request: web.Request, body=None) -> str | None:
-        """Resolve the per-request job id, or ``None`` for a legacy target."""
+        """Resolve the per-request job id, or ``None`` for a legacy target.
+
+        A legacy (non-multijob) target has no jobs, so an explicit ``job_id``
+        is rejected instead of silently running against the target container.
+        """
         target_name = request.query.get("target")
         if not target_name:
             raise web.HTTPBadRequest(text="'target' query parameter is required")
         client.require_target(target_name)
+        raw_job_id = self._request_job_id(request, body)
         if not self._file_is_job_scoped(target_name):
+            if raw_job_id:
+                raise web.HTTPBadRequest(
+                    text="'job_id' is only valid on a Slurm job target"
+                )
             return None
-        raw_job_id = request.query.get("job_id") or self._job_id_from_body(body)
         return self._resolve_file_job_id(client, target_name, raw_job_id)
 
     def _resolve_clean_home(
@@ -3958,13 +4011,13 @@ class Gateway:
             raise web.HTTPBadRequest(text="'target' and 'command' are required")
         client.require_target(name)
         target = self.config.targets.get(name)
+        raw_job_id = self._request_job_id(request, body)
         if target is not None and self._is_multijob(target):
             # Slurm jobs are addressed explicitly (or the target's shared job
             # when omitted); exec never falls back to the target-keyed legacy
             # container cache.
-            raw_job_id = self._job_id_from_body(body) or request.query.get("job_id")
             try:
-                record = self.resolve_job(client, name, raw_job_id or None)
+                record = self.resolve_job(client, name, raw_job_id)
             except web.HTTPNotFound:
                 raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
             try:
@@ -3977,6 +4030,10 @@ class Gateway:
                 raise web.HTTPConflict(text=str(exc)) from exc
             job_scoped = True
         else:
+            if raw_job_id:
+                raise web.HTTPBadRequest(
+                    text="'job_id' is only valid on a Slurm job target"
+                )
             target, conn = await self._connection_provider(name)
             job_scoped = False
         timeout = body.get("timeout")
@@ -4020,7 +4077,7 @@ class Gateway:
             raise web.HTTPBadRequest(text="'target' is required")
         client.require_target(name)
         target = self._target(name)
-        raw_job_id = self._job_id_from_body(body) or request.query.get("job_id")
+        raw_job_id = self._request_job_id(request, body)
         if self._is_multijob(target):
             # An omitted id selects the shared job only; an explicit id is
             # resolved (and authorized) before any PTY work starts.
@@ -4065,23 +4122,33 @@ class Gateway:
     async def h_session_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         target = request.query.get("target")
+        job_id = self._query_job_id(request)
         if target is not None:
             client.require_target(target)
+            cfg = self.config.targets.get(target)
+            if job_id is not None and cfg is not None and not self._is_multijob(cfg):
+                raise web.HTTPBadRequest(
+                    text="'job_id' is only valid on a Slurm job target"
+                )
         all_clients = self._query_bool(request, "all")
         client_filter = request.query.get("client")
         if all_clients or client_filter is not None:
             # Cross-client view is admin-only.
             client.require_admin()
             return web.json_response(
-                {"sessions": self.sessions.list_all(target, client_filter)}
+                {"sessions": self.sessions.list_all(
+                    target, client_filter, job_id=job_id
+                )}
             )
-        return web.json_response({"sessions": self.sessions.list(client.client_id, target)})
+        return web.json_response(
+            {"sessions": self.sessions.list(
+                client.client_id, target, job_id=job_id
+            )}
+        )
 
     async def h_session_get(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        session = self.sessions.get_public(
-            request.match_info["session"], client.client_id, admin=client.is_admin
-        )
+        session = self._session_for_job_check(client, request, admin=client.is_admin)
         return web.json_response(
             {
                 "session_id": session.id,
@@ -4098,6 +4165,7 @@ class Gateway:
         client = self._auth(request)
         body = await request.json()
         data = body.get("data", "")
+        self._session_for_job_check(client, request, body)
         written = await self.sessions.write(
             request.match_info["session"], client.client_id, data
         )
@@ -4111,6 +4179,7 @@ class Gateway:
                 body = await request.json()
         max_bytes = int(body.get("max_bytes", 0))
         wait = float(body.get("wait", 0) or 0)
+        self._session_for_job_check(client, request, body)
         result = await self.sessions.read(
             request.match_info["session"], client.client_id, max_bytes, wait=wait
         )
@@ -4119,6 +4188,7 @@ class Gateway:
     async def h_session_resize(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await request.json()
+        self._session_for_job_check(client, request, body)
         await self.sessions.resize(
             request.match_info["session"],
             client.client_id,
@@ -4129,6 +4199,7 @@ class Gateway:
 
     async def h_session_delete(self, request: web.Request) -> web.Response:
         client = self._auth(request)
+        self._session_for_job_check(client, request, admin=client.is_admin)
         owner = None if client.is_admin else client.client_id
         await self.sessions.close(request.match_info["session"], owner=owner)
         return web.json_response({"closed": True})
@@ -4439,9 +4510,8 @@ class Gateway:
     async def h_file_stat(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         path = request.query["path"]
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request)
+        job_id = self._file_job_id(client, request)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client, job_id, lambda j: self.files.stat(j, path)
@@ -4453,9 +4523,8 @@ class Gateway:
     async def h_file_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         path = request.query["path"]
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request)
+        job_id = self._file_job_id(client, request)
+        if job_id is not None:
             entries = await self._run_file_op(
                 client, job_id, lambda j: self.files.list_dir(j, path)
             )
@@ -4468,11 +4537,7 @@ class Gateway:
         path = request.query["path"]
         encoding = request.query.get("encoding")
         target_name = request.query.get("target")
-        job_id = (
-            self._file_job_id(client, request)
-            if self._file_is_job_scoped(target_name)
-            else None
-        )
+        job_id = self._file_job_id(client, request)
         if encoding == "stream":
             # Stream raw bytes without buffering or round-tripping through JSON.
             if job_id is not None:
@@ -4584,9 +4649,8 @@ class Gateway:
             content = base64.b64decode(body.get("content", ""))
         else:
             content = body.get("content", "").encode("utf-8")
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(client, request, body)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client, job_id, lambda j: self.files.write(j, path, content)
@@ -4606,9 +4670,8 @@ class Gateway:
         append = request.query.get("append", "false").lower() in ("1", "true", "yes")
         parents = request.query.get("parents", "false").lower() in ("1", "true", "yes")
         content_length = request.content_length
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request)
+        job_id = self._file_job_id(client, request)
+        if job_id is not None:
             result = await self._run_file_op(
                 client,
                 job_id,
@@ -4655,9 +4718,8 @@ class Gateway:
         client = self._auth(request)
         body = await request.json()
         path = body["path"]
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(client, request, body)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client, job_id, lambda j: self.files.mkdir(j, path)
@@ -4670,9 +4732,8 @@ class Gateway:
         client = self._auth(request)
         body = await request.json()
         path = body["path"]
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(client, request, body)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client, job_id, lambda j: self.files.remove(j, path)
@@ -4684,9 +4745,8 @@ class Gateway:
     async def h_file_rename(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await request.json()
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(client, request, body)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client,
@@ -4705,9 +4765,8 @@ class Gateway:
         client = self._auth(request)
         body = await request.json()
         mode = files_parse_mode(body["mode"])
-        target_name = request.query.get("target")
-        if self._file_is_job_scoped(target_name):
-            job_id = self._file_job_id(client, request, body)
+        job_id = self._file_job_id(client, request, body)
+        if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client, job_id, lambda j: self.files.chmod(j, body["path"], mode)

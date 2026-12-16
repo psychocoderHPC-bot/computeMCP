@@ -611,8 +611,8 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Use for builds, tests, debuggers and interactive programs. Returns a
         session_id used by the other computeMCP_session_* tools. `job_id`
-        selects a specific shared or own job; omit it to use the target's
-        current shared job.
+        selects a specific shared or own job on a job-enabled target; omit it
+        to use the target's current shared job. Non-job targets reject it.
         """
         body: dict[str, Any] = {
             "target": target, "cwd": cwd, "columns": columns, "rows": rows,
@@ -627,8 +627,8 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Send input (including a trailing newline) to a PTY session.
 
-        PTY operations address the session; `job_id` is forwarded for a
-        job-aware gateway and never changes session ownership.
+        PTY operations address the session; `job_id`, when supplied, must
+        match the session's job and never changes session ownership.
         """
         body: dict[str, Any] = {"data": data}
         if job_id:
@@ -649,8 +649,8 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Set `wait` > 0 (seconds) to block until there is new output, the
         session closes, or the timeout elapses. Prefer a waiting read when
-        watching a build instead of polling in a loop. `job_id` is forwarded
-        for a job-aware gateway.
+        watching a build instead of polling in a loop. `job_id`, when supplied,
+        must match the session's job.
         """
         body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
         if job_id:
@@ -667,7 +667,10 @@ def build_server(client: GatewayClient) -> MCPServer:
     async def computeMCP_session_resize(
         session_id: str, columns: int, rows: int, job_id: str | None = None
     ) -> dict:
-        """Resize a PTY session's terminal."""
+        """Resize a PTY session's terminal.
+
+        `job_id`, when supplied, must match the session's job.
+        """
         body: dict[str, Any] = {"columns": columns, "rows": rows}
         if job_id:
             body["job_id"] = job_id
@@ -679,7 +682,10 @@ def build_server(client: GatewayClient) -> MCPServer:
     async def computeMCP_session_close(
         session_id: str, job_id: str | None = None
     ) -> dict:
-        """Close a PTY session (terminates the remote process)."""
+        """Close a PTY session (terminates the remote process).
+
+        `job_id`, when supplied, must match the session's job.
+        """
         params = {"job_id": job_id} if job_id else None
         return await client.request(
             "DELETE", f"/v1/sessions/{session_id}", params=params
@@ -689,7 +695,7 @@ def build_server(client: GatewayClient) -> MCPServer:
     async def computeMCP_sessions(
         target: str | None = None, job_id: str | None = None
     ) -> dict:
-        """List sessions owned by this client, optionally filtered by target."""
+        """List sessions owned by this client, optionally filtered by target/job."""
         params: dict[str, Any] = {}
         if target:
             params["target"] = target

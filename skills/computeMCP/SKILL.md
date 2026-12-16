@@ -204,7 +204,11 @@ Rules:
   With no shared job, the call fails with `job not found`. With a shared job
   that is still pending, it fails with `job ... is not ready`.
 - Pass `job_id` explicitly for a private job or for a specific shared job.
-  Omitting it never selects your only private job.
+  Omitting it never selects your only private job. A `job_id` is valid only on
+  a job-enabled Slurm target; a non-Slurm/legacy target rejects it with `400`
+  `'job_id' is only valid on a Slurm job target` rather than silently using its
+  container. On session operations, a supplied `job_id` must match the
+  session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
 - `computeMCP_job_list` and `computeMCP_job_status` show your private jobs and
   the shared job. A foreign job id and an unknown id return the same
   `job not found` error.

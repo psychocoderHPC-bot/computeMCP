@@ -861,9 +861,19 @@ accepts `{"set": {...}, "root_mode": "...", "clean_home": "...",
 "request_id": "..."}`. Both `/shared` and `/sbatch` reject a `factor` field
 and require an already open route; use `/open` or `/connect` first.
 `GET /v1/jobs/{job_id}?wait=true&timeout=SECONDS`
-waits for ready or terminal; a timeout returns the current state. Exec and
-every file/session endpoint accept an optional `job_id`; omitting it addresses
-only the target's current shared job.
+waits for ready or terminal; a timeout returns the current state.
+
+On a multi-job Slurm target, `POST /v1/exec`, every `/v1/files/*` endpoint, and
+`POST /v1/sessions` accept an optional `job_id`; omitting it addresses only the
+target's current shared job. A legacy (non-multijob) target has no jobs, so any
+supplied `job_id` is rejected with `400` `'job_id' is only valid on a Slurm job
+target` instead of silently using the target container.
+
+Session operations carry the job binding explicitly. `GET /v1/sessions?job_id=...`
+filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
+`GET /v1/sessions/{session}`, and `DELETE /v1/sessions/{session}` accept an
+optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
+match this session's job`, and a legacy session rejects any supplied `job_id`.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return only targets allowed by
 the caller's ACL. `GET /v1/sessions` lists only the caller's sessions; admins

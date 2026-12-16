@@ -743,6 +743,87 @@ async def test_job_stop_is_isolated_between_jobs(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Session job_id checks: never silently ignore a mismatched or legacy job_id
+# ---------------------------------------------------------------------------
+async def test_session_job_id_is_checked_and_filters(tmp_path, monkeypatch):
+    async with _wired(tmp_path, monkeypatch) as h:
+        a, b = h.records["A"].job_id, h.records["B"].job_id
+        responses = []
+        for job_id in (a, b):
+            responses.append(
+                await h.client.post(
+                    "/v1/sessions",
+                    headers=_auth("agent-token"),
+                    json={"target": "frontier", "job_id": job_id},
+                )
+            )
+        assert [r.status for r in responses] == [200, 200]
+        sid_a = (await responses[0].json())["session_id"]
+        sid_b = (await responses[1].json())["session_id"]
+
+        # A mismatched session job_id is rejected before touching the PTY.
+        wrong = await h.client.post(
+            f"/v1/sessions/{sid_a}/write",
+            headers=_auth("agent-token"),
+            json={"data": "x", "job_id": b},
+        )
+        assert wrong.status == 400
+        assert "does not match this session's job" in await wrong.text()
+        good = await h.client.post(
+            f"/v1/sessions/{sid_a}/write",
+            headers=_auth("agent-token"),
+            json={"data": "x", "job_id": a},
+        )
+        assert good.status == 200, await good.text()
+        for resp in (
+            await h.client.post(
+                f"/v1/sessions/{sid_a}/read",
+                headers=_auth("agent-token"),
+                json={"job_id": b},
+            ),
+            await h.client.post(
+                f"/v1/sessions/{sid_a}/resize",
+                headers=_auth("agent-token"),
+                json={"columns": 80, "rows": 24, "job_id": b},
+            ),
+            await h.client.get(
+                f"/v1/sessions/{sid_a}",
+                headers=_auth("agent-token"),
+                params={"job_id": b},
+            ),
+            await h.client.delete(
+                f"/v1/sessions/{sid_a}",
+                headers=_auth("agent-token"),
+                params={"job_id": b},
+            ),
+        ):
+            assert resp.status == 400, await resp.text()
+            assert "does not match this session's job" in await resp.text()
+
+        # Listing with job_id filters to sessions bound to that job.
+        listed_a = await h.client.get(
+            "/v1/sessions",
+            headers=_auth("agent-token"),
+            params={"target": "frontier", "job_id": a},
+        )
+        assert listed_a.status == 200, await listed_a.text()
+        assert [s["session_id"] for s in (await listed_a.json())["sessions"]] == [sid_a]
+        listed_b = await h.client.get(
+            "/v1/sessions",
+            headers=_auth("agent-token"),
+            params={"target": "frontier", "job_id": b},
+        )
+        assert [s["session_id"] for s in (await listed_b.json())["sessions"]] == [sid_b]
+
+        deleted = await h.client.delete(
+            f"/v1/sessions/{sid_a}",
+            headers=_auth("agent-token"),
+            params={"job_id": a},
+        )
+        assert deleted.status == 200, await deleted.text()
+
+
+# ---------------------------------------------------------------------------
 # File route authorization: foreign and unknown ids are identical
 # ---------------------------------------------------------------------------
 async def test_file_routes_reject_foreign_and_unknown_identically(
@@ -864,14 +945,39 @@ async def test_docker_legacy_path_is_unchanged(tmp_path, monkeypatch):
         assert resp.status == 200, await resp.text()
         assert (await resp.json())["stdout"] == "legacy\n"
 
-        # A legacy target keeps its historical behaviour: an unknown job_id is
-        # not threaded into any job-scoped service (the old endpoint ignored it).
-        ignored = await client.post(
-            "/v1/exec",
-            headers=_auth("admin-token"),
-            json={"target": "hal", "command": "x", "job_id": "job-" + "0" * 32},
-        )
-        assert ignored.status == 200
+        # A legacy target has no jobs: an explicit job_id must fail instead of
+        # silently running against the target container.
+        job_id = "job-" + "0" * 32
+        for resp in (
+            await client.post(
+                "/v1/exec",
+                headers=_auth("admin-token"),
+                json={"target": "hal", "command": "x", "job_id": job_id},
+            ),
+            await client.get(
+                "/v1/files/stat",
+                headers=_auth("admin-token"),
+                params={"target": "hal", "path": "/work/x.sh", "job_id": job_id},
+            ),
+            await client.post(
+                "/v1/files/chmod",
+                headers=_auth("admin-token"),
+                params={"target": "hal"},
+                json={"path": "/work/x.sh", "mode": "755", "job_id": job_id},
+            ),
+            await client.post(
+                "/v1/sessions",
+                headers=_auth("admin-token"),
+                json={"target": "hal", "job_id": job_id},
+            ),
+            await client.get(
+                "/v1/sessions",
+                headers=_auth("admin-token"),
+                params={"target": "hal", "job_id": job_id},
+            ),
+        ):
+            assert resp.status == 400, await resp.text()
+            assert "'job_id' is only valid on a Slurm job target" in await resp.text()
 
         resp = await client.post(
             "/v1/files/chmod",

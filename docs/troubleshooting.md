@@ -54,6 +54,7 @@ These symptoms apply to a target with both `[targets.X.slurm]` and
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
+| `400` `'job_id' is only valid on a Slurm job target` | The target is a legacy/non-multijob container with no jobs, or a legacy session was given `job_id` | Omit `job_id` for that target; use `job_id` only with a target that has both `[slurm]` and `[bundle]` and an active job |
 | `target-open` succeeds but an exec or file call returns `job not found` or `job ... is not ready` | The route is open. `job not found` means no shared job exists. `is not ready` means the shared job is pending, starting, stopping, or terminal. Route state and job state are independent | Start or reuse the shared job with `target-shared <t>`, or submit a private job and address it by `job_id`. Then `job-list` and `job-wait` |
 | `target-connect` returns `pending` and container SSH is not yet available | On a multi-job Slurm target, connect means open the route and get or create the shared job. A queued Slurm job can stay pending for hours | Keep the `job_id` and call `job-wait <job_id>`. Do not submit again or repeat connect in a loop |
 | `job-wait` times out | The timeout is a wait bound, not a job failure. The Slurm job stays intact | Call `job-wait` again, or `job-status`, with the same `job_id` |
