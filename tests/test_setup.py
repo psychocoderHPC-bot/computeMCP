@@ -19,13 +19,23 @@ import pytest
 from compute_mcp.auth import hash_token
 from compute_mcp.config import ConfigError, load_config
 from compute_mcp.setup import (
+    QueueProfileAnswers,
+    ResourcePoolAnswers,
     TargetAnswers,
+    TestPolicyAnswers,
     Wizard,
     WizardAbort,
     collect_target,
+    render_client_grant_lines,
+    render_client_grants_block,
+    render_discovery_block,
     render_gateway_config,
+    render_inspect_block,
+    render_queue_profile_block,
+    render_resource_pool_block,
     render_target_block,
     render_target_file,
+    render_tests_block,
     render_tokens_file,
     run_add_target,
     run_bootstrap,
@@ -1372,3 +1382,471 @@ def test_bootstrap_failure_removes_operator_token(tmp_path, monkeypatch):
     assert not (tmp_path / OPERATOR_TOKEN_NAME).exists()
     assert not (tmp_path / "tokens.toml").exists()
     assert not (tmp_path / "config.toml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Managed Slurm policy snippets and wizard grant safety (C01/C02/C03)
+# ---------------------------------------------------------------------------
+
+def _managed_target_answers():
+    return TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/home/u/.ssh/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="$HOME/computemcp",
+        bundle=True,
+        use_slurm=True,
+        node_cpus=96,
+        node_gpus=4,
+        node_memory="256000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=2,
+        sbatch_partition="gpu",
+        sbatch_time="01:00:00",
+        sbatch_account="proj",
+        srun_cpu_bind="none",
+        cluster_id="rosi-cluster",
+        resource_pool="rosi-site",
+        default_queue="short",
+        shared_queue="short",
+        shared_create=True,
+        queue_profiles=(
+            QueueProfileAnswers(
+                name="short",
+                partition="gpu-debug",
+                account="proj",
+                qos="debug",
+                max_nodes=1,
+                max_gpus_per_node=1,
+                max_cpus_per_node=24,
+                max_mem_per_node="64000M",
+                max_time="00:30:00",
+                default_time="00:10:00",
+            ),
+            QueueProfileAnswers(
+                name="long",
+                partition="gpu",
+                account="proj",
+                qos="normal",
+                max_nodes=2,
+                max_gpus_per_node=4,
+                max_cpus_per_node=96,
+                max_mem_per_node="256000M",
+                max_time="08:00:00",
+                default_time="01:00:00",
+            ),
+        ),
+        inspect_operations=("partitions", "jobs"),
+        inspect_timeout_seconds=10,
+        inspect_max_output_bytes=262144,
+        inspect_cache_seconds=30,
+        discovery_partitions=("gpu-debug", "gpu-long"),
+        discovery_fields=("node-shapes", "own-associations"),
+        test_policies=(
+            TestPolicyAnswers(
+                partition="gpu-long",
+                pairs=(("proj", "normal"),),
+                max_nodes=1,
+                max_gpus_per_node=4,
+                max_cpus_per_node=96,
+                max_mem_per_node="256000M",
+                max_time="01:00:00",
+            ),
+        ),
+    )
+
+
+def _managed_grants():
+    return {
+        "allowed_queues": {"rosi": ["short", "long"]},
+        "queue_limits": {"rosi": {"short": 1, "long": 1}},
+        "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long"]},
+        "slurm_tests": {"rosi": ["gpu-long"]},
+        "shared_create": {"rosi": True},
+        "resource_limits": {"rosi-site": {"max-active-jobs": 2}},
+    }
+
+
+def _uncomment_from(lines, prefix):
+    index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+    out = []
+    for line in lines[index:]:
+        if line.startswith("# "):
+            out.append(line[2:])
+        elif line == "#":
+            out.append("")
+    return out
+
+
+def test_c02_wizard_policy_snippets_use_documented_schema_and_comments_only(tmp_path):
+    block = render_target_block(_full_target())
+    for expected in (
+        "# [targets.rosi.slurm]",
+        '# resource-pool = "rosi-site"',
+        '# default-queue = "short"',
+        '# shared-queue = "short"',
+        "# shared-create = false",
+        "# [targets.rosi.slurm.inspect]",
+        "# [targets.rosi.slurm.discovery]",
+        "# [targets.rosi.slurm.queues.short]",
+        "# [targets.rosi.slurm.tests.gpu-debug]",
+    ):
+        assert expected in block
+    # Active parsed block keeps exact legacy behavior: no new policy keys.
+    parsed = tomllib.loads(block)
+    slurm = parsed["targets"]["rosi"]["slurm"]
+    assert set(slurm) == {"sbatch", "srun"}
+    assert "cluster_id" not in parsed["targets"]["rosi"]
+
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    main = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=True,
+        client_id="alpaka",
+        client_targets=("*",),
+        client_label=None,
+        token_file=str(token_path),
+    )
+    for expected in (
+        "# allowed_queues = {}",
+        "# queue_limits = {}",
+        "# slurm_discovery = {}",
+        "# slurm_tests = {}",
+        "# shared_create = {}",
+        "# resource_limits = {}",
+        "# [resource_pools.rosi-site]",
+        "# max-active-jobs = 8",
+    ):
+        assert expected in main
+    parsed_main = tomllib.loads(main)
+    client = parsed_main["clients"]["alpaka"]
+    for key in (
+        "allowed_queues",
+        "queue_limits",
+        "slurm_discovery",
+        "slurm_tests",
+        "shared_create",
+        "resource_limits",
+    ):
+        assert key not in client
+    assert "resource_pools" not in parsed_main
+    # No plaintext token or secret value is rendered.
+    assert "token =" not in main
+    assert "super-secret-token" not in main
+    assert "super-secret-token" not in block
+
+
+def test_c02_wizard_commented_policy_snippet_uncomments_as_valid_config(tmp_path):
+    answers = _full_target()
+    block = render_target_block(answers)
+    lines = block.splitlines()
+    snippet = _uncomment_from(lines, "# [targets.rosi.slurm]")
+    index = next(i for i, line in enumerate(lines) if line.startswith("# [targets.rosi.slurm]"))
+    target_text = "\n".join(lines[:index] + snippet) + "\n"
+
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    main_lines = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=("*",),
+        client_label=None,
+        token_file=str(token_path),
+        include=[target_relative_path("rosi")],
+    ).splitlines()
+    pool_index = next(
+        i for i, line in enumerate(main_lines) if line.startswith("# [resource_pools.rosi-site]")
+    )
+    pool_lines = []
+    for line in main_lines[pool_index:]:
+        if line.startswith("# "):
+            pool_lines.append(line[2:])
+        elif line == "#":
+            pool_lines.append("")
+    main_text = "\n".join(main_lines[:pool_index] + pool_lines) + "\n"
+
+    (tmp_path / "systems").mkdir()
+    (tmp_path / "systems" / "rosi.toml").write_text(target_text)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    cfg = load_config(config_path, token_file=str(token_path))
+    target = cfg.targets["rosi"]
+    assert target.slurm_policy is not None
+    assert target.slurm_policy.resource_pool == "rosi-site"
+    assert target.slurm_policy.default_queue == "short"
+    assert "rosi-site" in cfg.resource_pools
+    assert set(target.slurm_policy.queues) == {"short"}
+    assert "gpu-debug" in target.slurm_policy.tests
+    assert target.slurm_policy.discovery is not None
+    # Commented client grant defaults stayed comments: no implicit grants.
+    assert cfg.clients["alpaka"].slurm_policy.allowed_queues == {}
+    assert cfg.policy_snapshot.capabilities("alpaka", "rosi").queue_profiles == {}
+
+
+def test_c02_wizard_active_policy_only_when_operator_supplies_and_exact_grants(tmp_path):
+    answers = _managed_target_answers()
+    write_target_file(tmp_path, answers)
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    grants = _managed_grants()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=("rosi",),
+            client_label=None,
+            token_file=str(token_path),
+            include=[target_relative_path("rosi")],
+            client_grants=grants,
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    cfg = load_config(config_path, token_file=str(token_path))
+    policy = cfg.clients["alpaka"].slurm_policy
+    assert policy.allowed_queues == {"rosi": frozenset({"short", "long"})}
+    assert policy.queue_limits == {"rosi": {"short": 1, "long": 1}}
+    assert policy.slurm_discovery == {
+        "rosi": frozenset({"gpu-debug", "gpu-long"})
+    }
+    assert policy.slurm_tests == {"rosi": frozenset({"gpu-long"})}
+    assert policy.shared_create == {"rosi": True}
+    assert policy.resource_limits == {
+        "rosi-site": {"max-active-jobs": 2}
+    }
+    target = cfg.targets["rosi"]
+    assert target.slurm_policy is not None
+    assert set(target.slurm_policy.queues) == {"short", "long"}
+    assert target.slurm_policy.shared_queue == "short"
+    assert target.slurm_policy.shared_create_default is True
+    caps = cfg.policy_snapshot.capabilities("alpaka", "rosi")
+    assert set(caps.queue_profiles) == {"short", "long"}
+    assert caps.shared_create is True
+    assert caps.scheduler_test is True
+    # Rendering the same file without operator grants stays legacy and grants
+    # nothing (comments only).
+    plain_path = tmp_path / "plain.toml"
+    plain_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=("rosi",),
+            client_label=None,
+            token_file=str(token_path),
+            include=[target_relative_path("rosi")],
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    plain = load_config(plain_path, token_file=str(token_path))
+    assert plain.clients["alpaka"].slurm_policy.allowed_queues == {}
+    assert plain.clients["alpaka"].slurm_policy.shared_create == {}
+    assert plain.clients["alpaka"].slurm_policy.resource_limits == {}
+
+
+def test_c02_wizard_bootstrap_legacy_config_keeps_comments_only_policy(tmp_path):
+    config_path = tmp_path / "config.toml"
+    run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
+    cfg = load_config(config_path)
+    target = cfg.targets["rosi"]
+    assert target.slurm_policy is None
+    assert cfg.clients["admin"].slurm_policy.allowed_queues == {}
+    target_text = (tmp_path / "systems" / "rosi.toml").read_text()
+    assert "# [targets.rosi.slurm.queues.short]" in target_text
+    assert "# [resource_pools.rosi-site]" in config_path.read_text()
+    # Only the hashed token exists; the operator plaintext never enters config.
+    assert "token =" not in config_path.read_text()
+    tokens_text = (tmp_path / "tokens.toml").read_text()
+    assert "sha256:" in tokens_text
+
+
+def test_render_policy_blocks_roundtrip_and_validate(tmp_path):
+    pool = ResourcePoolAnswers(
+        name="rosi-site",
+        partitions={"gpu": {"max-active-jobs": 3, "max-total-gpus": 16}},
+    )
+    block = "\n".join(
+        [
+            render_resource_pool_block(pool),
+            render_queue_profile_block(
+                "rosi",
+                QueueProfileAnswers(
+                    name="short",
+                    partition="gpu-debug",
+                    account="proj",
+                    qos="debug",
+                ),
+            ),
+            render_inspect_block("rosi", ("partitions", "accounting")),
+            render_discovery_block(
+                "rosi", ["gpu-debug", "gpu-long"], ["node-shapes"]
+            ),
+            render_tests_block(
+                "rosi",
+                TestPolicyAnswers(
+                    partition="gpu-long", accounts=("proj-a",), qos=("normal",)
+                ),
+            ),
+        ]
+    )
+    parsed = tomllib.loads(block)
+    assert parsed["resource_pools"]["rosi-site"]["max-total-gpus"] == 32
+    assert parsed["targets"]["rosi"]["slurm"]["queues"]["short"]["partition"] == "gpu-debug"
+    assert parsed["targets"]["rosi"]["slurm"]["inspect"]["operations"] == [
+        "partitions",
+        "accounting",
+    ]
+    assert parsed["targets"]["rosi"]["slurm"]["discovery"]["fields"] == [
+        "node-shapes"
+    ]
+    assert parsed["targets"]["rosi"]["slurm"]["tests"]["gpu-long"]["accounts"] == [
+        "proj-a"
+    ]
+    # Standalone client grant helper uses documented inline table names.
+    lines = render_client_grant_lines(
+        "alpaka",
+        allowed_queues={"rosi": ["short"]},
+        shared_create={"rosi": False},
+    )
+    assert lines == [
+        'allowed_queues = { "rosi" = ["short"] }',
+        'shared_create = { "rosi" = false }',
+    ]
+    assert "allowed_queues = { \"rosi\" = [\"short\"] }" in render_client_grants_block(
+        "alpaka", allowed_queues={"rosi": ["short"]}
+    )
+
+
+def test_c03_wizard_policy_renderers_fail_closed_on_invalid_values():
+    with pytest.raises(ConfigError):
+        render_queue_profile_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="short",
+                partition="gpu",
+                account="proj",
+                use_site_account=True,
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_queue_profile_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="short",
+                partition="gpu",
+                account="proj",
+                qos="debug",
+                max_time="00:10:00",
+                default_time="00:30:00",
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_queue_profile_block(
+            "rosi",
+            QueueProfileAnswers(name="bad name", partition="gpu", account="p", qos="q"),
+        )
+    with pytest.raises(ConfigError):
+        render_inspect_block("rosi", ["shell"])
+    with pytest.raises(ConfigError):
+        render_inspect_block("rosi", ["jobs", "jobs"])
+    with pytest.raises(ConfigError):
+        render_discovery_block("rosi", [], ["node-shapes"])
+    with pytest.raises(ConfigError):
+        render_discovery_block("rosi", ["@all-visible", "gpu"], ["node-shapes"])
+    with pytest.raises(ConfigError):
+        render_discovery_block("rosi", ["gpu"], ["not-a-field"])
+    with pytest.raises(ConfigError):
+        render_tests_block(
+            "rosi",
+            TestPolicyAnswers(
+                partition="gpu",
+                pairs=(("proj", "normal"),),
+                accounts=("proj",),
+                qos=("normal",),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_resource_pool_block(
+            ResourcePoolAnswers(name="pool", partitions={"gpu": {"unknown": 1}})
+        )
+    with pytest.raises(ConfigError):
+        render_resource_pool_block(
+            ResourcePoolAnswers(name="pool", max_total_memory="1.5M")
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=None,
+            client_grants={"unknown_grant": {}},
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=None,
+            client_grants={"shared_create": {"rosi": "yes"}},
+        )
+
+
+def test_c02_add_target_preserves_existing_grants_and_policy(tmp_path):
+    answers = _managed_target_answers()
+    write_target_file(tmp_path, answers)
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=("rosi",),
+            client_label=None,
+            token_file=str(token_path),
+            include=[target_relative_path("rosi")],
+            client_grants=_managed_grants(),
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    before = load_config(config_path, token_file=str(token_path))
+    before_grants = before.clients["alpaka"].slurm_policy
+    before_policy = before.targets["rosi"].slurm_policy
+
+    rc = run_add_target(
+        config_path,
+        wizard=_wizard(
+            ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+        ),
+    )
+    assert rc == 0
+    after = load_config(config_path, token_file=str(token_path))
+    assert set(after.targets) == {"rosi", "hal"}
+    assert after.clients["alpaka"].slurm_policy == before_grants
+    assert after.targets["rosi"].slurm_policy == before_policy
+    assert after.clients["alpaka"].slurm_policy.allowed_queues["rosi"] == frozenset(
+        {"short", "long"}
+    )
+    assert after.clients["alpaka"].slurm_policy.resource_limits == {
+        "rosi-site": {"max-active-jobs": 2}
+    }

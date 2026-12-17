@@ -23,20 +23,29 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .auth import hash_token, new_token
 from .config import (
     ALLOCATION_MODES,
+    DISCOVERY_FIELDS,
+    INSPECT_OPERATIONS,
     MULTI_NODE_MODES,
     OPERATOR_TOKEN_NAME,
     ConfigError,
     _atomic_write,
+    _normalize_append_slurm_grants,
+    _validate_positive_int,
+    ALL_VISIBLE_DISCOVERY,
     append_include,
     append_token_hash,
     default_token_path,
     load_config,
+    parse_duration_minutes_exact,
+    parse_memory_mib_exact,
+    validate_literal_name,
     validate_target_name,
 )
 
@@ -51,6 +60,59 @@ _SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 class WizardAbort(SystemExit):
     """Raised when the operator interrupts the wizard."""
+
+
+@dataclass
+class QueueProfileAnswers:
+    """Operator-approved values for one ``[targets.X.slurm.queues.<alias>]``."""
+
+    name: str
+    partition: str
+    account: str | None = None
+    qos: str | None = None
+    use_site_account: bool = False
+    use_site_qos: bool = False
+    max_nodes: int = 1
+    max_gpus_per_node: int = 1
+    max_cpus_per_node: int = 24
+    max_mem_per_node: str = "64000M"
+    max_time: str = "00:30:00"
+    default_time: str = "00:10:00"
+
+
+@dataclass
+class TestPolicyAnswers:
+    """Operator-approved values for one ``[targets.X.slurm.tests.<partition>]``."""
+
+    __test__ = False  # not a pytest test class
+
+    partition: str
+    pairs: tuple[tuple[str, str], ...] = ()
+    accounts: tuple[str, ...] = ()
+    qos: tuple[str, ...] = ()
+    max_nodes: int = 1
+    max_gpus_per_node: int = 1
+    max_cpus_per_node: int = 24
+    max_mem_per_node: str = "64000M"
+    max_time: str = "00:30:00"
+    max_attempts_per_draft: int = 5
+    min_interval_seconds: int = 15
+
+
+@dataclass
+class ResourcePoolAnswers:
+    """Operator-approved values for one ``[resource_pools.<name>]`` table."""
+
+    name: str
+    max_active_jobs: int = 8
+    max_total_nodes: int = 8
+    max_total_gpus: int = 32
+    max_total_cpus: int = 768
+    max_total_memory: str = "2048000M"
+    max_submissions_per_minute: int = 10
+    max_inspections_per_minute: int = 30
+    max_tests_per_minute: int = 4
+    partitions: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 @dataclass
@@ -102,6 +164,22 @@ class TargetAnswers:
     sbatch_time: str | None = None
     sbatch_account: str | None = None
     srun_cpu_bind: str | None = None
+    # Optional managed Slurm policy.  These are never populated by the
+    # interactive prompts without an operator decision; leaving them unset
+    # renders comments-only schema defaults that preserve legacy behavior.
+    cluster_id: str | None = None
+    resource_pool: str | None = None
+    default_queue: str | None = None
+    shared_queue: str | None = None
+    shared_create: bool = False
+    queue_profiles: tuple[QueueProfileAnswers, ...] = ()
+    inspect_operations: tuple[str, ...] = ()
+    inspect_timeout_seconds: int | None = None
+    inspect_max_output_bytes: int | None = None
+    inspect_cache_seconds: int | None = None
+    discovery_partitions: tuple[str, ...] = ()
+    discovery_fields: tuple[str, ...] = ()
+    test_policies: tuple[TestPolicyAnswers, ...] = ()
     extra: dict = field(default_factory=dict)
 
 
@@ -355,6 +433,403 @@ def _commented_defaults(
     ]
 
 
+# ---------------------------------------------------------------------------
+# Managed Slurm policy snippets (documented new schema names)
+# ---------------------------------------------------------------------------
+_CLIENT_GRANT_KEYS = (
+    "allowed_queues",
+    "queue_limits",
+    "slurm_discovery",
+    "slurm_tests",
+    "shared_create",
+    "resource_limits",
+)
+
+_POOL_PARTITION_KEYS = (
+    "max-active-jobs",
+    "max-total-nodes",
+    "max-total-gpus",
+    "max-total-cpus",
+    "max-total-memory",
+)
+
+
+def _render_pairs(pairs: Sequence[object]) -> str:
+    rendered = []
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ConfigError("test policy pairs must be (account, qos) pairs")
+        account, qos = pair
+        rendered.append(
+            f"{{ account = {_toml_str(_literal(account, 'account name'))}, "
+            f"qos = {_toml_str(_literal(qos, 'qos name'))} }}"
+        )
+    return "[" + ", ".join(rendered) + "]"
+
+
+def _literal(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{what} must be a string")
+    return validate_literal_name(value, what=what)
+
+
+def _string_list(
+    values: object, where: str, *, allow_all_visible: bool = False
+) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        raise ConfigError(f"{where} must be an array of strings")
+    if not values:
+        raise ConfigError(f"{where} must not be empty")
+    items = list(values)
+    if all(isinstance(item, str) for item in items) and ALL_VISIBLE_DISCOVERY in items:
+        if not allow_all_visible:
+            raise ConfigError(
+                f"{where}: {ALL_VISIBLE_DISCOVERY!r} is not allowed here"
+            )
+        if len(items) != 1:
+            raise ConfigError(
+                f"{where}: {ALL_VISIBLE_DISCOVERY!r} must be the sole list element"
+            )
+        return items
+    return [_literal(item, f"{where} entry") for item in items]
+
+
+def render_queue_profile_block(
+    target_name: str, profile: QueueProfileAnswers
+) -> str:
+    """Render one operator-approved queue profile (documented schema names)."""
+    target = validate_target_name(target_name)
+    alias = validate_target_name(profile.name)
+    lines = [f"[targets.{target}.slurm.queues.{alias}]"]
+    lines.append(f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}")
+    if profile.use_site_account and profile.account is not None:
+        raise ConfigError(
+            f"queue {alias!r} sets both account and use-site-account"
+        )
+    if profile.use_site_account:
+        lines.append("use-site-account = true")
+    elif profile.account is not None:
+        lines.append(f"account = {_toml_str(_literal(profile.account, 'account name'))}")
+    else:
+        raise ConfigError(
+            f"queue {alias!r} requires account or use-site-account = true"
+        )
+    if profile.use_site_qos and profile.qos is not None:
+        raise ConfigError(f"queue {alias!r} sets both qos and use-site-qos")
+    if profile.use_site_qos:
+        lines.append("use-site-qos = true")
+    elif profile.qos is not None:
+        lines.append(f"qos = {_toml_str(_literal(profile.qos, 'qos name'))}")
+    else:
+        raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
+    max_nodes = _validate_positive_int(
+        profile.max_nodes, f"queue {alias!r} max-nodes"
+    )
+    max_gpus = _validate_positive_int(
+        profile.max_gpus_per_node,
+        f"queue {alias!r} max-gpus-per-node",
+        allow_zero=True,
+    )
+    max_cpus = _validate_positive_int(
+        profile.max_cpus_per_node, f"queue {alias!r} max-cpus-per-node"
+    )
+    parse_memory_mib_exact(
+        profile.max_mem_per_node, where=f"queue {alias!r} max-mem-per-node"
+    )
+    max_time = parse_duration_minutes_exact(
+        profile.max_time, where=f"queue {alias!r} max-time"
+    )
+    default_time = parse_duration_minutes_exact(
+        profile.default_time, where=f"queue {alias!r} default-time"
+    )
+    if default_time > max_time:
+        raise ConfigError(f"queue {alias!r} default-time must not exceed max-time")
+    lines += [
+        f"max-nodes = {max_nodes}",
+        f"max-gpus-per-node = {max_gpus}",
+        f"max-cpus-per-node = {max_cpus}",
+        f"max-mem-per-node = {_toml_str(profile.max_mem_per_node)}",
+        f"max-time = {_toml_str(profile.max_time)}",
+        f"default-time = {_toml_str(profile.default_time)}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_inspect_block(
+    target_name: str,
+    operations: Sequence[str],
+    *,
+    timeout_seconds: int | None = None,
+    max_output_bytes: int | None = None,
+    cache_seconds: int | None = None,
+) -> str:
+    """Render an operator-approved ``[targets.X.slurm.inspect]`` table."""
+    target = validate_target_name(target_name)
+    ops = list(operations)
+    if not ops or len(ops) != len(set(ops)):
+        raise ConfigError("inspect operations must be a non-empty unique list")
+    for op in ops:
+        if not isinstance(op, str) or op not in INSPECT_OPERATIONS:
+            raise ConfigError(f"unsupported inspect operation {op!r}")
+    lines = [
+        f"[targets.{target}.slurm.inspect]",
+        f"operations = {_toml_array(tuple(ops))}",
+    ]
+    if timeout_seconds is not None:
+        lines.append(
+            f"timeout-seconds = {_validate_positive_int(timeout_seconds, 'inspect timeout-seconds')}"
+        )
+    if max_output_bytes is not None:
+        lines.append(
+            f"max-output-bytes = {_validate_positive_int(max_output_bytes, 'inspect max-output-bytes')}"
+        )
+    if cache_seconds is not None:
+        lines.append(
+            f"cache-seconds = {_validate_positive_int(cache_seconds, 'inspect cache-seconds', allow_zero=True)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_discovery_block(
+    target_name: str,
+    partitions: Sequence[str],
+    fields: Sequence[str],
+) -> str:
+    """Render an operator-approved ``[targets.X.slurm.discovery]`` table."""
+    target = validate_target_name(target_name)
+    parts = _string_list(partitions, "discovery partitions", allow_all_visible=True)
+    if len(parts) != len(set(parts)):
+        raise ConfigError("discovery partitions contains duplicates")
+    field_list = _string_list(fields, "discovery fields")
+    if len(field_list) != len(set(field_list)):
+        raise ConfigError("discovery fields contains duplicates")
+    for field in field_list:
+        if field not in DISCOVERY_FIELDS:
+            raise ConfigError(f"unsupported discovery field {field!r}")
+    lines = [
+        f"[targets.{target}.slurm.discovery]",
+        f"partitions = {_toml_array(tuple(parts))}",
+        f"fields = {_toml_array(tuple(field_list))}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_tests_block(
+    target_name: str, policy: TestPolicyAnswers
+) -> str:
+    """Render an operator-approved ``[targets.X.slurm.tests.<partition>]``."""
+    target = validate_target_name(target_name)
+    partition = _literal(policy.partition, "partition name")
+    if policy.pairs and (policy.accounts or policy.qos):
+        raise ConfigError(
+            "test policy must use either pairs or accounts with qos, never both"
+        )
+    if policy.pairs:
+        if len(policy.pairs) != len(set(policy.pairs)):
+            raise ConfigError("test policy pairs contains duplicates")
+        association_lines = [f"pairs = {_render_pairs(policy.pairs)}"]
+    else:
+        if not policy.accounts or not policy.qos:
+            raise ConfigError(
+                "test policy requires either pairs or both accounts and qos"
+            )
+        accounts = [
+            _literal(item, "account name") for item in policy.accounts
+        ]
+        qos = [_literal(item, "qos name") for item in policy.qos]
+        if len(accounts) != len(set(accounts)) or len(qos) != len(set(qos)):
+            raise ConfigError("test policy accounts/qos contains duplicates")
+        association_lines = [
+            f"accounts = {_toml_array(tuple(accounts))}",
+            f"qos = {_toml_array(tuple(qos))}",
+        ]
+    max_nodes = _validate_positive_int(policy.max_nodes, "test max-nodes")
+    max_gpus = _validate_positive_int(
+        policy.max_gpus_per_node, "test max-gpus-per-node", allow_zero=True
+    )
+    max_cpus = _validate_positive_int(
+        policy.max_cpus_per_node, "test max-cpus-per-node"
+    )
+    parse_memory_mib_exact(policy.max_mem_per_node, where="test max-mem-per-node")
+    parse_duration_minutes_exact(policy.max_time, where="test max-time")
+    attempts = _validate_positive_int(
+        policy.max_attempts_per_draft, "test max-attempts-per-draft"
+    )
+    interval = _validate_positive_int(
+        policy.min_interval_seconds,
+        "test min-interval-seconds",
+        allow_zero=True,
+    )
+    lines = [
+        f"[targets.{target}.slurm.tests.{partition}]",
+        *association_lines,
+        f"max-nodes = {max_nodes}",
+        f"max-gpus-per-node = {max_gpus}",
+        f"max-cpus-per-node = {max_cpus}",
+        f"max-mem-per-node = {_toml_str(policy.max_mem_per_node)}",
+        f"max-time = {_toml_str(policy.max_time)}",
+        f"max-attempts-per-draft = {attempts}",
+        f"min-interval-seconds = {interval}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
+    """Render one operator-approved ``[resource_pools.<name>]`` table."""
+    name = _literal(pool.name, "resource pool name")
+    parse_memory_mib_exact(pool.max_total_memory, where="pool max-total-memory")
+    lines = [
+        f"[resource_pools.{name}]",
+        f"max-active-jobs = {_validate_positive_int(pool.max_active_jobs, 'pool max-active-jobs')}",
+        f"max-total-nodes = {_validate_positive_int(pool.max_total_nodes, 'pool max-total-nodes')}",
+        f"max-total-gpus = {_validate_positive_int(pool.max_total_gpus, 'pool max-total-gpus', allow_zero=True)}",
+        f"max-total-cpus = {_validate_positive_int(pool.max_total_cpus, 'pool max-total-cpus')}",
+        f"max-total-memory = {_toml_str(str(pool.max_total_memory))}",
+        f"max-submissions-per-minute = {_validate_positive_int(pool.max_submissions_per_minute, 'pool max-submissions-per-minute')}",
+        f"max-inspections-per-minute = {_validate_positive_int(pool.max_inspections_per_minute, 'pool max-inspections-per-minute')}",
+        f"max-tests-per-minute = {_validate_positive_int(pool.max_tests_per_minute, 'pool max-tests-per-minute')}",
+    ]
+    for partition, limits in sorted(pool.partitions.items()):
+        part = _literal(partition, "partition name")
+        if not isinstance(limits, Mapping):
+            raise ConfigError(
+                f"resource pool {name!r} partition {part!r} limits must be a table"
+            )
+        lines.append("")
+        lines.append(f"[resource_pools.{name}.partitions.{part}]")
+        for key, raw_value in limits.items():
+            if key not in _POOL_PARTITION_KEYS:
+                raise ConfigError(f"unsupported resource pool partition key {key!r}")
+            if key == "max-total-memory":
+                parse_memory_mib_exact(
+                    raw_value,
+                    where=f"resource_pools.{name}.partitions.{part}.{key}",
+                )
+                lines.append(f"{key} = {_toml_str(str(raw_value))}")
+            else:
+                value = _validate_positive_int(
+                    raw_value,
+                    f"resource_pools.{name}.partitions.{part}.{key}",
+                    allow_zero=True,
+                )
+                lines.append(f"{key} = {value}")
+    return "\n".join(lines) + "\n"
+
+
+def render_client_grant_lines(
+    client_id: str,
+    *,
+    allowed_queues: object = None,
+    queue_limits: object = None,
+    slurm_discovery: object = None,
+    slurm_tests: object = None,
+    shared_create: object = None,
+    resource_limits: object = None,
+) -> list[str]:
+    """Render operator-approved client grant fields using the loader's writer."""
+    validate_target_name(client_id)
+    return _normalize_append_slurm_grants(
+        client_id,
+        allowed_queues=allowed_queues,
+        queue_limits=queue_limits,
+        slurm_discovery=slurm_discovery,
+        slurm_tests=slurm_tests,
+        shared_create=shared_create,
+        resource_limits=resource_limits,
+    )
+
+
+def render_client_grants_block(
+    client_id: str,
+    *,
+    allowed_queues: object = None,
+    queue_limits: object = None,
+    slurm_discovery: object = None,
+    slurm_tests: object = None,
+    shared_create: object = None,
+    resource_limits: object = None,
+) -> str:
+    """Render a standalone client block carrying only operator-approved grants."""
+    lines = [f"[clients.{client_id}]"]
+    lines.extend(
+        render_client_grant_lines(
+            client_id,
+            allowed_queues=allowed_queues,
+            queue_limits=queue_limits,
+            slurm_discovery=slurm_discovery,
+            slurm_tests=slurm_tests,
+            shared_create=shared_create,
+            resource_limits=resource_limits,
+        )
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _commented_policy_snippet(target_name: str) -> list[str]:
+    """Comments-only discovery defaults for the new Slurm schema.
+
+    Every line is a comment, so a legacy config keeps its old behavior until an
+    operator explicitly uncomments and edits the block.  No secret and no client
+    grant is included; client grant defaults live in the main config and are
+    always empty.
+    """
+    target = validate_target_name(target_name)
+    return [
+        f"# [targets.{target}.slurm]",
+        '# cluster_id = "rosi-cluster"',
+        '# resource-pool = "rosi-site"',
+        '# default-queue = "short"',
+        '# shared-queue = "short"',
+        "# shared-create = false",
+        f"# [targets.{target}.slurm.inspect]",
+        '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
+        "# timeout-seconds = 10",
+        "# max-output-bytes = 262144",
+        "# cache-seconds = 30",
+        f"# [targets.{target}.slurm.discovery]",
+        '# partitions = ["gpu-debug", "gpu-long"]',
+        '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
+        f"# [targets.{target}.slurm.queues.short]",
+        '# partition = "gpu-debug"',
+        '# account = "proj"',
+        '# qos = "debug"',
+        "# max-nodes = 1",
+        "# max-gpus-per-node = 1",
+        "# max-cpus-per-node = 24",
+        '# max-mem-per-node = "378000M"',
+        '# max-time = "00:30:00"',
+        '# default-time = "00:10:00"',
+        f"# [targets.{target}.slurm.tests.gpu-debug]",
+        '# pairs = [{ account = "proj", qos = "debug" }]',
+        "# max-nodes = 1",
+        "# max-gpus-per-node = 1",
+        "# max-cpus-per-node = 24",
+        '# max-mem-per-node = "378000M"',
+        '# max-time = "00:30:00"',
+        "# max-attempts-per-draft = 5",
+        "# min-interval-seconds = 15",
+    ]
+
+
+_COMMENTED_POOL_SNIPPET = [
+    "# Resource pool policy (comments only; required for named queues and tests).",
+    "# [resource_pools.rosi-site]",
+    "# max-active-jobs = 8",
+    "# max-total-nodes = 8",
+    "# max-total-gpus = 32",
+    "# max-total-cpus = 768",
+    '# max-total-memory = "2048000M"',
+    "# max-submissions-per-minute = 10",
+    "# max-inspections-per-minute = 30",
+    "# max-tests-per-minute = 4",
+    "#",
+    "# [resource_pools.rosi-site.partitions.gpu]",
+    "# max-active-jobs = 3",
+    "# max-total-nodes = 4",
+    "# max-total-gpus = 16",
+]
+
+
 def render_target_block(answers: TargetAnswers) -> str:
     """Render one target as a commented TOML block ending in a newline."""
     lines: list[str] = ["", f"[targets.{answers.name}]"]
@@ -400,6 +875,10 @@ def render_target_block(answers: TargetAnswers) -> str:
         lines.append(f"home_base = {_toml_str(answers.home_base)}")
     if answers.clean_home:
         lines.append(f"clean_home = {_toml_str(answers.clean_home)}")
+    if answers.cluster_id:
+        lines.append(
+            f"cluster_id = {_toml_str(_literal(answers.cluster_id, 'cluster id'))}"
+        )
     # Discovery defaults for every root scalar the loader knows but the wizard
     # did not ask about (or that stays at its default).  ``proxy_jump`` is only
     # meaningful for tunnel transport; deriving it from an empty user for a
@@ -564,6 +1043,17 @@ def render_target_block(answers: TargetAnswers) -> str:
             if present
         }
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
+    policy_active = bool(
+        answers.cluster_id
+        or answers.resource_pool
+        or answers.default_queue
+        or answers.shared_queue
+        or answers.shared_create
+        or answers.queue_profiles
+        or answers.inspect_operations
+        or answers.discovery_partitions
+        or answers.test_policies
+    )
     slurm_configured = bool(
         answers.use_slurm
         or answers.node_cpus is not None
@@ -576,6 +1066,7 @@ def render_target_block(answers: TargetAnswers) -> str:
         or answers.sbatch_time
         or answers.sbatch_account
         or answers.srun_cpu_bind
+        or policy_active
     )
     if slurm_configured:
         lines.append("")
@@ -617,6 +1108,29 @@ def render_target_block(answers: TargetAnswers) -> str:
             ],
             skip=tuple(allocation_active),
         )
+
+        if (
+            answers.resource_pool
+            or answers.default_queue
+            or answers.shared_queue
+            or answers.shared_create
+        ):
+            lines.append("")
+            lines.append(f"[targets.{answers.name}.slurm]")
+            if answers.resource_pool:
+                lines.append(
+                    f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
+                )
+            if answers.default_queue:
+                lines.append(
+                    f"default-queue = {_toml_str(validate_target_name(answers.default_queue))}"
+                )
+            if answers.shared_queue:
+                lines.append(
+                    f"shared-queue = {_toml_str(validate_target_name(answers.shared_queue))}"
+                )
+            if answers.shared_create:
+                lines.append("shared-create = true")
 
         lines.append("")
         lines.append(f"[targets.{answers.name}.slurm.sbatch]")
@@ -665,6 +1179,60 @@ def render_target_block(answers: TargetAnswers) -> str:
         lines.append('# cpus-per-node = "cpus-per-task"')
         lines.append('# memory-per-node = "mem"')
         lines.append('# exclusive = "exclusive"')
+        if policy_active:
+            for profile in answers.queue_profiles:
+                lines.append("")
+                lines.extend(
+                    render_queue_profile_block(answers.name, profile)
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            if answers.inspect_operations:
+                lines.append("")
+                lines.extend(
+                    render_inspect_block(
+                        answers.name,
+                        answers.inspect_operations,
+                        timeout_seconds=answers.inspect_timeout_seconds,
+                        max_output_bytes=answers.inspect_max_output_bytes,
+                        cache_seconds=answers.inspect_cache_seconds,
+                    )
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            if answers.discovery_partitions or answers.discovery_fields:
+                if not (answers.discovery_partitions and answers.discovery_fields):
+                    raise ConfigError("discovery requires both partitions and fields")
+                lines.append("")
+                lines.extend(
+                    render_discovery_block(
+                        answers.name,
+                        answers.discovery_partitions,
+                        answers.discovery_fields,
+                    )
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            for test_policy in answers.test_policies:
+                lines.append("")
+                lines.extend(
+                    render_tests_block(answers.name, test_policy)
+                    .rstrip("\n")
+                    .splitlines()
+                )
+        else:
+            lines.append("")
+            lines.append(
+                "# Managed Slurm policy snippets (comments only).  Uncomment and"
+            )
+            lines.append(
+                "# edit to opt in; any active new policy key switches the whole"
+            )
+            lines.append(
+                "# configuration to strict validation.  Legacy targets stay"
+            )
+            lines.append("# unchanged while these remain comments.")
+            lines.extend(_commented_policy_snippet(answers.name))
     return "\n".join(lines) + "\n"
 
 
@@ -678,11 +1246,18 @@ def render_gateway_config(
     client_label: str | None,
     token_file: str | None,
     include: list[str] | None = None,
+    client_grants: Mapping[str, object] | None = None,
+    resource_pools: Sequence[ResourcePoolAnswers] | None = None,
 ) -> str:
     """Render the whole gateway configuration as commented TOML.
 
     Targets live in their own include files (see :func:`target_relative_path`);
     the main file only lists them under ``include``.
+
+    ``client_grants`` and ``resource_pools`` are operator-approved additions.
+    When omitted, the rendered file carries comments-only empty grant defaults
+    and an illustrative pool snippet: uncommenting a grant line still grants
+    nothing (the empty defaults), and no token or secret is ever rendered.
     """
     lines = [
         "# computeMCP gateway configuration.",
@@ -742,6 +1317,44 @@ def render_gateway_config(
     lines.append(f"targets = {_toml_array(client_targets)}")
     if client_label:
         lines.append(f"label = {_toml_str(client_label)}")
+    active_grant_lines: list[str] = []
+    if client_grants is not None:
+        if not isinstance(client_grants, Mapping):
+            raise ConfigError("client_grants must be a mapping")
+        unknown = sorted(set(client_grants) - set(_CLIENT_GRANT_KEYS))
+        if unknown:
+            raise ConfigError(
+                f"client_grants has unknown key(s): {', '.join(unknown)}"
+            )
+        active_grant_lines = render_client_grant_lines(
+            client_id,
+            **{
+                key: client_grants.get(key)
+                for key in _CLIENT_GRANT_KEYS
+                if key in client_grants
+            },
+        )
+    lines.extend(active_grant_lines)
+    rendered_grant_keys = {
+        line.split("=", 1)[0].strip() for line in active_grant_lines
+    }
+    lines.append(
+        "# Slurm policy grants (comments only; empty defaults grant nothing)."
+    )
+    for key in _CLIENT_GRANT_KEYS:
+        if key not in rendered_grant_keys:
+            lines.append(f"# {key} = {{}}")
+    if resource_pools is not None:
+        for pool in resource_pools:
+            if not isinstance(pool, ResourcePoolAnswers):
+                raise ConfigError("resource_pools entries must be ResourcePoolAnswers")
+            lines.append("")
+            lines.extend(
+                render_resource_pool_block(pool).rstrip("\n").splitlines()
+            )
+    else:
+        lines.append("")
+        lines.extend(_COMMENTED_POOL_SNIPPET)
     lines.append("")
     return "\n".join(lines).rstrip("\n") + "\n"
 

@@ -94,3 +94,169 @@ def test_approve_rejects_invalid_job_limits():
             mgr.approve(pending.request_id, job_limits=bad)
     assert pending.job_limits == {}
     assert pending.status == "pending"
+
+
+# -- Slurm grant approval and authority preconditions (C02 / E01) -------------
+
+def _policy_grants():
+    return {
+        "allowed_queues": {"rosi": ["short", "long"]},
+        "queue_limits": {"rosi": {"short": 1, "long": 1}},
+        "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long"]},
+        "slurm_tests": {"rosi": ["gpu-long"]},
+        "shared_create": {"rosi": True},
+        "resource_limits": {"rosi-site": {"max-active-jobs": 2}},
+    }
+
+
+def test_e01_pending_enrollment_creates_no_authority_or_grants():
+    mgr = EnrollmentManager()
+    pending, secret = mgr.create("newci", ("rosi",), "New CI", "10.0.0.1")
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.job_limits == {}
+    assert pending.allowed_queues == {}
+    assert pending.queue_limits == {}
+    assert pending.slurm_discovery == {}
+    assert pending.slurm_tests == {}
+    assert pending.shared_create == {}
+    assert pending.resource_limits == {}
+    assert all(v in ({}, None) for v in pending.client_grant_kwargs().values())
+    # No token can be consumed before approval.
+    assert mgr.consume(pending) is None
+    assert pending.status == "pending"
+    # Poll ownership still works, but reveals no token.
+    assert mgr.get(pending.request_id, secret) is pending
+
+
+def test_c02_approve_records_operator_slurm_grants():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("rosi",), None, None)
+    grants = _policy_grants()
+    mgr.approve(pending.request_id, job_limits={"rosi": 3}, **grants)
+    assert pending.status == APPROVED
+    assert pending.token
+    assert pending.job_limits == {"rosi": 3}
+    assert pending.allowed_queues == {"rosi": ["short", "long"]}
+    assert pending.queue_limits == {"rosi": {"short": 1, "long": 1}}
+    assert pending.slurm_discovery == {"rosi": ["gpu-debug", "gpu-long"]}
+    assert pending.slurm_tests == {"rosi": ["gpu-long"]}
+    assert pending.shared_create == {"rosi": True}
+    assert pending.resource_limits == {"rosi-site": {"max-active-jobs": 2}}
+    assert pending.client_grant_kwargs() == grants
+    # The returned kwargs are copies, not live handles into the pending state.
+    kwargs = pending.client_grant_kwargs()
+    kwargs["allowed_queues"]["rosi"].append("other")
+    assert pending.allowed_queues == {"rosi": ["short", "long"]}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"allowed_queues": ["rosi"]},
+        {"allowed_queues": {"rosi": "short"}},
+        {"allowed_queues": {"rosi": [1]}},
+        {"allowed_queues": {"rosi": ["short", "short"]}},
+        {"queue_limits": {"rosi": {"short": -1}}},
+        {"queue_limits": {"rosi": {"short": True}}},
+        {"queue_limits": {"rosi": 1}},
+        {"slurm_discovery": {"rosi": "gpu-long"}},
+        {"slurm_tests": {"rosi": [True]}},
+        {"shared_create": {"rosi": "yes"}},
+        {"shared_create": {"rosi": 1}},
+        {"resource_limits": {"rosi-site": {"max-active-jobs": -1}}},
+        {"resource_limits": {"rosi-site": {"max-active-jobs": False}}},
+        {"resource_limits": {"rosi-site": "bad"}},
+    ],
+)
+def test_c02_approve_invalid_slurm_grants_fails_atomically(kwargs):
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("rosi",), None, None)
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, job_limits={"rosi": 1}, **kwargs)
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.job_limits == {}
+    assert all(
+        getattr(pending, field) == {}
+        for field in (
+            "allowed_queues",
+            "queue_limits",
+            "slurm_discovery",
+            "slurm_tests",
+            "shared_create",
+            "resource_limits",
+        )
+    )
+    # A subsequent valid approval still works.
+    mgr.approve(pending.request_id, allowed_queues={"rosi": ["short"]})
+    assert pending.status == APPROVED
+    assert pending.allowed_queues == {"rosi": ["short"]}
+
+
+def test_e01_denial_is_terminal_and_discards_undelivered_token():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("ci", ("hal",), None, None)
+    mgr.approve(pending.request_id)
+    assert pending.token
+    # Denying an approved-but-uncollected request must not hand out its token.
+    mgr.deny(pending.request_id)
+    assert pending.status == DENIED
+    assert pending.token is None
+    assert mgr.consume(pending) is None
+    assert pending.status == DENIED
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id)
+    assert pending.status == DENIED
+
+
+def test_e01_denied_request_persists_across_lookup_and_cannot_be_approved():
+    mgr = EnrollmentManager()
+    pending, secret = mgr.create("ci", ("hal",), None, None)
+    mgr.deny(pending.request_id)
+    assert mgr.get(pending.request_id, secret).status == DENIED
+    assert mgr.get_by_id(pending.request_id).status == DENIED
+    assert [r.request_id for r in mgr.list_pending()] == [pending.request_id]
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, allowed_queues={"hal": ["short"]})
+    assert pending.status == DENIED
+    assert pending.allowed_queues == {}
+    # A consumed request keeps its terminal state when denied.
+    other, _ = mgr.create("ci2", (), None, None)
+    mgr.approve(other.request_id)
+    assert mgr.consume(other) is not None
+    mgr.deny(other.request_id)
+    assert other.status == "consumed"
+
+
+def test_c02_multiple_pending_enrollments_are_independent():
+    mgr = EnrollmentManager()
+    first, _ = mgr.create("alpha", ("rosi",), None, "10.0.0.1")
+    second, _ = mgr.create("beta", ("rosi",), None, "10.0.0.2")
+    mgr.approve(
+        first.request_id,
+        allowed_queues={"rosi": ["short"]},
+        shared_create={"rosi": False},
+    )
+    mgr.deny(second.request_id)
+    assert first.status == APPROVED
+    assert first.allowed_queues == {"rosi": ["short"]}
+    assert first.shared_create == {"rosi": False}
+    assert second.status == DENIED
+    assert second.allowed_queues == {}
+    assert second.token is None
+    assert first.token != second.token
+    with pytest.raises(EnrollmentError):
+        mgr.create("alpha", (), None, None)
+
+
+def test_c02_approve_without_grants_keeps_legacy_empty_grant_shape():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("ci", ("hal",), None, None)
+    mgr.approve(pending.request_id)
+    assert pending.status == APPROVED
+    assert pending.job_limits == {}
+    assert all(
+        value == {}
+        for value in pending.client_grant_kwargs().values()
+    )

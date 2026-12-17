@@ -9,10 +9,22 @@ import hashlib
 import hmac
 import secrets
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .config import DEFAULT_JOB_LIMIT, ClientConfig, ConfigError
 
+if TYPE_CHECKING:
+    from .slurm_policy import ClientSlurmPolicy
+
 TOKEN_PREFIX = "sha256:"
+
+
+def _default_client_slurm_policy() -> "ClientSlurmPolicy":
+    # Imported lazily: slurm_policy imports the config types at module load and
+    # config imports auth lazily from its loader helpers.
+    from .slurm_policy import empty_client_slurm_policy
+
+    return empty_client_slurm_policy()
 
 
 def hash_token(token: str) -> str:
@@ -32,6 +44,14 @@ class Client:
     # Effective per-target private-job limits (see ``ClientConfig``).  Only the
     # accessor below is the public contract for quota code.
     job_limits: dict[str, int] = field(default_factory=dict)
+    # Frozen per-client Slurm grants/limits (see ``ClientConfig.slurm_policy``).
+    # It is carried on the authenticated principal so admission and capability
+    # code receive exactly the grants that were active at authentication time.
+    # Missing/empty maps deny all named queues, discovery and tests; the
+    # default keeps every existing ``Client(...)`` constructor valid.
+    slurm_policy: "ClientSlurmPolicy" = field(
+        default_factory=_default_client_slurm_policy
+    )
 
     @property
     def is_admin(self) -> bool:
@@ -47,6 +67,34 @@ class Client:
         this.
         """
         return self.job_limits.get(target, DEFAULT_JOB_LIMIT)
+
+    # -- additive Slurm grant accessors ----------------------------------
+    def allowed_queues(self, target: str) -> frozenset[str]:
+        """Queue aliases explicitly granted for ``target`` (never implicit)."""
+        return frozenset(self.slurm_policy.allowed_queues.get(target, ()))
+
+    def may_use_queue(self, target: str, queue: str) -> bool:
+        return queue in self.slurm_policy.allowed_queues.get(target, frozenset())
+
+    def queue_limit(self, target: str, queue: str) -> int | None:
+        return self.slurm_policy.queue_limits.get(target, {}).get(queue)
+
+    def slurm_discovery(self, target: str) -> frozenset[str]:
+        return frozenset(self.slurm_policy.slurm_discovery.get(target, ()))
+
+    def slurm_tests(self, target: str) -> frozenset[str]:
+        return frozenset(self.slurm_policy.slurm_tests.get(target, ()))
+
+    def may_shared_create(self, target: str) -> bool:
+        """Raw explicit shared-creation grant; queue/profile rules still apply."""
+        return self.slurm_policy.shared_create.get(target) is True
+
+    def resource_limit(self, pool: str, dimension: str) -> int | None:
+        return self.slurm_policy.resource_limits.get(pool, {}).get(dimension)
+
+    def resource_limits(self, pool: str) -> dict[str, int]:
+        """Copy of the client's pool resource limits (empty means inherit)."""
+        return dict(self.slurm_policy.resource_limits.get(pool, {}))
 
     def require_admin(self) -> None:
         if not self.allow_all:
@@ -87,6 +135,23 @@ class Authenticator:
         self._clients = dict(clients)
         self._hashes = {cid: c.token_sha256 for cid, c in clients.items()}
 
+    def replace_clients(self, clients: dict[str, ClientConfig]) -> None:
+        """Atomically swap the credential/ACL table after a config reload.
+
+        A rotated token, revoked client or reduced grant takes effect in one
+        reference swap: callers cannot observe a half-updated table, and the
+        next request re-authenticates against the new hashes.  The input is
+        validated like the constructor before the swap happens, so a rejected
+        reload leaves the previously active credentials untouched.
+        """
+        if not clients:
+            raise ConfigError("authenticator requires at least one client")
+        new_clients = dict(clients)
+        new_hashes = {cid: c.token_sha256 for cid, c in new_clients.items()}
+        # Build both maps first, then publish them with single assignments.
+        self._clients = new_clients
+        self._hashes = new_hashes
+
     def _lookup(self, token: str) -> ClientConfig | None:
         """Resolve the client for ``token``, comparing in constant time.
 
@@ -122,6 +187,7 @@ class Authenticator:
             targets=frozenset(client.targets),
             label=client.label,
             job_limits=dict(client.job_limits),
+            slurm_policy=client.slurm_policy,
         )
 
     def known_client(self, token: str) -> Client | None:
@@ -134,4 +200,5 @@ class Authenticator:
             targets=frozenset(client.targets),
             label=client.label,
             job_limits=dict(client.job_limits),
+            slurm_policy=client.slurm_policy,
         )
