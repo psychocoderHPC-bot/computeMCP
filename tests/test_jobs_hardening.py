@@ -697,3 +697,89 @@ def test_q01_pool_lock_is_released_before_scheduler_network_wait(tmp_path):
     assert record.state == jobs.PENDING
     assert observed["locks"] == []
     assert observed["submission_status"] == "submitting"
+
+
+def test_r13_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
+    raw = base_managed_raw()
+    raw["clients"]["admin"] = {
+        "token": "token-admin",
+        "targets": ["*"],
+        "job_limits": {"rosi": 2},
+        "allowed_queues": {"rosi": ["short", "long"]},
+        "shared_create": {"rosi": True},
+        "resource_limits": {"site": {"max-total-nodes": 1}},
+    }
+    cfg, snapshot = snapshot_for(raw)
+    assert cfg.clients["admin"].allow_all is True
+    assert jobs._owner_bucket_for(snapshot, "admin", "shared") == "admin"
+    assert jobs._owner_bucket_for(snapshot, "operator", "shared") == (
+        jobs.OPERATOR_BUCKET
+    )
+    assert jobs._owner_bucket_for(snapshot, "@operator", "shared") == (
+        jobs.OPERATOR_BUCKET
+    )
+
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"),
+        scheduler,
+        QuotaManager({}, default_limit=100),
+    )
+    private_request = PlanInput(
+        principal="admin",
+        target="rosi",
+        queue="short",
+        request_id="admin-private",
+    )
+    private_plan = resolve_effective_plan(
+        snapshot, private_request, mode="submit"
+    )
+    private = asyncio.run(
+        manager.submit_managed(private_plan, private_request, snapshot)
+    )
+    assert private.owner_bucket == "admin"
+    assert private.state == jobs.PENDING
+
+    shared_request = PlanInput(
+        principal="admin",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="admin-shared",
+    )
+    shared_plan = resolve_effective_plan(
+        snapshot, shared_request, mode="shared_create"
+    )
+    with pytest.raises(AdmissionDenied) as excinfo:
+        asyncio.run(
+            manager.submit_managed(shared_plan, shared_request, snapshot)
+        )
+    assert excinfo.value.code == "client_quota_exceeded"
+    assert scheduler.submit_calls == 1
+    assert len(manager.store.scan()) == 1
+
+
+def test_r13_operator_cleanup_bucket_unchanged(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    assert jobs._owner_bucket_for(snapshot, "operator", "private") == (
+        jobs.OPERATOR_BUCKET
+    )
+    # Operator cleanup rate capacity is independent of agent buckets and
+    # principal ledger labels stay preserved on existing records.
+    limiter = jobs.RateLimiter(
+        tmp_path / "state", snapshot, operator_reserve=2
+    )
+    assert limiter.consume(
+        "site", "operator", "submissions", 1, now=100.0
+    ).allowed
+    assert limiter.consume(
+        "site", "operator", "submissions", 1, now=101.0
+    ).allowed
+    blocked = limiter.consume(
+        "site", "operator", "submissions", 1, now=102.0
+    )
+    assert blocked.allowed is False
+    assert blocked.retry_after is not None
+    assert limiter.consume(
+        "site", "A", "submissions", 1, now=102.0
+    ).allowed

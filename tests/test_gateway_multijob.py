@@ -2019,7 +2019,9 @@ async def test_r8_console_operator_identity_configured_admin_and_no_widening(
         result = await env2.gw.target_shared("rosi", operator)
         record = env2.gw.job_store.load_record(result["job_id"])
         assert record.owner_client_id == "admin"
-        assert record.owner_bucket == "operator"
+        # A configured administrator is still an ordinary creating principal
+        # for shared work: its jobs stay in its own pool bucket/limits.
+        assert record.owner_bucket == "admin"
         cancelled = await env2.gw.cancel_job(operator, result["job_id"])
         assert cancelled["state"] == "stopping"
     finally:
@@ -2602,3 +2604,198 @@ async def test_r11_legacy_find_by_token_path_unchanged(tmp_path):
     )
     gw.job_store.save_record(record)
     assert await gw.jobs.scheduler.find_by_token("cmcp-legacy") == "4242"
+
+
+# ---------------------------------------------------------------------------
+# R13: restart re-dispatch revalidates the durable managed binding
+# ---------------------------------------------------------------------------
+
+
+async def _r13_authorized_managed_record(
+    tmp_path, *, state_name, request_id, queue=None, overrides=None
+):
+    from compute_mcp.slurm_policy import resolve_effective_plan
+
+    env = await open_managed_gateway(
+        tmp_path, state_name=state_name, open_route=False
+    )
+    try:
+        gw = env.gw
+        client = gw.auth.authenticate_bearer("Bearer tok-a")
+        plan_input = gw._managed_plan_input(
+            "rosi",
+            client,
+            kind="private",
+            queue=queue,
+            overrides=overrides,
+            request_id=request_id,
+        )
+        snapshot = gw._policy_snapshot()
+        plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+        manager = gw._ensure_jobs()
+        admission = manager.store.reserve_intent(
+            snapshot,
+            plan_input,
+            plan,
+            now=manager._now(),
+            settings_factory=gw._managed_settings_factory,
+        )
+        assert admission.status == "reserved"
+        record = admission.record
+        decision = manager.store.authorize_dispatch(
+            record.job_id,
+            admission.dispatch_token or "",
+            snapshot,
+            now=manager._now(),
+        )
+        assert decision.status == "reserved"
+        assert decision.record is not None
+        # Simulate a gateway restart with an in-flight SUBMIT whose outcome is
+        # uncertain: durable intent/binding/charge stay, no acknowledgment was
+        # recorded and the in-memory plan cache is gone.
+        uncertain = manager.store.record_uncertain(
+            record.job_id,
+            code="submit_uncertain",
+            reason="simulated restart lost ack",
+            now=manager._now(),
+        )
+        assert uncertain.state == jobs.SUBMISSION_UNKNOWN
+        assert uncertain.charged is True
+        assert uncertain.slurm_job_id is None
+        assert gw._managed_plans == {}
+        return uncertain
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def _r13_replay_does_not_resubmit(tmp_path, env, *,
+                                        request_id, queue=None, overrides=None):
+    from compute_mcp.slurm_policy import resolve_effective_plan
+
+    gw = env.gw
+    client = gw.auth.authenticate_bearer("Bearer tok-a")
+    plan_input = gw._managed_plan_input(
+        "rosi",
+        client,
+        kind="private",
+        queue=queue,
+        overrides=overrides,
+        request_id=request_id,
+    )
+    snapshot = gw._policy_snapshot()
+    plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+    replay = await gw._ensure_jobs().submit_managed(
+        plan,
+        plan_input,
+        snapshot,
+        settings_factory=gw._managed_settings_factory,
+    )
+    assert gw._managed_plans == {}
+    return replay
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        {"queue": None, "overrides": None},
+        {"queue": "long", "overrides": {"gpus-per-node": 2}},
+    ],
+    ids=["default-queue", "explicit-overrides"],
+)
+async def test_r13_restart_redispatch_allows_revalidated_durable_binding(
+    tmp_path, request_kwargs
+):
+    state_name = "state-valid-" + (
+        "default" if request_kwargs["queue"] is None else "overrides"
+    )
+    request_id = "r13-valid-" + state_name
+    record = await _r13_authorized_managed_record(
+        tmp_path, state_name=state_name, request_id=request_id, **request_kwargs
+    )
+    env2 = await open_managed_gateway(
+        tmp_path, state_name=state_name, open_route=False
+    )
+    try:
+        # A restart replay must never dispatch on its own.
+        replay = await _r13_replay_does_not_resubmit(
+            tmp_path,
+            env2,
+            request_id=request_id,
+            **request_kwargs,
+        )
+        assert replay.job_id == record.job_id
+        assert env2.helper.submission_requests == 0
+
+        # Explicit re-dispatch with the in-memory plan cache empty rebuilds
+        # and verifies the plan from the durable record before submitting.
+        fresh = env2.gw.job_store.load_record(record.job_id)
+        assert env2.gw._managed_plans == {}
+        result = await env2.gw._managed_submit_dispatch(fresh)
+        assert result.split(";", 1)[0] == "55555"
+        assert env2.helper.submission_requests == 1
+        # A second replay still does not submit again.
+        replay2 = await _r13_replay_does_not_resubmit(
+            tmp_path,
+            env2,
+            request_id=request_id,
+            **request_kwargs,
+        )
+        assert replay2.job_id == record.job_id
+        assert env2.helper.submission_requests == 1
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+@pytest.mark.parametrize("tamper", ["tampered_argv", "incomplete_binding"])
+async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
+    tmp_path, tamper
+):
+    state_name = f"state-{tamper}"
+    request_id = f"r13-{tamper}"
+    record = await _r13_authorized_managed_record(
+        tmp_path,
+        state_name=state_name,
+        request_id=request_id,
+    )
+    store = jobs.JobStore(tmp_path / state_name)
+    stored = store.load_record(record.job_id)
+    if tamper == "tampered_argv":
+        argv = list(stored.rendered_sbatch_argv)
+        changed = False
+        for index, arg in enumerate(argv):
+            if arg.startswith("--partition="):
+                argv[index] = "--partition=gpu-long"
+                changed = True
+                break
+        assert changed, argv
+        stored.rendered_sbatch_argv = tuple(argv)
+        store.save_record(stored)
+        assert stored.has_managed_binding is True
+    else:
+        stored.settings = {}
+        store.save_record(stored)
+        assert stored.has_managed_binding is False
+
+    env2 = await open_managed_gateway(
+        tmp_path, state_name=state_name, open_route=False
+    )
+    try:
+        replay = await _r13_replay_does_not_resubmit(
+            tmp_path, env2, request_id=request_id
+        )
+        assert replay.job_id == record.job_id
+        assert env2.helper.submission_requests == 0
+
+        fresh = env2.gw.job_store.load_record(record.job_id)
+        with pytest.raises(jobs.JobError):
+            await env2.gw._managed_submit_dispatch(fresh)
+        assert env2.helper.submission_requests == 0
+        held = env2.gw.job_store.load_record(record.job_id)
+        assert held.state == jobs.SUBMISSION_UNKNOWN
+        assert held.charged is True
+        assert held.slurm_job_id is None
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()

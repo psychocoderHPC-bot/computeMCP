@@ -856,12 +856,13 @@ def _policy_enabled_target(snapshot: Any, target: str) -> bool:
 
 
 def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
+    # Only the reserved operator identity maps to the operator bucket.  An
+    # administrator client with ``allow_all`` is still an ordinary creating
+    # principal: charging its shared work to the operator bucket would exclude
+    # it from that client's own pool resource limits.  Operator cleanup uses
+    # the separate reserved rate-limit bucket and never needs a relabeled job.
     if principal in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
         return OPERATOR_BUCKET
-    if kind == "shared":
-        client_cfg = snapshot.config.clients.get(principal)
-        if client_cfg is not None and getattr(client_cfg, "allow_all", False):
-            return OPERATOR_BUCKET
     return principal
 
 
@@ -1855,12 +1856,15 @@ class JobStore:
                     return Admission(
                         ADMISSION_DENIED, code="job_limit_exceeded"
                     )
-            elif kind == "shared" and _policy_enabled_target(snapshot, target):
-                if pool_id is None and client_cfg.job_limit(target) <= 0:
-                    # Unprofiled policy-enabled shared work still requires an
-                    # explicit grant; private allowance zero only blocks
-                    # profiled creation unless explicitly granted.
-                    pass
+            elif kind == "shared" and plan.queue is not None:
+                # Profiled shared creation/use requires a positive private
+                # allowance.  resolve_effective_plan and
+                # _recheck_grants_for_fields enforce this too; keep an explicit
+                # admission gate here so the shared check cannot drift away.
+                if client_cfg.job_limit(target) <= 0:
+                    return Admission(
+                        ADMISSION_DENIED, code="operation_denied"
+                    )
             if plan.queue is not None:
                 client_policy = snapshot.clients.get(principal)
                 if client_policy is None:

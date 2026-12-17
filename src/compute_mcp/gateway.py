@@ -49,6 +49,7 @@ from .bundle import (
     resolve_deploy_dir,
 )
 from .config import (
+    ALLOCATION_MODES,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -57,6 +58,7 @@ from .config import (
     container_login_user,
     default_config_path,
     default_token_path,
+    format_duration_minutes,
     load_config,
     parse_job_limits,
     pin_host_key,
@@ -1682,7 +1684,7 @@ class Gateway:
         self.rate_limiter: jobcore.RateLimiter | None = None
         self.inspection_service: SlurmInspectionService | None = None
         self.draft_service: SlurmDraftService | None = None
-        self._managed_plans: dict[tuple[str, str, str], Any] = {}
+        self._managed_plans: dict[tuple[str, str, str, str], Any] = {}
         self.auth = Authenticator(config.clients)
         self.backend = SSHBackend()
         self.tunnels = TunnelManager(config.ssh)
@@ -2460,12 +2462,172 @@ class Gateway:
             ) from exc
         return settings
 
+    @staticmethod
+    def _managed_dispatch_in_flight(record: "jobcore.JobRecord") -> bool:
+        """Whether an existing record still awaits its single dispatch outcome.
+
+        A record in this state already holds its charge and may have reached
+        the scheduler before an acknowledgment was lost.  Any validation
+        failure while dispatching it must therefore keep it uncertain instead
+        of recording a definitive rejection that would release the charge.
+        """
+        return (
+            not record.slurm_job_id
+            and record.state
+            in (jobcore.SUBMITTING, jobcore.SUBMISSION_UNKNOWN)
+        )
+
+    def _reconstruct_managed_plan_from_record(
+        self, record: "jobcore.JobRecord"
+    ):
+        """Rebuild and re-validate the frozen plan from a durable record.
+
+        ``_managed_plans`` is only an in-memory shortcut for the original
+        request.  After a gateway restart a still-valid durable intent has the
+        full rendered binding but no in-memory plan object.  Re-resolve the
+        plan under the current (same-revision) snapshot from the persisted
+        target/kind/queue/resources/walltime fields, rebase it onto the
+        persisted intent/plan digests and require the canonical bound rendering
+        (argv, script digest, renderer revision) to equal the durable record.
+        Any changed policy, grant, resource, option or tampered binding returns
+        ``None`` so the caller fails closed without submitting.
+        """
+        snapshot = self._policy_snapshot()
+        if not isinstance(record.intent_digest, str) or not record.intent_digest:
+            return None
+        if not isinstance(record.plan_digest, str) or not record.plan_digest:
+            return None
+        if str(record.policy_revision) != str(snapshot.revision):
+            return None
+        resources = record.resources
+        if resources is None:
+            return None
+        totals: dict[str, int] = {}
+        for name in ("nodes", "gpus", "cpus", "memory_mib"):
+            value = getattr(resources, name, None)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                return None
+            totals[name] = value
+        nodes = totals["nodes"]
+        if nodes < 1:
+            return None
+        if any(totals[name] % nodes != 0 for name in ("gpus", "cpus", "memory_mib")):
+            return None
+        per_gpus = totals["gpus"] // nodes
+        per_cpus = totals["cpus"] // nodes
+        per_mem = totals["memory_mib"] // nodes
+        if per_cpus < 1 or per_mem < 1 or per_gpus < 0:
+            return None
+        base_overrides: dict[str, object] = {
+            "nodes": nodes,
+            "cpus-per-node": per_cpus,
+            "mem-per-node": per_mem,
+        }
+        if per_gpus > 0:
+            base_overrides["gpus-per-node"] = per_gpus
+        if record.kind == "shared":
+            override_variants: list[dict[str, object]] = [{}]
+            mode = "shared_create"
+        elif record.kind == "private":
+            # The durable record stores the final per-node totals, not whether
+            # an explicit allocation mode was requested.  Try the implicit
+            # resolution first, then each legal mode; only an exact plan-digest
+            # and rendered-argv match is accepted.
+            override_variants = [dict(base_overrides)]
+            for allocation_mode in ALLOCATION_MODES:
+                variant = dict(base_overrides)
+                variant["mode"] = allocation_mode
+                override_variants.append(variant)
+            mode = "submit"
+        else:
+            return None
+        walltime: str | None = None
+        if record.walltime_minutes:
+            if (
+                isinstance(record.walltime_minutes, bool)
+                or not isinstance(record.walltime_minutes, int)
+                or record.walltime_minutes < 0
+            ):
+                return None
+            try:
+                walltime = format_duration_minutes(record.walltime_minutes)
+            except ConfigError:
+                return None
+        for overrides in override_variants:
+            request = PlanInput(
+                principal=record.owner_client_id,
+                target=record.target,
+                kind=record.kind,
+                queue=record.queue,
+                walltime=walltime,
+                overrides=overrides,
+                root_mode=record.root_mode,
+                home=record.home,
+                request_id=record.request_id,
+            )
+            try:
+                candidate = resolve_effective_plan(snapshot, request, mode=mode)
+            except Exception:  # noqa: BLE001 - try the next bounded variant
+                continue
+            if (
+                str(candidate.policy_revision) != str(record.policy_revision)
+                or candidate.principal != record.owner_client_id
+                or candidate.target != record.target
+                or candidate.kind != record.kind
+                or candidate.queue != record.queue
+                or candidate.partition != record.partition
+                or candidate.resources != resources
+                or candidate.walltime_minutes != record.walltime_minutes
+                or candidate.shared != record.shared
+            ):
+                continue
+            rebased = dataclasses.replace(
+                candidate,
+                intent_digest=record.intent_digest,
+                plan_digest=record.plan_digest,
+            )
+            try:
+                rendered = slurm_bind_submit_rendering(
+                    rebased,
+                    managed_job_id=record.job_id,
+                    correlation_token=record.correlation_token,
+                    settings_path=record.settings_path,
+                )
+                slurm_verify_rendered_plan(rebased, rendered)
+            except Exception:  # noqa: BLE001 - fail closed, no dispatch
+                continue
+            expected_digest = (
+                "sha256:"
+                + hashlib.sha256(rendered.sbatch_script or b"").hexdigest()
+            )
+            if (
+                tuple(record.rendered_sbatch_argv) != rendered.sbatch_argv
+                or tuple(record.rendered_srun_argv) != rendered.srun_argv
+                or record.rendered_sbatch_script_digest != expected_digest
+                or record.rendered_renderer_revision
+                != rendered.renderer_revision
+            ):
+                continue
+            return rebased
+        return None
+
     async def _managed_submit_dispatch(self, record: "jobcore.JobRecord") -> str:
         plan = self._find_managed_plan(record)
         if plan is None:
+            in_flight = self._managed_dispatch_in_flight(record)
             if not self._managed_record_complete(record):
+                if in_flight:
+                    raise jobcore.JobError("managed_binding_missing")
                 raise jobcore.SchedulerRejected("managed_binding_missing")
-            raise jobcore.SchedulerRejected("managed_plan_unavailable")
+            plan = self._reconstruct_managed_plan_from_record(record)
+            if plan is None:
+                if in_flight:
+                    raise jobcore.JobError("managed_plan_unavailable")
+                raise jobcore.SchedulerRejected("managed_plan_unavailable")
         return await self._dispatch_managed_submit_plan(record, plan)
 
     async def _dispatch_managed_submit_plan(
@@ -3155,7 +3317,9 @@ class Gateway:
         # exists, carrying that client's configured job limits and Slurm grants
         # (no implicit widening).  Without a configured administrator it falls
         # back to the reserved operator identity, which keeps cleanup paths
-        # working and maps operator-started shared work to the operator bucket.
+        # working and maps reserved operator-started shared work to the operator
+        # bucket.  A configured administrator client keeps its own principal
+        # bucket so shared jobs stay within that client's resource limits.
         for _name, cfg in sorted(self.config.clients.items()):
             if cfg.allow_all:
                 return Client(
