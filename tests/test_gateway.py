@@ -4833,3 +4833,304 @@ async def test_console_open_accepts_2fa_and_job_commands_reject_it(monkeypatch):
             await gw._console_command(line)
         assert buf.getvalue().startswith(f"usage: {cmd}")
     assert len(seen) == 1
+
+
+# ---------------------------------------------------------------------------
+# L2: legacy C01 regression, enrollment grant wiring, audit (E03)
+# ---------------------------------------------------------------------------
+async def test_c01_legacy_target_routes_payloads_and_preview_unchanged():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        resp = await client.get("/v1/targets/hal", headers=auth("alpaka-token"))
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        for key in ("name", "state", "node_info", "agent", "sharing"):
+            assert key in body
+        assert "slurm_capabilities" in body
+        assert body["slurm_capabilities"]["queue_profiles"] == {}
+        # Legacy preview ignores unknown body fields and keeps its old fields.
+        resp = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"unknown_legacy_key": 1},
+        )
+        assert resp.status == 200, await resp.text()
+        preview = await resp.json()
+        for key in (
+            "target",
+            "connected",
+            "planned",
+            "sbatch_args",
+            "srun_args",
+            "provision_env",
+            "root_mode",
+            "home",
+            "clean_home",
+            "shared_reuse",
+            "settings_conflict",
+            "quota_available",
+            "would_emit",
+        ):
+            assert key in preview, key
+        # New queue/walltime flags are never silently dropped on legacy targets.
+        resp = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"queue": "long"},
+        )
+        assert resp.status == 404
+        assert resp.headers.get("X-Correlation-ID")
+    finally:
+        await client.close()
+
+
+async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
+    from test_gateway_multijob import managed_raw
+    from test_gateway_production import _dump_toml
+    from compute_mcp.config import load_config, load_tokens
+
+    raw = managed_raw()
+    raw["clients"] = {"admin": {"token": "tok-admin", "targets": ["*"]}}
+    raw["server"] = {"allow_enrollment": True}
+    path = tmp_path / "config.toml"
+    path.write_text(_dump_toml(raw))
+    gw = Gateway(load_config(path))
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "newci", "targets": ["rosi"], "label": "new"},
+        )
+        assert resp.status == 200, await resp.text()
+        rid = (await resp.json())["request_id"]
+        grants = {
+            "job_limits": {"rosi": 2},
+            "allowed_queues": {"rosi": ["short", "long"]},
+            "queue_limits": {"rosi": {"short": 1}},
+            "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long"]},
+            "slurm_tests": {"rosi": ["gpu-debug"]},
+            "shared_create": {"rosi": True},
+            "resource_limits": {"rosi-pool": {"max-active-jobs": 2}},
+        }
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json=grants,
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["allowed_queues"] == grants["allowed_queues"]
+        assert body["queue_limits"] == grants["queue_limits"]
+        assert body["slurm_discovery"] == grants["slurm_discovery"]
+        assert body["slurm_tests"] == grants["slurm_tests"]
+        assert body["shared_create"] == grants["shared_create"]
+        assert body["resource_limits"] == grants["resource_limits"]
+        reloaded = load_config(path)
+        policy = reloaded.clients["newci"].slurm_policy
+        assert set(policy.allowed_queues["rosi"]) == {"short", "long"}
+        assert dict(policy.queue_limits["rosi"]) == {"short": 1}
+        assert set(policy.slurm_discovery["rosi"]) == {"gpu-debug", "gpu-long"}
+        assert set(policy.slurm_tests["rosi"]) == {"gpu-debug"}
+        assert policy.shared_create["rosi"] is True
+        assert dict(policy.resource_limits["rosi-pool"]) == {"max-active-jobs": 2}
+        assert reloaded.clients["newci"].job_limits == {"rosi": 2}
+        # Pending list exposes the approved grant maps additively.
+        resp = await client.get(
+            "/v1/enroll-requests", headers=auth("tok-admin")
+        )
+        assert resp.status == 200
+        pending = (await resp.json())["pending"]
+        assert pending and "allowed_queues" in pending[0]
+
+        # Invalid grant shape is rejected 400 before any pending mutation.
+        resp = await client.post(
+            "/v1/enroll", json={"client_id": "badci", "targets": ["rosi"]}
+        )
+        rid2 = (await resp.json())["request_id"]
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={"allowed_queues": {"rosi": "short"}},
+        )
+        assert resp.status == 400
+        assert "badci" not in gw.config.clients
+        assert "badci" not in load_config(path).clients
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={"allowed_queues": {"rosi": ["no-such-queue"]}},
+        )
+        assert resp.status == 400
+        assert "badci" not in load_config(path).clients
+        tokens = tmp_path / "tokens.toml"
+        if tokens.exists():
+            assert "badci" not in load_tokens(tokens)
+        # The failed approvals did not consume/deny the request.
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert resp.status == 200, await resp.text()
+        assert "badci" in load_config(path).clients
+    finally:
+        await client.close()
+
+
+async def test_e03_audit_records_success_rejection_timeout_malformed_rate_limit(
+    tmp_path, monkeypatch, fake_clock, caplog
+):
+    import logging
+    from test_gateway_multijob import managed_raw, open_managed_gateway
+
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
+    raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 10
+    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
+        test_policy["min-interval-seconds"] = 0
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    audited = {}
+
+    def audit_for(correlation_id):
+        return audited.get(correlation_id)
+
+    def remember(response):
+        cid = response.headers.get("X-Correlation-ID")
+        assert cid
+        record = audit_for(cid)
+        assert record is not None, cid
+        return record
+
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    try:
+        client = await make_client(env.gw)
+        headers_a = auth("tok-a")
+        # Success: preview is pure and audited with correlation ID.
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids = []
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Rate-limit setup: first inspection succeeds, next exceeds 1/min.
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers_a,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids.append(resp.headers["X-Correlation-ID"])
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers_a,
+            json={"operation": "partitions", "queue": "long"},
+        )
+        assert resp.status == 429, await resp.text()
+        assert int(resp.headers["Retry-After"]) >= 1
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Rejection: B cannot submit long (no queue grant).
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-b"),
+            json={"queue": "long", "request_id": "e03-b"},
+        )
+        assert resp.status == 404
+        body = await resp.text()
+        assert "tok-a" not in body and "tok-b" not in body
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Malformed request (duplicate JSON keys / unknown field).
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers={**headers_a, "Content-Type": "application/json"},
+            data='{"request_id":"x","request_id":"y"}',
+        )
+        assert resp.status == 400
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # Timeout and malformed scheduler output on the dedicated test path.
+        env.helper.set_result("TEST_ONLY", status="timeout")
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        timeout_body = await resp.json()
+        assert timeout_body["status"] in ("inconclusive", "rejected", "unsupported")
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        env.helper.set_result("TEST_ONLY", status="malformed")
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # A scheduler rejection with a secret/raw marker must be sanitized.
+        env.helper.set_result(
+            "TEST_ONLY",
+            status="rejected",
+            code="unsupported_gres",
+            records=[
+                {
+                    "submitted": False,
+                    "test_only": True,
+                    "exit_status": 1,
+                    "diagnostics": [
+                        "SECRET_RAW_MARKER gpu:a100:2 tok-a"
+                    ],
+                }
+            ],
+        )
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        rejected_body = await resp.text()
+        assert "SECRET_RAW_MARKER" not in rejected_body
+        assert "tok-a" not in rejected_body
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # Parse structured audit records and verify fields/outcomes.
+        for record in caplog.records:
+            message = record.getMessage()
+            if message.startswith("slurm_audit "):
+                payload = json.loads(message[len("slurm_audit ") :])
+                audited[payload["correlation_id"]] = payload
+        assert "SECRET_RAW_MARKER" not in caplog.text
+        assert "tok-a" not in caplog.text
+        assert "tok-b" not in caplog.text
+        assert "tok-admin" not in caplog.text
+        assert "#!/usr/bin/env" not in caplog.text
+        outcomes = [audited[cid]["outcome"] for cid in cids]
+        assert "success" in outcomes
+        assert "rate_limited" in outcomes
+        assert "rejected" in outcomes
+        assert "malformed" in outcomes
+        assert "timeout" in outcomes
+        for cid in cids:
+            payload = audited[cid]
+            assert payload["correlation_id"] == cid
+            assert payload["principal"] in ("A", "B", None)
+            assert payload["target"] == "rosi"
+            assert payload["operation"] in (
+                "preview",
+                "slurm",
+                "sbatch",
+                "sbatch-test",
+            )
+        # Bookkeeping: zero real submissions in inspect/draft/test paths.
+        assert env.helper.submission_requests == 0
+        assert env.helper.real_submissions == 0
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()

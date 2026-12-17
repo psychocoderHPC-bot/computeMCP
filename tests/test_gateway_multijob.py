@@ -1037,3 +1037,1021 @@ async def test_target_connect_keeps_2fa_and_open_supports_job_commands(tmp_path)
         assert seen == ["otp-1234"]
     finally:
         await client.close()
+
+
+# ---------------------------------------------------------------------------
+# L2: managed Slurm gateway integration (policy resolver, routes, audit)
+# ---------------------------------------------------------------------------
+import copy  # noqa: E402
+import json  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from compute_mcp.bundle import SlurmOpsTransport  # noqa: E402
+from compute_mcp.config import parse_config  # noqa: E402
+from compute_mcp.slurm_policy import PolicyError  # noqa: E402
+from fakes.slurm_ops import MuxTestHarness  # noqa: E402
+
+
+def managed_raw() -> dict:
+    return {
+        "clients": {
+            "A": {
+                "token": "tok-a",
+                "targets": ["rosi"],
+                "job_limits": {"rosi": 2},
+                "allowed_queues": {"rosi": ["short", "long"]},
+                "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
+                "slurm_tests": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
+                "shared_create": {"rosi": True},
+            },
+            "B": {
+                "token": "tok-b",
+                "targets": ["rosi"],
+                "job_limits": {"rosi": 1},
+                "allowed_queues": {"rosi": ["short"]},
+            },
+            "C": {
+                "token": "tok-c",
+                "targets": ["rosi"],
+                "job_limits": {"rosi": 1},
+                "allowed_queues": {"rosi": ["long"]},
+            },
+            "admin": {"token": "tok-admin", "targets": ["*"]},
+        },
+        "resource_pools": {
+            "rosi-pool": {
+                "max-active-jobs": 8,
+                "max-total-nodes": 8,
+                "max-total-gpus": 32,
+                "max-total-cpus": 512,
+                "max-total-memory": "1024000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "targets": {
+            "rosi": {
+                "transport": "tunnel",
+                "ssh_targets": ["rosi"],
+                "user": "agent",
+                "client_key": "/tmp/does-not-exist-key",
+                "cluster_id": "rosi-cluster",
+                "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
+                "allocation": {
+                    "single-node": "gpu-proportional",
+                    "multi-node": "full",
+                    "max-nodes": 2,
+                },
+                "bundle": {
+                    "source": "computemcp-slurm",
+                    "deploy-dir": "/scratch/agent/bundle",
+                },
+                "slurm": {
+                    "resource-pool": "rosi-pool",
+                    "default-queue": "short",
+                    "shared-queue": "short",
+                    "sbatch": {
+                        "partition": "gpu",
+                        "account": "proj",
+                        "qos": "normal",
+                        "time": "01:00:00",
+                        "ntasks-per-node": 1,
+                    },
+                    "sbatch-map": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gres",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
+                    "srun": {"ntasks-per-node": 1},
+                    "srun-map": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                    },
+                    "inspect": {
+                        "operations": [
+                            "partitions",
+                            "jobs",
+                            "accounting",
+                            "diagnose",
+                        ],
+                        "timeout-seconds": 10,
+                        "max-output-bytes": 262144,
+                        "cache-seconds": 30,
+                    },
+                    "discovery": {
+                        "partitions": ["gpu-debug", "gpu-long", "gpu"],
+                        "fields": [
+                            "partition-limits",
+                            "node-shapes",
+                            "gpu-types",
+                            "own-associations",
+                        ],
+                    },
+                    "tests": {
+                        "gpu-long": {
+                            "pairs": [{"account": "proj-a", "qos": "normal"}],
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 64,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "01:00:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
+                        },
+                        "gpu": {
+                            "pairs": [{"account": "proj", "qos": "normal"}],
+                            "max-nodes": 2,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 64,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "02:00:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
+                        },
+                        "gpu-debug": {
+                            "pairs": [{"account": "proj", "qos": "debug"}],
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 24,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "00:30:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
+                        },
+                    },
+                    "queues": {
+                        "short": {
+                            "partition": "gpu-debug",
+                            "account": "proj",
+                            "qos": "debug",
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 24,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "00:30:00",
+                            "default-time": "00:10:00",
+                        },
+                        "long": {
+                            "partition": "gpu",
+                            "account": "proj",
+                            "qos": "normal",
+                            "max-nodes": 2,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 64,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "08:00:00",
+                            "default-time": "01:00:00",
+                        },
+                    },
+                },
+            }
+        },
+    }
+
+
+def managed_node(
+    partition: str = "gpu-long",
+    node: str = "n1",
+    *,
+    cpus: int = 64,
+    gpus: int = 4,
+    memory_mib: int = 64000,
+) -> dict:
+    return {
+        "partition": partition,
+        "node": node,
+        "state": "idle",
+        "state_flags": [],
+        "unavailable": False,
+        "cpus": cpus,
+        "memory_mib": memory_mib,
+        "gres": f"gpu:a100:{gpus}" if gpus else "",
+        "gpus": [{"type": "a100", "count": gpus}] if gpus else [],
+        "gpu_count": gpus,
+        "features": ["gpu"] if gpus else [],
+        "partition_state": "up",
+        "partition_unavailable": False,
+        "partition_time_limit_minutes": 60,
+        "partition_time_limit_unlimited": False,
+        "partition_node_count": 1,
+    }
+
+
+def managed_helper_results(helper, *, test_status="ok", test_code="test_passed"):
+    helper.set_result(
+        "INSPECT",
+        status="ok",
+        code="ok",
+        records=[
+            managed_node("gpu-long", "n3"),
+            managed_node("gpu", "n2"),
+            managed_node("gpu-debug", "n1", cpus=24, gpus=1),
+        ],
+        observed_at="2023-11-14T22:13:20Z",
+    )
+    helper.set_result(
+        "TEST_ONLY",
+        status=test_status,
+        code=test_code,
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0 if test_status == "ok" else 1,
+                "diagnostics": [],
+            }
+        ],
+    )
+    helper.set_result(
+        "SUBMIT",
+        status="ok",
+        code="accepted",
+        records=[
+            {
+                "scheduler_id": "55555",
+                "cluster": "testcluster",
+                "managed_job_id": "job-x",
+            }
+        ],
+    )
+    helper.set_result(
+        "OBSERVE",
+        status="ok",
+        code="ok",
+        records=[{"scheduler_id": "55555", "state": "PENDING", "partition": "gpu"}],
+    )
+    helper.set_result(
+        "CANCEL",
+        status="ok",
+        code="cancel_requested",
+        records=[{"scheduler_id": "55555", "cancel_requested": True}],
+    )
+
+
+class ManagedTunnel:
+    def __init__(self, *, mux=None, deploy_dir="/scratch/agent/bundle"):
+        self.connection = object()
+        self.route = "rosi"
+        self.local_port = None
+        self.provisioned_endpoint = None
+        self.mux = mux
+        self.deploy_dir = deploy_dir
+        self._alive = True
+
+    def is_alive(self):
+        return self._alive
+
+    async def stop(self, *, close_connection=True):
+        self._alive = False
+
+
+async def open_managed_gateway(
+    tmp_path,
+    *,
+    raw=None,
+    mode="mux",
+    helper_protocol=3,
+    max_sessions=1,
+    configure_helper=True,
+    state_name="state",
+    open_route=True,
+):
+    harness = MuxTestHarness(
+        max_sessions=max_sessions, protocol=3, timeout=5.0
+    )
+    if helper_protocol != 3:
+        harness.helper.set_protocol(helper_protocol)
+    await harness.open_route("rosi")
+    if mode == "mux":
+        session = await harness.open_mux(route="rosi")
+    else:
+        session = await harness.open_direct(route="rosi")
+    helper = harness.helper
+    if configure_helper:
+        managed_helper_results(helper)
+    cfg = parse_config(copy.deepcopy(raw if raw is not None else managed_raw()))
+    transport = SlurmOpsTransport(session_provider=lambda target: session)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / state_name,
+        slurm_transport=transport,
+    )
+
+    async def opener(target, route, factor):
+        return ManagedTunnel(mux=session if mode == "mux" else None)
+
+    gw.route_opener = opener
+    if open_route:
+        await gw.open_target("rosi")
+    return SimpleNamespace(
+        gw=gw,
+        harness=harness,
+        helper=helper,
+        session=session,
+        cfg=cfg,
+        transport=transport,
+    )
+
+
+async def managed_client(gw):
+    return await make_client(gw)
+
+
+# ---------------------------------------------------------------------------
+# C04: shared resolver in gateway preview (CPU replacement, no GPU leakage)
+# ---------------------------------------------------------------------------
+
+
+async def test_c04_gateway_preview_cpu_queue_no_gpu_flags_and_rejects_gpu_override(
+    tmp_path,
+):
+    raw = managed_raw()
+    raw["clients"]["A"]["allowed_queues"] = {"rosi": ["cpu"]}
+    raw["clients"]["B"]["allowed_queues"] = {"rosi": ["cpu"]}
+    raw["clients"]["C"]["allowed_queues"] = {"rosi": ["cpu"]}
+    raw["resource_pools"]["rosi-pool"]["max-total-gpus"] = 0
+    raw["targets"]["rosi"]["slurm"]["default-queue"] = "cpu"
+    raw["targets"]["rosi"]["slurm"].pop("shared-queue", None)
+    raw["targets"]["rosi"]["slurm"]["queues"] = {
+        "cpu": {
+            "partition": "cpu",
+            "account": "proj",
+            "qos": "normal",
+            "max-nodes": 1,
+            "max-gpus-per-node": 0,
+            "max-cpus-per-node": 64,
+            "max-mem-per-node": "64000M",
+            "max-time": "02:00:00",
+            "default-time": "00:20:00",
+            "node": {"cpus": 64, "gpus": 0, "memory": "64000M"},
+            "allocation": {
+                "single-node": "cpu-proportional",
+                "multi-node": "full",
+                "max-nodes": 1,
+            },
+            "stages": {
+                "sbatch": {"ntasks-per-node": 1},
+                "sbatch-map": {
+                    "nodes": "nodes",
+                    "cpus-per-node": "cpus-per-task",
+                    "memory-per-node": "mem",
+                },
+                "srun": {"ntasks-per-node": 1},
+                "srun-map": {
+                    "nodes": "nodes",
+                    "cpus-per-node": "cpus-per-task",
+                },
+            },
+        }
+    }
+    env = await open_managed_gateway(tmp_path, raw=raw, open_route=False)
+    try:
+        client = await managed_client(env.gw)
+        headers = auth("tok-a")
+        resp = await client.post(
+            "/v1/targets/rosi/preview", headers=headers, json={"queue": "cpu"}
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["queue"] == "cpu"
+        assert body["resources"]["gpus"] == 0
+        assert body["resources"]["cpus"] > 0
+        assert body["quota_remaining"]["pool"]["remaining"]["gpus"] == 0
+        assert "--gres" not in " ".join(body["sbatch_args"])
+        assert "--gpus-per-node" not in " ".join(body["sbatch_args"])
+        # A typed CPU request cannot fall through to a GPU queue.
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=headers,
+            json={"queue": "cpu", "overrides": {"gpus-per-node": 1}},
+        )
+        assert resp.status == 400 or resp.status == 422
+        # Legacy/raw parameter spelling is rejected before any RPC.
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=headers,
+            json={"parameters": {"wrap": "true"}},
+        )
+        assert resp.status == 400
+        assert env.helper.requests == []
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# P02 / P04: shared creation, implicit paths, raw HTTP bypasses
+# ---------------------------------------------------------------------------
+
+
+async def test_p02_p04_shared_create_grants_implicit_paths_and_raw_bypasses(tmp_path):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        client = await managed_client(env.gw)
+        # B lacks shared_create and cannot create the shared job.
+        resp = await client.post(
+            "/v1/targets/rosi/shared", headers=auth("tok-b"), json={}
+        )
+        assert resp.status == 403, await resp.text()
+        assert (await resp.json())["code"] == "operation_denied"
+        assert env.helper.submission_requests == 0
+
+        # connect/refresh must not implicitly create a shared job.
+        resp = await client.post("/v1/targets/rosi/connect", headers=auth("tok-a"), json={})
+        assert resp.status == 200, await resp.text()
+        resp = await client.post(
+            "/v1/targets/rosi/refresh", headers=auth("tok-admin"), json={}
+        )
+        assert resp.status == 200, await resp.text()
+        assert env.gw._active_shared_records("rosi") == []
+        assert env.helper.submission_requests == 0
+
+        # Raw HTTP bypasses on /sbatch: forbidden parameters, nested/unknown
+        # fields, conflicting override sources, oversized/duplicate JSON.
+        bypasses = [
+            {"parameters": {"wrap": "true"}},
+            {"parameters": {"sbatch_script": "#!/bin/sh"}},
+            {"parameters": {"set": {"nodes": 1}, "extra": 1}},
+            {"set": {"nodes": True}},
+            {"set": {"nodes": {"nested": 1}}},
+            {"set": {}, "overrides": {}},
+            {"overrides": {"account": "proj"}},
+            {"overrides": {"partition": "cpu"}},
+            {"sbatch_script": "#!/bin/sh"},
+            {"unknown": 1},
+        ]
+        for payload in bypasses:
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json=payload,
+            )
+            assert resp.status == 400, (payload, resp.status, await resp.text())
+            body = await resp.json()
+            assert body["code"] == "invalid_request"
+        # Duplicate JSON keys rejected.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers={**auth("tok-a"), "Content-Type": "application/json"},
+            data='{"request_id":"x","request_id":"y"}',
+        )
+        assert resp.status == 400
+        # Oversized body rejected (65536 byte cap).
+        big = json.dumps({"request_id": "a" * 70000})
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers={**auth("tok-a"), "Content-Type": "application/json"},
+            data=big,
+        )
+        assert resp.status == 413
+        assert env.helper.submission_requests == 0
+        assert env.helper.requests == []
+        assert env.gw.job_store is not None
+        assert env.gw.job_store.scan() == []
+
+        # Shared creation by an allowed client, then queue switching/overrides
+        # are rejected and non-authorized principals cannot use it implicitly.
+        resp = await client.post(
+            "/v1/targets/rosi/shared", headers=auth("tok-a"), json={}
+        )
+        assert resp.status == 200, await resp.text()
+        shared = await resp.json()
+        shared_id = shared["job_id"]
+        assert shared["job"]["kind"] == "shared"
+        assert shared["job"]["queue"] == "short"
+        assert env.helper.submission_requests == 1
+        resp = await client.post(
+            "/v1/targets/rosi/shared",
+            headers=auth("tok-a"),
+            json={"set": {"nodes": 2}},
+        )
+        assert resp.status == 400
+        resp = await client.post(
+            "/v1/targets/rosi/shared",
+            headers=auth("tok-a"),
+            json={"root_mode": "clean"},
+        )
+        assert resp.status == 400
+        with pytest.raises(PolicyError) as switch:
+            await env.gw.target_shared("rosi", env.gw.auth.authenticate_bearer("Bearer tok-a"), queue="long")
+        assert switch.value.code == "operation_denied"
+        # C has only queue long -> no shared-use capability on shared queue
+        # short: explicit job lookup, no-ID exec/PTY/files all look absent.
+        resp = await client.get(f"/v1/jobs/{shared_id}", headers=auth("tok-c"))
+        assert resp.status == 404
+        resp = await client.post(
+            "/v1/exec",
+            headers=auth("tok-c"),
+            json={"target": "rosi", "command": "true"},
+        )
+        assert resp.status == 404
+        resp = await client.post(
+            "/v1/sessions",
+            headers=auth("tok-c"),
+            json={"target": "rosi"},
+        )
+        assert resp.status == 404
+        resp = await client.get(
+            "/v1/files/list",
+            headers=auth("tok-c"),
+            params={"target": "rosi", "path": "/"},
+        )
+        assert resp.status == 404
+        resp = await client.get("/v1/jobs", headers=auth("tok-c"))
+        assert resp.status == 200
+        assert [j["job_id"] for j in (await resp.json())["jobs"]] == []
+
+        # Revocation: reload config removing A's queue grants.  New use is
+        # blocked for A, while operator cleanup still cancels the shared job.
+        revoked_raw = managed_raw()
+        revoked_raw["clients"]["A"].pop("allowed_queues", None)
+        revoked_raw["clients"]["A"].pop("shared_create", None)
+        import compute_mcp.config as config_mod
+
+        new_cfg = config_mod.parse_config(revoked_raw)
+        await env.gw.apply_config(new_cfg)
+        resp = await client.get(f"/v1/jobs/{shared_id}", headers=auth("tok-a"))
+        assert resp.status == 404
+        resp = await client.post(
+            "/v1/exec",
+            headers=auth("tok-a"),
+            json={"target": "rosi", "command": "true"},
+        )
+        assert resp.status == 404
+        resp = await client.post(
+            f"/v1/jobs/{shared_id}/cancel", headers=auth("tok-admin")
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["state"] == "stopping"
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# Q02 / P05: replay after default change, stale policy and cache isolation
+# ---------------------------------------------------------------------------
+
+
+async def test_q02_p05_gateway_replay_default_change_and_stale_policy(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+    import time as time_module
+
+    env = await open_managed_gateway(tmp_path)
+    try:
+        client = await managed_client(env.gw)
+        headers = auth("tok-a")
+        # Submit once with omitted queue -> default short.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=headers,
+            json={"request_id": "q02", "overrides": {"gpus-per-node": 1}},
+        )
+        assert resp.status == 200, await resp.text()
+        first = await resp.json()
+        assert first["queue"] == "short"
+        assert first["plan_digest"].startswith("sha256:")
+        assert env.helper.submission_requests == 1
+
+        # Operator changes default-queue to long and reloads atomically.
+        changed = managed_raw()
+        changed["targets"]["rosi"]["slurm"]["default-queue"] = "long"
+        import compute_mcp.config as config_mod
+
+        new_cfg = config_mod.parse_config(changed)
+        await env.gw.apply_config(new_cfg)
+
+        # Same request id with omitted queue replays the original job (short),
+        # never relabeling or submitting again.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=headers,
+            json={"request_id": "q02", "overrides": {"gpus-per-node": 1}},
+        )
+        assert resp.status == 200, await resp.text()
+        replay = await resp.json()
+        assert replay["job_id"] == first["job_id"]
+        assert replay["queue"] == "short"
+        assert env.helper.submission_requests == 1
+        assert len(env.gw.job_store.scan()) == 1
+
+        # Changed explicit intent under the same request id conflicts.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=headers,
+            json={"request_id": "q02", "queue": "long"},
+        )
+        assert resp.status == 409
+        assert (await resp.json())["code"] == "request_id_conflict"
+        assert env.helper.submission_requests == 1
+
+        # Inspection cache is per principal and invalidated on reload/revocation.
+        caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert resp.headers.get("X-Correlation-ID")
+        calls_after_first = len(env.helper.requests)
+        # Cache hit for the identical principal/filter/revision query.
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(env.helper.requests) == calls_after_first
+        # B is restricted to short: a different principal never reads A's
+        # cached rows (it triggers its own remote call) and cannot ask long.
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-b"),
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(env.helper.requests) == calls_after_first + 1
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-b"),
+            json={"operation": "partitions", "queue": "long"},
+        )
+        assert resp.status == 404
+        # Narrow A's queue grants; cache for the old revision cannot be read.
+        narrowed = copy.deepcopy(changed)
+        narrowed["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
+        narrowed["clients"]["A"]["slurm_tests"] = {"rosi": ["gpu-long"]}
+        await env.gw.apply_config(config_mod.parse_config(narrowed))
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status in (403, 404)
+
+        # Draft created once; after a policy reload the stale export is rejected.
+        full = managed_raw()
+        await env.gw.apply_config(config_mod.parse_config(full))
+        resp = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=headers,
+            json={
+                "partition": "gpu-long",
+                "name": "rosi-long",
+                "overrides": {"gpus-per-node": 2},
+                "walltime": "00:10:00",
+                "association": {"account": "proj-a", "qos": "normal"},
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        draft = await resp.json()
+        changed2 = copy.deepcopy(full)
+        changed2["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 3
+        await env.gw.apply_config(config_mod.parse_config(changed2))
+        resp = await client.post(
+            f"/v1/targets/rosi/drafts/{draft['draft_id']}/export",
+            headers=auth("tok-admin"),
+            json={"revision": 1},
+        )
+        assert resp.status == 409
+        assert (await resp.json())["code"] == "stale_policy"
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# D03 / E01: test-only lifecycle, grants, three identities
+# ---------------------------------------------------------------------------
+
+
+async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
+    initial = managed_raw()
+    initial["clients"]["A"]["allowed_queues"] = {"rosi": ["short"]}
+    env = await open_managed_gateway(tmp_path, raw=initial)
+    try:
+        client = await managed_client(env.gw)
+        headers_a = auth("tok-a")
+        # B has no test grant -> denied before any remote test.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-b"),
+            json={"queue": "short"},
+        )
+        assert resp.status == 403
+        assert env.helper.test_only_requests == 0
+        assert env.helper.submission_requests == 0
+
+        # Invalid association pair fails at draft creation before any RPC.
+        resp = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=headers_a,
+            json={
+                "partition": "gpu-long",
+                "name": "bad-long",
+                "association": {"account": "proj-x", "qos": "normal"},
+            },
+        )
+        assert resp.status == 403
+        assert env.helper.test_only_requests == 0
+
+        # A creates a draft for the discoverable physical partition and tests
+        # it through the dedicated TEST_ONLY path (never submit).
+        resp = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=headers_a,
+            json={
+                "partition": "gpu-long",
+                "name": "rosi-long",
+                "overrides": {"gpus-per-node": 2},
+                "walltime": "00:10:00",
+                "association": {"account": "proj-a", "qos": "normal"},
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        draft = await resp.json()
+        did = draft["draft_id"]
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"draft_id": did, "revision": 1},
+        )
+        assert resp.status == 200, await resp.text()
+        tested = await resp.json()
+        assert tested["status"] == "passed"
+        assert tested["submitted"] is False
+        assert tested["resources_allocated"] is False
+        assert tested["authorization_guaranteed"] is False
+        assert "job_id" not in tested
+        assert env.helper.test_only_requests == 1
+        assert env.helper.submission_requests == 0
+        assert env.helper.real_submissions == 0
+        assert env.gw.job_store.scan() == []
+
+        # Mixed selectors/unknown fields rejected 400 without RPC.
+        for bad in (
+            {"draft_id": did, "revision": 1, "queue": "short"},
+            {"queue": "short", "unknown": 1},
+            {},
+        ):
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch-test", headers=headers_a, json=bad
+            )
+            assert resp.status == 400, (bad, resp.status)
+        assert env.helper.test_only_requests == 1
+
+        # Edited/stale draft revision is rejected.
+        resp = await client.post(
+            "/v1/targets/rosi/drafts",
+            headers=headers_a,
+            json={
+                "partition": "gpu-long",
+                "name": "rosi-long",
+                "overrides": {"gpus-per-node": 2},
+                "walltime": "00:10:00",
+                "association": {"account": "proj-a", "qos": "normal"},
+                "previous": did,
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        rev2 = await resp.json()
+        assert rev2["revision"] == 2
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"draft_id": did, "revision": 1},
+        )
+        assert resp.status == 409
+        assert (await resp.json())["code"] == "stale_draft"
+
+        # A does not have queue long yet: no live submission grant.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=headers_a,
+            json={"queue": "long", "request_id": "e01-long"},
+        )
+        assert resp.status == 404
+        assert env.helper.submission_requests == 0
+
+        # Operator separately approves queue long for A via reload.
+        approved = managed_raw()
+        approved["clients"]["A"]["allowed_queues"] = {"rosi": ["short", "long"]}
+        import compute_mcp.config as config_mod
+
+        await env.gw.apply_config(config_mod.parse_config(approved))
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=headers_a,
+            json={
+                "queue": "long",
+                "overrides": {"gpus-per-node": 2},
+                "request_id": "e01-long",
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        job = await resp.json()
+        assert job["state"] == "pending"
+        assert job["queue"] == "long"
+        assert env.helper.submission_requests == 1
+        assert env.helper.real_submissions == 1
+        assert len(env.gw.job_store.scan()) == 1
+
+        # B cannot see, list, or cancel A's private job or select long.
+        resp = await client.get(f"/v1/jobs/{job['job_id']}", headers=auth("tok-b"))
+        assert resp.status == 404
+        resp = await client.post(
+            f"/v1/jobs/{job['job_id']}/cancel", headers=auth("tok-b")
+        )
+        assert resp.status == 404
+        resp = await client.get("/v1/jobs", headers=auth("tok-b"))
+        assert (await resp.json())["jobs"] == []
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-b"),
+            json={"queue": "long", "request_id": "b-long"},
+        )
+        assert resp.status == 404
+        resp = await client.get("/v1/targets/rosi/slurm-capabilities", headers=auth("tok-b"))
+        caps = await resp.json()
+        assert "long" not in caps["queue_profiles"]
+        assert "submit" in caps["operations"]
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# D03 unsupported site + direct/mux v3 transport scenarios
+# ---------------------------------------------------------------------------
+
+
+async def test_d03_unsupported_site_never_falls_back_and_direct_mux_v3(tmp_path):
+    # Old helper protocol (2) -> capabilities unavailable, zero RPC.
+    old = await open_managed_gateway(tmp_path, helper_protocol=2, state_name="state-old")
+    try:
+        client = await managed_client(old.gw)
+        resp = await client.get(
+            "/v1/targets/rosi/slurm-capabilities", headers=auth("tok-a")
+        )
+        assert resp.status == 200
+        caps = await resp.json()
+        assert caps["helper_available"] is False
+        assert caps["helper"]["reason"] in ("unsupported_protocol", "unsupported_capability")
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-a"),
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["status"] == "unsupported"
+        assert body["submitted"] is False
+        assert old.helper.requests == []
+        assert old.helper.real_submissions == 0
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-a"),
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200
+        assert (await resp.json())["unavailable"] is True
+        assert old.helper.requests == []
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "old-helper"},
+        )
+        assert resp.status in (409, 502, 503)
+        assert old.helper.submission_requests == 0
+        assert old.helper.real_submissions == 0
+        await client.close()
+    finally:
+        await old.gw.stop()
+        await old.harness.close()
+
+    # Direct session and MaxSessions=1 mux v3 both work over one session.
+    for mode, state_name in (("direct", "state-direct"), ("mux", "state-mux")):
+        env = await open_managed_gateway(
+            tmp_path, mode=mode, max_sessions=1, state_name=state_name
+        )
+        try:
+            client = await managed_client(env.gw)
+            resp = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=auth("tok-a"),
+                json={"operation": "partitions", "queue": "short"},
+            )
+            assert resp.status == 200, await resp.text()
+            page = await resp.json()
+            assert page["unavailable"] is False
+            assert page["zero_capacity"] is False
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch-test",
+                headers=auth("tok-a"),
+                json={"queue": "short"},
+            )
+            assert resp.status == 200, await resp.text()
+            assert (await resp.json())["status"] == "passed"
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": f"{mode}-req"},
+            )
+            assert resp.status == 200, await resp.text()
+            job = await resp.json()
+            assert job["job_id"]
+            assert env.helper.submission_requests == 1
+            assert env.harness.sessions_opened == 1
+            assert env.harness.second_session_detected is False
+            assert env.harness.violations == []
+            await client.close()
+        finally:
+            await env.gw.stop()
+            await env.harness.close()
+
+
+async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_path):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        env.helper.set_result(
+            "SUBMIT",
+            status="ok",
+            code="accepted",
+            records=[
+                {
+                    "scheduler_id": "55555",
+                    "cluster": "rosi-cluster",
+                    "managed_job_id": "job-x",
+                }
+            ],
+        )
+        client = await managed_client(env.gw)
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "diag-job"},
+        )
+        assert resp.status == 200, await resp.text()
+        job = await resp.json()
+        env.helper.set_result(
+            "INSPECT",
+            status="ok",
+            code="ok",
+            records=[
+                {
+                    "source": "squeue",
+                    "scheduler_id": "55555",
+                    "state": "PENDING",
+                    "partition": "gpu-debug",
+                    "job_name": "job",
+                    "user": "agent",
+                    "cpus": 1,
+                    "nodes": 1,
+                    "time": "0:00",
+                    "nodelist": None,
+                    "reason": "Resources",
+                    "estimated_start": None,
+                }
+            ],
+            observed_at="2023-11-14T22:13:20Z",
+        )
+        resp = await client.post(
+            f"/v1/jobs/{job['job_id']}/diagnose",
+            headers=auth("tok-a"),
+            json={},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["job_id"] == job["job_id"]
+        assert body["state"] == "PENDING"
+        assert body["reason"] == "Resources"
+        assert body["suggestion"]
+        assert "SECRET" not in json.dumps(body)
+        # Foreign/unknown ids produce identical 404s and no remote call.
+        before = len(env.helper.requests)
+        resp = await client.post(
+            f"/v1/jobs/{job['job_id']}/diagnose",
+            headers=auth("tok-b"),
+            json={},
+        )
+        assert resp.status == 404
+        resp = await client.post(
+            "/v1/jobs/job-" + "0" * 32 + "/diagnose",
+            headers=auth("tok-a"),
+            json={},
+        )
+        assert resp.status == 404
+        assert len(env.helper.requests) == before
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()

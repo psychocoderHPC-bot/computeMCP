@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import dataclasses
 import getpass
+import hashlib
 import inspect
 import json
 import logging
@@ -40,7 +41,13 @@ from .allocation import (
     render_args,
     validate_conflicts,
 )
-from .bundle import BundleError, ensure_deployed, public_key_for, resolve_deploy_dir
+from .bundle import (
+    BundleError,
+    SlurmOpsTransport,
+    ensure_deployed,
+    public_key_for,
+    resolve_deploy_dir,
+)
 from .config import (
     ConfigError,
     GatewayConfig,
@@ -62,6 +69,7 @@ from .enrollment import (
     EnrollmentManager,
     EnrollmentQueueFull,
     PendingEnrollment,
+    normalize_enrollment_grants,
 )
 from .factor import FactorPromptError, prompt_factor
 from .files import JOB_ACCESS_DENIED_MESSAGE, FileService, JobAccessError
@@ -82,6 +90,26 @@ from .sessions import (
     SessionManager,
     SessionNotFound,
 )
+from .slurm_draft import (
+    InstallerError,
+    SlurmDraftService,
+    installer_apply,
+    installer_preview,
+    validate_sbatch_test_request,
+)
+from .slurm_inspect import SlurmInspectionService
+from .slurm_policy import (
+    PlanInput,
+    PolicyDenied,
+    PolicyError,
+    StalePolicy,
+    build_policy_snapshot,
+    effective_pool_limits,
+    empty_client_slurm_policy,
+    load_policy_snapshot,
+    plan_summary as slurm_plan_summary,
+    resolve_effective_plan,
+)
 from .ssh_backend import HostKeyError, SSHError, SSHBackend
 from .tunnel import (
     ForwardError,
@@ -93,6 +121,397 @@ from .tunnel import (
 )
 
 log = logging.getLogger("compute_mcp.gateway")
+
+# Frozen new-interface limits (signoff.yaml).
+CORRELATION_HEADER = "X-Correlation-ID"
+NEW_JSON_BODY_MAX_BYTES = 65536
+NEW_RESPONSE_MAX_BYTES = 262144
+DRAFT_RESPONSE_MAX_BYTES = 1048576
+_CORRELATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_AUDITED_SUFFIXES = (
+    "/slurm-capabilities",
+    "/slurm",
+    "/preview",
+    "/drafts",
+    "/sbatch-test",
+    "/sbatch",
+    "/diagnose",
+    "/shared",
+    "/open",
+    "/connect",
+    "/refresh",
+)
+
+_SLURM_REMOTE_AUDIT: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("compute_mcp_slurm_remote_audit", default=None)
+)
+
+
+class _ObservingSlurmTransport:
+    """Record the last remote status/code for audit without changing results.
+
+    The wrapped transport keeps its original surface: methods that the inner
+    transport does not provide stay absent so capability/feature checks see the
+    same interface, and no request/response bytes are logged.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def _record(self, result: Any) -> None:
+        context = _SLURM_REMOTE_AUDIT.get()
+        if context is None or result is None:
+            return
+        status = getattr(result, "status", None)
+        code = getattr(result, "code", None)
+        if isinstance(status, str):
+            context["remote_status"] = status
+        if isinstance(code, str):
+            context["code"] = code
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._inner, name)
+        if not callable(attr) or name == "capabilities":
+            return attr
+
+        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            outcome = attr(*args, **kwargs)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            self._record(outcome)
+            return outcome
+
+        return _wrapped
+
+
+def _remote_error_audit(request: Any) -> tuple[str | None, str | None]:
+    remote = _request_get(request, "remote_audit")
+    if not isinstance(remote, Mapping):
+        return None, None
+    status = str(remote.get("remote_status", "") or "")
+    code = str(remote.get("code", "") or "")
+    lowered = code.lower()
+    if status == "timeout" or "timeout" in lowered:
+        return "timeout", code or "timeout"
+    if "malformed" in lowered or "parser" in lowered or status == "inconclusive":
+        return "malformed", code or "malformed_response"
+    if status == "rejected":
+        return "rejected", code or "rejected"
+    if status in ("unavailable", "truncated"):
+        return "unavailable", code or status
+    if status == "unsupported":
+        return "unavailable", code or "unsupported"
+    return None, None
+
+
+RETRYABLE_POLICY_CODES = frozenset({"rate_limited"})
+POLICY_STATUS_CODES = {
+    "invalid_request": 400,
+    "request_too_large": 413,
+    "operation_denied": 403,
+    "not_found": 404,
+    "plan_invalid": 422,
+    "conflict": 409,
+    "stale_policy": 409,
+    "stale_draft": 409,
+    "draft_expired": 409,
+    "draft_revoked": 409,
+    "draft_invalidated": 409,
+    "draft_incomplete": 409,
+    "draft_limit_exceeded": 409,
+    "draft_revision_limit": 409,
+    "test_attempts_exhausted": 409,
+    "rate_limited": 429,
+    "rate_limit_unavailable": 503,
+    "unavailable": 503,
+    "timeout": 503,
+    "response_too_large": 503,
+    "unsupported": 409,
+    "raw_parameters_denied": 400,
+    "shared_create_denied": 403,
+    "request_id_conflict": 409,
+    "intent_mismatch": 409,
+    "plan_mismatch": 409,
+    "already_dispatched": 409,
+    "invalid_dispatch_token": 409,
+    "job_terminal": 409,
+    "job_not_found": 404,
+    "job_limit_exceeded": 409,
+    "queue_quota_exceeded": 409,
+    "pool_quota_exceeded": 409,
+    "partition_quota_exceeded": 409,
+    "client_quota_exceeded": 409,
+    "state_corrupt": 503,
+    "state_inconsistent": 503,
+    "state_write_failed": 503,
+    "pool_state_unpriced": 503,
+    "pool_missing": 503,
+    "rate_state_unavailable": 503,
+    "invalid_resources": 422,
+    "route_closed": 409,
+    "unresolved_artifact": 409,
+    "digest_mismatch": 409,
+    "stale_revision": 409,
+    "duplicate_target": 409,
+    "duplicate_include": 409,
+    "confirmation_required": 400,
+    "invalid_fragment": 400,
+    "invalid_config": 400,
+    "invalid_target": 400,
+    "invalid_include_path": 400,
+    "symlink_rejected": 400,
+    "unsafe_permissions": 403,
+    "lock_busy": 409,
+    "validation_failed": 422,
+    "config_not_found": 404,
+    "expected_revision_required": 400,
+    "apply_failed": 500,
+    "shared_profile_conflict": 409,
+}
+
+
+def _correlation_for(request: web.Request) -> str:
+    try:
+        supplied = request.headers.get(CORRELATION_HEADER)
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        supplied = None
+    if isinstance(supplied, str) and _CORRELATION_RE.match(supplied.strip()):
+        return supplied.strip()
+    return "corr-" + uuid.uuid4().hex
+
+
+def _operation_from_path(path: str) -> str | None:
+    for suffix in _AUDITED_SUFFIXES:
+        if path.endswith(suffix):
+            return suffix.lstrip("/")
+    if "/drafts/" in path:
+        return "drafts"
+    return None
+
+
+def _request_get(request: Any, key: str, default: Any = None) -> Any:
+    getter = getattr(request, "get", None)
+    if not callable(getter):
+        return default
+    try:
+        return getter(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _seed_audit_context(request: web.Request) -> None:
+    if _request_get(request, "audit_context") is not None:
+        return
+    path = getattr(request, "path", None)
+    if not isinstance(path, str):
+        return
+    operation = _operation_from_path(path)
+    if operation is None:
+        return
+    try:
+        target = request.match_info.get("target")
+    except Exception:  # noqa: BLE001
+        target = None
+    try:
+        request["audit_context"] = {
+            "principal": None,
+            "target": target,
+            "operation": operation,
+            "outcome": "unknown",
+        }
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        return
+
+
+def _audit_request(
+    request: web.Request,
+    *,
+    outcome: str,
+    code: str | None = None,
+    http_status: int | None = None,
+    **extra: Any,
+) -> None:
+    context = _request_get(request, "audit_context")
+    if not isinstance(context, dict):
+        return
+    payload: dict[str, Any] = {
+        "event": "slurm_audit",
+        "correlation_id": _request_get(request, "correlation_id"),
+        "principal": context.get("principal"),
+        "target": context.get("target"),
+        "operation": context.get("operation"),
+        "outcome": outcome,
+        "code": code or "",
+    }
+    if http_status is not None:
+        payload["http_status"] = int(http_status)
+    for key in ("queue", "plan_digest", "policy_revision", "job_id", "retry_after"):
+        value = extra.get(key)
+        if value is None:
+            value = context.get(key)
+        if value is not None and value != "":
+            payload[key] = value
+    if isinstance(context.get("duration_ms"), (int, float)):
+        payload["duration_ms"] = context["duration_ms"]
+    request["_audited"] = True
+    log.info(
+        "slurm_audit %s",
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
+def _policy_status(code: str | None) -> int:
+    if not code:
+        return 401
+    return int(POLICY_STATUS_CODES.get(str(code), 409))
+
+
+def _outcome_for_code(code: str | None, status: int) -> str:
+    text = str(code or "").lower()
+    if status == 429 or code in RETRYABLE_POLICY_CODES:
+        return "rate_limited"
+    if "timeout" in text:
+        return "timeout"
+    if "malformed" in text or status == 400 or status == 413:
+        return "malformed"
+    if status == 403 or status == 401:
+        return "rejected"
+    if status == 404:
+        return "rejected"
+    if status == 409 or status == 422:
+        return "rejected"
+    if "unavailable" in text or "unsupported" in text:
+        return "unavailable"
+    return "rejected"
+
+
+def _structured_error(
+    *,
+    code: str,
+    message: str,
+    status: int,
+    correlation_id: str,
+    retry_after: int | None = None,
+) -> web.Response:
+    body: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "correlation_id": correlation_id,
+    }
+    headers = {CORRELATION_HEADER: correlation_id}
+    if status == 429:
+        value = retry_after if isinstance(retry_after, int) and not isinstance(retry_after, bool) else 60
+        value = max(1, min(60, value))
+        body["retry_after"] = value
+        headers["Retry-After"] = str(value)
+    return web.json_response(body, status=status, headers=headers)
+
+
+def _reject_duplicate_keys(pairs):
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _decode_closed_json(raw: bytes) -> dict[str, Any]:
+    if not raw.strip():
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PolicyError("invalid_request", "body must be UTF-8 JSON") from exc
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except Exception as exc:
+        raise PolicyError(
+            "invalid_request",
+            "body must be valid JSON without duplicate keys or non-finite numbers",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise PolicyError("invalid_request", "body must be a JSON object")
+    return parsed
+
+
+async def _read_closed_json(
+    request: web.Request, *, max_bytes: int = NEW_JSON_BODY_MAX_BYTES
+) -> dict[str, Any]:
+    if not request.can_read_body:
+        return {}
+    length = request.content_length
+    if length is not None and length > max_bytes:
+        raise PolicyError(
+            "request_too_large", "request body exceeds the permitted size"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        try:
+            chunk = await request.content.read(65536)
+        except Exception as exc:  # aiohttp may raise its own 413
+            status = getattr(exc, "status", None)
+            if status == 413:
+                raise PolicyError(
+                    "request_too_large",
+                    "request body exceeds the permitted size",
+                ) from exc
+            raise PolicyError("invalid_request", "body could not be read") from exc
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
+            )
+        chunks.append(chunk)
+    return _decode_closed_json(b"".join(chunks))
+
+
+def _require_allowed_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
+    unknown = set(body) - set(allowed)
+    if unknown:
+        raise PolicyError("invalid_request", "request has unknown fields")
+
+
+def _bounded_json_response(
+    payload: Any,
+    *,
+    max_bytes: int = NEW_RESPONSE_MAX_BYTES,
+    status: int = 200,
+    correlation_id: str | None = None,
+) -> web.Response:
+    try:
+        encoded = json.dumps(
+            payload,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=str,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PolicyError(
+            "unavailable", "response could not be serialized safely"
+        ) from exc
+    if len(encoded) > max_bytes:
+        raise PolicyError(
+            "response_too_large", "response exceeds the permitted size"
+        )
+    headers = {}
+    if correlation_id:
+        headers[CORRELATION_HEADER] = correlation_id
+    return web.Response(
+        body=encoded, status=status, content_type="application/json", headers=headers
+    )
+
 
 RECOVERY_POLL_SECONDS = 5.0
 
@@ -812,6 +1231,19 @@ class BundleStageProvisioner:
                 parsed["SLURM_JOB_ID"] = first.split()[0]
         return parsed
 
+    # -- managed typed-helper methods (S3b transport, no legacy fallback) --
+    async def submit_plan(self, record: "jobcore.JobRecord", plan) -> str:
+        """Dispatch one frozen managed plan through the typed helper transport."""
+        return await self.gateway._dispatch_managed_submit_plan(record, plan)
+
+    async def observe_managed(
+        self, record: "jobcore.JobRecord"
+    ) -> str | None:
+        return await self.gateway._managed_observe_dispatch(record)
+
+    async def cancel_managed(self, record: "jobcore.JobRecord") -> None:
+        await self.gateway._managed_cancel_dispatch(record)
+
     # -- JobProvisioner protocol ------------------------------------------
     async def submit(self, record: "jobcore.JobRecord") -> str:
         parsed = await self._execute("submit", record)
@@ -1006,6 +1438,11 @@ class _GatewayScheduler:
         self._gateway = gateway
 
     async def submit(self, record: "jobcore.JobRecord") -> Any:
+        if self._gateway._find_managed_plan(record) is not None or (
+            getattr(record, "plan_digest", None) is not None
+            and getattr(record, "policy_revision", None) is not None
+        ):
+            return await self._gateway._managed_submit_dispatch(record)
         provisioner = self._gateway._provisioner_for_target(record.target)
         try:
             return await _maybe_await(provisioner.submit(record))
@@ -1047,12 +1484,17 @@ class _GatewayScheduler:
         record = self._gateway._find_record_by_slurm_id(slurm_job_id)
         if record is None:
             return None
+        if self._gateway._record_is_managed(record):
+            return await self._gateway._managed_observe_dispatch(record)
         provisioner = self._gateway._provisioner_for_target(record.target)
         return await _maybe_await(provisioner.observe(slurm_job_id))
 
     async def cancel(self, slurm_job_id: str) -> None:
         record = self._gateway._find_record_by_slurm_id(slurm_job_id)
         if record is None:
+            return
+        if self._gateway._record_is_managed(record):
+            await self._gateway._managed_cancel_dispatch(record)
             return
         provisioner = self._gateway._provisioner_for_target(record.target)
         await _maybe_await(provisioner.cancel(slurm_job_id))
@@ -1119,6 +1561,30 @@ def _public_job(
         "ready_at": record.ready_at,
         "terminal_at": record.terminal_at,
     }
+    if (
+        getattr(record, "plan_digest", None) is not None
+        or getattr(record, "policy_revision", None) is not None
+        or getattr(record, "queue", None) is not None
+    ):
+        data.update(
+            {
+                "queue": getattr(record, "queue", None),
+                "partition": getattr(record, "partition", None),
+                "walltime_minutes": getattr(record, "walltime_minutes", 0),
+                "plan_digest": getattr(record, "plan_digest", None),
+                "policy_revision": getattr(record, "policy_revision", None),
+                "resources": (
+                    {
+                        "nodes": getattr(record.resources, "nodes", None),
+                        "gpus": getattr(record.resources, "gpus", None),
+                        "cpus": getattr(record.resources, "cpus", None),
+                        "memory_mib": getattr(record.resources, "memory_mib", None),
+                    }
+                    if getattr(record, "resources", None) is not None
+                    else None
+                ),
+            }
+        )
     if include_owner:
         data["owner"] = record.owner_client_id
     return data
@@ -1148,11 +1614,21 @@ class Gateway:
         provisioner_factory: Callable[[TargetConfig], Any] | None = None,
         job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
         job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
+        slurm_transport: Any = None,
     ):
         validate_config_allocations(config)
         self.config = config
         self.transport_override = transport_override
         self._apply_transport_override()
+        self.policy_snapshot = self._snapshot_for(self.config)
+        # Injected typed Slurm transport (tests/fakes or a site adapter).  When
+        # absent a single SlurmOpsTransport is built over the gateway's existing
+        # route connection/mux/deploy_dir providers (never a second login).
+        self.slurm_transport = slurm_transport
+        self.rate_limiter: jobcore.RateLimiter | None = None
+        self.inspection_service: SlurmInspectionService | None = None
+        self.draft_service: SlurmDraftService | None = None
+        self._managed_plans: dict[tuple[str, str, str], Any] = {}
         self.auth = Authenticator(config.clients)
         self.backend = SSHBackend()
         self.tunnels = TunnelManager(config.ssh)
@@ -1221,17 +1697,761 @@ class Gateway:
         self._shared_locks: dict[str, asyncio.Lock] = {}
 
     # -- helpers -----------------------------------------------------------
-    def _apply_transport_override(self) -> None:
+    def _config_with_transport_override(
+        self, config: GatewayConfig
+    ) -> GatewayConfig:
         if not self.transport_override:
-            return
+            return config
         kind = self.transport_override
         new_targets: dict[str, TargetConfig] = {}
-        for name, target in self.config.targets.items():
+        for name, target in config.targets.items():
             transport = dataclasses.replace(target.transport, kind=kind)
             if kind == "tunnel" and not transport.ssh_targets:
                 transport = dataclasses.replace(transport, ssh_targets=(name,))
             new_targets[name] = dataclasses.replace(target, transport=transport)
-        self.config = dataclasses.replace(self.config, targets=new_targets)
+        return dataclasses.replace(config, targets=new_targets)
+
+    def _apply_transport_override(self) -> None:
+        self.config = self._config_with_transport_override(self.config)
+
+    # -- Slurm policy / managed services ---------------------------------
+    @staticmethod
+    def _snapshot_for(config: GatewayConfig):
+        snapshot = load_policy_snapshot(config)
+        if snapshot is not None and getattr(snapshot, "config", None) is config:
+            return snapshot
+        return build_policy_snapshot(config)
+
+    def _policy_snapshot(self):
+        snapshot = getattr(self, "policy_snapshot", None)
+        if snapshot is None:
+            snapshot = self._snapshot_for(self.config)
+            self.policy_snapshot = snapshot
+        return snapshot
+
+    def _policy_enabled_target(self, name: str) -> bool:
+        target = self.config.targets.get(name)
+        if target is None:
+            return False
+        if target.slurm_policy is not None:
+            return True
+        policy = self._policy_snapshot().targets.get(name)
+        if policy is not None and (
+            policy.cluster_id is not None
+            or policy.resource_pool is not None
+            or policy.default_queue is not None
+            or policy.shared_queue is not None
+            or policy.shared_create_default
+            or policy.inspect is not None
+            or policy.discovery is not None
+            or policy.queues
+            or policy.tests
+        ):
+            return True
+        slurm = target.slurm
+        return bool(
+            slurm is not None
+            and (
+                slurm.resource_pool is not None
+                or slurm.default_queue is not None
+                or slurm.shared_queue is not None
+                or slurm.shared_create_default
+                or slurm.cluster_id is not None
+                or slurm.inspect is not None
+                or slurm.discovery is not None
+                or slurm.queues
+                or slurm.tests
+            )
+        )
+
+    def _route_only_slurm_target(self, target: TargetConfig) -> bool:
+        if self._is_multijob(target):
+            return True
+        if not self._policy_enabled_target(target.name):
+            return False
+        policy = self._policy_snapshot().targets.get(target.name)
+        if policy is not None and (
+            policy.queues or policy.resource_pool is not None
+        ):
+            return True
+        slurm = target.slurm
+        return bool(
+            slurm is not None and (slurm.queues or slurm.resource_pool is not None)
+        )
+
+    def _principal_for_managed(self, client: Client | None) -> str:
+        if client is not None:
+            return client.client_id
+        for client_id, cfg in sorted(self.config.clients.items()):
+            if cfg.allow_all:
+                return client_id
+        raise PolicyError(
+            "operation_denied", "an authenticated principal is required"
+        )
+
+    @staticmethod
+    def _require_policy_target_access(client: Client | None, name: str) -> None:
+        if client is not None and not client.may_access(name):
+            raise PolicyError("operation_denied", "target access denied")
+
+    def _require_known_target(self, name: str) -> TargetConfig:
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError("not_found", "the requested object is not available")
+        return target
+
+    def _slurm_transport(self):
+        if self.slurm_transport is not None:
+            return self.slurm_transport
+        transport = getattr(self, "_default_slurm_transport", None)
+        if transport is None:
+            transport = SlurmOpsTransport(
+                connection_provider=self._slurm_route_connection,
+                mux_provider=self._slurm_route_mux,
+                deploy_dir=self._slurm_deploy_dir,
+            )
+            self._default_slurm_transport = transport
+        return transport
+
+    @staticmethod
+    def _target_name_of(target: Any) -> str:
+        if isinstance(target, str):
+            return target
+        return str(getattr(target, "name", target))
+
+    def _live_tunnel_for_target(self, name: str) -> Any | None:
+        target = self.config.targets.get(name)
+        runtime = self.runtimes.get(name)
+        if target is None or runtime is None or runtime.state != "connected":
+            return None
+        if target.transport.kind == "direct":
+            return None
+        tunnel = runtime.tunnel
+        if tunnel is None or not _tunnel_alive(tunnel):
+            return None
+        return tunnel
+
+    def _slurm_route_connection(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        return getattr(tunnel, "connection", None) if tunnel is not None else None
+
+    def _slurm_route_mux(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        return getattr(tunnel, "mux", None) if tunnel is not None else None
+
+    def _slurm_deploy_dir(self, target: Any) -> str | None:
+        name = self._target_name_of(target)
+        target_cfg = self.config.targets.get(name)
+        tunnel = self._live_tunnel_for_target(name)
+        value = getattr(tunnel, "deploy_dir", None) if tunnel is not None else None
+        if value:
+            return str(value)
+        if target_cfg is not None:
+            try:
+                return resolve_deploy_dir(target_cfg)
+            except BundleError:
+                return None
+        return None
+
+    def _ensure_slurm_services(self):
+        self._ensure_jobs()
+        if self.inspection_service is None:
+            transport = _ObservingSlurmTransport(self._slurm_transport())
+            self.inspection_service = SlurmInspectionService(
+                transport=transport,
+                job_store=self.job_store,
+                rate_limiter=self.rate_limiter,
+                state_root=self.state_root,
+            )
+            self.draft_service = SlurmDraftService(
+                transport=transport,
+                inspection=self.inspection_service,
+                job_store=self.job_store,
+                rate_limiter=self.rate_limiter,
+                state_root=self.state_root,
+            )
+        return self.inspection_service, self.draft_service
+
+    def _managed_plan_input(
+        self,
+        name: str,
+        client: Client | None,
+        *,
+        kind: str = "private",
+        queue: str | None = None,
+        walltime: str | None = None,
+        overrides: Mapping[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+        request_id: str | None = None,
+    ) -> PlanInput:
+        target = self._require_known_target(name)
+        if client is not None and not client.may_access(name):
+            raise PolicyError("operation_denied", "target access denied")
+        principal = self._principal_for_managed(client)
+        if isinstance(overrides, Mapping):
+            override_map = dict(overrides)
+        elif overrides is None:
+            override_map = {}
+        else:
+            raise PolicyError("invalid_request", "overrides must be an object")
+        if kind == "shared":
+            plan_root = root_mode
+            if clean_home is not None:
+                plan_home = self._resolve_clean_home(
+                    clean_home, target=target, client_id=principal
+                )
+            else:
+                plan_home = None
+        else:
+            plan_root = root_mode if root_mode is not None else target.root_mode
+            source_home = clean_home if clean_home is not None else target.clean_home
+            plan_home = self._resolve_clean_home(
+                source_home, target=target, client_id=principal
+            )
+        return PlanInput(
+            principal=principal,
+            target=name,
+            kind=kind,
+            queue=queue,
+            walltime=walltime,
+            overrides=override_map,
+            root_mode=plan_root,
+            home=plan_home,
+            request_id=request_id,
+        )
+
+    def _managed_plan(
+        self,
+        name: str,
+        client: Client | None,
+        *,
+        kind: str = "private",
+        queue: str | None = None,
+        walltime: str | None = None,
+        overrides: Mapping[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+        mode: str = "preview",
+        request_id: str | None = None,
+    ):
+        request = self._managed_plan_input(
+            name,
+            client,
+            kind=kind,
+            queue=queue,
+            walltime=walltime,
+            overrides=overrides,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            request_id=request_id,
+        )
+        return resolve_effective_plan(
+            self._policy_snapshot(), request, mode=mode  # type: ignore[arg-type]
+        )
+
+    @staticmethod
+    def _record_is_managed(record: "jobcore.JobRecord") -> bool:
+        return (
+            getattr(record, "plan_digest", None) is not None
+            and getattr(record, "policy_revision", None) is not None
+        )
+
+    def _shared_use_allowed(self, client: Client, name: str) -> bool:
+        target = self.config.targets.get(name)
+        if target is None:
+            return False
+        if client is not None and client.is_admin:
+            return True
+        if not self._policy_enabled_target(name):
+            return True
+        return self._shared_use_allowed_for_principal(client.client_id, name)
+
+    def _shared_use_allowed_for_principal(self, principal: str, name: str) -> bool:
+        if not self._policy_enabled_target(name):
+            return True
+        try:
+            caps = self._policy_snapshot().capabilities(principal, name)
+        except Exception:  # noqa: BLE001 - fail closed on any policy error
+            return False
+        return "shared_use" in caps.operations
+
+    def _private_job_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
+        if client is not None and client.is_admin:
+            return True
+        if not self._policy_enabled_target(record.target):
+            return True
+        snapshot = self._policy_snapshot()
+        policy = snapshot.targets.get(record.target)
+        if policy is None:
+            return False
+        if not policy.queues:
+            return True
+        client_policy = snapshot.clients.get(client.client_id)
+        if client_policy is None:
+            return False
+        allowed = client_policy.allowed_queues.get(record.target, frozenset())
+        if not allowed:
+            return False
+        if record.queue is not None:
+            return record.queue in allowed and record.queue in policy.queues
+        if record.partition is not None:
+            return any(
+                alias in policy.queues
+                and policy.queues[alias].partition == record.partition
+                for alias in allowed
+            )
+        return False
+
+    def _job_record_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
+        if client is not None and client.is_admin:
+            return True
+        if record.kind == "shared":
+            if not self._policy_enabled_target(record.target):
+                return True
+            if not self._shared_use_allowed(client, record.target):
+                return False
+            policy = self._policy_snapshot().targets.get(record.target)
+            if policy is not None and policy.queues and policy.shared_queue is not None:
+                if record.queue is not None:
+                    return record.queue == policy.shared_queue
+                return False
+            return True
+        return self._private_job_visible(client, record)
+
+    @staticmethod
+    def _shared_record_matches_plan(record: "jobcore.JobRecord", plan) -> bool:
+        if not Gateway._record_is_managed(record):
+            return False
+        if record.queue != plan.queue:
+            return False
+        if record.partition != plan.partition:
+            return False
+        if int(record.walltime_minutes or 0) != int(plan.walltime_minutes):
+            return False
+        resources = record.resources
+        if resources is None:
+            return False
+        values = tuple(
+            getattr(resources, dim, None)
+            for dim in ("nodes", "gpus", "cpus", "memory_mib")
+        )
+        wanted = (
+            plan.resources.nodes,
+            plan.resources.gpus,
+            plan.resources.cpus,
+            plan.resources.memory_mib,
+        )
+        return values == wanted
+
+    def _quota_remaining(self, snapshot, principal: str, plan) -> dict[str, Any]:
+        client_cfg = snapshot.config.clients.get(principal)
+        records: list[Any]
+        if self.job_store is not None:
+            try:
+                records = list(self.job_store.scan())
+            except Exception:  # noqa: BLE001 - fail closed as unavailable
+                return {"unavailable": True}
+        else:
+            records = []
+        active = [
+            record
+            for record in records
+            if record.state != jobcore.TERMINAL and getattr(record, "charged", True)
+        ]
+        result: dict[str, Any] = {}
+        if client_cfg is not None:
+            limit = client_cfg.job_limit(plan.target)
+            used = sum(
+                1
+                for record in active
+                if record.kind == "private"
+                and record.owner_client_id == principal
+                and record.target == plan.target
+            )
+            result["job_slots"] = max(0, int(limit) - int(used))
+        client_policy = snapshot.clients.get(principal)
+        if plan.queue is not None and client_policy is not None:
+            qlimit = client_policy.queue_limits.get(plan.target, {}).get(
+                plan.queue
+            )
+            if qlimit is not None:
+                used_q = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and record.queue == plan.queue
+                )
+                result["queue_slots"] = max(0, int(qlimit) - int(used_q))
+        policy = snapshot.targets.get(plan.target)
+        pool_id = policy.resource_pool if policy is not None else None
+        if pool_id:
+            pool_policy = snapshot.pools.get(pool_id)
+            if pool_policy is None:
+                result["pool"] = {
+                    "name": pool_id,
+                    "partition": plan.partition,
+                    "remaining": None,
+                    "unavailable": True,
+                }
+            else:
+                members = {
+                    name
+                    for name, item in snapshot.targets.items()
+                    if getattr(item, "resource_pool", None) == pool_id
+                }
+                pool_records: list[Any] = []
+                unpriced = False
+                for record in active:
+                    if record.target in members or getattr(record, "pool_id", None) == pool_id:
+                        if getattr(record, "legacy", False) or getattr(record, "resources", None) is None:
+                            unpriced = True
+                            break
+                        pool_records.append(record)
+                if unpriced:
+                    result["pool"] = {
+                        "name": pool_id,
+                        "partition": plan.partition,
+                        "remaining": None,
+                        "unavailable": True,
+                    }
+                else:
+                    empty = empty_client_slurm_policy()
+                    cp = client_policy or empty
+
+                    def _usage(items):
+                        usage = {
+                            "active_jobs": 0,
+                            "nodes": 0,
+                            "gpus": 0,
+                            "cpus": 0,
+                            "memory_mib": 0,
+                        }
+                        for item in items:
+                            usage["active_jobs"] += 1
+                            res = item.resources
+                            for dim in ("nodes", "gpus", "cpus", "memory_mib"):
+                                value = getattr(res, dim, 0) or 0
+                                if isinstance(value, int) and not isinstance(value, bool):
+                                    usage[dim] += value
+                        return usage
+
+                    root_limits = effective_pool_limits(pool_policy, empty, None)
+                    part_limits = effective_pool_limits(
+                        pool_policy, empty, plan.partition
+                    )
+                    client_limits = effective_pool_limits(pool_policy, cp, None)
+                    root_usage = _usage(pool_records)
+                    part_usage = _usage(
+                        record
+                        for record in pool_records
+                        if record.partition == plan.partition
+                    )
+                    owner_bucket = principal
+                    client_usage = _usage(
+                        record
+                        for record in pool_records
+                        if (record.owner_bucket or record.owner_client_id)
+                        == owner_bucket
+                    )
+                    remaining = {}
+                    for dim, limit_attr in (
+                        ("active_jobs", "max_active_jobs"),
+                        ("nodes", "max_total_nodes"),
+                        ("gpus", "max_total_gpus"),
+                        ("cpus", "max_total_cpus"),
+                        ("memory_mib", "max_total_memory_mib"),
+                    ):
+                        limits_for_dim = [
+                            getattr(root_limits, limit_attr),
+                            getattr(part_limits, limit_attr),
+                            getattr(client_limits, limit_attr),
+                        ]
+                        usages_for_dim = [
+                            root_usage[dim],
+                            part_usage[dim],
+                            client_usage[dim],
+                        ]
+                        available = min(
+                            int(limit) - int(usage)
+                            for limit, usage in zip(
+                                limits_for_dim, usages_for_dim
+                            )
+                        )
+                        remaining[dim] = max(0, available)
+                    result["pool"] = {
+                        "name": pool_id,
+                        "partition": plan.partition,
+                        "remaining": remaining,
+                    }
+        return result
+
+    @staticmethod
+    def _quota_fits(plan, remaining: Mapping[str, Any]) -> bool:
+        if remaining.get("unavailable"):
+            return False
+        if plan.kind == "private" and "job_slots" in remaining:
+            if int(remaining["job_slots"]) <= 0:
+                return False
+        if "queue_slots" in remaining and int(remaining["queue_slots"]) <= 0:
+            return False
+        pool = remaining.get("pool")
+        if isinstance(pool, Mapping):
+            rem = pool.get("remaining")
+            if not isinstance(rem, Mapping):
+                return False
+            if int(rem.get("active_jobs", 0)) < 1:
+                return False
+            for dim in ("nodes", "gpus", "cpus", "memory_mib"):
+                if int(rem.get(dim, 0)) < int(getattr(plan.resources, dim)):
+                    return False
+        return True
+
+    def _provision_env_from_plan(
+        self, target: TargetConfig, plan
+    ) -> dict[str, str]:
+        derived = getattr(plan, "_target_config", None) or target
+        resolved = getattr(plan, "_resolved_plan", None)
+        summary = slurm_plan_summary(plan)
+        args = summary.get("args") or {}
+        sbatch = list(args.get("sbatch") or [])
+        srun = list(args.get("srun") or [])
+        if resolved is not None:
+            try:
+                return build_provision_env(derived, resolved, sbatch, srun)
+            except (ConfigError, ValueError, AttributeError):
+                pass
+        env: dict[str, str] = {"COMPUTEMCP_SYSTEM": target.name}
+        env.update(_container_env_fields(target))
+        return env
+
+    def _sanitized_preview_env(
+        self, target: TargetConfig, plan
+    ) -> dict[str, str]:
+        env = dict(self._provision_env_from_plan(target, plan))
+        # Raw operator provisioning hooks are never exposed in previews.
+        if env.get("COMPUTEMCP_PROVISION_ENV"):
+            env["COMPUTEMCP_PROVISION_ENV"] = ""
+        return env
+
+    def _register_managed_plan(
+        self,
+        record_key: tuple[str, str, str, str],
+        plan,
+    ) -> None:
+        self._managed_plans[record_key] = plan
+
+    def _unregister_managed_plan(
+        self, record_key: tuple[str, str, str, str]
+    ) -> None:
+        self._managed_plans.pop(record_key, None)
+
+    def _managed_plan_key(
+        self,
+        *,
+        target: str,
+        principal: str,
+        request_id: str,
+        intent_digest: str | None,
+    ) -> tuple[str, str, str, str]:
+        return (target, principal, request_id, str(intent_digest or ""))
+
+    def _find_managed_plan(self, record: "jobcore.JobRecord"):
+        key = self._managed_plan_key(
+            target=record.target,
+            principal=record.owner_client_id,
+            request_id=record.request_id,
+            intent_digest=getattr(record, "intent_digest", None),
+        )
+        plan = self._managed_plans.get(key)
+        if plan is not None:
+            return plan
+        for candidate in self._managed_plans.values():
+            if getattr(candidate, "plan_digest", None) == getattr(
+                record, "plan_digest", None
+            ):
+                return candidate
+        return None
+
+    async def _managed_submit_dispatch(self, record: "jobcore.JobRecord") -> str:
+        plan = self._find_managed_plan(record)
+        if plan is None:
+            raise jobcore.SchedulerRejected("managed_plan_unavailable")
+        return await self._dispatch_managed_submit_plan(record, plan)
+
+    async def _dispatch_managed_submit_plan(
+        self, record: "jobcore.JobRecord", plan
+    ) -> str:
+        if str(getattr(plan, "policy_revision", "")) != str(
+            self._policy_snapshot().revision
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.SchedulerRejected("not_found")
+        transport = self._slurm_transport()
+        request_id = "submit-" + uuid.uuid4().hex
+        try:
+            submit_plan = getattr(transport, "submit_plan", None)
+            if callable(submit_plan):
+                outcome = submit_plan(
+                    target_cfg,
+                    plan,
+                    managed_job_id=record.job_id,
+                    correlation_token=record.correlation_token,
+                    request_id=request_id,
+                )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    raise jobcore.SchedulerRejected("unsupported")
+                from .bundle import LifecycleRequest
+
+                rendered = plan.rendered
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="SUBMIT",
+                        plan_digest=plan.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=None,
+                        correlation_token=record.correlation_token,
+                        rounded_walltime_minutes=int(plan.walltime_minutes),
+                        sbatch_argv=tuple(rendered.sbatch_argv),
+                        sbatch_script=rendered.sbatch_script or b"",
+                        renderer_revision=rendered.renderer_revision,
+                        constraints=None,
+                    ),
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except jobcore.SchedulerRejected:
+            raise
+        except Exception as exc:  # noqa: BLE001 - classify as ambiguous outcome
+            raise RuntimeError(
+                f"managed submit transport error: {type(exc).__name__}"
+            ) from exc
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status == "ok":
+            records = getattr(outcome, "records", ()) or ()
+            first = records[0] if records else None
+            if isinstance(first, Mapping):
+                sid = first.get("scheduler_id") or first.get("slurm_job_id")
+                cluster = first.get("cluster")
+                if isinstance(sid, str) and sid.isdigit():
+                    if isinstance(cluster, str) and cluster:
+                        return f"{sid};{cluster}"
+                    return sid
+            raise RuntimeError("managed submit acknowledgment malformed")
+        if status in ("rejected", "unsupported"):
+            raise jobcore.SchedulerRejected(code or status)
+        raise RuntimeError(
+            f"managed submit {status}: {code}".strip()
+        )
+
+    async def _managed_observe_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> str | None:
+        transport = self._slurm_transport()
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            return None
+        request_id = "observe-" + uuid.uuid4().hex
+        try:
+            observe = getattr(transport, "observe_job", None)
+            if callable(observe):
+                outcome = observe(
+                    target_cfg,
+                    request_id=request_id,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    plan_digest=record.plan_digest,
+                )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return None
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="OBSERVE",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                    ),
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - fail closed, keep charge
+            return None
+        if str(getattr(outcome, "status", "")) != "ok":
+            return None
+        records = getattr(outcome, "records", ()) or ()
+        for row in records:
+            if not isinstance(row, Mapping):
+                continue
+            sid = row.get("scheduler_id")
+            if sid is not None and str(sid) != str(record.slurm_job_id):
+                continue
+            state = row.get("state")
+            if isinstance(state, str) and state.strip():
+                return state.strip()
+        return None
+
+    async def _managed_cancel_dispatch(self, record: "jobcore.JobRecord") -> None:
+        transport = self._slurm_transport()
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.JobError("cancel target is not configured")
+        request_id = "cancel-" + uuid.uuid4().hex
+        try:
+            cancel = getattr(transport, "cancel_job", None)
+            if callable(cancel):
+                outcome = cancel(
+                    target_cfg,
+                    request_id=request_id,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    plan_digest=record.plan_digest,
+                )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    raise jobcore.JobError("cancel transport is unavailable")
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="CANCEL",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                    ),
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except jobcore.JobError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak raw output
+            raise jobcore.JobError(
+                f"cancel transport failed: {type(exc).__name__}"
+            ) from exc
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status == "ok":
+            return
+        raise jobcore.JobError(f"cancel {status or 'failed'}: {code}".strip())
 
     def _target(self, name: str) -> TargetConfig:
         target = self.config.targets.get(name)
@@ -1265,7 +2485,12 @@ class Gateway:
             return self.jobs
         root = self.state_root or self._default_state_root()
         self.state_root = Path(root)
-        store = jobcore.JobStore(self.state_root)
+        snapshot = self._policy_snapshot()
+        if self.rate_limiter is None:
+            self.rate_limiter = jobcore.RateLimiter(self.state_root, snapshot)
+        else:
+            self.rate_limiter.set_snapshot(snapshot)
+        store = jobcore.JobStore(self.state_root, rate_limiter=self.rate_limiter)
         quota = jobcore.QuotaManager(
             {
                 client_id: dict(cfg.job_limits)
@@ -1301,9 +2526,9 @@ class Gateway:
                 return record
         return None
 
-    def _active_shared_record(self, name: str) -> "jobcore.JobRecord | None":
+    def _active_shared_records(self, name: str) -> list["jobcore.JobRecord"]:
         if self.job_store is None:
-            return None
+            return []
         active = [
             record
             for record in self.job_store.scan()
@@ -1311,9 +2536,14 @@ class Gateway:
             and record.kind == "shared"
             and record.state != jobcore.TERMINAL
         ]
+        active.sort(key=lambda record: record.created_at)
+        return active
+
+    def _active_shared_record(self, name: str) -> "jobcore.JobRecord | None":
+        active = self._active_shared_records(name)
         if not active:
             return None
-        return max(active, key=lambda record: record.created_at)
+        return active[-1]
 
     def _operator_client(self) -> Client:
         return Client(
@@ -1329,6 +2559,8 @@ class Gateway:
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
         if record is None or not client.may_access(record.target):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if not self._job_record_visible(client, record):
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         if record.kind == "shared":
             return record
@@ -1352,10 +2584,10 @@ class Gateway:
                 raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
             return record
         self._ensure_jobs()
-        shared = self._active_shared_record(target)
-        if shared is None:
-            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
-        return shared
+        for shared in reversed(self._active_shared_records(target)):
+            if self._job_record_visible(client, shared):
+                return shared
+        raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
 
     # -- job-scoped transport wiring --------------------------------------
     @staticmethod
@@ -1995,6 +3227,8 @@ class Gateway:
                 continue
             if not client.may_access(record.target):
                 continue
+            if not self._job_record_visible(client, record):
+                continue
             if record.kind == "shared":
                 await self.refresh_job_if_stale(record.job_id)
             elif client.is_admin or record.owner_client_id == client.client_id:
@@ -2250,10 +3484,11 @@ class Gateway:
         shared container; that is what ``target-shared``/``target-connect`` do.
         """
         target = self._target(name)
-        if self._is_multijob(target):
-            # Slurm: connect == open the route + get-or-create the shared job.
-            # The response may be ``pending``; it does not promise container SSH.
-            result = await self.open_target(name, factor=factor)
+        if self._is_multijob(target) and not self._policy_enabled_target(name):
+            # Legacy multijob: connect == open the route + get-or-create the
+            # shared job.  The response may be ``pending``; it does not promise
+            # container SSH.
+            result = await self.open_target(name, factor=factor, client=client)
             shared = await self.target_shared(
                 name,
                 client or self._operator_client(),
@@ -2264,6 +3499,23 @@ class Gateway:
             result["route_state"] = result["state"]
             result["job_state"] = result["job"]["state"]
             return result
+        if self._route_only_slurm_target(target):
+            if overrides:
+                raise PolicyError(
+                    "invalid_request",
+                    "overrides are not permitted on target-connect for a managed target",
+                )
+            result = await self.open_target(name, factor=factor, client=client)
+            result["state"] = self.runtimes[name].state
+            result["route_state"] = result["state"]
+            return result
+        if self._policy_enabled_target(name) and overrides:
+            self._managed_plan(
+                name,
+                client,
+                overrides=overrides,
+                mode="preview",
+            )
         async with self._lock(name):
             runtime = self.runtimes[name]
             if runtime.state == "connected":
@@ -2322,6 +3574,7 @@ class Gateway:
         name: str,
         *,
         overrides: dict[str, Any] | None = None,
+        client: Client | None = None,
     ) -> dict:
         """Refresh a target over its existing live connection.
 
@@ -2330,18 +3583,46 @@ class Gateway:
         ``target-connect`` (legacy target) to establish a fresh one.
         """
         target = self._target(name)
-        if self._is_multijob(target):
+        if self._route_only_slurm_target(target):
+            if overrides and self._policy_enabled_target(name):
+                raise PolicyError(
+                    "invalid_request",
+                    "overrides are not permitted on refresh for a managed target",
+                )
             # Route-only refresh: keep the existing authenticated route and
             # reattach ready jobs.  It never scancels, so private and shared
             # jobs survive.  Replacing a shared job is a separate explicit
             # operator action.
-            self._ensure_jobs()
-            self._require_live_route(name, "refresh")
-            await self._reattach_ready_jobs(name)
-            result = self.public_status(name)
-            shared = self._active_shared_record(name)
-            result["shared_job_id"] = shared.job_id if shared else None
+            if self._is_multijob(target):
+                self._ensure_jobs()
+            try:
+                self._require_live_route(name, "refresh")
+            except TunnelError as exc:
+                if self._policy_enabled_target(name):
+                    raise PolicyError("route_closed", str(exc)) from exc
+                raise
+            if self._is_multijob(target):
+                await self._reattach_ready_jobs(name)
+            result = self.public_status(name, client=client)
+            if self._is_multijob(target):
+                shared = self._active_shared_record(name)
+                if shared is not None:
+                    visible = (
+                        client is None
+                        or not self._policy_enabled_target(name)
+                        or self._job_record_visible(client, shared)
+                    )
+                    result["shared_job_id"] = shared.job_id if visible else None
+                else:
+                    result["shared_job_id"] = None
             return result
+        if self._policy_enabled_target(name) and overrides:
+            self._managed_plan(
+                name,
+                client,
+                overrides=overrides,
+                mode="preview",
+            )
         async with self._lock(name):
             runtime = self.runtimes[name]
             # Validate/resolve first.  A bad override must raise for a healthy
@@ -2510,6 +3791,107 @@ class Gateway:
         runtime.tunnel = None
         self.tunnels.release_local_port(local_port)
 
+    def _preview_managed_target(
+        self,
+        name: str,
+        *,
+        overrides: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        client: Client | None,
+        queue: str | None,
+        walltime: str | None,
+        kind: str,
+    ) -> dict:
+        target = self._require_known_target(name)
+        if kind not in ("private", "shared"):
+            raise PolicyError("invalid_request", "kind must be 'private' or 'shared'")
+        plan = self._managed_plan(
+            name,
+            client,
+            kind=kind,
+            queue=queue,
+            walltime=walltime,
+            overrides=overrides,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            mode="preview",
+        )
+        if kind == "shared" and not self._shared_use_allowed_for_principal(
+            plan.principal, name
+        ):
+            raise PolicyError("operation_denied", "shared access is not permitted")
+        runtime = self.runtimes[name]
+        summary = dict(slurm_plan_summary(plan))
+        effective_root = root_mode or target.root_mode
+        home = self._resolve_clean_home(
+            clean_home if clean_home is not None else target.clean_home,
+            target=target,
+            client_id=plan.principal,
+        )
+        shared_reuse: Any = False
+        conflict = False
+        active_shared = self._active_shared_records(name)
+        if active_shared and self._shared_use_allowed_for_principal(
+            plan.principal, name
+        ):
+            active = active_shared[-1]
+            matches = self._shared_record_matches_plan(active, plan)
+            shared_reuse = active.job_id if matches else False
+            conflict = not matches
+        remaining = self._quota_remaining(
+            self._policy_snapshot(), plan.principal, plan
+        )
+        quota_available = self._quota_fits(plan, remaining)
+        rendered = plan.rendered
+        script = rendered.sbatch_script or b""
+        allocation_args = summary.get("args") or {}
+        sbatch_args = list(allocation_args.get("sbatch") or [])
+        srun_args = list(allocation_args.get("srun") or [])
+        result = {
+            "target": name,
+            "connected": runtime.state == "connected",
+            "planned": summary,
+            "effective_plan": summary,
+            "kind": plan.kind,
+            "queue": plan.queue,
+            "partition": plan.partition,
+            "resources": summary.get("resources"),
+            "node_shape": summary.get("node_shape"),
+            "association": summary.get("association"),
+            "walltime_minutes": plan.walltime_minutes,
+            "plan_digest": plan.plan_digest,
+            "policy_revision": plan.policy_revision,
+            "rendered": {
+                "sbatch_argv": list(rendered.sbatch_argv),
+                "srun_argv": list(rendered.srun_argv),
+                "renderer_revision": rendered.renderer_revision,
+                "plan_digest": rendered.plan_digest,
+                "mode": "submit",
+                "sbatch_script_sha256": (
+                    "sha256:" + hashlib.sha256(script).hexdigest()
+                    if script
+                    else None
+                ),
+            },
+            "sbatch_args": sbatch_args,
+            "srun_args": srun_args,
+            "provision_env": self._sanitized_preview_env(target, plan),
+            "root_mode": effective_root,
+            "home": home,
+            "clean_home": home,
+            "shared_reuse": shared_reuse,
+            "settings_conflict": conflict,
+            "quota_available": quota_available,
+            "quota_remaining": remaining,
+            "would_emit": {
+                "sbatch": sbatch_args,
+                "srun": srun_args,
+                "not_emitted": list(summary.get("not_emitted", []) or []),
+            },
+        }
+        return result
+
     def preview_target(
         self,
         name: str,
@@ -2518,6 +3900,9 @@ class Gateway:
         root_mode: str | None = None,
         clean_home: str | None = None,
         client: Client | None = None,
+        queue: str | None = None,
+        walltime: str | None = None,
+        kind: str = "private",
     ) -> dict:
         """Pure allocation preview: no connection, no allocation, no state change.
 
@@ -2531,6 +3916,31 @@ class Gateway:
         """
         target = self._target(name)
         runtime = self.runtimes[name]
+        if self._policy_enabled_target(name):
+            return self._preview_managed_target(
+                name,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                client=client,
+                queue=queue,
+                walltime=walltime,
+                kind=kind,
+            )
+        if queue is not None or walltime is not None:
+            principal = self._principal_for_managed(client)
+            resolve_effective_plan(
+                self._policy_snapshot(),
+                PlanInput(
+                    principal=principal,
+                    target=name,
+                    kind="private",
+                    queue=queue,
+                    walltime=walltime,
+                    overrides=dict(overrides or {}),
+                ),
+                mode="preview",
+            )
         plan, provision_env = self._resolve_allocation(target, overrides)
         sbatch, srun = render_args(target, plan)
         summary = plan_summary(target, plan)
@@ -3256,7 +4666,7 @@ class Gateway:
         return await self._open_container_conn(name, force_dedicated=True)
 
     # -- status ------------------------------------------------------------
-    def public_status(self, name: str) -> dict:
+    def public_status(self, name: str, *, client: Client | None = None) -> dict:
         status = self.runtimes[name].public(self.sessions.count_for_target(name))
         target = self.config.targets.get(name)
         if target is not None:
@@ -3277,6 +4687,12 @@ class Gateway:
             if self._is_multijob(target):
                 status["job_transport"] = target.job_transport
                 shared = self._active_shared_record(name)
+                if (
+                    shared is not None
+                    and client is not None
+                    and not self._job_record_visible(client, shared)
+                ):
+                    shared = None
                 status["shared_job_id"] = shared.job_id if shared else None
         else:
             status["node_info"] = []
@@ -3285,7 +4701,7 @@ class Gateway:
 
     def list_targets(self, client: Client) -> list[dict]:
         return [
-            self.public_status(name)
+            self.public_status(name, client=client)
             for name in self.config.targets
             if client.may_access(name)
         ]
@@ -3311,16 +4727,23 @@ class Gateway:
         the active configuration is retained.
         """
         validate_config_allocations(new_config)
-        if self.transport_override:
-            # Re-apply the test/debug transport override to the new config.
-            saved = self.transport_override
-            self.transport_override = None
-            self.config = new_config
-            self.transport_override = saved
-            self._apply_transport_override()
-        else:
-            self.config = new_config
-        self.auth = Authenticator(self.config.clients)
+        if not new_config.clients:
+            raise ConfigError("authenticator requires at least one client")
+        # Re-apply the test/debug transport override to the new config.
+        prepared = self._config_with_transport_override(new_config)
+        snapshot = self._snapshot_for(prepared)
+        # Publish the validated config, snapshot and credential/grant table in
+        # one uninterrupted block.  Any failure above leaves the old active
+        # config, grants and policy snapshot untouched.
+        self.config = prepared
+        self.policy_snapshot = snapshot
+        self.auth.replace_clients(self.config.clients)
+        if self.rate_limiter is not None:
+            self.rate_limiter.set_snapshot(snapshot)
+        elif self.job_store is not None:
+            self.job_store.rate_limiter.set_snapshot(snapshot)
+        if self.inspection_service is not None:
+            self.inspection_service.invalidate(snapshot.revision)
         if self.quota is not None:
             # Lowering a limit preserves existing jobs (the counts come from
             # durable records) and blocks only new submissions above the limit.
@@ -3495,6 +4918,7 @@ class Gateway:
         factor: str | None = None,
         *,
         overrides: dict[str, Any] | None = None,
+        client: Client | None = None,
     ) -> dict:
         """Open or reuse the login route and reconcile jobs; never submits.
 
@@ -3503,7 +4927,12 @@ class Gateway:
         idempotent and also refreshes the shared-job view from disk.
         """
         target = self._target(name)
-        if self._is_multijob(target):
+        if overrides and self._policy_enabled_target(name):
+            raise PolicyError(
+                "invalid_request",
+                "overrides are not permitted on target-open for a managed target",
+            )
+        if self._route_only_slurm_target(target):
             runtime = self.runtimes[name]
             reopened = False
             async with self._lock(name):
@@ -3518,7 +4947,200 @@ class Gateway:
             if reopened:
                 await self._reattach_ready_jobs(name)
             self._wake_job_monitor()
-        return self.public_status(name)
+        return self.public_status(name, client=client)
+
+    @staticmethod
+    def _managed_overrides_from_parameters(
+        *,
+        parameters: Mapping[str, Any] | None,
+        overrides: Mapping[str, Any] | None,
+        set_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate the single closed typed-override source for managed paths.
+
+        Raw/nested ``parameters`` (anything other than ``{"set": {...}}``),
+        multiple override sources and non-object values fail closed before any
+        policy resolution or RPC.
+        """
+        sources: list[tuple[str, Mapping[str, Any]]] = []
+        if parameters is not None:
+            if not isinstance(parameters, Mapping):
+                raise PolicyError("invalid_request", "'parameters' must be an object")
+            if set(parameters) != {"set"} or not isinstance(
+                parameters.get("set"), Mapping
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            sources.append(("parameters", parameters["set"]))  # type: ignore[arg-type]
+        if overrides is not None:
+            if not isinstance(overrides, Mapping):
+                raise PolicyError("invalid_request", "'overrides' must be an object")
+            sources.append(("overrides", overrides))
+        if set_overrides is not None:
+            if not isinstance(set_overrides, Mapping):
+                raise PolicyError("invalid_request", "'set' must be an object")
+            sources.append(("set", set_overrides))
+        if len(sources) > 1:
+            raise PolicyError(
+                "invalid_request", "conflicting override sources are not permitted"
+            )
+        if not sources:
+            return {}
+        values = dict(sources[0][1])
+        allowed_keys = {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        }
+        for key, value in values.items():
+            if not isinstance(key, str) or key not in allowed_keys:
+                raise PolicyError(
+                    "invalid_request", "unsupported override field"
+                )
+            if isinstance(value, Mapping) or isinstance(value, (list, tuple)):
+                raise PolicyError(
+                    "invalid_request", "override values must be scalar"
+                )
+        return values
+
+    async def _target_shared_managed(
+        self,
+        name: str,
+        client: Client,
+        *,
+        overrides: Mapping[str, Any] | None,
+        parameters: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        queue: str | None,
+        set_overrides: Mapping[str, Any] | None = None,
+    ) -> dict:
+        target = self._require_known_target(name)
+        if not self._is_multijob(target):
+            raise web.HTTPBadRequest(text="target does not use Slurm jobs")
+        override_map = self._managed_overrides_from_parameters(
+            parameters=parameters,
+            overrides=overrides,
+            set_overrides=set_overrides,
+        )
+        if override_map:
+            raise PolicyError(
+                "invalid_request",
+                "overrides are not permitted for shared jobs",
+            )
+        if root_mode is not None or clean_home is not None:
+            raise PolicyError(
+                "invalid_request",
+                "root_mode/clean_home overrides are not permitted for shared jobs",
+            )
+        preview_plan = self._managed_plan(
+            name,
+            client,
+            kind="shared",
+            queue=queue,
+            overrides={},
+            root_mode=None,
+            clean_home=None,
+            mode="preview",
+        )
+        if not self._shared_use_allowed(client, name):
+            raise PolicyError("operation_denied", "shared access is not permitted")
+        try:
+            self._require_live_route(name, "target-shared")
+        except TunnelError as exc:
+            raise PolicyError("route_closed", str(exc)) from exc
+        manager = self._ensure_jobs()
+        async with self._shared_lock(name):
+            file_lock = await asyncio.to_thread(
+                manager.store.shared_lock, name, client.client_id
+            )
+            try:
+                existing = None
+                mismatched = None
+                for candidate in reversed(self._active_shared_records(name)):
+                    current = await self.refresh_job_if_stale(candidate.job_id)
+                    if current.state == jobcore.TERMINAL:
+                        continue
+                    if self._shared_record_matches_plan(
+                        current, preview_plan
+                    ):
+                        existing = current
+                        break
+                    if mismatched is None:
+                        mismatched = current
+                if existing is not None:
+                    result = self.public_status(name, client=client)
+                    result["job"] = _public_job(existing)
+                    result["job_id"] = existing.job_id
+                    return result
+                if mismatched is not None:
+                    raise PolicyError(
+                        "shared_profile_conflict",
+                        "shared job settings differ from the active shared job; "
+                        "it is not replaced automatically",
+                    )
+                request_id = f"shared:{name}:{uuid.uuid4().hex}"
+                plan_input = self._managed_plan_input(
+                    name,
+                    client,
+                    kind="shared",
+                    queue=queue,
+                    overrides={},
+                    root_mode=None,
+                    clean_home=None,
+                    request_id=request_id,
+                )
+                snapshot = self._policy_snapshot()
+                plan = resolve_effective_plan(
+                    snapshot, plan_input, mode="shared_create"
+                )
+                key = self._managed_plan_key(
+                    target=name,
+                    principal=client.client_id,
+                    request_id=request_id,
+                    intent_digest=plan.intent_digest,
+                )
+                self._register_managed_plan(key, plan)
+                try:
+                    record = await manager.submit_managed(
+                        plan, plan_input, snapshot
+                    )
+                except jobcore.RequestIdConflict as exc:
+                    raise PolicyError(
+                        "request_id_conflict",
+                        "request id was reused with different parameters",
+                    ) from exc
+                except jobcore.SubmissionRejected as exc:
+                    cause = exc.cause
+                    if isinstance(cause, jobcore.SchedulerRejected):
+                        msg = str(cause)
+                        if msg == "stale_policy":
+                            raise PolicyError(
+                                "stale_policy",
+                                "policy revision changed before dispatch",
+                            ) from exc
+                        if msg.startswith("unsupported") or msg in (
+                            "operator_action_required",
+                            "managed_plan_unavailable",
+                        ):
+                            raise PolicyError(
+                                "unsupported",
+                                "managed submission is not supported",
+                            ) from exc
+                    raise
+                finally:
+                    self._unregister_managed_plan(key)
+                self._wake_job_monitor()
+                result = self.public_status(name, client=client)
+                result["job"] = _public_job(record)
+                result["job_id"] = record.job_id
+                return result
+            finally:
+                await asyncio.to_thread(file_lock.release)
 
     async def target_shared(
         self,
@@ -3529,6 +5151,8 @@ class Gateway:
         parameters: Mapping[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
+        queue: str | None = None,
+        set_overrides: Mapping[str, Any] | None = None,
     ) -> dict:
         """Get-or-create the target's single shared job (no quota cost).
 
@@ -3538,6 +5162,21 @@ class Gateway:
         target = self._target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
+        if self._policy_enabled_target(name):
+            return await self._target_shared_managed(
+                name,
+                client,
+                overrides=overrides,
+                parameters=parameters,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                set_overrides=set_overrides,
+            )
+        if queue is not None:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
         self._require_live_route(name, "target-shared")
         manager = self._ensure_jobs()
         params = dict(parameters or {})
@@ -3594,6 +5233,91 @@ class Gateway:
             finally:
                 await asyncio.to_thread(file_lock.release)
 
+    async def _target_sbatch_managed(
+        self,
+        name: str,
+        client: Client,
+        *,
+        request_id: str | None,
+        overrides: Mapping[str, Any] | None,
+        parameters: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        queue: str | None,
+        walltime: str | None,
+        set_overrides: Mapping[str, Any] | None = None,
+    ) -> dict:
+        target = self._require_known_target(name)
+        if not self._is_multijob(target):
+            raise web.HTTPBadRequest(
+                text="private Slurm jobs are not available on this target"
+            )
+        override_map = self._managed_overrides_from_parameters(
+            parameters=parameters,
+            overrides=overrides,
+            set_overrides=set_overrides,
+        )
+        request_id_v = request_id or uuid.uuid4().hex
+        plan_input = self._managed_plan_input(
+            name,
+            client,
+            kind="private",
+            queue=queue,
+            walltime=walltime,
+            overrides=override_map,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            request_id=request_id_v,
+        )
+        snapshot = self._policy_snapshot()
+        plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+        try:
+            self._require_live_route(name, "target-sbatch")
+        except TunnelError as exc:
+            raise PolicyError("route_closed", str(exc)) from exc
+        manager = self._ensure_jobs()
+        key = self._managed_plan_key(
+            target=name,
+            principal=client.client_id,
+            request_id=request_id_v,
+            intent_digest=plan.intent_digest,
+        )
+        self._register_managed_plan(key, plan)
+        try:
+            record = await manager.submit_managed(plan, plan_input, snapshot)
+        except jobcore.RequestIdConflict as exc:
+            raise PolicyError(
+                "request_id_conflict",
+                "request id was reused with different parameters",
+            ) from exc
+        except jobcore.SubmissionRejected as exc:
+            cause = exc.cause
+            if isinstance(cause, jobcore.SchedulerRejected):
+                msg = str(cause)
+                if msg == "stale_policy":
+                    raise PolicyError(
+                        "stale_policy",
+                        "policy revision changed before dispatch",
+                    ) from exc
+                if msg.startswith("unsupported") or msg in (
+                    "operator_action_required",
+                    "managed_plan_unavailable",
+                ):
+                    raise PolicyError(
+                        "unsupported",
+                        "managed submission is not supported",
+                    ) from exc
+                if msg == "not_found":
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    ) from exc
+            raise
+        finally:
+            self._unregister_managed_plan(key)
+        self._wake_job_monitor()
+        return _public_job(record)
+
     async def target_sbatch(
         self,
         name: str,
@@ -3604,6 +5328,9 @@ class Gateway:
         overrides: dict[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
+        queue: str | None = None,
+        walltime: str | None = None,
+        set_overrides: Mapping[str, Any] | None = None,
     ) -> dict:
         """Reserve a quota slot, submit one private job, return it as pending.
 
@@ -3614,6 +5341,24 @@ class Gateway:
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
+            )
+        if self._policy_enabled_target(name):
+            return await self._target_sbatch_managed(
+                name,
+                client,
+                request_id=request_id,
+                overrides=overrides,
+                parameters=parameters,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                walltime=walltime,
+                set_overrides=set_overrides,
+            )
+        if queue is not None or walltime is not None:
+            raise PolicyError(
+                "invalid_request",
+                "queue/walltime are only available on managed Slurm targets",
             )
         self._require_live_route(name, "target-sbatch")
         manager = self._ensure_jobs()
@@ -3653,6 +5398,8 @@ class Gateway:
             if target is not None and record.target != target:
                 continue
             if not client.may_access(record.target):
+                continue
+            if not self._job_record_visible(client, record):
                 continue
             if record.kind == "shared":
                 visible.append(_public_job(record))
@@ -3738,6 +5485,214 @@ class Gateway:
         return _public_job(updated)
 
     # -- HTTP handlers -----------------------------------------------------
+    @staticmethod
+    def _begin_audit(
+        request: web.Request,
+        client: Client | None,
+        target: str | None,
+        operation: str,
+    ) -> None:
+        request["audit_context"] = {
+            "principal": client.client_id if client is not None else None,
+            "target": target,
+            "operation": operation,
+            "outcome": "unknown",
+        }
+
+    @staticmethod
+    def _audit_success(
+        request: web.Request,
+        *,
+        outcome: str = "success",
+        code: str = "",
+        **extra: Any,
+    ) -> None:
+        if outcome in ("unavailable", "inconclusive", "malformed") or not code:
+            remote_outcome, remote_code = _remote_error_audit(request)
+            if remote_outcome is not None and outcome != "success":
+                outcome = remote_outcome
+                code = remote_code or code
+            elif remote_outcome is not None and outcome == "success":
+                outcome = remote_outcome
+                code = remote_code or code
+        _audit_request(
+            request, outcome=outcome, code=code, http_status=200, **extra
+        )
+
+    @staticmethod
+    def _parse_managed_overrides(
+        body: Mapping[str, Any], *, allow_parameters: bool = True
+    ) -> dict[str, Any]:
+        present = [
+            key for key in ("parameters", "overrides", "set") if key in body
+        ]
+        if len(present) > 1:
+            raise PolicyError(
+                "invalid_request", "conflicting override sources are not permitted"
+            )
+        if not present:
+            return {}
+        key = present[0]
+        value = body.get(key)
+        if key == "parameters":
+            if not allow_parameters:
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            if (
+                not isinstance(value, Mapping)
+                or set(value) != {"set"}
+                or not isinstance(value.get("set"), Mapping)
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            raw = value["set"]
+        else:
+            if not isinstance(value, Mapping):
+                raise PolicyError(
+                    "invalid_request", f"'{key}' must be an object of override values"
+                )
+            raw = value
+        allowed_keys = {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        }
+        for override_key, override_value in raw.items():
+            if not isinstance(override_key, str) or override_key not in allowed_keys:
+                raise PolicyError(
+                    "invalid_request", "unsupported override field"
+                )
+            if isinstance(override_value, Mapping) or isinstance(
+                override_value, (list, tuple)
+            ):
+                raise PolicyError(
+                    "invalid_request", "override values must be scalar"
+                )
+        return dict(raw)
+
+    async def _transport_capability_dict(self, target: TargetConfig) -> dict[str, Any]:
+        fallback = {
+            "available": False,
+            "reason": "operator_action_required",
+            "operations": [],
+            "inspect_kinds": [],
+            "protocol": None,
+            "helper_protocol": 1,
+            "min_helper_protocol": 1,
+            "mux_protocol": None,
+        }
+        try:
+            transport = self._slurm_transport()
+            fn = getattr(transport, "capabilities", None)
+            if not callable(fn):
+                return fallback
+            caps = fn(target)
+            if inspect.isawaitable(caps):
+                caps = await caps
+        except Exception:  # noqa: BLE001 - fail closed capability view
+            return fallback
+        if hasattr(caps, "to_dict"):
+            try:
+                raw = dict(caps.to_dict())
+            except Exception:  # noqa: BLE001
+                return fallback
+        elif isinstance(caps, Mapping):
+            raw = dict(caps)
+        else:
+            raw = {
+                "available": bool(getattr(caps, "available", False)),
+                "reason": getattr(caps, "reason", None),
+                "operations": sorted(
+                    str(op)
+                    for op in (
+                        getattr(caps, "operations", ())
+                        or getattr(caps, "capabilities", ())
+                    )
+                ),
+                "inspect_kinds": sorted(
+                    str(op)
+                    for op in (
+                        getattr(caps, "inspect_kinds", ())
+                        or getattr(caps, "inspect_operations", ())
+                    )
+                ),
+                "protocol": getattr(caps, "protocol", None),
+                "helper_protocol": getattr(caps, "helper_protocol", 1),
+                "min_helper_protocol": getattr(caps, "min_helper_protocol", 1),
+                "mux_protocol": getattr(caps, "mux_protocol", None),
+            }
+        ops = raw.get("operations") or raw.get("capabilities") or ()
+        if isinstance(ops, str):
+            ops = [ops]
+        try:
+            raw["operations"] = sorted(str(op) for op in ops)
+        except TypeError:
+            raw["operations"] = []
+        kinds = raw.get("inspect_kinds") or raw.get("inspect_operations") or ()
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        try:
+            raw["inspect_kinds"] = sorted(str(item) for item in kinds)
+        except TypeError:
+            raw["inspect_kinds"] = []
+        if "available" not in raw:
+            raw["available"] = bool(getattr(caps, "available", False))
+        if "reason" not in raw:
+            raw["reason"] = getattr(caps, "reason", None)
+        return raw
+
+    async def _capabilities_payload(
+        self, client: Client, name: str
+    ) -> dict[str, Any]:
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        snapshot = self._policy_snapshot()
+        try:
+            payload = dict(snapshot.capabilities(client.client_id, name).to_dict())
+        except PolicyError:
+            raise
+        target = self.config.targets[name]
+        helper = await self._transport_capability_dict(target)
+        payload["version"] = 1
+        payload["helper"] = helper
+        payload["helper_available"] = bool(helper.get("available"))
+        payload["helper_operations"] = list(helper.get("operations") or [])
+        payload["helper_protocol_capabilities"] = {
+            "protocol": helper.get("protocol"),
+            "helper_protocol": helper.get("helper_protocol"),
+            "min_helper_protocol": helper.get("min_helper_protocol"),
+            "mux_protocol": helper.get("mux_protocol"),
+            "inspect_kinds": list(helper.get("inspect_kinds") or []),
+            "available": bool(helper.get("available")),
+            "reason": helper.get("reason"),
+        }
+        return payload
+
+    def _ensure_snapshot_current(self, snapshot) -> None:
+        current = self._policy_snapshot()
+        if str(current.revision) != str(snapshot.revision):
+            raise StalePolicy(
+                "policy revision changed during the operation"
+            )
+
+    async def _with_remote_audit(self, request: web.Request, fn):
+        context: dict[str, Any] = {}
+        try:
+            request["remote_audit"] = context
+        except Exception:  # noqa: BLE001
+            pass
+        token = _SLURM_REMOTE_AUDIT.set(context)
+        try:
+            return await fn()
+        finally:
+            _SLURM_REMOTE_AUDIT.reset(token)
+
     def _auth(self, request: web.Request) -> Client:
         try:
             return self.auth.authenticate_bearer(request.headers.get("Authorization"))
@@ -3757,7 +5712,16 @@ class Gateway:
         client.require_target(name)
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
-        return web.json_response(self.public_status(name))
+        status = self.public_status(name, client=client)
+        try:
+            status["slurm_capabilities"] = await self._capabilities_payload(
+                client, name
+            )
+        except PolicyError:
+            raise
+        except Exception:  # noqa: BLE001 - status must keep legacy fields
+            pass
+        return web.json_response(status)
 
     async def _request_json(self, request: web.Request) -> dict:
         """Read and validate the optional JSON object body once.
@@ -3855,6 +5819,21 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        if name in self.config.targets and self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "connect")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(body, {"factor"})
+            factor = body.get("factor")
+            if factor is not None and not isinstance(factor, str):
+                raise PolicyError("invalid_request", "'factor' must be a string")
+            factor = factor or None
+            result = await self.connect_target(
+                name, factor=factor, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
@@ -3868,14 +5847,37 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        managed = name in self.config.targets and self._policy_enabled_target(name)
+        route_only_managed = (
+            managed
+            and name in self.config.targets
+            and self._route_only_slurm_target(self.config.targets[name])
+        )
         if (
             name in self.config.targets
-            and self._is_multijob(self.config.targets[name])
+            and (self._is_multijob(self.config.targets[name]) or route_only_managed)
             and not client.is_admin
         ):
             # A destructive route refresh (and any future shared-job replace)
             # is operator-only.
             raise web.HTTPForbidden(text="forbidden")
+        if managed:
+            self._begin_audit(request, client, name, "refresh")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on refresh; use target-open or "
+                    "target-connect to establish a connection",
+                )
+            _require_allowed_fields(body, set())
+            result = await self.refresh_target(
+                name, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         if "factor" in body:
             raise web.HTTPBadRequest(
@@ -3884,15 +5886,78 @@ class Gateway:
             )
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.refresh_target(name, overrides=overrides)
+            await self.refresh_target(name, overrides=overrides, client=client)
         )
 
     async def h_preview(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
         client.require_target(name)
+        if name in self.config.targets and self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "preview")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(
+                body,
+                {
+                    "set",
+                    "overrides",
+                    "parameters",
+                    "queue",
+                    "walltime",
+                    "root_mode",
+                    "clean_home",
+                    "kind",
+                },
+            )
+            overrides = self._parse_managed_overrides(body)
+            queue = body.get("queue")
+            if queue is not None and not isinstance(queue, str):
+                raise PolicyError("invalid_request", "'queue' must be a string")
+            walltime = body.get("walltime")
+            if walltime is not None and not isinstance(walltime, str):
+                raise PolicyError("invalid_request", "'walltime' must be a string")
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            kind = body.get("kind", "private")
+            if not isinstance(kind, str) or kind not in ("private", "shared"):
+                raise PolicyError(
+                    "invalid_request", "kind must be 'private' or 'shared'"
+                )
+            result = self.preview_target(
+                name,
+                overrides=overrides or None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                client=client,
+                queue=queue,
+                walltime=walltime,
+                kind=kind,
+            )
+            self._audit_success(
+                request,
+                queue=result.get("queue"),
+                plan_digest=result.get("plan_digest"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         overrides = self._body_overrides(body)
+        queue = body.get("queue")
+        walltime = body.get("walltime")
+        kind = body.get("kind", "private")
         return web.json_response(
             self.preview_target(
                 name,
@@ -3900,6 +5965,9 @@ class Gateway:
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
                 client=client,
+                queue=queue,
+                walltime=walltime,
+                kind=kind if isinstance(kind, str) else "private",
             )
         )
 
@@ -3922,6 +5990,21 @@ class Gateway:
         client.require_target(name)
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
+        if self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "open")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(body, {"factor"})
+            factor = body.get("factor")
+            if factor is not None and not isinstance(factor, str):
+                raise PolicyError("invalid_request", "'factor' must be a string")
+            factor = factor or None
+            result = await self.open_target(
+                name, factor=factor, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
@@ -3935,6 +6018,51 @@ class Gateway:
         client.require_target(name)
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
+        if self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "shared")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on target-shared; run "
+                    "target-open first to establish a connection",
+                )
+            _require_allowed_fields(
+                body,
+                {"set", "overrides", "parameters", "root_mode", "clean_home"},
+            )
+            overrides = self._parse_managed_overrides(body)
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            result = await self.target_shared(
+                name,
+                client,
+                overrides=overrides or None,
+                parameters=None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=None,
+            )
+            self._audit_success(
+                request,
+                queue=result.get("job", {}).get("queue") if isinstance(result.get("job"), Mapping) else None,
+                job_id=result.get("job_id"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         if "factor" in body:
             raise web.HTTPBadRequest(
@@ -3942,6 +6070,7 @@ class Gateway:
                 "target-open first to establish a connection"
             )
         overrides = self._body_overrides(body)
+        queue = body.get("queue") if "queue" in body else None
         return web.json_response(
             await self.target_shared(
                 name,
@@ -3950,6 +6079,7 @@ class Gateway:
                 parameters=self._body_parameters(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
+                queue=queue,
             )
         )
 
@@ -3959,6 +6089,76 @@ class Gateway:
         client.require_target(name)
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
+        if self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "sbatch")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on target-sbatch; run "
+                    "target-open first to establish a connection",
+                )
+            _require_allowed_fields(
+                body,
+                {
+                    "set",
+                    "overrides",
+                    "parameters",
+                    "queue",
+                    "walltime",
+                    "root_mode",
+                    "clean_home",
+                    "request_id",
+                },
+            )
+            overrides = self._parse_managed_overrides(body)
+            queue = body.get("queue")
+            if queue is not None and not isinstance(queue, str):
+                raise PolicyError("invalid_request", "'queue' must be a string")
+            walltime = body.get("walltime")
+            if walltime is not None and not isinstance(walltime, str):
+                raise PolicyError("invalid_request", "'walltime' must be a string")
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            request_id = body.get("request_id")
+            if request_id is not None and (
+                not isinstance(request_id, str) or not request_id
+            ):
+                raise PolicyError(
+                    "invalid_request", "'request_id' must be a non-empty string"
+                )
+            result = await self.target_sbatch(
+                name,
+                client,
+                request_id=request_id,
+                parameters=None,
+                overrides=overrides or None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                walltime=walltime,
+            )
+            self._audit_success(
+                request,
+                queue=result.get("queue"),
+                plan_digest=result.get("plan_digest"),
+                job_id=result.get("job_id"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
         if "factor" in body:
             raise web.HTTPBadRequest(
@@ -3974,7 +6174,457 @@ class Gateway:
                 overrides=self._body_overrides(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
+                queue=body.get("queue") if "queue" in body else None,
+                walltime=body.get("walltime") if "walltime" in body else None,
             )
+        )
+
+    # -- managed Slurm HTTP endpoints -------------------------------------
+    @staticmethod
+    def _draft_record_owner(
+        draft_service: SlurmDraftService, draft_id: str, target: str
+    ) -> str:
+        store = getattr(draft_service, "_store", None)
+        record = None
+        if store is not None:
+            try:
+                with store.locked():
+                    record = store.load(draft_id)
+            except Exception:  # noqa: BLE001 - fail closed as not found
+                record = None
+        if not isinstance(record, Mapping):
+            raise PolicyError("not_found", "draft not found")
+        if record.get("source_target") != target:
+            raise PolicyError("not_found", "draft not found")
+        owner = record.get("principal")
+        if not isinstance(owner, str) or not owner.strip():
+            raise PolicyError("not_found", "draft not found")
+        return owner
+
+    @staticmethod
+    def _query_revision(request: web.Request) -> int | None:
+        raw = request.query.get("revision")
+        if raw is None:
+            return None
+        if not raw.isdigit() or int(raw) < 1:
+            raise PolicyError("invalid_request", "invalid draft revision")
+        return int(raw)
+
+    async def h_slurm_capabilities(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._begin_audit(request, client, name, "slurm-capabilities")
+        payload = await self._capabilities_payload(client, name)
+        self._audit_success(
+            request, policy_revision=payload.get("policy_revision")
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_slurm(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._begin_audit(request, client, name, "slurm")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body, {"operation", "queue", "job_id", "partition", "cursor"}
+        )
+        operation = body.get("operation")
+        if not isinstance(operation, str) or not operation:
+            raise PolicyError("invalid_request", "'operation' is required")
+        for key in ("queue", "job_id", "partition", "cursor"):
+            value = body.get(key)
+            if value is not None and not isinstance(value, str):
+                raise PolicyError(
+                    "invalid_request", f"'{key}' must be a string"
+                )
+        inspection, _draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        page = await self._with_remote_audit(
+            request,
+            lambda: inspection.inspect(
+                snapshot,
+                client.client_id,
+                name,
+                operation,
+                queue=body.get("queue"),
+                job_id=body.get("job_id"),
+                partition=body.get("partition"),
+                cursor=body.get("cursor"),
+            ),
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = page.to_dict()
+        if page.unavailable:
+            outcome, code = "unavailable", "unavailable"
+        elif page.stale:
+            outcome, code = "stale", "stale"
+        else:
+            outcome, code = "success", ""
+        self._audit_success(
+            request,
+            outcome=outcome,
+            code=code,
+            policy_revision=page.policy_revision,
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_sbatch_test(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._begin_audit(request, client, name, "sbatch-test")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        validated = validate_sbatch_test_request(body)
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        if validated["mode"] == "draft":
+            result = await self._with_remote_audit(
+                request,
+                lambda: draft.test_draft(
+                    snapshot,
+                    client.client_id,
+                    name,
+                    validated["draft_id"],
+                    validated["revision"],
+                ),
+            )
+        else:
+            result = await self._with_remote_audit(
+                request,
+                lambda: draft.test_queue(
+                    snapshot,
+                    client.client_id,
+                    name,
+                    validated["queue"],
+                    walltime=validated["walltime"],
+                    overrides=validated["overrides"],
+                ),
+            )
+        self._ensure_snapshot_current(snapshot)
+        payload = result.to_dict()
+        code = ""
+        diagnostics = payload.get("diagnostics") or []
+        if diagnostics and isinstance(diagnostics[0], Mapping):
+            code = str(diagnostics[0].get("code", "") or "")
+        if result.status == "passed":
+            outcome = "success"
+        elif result.status == "rejected":
+            outcome = "rejected"
+            code = code or "rejected"
+        elif result.status == "unsupported":
+            outcome = "unavailable"
+            code = code or "unsupported"
+        elif "timeout" in code or "malformed" in code:
+            outcome = "timeout" if "timeout" in code else "malformed"
+            code = code or result.status
+        else:
+            outcome = "inconclusive"
+            code = code or result.status
+        self._audit_success(
+            request,
+            outcome=outcome,
+            code=code,
+            plan_digest=result.plan_digest,
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_draft_create(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body,
+            {
+                "partition",
+                "name",
+                "overrides",
+                "walltime",
+                "association",
+                "previous",
+            },
+        )
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision = await self._with_remote_audit(
+            request,
+            lambda: draft.create(
+                snapshot,
+                client.client_id,
+                name,
+                body.get("partition"),
+                body.get("name"),
+                overrides=body.get("overrides"),
+                walltime=body.get("walltime"),
+                association=body.get("association"),
+                previous=body.get("previous"),
+            ),
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = revision.to_dict()
+        self._audit_success(
+            request,
+            outcome="success" if revision.status == "complete" else "incomplete",
+            code=revision.status,
+            policy_revision=revision.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_get(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        revision = self._query_revision(request)
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj = draft.get(
+            client.client_id, draft_id, revision, snapshot=snapshot
+        )
+        if revision_obj.source_target != name:
+            raise PolicyError("not_found", "draft not found")
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome=(
+                "success" if revision_obj.status == "complete" else revision_obj.status
+            ),
+            code=revision_obj.status,
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_revoke(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, set())
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        current = draft.get(client.client_id, draft_id, snapshot=snapshot)
+        if current.source_target != name:
+            raise PolicyError("not_found", "draft not found")
+        revision_obj = draft.revoke(client.client_id, draft_id)
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome="revoked",
+            code=revision_obj.status,
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_export(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._begin_audit(request, client, name, "drafts")
+        client.require_admin()
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, {"revision"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        owner = self._draft_record_owner(draft, draft_id, name)
+        revision_obj = draft.get(owner, draft_id, revision, snapshot=snapshot)
+        artifacts = draft.render_installer_artifacts(
+            revision_obj,
+            redact=False,
+            principal=owner,
+            snapshot=snapshot,
+        )
+        payload = {
+            "draft_id": revision_obj.draft_id,
+            "revision": revision_obj.revision,
+            "name": revision_obj.name,
+            "source_target": revision_obj.source_target,
+            "partition": revision_obj.partition,
+            **artifacts.to_dict(),
+        }
+        self._audit_success(
+            request,
+            outcome="success",
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def _draft_installer_action(
+        self, request: web.Request, *, apply: bool
+    ) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._begin_audit(
+            request, client, name, "draft-installer-apply" if apply else "draft-installer-preview"
+        )
+        client.require_admin()
+        self._require_known_target(name)
+        body = await _read_closed_json(request)
+        if apply:
+            _require_allowed_fields(
+                body,
+                {
+                    "revision",
+                    "include_entry",
+                    "confirm_digest",
+                    "expected_revision",
+                },
+            )
+        else:
+            _require_allowed_fields(body, {"revision", "include_entry"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        include_entry = body.get("include_entry")
+        if include_entry is not None and not isinstance(include_entry, str):
+            raise PolicyError(
+                "invalid_request", "'include_entry' must be a string"
+            )
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        owner = self._draft_record_owner(draft, draft_id, name)
+        revision_obj = draft.get(owner, draft_id, revision, snapshot=snapshot)
+        artifacts = draft.render_installer_artifacts(
+            revision_obj,
+            redact=False,
+            principal=owner,
+            snapshot=snapshot,
+        )
+        if not self.config.config_path:
+            raise PolicyError(
+                "config_not_found", "no config path is recorded"
+            )
+        try:
+            if apply:
+                expected_revision = body.get("expected_revision")
+                if expected_revision is None:
+                    expected_revision = str(snapshot.revision)
+                if not isinstance(expected_revision, str) or not expected_revision:
+                    raise PolicyError(
+                        "invalid_request",
+                        "'expected_revision' must be a non-empty string",
+                    )
+                confirm_digest = body.get("confirm_digest")
+                if confirm_digest is not None and not isinstance(
+                    confirm_digest, str
+                ):
+                    raise PolicyError(
+                        "invalid_request",
+                        "'confirm_digest' must be a string",
+                    )
+                result = installer_apply(
+                    self.config.config_path,
+                    artifacts.toml_fragment,
+                    target_name=revision_obj.name,
+                    include_entry=include_entry,
+                    expected_revision=expected_revision,
+                    confirm_digest=confirm_digest,
+                    redacted=False,
+                )
+            else:
+                result = installer_preview(
+                    self.config.config_path,
+                    artifacts.toml_fragment,
+                    target_name=revision_obj.name,
+                    include_entry=include_entry,
+                    redacted=False,
+                )
+        except InstallerError as exc:
+            raise PolicyError(exc.code, exc.safe_message) from exc
+        payload = result.to_dict()
+        self._audit_success(
+            request,
+            outcome="success",
+            code=str(payload.get("status", "")),
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_installer_preview(
+        self, request: web.Request
+    ) -> web.Response:
+        return await self._draft_installer_action(request, apply=False)
+
+    async def h_draft_installer_apply(
+        self, request: web.Request
+    ) -> web.Response:
+        return await self._draft_installer_action(request, apply=True)
+
+    async def h_diagnose(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        job_id = request.match_info["job_id"]
+        self._begin_audit(request, client, None, "diagnose")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, set())
+        try:
+            record = self._authorized_job(client, job_id)
+        except web.HTTPNotFound:
+            raise
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        inspection, _draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        mapping = await self._with_remote_audit(
+            request, lambda: inspection.diagnose(snapshot, record)
+        )
+        self._ensure_snapshot_current(snapshot)
+        if mapping.get("unavailable"):
+            outcome, code = "unavailable", "unavailable"
+        else:
+            outcome, code = "success", ""
+        self._audit_success(
+            request, outcome=outcome, code=code, job_id=record.job_id
+        )
+        return _bounded_json_response(
+            dict(mapping), correlation_id=request.get("correlation_id")
         )
 
     async def h_list_jobs(self, request: web.Request) -> web.Response:
@@ -4359,21 +7009,47 @@ class Gateway:
         # DENIED / CONSUMED / EXPIRED are all terminal for the requester.
         return web.json_response({"status": pending.status})
 
+    @staticmethod
+    def _body_enroll_grants(body: dict) -> dict[str, object]:
+        return normalize_enrollment_grants(
+            allowed_queues=body.get("allowed_queues"),
+            queue_limits=body.get("queue_limits"),
+            slurm_discovery=body.get("slurm_discovery"),
+            slurm_tests=body.get("slurm_tests"),
+            shared_create=body.get("shared_create"),
+            resource_limits=body.get("resource_limits"),
+        )
+
     async def approve_enrollment(
         self,
         request_id: str,
         *,
         job_limits: dict[str, int] | None = None,
+        allowed_queues: object = None,
+        queue_limits: object = None,
+        slurm_discovery: object = None,
+        slurm_tests: object = None,
+        shared_create: object = None,
+        resource_limits: object = None,
     ) -> PendingEnrollment:
         """Operator action: mint a token, append the client, reload, approve.
 
-        ``job_limits`` is the already-validated operator quota map.  It is
-        written to the client block and recorded on the pending request, so a
-        reload applies it and a later poll can report it.
+        ``job_limits`` is the already-validated operator quota map.  The six
+        Slurm grant maps are validated before anything is persisted and then
+        written to the client block together with the token hash, so a reload
+        applies them atomically and never widens an existing grant.
         """
         path = self.config.config_path
         if not path:
             raise ConfigError("no config path recorded; cannot enroll")
+        grants = normalize_enrollment_grants(
+            allowed_queues=allowed_queues,
+            queue_limits=queue_limits,
+            slurm_discovery=slurm_discovery,
+            slurm_tests=slurm_tests,
+            shared_create=shared_create,
+            resource_limits=resource_limits,
+        )
         pending = self.enrollments.get_by_id(request_id)
         if pending.status != PENDING:
             raise EnrollmentError(f"request is {pending.status}, not pending")
@@ -4398,13 +7074,16 @@ class Gateway:
                 pending.targets,
                 pending.label,
                 job_limits=job_limits,
+                **grants,
             )
         except Exception:
             self._rollback_token(token_path, pending.client_id)
             raise
 
         await self.reload()
-        self.enrollments.approve(request_id, job_limits=job_limits)
+        self.enrollments.approve(
+            request_id, job_limits=job_limits, **grants
+        )
         pending.token = token
         log.info(
             "approved enrollment %s: client %r -> targets %s",
@@ -4445,6 +7124,7 @@ class Gateway:
                 "status": r.status,
                 "created_at": r.created_at,
                 "expires_at": r.expires_at,
+                **r.client_grant_kwargs(),
             }
             for r in self.enrollments.list_pending()
         ]
@@ -4456,8 +7136,14 @@ class Gateway:
         body = await self._request_json(request)
         job_limits = self._body_job_limits(body)
         try:
+            grants = self._body_enroll_grants(body)
+        except EnrollmentError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        try:
             pending = await self.approve_enrollment(
-                request.match_info["request"], job_limits=job_limits
+                request.match_info["request"],
+                job_limits=job_limits,
+                **grants,
             )
         except EnrollmentError as exc:
             # An unknown or expired id, and a request already consumed, all
@@ -4471,6 +7157,7 @@ class Gateway:
                 "targets": list(pending.targets),
                 "job_limits": dict(pending.job_limits),
                 "status": pending.status,
+                **pending.client_grant_kwargs(),
             }
         )
 
@@ -4793,9 +7480,38 @@ class Gateway:
         router.add_post("/v1/targets/{target}/refresh", self.h_refresh)
         router.add_post("/v1/targets/{target}/preview", self.h_preview)
         router.add_post("/v1/targets/{target}/stop", self.h_stop)
+        router.add_get(
+            "/v1/targets/{target}/slurm-capabilities",
+            self.h_slurm_capabilities,
+        )
+        router.add_post("/v1/targets/{target}/slurm", self.h_slurm)
+        router.add_post(
+            "/v1/targets/{target}/sbatch-test", self.h_sbatch_test
+        )
+        router.add_post("/v1/targets/{target}/drafts", self.h_draft_create)
+        router.add_get(
+            "/v1/targets/{target}/drafts/{draft_id}", self.h_draft_get
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/revoke",
+            self.h_draft_revoke,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/export",
+            self.h_draft_export,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/installer-preview",
+            self.h_draft_installer_preview,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/installer-apply",
+            self.h_draft_installer_apply,
+        )
         router.add_get("/v1/jobs", self.h_list_jobs)
         router.add_get("/v1/jobs/{job_id}", self.h_get_job)
         router.add_post("/v1/jobs/{job_id}/cancel", self.h_cancel_job)
+        router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)
         router.add_get("/v1/sessions", self.h_session_list)
@@ -5144,59 +7860,185 @@ def _decode(value) -> str:
     return str(value)
 
 
+def _http_code_for(exc: web.HTTPException) -> str:
+    status = int(exc.status or 500)
+    if status == 400:
+        return "invalid_request"
+    if status == 401:
+        return "unauthorized"
+    if status == 403:
+        return "operation_denied"
+    if status == 404:
+        return "not_found"
+    if status == 409:
+        return "conflict"
+    if status == 413:
+        return "request_too_large"
+    if status == 429:
+        return "rate_limited"
+    if status == 503:
+        return "unavailable"
+    if status == 502:
+        return "transport_error"
+    return "error"
+
+
 @web.middleware
 async def _error_middleware(request: web.Request, handler):
+    correlation_id = _correlation_for(request)
     try:
-        return await handler(request)
-    except web.HTTPException:
-        raise
+        request["correlation_id"] = correlation_id
+        request["_audited"] = False
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        pass
+    _seed_audit_context(request)
+
+    def _audit_error(code: str, status: int, outcome: str | None = None) -> None:
+        if _request_get(request, "_audited"):
+            return
+        resolved_outcome = outcome or _outcome_for_code(code, status)
+        resolved_code = code
+        if code not in ("rate_limited", "request_too_large"):
+            remote_outcome, remote_code = _remote_error_audit(request)
+            if remote_outcome is not None:
+                resolved_outcome = remote_outcome
+                resolved_code = remote_code or code
+        _audit_request(
+            request,
+            outcome=resolved_outcome,
+            code=resolved_code,
+            http_status=status,
+        )
+
+    def _with_header(exc: web.HTTPException) -> web.HTTPException:
+        try:
+            exc.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        except Exception:  # noqa: BLE001 - header is best-effort
+            pass
+        return exc
+
+    try:
+        response = await handler(request)
+        if isinstance(response, web.StreamResponse):
+            response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        if not _request_get(request, "_audited") and isinstance(
+            _request_get(request, "audit_context"), dict
+        ):
+            _audit_request(
+                request,
+                outcome="success",
+                code="",
+                http_status=getattr(response, "status", 200),
+            )
+        return response
+    except PolicyError as exc:
+        status = _policy_status(exc.code)
+        response = _structured_error(
+            code=exc.code,
+            message=exc.safe_message,
+            status=status,
+            correlation_id=correlation_id,
+            retry_after=exc.retry_after,
+        )
+        _audit_error(exc.code, status)
+        return response
+    except jobcore.AdmissionDenied as exc:
+        code = exc.code or "admission_denied"
+        status = _policy_status(code)
+        message = getattr(exc, "safe_message", None) or str(exc)
+        response = _structured_error(
+            code=code,
+            message=message,
+            status=status,
+            correlation_id=correlation_id,
+            retry_after=exc.retry_after,
+        )
+        _audit_error(code, status)
+        return response
+    except web.HTTPException as exc:
+        if not _request_get(request, "_audited"):
+            _audit_error(_http_code_for(exc), int(exc.status or 500))
+        raise _with_header(exc)
     except AuthError as exc:
-        raise web.HTTPUnauthorized(text=str(exc)) from exc
+        _audit_error("unauthorized", 401)
+        raise _with_header(web.HTTPUnauthorized(text=str(exc))) from exc
     except ForbiddenTarget:
         # Do not leak whether an unauthorized target exists.
-        raise web.HTTPForbidden(text="forbidden") from None
+        _audit_error("operation_denied", 403)
+        raise _with_header(web.HTTPForbidden(text="forbidden")) from None
     except InteractiveAuthRequired as exc:
-        raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        _audit_error("unavailable", 503)
+        raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
     except (HostKeyError, SSHError, TunnelError) as exc:
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except MuxError as exc:
         # The helper rejected OPEN (for example a relay that does not answer).
         # Surface its text as an upstream failure instead of a generic 500.
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except asyncssh.Error as exc:
         # Defense in depth: an SSH failure that escapes a handler-specific
         # mapping must be an upstream failure (502), never a raw 500.
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except SessionNotFound:
-        raise web.HTTPNotFound(text="unknown session") from None
+        _audit_error("not_found", 404)
+        raise _with_header(web.HTTPNotFound(text="unknown session")) from None
     except SessionLimitError as exc:
-        raise web.HTTPTooManyRequests(text=str(exc)) from exc
+        _audit_error("rate_limited", 429)
+        raise _with_header(web.HTTPTooManyRequests(text=str(exc))) from exc
     except SessionForbidden:
-        raise web.HTTPForbidden(text="forbidden") from None
+        _audit_error("operation_denied", 403)
+        raise _with_header(web.HTTPForbidden(text="forbidden")) from None
     except SessionError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
     except JobAccessError:
         # One public answer for an unknown or foreign job id on any job-scoped
         # file/exec path; never distinguish the two.
-        raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
+        _audit_error("not_found", 404)
+        raise _with_header(
+            web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE)
+        ) from None
     except JobNotReady as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        _audit_error("conflict", 409)
+        raise _with_header(web.HTTPConflict(text=str(exc))) from exc
     except jobcore.QuotaExceeded as exc:
-        raise web.HTTPTooManyRequests(text=str(exc)) from exc
+        _audit_error("quota_exceeded", 429)
+        raise _with_header(web.HTTPTooManyRequests(text=str(exc))) from exc
     except (jobcore.JobNotFound, jobcore.InvalidJobId):
         # Foreign and unknown ids already collapse to the same 404 in the
         # handler; this is the defence-in-depth mapping.
-        raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
+        _audit_error("not_found", 404)
+        raise _with_header(web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)) from None
     except jobcore.RequestIdConflict as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        _audit_error("request_id_conflict", 409)
+        raise _with_header(web.HTTPConflict(text=str(exc))) from exc
     except jobcore.SubmissionRejected as exc:
-        raise web.HTTPBadGateway(text=str(exc)) from exc
-    except jobcore.SubmissionUncertain as exc:
-        raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        _audit_error("submission_rejected", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
+    except (jobcore.SubmissionUncertain, StalePolicy) as exc:
+        status = 409 if isinstance(exc, StalePolicy) else 503
+        code = exc.code if isinstance(exc, PolicyError) else "submission_uncertain"
+        if isinstance(exc, PolicyError):
+            response = _structured_error(
+                code=code,
+                message=exc.safe_message,
+                status=status,
+                correlation_id=correlation_id,
+                retry_after=exc.retry_after,
+            )
+            _audit_error(code, status)
+            return response
+        _audit_error(code, 503)
+        raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
     except jobcore.JobError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
     except ConfigError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -5364,6 +8206,7 @@ def build_production_gateway(
     stage_runner: Callable[..., Any] | None = None,
     stage_deploy_dir: str | None = None,
     stage_connection: Any = None,
+    slurm_transport: Any = None,
 ) -> Gateway:
     """Construct the gateway with its real job/provisioning wiring.
 
@@ -5377,6 +8220,7 @@ def build_production_gateway(
         config,
         transport_override=transport_override,
         state_root=state_root,
+        slurm_transport=slurm_transport,
     )
 
     def factory(target: TargetConfig) -> BundleStageProvisioner:

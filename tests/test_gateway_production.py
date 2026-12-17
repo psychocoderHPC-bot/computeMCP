@@ -827,3 +827,278 @@ async def test_error_middleware_surfaces_mux_open_error():
 
     assert "127.0.0.1" in excinfo.value.text
     assert "40123" in excinfo.value.text
+
+
+# ---------------------------------------------------------------------------
+# L2: rate limits, reload atomicity, restart replay (managed Slurm gateway)
+# ---------------------------------------------------------------------------
+import copy  # noqa: E402
+import json  # noqa: E402
+
+from test_gateway_multijob import (  # noqa: E402
+    auth,
+    make_client,
+    managed_raw,
+    open_managed_gateway,
+)
+
+
+def _toml_scalar(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_scalar(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{json.dumps(str(k))} = {_toml_scalar(v)}"
+            for k, v in value.items()
+        ) + " }"
+    raise TypeError(type(value))
+
+
+def _dump_toml(data: dict) -> str:
+    lines: list[str] = []
+
+    def emit(prefix: str, table: dict) -> None:
+        scalars = {k: v for k, v in table.items() if not isinstance(v, dict)}
+        subtables = {k: v for k, v in table.items() if isinstance(v, dict)}
+        if prefix:
+            lines.append("")
+            lines.append(f"[{prefix}]")
+        for key, value in scalars.items():
+            lines.append(f"{json.dumps(str(key))} = {_toml_scalar(value)}")
+        for key, sub in subtables.items():
+            part = json.dumps(str(key))
+            emit(f"{prefix}.{part}" if prefix else part, sub)
+
+    emit("", data)
+    return "\n".join(lines) + "\n"
+
+
+async def test_q06_managed_rate_limits_persist_restart_window_and_operator_cleanup(
+    tmp_path, monkeypatch, fake_clock, caplog
+):
+    import logging
+
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
+    raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 1
+    raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"]["min-interval-seconds"] = 0
+
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        client = await make_client(env.gw)
+        # A job exists before the client exhausts its inspection budget.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "q06-job"},
+        )
+        assert resp.status == 200, await resp.text()
+        job_id = (await resp.json())["job_id"]
+        assert env.helper.submission_requests == 1
+
+        caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-a"),
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        calls = len(env.helper.requests)
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-a"),
+            json={"operation": "partitions", "queue": "long"},
+        )
+        assert resp.status == 429, await resp.text()
+        body = await resp.json()
+        assert body["code"] == "rate_limited"
+        assert int(resp.headers["Retry-After"]) >= 1
+        assert len(env.helper.requests) == calls  # denied before any RPC
+        assert "rate_limited" in caplog.text
+
+        # Scheduler test bucket is independently rate-limited before RPC.
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-a"),
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["status"] == "passed"
+        test_calls = env.helper.test_only_requests
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-a"),
+            json={"queue": "short"},
+        )
+        assert resp.status == 429, await resp.text()
+        assert (await resp.json())["code"] == "rate_limited"
+        assert int(resp.headers["Retry-After"]) >= 1
+        assert env.helper.test_only_requests == test_calls
+
+        # Operator cleanup remains possible while the client is rate-limited.
+        resp = await client.post(
+            f"/v1/jobs/{job_id}/cancel", headers=auth("tok-admin")
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["state"] == "stopping"
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+    # Service restart on the same durable state preserves the rate window.
+    env2 = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        client2 = await make_client(env2.gw)
+        def inspect_calls():
+            return [
+                req
+                for req in env2.helper.requests
+                if isinstance(req, dict) and req.get("op") == "INSPECT"
+            ]
+
+        before = len(inspect_calls())
+        resp = await client2.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-b"),
+            json={"operation": "partitions", "queue": "short"},
+        )
+        # Pool aggregate bucket is shared across principals.
+        assert resp.status == 429, await resp.text()
+        assert len(inspect_calls()) == before
+        # Window boundary: after 60 s a new inspection is allowed.
+        fake_clock.advance(61)
+        resp = await client2.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-b"),
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(inspect_calls()) == before + 1
+        await client2.close()
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+async def test_p05_gateway_reload_atomic_preserves_and_invalidates(
+    tmp_path, monkeypatch
+):
+    import dataclasses
+
+    from compute_mcp.config import GatewayConfig, load_config
+
+    raw = managed_raw()
+    path = tmp_path / "config.toml"
+    path.write_text(_dump_toml(raw))
+    # Use open_managed_gateway's harness/transport wiring with a file-backed
+    # config so reload() exercises the real loader.
+    env = await open_managed_gateway(tmp_path, raw=raw, open_route=True)
+    try:
+        cfg = load_config(path)
+        env.gw.config = cfg
+        env.gw.policy_snapshot = env.gw._snapshot_for(cfg)
+        env.gw.auth.replace_clients(cfg.clients)
+        client = await make_client(env.gw)
+        headers = auth("tok-a")
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        calls = len(env.helper.requests)
+        revision = env.gw.policy_snapshot.revision
+
+        # Invalid configuration file: reload fails, old config/grants/cache stay.
+        path.write_text("not = [valid toml\n")
+        resp = await client.post(
+            "/v1/reload", headers=auth("tok-admin"), json={}
+        )
+        assert resp.status == 400
+        assert env.gw.policy_snapshot.revision == revision
+        assert "A" in env.gw.config.clients
+        assert env.gw.auth.authenticate_bearer("Bearer tok-a").client_id == "A"
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(env.helper.requests) == calls  # cached result still valid
+
+        # An invalid in-memory apply (empty clients) fails before any swap.
+        bad_clients = dataclasses.replace(cfg, clients={})
+        with pytest.raises(ConfigError):
+            await env.gw.apply_config(bad_clients)
+        assert env.gw.policy_snapshot.revision == revision
+        assert env.gw.auth.authenticate_bearer("Bearer tok-a").client_id == "A"
+
+        # Valid reload removing A's queue grant changes policy revision,
+        # invalidates the old cache and takes effect for the next request.
+        changed = copy.deepcopy(raw)
+        changed["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
+        path.write_text(_dump_toml(changed))
+        resp = await client.post("/v1/reload", headers=auth("tok-admin"), json={})
+        assert resp.status == 200, await resp.text()
+        assert env.gw.policy_snapshot.revision != revision
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status in (403, 404)
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers,
+            json={"operation": "partitions", "queue": "long"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert len(env.helper.requests) == calls + 1
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_q02_gateway_restart_replays_original_without_resubmit(tmp_path):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        client = await make_client(env.gw)
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "restart-req"},
+        )
+        assert resp.status == 200, await resp.text()
+        first = await resp.json()
+        assert env.helper.submission_requests == 1
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+    env2 = await open_managed_gateway(tmp_path)
+    try:
+        client2 = await make_client(env2.gw)
+        resp = await client2.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "restart-req"},
+        )
+        assert resp.status == 200, await resp.text()
+        replay = await resp.json()
+        assert replay["job_id"] == first["job_id"]
+        assert env2.helper.submission_requests == 0
+        assert len(env2.gw.job_store.scan()) == 1
+        await client2.close()
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()

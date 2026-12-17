@@ -369,3 +369,42 @@ async def test_gateway_files_502_when_dialed_with_route_user(
             json.dumps(evidence, indent=2))
         await client.close()
         await gw.stop()
+
+
+async def test_c01_e2e_legacy_http_surface_keeps_fields_and_adds_capabilities():
+    target = _hal_target(9, "SHA256:abcdefghijklmnopqrstuvwxyz0123456789", "/tmp/missing-key")
+    gw = _make_gateway(target)
+    client = await _start_container_client(gw)
+    try:
+        resp = await client.get("/v1/targets/hal", headers=auth("hal-client-token"))
+        assert resp.status == 200, await resp.text()
+        assert resp.headers.get("X-Correlation-ID")
+        body = await resp.json()
+        for key in ("name", "state", "node_info", "agent", "sharing", "environment_of"):
+            assert key in body, key
+        caps = body["slurm_capabilities"]
+        assert caps["target"] == "hal"
+        assert caps["queue_profiles"] == {}
+        assert "preview" in caps["operations"] and "submit" in caps["operations"]
+
+        resp = await client.get(
+            "/v1/targets/hal/slurm-capabilities",
+            headers=auth("hal-client-token"),
+        )
+        assert resp.status == 200, await resp.text()
+        caps_direct = await resp.json()
+        assert caps_direct["target"] == "hal"
+        assert caps_direct["version"] == 1
+        assert "helper" in caps_direct
+        assert caps_direct["policy_revision"].startswith("sha256:")
+
+        resp = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("hal-client-token"),
+        )
+        assert resp.status == 200, await resp.text()
+        preview = await resp.json()
+        for key in ("planned", "sbatch_args", "srun_args", "provision_env", "root_mode"):
+            assert key in preview, key
+    finally:
+        await client.close()
