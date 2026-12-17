@@ -119,6 +119,11 @@ async def _run_control(monkeypatch, argv, response, cfg=None):
                 method, path, json_body=json_body, timeout=timeout
             )
 
+        async def slurm_request(self, method, path, json_body=None, timeout=None):
+            return await self.request(
+                method, path, json_body=json_body, timeout=timeout
+            )
+
     monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
     monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
     monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
@@ -1021,3 +1026,622 @@ def test_normalize_gateway_error_collapses_job_not_found():
     )
     quota = "gateway error 429: private job quota exhausted"
     assert _normalize_gateway_error(quota) == quota
+
+
+# -- new Slurm interface commands (S5a) --------------------------------------
+
+def _subparser_help(command: str) -> str:
+    parser = build_parser()
+    for action in parser._subparsers._group_actions:
+        if command in action.choices:
+            return action.choices[command].format_help()
+    raise AssertionError(command)
+
+
+def test_parser_accepts_slurm_interface_commands():
+    parser = build_parser()
+    base = ["--config", "x.toml"]
+    for argv in (
+        ["slurm-inspect", "rosi", "partitions"],
+        ["slurm-inspect", "rosi", "jobs", "--queue", "short"],
+        ["slurm-inspect", "rosi", "accounting", "--job-id", "job-1"],
+        ["slurm-inspect", "rosi", "discover_partitions", "--partition", "gpu-long"],
+        ["slurm-inspect", "rosi", "own_associations", "--partition", "gpu-long", "--cursor", "c1"],
+        ["target-draft", "rosi", "--partition", "gpu-long", "--name", "rosi-long"],
+        [
+            "target-draft", "rosi", "--partition", "gpu-long", "--name", "rosi-long",
+            "--set", "gpus-per-node=2", "--walltime", "00:10:00",
+            "--account", "proj-a", "--qos", "normal", "--previous", "draft-x",
+        ],
+        ["target-sbatch-test", "rosi", "--draft-id", "draft-" + "a" * 24, "--revision", "1"],
+        [
+            "target-sbatch-test", "rosi", "--queue", "short",
+            "--walltime", "00:10:00", "--set", "gpus-per-node=1",
+        ],
+        ["target-sbatch", "rosi", "--queue", "short", "--walltime", "00:10:00"],
+        ["job-diagnose", "job-1"],
+        ["draft-export", "draft-" + "a" * 24, "--revision", "1"],
+        ["installer-preview", "config.toml", "--fragment", "f.toml", "--target", "t"],
+        [
+            "installer-apply", "config.toml", "--fragment", "f.toml",
+            "--target", "t", "--expected-revision", "rev",
+            "--confirm-digest", "digest",
+        ],
+    ):
+        args = parser.parse_args(base + argv)
+        assert args.command == argv[0]
+    args = parser.parse_args(
+        base + ["target-sbatch", "rosi", "--queue", "short", "--walltime", "00:10:00"]
+    )
+    assert args.queue == "short"
+    assert args.walltime == "00:10:00"
+
+
+def test_parser_slurm_inspect_rejects_unknown_operation():
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--config", "x.toml", "slurm-inspect", "rosi", "bogus"])
+    assert excinfo.value.code == 2
+
+
+def test_parser_help_documents_new_commands_and_flags():
+    for command, needles in (
+        ("slurm-inspect", ("operation", "--queue", "--job-id", "--partition", "--cursor")),
+        ("target-draft", ("--partition", "--name", "--set", "--walltime", "--account", "--qos", "--previous")),
+        ("target-sbatch-test", ("--draft-id", "--revision", "--queue", "--walltime", "--set")),
+        ("target-sbatch", ("--queue", "--walltime", "--dry-run")),
+        ("job-diagnose", ("job_id",)),
+        ("draft-export", ("--revision", "--owner", "--state-dir", "--output-dir")),
+        ("installer-preview", ("--fragment", "--target", "--expected-revision")),
+        ("installer-apply", ("--fragment", "--confirm-digest", "--expected-revision")),
+    ):
+        help_text = _subparser_help(command)
+        for needle in needles:
+            assert needle in help_text, (command, needle)
+
+
+async def _run_control_rc(monkeypatch, argv, response, cfg=None):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class FakeControl:
+        def __init__(self, base, token, timeout):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, method, path, json_body=None, timeout=None):
+            calls.append((method, path, json_body))
+            return response
+
+        async def job_request(self, method, path, json_body=None, timeout=None):
+            return await self.request(method, path, json_body=json_body, timeout=timeout)
+
+        async def slurm_request(self, method, path, json_body=None, timeout=None):
+            return await self.request(method, path, json_body=json_body, timeout=timeout)
+
+    cfg = cfg if cfg is not None else make_config()
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", FakeControl)
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    rc = await control_mod._run(args)
+    return rc, calls
+
+
+async def test_control_slurm_inspect_posts_closed_operation_bodies(monkeypatch, capsys):
+    page = {
+        "operation": "partitions",
+        "observed_at": "2026-12-17T12:00:00Z",
+        "stale": False,
+        "policy_revision": "sha256:rev",
+        "rows": [
+            {
+                "partition": "gpu-long",
+                "queues": ["long"],
+                "partition_state": "up",
+                "total_nodes": 2,
+                "idle_nodes": 1,
+                "mixed_nodes": 0,
+                "allocated_nodes": 1,
+                "unavailable_nodes": 0,
+                "unknown_nodes": 0,
+                "total_cpus": 128,
+                "total_gpus": 8,
+                "total_memory_mib": 128000,
+                "time_limit_minutes": 60,
+                "time_limit_unlimited": False,
+            }
+        ],
+        "next_cursor": None,
+        "unavailable": False,
+        "zero_capacity": False,
+    }
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["slurm-inspect", "rosi", "partitions", "--queue", "long"],
+        page,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/slurm",
+            {"operation": "partitions", "queue": "long"},
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "PARTITION" in out
+    assert "gpu-long" in out
+    assert "unavailable: false" in out
+
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["--json", "slurm-inspect", "rosi", "discover_partitions", "--partition", "gpu-long"],
+        page,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/slurm",
+            {"operation": "discover_partitions", "partition": "gpu-long"},
+        )
+    ]
+    assert json.loads(capsys.readouterr().out)["operation"] == "partitions"
+
+
+async def test_control_slurm_inspect_rejects_mixed_filters_before_gateway(monkeypatch, capsys):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    args = build_parser().parse_args([
+        "--config", "x.toml", "slurm-inspect", "rosi", "partitions",
+        "--partition", "gpu",
+    ])
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload == {
+        "code": "invalid_request",
+        "message": "partition filter is not allowed for this operation",
+    }
+
+
+async def test_control_target_draft_posts_closed_body(monkeypatch, capsys):
+    draft = {
+        "draft_id": "draft-" + "a" * 24,
+        "revision": 1,
+        "status": "complete",
+        "source_target": "rosi",
+        "partition": "gpu-long",
+        "name": "rosi-long",
+        "artifacts": {
+            "toml_fragment": "[targets.rosi-long]\n",
+            "acl_patch": "[clients.alpaka]\n",
+            "report": "report",
+            "digest": "sha256:abc",
+            "redaction_markers": [],
+            "unresolved": [],
+            "installer": None,
+            "queue_profile_fragment": None,
+            "toml_filename": None,
+            "installer_filename": None,
+        },
+    }
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "target-draft", "rosi", "--partition", "gpu-long", "--name", "rosi-long",
+            "--set", "gpus-per-node=2", "--walltime", "00:10:00",
+            "--account", "proj-a", "--qos", "normal", "--previous", "draft-" + "b" * 24,
+        ],
+        draft,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/drafts",
+            {
+                "partition": "gpu-long",
+                "name": "rosi-long",
+                "overrides": {"gpus-per-node": 2},
+                "walltime": "00:10:00",
+                "association": {"account": "proj-a", "qos": "normal"},
+                "previous": "draft-" + "b" * 24,
+            },
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "draft_id:" in out
+    assert "[targets.rosi-long]" in out
+
+
+async def test_control_target_draft_site_default_and_rejects_conflicting_flags(monkeypatch, capsys):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "target-draft", "rosi", "--partition", "gpu-long", "--name", "rosi-long",
+            "--use-site-account", "--qos", "normal",
+        ],
+        {"draft_id": "draft-" + "a" * 24, "revision": 1, "artifacts": {}},
+    )
+    assert calls[0][2]["association"] == {
+        "use-site-account": True,
+        "qos": "normal",
+    }
+
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    args = build_parser().parse_args([
+        "--config", "x.toml", "target-draft", "rosi",
+        "--partition", "gpu-long", "--name", "rosi-long",
+        "--account", "proj-a", "--use-site-account", "--qos", "normal",
+    ])
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    assert json.loads(capsys.readouterr().err)["code"] == "invalid_request"
+
+
+async def test_control_target_sbatch_queue_walltime_body_and_offline_dry_run(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "target-sbatch", "rosi", "--queue", "short",
+            "--walltime", "00:10:00", "--set", "gpus-per-node=1",
+        ],
+        JOB,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/sbatch",
+            {
+                "set": {"gpus-per-node": 1},
+                "queue": "short",
+                "walltime": "00:10:00",
+            },
+        )
+    ]
+    # Legacy payload stays byte-for-byte unchanged when queue/walltime omitted.
+    calls, _ = await _run_control(
+        monkeypatch, ["target-sbatch", "rosi", "--set", "nodes=2"], JOB
+    )
+    assert calls == [
+        ("POST", "/v1/targets/rosi/sbatch", {"set": {"nodes": 2}})
+    ]
+
+    preview = {"target": "rosi", "connected": False, "planned": {"plan": {}}}
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "target-sbatch", "rosi", "--queue", "short",
+            "--walltime", "00:10:00", "--dry-run",
+        ],
+        preview,
+    )
+    # Dry-run only calls the read-only preview endpoint, never /sbatch or /open.
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/preview",
+            {"queue": "short", "walltime": "00:10:00"},
+        )
+    ]
+    assert all(path != "/v1/targets/rosi/sbatch" for _, path, _ in calls)
+
+
+async def test_control_target_sbatch_test_selector_body_and_exit_codes(monkeypatch, capsys):
+    passed = {
+        "status": "passed",
+        "policy_valid": True,
+        "submitted": False,
+        "resources_allocated": False,
+        "authorization_guaranteed": False,
+        "tested_at": "2026-12-17T12:00:00Z",
+        "estimated_start": None,
+        "plan_digest": "sha256:example",
+        "diagnostics": [],
+    }
+    rc, calls = await _run_control_rc(
+        monkeypatch,
+        [
+            "target-sbatch-test", "rosi",
+            "--draft-id", "draft-" + "a" * 24, "--revision", "1",
+        ],
+        passed,
+    )
+    assert rc == 0
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/sbatch-test",
+            {"draft_id": "draft-" + "a" * 24, "revision": 1},
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "status: passed" in out
+
+    rejected = dict(passed, status="rejected", diagnostics=[{"code": "unsupported_gres"}])
+    rc, calls = await _run_control_rc(
+        monkeypatch,
+        [
+            "target-sbatch-test", "rosi", "--queue", "short",
+            "--walltime", "00:10:00", "--set", "gpus-per-node=1",
+        ],
+        rejected,
+    )
+    assert rc == 1
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/sbatch-test",
+            {
+                "queue": "short",
+                "walltime": "00:10:00",
+                "overrides": {"gpus-per-node": 1},
+            },
+        )
+    ]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "rejected"
+    assert payload["submitted"] is False
+
+
+async def test_control_target_sbatch_test_rejects_mixed_payload_before_gateway(monkeypatch, capsys):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+    args = build_parser().parse_args([
+        "--config", "x.toml", "target-sbatch-test", "rosi",
+        "--draft-id", "draft-" + "a" * 24, "--revision", "1",
+        "--queue", "short",
+    ])
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["code"] == "invalid_request"
+    assert "mixed" in payload["message"]
+
+
+async def test_control_job_diagnose_posts_diagnose_and_renders(monkeypatch, capsys):
+    diag = {
+        "job_id": "J7",
+        "state": "PENDING",
+        "reason": "Resources",
+        "estimated_start": None,
+        "observed_at": "2026-12-17T12:01:00Z",
+        "suggestion": "Wait for capacity; do not resubmit automatically.",
+        "unavailable": False,
+        "stale": False,
+    }
+    calls, _ = await _run_control(
+        monkeypatch, ["job-diagnose", "J7"], diag
+    )
+    assert calls == [("POST", "/v1/jobs/J7/diagnose", None)]
+    out = capsys.readouterr().out
+    assert "job_id: J7" in out
+    assert "state: PENDING" in out
+    assert "reason: Resources" in out
+
+
+def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
+    import compute_mcp.control as control_mod
+    from compute_mcp.config import load_config
+    from compute_mcp.slurm_draft import installer_apply, installer_preview
+
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'clients = { admin = { token = "x", targets = ["*"] } }\n'
+        '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
+        'remote_port = 2222\nuser = "agent"\n',
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    fragment_text = (
+        "# draft fragment\n"
+        '[targets.rosi-long]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
+        'remote_port = 2222\nuser = "agent"\n'
+    )
+    fragment = tmp_path / "fragment.toml"
+    fragment.write_text(fragment_text, encoding="utf-8")
+    revision = str(load_config(config).policy_snapshot.revision)
+    before = config.read_bytes()
+
+    rc = control_mod.main([
+        "--config", str(config),
+        "installer-preview", "--fragment", str(fragment),
+        "--target", "rosi-long", "--expected-revision", revision,
+    ])
+    assert rc == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["validated"] is True
+    assert preview["target_name"] == "rosi-long"
+    # Preview is strictly read-only.
+    assert config.read_bytes() == before
+    assert not (tmp_path / "systems").exists()
+
+    digest = preview["fragment_digest"]
+    rc = control_mod.main([
+        "--config", str(config),
+        "installer-apply", "--fragment", str(fragment),
+        "--target", "rosi-long", "--expected-revision", revision,
+        "--confirm-digest", digest,
+    ])
+    assert rc == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["status"] == "installed"
+    assert "rosi-long" in load_config(config).targets
+
+    # InstallerError codes are surfaced as structured JSON on stderr.
+    rc = control_mod.main([
+        "--config", str(tmp_path / "missing-config.toml"),
+        "installer-preview", "--fragment", str(fragment),
+        "--target", "rosi-long",
+    ])
+    assert rc == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"]["code"] in ("config_not_found", "invalid_config")
+
+
+def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
+    import compute_mcp.control as control_mod
+
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'clients = { admin = { token = "x", targets = ["*"] } }\n'
+        '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
+        'remote_port = 2222\nuser = "agent"\n',
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    state = tmp_path / "state"
+    rc = control_mod.main([
+        "--config", str(config), "draft-export", "draft-" + "a" * 24,
+        "--state-dir", str(state),
+    ])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["error"]["code"] == "not_found"
+
+
+async def test_control_approve_forwards_slurm_grant_maps(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "approve", "req",
+            "--job-limit", "rosi=2",
+            "--allowed-queue", "rosi=short",
+            "--allowed-queue", "rosi=long",
+            "--queue-limit", "rosi=short:1",
+            "--slurm-discovery", "rosi=gpu-long",
+            "--slurm-test", "rosi=gpu-long",
+            "--shared-create", "rosi=false",
+            "--resource-limit", "rosi-site:max-active-jobs=2",
+            "--resource-limit", "rosi-site:max-total-memory=512000M",
+        ],
+        {"request_id": "req", "client_id": "alpaka"},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/req/approve",
+            {
+                "job_limits": {"rosi": 2},
+                "allowed_queues": {"rosi": ["short", "long"]},
+                "queue_limits": {"rosi": {"short": 1}},
+                "slurm_discovery": {"rosi": ["gpu-long"]},
+                "slurm_tests": {"rosi": ["gpu-long"]},
+                "shared_create": {"rosi": False},
+                "resource_limits": {
+                    "rosi-site": {
+                        "max-active-jobs": 2,
+                        "max-total-memory": "512000M",
+                    }
+                },
+            },
+        )
+    ]
+
+
+async def test_control_approve_rejects_malformed_grant_flags(monkeypatch):
+    with pytest.raises(SystemExit):
+        await _run_control(
+            monkeypatch,
+            ["approve", "req", "--queue-limit", "rosi=short"],
+            {"request_id": "req", "client_id": "alpaka"},
+        )
+    with pytest.raises(SystemExit):
+        await _run_control(
+            monkeypatch,
+            ["approve", "req", "--shared-create", "rosi=maybe"],
+            {"request_id": "req", "client_id": "alpaka"},
+        )
+    with pytest.raises(SystemExit):
+        await _run_control(
+            monkeypatch,
+            ["approve", "req", "--resource-limit", "pool-only"],
+            {"request_id": "req", "client_id": "alpaka"},
+        )

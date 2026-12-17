@@ -23,6 +23,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -41,6 +42,20 @@ from .config import (
     parse_job_limits,
 )
 from .factor import FactorPromptError, prompt_factor
+from .slurm_cli import (
+    INSPECTION_OPERATIONS,
+    InterfaceError,
+    build_draft_body,
+    build_inspection_body,
+    build_plan_body,
+    build_sbatch_test_body,
+    parse_gateway_error_payload,
+    render_artifacts,
+    render_diagnosis,
+    render_inspection_page,
+    render_test_result,
+)
+from .slurm_policy import PolicyError
 
 log = logging.getLogger("compute_mcp.control")
 
@@ -150,6 +165,97 @@ def _resolve_timeout(
     return DEFAULT_TIMEOUT
 
 
+def _parse_target_value(entry: str, what: str) -> tuple[str, str]:
+    target, sep, value = entry.partition("=")
+    target = target.strip()
+    value = value.strip()
+    if not sep or not target or not value:
+        raise SystemExit(
+            f"malformed {what} {entry!r}: expected TARGET=VALUE"
+        )
+    return target, value
+
+
+def _append_grant_list(
+    bucket: dict, target: str, value: str
+) -> None:
+    bucket.setdefault(target, [])
+    if value not in bucket[target]:
+        bucket[target].append(value)
+
+
+def _parse_approval_grants(args: argparse.Namespace) -> dict | None:
+    grants: dict = {}
+    allowed: dict = {}
+    for entry in getattr(args, "allowed_queues", None) or ():
+        target, value = _parse_target_value(entry, "--allowed-queue")
+        _append_grant_list(allowed, target, value)
+    if allowed:
+        grants["allowed_queues"] = allowed
+    queue_limits: dict = {}
+    for entry in getattr(args, "queue_limits", None) or ():
+        target, rest = _parse_target_value(entry, "--queue-limit")
+        queue, sep, raw = rest.rpartition(":")
+        queue = queue.strip()
+        if not sep or not queue:
+            raise SystemExit(
+                f"malformed --queue-limit {entry!r}: expected TARGET=QUEUE=N"
+            )
+        try:
+            limit = int(raw.strip())
+        except ValueError:
+            raise SystemExit(
+                f"malformed --queue-limit {entry!r}: limit must be an integer"
+            ) from None
+        if limit < 0:
+            raise SystemExit(
+                f"malformed --queue-limit {entry!r}: limit must be non-negative"
+            )
+        queue_limits.setdefault(target, {})[queue] = limit
+    if queue_limits:
+        grants["queue_limits"] = queue_limits
+    for body_key, args_attr, flag in (
+        ("slurm_discovery", "slurm_discovery", "--slurm-discovery"),
+        ("slurm_tests", "slurm_tests", "--slurm-test"),
+    ):
+        bucket: dict = {}
+        for entry in getattr(args, args_attr, None) or ():
+            target, value = _parse_target_value(entry, flag)
+            _append_grant_list(bucket, target, value)
+        if bucket:
+            grants[body_key] = bucket
+    shared: dict = {}
+    for entry in getattr(args, "shared_create", None) or ():
+        target, value = _parse_target_value(entry, "--shared-create")
+        lowered = value.lower()
+        if lowered not in ("true", "false"):
+            raise SystemExit(
+                f"malformed --shared-create {entry!r}: expected TARGET=true|false"
+            )
+        shared[target] = lowered == "true"
+    if shared:
+        grants["shared_create"] = shared
+    resource_limits: dict = {}
+    for entry in getattr(args, "resource_limits", None) or ():
+        pool, sep, rest = entry.partition(":")
+        key, sep2, raw = rest.partition("=")
+        pool = pool.strip()
+        key = key.strip()
+        raw = raw.strip()
+        if not sep or not sep2 or not pool or not key or not raw:
+            raise SystemExit(
+                f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
+            )
+        if raw.isdigit():
+            value: object = int(raw)
+        else:
+            value = raw
+        resource_limits.setdefault(pool, {})[key] = value
+    if resource_limits:
+        grants["resource_limits"] = resource_limits
+    return grants or None
+
+
 def _parse_overrides(entries: list[str] | None) -> dict | None:
     """Parse repeated ``--set key=value`` entries into an override dict.
 
@@ -214,6 +320,37 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TARGET=N",
         help="per-target private-job limit for the approved client "
         "(repeatable), e.g. --job-limit frontier=2 --job-limit juwels=0",
+    )
+    p.add_argument(
+        "--allowed-queue", dest="allowed_queues", action="append", default=None,
+        metavar="TARGET=QUEUE",
+        help="allow a configured queue alias for the approved client (repeatable)",
+    )
+    p.add_argument(
+        "--queue-limit", dest="queue_limits", action="append", default=None,
+        metavar="TARGET=QUEUE=N",
+        help="per-target/per-queue job limit for the approved client (repeatable)",
+    )
+    p.add_argument(
+        "--slurm-discovery", dest="slurm_discovery", action="append", default=None,
+        metavar="TARGET=PARTITION",
+        help="discovery grant for a physical partition (repeatable)",
+    )
+    p.add_argument(
+        "--slurm-test", dest="slurm_tests", action="append", default=None,
+        metavar="TARGET=PARTITION",
+        help="scheduler TEST_ONLY grant for a physical partition (repeatable)",
+    )
+    p.add_argument(
+        "--shared-create", dest="shared_create", action="append", default=None,
+        metavar="TARGET=BOOL",
+        help="explicit shared-job creation grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--resource-limit", dest="resource_limits", action="append", default=None,
+        metavar="POOL:KEY=VALUE",
+        help="client resource-pool limit (repeatable), e.g. "
+        "--resource-limit rosi-site:max-active-jobs=2",
     )
     p = sub.add_parser("deny", help="deny an enrollment request (admin)")
     p.add_argument("request_id")
@@ -317,6 +454,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
     )
     p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="managed queue alias (policy-enabled/profiled targets)",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="requested managed walltime",
+    )
+    p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
         help="root filesystem mode for the private job",
     )
@@ -330,7 +475,110 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--dry-run", action="store_true",
-        help="preview the allocation without submitting (no job is created)",
+        help="preview the allocation without submitting (no job is created; "
+        "strictly offline: only the gateway /preview endpoint is called)",
+    )
+    p.add_argument("--timeout", dest="action_timeout", type=float,
+                   default=argparse.SUPPRESS, metavar="SECONDS",
+                   help="override the request timeout")
+
+    p = sub.add_parser(
+        "slurm-inspect",
+        help="inspect managed Slurm views through the gateway",
+    )
+    p.add_argument("target")
+    p.add_argument(
+        "operation",
+        choices=INSPECTION_OPERATIONS,
+        help="closed inspection operation",
+    )
+    p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="configured queue alias for partitions/jobs views",
+    )
+    p.add_argument(
+        "--job-id", default=None, metavar="JOB_ID",
+        help="owned computeMCP job id for accounting/diagnose",
+    )
+    p.add_argument(
+        "--partition", default=None, metavar="PARTITION",
+        help="physical partition for discovery/own_associations",
+    )
+    p.add_argument(
+        "--cursor", default=None, metavar="CURSOR",
+        help="opaque pagination cursor from a previous page",
+    )
+
+    p = sub.add_parser(
+        "target-draft",
+        help="generate an offline draft target for a physical partition",
+    )
+    p.add_argument("source_target")
+    p.add_argument(
+        "--partition", required=True, metavar="PARTITION",
+        help="observed physical Slurm partition",
+    )
+    p.add_argument(
+        "--name", required=True, metavar="NAME",
+        help="validated destination target name",
+    )
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="typed resource override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="requested draft walltime",
+    )
+    p.add_argument(
+        "--account", default=None, metavar="ACCOUNT",
+        help="explicit approved billing account (with --qos or --use-site-qos)",
+    )
+    p.add_argument(
+        "--qos", default=None, metavar="QOS",
+        help="explicit approved QoS (with --account or --use-site-account)",
+    )
+    p.add_argument(
+        "--use-site-account", action="store_true",
+        help="explicitly request the site-default account (mutually exclusive "
+        "with --account)",
+    )
+    p.add_argument(
+        "--use-site-qos", action="store_true",
+        help="explicitly request the site-default QoS (mutually exclusive "
+        "with --qos)",
+    )
+    p.add_argument(
+        "--previous", default=None, metavar="DRAFT_ID",
+        help="previous draft id for a new immutable revision",
+    )
+
+    p = sub.add_parser(
+        "target-sbatch-test",
+        help="run a dedicated scheduler TEST_ONLY validation (never submits)",
+    )
+    p.add_argument("target")
+    p.add_argument(
+        "--draft-id", default=None, metavar="DRAFT_ID",
+        help="draft selector: immutable draft id (requires --revision)",
+    )
+    p.add_argument(
+        "--revision", type=int, default=None, metavar="REV",
+        help="draft selector: positive draft revision",
+    )
+    p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="configured queue selector (mutually exclusive with draft flags)",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="queue selector: requested walltime",
+    )
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="queue selector: typed resource override (repeatable)",
     )
     p.add_argument("--timeout", dest="action_timeout", type=float,
                    default=argparse.SUPPRESS, metavar="SECONDS",
@@ -352,6 +600,64 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("job-stop", help="cancel a job")
     p.add_argument("job_id")
+
+    p = sub.add_parser(
+        "job-diagnose",
+        help="diagnose an owned managed job from projected scheduler state",
+    )
+    p.add_argument("job_id")
+
+    p = sub.add_parser(
+        "draft-export",
+        help="operator-only local export of full (unredacted) draft artifacts",
+    )
+    p.add_argument("draft_id")
+    p.add_argument(
+        "--revision", type=int, default=None, metavar="REV",
+        help="draft revision (default: latest)",
+    )
+    p.add_argument(
+        "--owner", default=None, metavar="PRINCIPAL",
+        help="draft owner principal (default: --client)",
+    )
+    p.add_argument(
+        "--state-dir", default=None, metavar="DIR",
+        help="gateway state root holding the draft store (default: "
+        "COMPUTEMCP_STATE_DIR or <config-dir>/state)",
+    )
+    p.add_argument(
+        "--output-dir", default=None, metavar="DIR",
+        help="write the artifact files with restrictive permissions here",
+    )
+
+    for local_name, local_help in (
+        ("installer-preview", "preview a draft target fragment install (read-only)"),
+        ("installer-apply", "explicitly apply a reviewed draft target fragment"),
+    ):
+        p = sub.add_parser(local_name, help=local_help)
+        p.add_argument(
+            "config_file", nargs="?", default=None, metavar="CONFIG",
+            help="gateway config.toml (default: global --config)",
+        )
+        p.add_argument("--fragment", required=True, metavar="FILE",
+                       help="candidate TOML fragment file")
+        p.add_argument("--target", required=True, metavar="NAME",
+                       help="target name declared by the fragment")
+        p.add_argument("--include-entry", default=None, metavar="PATH",
+                       help="include entry path (default: systems/<target>.toml)")
+        p.add_argument("--expected-revision", required=(local_name == "installer-apply"),
+                       default=None, metavar="REV",
+                       help="expected root config policy revision")
+        p.add_argument("--expected-digest", default=None, metavar="DIGEST",
+                       help="expected fragment digest")
+        if local_name == "installer-apply":
+            p.add_argument("--confirm-digest", required=True, metavar="DIGEST",
+                           help="exact fragment digest confirmation")
+        p.add_argument(
+            "--redacted", action="store_true",
+            help="redact the preview/apply diff output (unresolved or "
+            "redacted placeholders in the fragment are always rejected)",
+        )
 
     for name, help_ in (
         ("client-connect", "connect every target a client may access"),
@@ -422,6 +728,51 @@ class Control:
         except SystemExit as exc:
             raise SystemExit(_normalize_gateway_error(str(exc))) from None
 
+    async def slurm_request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Issue a new-route Slurm request with a stable structured error.
+
+        New routes return bounded structured error bodies (code/message/
+        retry_after).  Legacy ``request``/``job_request`` behavior and error
+        text stay unchanged.
+        """
+        assert self._session is not None
+        effective_timeout = self.timeout if timeout is None else timeout
+        async with self._session.request(
+            method, f"{self.base}{path}",
+            json=json_body,
+            timeout=aiohttp.ClientTimeout(total=effective_timeout),
+        ) as response:
+            text = await response.text()
+            if response.status >= 400:
+                payload = parse_gateway_error_payload(response.status, text)
+                print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+                raise SystemExit(1)
+            return json.loads(text) if text else {}
+
+
+async def _structured_request(
+    control,
+    method: str,
+    path: str,
+    json_body: dict | None = None,
+    timeout: float | None = None,
+) -> dict:
+    """Route through Control.slurm_request when available, else request."""
+    fn = getattr(control, "slurm_request", None)
+    if callable(fn):
+        return await fn(
+            method, path, json_body=json_body, timeout=timeout
+        )
+    return await control.request(
+        method, path, json_body=json_body, timeout=timeout
+    )
+
 
 async def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config, token_file=args.token_file)
@@ -440,6 +791,7 @@ async def _run(args: argparse.Namespace) -> int:
         )
     except FactorPromptError as exc:
         raise SystemExit(str(exc)) from None
+    rc = 0
     async with Control(base, token, default_timeout) as control:
         cmd = args.command
         if cmd == "targets":
@@ -468,10 +820,15 @@ async def _run(args: argparse.Namespace) -> int:
                 limits = parse_job_limits(args.job_limit)
             except ConfigError as exc:
                 raise SystemExit(str(exc)) from None
-            payload = {"job_limits": limits} if limits else None
+            grants = _parse_approval_grants(args)
+            payload: dict = {}
+            if limits:
+                payload["job_limits"] = limits
+            if grants:
+                payload.update(grants)
             body = await control.request(
                 "POST", f"/v1/enroll-requests/{args.request_id}/approve",
-                json_body=payload,
+                json_body=payload or None,
             )
             _emit(
                 args,
@@ -539,14 +896,25 @@ async def _run(args: argparse.Namespace) -> int:
                 _emit_route(args, body)
         elif cmd == "target-shared":
             overrides = _parse_overrides(args.overrides)
+            try:
+                if args.dry_run:
+                    shared_preview = _preview_body(
+                        overrides, args.root_mode, args.clean_home
+                    )
+                    shared_submit = None
+                else:
+                    shared_preview = None
+                    shared_submit = _submit_body(
+                        None, overrides, args.root_mode, args.clean_home, None
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             if args.dry_run:
                 # Same preview contract as target-sbatch; no route dial and no
                 # shared-job start or reuse happens on a dry-run.
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/preview",
-                    json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
-                    ),
+                    json_body=shared_preview,
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
                 _emit_preview(args, body)
@@ -555,33 +923,115 @@ async def _run(args: argparse.Namespace) -> int:
                 # target-sbatch; only the submit idempotency id stays private.
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/shared",
-                    json_body=_submit_body(
-                        None, overrides, args.root_mode, args.clean_home, None
-                    ),
+                    json_body=shared_submit,
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
             overrides = _parse_overrides(args.overrides)
+            try:
+                if args.dry_run:
+                    payload = _preview_body(
+                        overrides, args.root_mode, args.clean_home,
+                        queue=args.queue, walltime=args.walltime,
+                    )
+                else:
+                    payload = _submit_body(
+                        None, overrides, args.root_mode, args.clean_home,
+                        args.request_id, queue=args.queue,
+                        walltime=args.walltime,
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             if args.dry_run:
+                # Strictly offline: only the read-only preview endpoint is
+                # called; no route open, scheduler RPC or config mutation.
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/preview",
-                    json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
-                    ),
+                    json_body=payload,
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
                 _emit_preview(args, body)
             else:
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/sbatch",
-                    json_body=_submit_body(
-                        None, overrides, args.root_mode, args.clean_home,
-                        args.request_id,
-                    ),
-                    timeout=_resolve_timeout(args, config, [args.target]),
-                )
+                # Preserve the exact legacy error/output contract for calls
+                # that do not use the new managed queue/walltime selectors.
+                if args.queue is not None or args.walltime is not None:
+                    body = await _structured_request(control,
+                        "POST", f"/v1/targets/{args.target}/sbatch",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [args.target]),
+                    )
+                else:
+                    body = await control.request(
+                        "POST", f"/v1/targets/{args.target}/sbatch",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [args.target]),
+                    )
                 _emit_job(args, body)
+        elif cmd == "slurm-inspect":
+            try:
+                payload = build_inspection_body(
+                    args.operation,
+                    queue=args.queue,
+                    job_id=args.job_id,
+                    partition=args.partition,
+                    cursor=args.cursor,
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{urllib.parse.quote(args.target)}/slurm",
+                json_body=payload,
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_inspection_page(args.operation, body))
+        elif cmd == "target-draft":
+            try:
+                association = _association_from_args(args)
+                payload = build_draft_body(
+                    args.partition,
+                    args.name,
+                    overrides=_parse_overrides(args.overrides),
+                    walltime=args.walltime,
+                    association=association,
+                    previous=args.previous,
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{urllib.parse.quote(args.source_target)}/drafts",
+                json_body=payload,
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_artifacts(body))
+        elif cmd == "target-sbatch-test":
+            try:
+                payload = build_sbatch_test_body(
+                    draft_id=args.draft_id,
+                    revision=args.revision,
+                    queue=args.queue,
+                    walltime=args.walltime,
+                    overrides=_parse_overrides(args.overrides),
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            except PolicyError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{urllib.parse.quote(args.target)}/sbatch-test",
+                json_body=payload,
+                timeout=_resolve_timeout(args, config, [args.target]),
+            )
+            _emit_test_result(args, body)
+            # CLI exits zero only for a passed scheduler test.
+            rc = 0 if body.get("status") == "passed" else 1
         elif cmd == "job-list":
             path = "/v1/jobs"
             if args.target:
@@ -610,11 +1060,20 @@ async def _run(args: argparse.Namespace) -> int:
                 f"/v1/jobs/{urllib.parse.quote(args.job_id)}/cancel",
             )
             _emit_job(args, body)
+        elif cmd == "job-diagnose":
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/diagnose",
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_diagnosis(body))
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:
             raise SystemExit(f"unknown command: {cmd}")
-    return 0
+    return rc
 
 
 async def _client_action(
@@ -674,43 +1133,92 @@ def _submit_body(
     root_mode: str | None,
     clean_home: str | None,
     request_id: str | None,
+    *,
+    queue: str | None = None,
+    walltime: str | None = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
     Shared and private submits carry the same allocation-selecting fields; only
     the private sbatch passes a submit idempotency ``request_id``.
     """
-    body: dict = {}
+    body = build_plan_body(
+        overrides=overrides,
+        root_mode=root_mode,
+        clean_home=clean_home,
+        queue=queue,
+        walltime=walltime,
+        request_id=request_id,
+    )
+    result = dict(body) if body else {}
     if factor is not None:
-        body["factor"] = factor
-    if overrides is not None:
-        body["set"] = overrides
-    if root_mode is not None:
-        body["root_mode"] = root_mode
-    if clean_home is not None:
-        body["clean_home"] = clean_home
-    if request_id is not None:
-        body["request_id"] = request_id
-    return body or None
+        result["factor"] = factor
+    return result or None
 
 
 def _preview_body(
     overrides: dict | None,
     root_mode: str | None,
     clean_home: str | None,
+    *,
+    queue: str | None = None,
+    walltime: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
     The preview mirrors the allocation-selecting submit fields: repeatable
-    overrides plus the requested private root mode and clean home.  A 2FA
-    factor and a submit idempotency id are never part of a preview.
+    overrides plus the requested private root mode and clean home, and the
+    optional managed queue/walltime selectors.  A 2FA factor and a submit
+    idempotency id are never part of a preview.
     """
-    body = _target_body(None, overrides) or {}
-    if root_mode is not None:
-        body["root_mode"] = root_mode
-    if clean_home is not None:
-        body["clean_home"] = clean_home
-    return body or None
+    return build_plan_body(
+        overrides=overrides,
+        root_mode=root_mode,
+        clean_home=clean_home,
+        queue=queue,
+        walltime=walltime,
+    )
+
+
+def _fail_structured(payload: dict, *, code: int = 1):
+    """Print a stable JSON error and exit nonzero."""
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _association_from_args(args: argparse.Namespace) -> dict | None:
+    raw: dict = {}
+    use_site_account = bool(getattr(args, "use_site_account", False))
+    use_site_qos = bool(getattr(args, "use_site_qos", False))
+    account = getattr(args, "account", None)
+    qos = getattr(args, "qos", None)
+    if use_site_account and account is not None:
+        raise InterfaceError(
+            "invalid_request",
+            "association sets both 'account' and 'use-site-account'",
+        )
+    if use_site_qos and qos is not None:
+        raise InterfaceError(
+            "invalid_request",
+            "association sets both 'qos' and 'use-site-qos'",
+        )
+    if use_site_account:
+        raw["use-site-account"] = True
+    elif account is not None:
+        raw["account"] = account
+    if use_site_qos:
+        raw["use-site-qos"] = True
+    elif qos is not None:
+        raw["qos"] = qos
+    return raw or None
+
+
+def _emit_test_result(args, body: dict) -> None:
+    """Emit a scheduler test result; failures are structured JSON."""
+    if getattr(args, "json", False) or body.get("status") != "passed":
+        print(json.dumps(body, indent=2, sort_keys=True))
+    else:
+        print(render_test_result(body))
 
 
 def _emit_target(args, body: dict) -> None:
@@ -988,8 +1496,225 @@ def _emit_sessions(args, body: dict) -> None:
         )
 
 
+def _artifact_filename(name: str | None, default: str) -> str:
+    candidate = name or default
+    if (
+        not isinstance(candidate, str)
+        or not candidate
+        or candidate in (".", "..")
+        or "/" in candidate
+        or "\\" in candidate
+        or "\x00" in candidate
+    ):
+        raise InterfaceError("invalid_request", "unsafe artifact filename")
+    return candidate
+
+
+def _write_export_artifacts(output_dir: str, revision, artifacts) -> list[Path]:
+    root = Path(output_dir)
+    if root.is_symlink():
+        raise InterfaceError("invalid_request", "output directory must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not root.is_dir() or root.is_symlink():
+        raise InterfaceError("invalid_request", "output directory is not a directory")
+    files: list[tuple[str, str, int]] = []
+    name = getattr(revision, "name", "target")
+    default_toml = f"{name}.toml"
+    files.append((
+        _artifact_filename(artifacts.toml_filename, default_toml),
+        artifacts.toml_fragment,
+        0o600,
+    ))
+    files.append(("acl-patch.toml", artifacts.acl_patch, 0o600))
+    files.append(("report.txt", artifacts.report, 0o600))
+    if artifacts.queue_profile_fragment:
+        files.append((
+            "queue-profile-alternative.toml",
+            artifacts.queue_profile_fragment,
+            0o600,
+        ))
+    if artifacts.installer:
+        files.append((
+            _artifact_filename(
+                artifacts.installer_filename, f"configure-{name}.sh"
+            ),
+            artifacts.installer,
+            0o700,
+        ))
+    destinations: list[tuple[Path, str, int]] = []
+    for filename, content, mode in files:
+        path = root / filename
+        if path.is_symlink():
+            raise InterfaceError("invalid_request", "artifact destination must not be a symlink")
+        if path.exists():
+            raise InterfaceError("conflict", "artifact destination already exists")
+        destinations.append((path, content, mode))
+    written: list[Path] = []
+    for path, content, mode in destinations:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        try:
+            data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+            view = memoryview(data)
+            while view:
+                written_count = os.write(fd, view)
+                view = view[written_count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+        written.append(path)
+    return written
+
+
+def _run_draft_export(args: argparse.Namespace) -> int:
+    from .slurm_draft import SlurmDraftService
+
+    try:
+        config = load_config(args.config, token_file=args.token_file)
+        snapshot = config.policy_snapshot
+        if snapshot is None:
+            raise PolicyError(
+                "invalid_request", "configuration has no policy snapshot"
+            )
+        state_root = args.state_dir or os.environ.get("COMPUTEMCP_STATE_DIR")
+        if not state_root and getattr(config, "config_path", None):
+            state_root = str(Path(config.config_path).resolve().parent / "state")
+        if not state_root:
+            raise PolicyError(
+                "invalid_request", "no draft state root is configured"
+            )
+        owner = args.owner or args.client
+        service = SlurmDraftService(state_root=state_root)
+        revision = service.get(
+            owner, args.draft_id, args.revision, snapshot=snapshot
+        )
+        artifacts = service.render_installer_artifacts(
+            revision, redact=False, principal=owner, snapshot=snapshot
+        )
+        payload: dict[str, object] = {
+            "draft_id": revision.draft_id,
+            "revision": revision.revision,
+            "name": revision.name,
+            "source_target": revision.source_target,
+            "partition": revision.partition,
+            "artifacts": artifacts.to_dict(),
+        }
+        if args.output_dir:
+            written = _write_export_artifacts(
+                args.output_dir, revision, artifacts
+            )
+            payload["written_files"] = [str(path) for path in written]
+    except InterfaceError as exc:
+        print(json.dumps({"error": exc.to_dict()}, sort_keys=True), file=sys.stderr)
+        return 1
+    except PolicyError as exc:
+        print(json.dumps({"error": exc.to_dict()}, sort_keys=True), file=sys.stderr)
+        return 1
+    except ConfigError as exc:
+        print(
+            json.dumps(
+                {"error": {"code": "invalid_config", "message": str(exc)[:500]}},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    except OSError:
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "draft_store_unavailable",
+                        "message": "draft store or output directory is unavailable",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_installer_local(args: argparse.Namespace) -> int:
+    from .slurm_draft import (
+        InstallerError,
+        installer_apply,
+        installer_preview,
+    )
+
+    config_path = getattr(args, "config_file", None) or args.config
+    try:
+        fragment = Path(args.fragment).read_text(encoding="utf-8")
+    except OSError:
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "invalid_fragment",
+                        "message": "fragment file is unreadable",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        if args.command == "installer-preview":
+            result = installer_preview(
+                config_path,
+                fragment,
+                target_name=args.target,
+                include_entry=args.include_entry,
+                expected_revision=args.expected_revision,
+                expected_digest=args.expected_digest,
+                redacted=bool(args.redacted),
+            )
+        else:
+            result = installer_apply(
+                config_path,
+                fragment,
+                target_name=args.target,
+                include_entry=args.include_entry,
+                expected_revision=args.expected_revision,
+                expected_digest=args.expected_digest,
+                confirm_digest=args.confirm_digest,
+                redacted=bool(args.redacted),
+            )
+    except InstallerError as exc:
+        payload: dict[str, object] = {"error": exc.to_dict()}
+        notes = getattr(exc, "recovery_notes", None)
+        if notes:
+            payload["recovery_notes"] = list(notes)
+        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, ConfigError):
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "apply_failed",
+                        "message": "installer operation failed",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result.to_dict(), sort_keys=True, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "command", None) == "draft-export":
+        return _run_draft_export(args)
+    if getattr(args, "command", None) in ("installer-preview", "installer-apply"):
+        return _run_installer_local(args)
     if args.add_target:
         # Setup wizard: no gateway connection, no token needed.
         from .setup import Wizard, WizardAbort, run_add_target

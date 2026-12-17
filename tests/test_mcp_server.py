@@ -416,3 +416,362 @@ async def test_upload_tree_forwards_job_id(tmp_path):
         params and params.get("job_id") == "J7"
         for kind, params in seen if kind == "request"
     )
+
+
+# -- new Slurm interface tools (S5a) ------------------------------------------
+
+async def test_slurm_tools_registered_with_closed_schemas():
+    from compute_mcp.mcp_server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(None).list_tools()}
+    for name in (
+        "computeMCP_slurm",
+        "computeMCP_job_preview",
+        "computeMCP_target_draft",
+        "computeMCP_job_test",
+        "computeMCP_job_diagnose",
+    ):
+        assert name in tools, name
+        assert tools[name].input_schema.get("additionalProperties") is False, name
+    slurm = tools["computeMCP_slurm"].input_schema
+    assert slurm["required"] == ["target", "operation"]
+    assert slurm["properties"]["operation"]["enum"] == [
+        "partitions",
+        "jobs",
+        "accounting",
+        "diagnose",
+        "discover_partitions",
+        "own_associations",
+    ]
+    start = tools["computeMCP_job_start"].input_schema["properties"]
+    assert "queue" in start and "walltime" in start
+    assert start["queue"]["default"] is None
+    assert start["walltime"]["default"] is None
+    preview = tools["computeMCP_job_preview"].input_schema["properties"]
+    for name in ("target", "kind", "queue", "walltime", "overrides", "root_mode", "clean_home"):
+        assert name in preview, name
+    draft = tools["computeMCP_target_draft"].input_schema["properties"]
+    for name in ("source_target", "partition", "name", "overrides", "walltime", "association", "previous"):
+        assert name in draft, name
+    test = tools["computeMCP_job_test"].input_schema["properties"]
+    for name in ("target", "draft_id", "revision", "queue", "walltime", "overrides"):
+        assert name in test, name
+    assert "job_id" in tools["computeMCP_job_diagnose"].input_schema["properties"]
+    # No MCP tool may install configuration, write ACLs or expose raw argv.
+    for name in tools:
+        lowered = name.lower()
+        assert "install" not in lowered
+        assert "config_write" not in lowered
+        assert "raw" not in lowered
+
+
+async def test_job_start_forwards_queue_walltime_and_preserves_legacy_body():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"job_id": "J7", "state": "pending"})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi",
+            "kind": "private",
+            "queue": "long",
+            "walltime": "01:00:00",
+            "overrides": {"gpus-per-node": 2},
+            "request_id": "bench-17",
+        },
+    )
+    method, path, body, _, _ = client.calls[-1]
+    assert (method, path) == ("POST", "/v1/targets/rosi/sbatch")
+    assert body == {
+        "set": {"gpus-per-node": 2},
+        "queue": "long",
+        "walltime": "01:00:00",
+        "request_id": "bench-17",
+    }
+
+    # Legacy minimal call keeps the exact old payload (no body).
+    client.calls.clear()
+    await server.call_tool(
+        "computeMCP_job_start", {"target": "rosi", "kind": "private"}
+    )
+    assert client.calls[-1][:3] == ("POST", "/v1/targets/rosi/sbatch", None)
+
+    # Shared start keeps its legacy field subset too.
+    client.calls.clear()
+    client.response = {
+        "name": "rosi",
+        "state": "connected",
+        "job": {"job_id": "S1", "state": "pending"},
+    }
+    await server.call_tool(
+        "computeMCP_job_start",
+        {"target": "rosi", "kind": "shared", "queue": "short"},
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/shared",
+        {"queue": "short"},
+    )
+
+
+async def test_job_preview_forwards_closed_body_and_rejects_unknown_kind():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"target": "rosi", "planned": {"plan": {}}})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_job_preview",
+        {
+            "target": "rosi",
+            "kind": "private",
+            "queue": "long",
+            "walltime": "01:00:00",
+            "overrides": {"gpus-per-node": 2},
+            "root_mode": "clean",
+            "clean_home": "bench",
+        },
+    )
+    method, path, body, _, _ = client.calls[-1]
+    assert (method, path) == ("POST", "/v1/targets/rosi/preview")
+    assert body == {
+        "set": {"gpus-per-node": 2},
+        "root_mode": "clean",
+        "clean_home": "bench",
+        "queue": "long",
+        "walltime": "01:00:00",
+    }
+    client.calls.clear()
+    await server.call_tool(
+        "computeMCP_job_preview",
+        {"target": "rosi", "kind": "shared", "queue": "short"},
+    )
+    assert client.calls[-1][2] == {"queue": "short", "kind": "shared"}
+    with pytest.raises(Exception):
+        await server.call_tool(
+            "computeMCP_job_preview", {"target": "rosi", "kind": "batch"}
+        )
+    assert len(client.calls) == 1
+
+
+async def test_slurm_tool_forwards_closed_operations_and_rejects_mismatches():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"operation": "partitions", "rows": []})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_slurm",
+        {"target": "rosi", "operation": "partitions", "queue": "short", "cursor": "c1"},
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/slurm",
+        {"operation": "partitions", "queue": "short", "cursor": "c1"},
+    )
+    await server.call_tool(
+        "computeMCP_slurm",
+        {"target": "rosi", "operation": "accounting", "job_id": "J7"},
+    )
+    assert client.calls[-1][2] == {"operation": "accounting", "job_id": "J7"}
+    await server.call_tool(
+        "computeMCP_slurm",
+        {"target": "rosi", "operation": "own_associations", "partition": "gpu-long"},
+    )
+    assert client.calls[-1][2] == {
+        "operation": "own_associations",
+        "partition": "gpu-long",
+    }
+
+    before = len(client.calls)
+    for args in (
+        {"target": "rosi", "operation": "partitions", "partition": "gpu"},
+        {"target": "rosi", "operation": "jobs", "job_id": "J7"},
+        {"target": "rosi", "operation": "accounting", "queue": "short", "job_id": "J7"},
+        {"target": "rosi", "operation": "accounting"},
+        {"target": "rosi", "operation": "discover_partitions", "queue": "short"},
+    ):
+        with pytest.raises(Exception):
+            await server.call_tool("computeMCP_slurm", args)
+    assert len(client.calls) == before
+    with pytest.raises(Exception) as unknown:
+        await server.call_tool(
+            "computeMCP_slurm", {"target": "rosi", "operation": "bogus"}
+        )
+    assert "operation" in str(unknown.value)
+    with pytest.raises(Exception) as extra:
+        await server.call_tool(
+            "computeMCP_slurm",
+            {"target": "rosi", "operation": "partitions", "bogus": 1},
+        )
+    assert "Extra inputs are not permitted" in str(extra.value)
+
+
+async def test_target_draft_tool_forwards_body_and_rejects_raw_overrides():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"draft_id": "draft-" + "a" * 24, "revision": 1})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_target_draft",
+        {
+            "source_target": "rosi",
+            "partition": "gpu-long",
+            "name": "rosi-long",
+            "overrides": {"gpus-per-node": 2},
+            "walltime": "00:10:00",
+            "association": {"account": "proj-a", "qos": "normal"},
+            "previous": "draft-" + "b" * 24,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/drafts",
+        {
+            "partition": "gpu-long",
+            "name": "rosi-long",
+            "overrides": {"gpus-per-node": 2},
+            "walltime": "00:10:00",
+            "association": {"account": "proj-a", "qos": "normal"},
+            "previous": "draft-" + "b" * 24,
+        },
+    )
+    before = len(client.calls)
+    for overrides in ({"wrap": "true"}, {"account": "proj"}, {"nodes": True}):
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "computeMCP_target_draft",
+                {
+                    "source_target": "rosi",
+                    "partition": "gpu-long",
+                    "name": "rosi-long",
+                    "overrides": overrides,
+                },
+            )
+    with pytest.raises(Exception):
+        await server.call_tool(
+            "computeMCP_target_draft",
+            {
+                "source_target": "rosi",
+                "partition": "gpu-long",
+                "name": "rosi-long",
+                "association": {"account": "a", "use-site-account": True, "qos": "q"},
+            },
+        )
+    assert len(client.calls) == before
+
+
+async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient(
+        {
+            "status": "passed",
+            "policy_valid": True,
+            "submitted": False,
+            "resources_allocated": False,
+            "authorization_guaranteed": False,
+            "tested_at": "2026-12-17T12:00:00Z",
+            "estimated_start": None,
+            "plan_digest": "sha256:example",
+            "diagnostics": [],
+        }
+    )
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_job_test",
+        {"target": "rosi", "draft_id": "draft-" + "a" * 24, "revision": 1},
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {"draft_id": "draft-" + "a" * 24, "revision": 1},
+    )
+    await server.call_tool(
+        "computeMCP_job_test",
+        {
+            "target": "rosi",
+            "queue": "short",
+            "walltime": "00:10:00",
+            "overrides": {"gpus-per-node": 1},
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {
+            "queue": "short",
+            "walltime": "00:10:00",
+            "overrides": {"gpus-per-node": 1},
+        },
+    )
+    assert all(path != "/v1/targets/rosi/sbatch" for _, path, _, _, _ in client.calls)
+
+    before = len(client.calls)
+    for args in (
+        {},
+        {"draft_id": "draft-" + "a" * 24},
+        {"draft_id": "draft-" + "a" * 24, "revision": 1, "queue": "short"},
+        {"queue": "short", "overrides": {"wrap": "true"}},
+        {"draft_id": "draft-" + "a" * 24, "revision": True},
+    ):
+        with pytest.raises(Exception):
+            await server.call_tool("computeMCP_job_test", {"target": "rosi", **args})
+    assert len(client.calls) == before
+
+
+async def test_job_diagnose_tool_route_and_structured_error_mapping():
+    from compute_mcp.mcp_server import GatewayRequestError, build_server
+
+    client = RecordingClient(
+        {
+            "job_id": "J7",
+            "state": "PENDING",
+            "reason": "Resources",
+            "estimated_start": None,
+            "observed_at": "2026-12-17T12:01:00Z",
+            "suggestion": "Wait for capacity; do not resubmit automatically.",
+            "unavailable": False,
+            "stale": False,
+        }
+    )
+    server = build_server(client)
+    result = await server.call_tool(
+        "computeMCP_job_diagnose", {"job_id": "J7"}
+    )
+    assert _content(result)["state"] == "PENDING"
+    assert client.calls[-1][:3] == ("POST", "/v1/jobs/J7/diagnose", None)
+
+    class FailingClient(RecordingClient):
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            raise GatewayRequestError(
+                method,
+                path,
+                404,
+                '{"code":"not_found","message":"the requested object is not available"}',
+            )
+
+    failing = build_server(FailingClient())
+    for job_id in ("job-" + "a" * 32, "job-" + "b" * 32):
+        with pytest.raises(Exception) as excinfo:
+            await failing.call_tool(
+                "computeMCP_job_diagnose", {"job_id": job_id}
+            )
+        text = str(excinfo.value)
+        assert "not_found" in text
+        assert "the requested object is not available" in text
+
+
+async def test_status_passthrough_includes_slurm_capabilities():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient(
+        {
+            "name": "rosi",
+            "state": "connected",
+            "slurm_capabilities": {"operations": ["INSPECT"], "queue_profiles": ["short"]},
+        }
+    )
+    server = build_server(client)
+    result = await server.call_tool("computeMCP_status", {"target": "rosi"})
+    body = _content(result)
+    assert body["slurm_capabilities"]["queue_profiles"] == ["short"]
