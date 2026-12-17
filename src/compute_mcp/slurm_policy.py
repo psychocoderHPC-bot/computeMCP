@@ -28,6 +28,7 @@ from .allocation import ResolvedPlan
 from .config import (
     ALLOCATION_MODES,
     ALL_VISIBLE_DISCOVERY,
+    MAPPING_VOCABULARY,
     MAX_CHARGED_RESOURCE,
     MAX_POLICY_COUNT,
     MAX_POLICY_MEMORY_MIB,
@@ -841,6 +842,7 @@ class EffectivePlan:
     _resolved_plan: ResolvedPlan | None = field(
         default=None, repr=False, compare=False
     )
+    _managed: bool = field(default=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1174,12 +1176,67 @@ def _effective_max_nodes(profile: QueueProfile) -> int:
     return min(profile.max_nodes, profile.allocation.max_nodes)
 
 
+def _validate_profile_bounds(profile: QueueProfile) -> None:
+    node = profile.node
+    if (
+        not isinstance(node, NodeShape)
+        or isinstance(node.cpus, bool)
+        or isinstance(node.gpus, bool)
+        or isinstance(node.memory_mib, bool)
+        or not isinstance(node.cpus, int)
+        or not isinstance(node.gpus, int)
+        or not isinstance(node.memory_mib, int)
+        or node.cpus < 1
+        or node.gpus < 0
+        or node.memory_mib < 1
+    ):
+        raise PlanInvalid("queue node shape is not valid")
+    bounds = (
+        profile.max_nodes,
+        profile.max_gpus_per_node,
+        profile.max_cpus_per_node,
+        profile.max_mem_mib_per_node,
+        profile.max_time_minutes,
+        profile.default_time_minutes,
+    )
+    for value in bounds:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PlanInvalid("queue policy bounds are not valid")
+    if (
+        profile.max_nodes < 1
+        or profile.max_gpus_per_node < 0
+        or profile.max_cpus_per_node < 1
+        or profile.max_mem_mib_per_node < 1
+        or profile.max_time_minutes < 1
+        or profile.default_time_minutes < 1
+    ):
+        raise PlanInvalid("queue policy bounds are not valid")
+    if profile.default_time_minutes > profile.max_time_minutes:
+        raise PlanInvalid("queue policy bounds are not valid")
+    if (
+        profile.max_nodes > MAX_POLICY_COUNT
+        or profile.max_gpus_per_node > MAX_POLICY_COUNT
+        or profile.max_cpus_per_node > MAX_POLICY_COUNT
+        or profile.max_time_minutes > MAX_POLICY_MINUTES
+        or profile.default_time_minutes > MAX_POLICY_MINUTES
+        or profile.max_mem_mib_per_node > MAX_POLICY_MEMORY_MIB
+    ):
+        raise PlanInvalid("queue policy bounds are out of range")
+    if (
+        profile.max_cpus_per_node > node.cpus
+        or profile.max_gpus_per_node > node.gpus
+        or profile.max_mem_mib_per_node > node.memory_mib
+    ):
+        raise PlanInvalid("queue policy bounds exceed the node shape")
+
+
 def _compute_profile_values(
     target: TargetConfig,
     profile: QueueProfile,
     normalized_overrides: Mapping[str, object],
     walltime_minutes: int,
 ) -> dict[str, object]:
+    _validate_profile_bounds(profile)
     if profile.association.use_site_account is True and profile.association.account is not None:
         raise PlanInvalid("queue association is inconsistent")
     if profile.association.use_site_qos is True and profile.association.qos is not None:
@@ -1196,12 +1253,19 @@ def _compute_profile_values(
         target, profile.node, allocation, stages
     )
     try:
+        # Managed queue plans own the calculated resource request; a manual
+        # stage resource option or impossible mapping/task layout must fail
+        # closed before any rendering or remote effect.
+        allocation_module.validate_managed_stages(derived)
         allocation_module.validate_conflicts(derived)
         resolved = allocation_module.compute_plan(
             derived, dict(normalized_overrides)
         )
+        allocation_module.render_args(derived, resolved)
     except ConfigError as exc:
         raise PlanInvalid(str(exc)) from exc
+    except AssertionError as exc:
+        raise PlanInvalid("the effective plan does not render to valid flags") from exc
     nodes = resolved.nodes
     if nodes <= 0 or nodes > MAX_POLICY_COUNT:
         raise PlanInvalid("requested node count is out of range")
@@ -1212,6 +1276,14 @@ def _compute_profile_values(
         raise PlanInvalid("resource cost cannot be bounded")
     if gpus_per < 0:
         raise PlanInvalid("resource cost cannot be bounded")
+    # The resolved per-node request may never exceed the queue's declared
+    # node shape (fail closed if a stage/mapping could relax it).
+    if (
+        gpus_per > profile.node.gpus
+        or cpus_per > profile.node.cpus
+        or mem_per > profile.node.memory_mib
+    ):
+        raise PlanInvalid("requested resources exceed the node shape")
     if (
         nodes > profile.max_nodes
         or gpus_per > profile.max_gpus_per_node
@@ -1219,7 +1291,11 @@ def _compute_profile_values(
         or mem_per > profile.max_mem_mib_per_node
     ):
         raise PlanInvalid("requested resources exceed the permitted queue bounds")
-    if walltime_minutes <= 0 or walltime_minutes > profile.max_time_minutes:
+    if (
+        walltime_minutes <= 0
+        or walltime_minutes > profile.max_time_minutes
+        or walltime_minutes > MAX_POLICY_MINUTES
+    ):
         raise PlanInvalid("requested duration exceeds the permitted queue bounds")
     if resolved.mode in ("full", "exclusive"):
         # Full/exclusive billing charges the complete node shape; a partial
@@ -1588,12 +1664,18 @@ def _compute_legacy_values(
     strict: bool,
 ) -> dict[str, object]:
     try:
+        if strict:
+            allocation_module.validate_managed_stages(target_config)
         allocation_module.validate_conflicts(target_config)
         resolved = allocation_module.compute_plan(
             target_config, dict(normalized_overrides)
         )
+        if strict:
+            allocation_module.render_args(target_config, resolved)
     except ConfigError as exc:
         raise PlanInvalid(str(exc)) from exc
+    except AssertionError as exc:
+        raise PlanInvalid("the effective plan does not render to valid flags") from exc
     association, partition, configured_minutes, stages = _legacy_association_and_partition(
         target_config, strict=strict
     )
@@ -1607,6 +1689,12 @@ def _compute_legacy_values(
     if strict:
         if cpus_per < 1 or mem_per < 1 or gpus_per < 0:
             raise PlanInvalid("resource cost cannot be bounded")
+        if (
+            cpus_per > node_shape.cpus
+            or gpus_per > node_shape.gpus
+            or mem_per > node_shape.memory_mib
+        ):
+            raise PlanInvalid("requested resources exceed the node shape")
         if resolved.mode in ("full", "exclusive"):
             if (
                 node_shape.cpus != cpus_per
@@ -1898,6 +1986,7 @@ def resolve_effective_plan(
         ),
         _target_config=derived,
         _resolved_plan=resolved,
+        _managed=bool(policy_enabled or profiled),
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -2049,6 +2138,10 @@ def _validate_argv(
             "exclusive",
             "test-only",
             "parsable",
+            "comment",
+            "job-name",
+            "output",
+            "error",
         }:
             family_counts[canonical] = family_counts.get(canonical, 0) + 1
         # Same long option repeated with distinct values is only allowed for
@@ -2087,6 +2180,10 @@ def _validate_argv(
         "exclusive",
         "test-only",
         "parsable",
+        "comment",
+        "job-name",
+        "output",
+        "error",
     ):
         if family_counts.get(single, 0) > 1:
             raise PlanInvalid(
@@ -2109,6 +2206,13 @@ def _validate_argv(
     else:
         if test_only_count:
             raise PlanInvalid("submission rendering must not contain --test-only")
+        if stage == "sbatch":
+            if parsable_count != 1:
+                raise PlanInvalid(
+                    "submission rendering requires exactly one --parsable"
+                )
+        elif parsable_count:
+            raise PlanInvalid("srun rendering must not contain submission protocol flags")
 
 
 def _validate_script(script: bytes | None) -> None:
@@ -2128,15 +2232,640 @@ def _validate_script(script: bytes | None) -> None:
             raise PlanInvalid("sbatch script must not contain #SBATCH directives")
 
 
+def _target_is_managed(target: TargetConfig) -> bool:
+    return target.slurm_policy is not None
+
+
+def _validate_stage_mappings(stages: Mapping[str, SlurmStageConfig]) -> None:
+    if not isinstance(stages, Mapping):
+        raise PlanInvalid("the effective plan has invalid stage declarations")
+    for name, stage in stages.items():
+        if name not in ("sbatch", "srun") or not isinstance(stage, SlurmStageConfig):
+            raise PlanInvalid("the effective plan has invalid stage declarations")
+        if not isinstance(stage.options, Mapping) or not isinstance(
+            stage.mapping, Mapping
+        ):
+            raise PlanInvalid("the effective plan has invalid stage declarations")
+        for key, representation in stage.mapping.items():
+            allowed = MAPPING_VOCABULARY.get(key)
+            if (
+                allowed is None
+                or not isinstance(representation, str)
+                or representation not in allowed
+            ):
+                raise PlanInvalid("the effective plan has an unsupported stage mapping")
+
+
+def _check_plan_consistency(
+    plan: EffectivePlan,
+    target: TargetConfig,
+    resolved: ResolvedPlan,
+    managed: bool,
+) -> None:
+    if not isinstance(resolved, ResolvedPlan) or not isinstance(target, TargetConfig):
+        raise PlanInvalid("effective plan is not renderable")
+    shape = _legacy_node_shape(target, strict=managed)
+    if (
+        shape.cpus != plan.node_shape.cpus
+        or shape.gpus != plan.node_shape.gpus
+        or shape.memory_mib != plan.node_shape.memory_mib
+    ):
+        raise PlanInvalid("effective plan node shape does not match its stages")
+    if target.slurm is None:
+        for stage_canon in (
+            _canonical_stages(plan.stages).values() if plan.stages else ()
+        ):
+            if stage_canon != _canonical_stage(SlurmStageConfig()):
+                raise PlanInvalid(
+                    "effective plan stages do not match the rendered target"
+                )
+    else:
+        target_canon = {
+            "sbatch": _canonical_stage(target.slurm.sbatch),
+            "srun": _canonical_stage(target.slurm.srun),
+        }
+        plan_canon = _canonical_stages(plan.stages) if plan.stages else {}
+        empty_stage = _canonical_stage(SlurmStageConfig())
+        for key in set(plan_canon) | set(target_canon):
+            expected_stage = plan_canon.get(key, empty_stage)
+            if target_canon.get(key) != expected_stage:
+                raise PlanInvalid(
+                    "effective plan stages do not match the rendered target"
+                )
+        sbatch = target.slurm.sbatch
+        expected_account = (
+            None
+            if plan.association.use_site_account
+            else (plan.association.account or None)
+        )
+        actual_account = sbatch.account or None
+        if actual_account != expected_account:
+            raise PlanInvalid("effective plan account does not match its stages")
+        qos_raw = sbatch.options.get("qos")
+        actual_qos = qos_raw if isinstance(qos_raw, str) and qos_raw else None
+        expected_qos = (
+            None
+            if plan.association.use_site_qos
+            else (plan.association.qos or None)
+        )
+        if actual_qos != expected_qos:
+            raise PlanInvalid("effective plan qos does not match its stages")
+        partition_raw = sbatch.options.get("partition")
+        actual_partition = partition_raw if isinstance(partition_raw, str) else ""
+        if actual_partition != (plan.partition or ""):
+            raise PlanInvalid("effective plan partition does not match its stages")
+        time_raw = sbatch.options.get("time")
+        actual_minutes = 0
+        if time_raw is not None:
+            try:
+                actual_minutes = parse_duration_minutes_exact(
+                    time_raw, where="stage time"
+                )
+            except ConfigError as exc:
+                raise PlanInvalid(
+                    "effective plan duration does not match its stages"
+                ) from exc
+        if actual_minutes != plan.walltime_minutes:
+            raise PlanInvalid("effective plan duration does not match its stages")
+    nodes = plan.resources.nodes
+    if nodes <= 0:
+        raise PlanInvalid("effective plan has no nodes")
+    if any(
+        value < 0
+        for value in (
+            plan.resources.gpus,
+            plan.resources.cpus,
+            plan.resources.memory_mib,
+        )
+    ):
+        raise PlanInvalid("effective plan resources are negative")
+    if any(
+        value > MAX_CHARGED_RESOURCE
+        for value in (
+            plan.resources.nodes,
+            plan.resources.gpus,
+            plan.resources.cpus,
+            plan.resources.memory_mib,
+        )
+    ):
+        raise PlanInvalid("charged resource cost is out of range")
+    per_node: dict[str, int] = {}
+    for field_name, total in (
+        ("cpus_per_node", plan.resources.cpus),
+        ("gpus_per_node", plan.resources.gpus),
+        ("memory_per_node_mib", plan.resources.memory_mib),
+    ):
+        if total % nodes != 0:
+            raise PlanInvalid("effective plan resource totals are inconsistent")
+        per_node[field_name] = total // nodes
+    if (
+        resolved.nodes != nodes
+        or (resolved.cpus_per_node or 0) != per_node["cpus_per_node"]
+        or (resolved.gpus_per_node or 0) != per_node["gpus_per_node"]
+        or (resolved.memory_per_node_mib or 0) != per_node["memory_per_node_mib"]
+    ):
+        raise PlanInvalid("effective plan resource totals are inconsistent")
+    if resolved.mode != plan.allocation_mode:
+        raise PlanInvalid("effective plan allocation mode is inconsistent")
+    if bool(resolved.exclusive) != (plan.allocation_mode == "exclusive"):
+        raise PlanInvalid("effective plan exclusivity is inconsistent")
+    if managed:
+        if plan.allocation_mode not in ALLOCATION_MODES:
+            raise PlanInvalid("effective plan allocation mode is not valid")
+        if (
+            plan.node_shape.cpus < 1
+            or plan.node_shape.gpus < 0
+            or plan.node_shape.memory_mib < 1
+        ):
+            raise PlanInvalid("effective plan node shape is not valid")
+        if (
+            per_node["cpus_per_node"] < 1
+            or per_node["gpus_per_node"] < 0
+            or per_node["memory_per_node_mib"] < 1
+        ):
+            raise PlanInvalid("resource cost cannot be bounded")
+        if (
+            per_node["cpus_per_node"] > plan.node_shape.cpus
+            or per_node["gpus_per_node"] > plan.node_shape.gpus
+            or per_node["memory_per_node_mib"] > plan.node_shape.memory_mib
+        ):
+            raise PlanInvalid("requested resources exceed the node shape")
+        if plan.allocation_mode in ("full", "exclusive"):
+            if (
+                per_node["cpus_per_node"] != plan.node_shape.cpus
+                or per_node["gpus_per_node"] != plan.node_shape.gpus
+                or per_node["memory_per_node_mib"] != plan.node_shape.memory_mib
+            ):
+                raise PlanInvalid(
+                    "partial overrides are not permitted for full or exclusive allocation"
+                )
+
+
+def _validated_plan_render_inputs(
+    plan: EffectivePlan,
+) -> tuple[TargetConfig, ResolvedPlan, bool]:
+    if not isinstance(plan, EffectivePlan):
+        raise _invalid_request("plan must be an EffectivePlan")
+    if (
+        not isinstance(plan.resources, ResourceVector)
+        or not isinstance(plan.node_shape, NodeShape)
+        or not isinstance(plan.association, Association)
+        or not isinstance(plan.stages, Mapping)
+    ):
+        raise PlanInvalid("effective plan fields are not valid")
+    for value in (
+        plan.resources.nodes,
+        plan.resources.gpus,
+        plan.resources.cpus,
+        plan.resources.memory_mib,
+        plan.node_shape.cpus,
+        plan.node_shape.gpus,
+        plan.node_shape.memory_mib,
+    ):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PlanInvalid("effective plan fields are not valid")
+    if (
+        isinstance(plan.walltime_minutes, bool)
+        or not isinstance(plan.walltime_minutes, int)
+        or plan.walltime_minutes < 0
+    ):
+        raise PlanInvalid("effective plan duration is not valid")
+    if not isinstance(plan.allocation_mode, str):
+        raise PlanInvalid("effective plan allocation mode is not valid")
+    _validate_stage_mappings(plan.stages)
+    expected_digest = _plan_digest_for(
+        intent_digest=plan.intent_digest,
+        policy_revision=plan.policy_revision,
+        target=plan.target,
+        kind=plan.kind,
+        queue=plan.queue,
+        partition=plan.partition,
+        association=plan.association,
+        node_shape=plan.node_shape,
+        resources=plan.resources,
+        allocation_mode=plan.allocation_mode,
+        stages=plan.stages,
+        walltime_minutes=plan.walltime_minutes,
+        runtime=plan.runtime,
+        bundle_revision=plan.bundle_revision,
+        shared=plan.shared,
+    )
+    if expected_digest != plan.plan_digest:
+        raise PlanInvalid("effective plan digest does not match the plan fields")
+    managed = bool(plan._managed) or plan.queue is not None
+    target, resolved = _reconstruct_target_and_resolved(plan)
+    managed = managed or _target_is_managed(target)
+    _check_plan_consistency(plan, target, resolved, managed)
+    try:
+        if managed:
+            allocation_module.validate_managed_stages(target)
+        allocation_module.validate_conflicts(target)
+    except ConfigError as exc:
+        raise PlanInvalid(str(exc)) from exc
+    return target, resolved, managed
+
+
+def _argv_items(
+    argv: tuple[str, ...],
+) -> list[tuple[str, str, str | None]]:
+    items: list[tuple[str, str, str | None]] = []
+    for arg in argv:
+        name, value = _option_name(arg)
+        items.append((name, _canonical_opt_name(name), value))
+    return items
+
+
+def _matches(
+    items: list[tuple[str, str, str | None]], canonical: str
+) -> list[tuple[str, str | None]]:
+    return [(name, value) for name, canon, value in items if canon == canonical]
+
+
+def _parse_int_option(value: str | None, *, what: str) -> int:
+    if value is None or not value.isdigit():
+        raise PlanInvalid(f"{what} option must be a positive integer")
+    parsed = int(value)
+    if parsed <= 0:
+        raise PlanInvalid(f"{what} option must be a positive integer")
+    return parsed
+
+
+def _parse_gpu_option(canonical: str, value: str | None) -> int:
+    if value is None:
+        raise PlanInvalid("GPU option is not a valid request")
+    if canonical == "gres":
+        if not value.startswith("gpu:"):
+            raise PlanInvalid("GPU option is not a supported GPU request")
+        value = value[4:]
+    if not value.isdigit():
+        raise PlanInvalid("GPU option is not a supported GPU request")
+    parsed = int(value)
+    if parsed <= 0:
+        raise PlanInvalid("GPU option is not a supported GPU request")
+    return parsed
+
+
+def _parse_memory_option(value: str | None) -> int:
+    if value is None:
+        raise PlanInvalid("memory option is not a valid whole-MiB quantity")
+    try:
+        return parse_memory_mib_exact(value, where="rendered memory")
+    except ConfigError as exc:
+        raise PlanInvalid(
+            "memory option is not a valid whole-MiB quantity"
+        ) from exc
+
+
+def _verify_rendered_against_plan(
+    plan: EffectivePlan,
+    rendered: RenderedPlan,
+    target: TargetConfig,
+    managed: bool,
+) -> None:
+    if target.slurm is None:
+        if managed:
+            raise PlanInvalid("managed plan has no scheduler stages")
+        return
+    sbatch_stage = target.slurm.sbatch
+    srun_stage = target.slurm.srun
+    sbatch_items = _argv_items(rendered.sbatch_argv)
+    srun_items = _argv_items(rendered.srun_argv)
+    nodes = plan.resources.nodes
+    per_cpus = plan.resources.cpus // nodes
+    per_gpus = plan.resources.gpus // nodes
+    per_mem = plan.resources.memory_mib // nodes
+
+    # Fixed selector options must match the resolved plan.
+    partition_expected = plan.partition or None
+    partition_matches = _matches(sbatch_items, "partition")
+    if partition_expected is None:
+        if partition_matches:
+            raise PlanInvalid("sbatch argv contains an unexpected partition option")
+    elif (
+        len(partition_matches) != 1
+        or partition_matches[0][1] != partition_expected
+    ):
+        raise PlanInvalid("sbatch argv partition does not match the effective plan")
+
+    expected_account = (
+        None
+        if plan.association.use_site_account
+        else (plan.association.account or None)
+    )
+    account_matches = _matches(sbatch_items, "account")
+    if expected_account is None:
+        if account_matches:
+            raise PlanInvalid("sbatch argv contains an unexpected account option")
+    elif (
+        len(account_matches) != 1
+        or account_matches[0][1] != expected_account
+    ):
+        raise PlanInvalid("sbatch argv account does not match the effective plan")
+
+    expected_qos = (
+        None
+        if plan.association.use_site_qos
+        else (plan.association.qos or None)
+    )
+    qos_matches = _matches(sbatch_items, "qos")
+    if expected_qos is None:
+        if qos_matches:
+            raise PlanInvalid("sbatch argv contains an unexpected qos option")
+    elif len(qos_matches) != 1 or qos_matches[0][1] != expected_qos:
+        raise PlanInvalid("sbatch argv qos does not match the effective plan")
+
+    time_matches = _matches(sbatch_items, "time")
+    if plan.walltime_minutes > 0:
+        if len(time_matches) != 1:
+            raise PlanInvalid("sbatch argv is missing or repeats the time option")
+        time_value = time_matches[0][1]
+        if time_value is None:
+            raise PlanInvalid("sbatch argv time option is not bounded")
+        try:
+            parsed_time = parse_duration_minutes_exact(
+                time_value, where="sbatch time"
+            )
+        except ConfigError as exc:
+            raise PlanInvalid(
+                "sbatch argv time option is not a valid whole-minute duration"
+            ) from exc
+        if parsed_time != plan.walltime_minutes:
+            raise PlanInvalid(
+                "sbatch argv duration does not match the effective plan"
+            )
+    elif time_matches:
+        raise PlanInvalid("sbatch argv contains an unexpected time option")
+
+    sbatch_owners = (
+        {}
+        if managed
+        else allocation_module.manual_resource_owners(sbatch_stage.options)
+    )
+    srun_owners = (
+        {}
+        if managed
+        else allocation_module.manual_resource_owners(srun_stage.options)
+    )
+
+    # Fixed resource requests must match the resolved per-node values (legacy
+    # manual-owner suppression stays allowed only on unprofiled targets).
+    if "nodes" not in sbatch_owners:
+        node_matches = _matches(sbatch_items, "nodes")
+        if len(node_matches) != 1:
+            raise PlanInvalid("sbatch argv is missing or repeats the nodes option")
+        if _parse_int_option(node_matches[0][1], what="nodes") != nodes:
+            raise PlanInvalid(
+                "sbatch argv nodes does not match the effective plan"
+            )
+    gpu_names = ("gres", "gpus", "gpus-per-node", "gpus-per-task")
+    gpu_matches = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in gpu_names
+    ]
+    if "gpus-per-node" not in sbatch_owners:
+        if per_gpus == 0:
+            if gpu_matches:
+                raise PlanInvalid(
+                    "sbatch argv contains a GPU option for a zero-GPU plan"
+                )
+        else:
+            if len(gpu_matches) != 1:
+                raise PlanInvalid(
+                    "sbatch argv is missing or repeats GPU options"
+                )
+            canon, value = gpu_matches[0]
+            if _parse_gpu_option(canon, value) != per_gpus:
+                raise PlanInvalid(
+                    "sbatch argv GPU request does not match the effective plan"
+                )
+    cpu_names = ("cpus-per-task", "cpus-per-node", "cpus-per-gpu")
+    cpu_matches = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in cpu_names
+    ]
+    if "cpus-per-node" not in sbatch_owners:
+        if per_cpus <= 0:
+            if cpu_matches:
+                raise PlanInvalid(
+                    "sbatch argv contains a CPU option for a zero-CPU plan"
+                )
+        else:
+            if len(cpu_matches) != 1:
+                raise PlanInvalid(
+                    "sbatch argv is missing or repeats CPU options"
+                )
+            canon, value = cpu_matches[0]
+            if _parse_int_option(value, what="CPU") != per_cpus:
+                raise PlanInvalid(
+                    "sbatch argv CPU request does not match the effective plan"
+                )
+    mem_names = ("mem", "mem-per-cpu")
+    mem_matches = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in mem_names
+    ]
+    if "memory-per-node" not in sbatch_owners:
+        if per_mem <= 0:
+            if mem_matches:
+                raise PlanInvalid(
+                    "sbatch argv contains a memory option for a zero-memory plan"
+                )
+        else:
+            if len(mem_matches) != 1:
+                raise PlanInvalid(
+                    "sbatch argv is missing or repeats memory options"
+                )
+            canon, value = mem_matches[0]
+            if canon != "mem":
+                raise PlanInvalid(
+                    "sbatch argv uses a per-CPU memory option for a per-node plan"
+                )
+            if _parse_memory_option(value) != per_mem:
+                raise PlanInvalid(
+                    "sbatch argv memory request does not match the effective plan"
+                )
+    exclusive_matches = _matches(sbatch_items, "exclusive")
+    if "exclusive" not in sbatch_owners:
+        if plan.allocation_mode == "exclusive":
+            if len(exclusive_matches) != 1 or exclusive_matches[0][1] is not None:
+                raise PlanInvalid(
+                    "sbatch argv exclusive option does not match the effective plan"
+                )
+        elif exclusive_matches:
+            raise PlanInvalid(
+                "sbatch argv requests exclusive access for a non-exclusive plan"
+            )
+
+    def _check_stage_mapping(
+        stage_name: str, stage: SlurmStageConfig, items: list[tuple[str, str, str | None]]
+    ) -> None:
+        for key, representation in stage.mapping.items():
+            if key == "nodes":
+                expected_name, expected_value = "nodes", str(nodes)
+            elif key == "gpus-per-node":
+                if per_gpus <= 0:
+                    expected_name, expected_value = None, None
+                elif representation == "gres":
+                    expected_name, expected_value = "gres", f"gpu:{per_gpus}"
+                else:
+                    expected_name, expected_value = (
+                        "gpus-per-node",
+                        str(per_gpus),
+                    )
+            elif key == "cpus-per-node":
+                if per_cpus <= 0:
+                    expected_name, expected_value = None, None
+                else:
+                    expected_name, expected_value = (
+                        "cpus-per-task",
+                        str(per_cpus),
+                    )
+            elif key == "memory-per-node":
+                if per_mem <= 0:
+                    expected_name, expected_value = None, None
+                else:
+                    expected_name, expected_value = "mem", f"{per_mem}M"
+            elif key == "exclusive":
+                if plan.allocation_mode == "exclusive":
+                    expected_name, expected_value = "exclusive", None
+                else:
+                    expected_name, expected_value = None, None
+            else:
+                raise PlanInvalid(
+                    "the effective plan has an unsupported stage mapping"
+                )
+            if expected_name is None:
+                continue
+            matches = _matches(items, expected_name)
+            if len(matches) != 1:
+                raise PlanInvalid(
+                    f"{stage_name} argv is missing or repeats the mapped {key} option"
+                )
+            value = matches[0][1]
+            if expected_name == "exclusive":
+                if value is not None:
+                    raise PlanInvalid(
+                        f"{stage_name} argv mapped {key} option is not valid"
+                    )
+            elif value != expected_value:
+                raise PlanInvalid(
+                    f"{stage_name} argv mapped {key} option does not match the effective plan"
+                )
+
+    _check_stage_mapping("sbatch", sbatch_stage, sbatch_items)
+    _check_stage_mapping("srun", srun_stage, srun_items)
+
+    if managed:
+        for forbidden in ("partition", "qos", "time"):
+            if _matches(srun_items, forbidden):
+                raise PlanInvalid(
+                    "srun argv contains a scheduler selector owned by the queue profile"
+                )
+        srun_account = _matches(srun_items, "account")
+        if srun_account:
+            if (
+                expected_account is None
+                or len(srun_account) != 1
+                or srun_account[0][1] != expected_account
+            ):
+                raise PlanInvalid(
+                    "srun argv account does not match the resolved billing account"
+                )
+
+    # srun is independent: calculated values are only rendered when mapped,
+    # and any rendered resource option must still match the effective plan.
+    if "nodes" not in srun_owners:
+        node_matches = _matches(srun_items, "nodes")
+        if node_matches:
+            if len(node_matches) != 1:
+                raise PlanInvalid("srun argv repeats the nodes option")
+            if _parse_int_option(node_matches[0][1], what="nodes") != nodes:
+                raise PlanInvalid("srun argv nodes does not match the effective plan")
+    gpu_matches = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in gpu_names
+    ]
+    if "gpus-per-node" not in srun_owners:
+        if per_gpus == 0:
+            if gpu_matches:
+                raise PlanInvalid(
+                    "srun argv contains a GPU option for a zero-GPU plan"
+                )
+        elif gpu_matches:
+            if len(gpu_matches) != 1:
+                raise PlanInvalid("srun argv repeats GPU options")
+            canon, value = gpu_matches[0]
+            if _parse_gpu_option(canon, value) != per_gpus:
+                raise PlanInvalid(
+                    "srun argv GPU request does not match the effective plan"
+                )
+    cpu_matches = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in cpu_names
+    ]
+    if "cpus-per-node" not in srun_owners:
+        if per_cpus <= 0:
+            if cpu_matches:
+                raise PlanInvalid(
+                    "srun argv contains a CPU option for a zero-CPU plan"
+                )
+        elif cpu_matches:
+            if len(cpu_matches) != 1:
+                raise PlanInvalid("srun argv repeats CPU options")
+            canon, value = cpu_matches[0]
+            if _parse_int_option(value, what="CPU") != per_cpus:
+                raise PlanInvalid(
+                    "srun argv CPU request does not match the effective plan"
+                )
+    mem_matches = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in mem_names
+    ]
+    if "memory-per-node" not in srun_owners:
+        if per_mem <= 0:
+            if mem_matches:
+                raise PlanInvalid(
+                    "srun argv contains a memory option for a zero-memory plan"
+                )
+        elif mem_matches:
+            if len(mem_matches) != 1:
+                raise PlanInvalid("srun argv repeats memory options")
+            canon, value = mem_matches[0]
+            if canon != "mem":
+                raise PlanInvalid(
+                    "srun argv uses a per-CPU memory option for a per-node plan"
+                )
+            if _parse_memory_option(value) != per_mem:
+                raise PlanInvalid(
+                    "srun argv memory request does not match the effective plan"
+                )
+    exclusive_matches = _matches(srun_items, "exclusive")
+    if "exclusive" not in srun_owners:
+        if plan.allocation_mode != "exclusive" and exclusive_matches:
+            raise PlanInvalid(
+                "srun argv requests exclusive access for a non-exclusive plan"
+            )
+        if exclusive_matches and exclusive_matches[0][1] is not None:
+            raise PlanInvalid("srun argv exclusive option is not valid")
+
+
 def _render_plan_impl(plan: EffectivePlan, mode: RenderMode) -> RenderedPlan:
     if mode not in ("submit", "test_only"):
         raise _invalid_request("invalid render mode")
     if not isinstance(plan, EffectivePlan):
         raise _invalid_request("plan must be an EffectivePlan")
-    target, resolved = _reconstruct_target_and_resolved(plan)
+    target, resolved, _managed = _validated_plan_render_inputs(plan)
     try:
         sbatch_args, srun_args = allocation_module.render_args(target, resolved)
     except ConfigError as exc:
+        raise PlanInvalid("the effective plan does not render to valid flags") from exc
+    except AssertionError as exc:
         raise PlanInvalid("the effective plan does not render to valid flags") from exc
     if mode == "test_only":
         sbatch_list: list[str] = []
@@ -2190,6 +2919,7 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
     _validate_argv(rendered.sbatch_argv, stage="sbatch", mode=mode)
     _validate_argv(rendered.srun_argv, stage="srun", mode="submit")
     _validate_script(rendered.sbatch_script)
+    target, _resolved, managed = _validated_plan_render_inputs(plan)
     expected = _render_plan_impl(plan, mode)
     if (
         rendered.sbatch_argv != expected.sbatch_argv
@@ -2199,6 +2929,7 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
         or rendered.plan_digest != expected.plan_digest
     ):
         raise PlanInvalid("rendered plan does not match the effective plan")
+    _verify_rendered_against_plan(plan, rendered, target, managed)
     return None
 
 
@@ -2215,10 +2946,10 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
     """
     if not isinstance(plan, EffectivePlan):
         raise _invalid_request("plan must be an EffectivePlan")
-    target, resolved = _reconstruct_target_and_resolved(plan)
+    target, resolved, _managed = _validated_plan_render_inputs(plan)
     try:
         base = allocation_module.plan_summary(target, resolved)
-    except ConfigError as exc:
+    except (ConfigError, AssertionError) as exc:
         raise PlanInvalid("the effective plan summary is not renderable") from exc
     summary = dict(_jsonable(base))
     summary.update(

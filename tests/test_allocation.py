@@ -12,6 +12,7 @@ from compute_mcp.allocation import (
     plan_summary,
     render_args,
     validate_conflicts,
+    validate_managed_stages,
 )
 from compute_mcp.config import (
     AllocationConfig,
@@ -467,6 +468,77 @@ def test_stages_checked_independently():
 def test_no_slurm_block_never_conflicts():
     validate_conflicts(make_target())
     validate_conflicts(make_target(node=ROSI_NODE, alloc=AllocationConfig()))
+
+
+def test_multi_node_full_rejects_memory_override():
+    target = make_target(
+        node=ROSI_NODE, alloc=AllocationConfig(multi_node="full")
+    )
+    with pytest.raises(ConfigError, match="conflicts with the multi-node"):
+        compute_plan(target, {"nodes": 2, "mem-per-node": "100G"})
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("nodes", 2),
+        ("n", 2),
+        ("gres", "gpu:1"),
+        ("gpus", 1),
+        ("gpus-per-task", 1),
+        ("gpus-per-node", 1),
+        ("cpus-per-task", 6),
+        ("cpus-per-node", 6),
+        ("cpus-per-gpu", 6),
+        ("mem", "1G"),
+        ("mem-per-cpu", "1G"),
+        ("exclusive", True),
+    ],
+)
+def test_validate_managed_stages_rejects_manual_resource_owners(key, value):
+    for stage in ("sbatch", "srun"):
+        kwargs = {"sbatch": SlurmStageConfig(), "srun": SlurmStageConfig()}
+        kwargs[stage] = SlurmStageConfig(options={key: value})
+        target = make_target(node=ROSI_NODE, slurm=SlurmConfig(**kwargs))
+        with pytest.raises(ConfigError, match="managed policy stage"):
+            validate_managed_stages(target)
+
+
+def test_validate_managed_stages_allows_mappings_and_placement_options():
+    target = make_target(
+        node=ROSI_NODE,
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options={"ntasks-per-node": 1, "constraint": "gpu"},
+                mapping={
+                    "nodes": "nodes",
+                    "gpus-per-node": "gres",
+                    "cpus-per-node": "cpus-per-task",
+                    "memory-per-node": "mem",
+                },
+            ),
+            srun=SlurmStageConfig(
+                options={"ntasks-per-node": 1, "cpu-bind": "none"},
+                mapping={"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+            ),
+        ),
+    )
+    validate_managed_stages(target)
+
+
+def test_render_rejects_unsupported_mapping_representation():
+    target = make_target(
+        node=ROSI_NODE,
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                mapping={"gpus-per-node": "unsupported"}
+            ),
+            srun=SlurmStageConfig(),
+        ),
+    )
+    plan = compute_plan(target)
+    with pytest.raises(ConfigError, match="unsupported mapping"):
+        render_args(target, plan)
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ from typing import Any, Mapping
 
 from .config import (
     ALLOCATION_MODES,
+    MAPPING_VOCABULARY,
     MULTI_NODE_MODES,
     ConfigError,
     SlurmConfig,
@@ -234,6 +235,52 @@ def _manual_owner(options: Mapping[str, Any], field: str) -> str | None:
         if key in options:
             return key
     return None
+
+
+def manual_resource_owners(options: Mapping[str, Any]) -> dict[str, str]:
+    """Map each calculated resource field to its owning manual option key.
+
+    A stage option in one of the calculated resource families (nodes, GPU,
+    CPU, memory, exclusive) owns that field: it suppresses the implicit sbatch
+    default and renders verbatim.  Legacy targets keep that reported
+    suppression behavior; managed policy targets reject it (see
+    :func:`validate_managed_stages`) because the resolved plan is
+    authoritative.
+    """
+    owners: dict[str, str] = {}
+    for field in _DEFAULT_ORDER:
+        owner = _manual_owner(options, field)
+        if owner is not None:
+            owners[field] = owner
+    return owners
+
+
+def validate_managed_stages(target: TargetConfig) -> None:
+    """Reject manual stage options that would override a managed plan.
+
+    Profiled/policy-enabled submissions charge and verify the resolved
+    per-node resources; a stage-local ``nodes``/``gres``/``mem``/``exclusive``
+    option would render a different request than the charged plan (and could
+    leak GPU flags onto a CPU-only queue).  Managed queue declarations must
+    express these values through the stage ``*-map`` tables (or let the
+    implicit sbatch defaults render them).
+    """
+    slurm = target.slurm
+    if slurm is None:
+        return
+    for stage_name, stage in (("sbatch", slurm.sbatch), ("srun", slurm.srun)):
+        if stage is None:
+            continue
+        owners = manual_resource_owners(stage.options)
+        if not owners:
+            continue
+        field, key = sorted(owners.items())[0]
+        raise ConfigError(
+            f"target {target.name!r}, stage {stage_name!r}: manual option "
+            f"{key!r} is not permitted in a managed policy stage because it "
+            f"overrides the calculated {field!r} value; use the stage mapping "
+            "instead"
+        )
 
 
 def _default_present(field: str, plan: ResolvedPlan) -> bool:
@@ -450,14 +497,19 @@ def compute_plan(
     )
 
     if policy in ("full", "exclusive") and multi and (
-        gpus is not None or cpus is not None
+        gpus is not None or cpus is not None or memory is not None
     ):
-        field_name = "GPU" if gpus is not None else "CPU"
+        if gpus is not None:
+            field_name, requested = "GPU", gpus
+        elif cpus is not None:
+            field_name, requested = "CPU", cpus
+        else:
+            field_name, requested = "memory", memory
         raise ConfigError(
             f"target {target.name!r}: a {field_name} override "
-            f"({gpus if gpus is not None else cpus}) conflicts with the "
-            f"multi-node {policy!r} policy, which uses the complete "
-            "configured per-node resources; remove the override"
+            f"({requested}) conflicts with the multi-node {policy!r} policy, "
+            "which uses the complete configured per-node resources; remove "
+            "the override"
         )
 
     capacity_gpus = node.gpus if node is not None else None
@@ -687,6 +739,12 @@ def _render_mapped(
     if stage is None or not stage.mapping:
         return values, tuple(emitted)
     for key, representation in stage.mapping.items():
+        allowed = MAPPING_VOCABULARY.get(key)
+        if allowed is None or representation not in allowed:
+            raise ConfigError(
+                f"{_ctx(target, stage_name)}: unsupported mapping "
+                f"{key!r} -> {representation!r}"
+            )
         if key == "nodes":
             if plan.nodes is None or plan.nodes <= 0:
                 continue
