@@ -35,15 +35,18 @@ import errno
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
+import shutil
 import socket
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Iterable, Mapping, Protocol, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Protocol, Sequence
 
 # ---------------------------------------------------------------------------
 # Job states and transitions
@@ -119,6 +122,54 @@ SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})
 SCHEDULER_RUNNING_STATES = frozenset({"RUNNING", "COMPLETING"})
 
 _JOB_ID_RE = re.compile(r"^job-[0-9a-f]{32}$")
+
+# ---------------------------------------------------------------------------
+# Frozen rate-limit defaults and remote operation costs
+# ---------------------------------------------------------------------------
+
+RATE_WINDOW_SECONDS = 60
+OPERATOR_RESERVE_PER_POOL_PER_MINUTE = 120
+RATE_BUCKETS = ("submissions", "inspections", "tests")
+OPERATOR_PRINCIPAL = "operator"
+OPERATOR_BUCKET = "operator"
+
+#: Frozen remote cost table from the interface contract.
+REMOTE_COSTS: Mapping[str, int] = MappingProxyType(
+    {
+        "partitions": 1,
+        "jobs": 1,
+        "accounting": 1,
+        "diagnose": 1,
+        "own_associations": 1,
+        "discover_partitions": 2,
+        "test_only": 1,
+        "submit": 1,
+        "observe": 1,
+        "cancel": 1,
+    }
+)
+
+RATE_BUCKET_BY_OPERATION: Mapping[str, str] = MappingProxyType(
+    {
+        "submit": "submissions",
+        "observe": "submissions",
+        "cancel": "submissions",
+        "test_only": "tests",
+        "partitions": "inspections",
+        "jobs": "inspections",
+        "accounting": "inspections",
+        "diagnose": "inspections",
+        "own_associations": "inspections",
+        "discover_partitions": "inspections",
+    }
+)
+
+#: Admission error codes (stable, machine-readable).
+ADMISSION_REPLAY = "replay"
+ADMISSION_RESERVED = "reserved"
+ADMISSION_CONFLICT = "conflict"
+ADMISSION_DENIED = "denied"
+ADMISSION_RETRY = "retry"
 
 # ---------------------------------------------------------------------------
 # Exceptions
@@ -215,6 +266,26 @@ class SubmissionUncertain(JobError):
         self.cause = cause
 
 
+class AdmissionDenied(JobError):
+    """Managed admission was denied or rate-limited before any remote effect.
+
+    ``code`` is a stable machine-readable code and ``retry_after`` is set only
+    for rate-limit denials.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(message or f"admission denied: {code}")
+        self.code = code
+        self.retry_after = retry_after
+        self.safe_message = message or f"admission denied: {code}"
+
+
 # ---------------------------------------------------------------------------
 # Identifiers and helpers
 # ---------------------------------------------------------------------------
@@ -307,12 +378,50 @@ def transition(
 # ---------------------------------------------------------------------------
 
 
+def _resources_to_payload(resources: Any) -> dict[str, int] | None:
+    if resources is None:
+        return None
+    return {
+        "nodes": int(resources.nodes),
+        "gpus": int(resources.gpus),
+        "cpus": int(resources.cpus),
+        "memory_mib": int(resources.memory_mib),
+    }
+
+
+def _resources_from_payload(raw: Any) -> Any:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise JobError("resources must be a mapping")
+    allowed = {"nodes", "gpus", "cpus", "memory_mib"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise JobError(f"unknown resource fields: {', '.join(sorted(unknown))}")
+    values: dict[str, int] = {}
+    for name in sorted(allowed):
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise JobError(f"invalid resource value for {name!r}")
+        values[name] = value
+    from .slurm_policy import ResourceVector
+
+    return ResourceVector(
+        nodes=values["nodes"],
+        gpus=values["gpus"],
+        cpus=values["cpus"],
+        memory_mib=values["memory_mib"],
+    )
+
+
 @dataclass
 class JobRecord:
-    """Durable description of one computeMCP job.
+    """Durable description of one computeMCP job (schema v2, v1-compatible).
 
     The dataclass is deliberately plain: :meth:`to_dict` / :meth:`from_dict`
     are the on-disk contract, so adding fields is a versioned, additive change.
+    Version-1 records load without relabeling: they keep ``schema_version=1``,
+    carry no pool/plan fields and are charged against the legacy target quota.
     """
 
     job_id: str
@@ -343,6 +452,21 @@ class JobRecord:
     submitted_at: float | None = None
     ready_at: float | None = None
     terminal_at: float | None = None
+    # -- additive schema v2 fields -----------------------------------------
+    schema_version: int = 2
+    pool_id: str | None = None
+    partition: str | None = None
+    queue: str | None = None
+    resources: Any = None  # ResourceVector | None (imported lazily)
+    walltime_minutes: int = 0
+    intent_digest: str | None = None
+    plan_digest: str | None = None
+    policy_revision: str | None = None
+    scheduler_binding: str | None = None
+    charged: bool = True
+    uncertainty_code: str | None = None
+    owner_bucket: str | None = None
+    shared: bool = False
 
     def __post_init__(self) -> None:
         validate_job_id(self.job_id)
@@ -362,12 +486,56 @@ class JobRecord:
             raise JobError("correlation_token must be a non-empty string")
         if self.remote_state not in (REMOTE_STATE_TARGET, REMOTE_STATE_GATEWAY):
             raise JobError(f"invalid remote_state: {self.remote_state!r}")
+        if (
+            isinstance(self.schema_version, bool)
+            or not isinstance(self.schema_version, int)
+            or self.schema_version < 1
+        ):
+            raise JobError(f"invalid schema_version: {self.schema_version!r}")
+        if not isinstance(self.walltime_minutes, int) or isinstance(
+            self.walltime_minutes, bool
+        ) or self.walltime_minutes < 0:
+            raise JobError("walltime_minutes must be a non-negative integer")
+        if not isinstance(self.charged, bool):
+            raise JobError("charged must be a boolean")
+        if self.resources is not None:
+            if isinstance(self.resources, Mapping):
+                self.resources = _resources_from_payload(self.resources)
+            else:
+                from .slurm_policy import ResourceVector
+
+                values = {}
+                for name in ("nodes", "gpus", "cpus", "memory_mib"):
+                    value = getattr(self.resources, name, None)
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or value < 0
+                    ):
+                        raise JobError(f"invalid resource value for {name!r}")
+                    values[name] = value
+                self.resources = ResourceVector(**values)
+        if self.owner_bucket is None:
+            self.owner_bucket = self.owner_client_id
+        if not isinstance(self.owner_bucket, str) or not self.owner_bucket:
+            raise JobError("owner_bucket must be a non-empty string")
+        # ``shared`` mirrors the kind so a v1 record or direct construction
+        # cannot disagree with the existing kind field.
+        self.shared = self.kind == "shared"
+        if self.scheduler_binding is None:
+            self.scheduler_binding = self.correlation_token
+
+    @property
+    def legacy(self) -> bool:
+        """Whether this record was backfilled from a version-1 snapshot."""
+        return self.schema_version < 2
 
     # -- serialisation ------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
+            "schema_version": self.schema_version,
             "job_id": self.job_id,
             "request_id": self.request_id,
             "owner_client_id": self.owner_client_id,
@@ -398,6 +566,19 @@ class JobRecord:
             "terminal_at": self.terminal_at,
             "created_at_iso": _iso(self.created_at),
             "updated_at_iso": _iso(self.updated_at),
+            "pool_id": self.pool_id,
+            "partition": self.partition,
+            "queue": self.queue,
+            "resources": _resources_to_payload(self.resources),
+            "walltime_minutes": self.walltime_minutes,
+            "intent_digest": self.intent_digest,
+            "plan_digest": self.plan_digest,
+            "policy_revision": self.policy_revision,
+            "scheduler_binding": self.scheduler_binding,
+            "charged": self.charged,
+            "uncertainty_code": self.uncertainty_code,
+            "owner_bucket": self.owner_bucket,
+            "shared": self.shared,
         }
 
     @classmethod
@@ -408,6 +589,58 @@ class JobRecord:
         missing = [name for name in required if name not in payload]
         if missing:
             raise JobError(f"job record is missing fields: {', '.join(missing)}")
+        raw_version = payload.get("version", 1)
+        raw_schema = payload.get("schema_version")
+        if raw_schema is None:
+            schema_version = (
+                2
+                if isinstance(raw_version, int)
+                and not isinstance(raw_version, bool)
+                and raw_version >= 2
+                else 1
+            )
+        else:
+            if isinstance(raw_schema, bool) or not isinstance(raw_schema, int):
+                raise JobError(f"invalid schema_version: {raw_schema!r}")
+            schema_version = raw_schema
+        legacy = schema_version < 2
+        correlation_token = payload.get("correlation_token") or new_correlation_token()
+        if legacy:
+            # Backfill v1 as legacy: never relabel with today's pool/default
+            # queue and never silently re-charge it through the new pool path.
+            extra = {
+                "pool_id": None,
+                "partition": None,
+                "queue": None,
+                "resources": None,
+                "walltime_minutes": 0,
+                "intent_digest": None,
+                "plan_digest": None,
+                "policy_revision": None,
+                "scheduler_binding": correlation_token,
+                "charged": bool(payload.get("charged", True)),
+                "uncertainty_code": None,
+                "owner_bucket": str(payload["owner_client_id"]),
+                "shared": str(payload["kind"]) == "shared",
+            }
+        else:
+            extra = {
+                "pool_id": payload.get("pool_id"),
+                "partition": payload.get("partition"),
+                "queue": payload.get("queue"),
+                "resources": _resources_from_payload(payload.get("resources")),
+                "walltime_minutes": payload.get("walltime_minutes", 0),
+                "intent_digest": payload.get("intent_digest"),
+                "plan_digest": payload.get("plan_digest"),
+                "policy_revision": payload.get("policy_revision"),
+                "scheduler_binding": payload.get("scheduler_binding")
+                or correlation_token,
+                "charged": bool(payload.get("charged", True)),
+                "uncertainty_code": payload.get("uncertainty_code"),
+                "owner_bucket": payload.get("owner_bucket")
+                or str(payload["owner_client_id"]),
+                "shared": bool(payload.get("shared", str(payload["kind"]) == "shared")),
+            }
         return cls(
             job_id=str(payload["job_id"]),
             request_id=str(payload["request_id"]),
@@ -430,7 +663,7 @@ class JobRecord:
             relay_pid=payload.get("relay_pid"),
             generation=int(payload.get("generation") or 0),
             terminal_reason=payload.get("terminal_reason"),
-            correlation_token=payload.get("correlation_token") or new_correlation_token(),
+            correlation_token=correlation_token,
             # A record without the field predates it and kept its cluster state
             # under the gateway's (then shared) state root.
             remote_state=str(payload.get("remote_state") or REMOTE_STATE_GATEWAY),
@@ -439,7 +672,269 @@ class JobRecord:
             submitted_at=payload.get("submitted_at"),
             ready_at=payload.get("ready_at"),
             terminal_at=payload.get("terminal_at"),
+            schema_version=schema_version,
+            **extra,
         )
+
+
+# Convenience alias used by the frozen interface contract.
+DurableJobRecord = JobRecord
+
+
+@dataclass(frozen=True)
+class Admission:
+    """Result of managed admission/dispatch checks (union by ``status``)."""
+
+    status: Literal["replay", "reserved", "conflict", "denied", "retry"]
+    record: JobRecord | None = None
+    dispatch_token: str | None = None
+    code: str | None = None
+    retry_after: int | None = None
+
+
+#: ``authorize_dispatch`` uses the same structured result shape.
+DispatchDecision = Admission
+
+
+@dataclass(frozen=True)
+class RateDecision:
+    allowed: bool
+    retry_after: int | None
+    bucket: str
+    cost: int
+
+
+@dataclass(frozen=True)
+class PoolGuard:
+    """Durable cross-process authority for one ``resource_pool``.
+
+    Acquiring this guard always happens before any narrower target/job lock.
+    It never wraps network I/O: callers release it before scheduler RPCs.
+    """
+
+    pool_id: str
+    state_root: Path
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pool_id, str) or not self.pool_id.strip():
+            raise JobError("pool_id must be a non-empty string")
+        object.__setattr__(self, "state_root", Path(self.state_root))
+
+    def hold(self) -> ContextManager[None]:
+        return self._hold()
+
+    @contextlib.contextmanager
+    def _hold(self):
+        store = JobStore(self.state_root)
+        lock = store._acquire_pool_file_lock(self.pool_id)
+        try:
+            yield None
+        finally:
+            lock.release()
+
+
+def _policy_enabled_target(snapshot: Any, target: str) -> bool:
+    target_cfg = snapshot.config.targets.get(target)
+    if target_cfg is None:
+        return False
+    if getattr(target_cfg, "slurm_policy", None) is not None:
+        return True
+    policy = snapshot.targets.get(target)
+    if policy is None:
+        return False
+    return bool(
+        policy.cluster_id is not None
+        or policy.resource_pool is not None
+        or policy.default_queue is not None
+        or policy.shared_queue is not None
+        or policy.shared_create_default
+        or policy.inspect is not None
+        or policy.discovery is not None
+        or policy.queues
+        or policy.tests
+    )
+
+
+def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
+    if principal in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
+        return OPERATOR_BUCKET
+    if kind == "shared":
+        client_cfg = snapshot.config.clients.get(principal)
+        if client_cfg is not None and getattr(client_cfg, "allow_all", False):
+            return OPERATOR_BUCKET
+    return principal
+
+
+def _resource_values(resources: Any) -> dict[str, int] | None:
+    if resources is None:
+        return None
+    values: dict[str, int] = {}
+    for name in ("nodes", "gpus", "cpus", "memory_mib"):
+        value = getattr(resources, name, None)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        values[name] = value
+    if values["nodes"] < 1:
+        return None
+    return values
+
+
+def _check_profile_caps(
+    resources: dict[str, int],
+    walltime_minutes: int,
+    profile: Any,
+) -> str | None:
+    nodes = resources["nodes"]
+    if nodes > profile.max_nodes:
+        return "plan_invalid"
+    if resources["gpus"] > profile.max_gpus_per_node * nodes:
+        return "plan_invalid"
+    if resources["cpus"] > profile.max_cpus_per_node * nodes:
+        return "plan_invalid"
+    if resources["memory_mib"] > profile.max_mem_mib_per_node * nodes:
+        return "plan_invalid"
+    if (
+        not isinstance(walltime_minutes, int)
+        or isinstance(walltime_minutes, bool)
+        or walltime_minutes <= 0
+        or walltime_minutes > profile.max_time_minutes
+    ):
+        return "plan_invalid"
+    return None
+
+
+def _recheck_grants_for_fields(
+    snapshot: Any,
+    *,
+    principal: str,
+    target: str,
+    kind: str,
+    queue: str | None,
+    partition: str | None,
+    resources: Any,
+    walltime_minutes: int,
+    root_mode: str | None = None,
+    home: str | None = None,
+    association: Any = None,
+) -> str | None:
+    """Re-verify grants and hard caps under the durable pool guard."""
+    cfg = snapshot.config
+    target_cfg = cfg.targets.get(target)
+    client_cfg = cfg.clients.get(principal)
+    if target_cfg is None:
+        return "not_found"
+    if client_cfg is None or not client_cfg.may_access(target):
+        return "operation_denied"
+    policy = snapshot.targets.get(target)
+    client_policy = snapshot.clients.get(principal)
+    if policy is None or client_policy is None:
+        from .slurm_policy import empty_client_slurm_policy, TargetSlurmPolicy
+
+        policy = policy or TargetSlurmPolicy()
+        client_policy = client_policy or empty_client_slurm_policy()
+    values = _resource_values(resources)
+    if values is None:
+        return "invalid_resources"
+    profiled = bool(policy.queues)
+    policy_enabled = _policy_enabled_target(snapshot, target)
+    if profiled:
+        if kind == "shared":
+            if policy.shared_queue is None:
+                return "operation_denied"
+            if queue != policy.shared_queue:
+                return "operation_denied"
+            if queue not in policy.queues:
+                return "not_found"
+            allowed = client_policy.allowed_queues.get(target, frozenset())
+            if queue not in allowed:
+                return "operation_denied"
+            if client_policy.shared_create.get(target) is not True:
+                return "shared_create_denied"
+            if client_cfg.job_limit(target) <= 0:
+                return "operation_denied"
+            if root_mode is not None or home is not None:
+                return "invalid_request"
+        else:
+            if queue is None or queue not in policy.queues:
+                return "not_found"
+            allowed = client_policy.allowed_queues.get(target, frozenset())
+            if queue not in allowed:
+                return "operation_denied"
+        profile = policy.queues.get(queue) if queue is not None else None
+        if profile is None:
+            return "not_found"
+        if kind == "shared":
+            if walltime_minutes != profile.default_time_minutes:
+                return "operation_denied"
+        if partition != profile.partition:
+            return "plan_mismatch"
+        if association is not None and association != profile.association:
+            return "plan_mismatch"
+        caps_code = _check_profile_caps(values, walltime_minutes, profile)
+        if caps_code:
+            return caps_code
+        return None
+    if queue is not None:
+        return "not_found"
+    if kind == "shared" and policy_enabled:
+        if (
+            client_policy.shared_create.get(
+                target, policy.shared_create_default
+            )
+            is not True
+        ):
+            return "shared_create_denied"
+        if root_mode is not None or home is not None:
+            return "invalid_request"
+    if policy_enabled and policy.resource_pool is not None:
+        if values["cpus"] < 1 or values["memory_mib"] < 1:
+            return "pool_state_unpriced"
+    return None
+
+
+def _usage_of(records: Iterable[JobRecord]) -> dict[str, int]:
+    usage = {
+        "active_jobs": 0,
+        "nodes": 0,
+        "gpus": 0,
+        "cpus": 0,
+        "memory_mib": 0,
+    }
+    for record in records:
+        values = _resource_values(record.resources)
+        if values is None:
+            continue
+        usage["active_jobs"] += 1
+        for name in ("nodes", "gpus", "cpus", "memory_mib"):
+            usage[name] += values[name]
+    return usage
+
+
+def _exceeds_usage(
+    usage: Mapping[str, int],
+    request: Mapping[str, int],
+    limits: Any,
+) -> str | None:
+    checks = (
+        ("active_jobs", 1, getattr(limits, "max_active_jobs", None)),
+        ("nodes", request["nodes"], getattr(limits, "max_total_nodes", None)),
+        ("gpus", request["gpus"], getattr(limits, "max_total_gpus", None)),
+        ("cpus", request["cpus"], getattr(limits, "max_total_cpus", None)),
+        (
+            "memory_mib",
+            request["memory_mib"],
+            getattr(limits, "max_total_memory_mib", None),
+        ),
+    )
+    for name, add, limit in checks:
+        if limit is None:
+            continue
+        proposed = usage.get(name, 0) + add
+        if limit == 0 and proposed == 0:
+            continue
+        if proposed > limit:
+            return name
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -556,13 +1051,25 @@ class JobStore:
     ``$STORAGE_ROOT/$SYSTEM/state``); jobs live under ``<state_root>/jobs``.
     """
 
-    def __init__(self, state_root: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        state_root: str | os.PathLike[str],
+        *,
+        rate_limiter: "RateLimiter | None" = None,
+    ) -> None:
         self.state_root = Path(state_root)
         self.jobs_dir = self.state_root / "jobs"
         self.locks_dir = self.jobs_dir / ".locks"
         self.last_scan_errors: list[tuple[str, str]] = []
+        self._rate_limiter = rate_limiter
         self._ensure_dir(self.state_root)
         self._ensure_dir(self.jobs_dir)
+
+    @property
+    def rate_limiter(self) -> "RateLimiter":
+        if self._rate_limiter is None:
+            self._rate_limiter = RateLimiter(self.state_root)
+        return self._rate_limiter
 
     # -- paths --------------------------------------------------------------
 
@@ -810,6 +1317,808 @@ class JobStore:
             identity=f"shared:{target}:{owner}",
         )
 
+    # -- pool guard and managed admission ---------------------------------
+
+    def pool_lock_path(self, pool_id: str) -> Path:
+        if not isinstance(pool_id, str) or not pool_id.strip():
+            raise JobError("pool_id must be a non-empty string")
+        digest = hashlib.sha256(
+            pool_id.encode("utf-8", "surrogatepass")
+        ).hexdigest()[:32]
+        return self.locks_dir / f"pool-{digest}.lock"
+
+    def pool_lock(self, pool_id: str) -> PoolGuard:
+        """Return the single cross-process guard for ``pool_id``."""
+        return PoolGuard(pool_id=pool_id, state_root=self.state_root)
+
+    def _acquire_pool_file_lock(
+        self,
+        pool_id: str,
+        *,
+        timeout: float = 10.0,
+        lease_seconds: float = 60.0,
+        poll_interval: float = 0.01,
+    ) -> _FileLock:
+        path = self.pool_lock_path(pool_id)
+        self._ensure_dir(self.locks_dir)
+        return self._acquire_file_lock(
+            path,
+            timeout=timeout,
+            lease_seconds=lease_seconds,
+            poll_interval=poll_interval,
+            identity=f"pool:{pool_id}",
+        )
+
+    @contextlib.contextmanager
+    def _record_guard(self, record: JobRecord):
+        """Serialize record mutations: pool guard first, then job lock."""
+        if record.pool_id:
+            with self.pool_lock(record.pool_id).hold():
+                yield
+            return
+        lock = self.acquire_lock(record.job_id, timeout=10.0)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _settings_bytes(self, settings: Mapping[str, Any]) -> bytes:
+        lines = []
+        for key in sorted(settings):
+            value = settings[key]
+            text = str(value)
+            if "\n" in text or "\r" in text:
+                raise JobError(f"setting {key!r} contains a newline")
+            lines.append(f"{key}={text}\n")
+        return "".join(lines).encode("utf-8")
+
+    def _new_submission_payload(
+        self,
+        record: JobRecord,
+        dispatch_token: str,
+        *,
+        now: float,
+    ) -> dict[str, Any]:
+        return {
+            "request_id": record.request_id,
+            "correlation_token": record.correlation_token,
+            "kind": record.kind,
+            "target": record.target,
+            "parameters": dict(record.parameters),
+            "root_mode": record.root_mode,
+            "base_digest": record.base_digest,
+            "home": record.home,
+            "status": "intent",
+            "dispatch_state": "reserved",
+            "dispatch_token": dispatch_token,
+            "slurm_job_id": record.slurm_job_id,
+            "intent_digest": record.intent_digest,
+            "plan_digest": record.plan_digest,
+            "policy_revision": record.policy_revision,
+            "queue": record.queue,
+            "partition": record.partition,
+            "walltime_minutes": record.walltime_minutes,
+            "resources": _resources_to_payload(record.resources),
+            "pool_id": record.pool_id,
+            "owner_bucket": record.owner_bucket,
+            "scheduler_binding": record.scheduler_binding,
+            "updated_at": now,
+        }
+
+    def _update_submission(
+        self, record: JobRecord, *, now: float, **updates: Any
+    ) -> None:
+        payload = dict(self.load_submission(record.job_id) or {})
+        payload.update(
+            {
+                "request_id": record.request_id,
+                "correlation_token": record.correlation_token,
+                "kind": record.kind,
+                "target": record.target,
+                "parameters": dict(record.parameters),
+                "root_mode": record.root_mode,
+                "base_digest": record.base_digest,
+                "home": record.home,
+                "slurm_job_id": record.slurm_job_id,
+                "intent_digest": record.intent_digest,
+                "plan_digest": record.plan_digest,
+                "policy_revision": record.policy_revision,
+                "queue": record.queue,
+                "partition": record.partition,
+                "walltime_minutes": record.walltime_minutes,
+                "resources": _resources_to_payload(record.resources),
+                "pool_id": record.pool_id,
+                "owner_bucket": record.owner_bucket,
+                "scheduler_binding": record.scheduler_binding,
+                "updated_at": now,
+            }
+        )
+        payload.update(updates)
+        self.save_submission(record.job_id, payload)
+
+    def _persist_new_job(
+        self,
+        record: JobRecord,
+        dispatch_token: str,
+        *,
+        settings: Mapping[str, Any] | None,
+        now: float,
+    ) -> None:
+        """Stage a new job directory and publish it atomically.
+
+        Until the directory rename succeeds there is no visible ``job.json``
+        (the staging directory name is ignored by :meth:`scan`), so a crash
+        before persistence is safe to retry.
+        """
+        job_id = record.job_id
+        tmp_dir = self.jobs_dir / f".tmp-{job_id}-{uuid.uuid4().hex}"
+        self._ensure_dir(tmp_dir)
+        try:
+            if settings:
+                _atomic_write_bytes(
+                    tmp_dir / "settings.env", self._settings_bytes(settings)
+                )
+            _atomic_write_json(
+                tmp_dir / "submission.json",
+                self._new_submission_payload(record, dispatch_token, now=now),
+            )
+            _atomic_write_json(tmp_dir / "job.json", record.to_dict())
+            destination = self.job_dir(job_id)
+            os.rename(tmp_dir, destination)
+            _fsync_dir(self.jobs_dir)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+    def _abort_unsent_locked(
+        self, record: JobRecord, code: str, now: float
+    ) -> JobRecord:
+        reason = f"dispatch_aborted: {code}"
+        transition(record, TERMINAL, reason=reason, now=now)
+        record.charged = False
+        record.uncertainty_code = None
+        self._update_submission(
+            record,
+            now=now,
+            status="aborted",
+            dispatch_state="aborted",
+            abort_code=code,
+        )
+        self.save_terminal(
+            record.job_id,
+            {
+                "state": record.state,
+                "reason": record.terminal_reason,
+                "aborted_before_dispatch": True,
+                "code": code,
+                "at": record.terminal_at,
+                "authoritative": True,
+            },
+        )
+        self.save_record(record)
+        return record
+
+    def reserve_intent(
+        self,
+        snapshot: Any,
+        request: Any,
+        plan: Any,
+        *,
+        now: float | None = None,
+    ) -> Admission:
+        """Atomically validate, reserve and persist a managed job intent.
+
+        Accepts either a :class:`~compute_mcp.slurm_policy.PlanInput` (the
+        surfaced request) or a legacy-shaped :class:`JobRequest`; both carry
+        the same authenticated principal, target, kind and idempotency key.
+        The returned :class:`Admission` never has a remote effect.
+        """
+        when = _now() if now is None else float(now)
+        from .slurm_policy import (
+            EffectivePlan,
+            PlanInput,
+            PolicyError,
+            empty_client_slurm_policy,
+            effective_pool_limits,
+            resolve_effective_plan,
+        )
+
+        is_plan_input = isinstance(request, PlanInput)
+        if is_plan_input:
+            principal = request.principal
+            target = request.target
+            kind = request.kind
+            request_id = request.request_id
+            parameters: dict[str, Any] = {}
+            root_mode = request.root_mode
+            home = request.home
+            base_digest = None
+            settings = None
+        elif isinstance(request, JobRequest):
+            principal = request.client_id
+            target = request.target
+            kind = request.kind
+            request_id = request.request_id
+            parameters = dict(request.parameters)
+            root_mode = request.root_mode
+            home = request.home
+            base_digest = request.base_digest
+            settings = request.settings
+        else:
+            return Admission(ADMISSION_DENIED, code="invalid_request")
+        if not isinstance(plan, EffectivePlan):
+            return Admission(ADMISSION_DENIED, code="invalid_request")
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or plan.principal != principal
+            or plan.target != target
+            or plan.kind != kind
+            or bool(plan.shared) != (kind == "shared")
+        ):
+            return Admission(ADMISSION_DENIED, code="invalid_request")
+        if not is_plan_input and _policy_enabled_target(snapshot, target):
+            # Profiled/policy-enabled targets reject raw/nested parameters;
+            # only a single typed ``set`` spelling is permitted for the legacy
+            # gateway body shape.
+            if parameters:
+                allowed_override_keys = {
+                    "nodes",
+                    "gpus-per-node",
+                    "cpus-per-node",
+                    "mem-per-node",
+                    "mode",
+                }
+                if (
+                    set(parameters) != {"set"}
+                    or not isinstance(parameters.get("set"), Mapping)
+                    or any(
+                        key not in allowed_override_keys
+                        for key in parameters.get("set", {})
+                    )
+                ):
+                    return Admission(
+                        ADMISSION_DENIED, code="raw_parameters_denied"
+                    )
+
+        target_policy = snapshot.targets.get(target)
+        pool_id = (
+            getattr(target_policy, "resource_pool", None)
+            if target_policy is not None
+            else None
+        )
+        lock_cm: ContextManager[Any]
+        if pool_id:
+            lock_cm = self.pool_lock(pool_id).hold()
+        else:
+            lock_cm = self.quota_lock(principal, target)
+        with lock_cm:
+            records = self.scan()
+            if self.last_scan_errors:
+                return Admission(ADMISSION_DENIED, code="state_corrupt")
+
+            if plan.policy_revision != snapshot.revision:
+                return Admission(ADMISSION_DENIED, code="stale_policy")
+            if is_plan_input:
+                mode = "shared_create" if kind == "shared" else "submit"
+                try:
+                    fresh = resolve_effective_plan(snapshot, request, mode=mode)
+                except PolicyError as exc:
+                    return Admission(ADMISSION_DENIED, code=exc.code)
+                except Exception:  # noqa: BLE001 - fail closed on any resolver error
+                    return Admission(ADMISSION_DENIED, code="plan_invalid")
+                if fresh.intent_digest != plan.intent_digest:
+                    return Admission(ADMISSION_DENIED, code="intent_mismatch")
+                if fresh.plan_digest != plan.plan_digest:
+                    return Admission(ADMISSION_DENIED, code="plan_mismatch")
+            else:
+                denial = _recheck_grants_for_fields(
+                    snapshot,
+                    principal=principal,
+                    target=target,
+                    kind=kind,
+                    queue=plan.queue,
+                    partition=plan.partition,
+                    resources=plan.resources,
+                    walltime_minutes=plan.walltime_minutes,
+                    root_mode=root_mode,
+                    home=home,
+                    association=getattr(plan, "association", None),
+                )
+                if denial is not None:
+                    return Admission(ADMISSION_DENIED, code=denial)
+
+            # Scoped idempotency: owner + target + request id.
+            existing: JobRecord | None = None
+            for record in records:
+                if (
+                    record.request_id == request_id
+                    and record.owner_client_id == principal
+                    and record.target == target
+                ):
+                    existing = record
+                    break
+            if existing is not None:
+                if existing.schema_version >= 2 and existing.intent_digest is not None:
+                    if existing.intent_digest == plan.intent_digest:
+                        return Admission(ADMISSION_REPLAY, record=existing)
+                    return Admission(
+                        ADMISSION_CONFLICT, code="request_id_conflict"
+                    )
+                if isinstance(request, JobRequest) and _record_signature(
+                    existing
+                ) == _request_signature_of(request):
+                    return Admission(ADMISSION_REPLAY, record=existing)
+                return Admission(ADMISSION_CONFLICT, code="request_id_conflict")
+
+            owner_bucket = _owner_bucket_for(snapshot, principal, kind)
+            request_values = _resource_values(plan.resources)
+            if request_values is None:
+                return Admission(ADMISSION_DENIED, code="invalid_resources")
+
+            # Fail closed on active-but-uncharged or unpriced pooled state.
+            active_records: list[JobRecord] = []
+            for record in records:
+                if record.state == TERMINAL:
+                    continue
+                if not record.charged:
+                    return Admission(
+                        ADMISSION_DENIED, code="state_inconsistent"
+                    )
+                active_records.append(record)
+
+            if pool_id:
+                pool_members = {
+                    name
+                    for name, policy in snapshot.targets.items()
+                    if getattr(policy, "resource_pool", None) == pool_id
+                }
+                pool_records: list[JobRecord] = []
+                for record in active_records:
+                    if record.target in pool_members:
+                        if (
+                            record.legacy
+                            or record.resources is None
+                            or record.pool_id != pool_id
+                        ):
+                            return Admission(
+                                ADMISSION_DENIED, code="pool_state_unpriced"
+                            )
+                        pool_records.append(record)
+                    elif record.pool_id == pool_id:
+                        if record.legacy or record.resources is None:
+                            return Admission(
+                                ADMISSION_DENIED, code="pool_state_unpriced"
+                            )
+                        pool_records.append(record)
+                pool_policy = snapshot.pools.get(pool_id)
+                if pool_policy is None:
+                    return Admission(ADMISSION_DENIED, code="pool_missing")
+                if request_values["cpus"] < 1 or request_values["memory_mib"] < 1:
+                    return Admission(
+                        ADMISSION_DENIED, code="pool_state_unpriced"
+                    )
+                client_policy = snapshot.clients.get(principal)
+                if client_policy is None:
+                    client_policy = empty_client_slurm_policy()
+                empty_client = empty_client_slurm_policy()
+                root_limits = effective_pool_limits(
+                    pool_policy, empty_client, None
+                )
+                partition_limits = effective_pool_limits(
+                    pool_policy, empty_client, plan.partition
+                )
+                client_limits = effective_pool_limits(
+                    pool_policy, client_policy, None
+                )
+                root_usage = _usage_of(pool_records)
+                partition_usage = _usage_of(
+                    rec
+                    for rec in pool_records
+                    if rec.partition == plan.partition
+                )
+                client_usage = _usage_of(
+                    rec
+                    for rec in pool_records
+                    if (rec.owner_bucket or rec.owner_client_id) == owner_bucket
+                )
+                if _exceeds_usage(root_usage, request_values, root_limits):
+                    return Admission(
+                        ADMISSION_DENIED, code="pool_quota_exceeded"
+                    )
+                if _exceeds_usage(
+                    partition_usage, request_values, partition_limits
+                ):
+                    return Admission(
+                        ADMISSION_DENIED, code="partition_quota_exceeded"
+                    )
+                if _exceeds_usage(client_usage, request_values, client_limits):
+                    return Admission(
+                        ADMISSION_DENIED, code="client_quota_exceeded"
+                    )
+
+            client_cfg = snapshot.config.clients.get(principal)
+            if client_cfg is None:
+                return Admission(ADMISSION_DENIED, code="operation_denied")
+            if kind == "private":
+                limit = client_cfg.job_limit(target)
+                used = sum(
+                    1
+                    for rec in active_records
+                    if rec.kind == "private"
+                    and rec.owner_client_id == principal
+                    and rec.target == target
+                )
+                if limit == 0 or used + 1 > limit:
+                    return Admission(
+                        ADMISSION_DENIED, code="job_limit_exceeded"
+                    )
+            elif kind == "shared" and _policy_enabled_target(snapshot, target):
+                if pool_id is None and client_cfg.job_limit(target) <= 0:
+                    # Unprofiled policy-enabled shared work still requires an
+                    # explicit grant; private allowance zero only blocks
+                    # profiled creation unless explicitly granted.
+                    pass
+            if plan.queue is not None:
+                client_policy = snapshot.clients.get(principal)
+                if client_policy is None:
+                    client_policy = empty_client_slurm_policy()
+                qlimit = client_policy.queue_limits.get(target, {}).get(
+                    plan.queue
+                )
+                if qlimit is not None:
+                    used_queue = sum(
+                        1
+                        for rec in active_records
+                        if (rec.owner_bucket or rec.owner_client_id)
+                        == owner_bucket
+                        and rec.target == target
+                        and rec.queue == plan.queue
+                    )
+                    if qlimit == 0 or used_queue + 1 > qlimit:
+                        return Admission(
+                            ADMISSION_DENIED, code="queue_quota_exceeded"
+                        )
+
+            if pool_id:
+                rate_decision = self.rate_limiter._consume_locked(
+                    snapshot,
+                    pool_id,
+                    principal,
+                    "submissions",
+                    REMOTE_COSTS["submit"],
+                    now=when,
+                )
+                if not rate_decision.allowed:
+                    if rate_decision.retry_after is not None:
+                        return Admission(
+                            ADMISSION_RETRY,
+                            code="rate_limited",
+                            retry_after=rate_decision.retry_after,
+                        )
+                    return Admission(
+                        ADMISSION_DENIED, code="rate_state_unavailable"
+                    )
+
+            job_id = new_job_id()
+            dispatch_token = "dispatch-" + uuid.uuid4().hex
+            correlation_token = new_correlation_token()
+            record = JobRecord(
+                job_id=job_id,
+                request_id=request_id,
+                owner_client_id=principal,
+                target=target,
+                kind=kind,
+                parameters=parameters,
+                root_mode=root_mode,
+                base_digest=base_digest,
+                home=home,
+                state=SUBMITTING,
+                correlation_token=correlation_token,
+                created_at=when,
+                updated_at=when,
+                schema_version=2,
+                pool_id=pool_id,
+                partition=plan.partition,
+                queue=plan.queue,
+                resources=plan.resources,
+                walltime_minutes=plan.walltime_minutes,
+                intent_digest=plan.intent_digest,
+                plan_digest=plan.plan_digest,
+                policy_revision=plan.policy_revision,
+                scheduler_binding=correlation_token,
+                charged=True,
+                uncertainty_code=None,
+                owner_bucket=owner_bucket,
+                shared=kind == "shared",
+            )
+            try:
+                self._persist_new_job(
+                    record,
+                    dispatch_token,
+                    settings=settings,
+                    now=when,
+                )
+            except Exception:  # noqa: BLE001 - disk failure fails closed
+                return Admission(
+                    ADMISSION_DENIED, code="state_write_failed"
+                )
+            return Admission(
+                ADMISSION_RESERVED,
+                record=record,
+                dispatch_token=dispatch_token,
+            )
+
+    def authorize_dispatch(
+        self,
+        job_id: str,
+        dispatch_token: str,
+        snapshot: Any,
+        *,
+        now: float | None = None,
+    ) -> Admission:
+        """Recheck grants/revision under the guard and mark submitting.
+
+        The lock is released before returning; the caller performs the remote
+        submission outside any durable lock.  A revoked/stale unsent intent is
+        aborted and released exactly once.
+        """
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        try:
+            outer = self.load_record(job_id)
+        except JobNotFound:
+            return Admission(ADMISSION_DENIED, code="job_not_found")
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if not isinstance(dispatch_token, str) or not dispatch_token:
+                return Admission(
+                    ADMISSION_DENIED, record=record, code="invalid_dispatch_token"
+                )
+            submission = self.load_submission(job_id) or {}
+            if submission.get("dispatch_token") != dispatch_token:
+                return Admission(
+                    ADMISSION_DENIED, record=record, code="invalid_dispatch_token"
+                )
+            if record.state == TERMINAL:
+                return Admission(
+                    ADMISSION_DENIED, record=record, code="job_terminal"
+                )
+            status = submission.get("status")
+            if record.state != SUBMITTING or status != "intent":
+                return Admission(
+                    ADMISSION_DENIED, record=record, code="already_dispatched"
+                )
+            if record.policy_revision != snapshot.revision:
+                aborted = self._abort_unsent_locked(
+                    record, "stale_policy", when
+                )
+                return Admission(
+                    ADMISSION_DENIED, record=aborted, code="stale_policy"
+                )
+            denial = _recheck_grants_for_fields(
+                snapshot,
+                principal=record.owner_client_id,
+                target=record.target,
+                kind=record.kind,
+                queue=record.queue,
+                partition=record.partition,
+                resources=record.resources,
+                walltime_minutes=record.walltime_minutes,
+                root_mode=record.root_mode,
+                home=record.home,
+            )
+            if denial is not None:
+                aborted = self._abort_unsent_locked(record, denial, when)
+                return Admission(ADMISSION_DENIED, record=aborted, code=denial)
+            # Persist the authorization marker before releasing the guard so a
+            # crash after this point can never be retried as a new dispatch.
+            self._update_submission(
+                record,
+                now=when,
+                status="submitting",
+                dispatch_state="submitting",
+                authorized_at=when,
+            )
+            record.updated_at = when
+            record.uncertainty_code = None
+            self.save_record(record)
+            return Admission(
+                ADMISSION_RESERVED,
+                record=record,
+                dispatch_token=dispatch_token,
+            )
+
+    def record_ack(
+        self,
+        job_id: str,
+        slurm_job_id: str,
+        cluster: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Idempotently persist a scheduler acknowledgement (charge held)."""
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        if not _valid_slurm_id(str(slurm_job_id)):
+            raise JobError(f"invalid scheduler job id: {slurm_job_id!r}")
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                return record
+            sid = str(slurm_job_id).strip()
+            if record.slurm_job_id and record.slurm_job_id != sid:
+                record.uncertainty_code = "scheduler_id_conflict"
+                record.updated_at = when
+                self._update_submission(record, now=when, status="unknown")
+                self.save_record(record)
+                return record
+            record.slurm_job_id = sid
+            if cluster is not None:
+                record.cluster = cluster
+            if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                transition(record, PENDING, now=when)
+            else:
+                record.updated_at = when
+            record.uncertainty_code = None
+            self.save_scheduler(
+                record.job_id,
+                {
+                    "slurm_job_id": record.slurm_job_id,
+                    "cluster": record.cluster,
+                    "scheduler_state": record.scheduler_state,
+                    "managed_job_id": record.job_id,
+                    "scheduler_binding": record.scheduler_binding,
+                    "updated_at": when,
+                },
+            )
+            self._update_submission(
+                record,
+                now=when,
+                status="accepted",
+                dispatch_state="submitted",
+                accepted_at=when,
+            )
+            self.save_record(record)
+            return record
+
+    def record_uncertain(
+        self,
+        job_id: str,
+        code: str = "submit_uncertain",
+        *,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Mark an ambiguous outcome; the full charge is retained."""
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                return record
+            record.uncertainty_code = code
+            if record.state == SUBMITTING:
+                transition(
+                    record,
+                    SUBMISSION_UNKNOWN,
+                    reason=reason or code,
+                    now=when,
+                )
+            else:
+                record.updated_at = when
+            self._update_submission(
+                record,
+                now=when,
+                status="unknown",
+                uncertainty_code=code,
+            )
+            self.save_record(record)
+            return record
+
+    def record_rejection(
+        self,
+        job_id: str,
+        reason: str = "scheduler_rejected",
+        *,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Definitive rejection proving no job exists; release once."""
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                if record.charged:
+                    record.charged = False
+                    record.updated_at = when
+                    self.save_record(record)
+                return record
+            transition(record, TERMINAL, reason=reason, now=when)
+            record.charged = False
+            record.uncertainty_code = None
+            self.save_terminal(
+                record.job_id,
+                {
+                    "state": record.state,
+                    "reason": record.terminal_reason,
+                    "scheduler_state": record.scheduler_state,
+                    "slurm_job_id": record.slurm_job_id,
+                    "at": record.terminal_at,
+                    "authoritative": True,
+                    "rejected": True,
+                },
+            )
+            self._update_submission(
+                record,
+                now=when,
+                status="rejected",
+                dispatch_state="rejected",
+            )
+            self.save_record(record)
+            return record
+
+    def record_terminal(
+        self,
+        job_id: str,
+        reason: str = "terminal",
+        *,
+        scheduler_state: str | None = None,
+        slurm_job_id: str | None = None,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Persist authoritative terminal evidence and release the charge once."""
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                if record.charged:
+                    record.charged = False
+                    record.updated_at = when
+                    self.save_record(record)
+                return record
+            if slurm_job_id is not None:
+                record.slurm_job_id = str(slurm_job_id)
+            if scheduler_state is not None:
+                record.scheduler_state = (
+                    normalize_scheduler_state(scheduler_state)
+                    or scheduler_state
+                )
+            transition(
+                record,
+                TERMINAL,
+                reason=reason,
+                scheduler_state=record.scheduler_state,
+                now=when,
+            )
+            record.charged = False
+            record.uncertainty_code = None
+            self.save_terminal(
+                record.job_id,
+                {
+                    "state": record.state,
+                    "reason": record.terminal_reason,
+                    "scheduler_state": record.scheduler_state,
+                    "slurm_job_id": record.slurm_job_id,
+                    "at": record.terminal_at,
+                    "authoritative": True,
+                },
+            )
+            self._update_submission(
+                record,
+                now=when,
+                status="terminal",
+                dispatch_state="terminal",
+                terminal_reason=record.terminal_reason,
+            )
+            self.save_record(record)
+            return record
+
     @staticmethod
     def _read_lock_file(path: Path) -> dict[str, Any] | None:
         return _read_json(path)
@@ -955,6 +2264,269 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     if not isinstance(payload, dict):
         return None
     return payload
+
+
+# ---------------------------------------------------------------------------
+# Persistent rolling-window rate limiter
+# ---------------------------------------------------------------------------
+
+
+class _CorruptRateState(Exception):
+    """Persistent rate-limit state is unreadable; fail closed without reset."""
+
+
+class RateLimiter:
+    """Durable rolling 60-second rate limiter per pool/principal/bucket.
+
+    State lives under ``<state_root>/rate/`` and every mutation is serialized
+    by the same :class:`PoolGuard` used for admission.  Failed remote calls
+    stay counted because callers consume before the RPC and nothing refunds.
+    Operator calls use a separate reserved bucket (120/min/pool) and never
+    consume or block the agent bucket.
+    """
+
+    def __init__(
+        self,
+        state_root: str | os.PathLike[str],
+        snapshot: Any = None,
+        *,
+        limits: Mapping[str, Any] | None = None,
+        window_seconds: int = RATE_WINDOW_SECONDS,
+        operator_reserve: int = OPERATOR_RESERVE_PER_POOL_PER_MINUTE,
+    ) -> None:
+        if (
+            isinstance(window_seconds, bool)
+            or not isinstance(window_seconds, int)
+            or window_seconds <= 0
+        ):
+            raise ValueError("window_seconds must be a positive integer")
+        if (
+            isinstance(operator_reserve, bool)
+            or not isinstance(operator_reserve, int)
+            or operator_reserve <= 0
+        ):
+            raise ValueError("operator_reserve must be a positive integer")
+        self.state_root = Path(state_root)
+        self.rate_dir = self.state_root / "rate"
+        self._snapshot = snapshot
+        self._limits = limits
+        self.window_seconds = window_seconds
+        self.operator_reserve = operator_reserve
+
+    def set_snapshot(self, snapshot: Any) -> None:
+        self._snapshot = snapshot
+
+    def state_path(self, pool_id: str) -> Path:
+        if not isinstance(pool_id, str) or not pool_id.strip():
+            raise JobError("pool_id must be a non-empty string")
+        digest = hashlib.sha256(
+            pool_id.encode("utf-8", "surrogatepass")
+        ).hexdigest()[:32]
+        return self.rate_dir / f"pool-{digest}.json"
+
+    def _limit_for(
+        self, pool_id: str, bucket: str, snapshot: Any = None
+    ) -> int | None:
+        policy_snapshot = snapshot if snapshot is not None else self._snapshot
+        attr = {
+            "submissions": "max_submissions_per_minute",
+            "inspections": "max_inspections_per_minute",
+            "tests": "max_tests_per_minute",
+        }[bucket]
+        if policy_snapshot is not None:
+            pool = policy_snapshot.pools.get(pool_id)
+            if pool is None:
+                return None
+            return getattr(pool, attr)
+        if self._limits is not None:
+            entry = self._limits.get(pool_id)
+            if entry is None:
+                return None
+            if isinstance(entry, Mapping):
+                return entry.get(bucket, entry.get(attr))
+            return getattr(entry, attr, None)
+        return None
+
+    def _load_events(self, pool_id: str, path: Path) -> list[dict[str, Any]]:
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _CorruptRateState() from exc
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            raise _CorruptRateState()
+        events = raw.get("events")
+        if not isinstance(events, list):
+            raise _CorruptRateState()
+        parsed: list[dict[str, Any]] = []
+        for entry in events:
+            if not isinstance(entry, dict):
+                raise _CorruptRateState()
+            t = entry.get("t")
+            principal = entry.get("principal")
+            bucket = entry.get("bucket")
+            cost = entry.get("cost")
+            if (
+                isinstance(t, bool)
+                or not isinstance(t, (int, float))
+                or not math.isfinite(float(t))
+            ):
+                raise _CorruptRateState()
+            if not isinstance(principal, str) or not principal:
+                raise _CorruptRateState()
+            if bucket not in RATE_BUCKETS:
+                raise _CorruptRateState()
+            if isinstance(cost, bool) or not isinstance(cost, int) or cost < 1:
+                raise _CorruptRateState()
+            parsed.append(
+                {
+                    "t": float(t),
+                    "principal": principal,
+                    "bucket": bucket,
+                    "cost": cost,
+                }
+            )
+        return parsed
+
+    def _save_events(
+        self, pool_id: str, path: Path, events: list[dict[str, Any]]
+    ) -> None:
+        self.rate_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with contextlib.suppress(OSError):
+            os.chmod(self.rate_dir, 0o700)
+        _atomic_write_json(
+            path,
+            {"version": 1, "pool_id": pool_id, "events": events},
+        )
+
+    def _retry_after_for(
+        self,
+        events: list[dict[str, Any]],
+        limit: int,
+        cost: int,
+        now: float,
+    ) -> int | None:
+        total = sum(entry["cost"] for entry in events)
+        if total + cost <= limit:
+            return None
+        if cost > limit:
+            return self.window_seconds
+        remaining = total
+        for entry in sorted(events, key=lambda item: item["t"]):
+            remaining -= entry["cost"]
+            if remaining + cost <= limit:
+                delta = (entry["t"] + self.window_seconds) - now
+                if delta <= 0:
+                    return 1
+                return max(1, min(self.window_seconds, int(math.ceil(delta))))
+        return self.window_seconds
+
+    def _consume_locked(
+        self,
+        snapshot: Any,
+        pool_id: str,
+        principal: str,
+        bucket: str,
+        cost: int,
+        *,
+        now: float,
+    ) -> RateDecision:
+        if bucket not in RATE_BUCKETS:
+            raise ValueError(f"invalid rate-limit bucket: {bucket!r}")
+        if not isinstance(principal, str) or not principal:
+            raise ValueError("principal must be a non-empty string")
+        if (
+            isinstance(cost, bool)
+            or not isinstance(cost, int)
+            or cost < 1
+        ):
+            raise ValueError("cost must be a positive integer")
+        path = self.state_path(pool_id)
+        try:
+            events = self._load_events(pool_id, path)
+        except _CorruptRateState:
+            return RateDecision(False, None, bucket, cost)
+        cutoff = float(now) - self.window_seconds
+        retained = [entry for entry in events if entry["t"] > cutoff]
+        limit = self._limit_for(pool_id, bucket, snapshot)
+        if principal == OPERATOR_PRINCIPAL:
+            operator_events = [
+                entry
+                for entry in retained
+                if entry["principal"] == OPERATOR_PRINCIPAL
+                and entry["bucket"] == bucket
+            ]
+            retry = self._retry_after_for(
+                operator_events, self.operator_reserve, cost, float(now)
+            )
+            if retry is not None:
+                return RateDecision(False, retry, bucket, cost)
+            retained.append(
+                {
+                    "t": float(now),
+                    "principal": OPERATOR_PRINCIPAL,
+                    "bucket": bucket,
+                    "cost": cost,
+                }
+            )
+            try:
+                self._save_events(pool_id, path, retained)
+            except OSError:
+                return RateDecision(False, None, bucket, cost)
+            return RateDecision(True, None, bucket, cost)
+        if limit is None:
+            # No configured pool rate limit; do not create unbounded state.
+            return RateDecision(True, None, bucket, cost)
+        principal_events = [
+            entry
+            for entry in retained
+            if entry["principal"] == principal and entry["bucket"] == bucket
+        ]
+        aggregate_events = [
+            entry
+            for entry in retained
+            if entry["principal"] != OPERATOR_PRINCIPAL
+            and entry["bucket"] == bucket
+        ]
+        retry_values: list[int | None] = [
+            self._retry_after_for(principal_events, limit, cost, float(now)),
+            self._retry_after_for(aggregate_events, limit, cost, float(now)),
+        ]
+        retries = [value for value in retry_values if value is not None]
+        if retries:
+            return RateDecision(False, max(retries), bucket, cost)
+        retained.append(
+            {
+                "t": float(now),
+                "principal": principal,
+                "bucket": bucket,
+                "cost": cost,
+            }
+        )
+        try:
+            self._save_events(pool_id, path, retained)
+        except OSError:
+            return RateDecision(False, None, bucket, cost)
+        return RateDecision(True, None, bucket, cost)
+
+    def consume(
+        self,
+        pool_id: str,
+        principal: str,
+        bucket: Literal["submissions", "inspections", "tests"],
+        cost: int,
+        *,
+        now: float | None = None,
+    ) -> RateDecision:
+        """Check and persist one rate charge under the pool guard."""
+        when = _now() if now is None else float(now)
+        if bucket not in RATE_BUCKETS:
+            raise ValueError(f"invalid rate-limit bucket: {bucket!r}")
+        with JobStore(self.state_root).pool_lock(pool_id).hold():
+            return self._consume_locked(
+                None, pool_id, principal, bucket, cost, now=when
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1483,7 +3055,8 @@ class JobManager:
 
     def _persist_terminal(self, record: JobRecord, reason: str) -> None:
         transition(record, TERMINAL, reason=reason, now=self._now())
-        self.store.save_record(record)
+        record.charged = False
+        record.uncertainty_code = None
         self.store.save_terminal(
             record.job_id,
             {
@@ -1492,8 +3065,10 @@ class JobManager:
                 "scheduler_state": record.scheduler_state,
                 "slurm_job_id": record.slurm_job_id,
                 "at": record.terminal_at,
+                "authoritative": True,
             },
         )
+        self.store.save_record(record)
 
     # -- submission ---------------------------------------------------------
 
@@ -1555,6 +3130,7 @@ class JobManager:
                 reason=f"submit_error: {exc!r}",
                 now=self._now(),
             )
+            record.uncertainty_code = "submit_uncertain"
             self.store.save_record(record)
             self.store.save_submission(
                 record.job_id, self._submission_payload(record, "unknown")
@@ -1570,6 +3146,7 @@ class JobManager:
                 reason=f"invalid_scheduler_id: {result!r}",
                 now=self._now(),
             )
+            record.uncertainty_code = "invalid_scheduler_id"
             self.store.save_record(record)
             self.store.save_submission(
                 record.job_id, self._submission_payload(record, "unknown")
@@ -1594,6 +3171,85 @@ class JobManager:
         self._phase("after_submit_persist", record)
         self._phase("before_response", record)
         return record
+
+    async def submit_managed(
+        self,
+        plan: Any,
+        request: Any,
+        snapshot: Any,
+    ) -> JobRecord:
+        """Managed submission: reserve, authorize and dispatch exactly once.
+
+        Denials never invoke the scheduler.  The durable pool guard is
+        released before the remote ``submit`` call; ambiguous outcomes are
+        marked uncertain and never retried automatically.
+        """
+        await self.ensure_reconciled()
+        request_id = getattr(request, "request_id", None)
+        admission = self.store.reserve_intent(
+            snapshot, request, plan, now=self._now()
+        )
+        if admission.status == ADMISSION_REPLAY:
+            if admission.record is None:  # pragma: no cover - defensive
+                raise JobError("replay without a durable record")
+            return admission.record
+        if admission.status == ADMISSION_CONFLICT:
+            raise RequestIdConflict(str(request_id))
+        if admission.status in (ADMISSION_DENIED, ADMISSION_RETRY):
+            raise AdmissionDenied(
+                admission.code or "admission_denied",
+                retry_after=admission.retry_after,
+            )
+        if admission.status != ADMISSION_RESERVED or admission.record is None:
+            raise AdmissionDenied(admission.code or "admission_denied")
+        record = admission.record
+        token = admission.dispatch_token or ""
+        decision = self.store.authorize_dispatch(
+            record.job_id, token, snapshot, now=self._now()
+        )
+        if decision.status != ADMISSION_RESERVED:
+            raise AdmissionDenied(
+                decision.code or "dispatch_denied",
+                retry_after=decision.retry_after,
+            )
+        if decision.record is not None:
+            record = decision.record
+        # Lock is released; the frozen plan is dispatched once.
+        self._phase("before_submit", record)
+        try:
+            result = await self._call(self.scheduler.submit, record)
+        except SchedulerRejected as exc:
+            self.store.record_rejection(
+                record.job_id,
+                f"scheduler_rejected: {exc}",
+                now=self._now(),
+            )
+            raise SubmissionRejected(record, exc) from exc
+        except Exception as exc:  # noqa: BLE001 - ambiguous outcome
+            self.store.record_uncertain(
+                record.job_id,
+                code="submit_uncertain",
+                reason=f"submit_error: {exc!r}",
+                now=self._now(),
+            )
+            raise SubmissionUncertain(record, exc) from exc
+        slurm_job_id, cluster = _split_submit_result(result)
+        if not _valid_slurm_id(slurm_job_id):
+            self.store.record_uncertain(
+                record.job_id,
+                code="invalid_scheduler_id",
+                reason=f"invalid_scheduler_id: {result!r}",
+                now=self._now(),
+            )
+            raise SubmissionUncertain(record, ValueError("invalid scheduler job id"))
+        # ---- crash window: scheduler accepted, numeric id not yet persisted.
+        self._phase("after_submit_accept", record)
+        acked = self.store.record_ack(
+            record.job_id, slurm_job_id, cluster, now=self._now()
+        )
+        self._phase("after_submit_persist", acked)
+        self._phase("before_response", acked)
+        return acked
 
     # -- readiness ----------------------------------------------------------
 
@@ -1762,9 +3418,11 @@ class JobManager:
             await self.quota.mark(record.job_id, record.state)
             return record
 
-        # Unknown / suspended / other states: record the observation only.
+        # Unknown / suspended / requeued / other states: record the
+        # observation only and keep the full durable charge.
         self.store.save_scheduler(record.job_id, self._scheduler_payload(record, state))
         self.store.save_record(record)
+        await self.quota.mark(record.job_id, record.state)
         return record
 
     @staticmethod
@@ -1861,7 +3519,8 @@ class JobManager:
                 # still occupies its slot; leave it for an operator.
                 report.uncertain += 1
                 return
-            found = await self._find_by_token_async(record.correlation_token)
+            binding = record.scheduler_binding or record.correlation_token
+            found = await self._find_by_token_async(binding)
             if not found:
                 if record.state == SUBMITTING:
                     transition(
@@ -1870,6 +3529,7 @@ class JobManager:
                         reason="reconcile_no_scheduler_record",
                         now=self._now(),
                     )
+                    record.uncertainty_code = "reconcile_no_scheduler_record"
                     self.store.save_record(record)
                     self.store.save_submission(
                         record.job_id, self._submission_payload(record, "unknown")

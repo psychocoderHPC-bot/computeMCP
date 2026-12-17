@@ -18,6 +18,7 @@ its own.  The four themes are:
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import socket
 import threading
@@ -26,7 +27,9 @@ import time
 import pytest
 
 from compute_mcp import jobs
+from compute_mcp.config import parse_config
 from compute_mcp.jobs import (
+    AdmissionDenied,
     JobManager,
     JobRecord,
     JobRequest,
@@ -35,6 +38,17 @@ from compute_mcp.jobs import (
     QuotaExceeded,
     QuotaManager,
     RequestIdConflict,
+)
+from compute_mcp.slurm_policy import (
+    PlanInput,
+    PolicyError,
+    resolve_effective_plan,
+)
+from test_quota_concurrency import (
+    ManagedScheduler,
+    base_managed_raw,
+    plan_for,
+    snapshot_for,
 )
 
 
@@ -388,3 +402,298 @@ async def test_cancelling_holds_the_slot_until_terminal_is_confirmed(tmp_path):
     terminal = await manager.poll(record.job_id)
     assert terminal.state == jobs.TERMINAL
     assert quota.counted("agent", "hal") == 0
+
+
+# ---------------------------------------------------------------------------
+# P02 / P03: ownership, shared charging and revocation cleanup (managed path)
+# ---------------------------------------------------------------------------
+
+
+def test_p03_foreign_request_id_is_owner_scoped_and_hidden_alias_denied(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"), scheduler, QuotaManager({}, default_limit=100)
+    )
+    request_a = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="shared-key"
+    )
+    plan_a = resolve_effective_plan(snapshot, request_a, mode="submit")
+    record_a = asyncio.run(
+        manager.submit_managed(plan_a, request_a, snapshot)
+    )
+
+    # B reuses the same idempotency key; scoping is owner+target so B gets its
+    # own job, never A's record or metadata.
+    request_b = PlanInput(
+        principal="B", target="rosi", queue="short", request_id="shared-key"
+    )
+    plan_b = resolve_effective_plan(snapshot, request_b, mode="submit")
+    record_b = asyncio.run(
+        manager.submit_managed(plan_b, request_b, snapshot)
+    )
+    assert record_b.job_id != record_a.job_id
+    assert record_b.owner_client_id == "B"
+    assert record_a.owner_client_id == "A"
+    assert record_b.owner_bucket == "B"
+    assert scheduler.submit_calls == 2
+    store = manager.store
+    assert store.find_by_request_id("shared-key", "A").job_id == record_a.job_id
+    assert store.find_by_request_id("shared-key", "B").job_id == record_b.job_id
+    assert store.find_by_request_id("shared-key", "C") is None
+
+    # B has no grant for the hidden ``long`` alias: resolution denies before
+    # any reservation or remote effect.
+    hidden = PlanInput(
+        principal="B", target="rosi", queue="long", request_id="b-hidden"
+    )
+    with pytest.raises(PolicyError) as excinfo:
+        resolve_effective_plan(snapshot, hidden, mode="submit")
+    assert excinfo.value.code in ("operation_denied", "not_found")
+    assert scheduler.submit_calls == 2
+    # Presenting A's plan with B's principal is rejected as invalid.
+    denied = store.reserve_intent(
+        snapshot,
+        PlanInput(
+            principal="B", target="rosi", queue="long", request_id="b-forged"
+        ),
+        plan_for(snapshot, "A", "rosi", queue="long", request_id="b-forged"),
+        now=1700.0,
+    )
+    assert denied.status == "denied"
+    assert denied.code == "invalid_request"
+    assert len(store.scan()) == 2
+
+
+def test_p02_shared_job_is_charged_once_to_creator_and_obeys_pool_limits(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"), scheduler, QuotaManager({}, default_limit=100)
+    )
+    shared_request = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="shared-one",
+    )
+    shared_plan = resolve_effective_plan(snapshot, shared_request, mode="shared_create")
+    shared = asyncio.run(
+        manager.submit_managed(shared_plan, shared_request, snapshot)
+    )
+    assert shared.kind == "shared"
+    assert shared.shared is True
+    assert shared.charged is True
+    assert shared.owner_bucket == "A"
+    assert shared.queue == "short"
+    # One durable record, counted once in the pool and charged to its creator.
+    store = manager.store
+    active = [r for r in store.scan() if r.state != jobs.TERMINAL and r.charged]
+    assert [r.job_id for r in active] == [shared.job_id]
+    assert shared.resources.nodes == 1
+
+    # Shared work does not consume the private job_limits slot, but it does
+    # consume the creator's pool resource limits (max-active-jobs=2).
+    private_request = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="priv-one"
+    )
+    private_plan = resolve_effective_plan(snapshot, private_request, mode="submit")
+    private = asyncio.run(
+        manager.submit_managed(private_plan, private_request, snapshot)
+    )
+    assert private.kind == "private"
+    # Third job for A exceeds client resource max-active-jobs=2 (shared counts).
+    third_request = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="priv-two"
+    )
+    third_plan = resolve_effective_plan(snapshot, third_request, mode="submit")
+    with pytest.raises(AdmissionDenied) as excinfo:
+        asyncio.run(manager.submit_managed(third_plan, third_request, snapshot))
+    assert excinfo.value.code == "client_quota_exceeded"
+    assert scheduler.submit_calls == 2
+
+    # B lacks shared_create and any implicit shared path is denied.
+    b_shared = PlanInput(
+        principal="B",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="b-shared",
+    )
+    with pytest.raises(PolicyError):
+        resolve_effective_plan(snapshot, b_shared, mode="shared_create")
+    # A shared profile is pinned to its fixed queue; switching queue is denied.
+    switched = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue="long",
+        request_id="shared-switch",
+    )
+    with pytest.raises(PolicyError):
+        resolve_effective_plan(snapshot, switched, mode="shared_create")
+
+
+def test_p02_shared_and_private_share_queue_limit_without_bypass(tmp_path):
+    raw = base_managed_raw()
+    raw["clients"]["A"]["queue_limits"]["rosi"]["short"] = 1
+    cfg, snapshot = snapshot_for(raw)
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"), scheduler, QuotaManager({}, default_limit=100)
+    )
+    shared_request = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="shared-q",
+    )
+    shared_plan = resolve_effective_plan(snapshot, shared_request, mode="shared_create")
+    asyncio.run(manager.submit_managed(shared_plan, shared_request, snapshot))
+    assert shared_plan.queue == "short"
+
+    private_short = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="priv-short"
+    )
+    private_plan = resolve_effective_plan(snapshot, private_short, mode="submit")
+    with pytest.raises(AdmissionDenied) as excinfo:
+        asyncio.run(
+            manager.submit_managed(private_plan, private_short, snapshot)
+        )
+    assert excinfo.value.code == "queue_quota_exceeded"
+    assert scheduler.submit_calls == 1
+    # A different queue is not blocked by the short queue limit.
+    private_long = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="priv-long"
+    )
+    long_plan = resolve_effective_plan(snapshot, private_long, mode="submit")
+    accepted = asyncio.run(
+        manager.submit_managed(long_plan, private_long, snapshot)
+    )
+    assert accepted.state == jobs.PENDING
+
+
+def test_p02_revoked_shared_grant_blocks_new_but_operator_cleanup_works(tmp_path):
+    raw = base_managed_raw()
+    cfg, snapshot = snapshot_for(raw)
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"), scheduler, QuotaManager({}, default_limit=100)
+    )
+    shared_request = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="shared-revoke",
+    )
+    shared_plan = resolve_effective_plan(snapshot, shared_request, mode="shared_create")
+    shared = asyncio.run(
+        manager.submit_managed(shared_plan, shared_request, snapshot)
+    )
+    assert shared.state == jobs.PENDING
+
+    revoked_raw = copy.deepcopy(raw)
+    revoked_raw["clients"]["A"]["shared_create"]["rosi"] = False
+    _, revoked_snapshot = snapshot_for(revoked_raw)
+    assert revoked_snapshot.revision != snapshot.revision
+
+    new_request = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="shared-after-revoke",
+    )
+    with pytest.raises(PolicyError):
+        resolve_effective_plan(
+            revoked_snapshot, new_request, mode="shared_create"
+        )
+    denied = manager.store.reserve_intent(
+        revoked_snapshot, new_request, shared_plan, now=1800.0
+    )
+    assert denied.status == "denied"
+    assert denied.code == "stale_policy"
+
+    # Operator cleanup/reconciliation remains available after revocation and
+    # releases the charge exactly once.
+    terminal = manager.store.record_terminal(
+        shared.job_id, "operator_cleanup", now=1801.0
+    )
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert [r for r in manager.store.scan() if r.state != jobs.TERMINAL] == []
+    again = manager.store.record_terminal(shared.job_id, "operator_cleanup", now=1802.0)
+    assert again.charged is False
+    assert len(manager.store.scan()) == 1
+
+
+def test_p02_profiled_target_rejects_raw_parameters_in_job_request(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    store = JobStore(tmp_path / "state")
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="raw-params"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    for parameters in (
+        {"wrap": "true"},
+        {"sbatch-script": "x"},
+        {"set": {"wrap": "true"}},
+        {"set": {"nodes": 1}, "wrap": "true"},
+    ):
+        denied = store.reserve_intent(
+            snapshot,
+            JobRequest(
+                client_id="A",
+                target="rosi",
+                request_id="raw-params",
+                parameters=parameters,
+            ),
+            plan,
+            now=1900.0,
+        )
+        assert denied.status == "denied"
+        assert denied.code == "raw_parameters_denied"
+    assert store.scan() == []
+    # The closed typed ``set`` spelling remains acceptable.
+    accepted = store.reserve_intent(
+        snapshot,
+        JobRequest(
+            client_id="A",
+            target="rosi",
+            request_id="raw-params",
+            parameters={"set": {"nodes": 1}},
+        ),
+        plan,
+        now=1901.0,
+    )
+    assert accepted.status == "reserved"
+
+
+def test_q01_pool_lock_is_released_before_scheduler_network_wait(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    store = JobStore(tmp_path / "state")
+    observed: dict[str, object] = {}
+
+    class InspectingScheduler(ManagedScheduler):
+        def submit(self, record):
+            observed["locks"] = list(
+                (store.locks_dir).glob("pool-*.lock")
+            )
+            observed["submission_status"] = (
+                store.load_submission(record.job_id) or {}
+            ).get("status")
+            return super().submit(record)
+
+    scheduler = InspectingScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="no-lock-io"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    record = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert record.state == jobs.PENDING
+    assert observed["locks"] == []
+    assert observed["submission_status"] == "submitting"

@@ -456,3 +456,216 @@ async def test_shutdown_detaches_and_never_cancels(tmp_path):
     assert [item.job_id for item in detached] == [record.job_id]
     assert scheduler.cancel_calls == 0
     assert store.load_record(record.job_id).state == jobs.READY
+
+
+# ---------------------------------------------------------------------------
+# DurableJobRecord schema v2 and legacy v1 backfill (C01)
+# ---------------------------------------------------------------------------
+
+
+def test_schema_v2_roundtrip_preserves_managed_fields(tmp_path):
+    from compute_mcp.slurm_policy import ResourceVector
+
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="managed",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=2,
+        pool_id="site",
+        partition="gpu",
+        queue="long",
+        resources=ResourceVector(nodes=2, gpus=8, cpus=192, memory_mib=512000),
+        walltime_minutes=60,
+        intent_digest="sha256:intent",
+        plan_digest="sha256:plan",
+        policy_revision="sha256:rev",
+        scheduler_binding="cmcp-binding",
+        charged=True,
+        uncertainty_code="submit_uncertain",
+        owner_bucket="agent",
+    )
+    payload = record.to_dict()
+    assert payload["version"] == 2
+    assert payload["schema_version"] == 2
+    assert payload["resources"] == {
+        "nodes": 2,
+        "gpus": 8,
+        "cpus": 192,
+        "memory_mib": 512000,
+    }
+    loaded = JobRecord.from_dict(payload)
+    assert loaded.to_dict() == payload
+    assert loaded.legacy is False
+    assert loaded.queue == "long"
+    assert loaded.scheduler_binding == "cmcp-binding"
+    store = JobStore(tmp_path / "state")
+    store.save_record(record)
+    assert store.load_record(record.job_id).to_dict() == payload
+
+
+def test_c01_legacy_v1_record_backfills_charged_and_is_never_relabeled(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    correlation = "cmcp-legacy-token"
+    v1_payload = {
+        "version": 1,
+        "job_id": job_id,
+        "request_id": "legacy-req",
+        "owner_client_id": "agent",
+        "target": "hal",
+        "kind": "private",
+        "parameters": {"nodes": 1},
+        "state": jobs.PENDING,
+        "slurm_job_id": "42",
+        "cluster": "legacy-cluster",
+        "scheduler_state": "PENDING",
+        "root_mode": "clean",
+        "base_digest": "sha256:old",
+        "home": "/scratch/old",
+        "node": None,
+        "container_endpoint": None,
+        "relay_endpoint": None,
+        "relay_host": None,
+        "relay_port": None,
+        "relay_pid": None,
+        "generation": 0,
+        "terminal_reason": None,
+        "correlation_token": correlation,
+        "remote_state": "target",
+        "created_at": 100.0,
+        "updated_at": 101.0,
+        "submitted_at": 101.0,
+        "ready_at": None,
+        "terminal_at": None,
+    }
+    job_dir = store.jobs_dir / job_id
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(json.dumps(v1_payload), encoding="utf-8")
+
+    loaded = store.load_record(job_id)
+    assert loaded.schema_version == 1
+    assert loaded.legacy is True
+    assert loaded.charged is True
+    assert loaded.pool_id is None
+    assert loaded.resources is None
+    assert loaded.partition is None
+    assert loaded.queue is None
+    assert loaded.walltime_minutes == 0
+    assert loaded.intent_digest is None
+    assert loaded.plan_digest is None
+    assert loaded.policy_revision is None
+    assert loaded.owner_bucket == "agent"
+    assert loaded.shared is False
+    assert loaded.scheduler_binding == correlation
+
+    # Re-saving keeps schema_version=1 (no relabeling to today's schema).
+    store.save_record(loaded)
+    resaved = store.load_record(job_id)
+    assert resaved.schema_version == 1
+    assert resaved.legacy is True
+    assert resaved.charged is True
+    assert resaved.queue is None
+    payload = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    assert payload["version"] == 2
+    assert payload["schema_version"] == 1
+
+    # Legacy records still count against the legacy target quota.
+    quota = QuotaManager({"agent": {"hal": 1}})
+    asyncio.run(quota.restore([resaved]))
+    assert quota.counted("agent", "hal") == 1
+    with pytest.raises(QuotaExceeded):
+        asyncio.run(quota.reserve("agent", "hal", "private", jobs.new_job_id()))
+
+    # Authoritative terminal release persists charged=False once without
+    # changing the legacy schema version.
+    released = store.record_terminal(job_id, "scheduler_completed")
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+    assert released.schema_version == 1
+    again = store.record_terminal(job_id, "scheduler_completed")
+    assert again.charged is False
+    assert store.load_record(job_id).schema_version == 1
+    assert store.load_record(job_id).charged is False
+
+
+def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
+    from compute_mcp.slurm_policy import ResourceVector
+
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    token = "dispatch-token-1"
+    record = JobRecord(
+        job_id=job_id,
+        request_id="ack-test",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=2,
+        pool_id="site",
+        partition="gpu",
+        queue="short",
+        resources=ResourceVector(1, 1, 24, 64000),
+        walltime_minutes=10,
+        intent_digest="sha256:i",
+        plan_digest="sha256:p",
+        policy_revision="sha256:r",
+        charged=True,
+    )
+    store.save_record(record)
+    store.save_submission(
+        job_id,
+        {"status": "submitting", "dispatch_token": token},
+    )
+
+    first = store.record_ack(job_id, "4242", "cluster-1", now=10.0)
+    assert first.state == jobs.PENDING
+    assert first.slurm_job_id == "4242"
+    assert first.charged is True
+    repeat = store.record_ack(job_id, "4242", "cluster-1", now=11.0)
+    assert repeat.state == jobs.PENDING
+    assert repeat.slurm_job_id == "4242"
+    assert repeat.charged is True
+    # Conflicting scheduler evidence marks uncertainty and keeps the charge.
+    conflict = store.record_ack(job_id, "9999", "cluster-1", now=12.0)
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+    assert conflict.charged is True
+    assert conflict.slurm_job_id == "4242"
+
+    uncertain = store.record_uncertain(job_id, code="lost_reply", now=13.0)
+    assert uncertain.charged is True
+    assert uncertain.uncertainty_code == "lost_reply"
+
+    terminal = store.record_terminal(
+        job_id, "scheduler_completed", scheduler_state="COMPLETED", now=14.0
+    )
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert store.load_terminal(job_id)["authoritative"] is True
+    # Repeated terminal observations do not double-release or rewrite evidence.
+    terminal_again = store.record_terminal(job_id, "other", now=15.0)
+    assert terminal_again.charged is False
+    assert terminal_again.terminal_reason == "scheduler_completed"
+
+
+def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="reject-test",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=2,
+        charged=True,
+    )
+    store.save_record(record)
+    rejected = store.record_rejection(job_id, "scheduler_rejected: bad", now=20.0)
+    assert rejected.state == jobs.TERMINAL
+    assert rejected.charged is False
+    assert store.load_terminal(job_id)["rejected"] is True
+    again = store.record_rejection(job_id, "scheduler_rejected: bad", now=21.0)
+    assert again.charged is False
+    assert store.load_record(job_id).state == jobs.TERMINAL

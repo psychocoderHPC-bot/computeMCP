@@ -11,10 +11,21 @@ a second ``sbatch`` and never calls ``scancel`` during teardown.
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import errno
+import json
+import multiprocessing
+import os
+from pathlib import Path
+
 import pytest
 
 from compute_mcp import jobs
+from compute_mcp.config import parse_config
 from compute_mcp.jobs import (
+    Admission,
+    AdmissionDenied,
     JobManager,
     JobRecord,
     JobRequest,
@@ -22,6 +33,14 @@ from compute_mcp.jobs import (
     QuotaManager,
     QuotaExceeded,
     SubmissionUncertain,
+)
+from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+from test_quota_concurrency import (
+    ManagedScheduler,
+    base_managed_raw,
+    managed_manager,
+    plan_for,
+    snapshot_for,
 )
 
 
@@ -401,3 +420,811 @@ async def test_reattach_ready_refreshes_endpoint_and_keeps_owner(tmp_path):
     assert quota.counted("agent", "hal") == 1
     assert scheduler.submit_calls == 1
     assert scheduler.cancel_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Managed helpers for crash/restart/replay tests
+# ---------------------------------------------------------------------------
+
+
+class PersistentScheduler:
+    """Stateful scheduler persisted to a JSON file (shared across processes)."""
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+        self.submit_calls = 0
+        self.cancel_calls = 0
+
+    def _load(self) -> dict:
+        if not self.path.exists():
+            return {
+                "next": 500,
+                "submits": 0,
+                "tokens": {},
+                "states": {},
+            }
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def _save(self, state: dict) -> None:
+        tmp = self.path.with_name(self.path.name + f".tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def submit(self, record: JobRecord) -> str:
+        state = self._load()
+        state["submits"] += 1
+        self.submit_calls += 1
+        state["next"] += 1
+        slurm_id = str(state["next"])
+        state["tokens"][record.correlation_token] = slurm_id
+        state["states"][slurm_id] = "PENDING"
+        self._save(state)
+        return slurm_id
+
+    def query(self, slurm_job_id: str) -> str | None:
+        return self._load()["states"].get(str(slurm_job_id))
+
+    def cancel(self, slurm_job_id: str) -> None:
+        self.cancel_calls += 1
+        state = self._load()
+        state["states"][str(slurm_job_id)] = "CANCELLED"
+        self._save(state)
+
+    def find_by_token(self, token: str) -> str | None:
+        return self._load()["tokens"].get(token)
+
+    def set_state(self, slurm_job_id: str, state: str | None) -> None:
+        data = self._load()
+        if state is None:
+            data["states"].pop(str(slurm_job_id), None)
+        else:
+            data["states"][str(slurm_job_id)] = state
+        self._save(data)
+
+    @property
+    def submissions(self) -> int:
+        return int(self._load()["submits"])
+
+
+class CrashAfterAcceptScheduler(PersistentScheduler):
+    def submit(self, record: JobRecord) -> str:
+        super().submit(record)
+        os._exit(42)
+
+
+def _crash_worker(
+    mode: str,
+    state_root: str,
+    raw: dict,
+    scheduler_path: str,
+    request_id: str,
+    queue: str,
+    principal: str = "A",
+    target: str = "rosi",
+) -> None:
+    snapshot = parse_config(raw).policy_snapshot
+    assert snapshot is not None
+    store = JobStore(state_root)
+    plan_input = PlanInput(
+        principal=principal,
+        target=target,
+        queue=queue,
+        request_id=request_id,
+    )
+    plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+    if mode == "before_persist":
+        jobs.os.rename = lambda *_a, **_k: os._exit(42)
+        store.reserve_intent(snapshot, plan_input, plan, now=1000.0)
+        os._exit(0)
+    if mode == "after_intent":
+        store.reserve_intent(snapshot, plan_input, plan, now=1000.0)
+        os._exit(42)
+    if mode == "after_authorize":
+        admission = store.reserve_intent(
+            snapshot, plan_input, plan, now=1000.0
+        )
+        store.authorize_dispatch(
+            admission.record.job_id,
+            admission.dispatch_token,
+            snapshot,
+            now=1001.0,
+        )
+        os._exit(42)
+    if mode == "after_accept":
+        manager = JobManager(
+            store,
+            CrashAfterAcceptScheduler(scheduler_path),
+            QuotaManager({}, default_limit=100),
+        )
+        asyncio.run(manager.submit_managed(plan, plan_input, snapshot))
+        os._exit(0)
+    raise AssertionError(f"unknown crash mode {mode!r}")
+
+
+def _run_crash(tmp_path, mode, raw, request_id="crash-req", queue="short"):
+    state = tmp_path / "state"
+    sched_path = tmp_path / "scheduler.json"
+    ctx = multiprocessing.get_context("fork")
+    proc = ctx.Process(
+        target=_crash_worker,
+        args=(
+            mode,
+            str(state),
+            raw,
+            str(sched_path),
+            request_id,
+            queue,
+        ),
+    )
+    proc.start()
+    proc.join(timeout=30)
+    return proc.exitcode, state, sched_path
+
+
+def _active_records(store: JobStore, pool_id: str = "site"):
+    return [
+        record
+        for record in store.scan()
+        if record.state != jobs.TERMINAL
+        and record.charged
+        and record.pool_id == pool_id
+    ]
+
+
+def _single_limit_raw():
+    raw = copy.deepcopy(base_managed_raw())
+    raw["resource_pools"]["site"]["max-active-jobs"] = 1
+    raw["clients"]["A"]["resource_limits"]["site"]["max-active-jobs"] = 1
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Q02: replay, canonical intent and no relabeling
+# ---------------------------------------------------------------------------
+
+
+def test_q02_replay_after_default_change_never_relabels_or_resubmits(tmp_path):
+    raw_short = copy.deepcopy(base_managed_raw())
+    raw_long = copy.deepcopy(raw_short)
+    raw_long["targets"]["rosi"]["slurm"]["default-queue"] = "long"
+    _, snap_short = snapshot_for(raw_short)
+    _, snap_long = snapshot_for(raw_long)
+    assert snap_short.revision != snap_long.revision
+    request = PlanInput(
+        principal="A", target="rosi", queue=None, request_id="default-req"
+    )
+    plan_short = resolve_effective_plan(snap_short, request, mode="submit")
+    plan_long = resolve_effective_plan(snap_long, request, mode="submit")
+    assert plan_short.queue == "short"
+    assert plan_long.queue == "long"
+    # Omitted-queue intent is identical even though the resolved default moved.
+    assert plan_short.intent_digest == plan_long.intent_digest
+    assert plan_short.plan_digest != plan_long.plan_digest
+
+    store = JobStore(tmp_path / "state")
+    first = store.reserve_intent(
+        snap_short, request, plan_short, now=100.0
+    )
+    assert first.status == "reserved"
+    assert first.record.queue == "short"
+
+    replay = store.reserve_intent(snap_long, request, plan_long, now=101.0)
+    assert replay.status == "replay"
+    assert replay.record.job_id == first.record.job_id
+    assert replay.record.queue == "short"
+    assert replay.record.plan_digest == plan_short.plan_digest
+    assert replay.record.policy_revision == snap_short.revision
+    assert len(store.scan()) == 1
+
+    # Explicit different queue changes the canonical intent -> conflict.
+    explicit = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="default-req"
+    )
+    plan_explicit = resolve_effective_plan(snap_long, explicit, mode="submit")
+    conflict = store.reserve_intent(
+        snap_long, explicit, plan_explicit, now=102.0
+    )
+    assert conflict.status == "conflict"
+    assert conflict.code == "request_id_conflict"
+
+    # Restart: a new store on the same state root still replays the old result.
+    restarted = JobStore(tmp_path / "state")
+    replay2 = restarted.reserve_intent(
+        snap_long, request, plan_long, now=103.0
+    )
+    assert replay2.status == "replay"
+    assert replay2.record.job_id == first.record.job_id
+    assert replay2.record.queue == "short"
+
+
+def test_p05_policy_revision_change_during_dispatch_pending_and_replay(tmp_path):
+    raw_before = copy.deepcopy(base_managed_raw())
+    raw_before["resource_pools"]["site"]["max-active-jobs"] = 2
+    raw_after = copy.deepcopy(raw_before)
+    raw_after["resource_pools"]["site"]["max-active-jobs"] = 1
+    raw_after["clients"]["A"]["resource_limits"]["site"]["max-active-jobs"] = 1
+    _, snap_before = snapshot_for(raw_before)
+    _, snap_after = snapshot_for(raw_after)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+
+    request_one = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="p1"
+    )
+    plan_one = resolve_effective_plan(snap_before, request_one, mode="submit")
+    admission = store.reserve_intent(
+        snap_before, request_one, plan_one, now=200.0
+    )
+    assert admission.status == "reserved"
+    decision = store.authorize_dispatch(
+        admission.record.job_id,
+        admission.dispatch_token,
+        snap_before,
+        now=201.0,
+    )
+    assert decision.status == "reserved"
+    acked = store.record_ack(
+        admission.record.job_id, "7001", "cluster-1", now=202.0
+    )
+    assert acked.state == jobs.PENDING
+
+    request_two = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="p2"
+    )
+    plan_two_old = resolve_effective_plan(snap_before, request_two, mode="submit")
+    admission_two = store.reserve_intent(
+        snap_before, request_two, plan_two_old, now=203.0
+    )
+    assert admission_two.status == "reserved"
+
+    # Old-plan reservation under the changed revision is rejected.
+    stale_plan = resolve_effective_plan(snap_after, request_two, mode="submit")
+    stale = store.reserve_intent(
+        snap_before, request_two, stale_plan, now=204.0
+    )
+    assert stale.status == "denied"
+    assert stale.code == "stale_policy"
+
+    # Replay under the new revision returns the original record unchanged.
+    replay_plan = resolve_effective_plan(snap_after, request_one, mode="submit")
+    replay = store.reserve_intent(
+        snap_after, request_one, replay_plan, now=205.0
+    )
+    assert replay.status == "replay"
+    assert replay.record.queue == "short"
+    assert replay.record.plan_digest == plan_one.plan_digest
+    assert replay.record.policy_revision == snap_before.revision
+    # Changed intent still conflicts under the new revision.
+    changed = PlanInput(
+        principal="A", target="rosi", queue="long", request_id="p1"
+    )
+    changed_plan = resolve_effective_plan(snap_after, changed, mode="submit")
+    assert (
+        store.reserve_intent(snap_after, changed, changed_plan, now=206.0).status
+        == "conflict"
+    )
+
+    # Unsent intent is aborted and released once when the revision changed.
+    aborted = store.authorize_dispatch(
+        admission_two.record.job_id,
+        admission_two.dispatch_token,
+        snap_after,
+        now=207.0,
+    )
+    assert aborted.status == "denied"
+    assert aborted.code == "stale_policy"
+    assert aborted.record.state == jobs.TERMINAL
+    assert aborted.record.charged is False
+    assert store.load_terminal(aborted.record.job_id)["aborted_before_dispatch"] is True
+    again = store.authorize_dispatch(
+        admission_two.record.job_id,
+        admission_two.dispatch_token,
+        snap_after,
+        now=208.0,
+    )
+    assert again.status == "denied"
+    assert store.load_record(aborted.record.job_id).charged is False
+
+    # Pending job still drains under the new snapshot and releases once.
+    scheduler.states["7001"] = "COMPLETED"
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    asyncio.run(manager.poll(admission.record.job_id))
+    terminal = store.load_record(admission.record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    # New work is denied while the old charge existed; after drain it fits the
+    # lowered cap again (quota was never reset prematurely).
+    manager2 = JobManager(
+        store, ManagedScheduler(), QuotaManager({}, default_limit=100)
+    )
+    fresh = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="after-drain"
+    )
+    fresh_plan = resolve_effective_plan(snap_after, fresh, mode="submit")
+    admitted = store.reserve_intent(
+        snap_after, fresh, fresh_plan, now=209.0
+    )
+    assert admitted.status == "reserved"
+    assert len(_active_records(store)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Q03: subprocess crashes at each persistence/dispatch boundary
+# ---------------------------------------------------------------------------
+
+
+def test_q03_crash_before_persistence_is_safe_to_retry(tmp_path):
+    raw = _single_limit_raw()
+    exitcode, state, sched_path = _run_crash(
+        tmp_path, "before_persist", raw, "pre-persist"
+    )
+    assert exitcode == 42
+    store = JobStore(state)
+    assert store.scan() == []
+    assert store.last_scan_errors == []
+    assert PersistentScheduler(str(sched_path)).submissions == 0
+    # Staged temporary directories are hidden from scan.
+    assert all(
+        not entry.name.startswith("job-") for entry in store.jobs_dir.iterdir()
+    )
+
+    cfg = parse_config(raw)
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="pre-persist"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    manager = JobManager(
+        JobStore(state),
+        PersistentScheduler(str(sched_path)),
+        QuotaManager({}, default_limit=100),
+    )
+    record = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert record.state == jobs.PENDING
+    assert record.charged is True
+    assert PersistentScheduler(str(sched_path)).submissions == 1
+    assert len(store.scan()) == 1
+
+
+def test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    exitcode, state, sched_path = _run_crash(
+        tmp_path, "after_intent", raw, "after-intent"
+    )
+    assert exitcode == 42
+    store = JobStore(state)
+    records = store.scan()
+    assert len(records) == 1
+    record = records[0]
+    assert record.state == jobs.SUBMITTING
+    assert record.charged is True
+    assert record.intent_digest is not None
+    assert record.scheduler_binding == record.correlation_token
+    assert PersistentScheduler(str(sched_path)).submissions == 0
+
+    cfg = parse_config(raw)
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    scheduler = PersistentScheduler(str(sched_path))
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    report = asyncio.run(manager.reconcile_all())
+    recovered = store.load_record(record.job_id)
+    assert recovered.state == jobs.SUBMISSION_UNKNOWN
+    assert recovered.charged is True
+    assert recovered.uncertainty_code == "reconcile_no_scheduler_record"
+    assert report.uncertain == 1
+    assert scheduler.submissions == 0
+
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="after-intent"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    replay = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert replay.job_id == record.job_id
+    assert replay.state == jobs.SUBMISSION_UNKNOWN
+    assert scheduler.submissions == 0
+
+    # The held charge blocks new work in the single-slot pool.
+    other = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="other-req"
+    )
+    other_plan = resolve_effective_plan(snapshot, other, mode="submit")
+    with pytest.raises(AdmissionDenied) as excinfo:
+        asyncio.run(manager.submit_managed(other_plan, other, snapshot))
+    assert excinfo.value.code == "pool_quota_exceeded"
+    assert scheduler.submissions == 0
+
+
+def test_q03_crash_after_authorize_before_submit_never_redispatches(tmp_path):
+    raw = _single_limit_raw()
+    exitcode, state, sched_path = _run_crash(
+        tmp_path, "after_authorize", raw, "after-auth"
+    )
+    assert exitcode == 42
+    store = JobStore(state)
+    record = store.scan()[0]
+    submission = store.load_submission(record.job_id)
+    assert record.state == jobs.SUBMITTING
+    assert submission["status"] == "submitting"
+    token = submission["dispatch_token"]
+    assert PersistentScheduler(str(sched_path)).submissions == 0
+
+    cfg = parse_config(raw)
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    denied = store.authorize_dispatch(
+        record.job_id, token, snapshot, now=1100.0
+    )
+    assert denied.status == "denied"
+    assert denied.code == "already_dispatched"
+    assert store.load_record(record.job_id).charged is True
+    assert PersistentScheduler(str(sched_path)).submissions == 0
+
+    scheduler = PersistentScheduler(str(sched_path))
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    report = asyncio.run(manager.reconcile_all())
+    recovered = store.load_record(record.job_id)
+    assert recovered.state == jobs.SUBMISSION_UNKNOWN
+    assert recovered.charged is True
+    assert report.uncertain == 1
+    assert scheduler.submissions == 0
+
+
+def test_q03_crash_after_scheduler_accept_before_ack_recovers_by_identity(tmp_path):
+    raw = _single_limit_raw()
+    exitcode, state, sched_path = _run_crash(
+        tmp_path, "after_accept", raw, "after-accept"
+    )
+    assert exitcode == 42
+    store = JobStore(state)
+    record = store.scan()[0]
+    assert record.state == jobs.SUBMITTING
+    assert record.slurm_job_id is None
+    assert record.charged is True
+    scheduler = PersistentScheduler(str(sched_path))
+    assert scheduler.submissions == 1
+    slurm_id = next(iter(scheduler._load()["tokens"].values()))
+
+    cfg = parse_config(raw)
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    report = asyncio.run(manager.reconcile_all())
+    recovered = store.load_record(record.job_id)
+    assert recovered.slurm_job_id == slurm_id
+    assert recovered.state == jobs.PENDING
+    assert recovered.charged is True
+    assert report.recovered == 1
+    assert scheduler.submissions == 1
+
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="after-accept"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    replay = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert replay.job_id == record.job_id
+    assert replay.slurm_job_id == slurm_id
+    assert scheduler.submissions == 1
+    assert len(_active_records(store)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Q04: charge lifecycle through non-terminal scheduler states
+# ---------------------------------------------------------------------------
+
+
+def test_q04_suspended_requeued_detached_delayed_and_terminal_charge_once(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    cfg, snapshot = snapshot_for(raw)
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        JobStore(tmp_path / "state"),
+        scheduler,
+        QuotaManager({}, default_limit=100),
+    )
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q04"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    record = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    slurm_id = record.slurm_job_id
+    store = manager.store
+    assert slurm_id is not None
+    assert len(_active_records(store)) == 1
+
+    for state in (
+        "PENDING",
+        "RUNNING",
+        "SUSPENDED",
+        "REQUEUED",
+    ):
+        scheduler.states[slurm_id] = state
+        observed = asyncio.run(manager.poll(record.job_id))
+        assert observed.state != jobs.TERMINAL
+        assert observed.charged is True
+        assert len(_active_records(store)) == 1
+
+    # Detach never cancels or releases.
+    asyncio.run(manager.shutdown())
+    asyncio.run(manager.detach_all())
+    assert scheduler.cancel_calls == 0
+    assert len(_active_records(store)) == 1
+
+    # Accounting-delayed observation (missing entry) proves nothing.
+    scheduler.states.pop(slurm_id, None)
+    observed = asyncio.run(manager.poll(record.job_id))
+    assert observed.state != jobs.TERMINAL
+    report = asyncio.run(manager.reconcile_all())
+    assert report.uncertain >= 1
+    assert store.load_record(record.job_id).charged is True
+    assert len(_active_records(store)) == 1
+
+    # Explicit stop holds the charge through CANCELLING until confirmed.
+    stopped = asyncio.run(manager.stop(record.job_id))
+    assert stopped.state == jobs.STOPPING
+    assert len(_active_records(store)) == 1
+    scheduler.states[slurm_id] = "CANCELLED"
+    terminal = asyncio.run(manager.poll(record.job_id))
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert len(_active_records(store)) == 0
+    # Repeated terminal observations/releases never double-release.
+    asyncio.run(manager.poll(record.job_id))
+    store.record_terminal(record.job_id, "scheduler_cancelled", now=1300.0)
+    assert len(_active_records(store)) == 0
+    assert store.load_record(record.job_id).charged is False
+    # The single-slot pool is free again after authoritative evidence.
+    next_request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q04-next"
+    )
+    next_plan = resolve_effective_plan(snapshot, next_request, mode="submit")
+    admitted = store.reserve_intent(
+        snapshot, next_request, next_plan, now=1301.0
+    )
+    assert admitted.status == "reserved"
+
+
+# ---------------------------------------------------------------------------
+# Q05: corrupt state, disk failures, legacy drain and lowered caps
+# ---------------------------------------------------------------------------
+
+
+def test_q05_corrupt_snapshot_fails_closed_but_reconcile_and_drain_work(tmp_path):
+    raw = _single_limit_raw()
+    cfg, snapshot = snapshot_for(raw)
+    scheduler = ManagedScheduler()
+    store = JobStore(tmp_path / "state")
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q05-corrupt"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    record = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert len(_active_records(store)) == 1
+
+    corrupt_id = jobs.new_job_id()
+    corrupt_dir = store.jobs_dir / corrupt_id
+    corrupt_dir.mkdir()
+    (corrupt_dir / "job.json").write_text("{not json", encoding="utf-8")
+
+    other = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q05-new"
+    )
+    other_plan = resolve_effective_plan(snapshot, other, mode="submit")
+    denied = store.reserve_intent(
+        snapshot, other, other_plan, now=1400.0
+    )
+    assert denied.status == "denied"
+    assert denied.code == "state_corrupt"
+    assert len(_active_records(store)) == 1
+
+    # Reconciliation still drains the healthy job; corrupted entry is reported
+    # and skipped, and its presence keeps new admissions fail-closed.
+    scheduler.states[record.slurm_job_id] = "COMPLETED"
+    report = asyncio.run(manager.reconcile_all())
+    assert any(name == corrupt_id for name, _ in store.last_scan_errors)
+    assert store.load_record(record.job_id).state == jobs.TERMINAL
+    assert store.load_record(record.job_id).charged is False
+    denied_again = store.reserve_intent(
+        snapshot, other, other_plan, now=1401.0
+    )
+    assert denied_again.status == "denied"
+    assert denied_again.code == "state_corrupt"
+
+    # Operator removes the corrupt snapshot; quota was never reset in between
+    # (the drained job stays released, the new request now fits).
+    (corrupt_dir / "job.json").unlink()
+    corrupt_dir.rmdir()
+    admitted = store.reserve_intent(
+        snapshot, other, other_plan, now=1402.0
+    )
+    assert admitted.status == "reserved"
+    assert len(_active_records(store)) == 1
+
+
+def test_q05_disk_full_and_write_failure_fail_closed_without_charge(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q05-disk"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    real_write = jobs._atomic_write_json
+
+    def failing_write(path, payload):
+        if Path(path).name == "job.json":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, payload)
+
+    monkeypatch.setattr(jobs, "_atomic_write_json", failing_write)
+    denied = store.reserve_intent(snapshot, request, plan, now=1500.0)
+    assert denied.status == "denied"
+    assert denied.code == "state_write_failed"
+    assert store.scan() == []
+    assert store.last_scan_errors == []
+    leftovers = [
+        entry.name
+        for entry in store.jobs_dir.iterdir()
+        if entry.name.startswith(("job-", ".tmp-"))
+    ]
+    assert leftovers == []
+    monkeypatch.setattr(jobs, "_atomic_write_json", real_write)
+
+    admitted = store.reserve_intent(snapshot, request, plan, now=1501.0)
+    assert admitted.status == "reserved"
+    assert admitted.record.charged is True
+    assert len(_active_records(store)) == 1
+
+    # A failure while persisting terminal evidence must not uncharge early.
+    def failing_terminal(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(store, "save_terminal", failing_terminal)
+    with pytest.raises(OSError):
+        store.record_terminal(
+            admitted.record.job_id, "scheduler_completed", now=1502.0
+        )
+    assert store.load_record(admitted.record.job_id).state == jobs.SUBMITTING
+    assert store.load_record(admitted.record.job_id).charged is True
+    monkeypatch.undo()
+    released = store.record_terminal(
+        admitted.record.job_id, "scheduler_completed", now=1503.0
+    )
+    assert released.charged is False
+    assert store.load_record(admitted.record.job_id).charged is False
+
+
+def test_q05_legacy_active_record_on_pool_target_fails_closed_until_drained(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q05-priced"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    priced = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert len(_active_records(store)) == 1
+
+    legacy_id = jobs.new_job_id()
+    legacy_payload = {
+        "version": 1,
+        "job_id": legacy_id,
+        "request_id": "legacy-drain",
+        "owner_client_id": "A",
+        "target": "rosi",
+        "kind": "private",
+        "parameters": {},
+        "state": jobs.PENDING,
+        "slurm_job_id": "8888",
+        "cluster": "cluster-1",
+        "scheduler_state": "PENDING",
+        "correlation_token": "cmcp-legacy-drain",
+        "remote_state": "target",
+        "created_at": 90.0,
+        "updated_at": 91.0,
+        "submitted_at": 91.0,
+    }
+    legacy_dir = store.jobs_dir / legacy_id
+    legacy_dir.mkdir()
+    (legacy_dir / "job.json").write_text(
+        json.dumps(legacy_payload), encoding="utf-8"
+    )
+
+    other = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="q05-blocked"
+    )
+    other_plan = resolve_effective_plan(snapshot, other, mode="submit")
+    denied = store.reserve_intent(snapshot, other, other_plan, now=1600.0)
+    assert denied.status == "denied"
+    assert denied.code == "pool_state_unpriced"
+
+    # Drain the legacy allocation through normal reconciliation.
+    scheduler.states["8888"] = "COMPLETED"
+    asyncio.run(manager.reconcile_all())
+    drained = store.load_record(legacy_id)
+    assert drained.state == jobs.TERMINAL
+    assert drained.charged is False
+    assert drained.schema_version == 1
+
+    # The priced job's charge was preserved (no reset): the lowered single-slot
+    # pool still refuses new work until it also finishes.
+    still_blocked = store.reserve_intent(
+        snapshot, other, other_plan, now=1601.0
+    )
+    assert still_blocked.status == "denied"
+    assert still_blocked.code == "pool_quota_exceeded"
+    scheduler.states[priced.slurm_job_id] = "COMPLETED"
+    asyncio.run(manager.poll(priced.job_id))
+    admitted = store.reserve_intent(snapshot, other, other_plan, now=1602.0)
+    assert admitted.status == "reserved"
+    assert len(_active_records(store)) == 1
+
+
+def test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset(
+    tmp_path,
+):
+    raw_before = copy.deepcopy(base_managed_raw())
+    raw_before["resource_pools"]["site"]["max-active-jobs"] = 2
+    raw_after = copy.deepcopy(raw_before)
+    raw_after["resource_pools"]["site"]["max-active-jobs"] = 1
+    raw_after["clients"]["A"]["resource_limits"]["site"]["max-active-jobs"] = 1
+    _, snap_before = snapshot_for(raw_before)
+    _, snap_after = snapshot_for(raw_after)
+    assert snap_before.revision != snap_after.revision
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    active_ids = []
+    for index in range(2):
+        req = PlanInput(
+            principal="A",
+            target="rosi",
+            queue="short",
+            request_id=f"lower-{index}",
+        )
+        plan = resolve_effective_plan(snap_before, req, mode="submit")
+        record = asyncio.run(manager.submit_managed(plan, req, snap_before))
+        active_ids.append(record.job_id)
+    assert len(_active_records(store)) == 2
+
+    new_req = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="lower-new"
+    )
+    new_plan = resolve_effective_plan(snap_after, new_req, mode="submit")
+    denied = store.reserve_intent(snap_after, new_req, new_plan, now=2100.0)
+    assert denied.status == "denied"
+    assert denied.code == "pool_quota_exceeded"
+    # Existing charges are preserved (not reset by the reload).
+    assert len(_active_records(store)) == 2
+    assert {
+        store.load_record(job_id).charged for job_id in active_ids
+    } == {True}
+
+    # Draining one leaves the pool still over the lowered cap.
+    store.record_terminal(active_ids[0], "scheduler_completed", now=2101.0)
+    still = store.reserve_intent(snap_after, new_req, new_plan, now=2102.0)
+    assert still.status == "denied"
+    assert still.code == "pool_quota_exceeded"
+    # Only after both drain does new work fit the lowered cap.
+    store.record_terminal(active_ids[1], "scheduler_completed", now=2103.0)
+    admitted = store.reserve_intent(snap_after, new_req, new_plan, now=2104.0)
+    assert admitted.status == "reserved"
+    assert len(_active_records(store)) == 1
