@@ -684,8 +684,13 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   `[targets.<name>.allocation]`, `[targets.<name>.slurm.{sbatch,sbatch-map,
   srun,srun-map}]`, `[targets.<name>.container]`, and
   `[targets.<name>.bundle]` are all nested tables. Unknown keys inside any of
-  them are a load error. The `agent` key is not a nested table but an array
-  of inline tables with exactly the two keys `agent` and `model`.
+  them are a load error. The policy extension adds
+  `[targets.<name>.slurm.{inspect,discovery,tests,queues}]`, queue-local
+  `.queues.<alias>.{node,allocation,stages}`, top-level
+  `[resource_pools.<name>]`, `[drafts]` and `[pagination]` (see section 20 and
+  [slurm-managed-queues.md](slurm-managed-queues.md)). The `agent` key is not a
+  nested table but an array of inline tables with exactly the two keys `agent`
+  and `model`.
 - **Arrays.** All array-valued keys are open lists. A few arrays carry a fixed
   value set at the element level: `container.gpus` (`nvidia`/`amd`/`intel`),
   `client.targets` (target names plus `"*"`), `host_key_algorithms`
@@ -769,11 +774,16 @@ Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `enrollments`, `approve <request_id>`, `deny <request_id>`,
 `client <name>`, `target-connect <target>`, `target-refresh <target>`,
 `target-stop <target>`, `target-open <target>`, `target-shared <target>`,
-`target-sbatch <target>`, `job-list [--target T]`, `job-status <job_id>`,
-`job-wait <job_id>`, `job-stop <job_id>`, `client-connect <name> [target]`,
-`client-refresh <name> [target]`, `client-stop <name> [target]`,
-`client-kill <name> [target]`. The subcommand is optional at parse time;
-`main` errors if neither a command nor `--add-target` is given.
+`target-sbatch <target>`, `slurm-inspect <target> <operation>`,
+`target-draft <source>`, `target-sbatch-test <target>`,
+`job-list [--target T]`, `job-status <job_id>`, `job-wait <job_id>`,
+`job-stop <job_id>`, `job-diagnose <job_id>`, `draft-export <draft_id>`,
+`installer-preview`/`installer-apply` (local operator commands),
+`client-connect <name> [target]`, `client-refresh <name> [target]`,
+`client-stop <name> [target]`, `client-kill <name> [target]`. The subcommand is
+optional at parse time; `main` errors if neither a command nor `--add-target`
+is given. The new managed commands and their flags are documented in section 23
+and [slurm-managed-queues.md](slurm-managed-queues.md#71-computemcp-gatewayctl).
 
 `target-connect` and `target-open` accept:
 
@@ -803,15 +813,22 @@ Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
 `target-shared` requires an already open route (`target-open` first) and never
 opens a connection.
 
-`target-sbatch` also accepts `--root-mode {fakeroot,clean}`,
-`--clean-home PATH`, and `--request-id ID` (an idempotency key; reusing it with
-different settings is rejected). It requires an already open route
-(`target-open` first) and never opens a connection.
+`target-sbatch` also accepts `--queue QUEUE` and `--walltime HH:MM:SS` for
+managed queue profiles, `--root-mode {fakeroot,clean}`, `--clean-home PATH`,
+and `--request-id ID` (an idempotency key; reusing it with different settings is
+rejected). It requires an already open route (`target-open` first) and never
+opens a connection. Omitting `--queue` and `--walltime` keeps the legacy
+payload; `--dry-run` calls only the preview route.
 
-`approve` accepts repeatable `--job-limit TARGET=N` entries. The gateway writes
-the map into the new `[clients.<id>.job_limits]` block, reloads the config, and
-returns the applied `job_limits` in the approval response. A limit of `0`
-disables private submissions on that target for the approved client.
+`approve` accepts repeatable `--job-limit TARGET=N` entries plus additive
+managed-grant flags: `--allowed-queue TARGET=QUEUE`,
+`--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`,
+`--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, and
+`--resource-limit POOL:KEY=VALUE`. The gateway writes the maps into the new
+`[clients.<id>]` grant keys, reloads the config, and returns the applied grants
+in the approval response. A job limit of `0` disables private submissions on
+that target for the approved client. Grants are never widened by token
+rotation or reload.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
 `jobs [target]`, `job <job-id>`, and `job-cancel <job-id>` for the same
@@ -840,6 +857,33 @@ flag or edit the config and reload.
 No CLI arguments. `main()` reads only the runtime environment
 (`COMPUTEMCP_GATEWAY` and `COMPUTEMCP_TOKEN`); missing either is a hard
 error with a message pointing to the handshake flow.
+
+The managed Slurm MCP tools (`computeMCP_slurm`, `computeMCP_job_preview`,
+`computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`)
+and the additive `queue`/`walltime` options on `computeMCP_job_start` are
+documented in section 23 and
+[slurm-managed-queues.md](slurm-managed-queues.md#72-mcp-tools).
+
+### `computeMCP-slurm`
+
+Read-only shim over the same authenticated gateway route; see
+[slurm-managed-queues.md](slurm-managed-queues.md#74-computemcp-slurm-read-only-shim)
+for the full contract.
+
+| Flag / view | Meaning |
+|---|---|
+| `--target TARGET` | Required target name; may precede or follow the view. |
+| `sinfo [--queue Q]` | Maps to the `partitions` inspection operation. |
+| `squeue [--queue Q]` | Maps to the `jobs` inspection operation. |
+| `sacct -j/--job-id JOB_ID` | Maps to the `accounting` inspection operation for one owned managed job. |
+| `--cursor CURSOR` | Opaque cursor from a previous page. |
+| `--json` | Print the sanitized inspection page JSON instead of a local table. |
+
+Gateway URL and token come only from `COMPUTEMCP_GATEWAY` and
+`COMPUTEMCP_TOKEN`. Native `sbatch`, `srun`, `salloc`, `scancel`, `scontrol`
+and `sacctmgr` are rejected with exit 2 before parser, network or shell work;
+there is no arbitrary format string, shell, environment forwarding or native
+binary fallback.
 
 ## 17. Environment variables
 
@@ -959,8 +1003,88 @@ there is always exactly one source of truth for the gateway's static
 behavior (the config file) and exactly one source for per-run decisions
 (`--set` / env / CLI).
 
+## 20. Managed Slurm policy tables
+
+These keys are additive. Existing configurations with no new policy keys keep
+legacy parsing and behavior. Once any new policy table or key appears in the
+merged configuration (including `[resource_pools]`, `[drafts]` or
+`[pagination]`), closed-schema validation applies to the whole configuration:
+unknown keys and duplicate aliases are rejected. There is no environment
+variable expansion; validation runs once after includes are merged.
+
+The complete schema, validation rules, examples and threat model are in
+[slurm-managed-queues.md](slurm-managed-queues.md). Summary:
+
+| Table / key | Required / optional | Notes |
+|---|---|---|
+| `[targets.<name>.slurm]` `resource-pool`, `default-queue`, `shared-queue`, `shared-create` (bool, default false), `cluster-id`/`cluster_id` | optional | Named queues require a pool and explicit default queue. Discovery, test and pooled targets require `cluster_id` (accepted at target root or here, not both). Shared queue omitted disables agent shared access on profiled targets. |
+| `[targets.<name>.slurm.queues.<alias>]` | optional table | At least one queue when present. Keys: `partition`, `account` or `use-site-account = true`, `qos` or `use-site-qos = true`, optional complete replacement `node`/`allocation`/`stages`, and required `max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`, `max-time`, `default-time`. Queue-local stages require both `sbatch` and `srun`, and forbid `partition`/`account`/`qos`/`time` options. |
+| `[targets.<name>.slurm.inspect]` | optional | `operations` required non-empty subset of `partitions`, `jobs`, `accounting`, `diagnose`; `timeout-seconds` default 10, `max-output-bytes` default 262144, `cache-seconds` default 30 (0 allowed). |
+| `[targets.<name>.slurm.discovery]` | optional | `partitions` required (non-empty literal list or sole `["@all-visible"]`); `fields` required non-empty subset of `partition-limits`, `node-shapes`, `gpu-types`, `own-associations`. |
+| `[targets.<name>.slurm.tests.<partition>]` | optional | Key is a physical partition. Either `pairs = [{account, qos}]` or both `accounts` and `qos` (never mixed). Required bounds `max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`, `max-time`; optional `max-attempts-per-draft` default 5 and `min-interval-seconds` default 15. |
+| `[resource_pools.<name>]` | optional | All eight maxima required: `max-active-jobs`, `max-total-nodes`, `max-total-gpus`, `max-total-cpus`, `max-total-memory`, `max-submissions-per-minute`, `max-inspections-per-minute`, `max-tests-per-minute`. `max-total-gpus` may be 0. Optional `.partitions.<partition>` narrows the five resource dimensions; omitted inherits, zero denies. |
+
+Queue aliases and target names use `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
+Partition, account, QoS, pool and cluster names are literal identifiers
+(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`), never ranges, lists, patterns or
+option fragments. Memory must convert exactly to whole MiB; time must convert
+exactly to whole minutes and be bounded.
+
+## 21. Client Slurm grants
+
+| Client key | Type | Meaning |
+|---|---|---|
+| `allowed_queues` | table: target -> array of queue aliases | Named queue grant. Missing or empty denies named queues; no fallback to the base partition. Every alias must exist on that target. |
+| `queue_limits` | table: target -> table of queue -> non-negative integer | Per-client, per-queue job limit; `0` disables that queue for the client. Shared and private work both count against it. |
+| `slurm_discovery` | table: target -> array of physical partitions | Discovery grant. `["@all-visible"]` is allowed only as the sole element; target and client lists intersect. |
+| `slurm_tests` | table: target -> array of physical partitions | TEST_ONLY grant. `@all-visible` is rejected. Never confers submission rights. |
+| `shared_create` | table: target -> bool | Explicit shared-creation grant. Profiled targets require `true` plus granted fixed `shared-queue` and positive `job_limits`. |
+| `resource_limits` | table: pool -> dimension table | Narrows pool maxima for this client with `max-active-jobs`, `max-total-nodes`, `max-total-gpus`, `max-total-cpus`, `max-total-memory`. Omitted dimensions inherit; zero denies; values may not exceed the pool maximum. |
+
+## 22. Draft and pagination defaults
+
+Optional top-level `[drafts]` keys: `lifetime-minutes` (30),
+`max-live-per-principal-per-source` (8), `max-live-total-per-principal` (16),
+`max-revisions` (8), `attempt-budget` (5), `min-interval-seconds` (15),
+`test-only-concurrency-per-route` (1), `process-kill-grace-seconds` (2),
+`max-stale-display-seconds` (300), `response-max-bytes` (1048576),
+`inspect-concurrency-per-route` (4), `inspect-concurrency-per-principal` (2).
+Optional top-level `[pagination]` keys: `default` (100), `max` (500),
+`cursor-ttl-seconds` (600), `cursor-max-offset` (10000). `pagination.max` must
+be at least `pagination.default`. See the frozen defaults table in
+[slurm-managed-queues.md](slurm-managed-queues.md#10-limits-and-defaults).
+
+## 23. Managed Slurm CLI, MCP and shim
+
+New `computeMCP-gatewayctl` commands:
+
+| Command | Key flags |
+|---|---|
+| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
+| `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`. |
+| `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
+| `job-diagnose JOB_ID` | Owned managed job projection. |
+| `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
+| `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |
+
+New MCP tools: `computeMCP_slurm`, `computeMCP_job_preview`,
+`computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`,
+plus optional `queue` and `walltime` on `computeMCP_job_start` and additive
+`slurm_capabilities` in `computeMCP_status`. There is no MCP tool for
+configuration writes, ACL application, unredacted export, reload or raw argv.
+
+New HTTP routes (relative to `/v1`): `GET /targets/{target}/slurm-capabilities`,
+`POST /targets/{target}/slurm`, `POST /targets/{source}/drafts`,
+`POST /targets/{target}/sbatch-test`, `POST /jobs/{job_id}/diagnose`; existing
+`/preview`, `/sbatch`, `/shared` and `/cancel` accept the additive options and
+keep legacy payloads. New routes return structured JSON errors and a
+`Retry-After` header on 429. Full request, response and error details are in
+[slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
+
 ## Cross-references
 
 - Example configuration: [config.example.toml](../config.example.toml)
 - Overview and quick start: [README.md](../README.md)
+- Managed Slurm queues, inspection, drafts and validation:
+  [slurm-managed-queues.md](slurm-managed-queues.md)
 - Operator/compute runtime contracts: [skills/computeMCP/SKILL.md](../skills/computeMCP/SKILL.md)

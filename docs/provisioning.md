@@ -122,10 +122,22 @@ only one channel per connection uses the optional `job_transport = "mux"`,
 where a login-node `computemcp-mux.py` multiplexes those per-job relays over
 the single outer channel.
 
-The bundle ships five code files: `computemcp-provision.sh`,
-`computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`, and
-`computemcp-mux.py`. Deploy them side by side. The gateway's state root needs
-no storage shared with the login node; see [operations.md](operations.md).
+The bundle ships the legacy helpers (`computemcp-provision.sh`,
+`computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`,
+`computemcp-mux.py`) plus the fixed typed operations helper
+`computemcp-slurm-ops.py`, `bundle-manifest.json` and its `README.md`. Deploy
+them side by side. The legacy helper stages and old helper/gateway
+combinations are unchanged. Managed profiles, inspection, drafts and
+`sbatch --test-only` use the typed operations helper through fixed argv or mux
+protocol version 3 (minimum compatible version 2) over the same route; see
+[slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
+protocol 1, renderer revision `computemcp-slurm-renderer-v1` and parser
+version, and participates in the bundle content digest so an upgraded bundle is
+redeployed on the next connect. Mux mode carries typed `INSPECT`, `TEST_ONLY`,
+`SUBMIT`, `OBSERVE` and `CANCEL` streams on the existing single channel; a
+version-2 peer keeps legacy relay and reports typed operations as unsupported.
+The gateway's state root needs no storage shared with the login node; see
+[operations.md](operations.md).
 
 ### 1.3.1 Apptainer prerequisites
 
@@ -184,16 +196,20 @@ cluster. Their full semantics are documented in
   for the same target tree with no Slurm blocks).
 
 The `[targets.X.container]` block is described in
-[section 2.7](#27-targetsxcontainer-block) below.
+[section 2.7](#27-targetsxcontainer-block) below. Managed queue profiles,
+resource pools, inspection and typed helper transport are described in
+[slurm-managed-queues.md](slurm-managed-queues.md).
 
 ### 1.6 `multi-node not yet supported`
 
 The gateway computes the allocation plan whenever a request carries `N > 1`
 nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` will include `--nodes=N`.
-But the shipped helper **exits before `sbatch`** with the message
+But the shipped provisioning helper **exits before `sbatch`** with the message
 `multi-node not yet supported` when `N > 1`. Multi-node allocation is not
 currently supported end-to-end. Use `--set nodes=1` (or `nodes = 1` in the
-config) until support lands.
+config) until support lands. Managed queue profiles, bounds and previews
+compute multi-node costs in the same way, while the provisioning helper still
+rejects multi-node submission.
 
 ### 1.7 `build-location`
 

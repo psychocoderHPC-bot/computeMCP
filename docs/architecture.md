@@ -5,7 +5,9 @@ lives in the source tree, and how the gateway talks to a provisioner.
 Operator procedures live in [operations.md](operations.md); environment
 variables and CLI flags in [configuration.md](configuration.md); the
 provisioning bundle and the `provision_command` contract in
-[provisioning.md](provisioning.md).
+[provisioning.md](provisioning.md); the managed Slurm queue, inspection,
+drafting and validation policy in
+[slurm-managed-queues.md](slurm-managed-queues.md).
 
 ## Component diagram
 
@@ -60,12 +62,31 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `provision_command`, `close_command`, and `connect_command` run on the remote
   machine over the authenticated route connection and come only from the
   gateway configuration.
+- **Managed Slurm policy is resolved by the gateway, not by clients.** Named
+  queue profiles, resource pools and client grants are operator TOML. The
+  gateway authorizes the authenticated principal, resolves one immutable plan,
+  verifies rendered flags against it, and persists a durable charge before any
+  scheduler call. Raw scripts, raw scheduler options, account/QoS/partition
+  authority and arbitrary parameters are rejected on profiled and
+  policy-enabled targets. Legacy unprofiled targets keep their previous
+  payloads for compatibility; see
+  [slurm-managed-queues.md](slurm-managed-queues.md#9-security-and-threat-model).
+- **New remote scheduler work goes through fixed typed helpers.** Inspection,
+  `--test-only` validation and managed lifecycle calls use the fixed
+  `computemcp-slurm-ops.py` helper (or mux protocol v3 typed streams) with
+  typed JSON, fixed executable paths, fixed scheduler templates, a clean
+  environment and bounded output/timeouts. There is no generic remote shell
+  operation for agent input and no fallback from a test to a live submission.
 
 ## Source-code layout
 
 | Path | Role |
 | --- | --- |
 | `src/compute_mcp/allocation.py` | Slurm allocation planning and `sbatch`/`srun` argument rendering |
+| `src/compute_mcp/slurm_policy.py` | Frozen policy snapshot, queue/profile resolution, caps, plan digests, rendering and verification |
+| `src/compute_mcp/slurm_inspect.py` | Scoped inspection, inventory, diagnostics, cache, pagination and rate-limit enforcement |
+| `src/compute_mcp/slurm_draft.py` | Offline target drafts, immutable revisions, TEST_ONLY orchestration and installer artifacts |
+| `src/compute_mcp/slurm_cli.py` | `computeMCP-slurm` read-only shim and shared closed-interface helpers |
 | `src/compute_mcp/config.py` | TOML loading, validation, includes, and transport selection |
 | `src/compute_mcp/auth.py` | Constant-time bearer auth and per-client ACLs |
 | `src/compute_mcp/tunnel.py` | asyncio SSH tunnel manager, route failover, and recovery |
@@ -73,18 +94,17 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/sessions.py` | Persistent PTY session manager (bounded buffers, quotas) |
 | `src/compute_mcp/files.py` | SFTP file operations |
 | `src/compute_mcp/gateway.py` | Route state machine, HTTP API, interactive console, job wiring, and the provisioner environment contract |
-| `src/compute_mcp/jobs.py` | Durable job registry, quota reservations, state graph, and crash reconciliation |
-| `src/compute_mcp/mux.py` | Gateway-side frame codec and stream multiplexer for the single outer channel |
+| `src/compute_mcp/jobs.py` | Durable job registry, pool admission and rate limits, quota reservations, state graph, and crash reconciliation |
+| `src/compute_mcp/mux.py` | Gateway-side frame codec and stream multiplexer for the single outer channel (protocol v3, minimum v2) |
 | `src/compute_mcp/enrollment.py` | Unauthenticated request queue and operator approval |
 | `src/compute_mcp/setup.py` | Interactive `--bootstrap` / `--add-target` configuration wizard |
 | `src/compute_mcp/handshake.py` | `computeMCP-handshake`: request access from inside a container |
 | `src/compute_mcp/mcp_server.py` | `computeMCP-mcp`: MCP server (stdio) exposing `computeMCP_*` tools |
 | `src/compute_mcp/control.py` | `computeMCP-gatewayctl` operator CLI |
-| `src/compute_mcp/bundle.py` | Bundle deployment over the route connection |
-| `src/compute_mcp/bundles/computemcp-slurm/` | The shipped provisioning bundle (canonical source; see its README) |
+| `src/compute_mcp/bundle.py` | Bundle manifest/digest, bundle deployment, typed helper transport client and managed lifecycle transport |
 | `tests/` | Unit and integration tests (`pytest -q`) |
 | `scripts/ensure-container.sh` | Reference `connect_command` script (starts a stopped container) |
-| `scripts/computemcp-slurm` | Symlink to the packaged bundle under `src/compute_mcp/bundles/computemcp-slurm` (legacy directory name; the canonical source is `computemcp-container`) |
+| `src/compute_mcp/bundles/computemcp-slurm/` | Canonical packaged bundle (`computemcp-container` canonical name, `computemcp-slurm` legacy alias), including the typed operations helper and manifest |
 | `config.example.toml` | Annotated example configuration |
 | `systemd/` | The shipped `compute-mcp-gateway.service` unit (run as a normal user) |
 | `skills/` | The agent skill that teaches how to drive the `compute` MCP |
@@ -219,25 +239,58 @@ the remote account first: a `$HOME` or `~` in it never reaches the helper
 command literally. When the helper exits before the version handshake, the
 gateway error carries the last lines the helper wrote to stderr.
 
-Protocol version 2 (this revision) differs from version 1 only in `OPEN`:
+Protocol version 3 (minimum compatible version 2) keeps the version-2 legacy
+relay and adds negotiated capabilities and typed operations on the same outer
+channel:
 
-| | Version 1 | Version 2 |
-|---|---|---|
-| Helper command | `computemcp-mux.py --registry <state_root>/mux/<target>.json` | `computemcp-mux.py` |
-| `OPEN` payload | `{"type":"OPEN","stream_id":N,"job_id":"..."}` | `{"type":"OPEN","stream_id":N,"job_id":"...","endpoint":"127.0.0.1:PORT"}` |
-| Endpoint source | Helper reads the registry file on every `OPEN` | Gateway sends it from the job record |
-| Missing endpoint | `OPEN_ERR` "not in the relay registry" | `OPEN_ERR` "names no relay endpoint" |
+| Capability / field | Behavior |
+|---|---|
+| `VERSION` | Sends `version` 3, `min_version` 2 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`). Negotiated version is the minimum of both sides. Negotiated capabilities are the local/peer intersection and are empty whenever the negotiated version is below 3. Version-1 peers still fail closed. |
+| Legacy `OPEN` | `{"type":"OPEN","stream_id":N,"job_id":"...","endpoint":"127.0.0.1:PORT"}` and raw relay bytes are unchanged; a version-2 peer receives no version-3 fields. |
+| Typed `OPEN` | Accepted only after both sides negotiate version 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL","request_id":"..."}` with no relay endpoint. Non-legacy kinds on a version-2 link are rejected as `unsupported_protocol`; unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. |
+| Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. |
+| Remote handler | The bundled version-3 mux helper validates the typed `OPEN`, executes only the fixed sibling `computemcp-slurm-ops.py` with a clean environment and bounded I/O, and never uses a shell or generic exec. The payload `op` must match the stream `kind`, so a `TEST_ONLY` stream can never turn into `SUBMIT`. |
 
-Both sides send `VERSION` with `version` 2 and `min_version` 2, so a version-1
-peer fails the handshake with `version mismatch` instead of misreading an
-`OPEN`.
+An old version-2 helper negotiated with a version-3 gateway keeps legacy relay
+working and reports typed operations as explicitly unsupported; the gateway
+never opens a second login, never falls back to a live submission, and never
+downgrades `TEST_ONLY` into `SUBMIT`. The bundle manifest pins the helper
+protocol (1), renderer revision (`computemcp-slurm-renderer-v1`) and parser
+revision; all bundle files, including `computemcp-slurm-ops.py` and
+`bundle-manifest.json`, participate in the bundle content digest.
+
+## Managed Slurm policy, inspection and validation
+
+Beyond the legacy single-profile target, a policy-enabled target can describe
+named queue profiles, a resource pool and scoped discovery and test policies.
+`slurm_policy.py` builds a frozen policy snapshot with a canonical revision,
+resolves one effective plan from client, target, queue, walltime and typed
+overrides, and renders and verifies the submit or test-only argv. `jobs.py`
+performs durable pool admission and rate limiting before any remote call.
+`slurm_inspect.py` authorizes closed read-only inspection, inventory and
+diagnosis operations, applies per-principal cache, signed pagination and
+concurrency bounds, and fails closed on unavailable or malformed data.
+`slurm_draft.py` stores immutable, bounded-lifetime draft revisions, runs the
+dedicated TEST_ONLY path without touching the job manager, and renders
+redacted agent artifacts plus a separate operator export and installer path.
+`control.py`, `mcp_server.py` and `slurm_cli.py` share the same closed request
+builders and HTTP contract. Operator configuration, permissions, workflow,
+threat model, migration, rollback and site limitations are documented in
+[slurm-managed-queues.md](slurm-managed-queues.md).
 
 ## Shared and private jobs
 
-A target has at most one active shared job. Any authorized client may start it
-with `target-shared`; concurrent calls converge on the same `job_id`, including
-while the job is pending. The shared job belongs to the target, consumes no
-client quota, and always uses the shared home. Only an operator may stop or
+A target has at most one active shared job. On a legacy unprofiled target any
+authorized client may start it with `target-shared`, concurrent calls converge
+on the same `job_id`, the shared job consumes no client quota, and it always
+uses the shared home. On a profiled target the shared job uses the fixed
+`shared-queue` profile and pinned operator plan, requires the queue grant,
+explicit client `shared_create = true` and positive private `job_limits`, and
+rejects overrides, queue switching, root mode changes and home changes.
+Policy-enabled unprofiled targets use an explicit `shared_create` grant (or
+the target `shared-create` default). Shared usage is counted once against the
+resource pool and partition and charged to the creating principal or operator
+bucket; it does not consume a private slot. Only an operator may stop or
 replace it. A request whose settings differ from the active shared job returns
 the existing `job_id` with a settings conflict; the gateway never replaces the
 job as a side effect.
@@ -245,8 +298,11 @@ job as a side effect.
 A private job belongs to the authenticated client that submitted it. It
 consumes one quota slot from the moment the gateway reserves the slot, before
 `sbatch`, until a definitive submission failure or a scheduler-confirmed
-terminal state. A client sees its own private jobs and each target's shared
-job. A foreign job id and an unknown job id return the same public error.
+terminal state. On managed targets the atomic pool admission also checks queue
+limits, pool/partition/client resource limits, rate limits and idempotency
+before any scheduler call. A client sees its own private jobs and each target's
+shared job. A foreign job id and an unknown job id return the same public
+error.
 
 Exec, PTY, and file operations with no `job_id` address the target's current
 shared job only. They never fall back to the caller's single private job. An
@@ -271,13 +327,23 @@ gateway's state root, and the gateway still sends that path for it as
 Job records live under `<state_root>/jobs/<job_id>/`. Each record holds the job
 identity, owner, request id and effective parameters, the scheduler id and
 cluster, the resolved root mode and home, the ready node and endpoint
-generation, and the terminal or uncertain reason.
+generation, and the terminal or uncertain reason. Managed schema-version-2
+records additionally persist pool identity, queue, partition, resource vector,
+walltime minutes, intent and plan digests, policy revision, scheduler binding,
+charge state, uncertainty code, owner bucket and shared flag. Version-1 records
+load with legacy defaults and are never relabeled.
 
 Writes are atomic: a temp file, `fsync`, `os.replace`, and a directory `fsync`.
 A crash leaves the previous or the next complete record. Shared-job creation
 serializes get-or-create under a target-level lock. Quota reservations take a
 client/target transaction and re-read durable records under a cross-process
-lock, so concurrent reservations cannot both consume the last slot.
+lock, so concurrent reservations cannot both consume the last slot. Managed
+pool admission acquires one pool-wide cross-process guard before narrower locks,
+reloads active records for every participating target and alias under that
+guard, persists intent and charge before remote I/O, and releases the guard
+before waiting on the scheduler. Rate-limit state and immutable draft revisions
+also live under the gateway state root (`<state_root>/rate/` and
+`<state_root>/drafts/`).
 
 ## Detach versus cancel
 
@@ -359,4 +425,9 @@ API (auth, discovery, exec, dedicated-connection open/close, session isolation,
 streaming upload, reload, malformed-config safety), the enrollment flow
 (unauthenticated request, admin approval, one-shot token delivery, bashrc
 update, and end-to-end `computeMCP-handshake` against a live gateway), plus
-provisioning-bridge and SSH-backend unit tests.
+provisioning-bridge and SSH-backend unit tests. New suites cover policy
+resolution and rendering, pool admission and crash recovery, typed helper and
+mux protocol version 3, scoped inspection, drafts and installer artifacts,
+CLI/MCP/shim parity and documentation contracts. All scheduler checks use fake
+Slurm executables and temporary state; site-dependent checks are fake-tested
+only. See [slurm-managed-queues.md](slurm-managed-queues.md).

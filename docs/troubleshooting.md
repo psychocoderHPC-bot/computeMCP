@@ -2,7 +2,9 @@
 
 Symptoms mapped to the most likely cause and the fix. For configuration
 details see [configuration.md](configuration.md); for the provisioning bundle
-and the `provision_command` contract see [provisioning.md](provisioning.md).
+and the `provision_command` contract see [provisioning.md](provisioning.md);
+for managed Slurm queues, inspection, drafts and validation see
+[slurm-managed-queues.md](slurm-managed-queues.md).
 
 ## Reading `last_error` and target status
 
@@ -81,6 +83,35 @@ gone, use `target-open` (multi-job route) or `target-connect` (legacy target),
 with `--2fa` when required. The job commands fail with
 `requires a live route connection; run 'target-open <target> first'` until
 the route is open.
+
+## Managed Slurm queues, inspection and validation
+
+These symptoms apply to policy-enabled targets with a resource pool, queue
+profiles, discovery/test policies or the typed helper bundle. Full reference:
+[slurm-managed-queues.md](slurm-managed-queues.md).
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Configuration load or reload fails with unknown key, duplicate alias, or reference error | Any new policy table switches the merged configuration to strict closed-schema validation; fields, queues, pools, targets or grants may be misspelled or inconsistent | Read the error's field path. Check queue aliases, `default-queue`, `resource-pool`, `cluster-id`, known queue names in client grants, and that targets sharing a cluster reference the same pool. Fix the config and reload atomically; the previous valid configuration stays active. |
+| `not_found` or 404 on a configured queue, discovery partition, job, draft or cursor | The object is absent, hidden by ACL/grant, or the request used a queue alias for a discovery filter or a physical partition for a queue filter | Use the granted queue alias for `partitions`/`jobs`, a discovery-authorized physical partition for `discover_partitions`/`own_associations`, and an owned managed job id for `accounting`/`diagnose`. An operator may need to add an explicit client grant. |
+| `operation_denied` or 403 | Target access exists but the specific inspection operation, discovery field, test grant, queue grant, shared-create grant or pool limit is missing; or a legacy shared/profile rule applies | Check the permissions matrix and client grants. Discovery and test grants never confer submission rights. On profiled targets the default queue and shared queue need explicit grants. |
+| `plan_invalid` or 422 | Requested resources, walltime, mode, overrides or association violate queue caps, node shape, full/exclusive rules, test policy or time bounds | Read the permitted bounds in the sanitized error. Reduce the request or ask the operator to change policy. No scheduler call was made. |
+| `429` with `Retry-After`, `rate_limited`, `test_attempts_exhausted`, or minimum-interval errors | Rolling 60-second pool/principal rate limit, shared draft attempt budget or test minimum interval was reached | Wait the stated seconds. Do not busy-loop, create new drafts to reset limits or retry a failed test as a real submission. If the operator's reserved cleanup capacity is needed, use operator reconciliation/cancel paths. |
+| `stale_policy`, `stale_draft`, `draft_expired`, `draft_revoked` or `draft_invalidated` | Configuration or policy changed after the plan/draft was created, or the draft expired, was revoked, was edited, or had a prior rejection | Preview again and create a fresh draft revision from current policy/inventory. Revalidate on submit. Do not retry a rejected test as `sbatch`. |
+| `draft_incomplete` or redacted draft artifacts | Missing or ambiguous node shape, memory/time limits, billing association, proposed pool budget/membership, path collision, omitted hooks or redacted host/key values | Complete the listed operator decisions. Redacted artifacts are not deployable; use the local operator `draft-export` after review, then preview/apply the installer explicitly. |
+| Test result is `rejected`, `inconclusive` or `unsupported` | Scheduler rejected the request, accounting/estimate evidence is unavailable or ambiguous, site/helper/test-only mode is unsupported, or output was malformed/truncated | Inspect `status` and sanitized `diagnostics`, not just HTTP success. A rejected GPU/GRES mapping may need a new draft revision with the approved alternate. Unsupported or unavailable means stop and ask the operator; no live fallback or second login exists. |
+| `unsupported` / `unsupported_protocol` / `unsupported_capability` on typed operations | Old version-2 helper or mux peer, missing helper capability, stale deployed bundle or unsupported site feature | Redeploy the current bundle through operator bundle management (`auto-deploy = true` or an explicit controlled refresh), verify `bundle-manifest.json` matches the gateway, and confirm the site supports the operation. Legacy relay keeps working; never downgrade a test to submission. |
+| Inspection returns `unavailable=true` or `stale=true` | Route/helper unavailable, scheduler query failed, accounting unavailable, output truncated/malformed, or cache refresh failed | `stale=true` means displayed rows are older than the cache TTL within the stale window. `accounting`, `diagnose` and `own_associations` never serve stale rows. Reopen the route or let cache TTL elapse; check sanitized code/error. No partial rows were cached. |
+| `installer-apply` fails with `unresolved_artifact`, `digest_mismatch`, `stale_revision`, `duplicate_target`, `duplicate_include`, `symlink_rejected` or `unsafe_permissions` | Fragment is redacted/incomplete, confirmation differs, config changed since preview, target/include collides, or path lacks safe permissions | Re-run `installer-preview` on the current config, review the diff, verify the target/include collision, and apply with the exact expected revision and confirmation digest. The engine backs up and unwinds failures; inspect its recovery notes. Never edit the ACL patch or reload automatically. |
+| `computeMCP-slurm` exits 2 with a managed-alternative message | Native `sbatch`/`srun`/`salloc`/`scancel`/`scontrol`/`sacctmgr`, an unknown flag or a format string was used | Use `computeMCP-gatewayctl`/MCP managed operations or the shim's `sinfo`/`squeue`/`sacct` views. There is no shell or native binary fallback. |
+| API/CLI/MCP request uses raw parameters or untyped scheduler options on a managed target | Managed profiles accept only typed overrides `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`; account/QoS/partition/time/scripts/raw flags are never authority | Remove the raw fields. Use queue/walltime and typed overrides. Legacy unprofiled compatibility paths are not a substitute for managed enforcement; enable profile and pool policy for managed targets. |
+| `multi-node not yet supported` | Plan/preview computed `nodes > 1`, but the shipped provisioning helper still rejects multi-node submission | Use `nodes = 1` on managed private jobs for now. Multi-node planning does not change helper support. |
+
+All scheduler, parser, site-default and isolation checks in this repository use
+fake Slurm fixtures and temporary state. **Site-dependent checks are
+fake-tested only**. The operator checklist in
+[slurm-managed-queues.md](slurm-managed-queues.md#13-site-checklist-and-unsupported-cases)
+must be completed on the real site before enabling managed queues or grants.
 
 ## HPC / dynamic nodes
 

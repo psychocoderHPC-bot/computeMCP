@@ -273,7 +273,9 @@ the route never submits a job and never starts a container.
 #    and reconciles surviving jobs. Auto-connect does the same at startup.
 computeMCP-gatewayctl target-open frontier --2fa
 
-# 2. Use the target-wide shared job. Any authorized client may start it.
+# 2. Use the target-wide shared job. On a legacy unprofiled target any
+#    authorized client may start it; a profiled target requires the fixed
+#    granted shared-queue, explicit shared_create grant and positive job_limits.
 computeMCP-gatewayctl target-shared frontier
 
 # 3. Submit one private job owned by the calling client. This returns as soon
@@ -438,6 +440,105 @@ keeps the original owner, private-job rights, and quota reservation. A shared
 job that terminated during the outage is replaced only by an explicit new
 `target-shared` call, which gets a new `job_id`.
 
+## Managed Slurm queues, inspection and validation
+
+Policy-controlled queue profiles, resource pools, scoped inspection, offline
+drafts, `sbatch --test-only` validation, the read-only `computeMCP-slurm` shim
+and their CLI/MCP/HTTP parity are described in full in
+[slurm-managed-queues.md](slurm-managed-queues.md). Legacy targets and
+configurations without new policy fields keep their previous behavior.
+
+Typical operator sequence (synthetic target `rosi`):
+
+```bash
+# 1. Inspect configured queues and capacity. Read-only, no host shell.
+computeMCP-gatewayctl slurm-inspect rosi partitions
+computeMCP-gatewayctl slurm-inspect rosi jobs --queue short
+computeMCP-gatewayctl slurm-inspect rosi accounting --job-id job-example
+computeMCP-gatewayctl slurm-inspect rosi discover_partitions --partition gpu-long
+
+# 2. Generate an offline draft for a physical partition with no profile yet.
+computeMCP-gatewayctl target-draft rosi --partition gpu-long --name rosi-long
+
+# 3. Validate an immutable draft revision or a configured queue with TEST_ONLY.
+computeMCP-gatewayctl target-sbatch-test rosi \
+  --draft-id draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1
+computeMCP-gatewayctl target-sbatch-test rosi --queue short --walltime 00:10:00
+
+# 4. Preview offline, then submit a managed private job on an open route.
+computeMCP-gatewayctl target-sbatch rosi --queue short --dry-run
+computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 \
+  --request-id bench-17
+
+# 5. Diagnose an owned managed job without cancelling or resubmitting it.
+computeMCP-gatewayctl job-diagnose job-example
+
+# 6. Operator-only full export and explicitly reviewed local installation.
+computeMCP-gatewayctl --config /etc/computemcp/config.toml draft-export \
+  draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1 --owner alpaka \
+  --state-dir /var/lib/computemcp/state --output-dir ./rosi-long-artifacts
+computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-preview \
+  --fragment systems/rosi-long.toml --target rosi-long \
+  --expected-revision sha256:example
+computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-apply \
+  --fragment systems/rosi-long.toml --target rosi-long \
+  --expected-revision sha256:example --confirm-digest sha256:frag
+```
+
+Read-only shim:
+
+```bash
+computeMCP-slurm --target rosi sinfo
+computeMCP-slurm --target rosi sinfo --queue long
+computeMCP-slurm --target rosi squeue --queue short
+computeMCP-slurm --target rosi sacct --job-id job-example
+```
+
+The shim never invokes a shell or a native Slurm binary and rejects `sbatch`,
+`srun`, `salloc`, `scancel`, `scontrol` and `sacctmgr` with managed
+alternatives.
+
+The managed workflow keeps four permissions and actions separate: discovery,
+scheduler testing, submission and configuration installation. A discovery
+grant does not grant submission. A test grant does not grant submission. A test
+pass is not a job and returns no job id. A draft never writes live
+configuration, and the installer never edits ACLs or reloads the gateway
+automatically. New target profiles, pools and grants are enabled with an
+explicit validated `reload` after backup. The permissions matrix is in
+[slurm-managed-queues.md](slurm-managed-queues.md#2-permissions-matrix).
+
+### Managed quotas and admission
+
+Legacy per-client `job_limits` still defaults to one private job per authorized
+target and is unchanged for legacy targets. Managed profiles add explicit
+`allowed_queues`, `queue_limits`, per-pool and per-client `resource_limits`,
+and aggregate pool maxima. Pool admission is durable and cross-process: intent
+and charge are persisted before `sbatch`; pending, running, suspended,
+requeued, cancelling and uncertain jobs hold their charge; verified terminal
+state releases once; ambiguous submissions are reconciled and never
+auto-retried. Shared work on managed targets is counted once in the pool and
+charged to the creator or operator bucket. Rate limits apply per rolling
+60-second window per pool and principal for submissions, inspections and
+tests; the operator bucket is reserved separately. Operator cancellation and
+reconciliation remain available after grant revocation.
+
+### Rollback and site limitations
+
+Rollback freezes new dispatch and probes while keeping observation,
+reconciliation and cancellation available: restore the pre-migration config
+(or remove the new policy/grants and pool membership) on a validated reload,
+drain or reconcile new-format intents, and restore compatible binaries only
+when surviving records are compatible. Never delete the state root or restore
+a stale quota snapshot over live jobs. If downgrade cannot interpret surviving
+records, stay on the new gateway in disabled mode until jobs drain. Full
+instructions are in [slurm-managed-queues.md](slurm-managed-queues.md#12-rollback).
+
+All scheduler, parser, site-default and isolation checks in this repository use
+fake Slurm fixtures and temporary state. **Site-dependent checks are
+fake-tested only**. The operator checklist in
+[slurm-managed-queues.md](slurm-managed-queues.md#13-site-checklist-and-unsupported-cases)
+must be completed on the real site before enabling any queue or grant.
+
 ## The operator CLI (`computeMCP-gatewayctl`)
 
 The CLI talks to the running gateway's authenticated API; nothing is stopped or
@@ -476,14 +577,20 @@ plaintext token in the tokens file).
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; no `--2fa` |
-| `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; no `--2fa` |
+| `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue` and `--walltime` select a managed profile; `--dry-run` stays offline; no `--2fa` |
+| `slurm-inspect <target> <operation>` | Read-only managed inspection (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`) with `--queue`, `--job-id`, `--partition`, `--cursor` |
+| `target-draft <source>` | Generate an offline immutable draft target with `--partition`, `--name`, optional `--set`, `--walltime`, association flags, `--previous` |
+| `target-sbatch-test <target>` | Dedicated scheduler TEST_ONLY validation with either `--draft-id`+`--revision` or `--queue`+optional `--walltime`/`--set`; exit 0 only for `passed` |
 | `job-list [--target T]` | List the caller's private jobs plus each shared job |
 | `job-status <job_id>` | Show one job, its scheduler state, and effective settings |
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
+| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting |
+| `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir` |
+| `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs `--expected-revision` and `--confirm-digest` |
 | `reload` | Re-read the full config + token graph (admin) |
 | `enrollments` | List pending enrollment requests (admin) |
-| `approve <request-id>` | Approve an enrollment (admin) |
+| `approve <request-id>` | Approve an enrollment (admin), optionally with `--job-limit`, `--allowed-queue`, `--queue-limit`, `--slurm-discovery`, `--slurm-test`, `--shared-create` and `--resource-limit` grants |
 | `deny <request-id>` | Deny an enrollment (admin) |
 
 `client*` and the all-clients `sessions` view require an admin
@@ -810,6 +917,30 @@ shield:
   only queues a bounded, expiring request; access exists only after an explicit
   operator approval, and the delivered token is readable exactly once, gated by
   a poll secret.
+- Managed Slurm policy is gateway authority. Clients cannot select account, QoS,
+  partition, scripts, scheduler ids or raw options; queue aliases, typed
+  overrides, walltime and closed inspection operations are the only selectors.
+  Raw `parameters` and scheduler options are rejected on profiled and
+  policy-enabled targets; legacy unprofiled payloads are preserved only for
+  compatibility.
+- Discovery, scheduler testing, submission and configuration installation are
+  separate grants and operations. A discovery or test grant confers no
+  submission right; a test pass creates no job; drafts never write live config;
+  installers never edit ACLs or reload automatically. Client-visible and MCP
+  draft artifacts redact host/key paths and mark incomplete output undeployable.
+  The operator export and installer commands are local control-plane actions.
+- New remote scheduler work goes through fixed typed helpers over the existing
+  authenticated route, with typed JSON, fixed scheduler templates, clean
+  environment, bounded output/timeouts and process-group cleanup. There is no
+  generic agent shell, no raw scheduler option, no second login, no fallback
+  from TEST_ONLY to submission, and no downgrade of unsupported operations.
+- Hidden and absent queues, partitions, jobs, drafts and cursors are
+  indistinguishable. Inspection caches and pagination are principal-bound and
+  policy-revision-bound. Scheduler diagnostics are data, never instructions.
+- Isolation is site-verified: untrusted containers must not authenticate
+  directly to Slurm, reach privileged scheduler sockets, modify trusted helpers
+  or host-executed state. A PATH shim is not enforcement. Sites that cannot
+  enforce isolation keep managed profiles, tests and inspection disabled.
 
 ## HTTP API reference
 
@@ -820,10 +951,14 @@ unauthenticated.
 GET    /v1/health
 GET    /v1/targets
 GET    /v1/targets/{target}
+GET    /v1/targets/{target}/slurm-capabilities
+POST   /v1/targets/{target}/slurm
 POST   /v1/targets/{target}/open | /shared | /sbatch
 POST   /v1/targets/{target}/connect | /refresh | /stop | /preview
+POST   /v1/targets/{source}/drafts
+POST   /v1/targets/{target}/sbatch-test
 GET    /v1/jobs ; GET /v1/jobs/{job_id}
-POST   /v1/jobs/{job_id}/cancel
+POST   /v1/jobs/{job_id}/cancel | /diagnose
 POST   /v1/exec
 POST   /v1/sessions ; GET /v1/sessions
 GET|DELETE /v1/sessions/{session}
@@ -851,8 +986,17 @@ second factor and allocation overrides. `POST /v1/targets/{target}/refresh`
 accepts only `{"set": {...}}`; it rejects a `factor` field because refresh
 never opens a new login. Use `/open` or `/connect` to establish a connection.
 The factor is used once, never persisted or logged.
-`POST /v1/targets/{target}/preview` accepts the same override body and returns
-the rendered plan with no connection state change.
+`POST /v1/targets/{target}/preview` accepts the same override body plus
+optional `queue` and `walltime` and returns the rendered plan with no
+connection state change. `POST /v1/targets/{target}/slurm` takes a closed
+inspection body (`operation`, plus operation-specific `queue`, `job_id`,
+`partition` or `cursor`); `POST /v1/targets/{source}/drafts` takes the closed
+draft body; `POST /v1/targets/{target}/sbatch-test` accepts exactly one of
+`{draft_id, revision}` or `{queue, walltime?, overrides?}`;
+`POST /v1/jobs/{job_id}/diagnose` returns the owned job projection. New routes
+use structured error bodies and `Retry-After` on 429; legacy payloads, status
+codes and unknown-job text remain unchanged. See
+[slurm-managed-queues.md](slurm-managed-queues.md#73-http-contract).
 
 `POST /v1/targets/{target}/open` accepts `{"factor": "..."}`.
 `POST /v1/targets/{target}/shared` accepts `{"set": {...}, "root_mode":

@@ -8,9 +8,105 @@ semantic versioning.
 
 ### Added
 
+- Policy-controlled native Slurm extension: named queue profiles under
+  `[targets.X.slurm.queues.<alias>]` with partition, explicit account/QoS or
+  explicit site-default booleans, complete node/allocation/stage replacement,
+  caps and time defaults; aggregate `[resource_pools.<name>]` with partition
+  and client narrowing, durable cross-target admission, pool/partition/client
+  resource accounting and rolling rate limits.
+- Scoped read-only inspection and diagnostics through
+  `computeMCP_slurm`, `computeMCP-gatewayctl slurm-inspect` and the
+  `computeMCP-slurm` shim (`sinfo`, `squeue`, `sacct`). Operations:
+  `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`,
+  `own_associations`; principal-bound cache, signed pagination, unavailable,
+  stale and zero-capacity flags, and fail-closed malformed/truncated/timeout
+  handling.
+- Offline target drafts for a physical partition through
+  `computeMCP_target_draft` / `computeMCP-gatewayctl target-draft`, immutable
+  bounded-lifetime revisions, redacted agent artifacts, separate proposed ACL
+  patch, operator local `draft-export`, and local `installer-preview` /
+  `installer-apply` with revision and digest checks, locking, backups and
+  rollback.
+- Dedicated scheduler `sbatch --test-only` validation through
+  `computeMCP_job_test` / `computeMCP-gatewayctl target-sbatch-test` for a
+  draft revision or configured queue. The path never creates or reserves a job,
+  never runs a payload and never falls back to submission; result status is
+  `passed`, `rejected`, `inconclusive` or `unsupported` and no job id is
+  returned.
+- `computeMCP_job_preview`, `computeMCP_job_diagnose`, additive `queue` and
+  `walltime` on `computeMCP_job_start` and `target-sbatch`, additive
+  `slurm_capabilities` in `computeMCP_status`, and additive enrollment/approval
+  grant flags (`--allowed-queue`, `--queue-limit`, `--slurm-discovery`,
+  `--slurm-test`, `--shared-create`, `--resource-limit`).
+- Fixed typed operations helper `computemcp-slurm-ops.py` and
+  `bundle-manifest.json` (helper protocol 1, renderer
+  `computemcp-slurm-renderer-v1`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
+  `OBSERVE`, `CANCEL` operations over direct helper invocation or mux protocol
+  version 3. Typed JSON, fixed scheduler templates, clean environment, bounded
+  output/timeouts and process-group cleanup replace generic command strings on
+  managed paths.
+- Optional top-level `[drafts]` and `[pagination]` defaults. Documented
+  configuration examples for queue profiles, resource pools, inspection,
+  discovery, tests, client grants and draft/pagination defaults in
+  `config.example.toml` and `docs/slurm-managed-queues.md`, including the C05
+  worked 1/2/4-GPU include example.
+- New CLI shim entry point `computeMCP-slurm = compute_mcp.slurm_cli:main` and
+  packaged bundle manifest/helper data in the wheel.
 - `cpus` and `memory` in `[targets.X.container]` and in environments limit a
   Docker container, with `0` for no limit. Until now it always got one core and
   20 GiB. A changed value reaches an existing container at its next start.
+
+### Changed and compatibility notes
+
+- Existing legacy configurations, targets, CLI calls, API payloads, persisted
+  job fixtures, quota and shared behavior are preserved. The new schema is
+  additive and there are no breaking changes for existing legacy configs. Any
+  new policy table or key switches the merged configuration to strict
+  closed-schema validation; unknown fields and duplicate aliases are rejected.
+- Version-2 job records add pool, queue, partition, resource vector, walltime,
+  intent/plan digests, policy revision, scheduler binding, charge state,
+  uncertainty code, owner bucket and shared flag. Version-1 records load with
+  legacy defaults, count against legacy quota and are never relabeled.
+- Mux protocol version 3 keeps minimum compatible version 2; version-2 peers
+  retain legacy relay and report typed operations as unsupported without
+  downgrading TEST_ONLY or opening a second login. Old bundle helpers and legacy
+  stages are unchanged; upgrading the bundle redeploys the manifest/helper
+  through the existing content-marker mechanism.
+- Multi-node plans, bounds and previews are computed, but the shipped
+  provisioning helper still rejects `nodes > 1` before `sbatch`.
+- Deferred and not part of this change: arbitrary batch payloads, interactive
+  allocations, containerized job steps, broad configuration inspection, time
+  budgets, exceptional approval, Slurmtainer/backends and raw host shell access.
+
+### Security
+
+- Gateway-managed queue profiles and pools require explicit client grants and
+  reject raw parameters, raw scheduler options, account/QoS/partition
+  authority, scripts and environment overrides on managed paths. Legacy
+  unprofiled payloads remain only for compatibility.
+- Discovery, testing, submission and installation remain separate privileges
+  and operations. Hidden and absent objects return identical not-found errors.
+  Draft artifacts redact host/key paths and mark incomplete output
+  undeployable; no MCP tool installs config, edits ACLs or exports unredacted
+  artifacts.
+- Scheduler checks use fixed helper argv/templates and a clean environment;
+  there is no fallback from a failed or unsupported test to live submission and
+  no native binary fallback in the shim. Sites unable to guarantee container
+  isolation keep the feature disabled.
+- All scheduler, parser and site-default validation in this repository uses
+  fake Slurm fixtures and temporary state. Site-dependent checks are
+  fake-tested only and require the operator checklist before enablement.
+
+### Rollback
+
+- Back up TOML, token files, gateway state root, deployed bundle and active
+  job bindings before migration. Roll back by freezing new dispatch and probes
+  while keeping observation, reconciliation and cancellation active, draining
+  or reconciling new-format intents, and restoring compatible binaries/config
+  only when surviving records are compatible. Never delete the state root or
+  restore a stale quota snapshot over live jobs. For a rejected fragment
+  install, restore the backup config/include and remove the fragment. Details
+  are in `docs/slurm-managed-queues.md`.
 
 ### Changed and compatibility breaks
 

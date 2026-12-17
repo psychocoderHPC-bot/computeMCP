@@ -44,7 +44,7 @@ that already reaches the remote host (here `myTargetHost`, from
 
 ```bash
 git clone <computeMCP-repo-url> && cd computeMCP   # run from the repo root
-pipx install .                                     # gateway, gatewayctl, handshake, mcp
+pipx install .                                     # gateway, gatewayctl, handshake, mcp, slurm shim
 pipx ensurepath                                    # once, if ~/.local/bin is not on PATH
 ssh-keygen -t ed25519 -f ~/.ssh/computemcp_container -C computeMCP-gateway
 ```
@@ -306,6 +306,104 @@ workflow, quotas, and reconciliation, and
 - The `sbatch` stage emits implicit defaults for calculated fields when no
   mapping names them.
 
+## Managed Slurm queues, inspection and validation
+
+A policy-enabled Slurm target can define named queue profiles, a resource pool,
+scoped inspection, discovery and scheduler TEST_ONLY grants. Existing configs
+and targets without these new keys keep their legacy behavior. The full
+reference, permissions matrix, JSON/TOML examples, C05 worked GPU example,
+migration, rollback and site checklist are in
+[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md).
+
+```toml
+# Synthetic excerpt: queue profile, pool and client grants (merge into a target).
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "short"
+shared-queue = "short"
+
+[targets.rosi.slurm.queues.long]
+partition = "gpu"
+account = "proj"
+qos = "normal"
+max-nodes = 2
+max-gpus-per-node = 4
+max-cpus-per-node = 96
+max-mem-per-node = "256000M"
+max-time = "08:00:00"
+default-time = "01:00:00"
+
+[resource_pools.rosi-site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 768
+max-total-memory = "2048000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+[clients.alpaka]
+# keep the token/targets keys from the real client table
+allowed_queues = { rosi = ["short", "long"] }
+queue_limits = { rosi = { short = 1, long = 1 } }
+slurm_discovery = { rosi = ["gpu-debug", "gpu-long"] }
+slurm_tests = { rosi = ["gpu-debug", "gpu-long"] }
+shared_create = { rosi = false }
+resource_limits = { rosi-site = { max-active-jobs = 2, max-total-gpus = 8 } }
+```
+
+Operator CLI examples:
+
+```sh
+computeMCP-gatewayctl slurm-inspect rosi partitions
+computeMCP-gatewayctl slurm-inspect rosi discover_partitions --partition gpu-long
+computeMCP-gatewayctl target-draft rosi --partition gpu-long --name rosi-long
+computeMCP-gatewayctl target-sbatch-test rosi --draft-id draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1
+computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 --dry-run
+computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 --request-id bench-17
+computeMCP-gatewayctl job-diagnose job-example
+computeMCP-gatewayctl --config /etc/computemcp/config.toml draft-export \
+  draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1 --owner alpaka --output-dir ./artifacts
+computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-preview \
+  --fragment systems/rosi-long.toml --target rosi-long --expected-revision sha256:example
+```
+
+MCP tools: `computeMCP_slurm`, `computeMCP_job_preview`,
+`computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`,
+plus optional `queue`/`walltime` on `computeMCP_job_start` and additive
+`slurm_capabilities` in `computeMCP_status`. The read-only shim:
+
+```sh
+computeMCP-slurm --target rosi sinfo
+computeMCP-slurm --target rosi squeue --queue short
+computeMCP-slurm --target rosi sacct --job-id job-example
+```
+
+- `computeMCP-slurm` never runs a shell or native Slurm binary; it rejects
+  `sbatch`, `srun`, `salloc`, `scancel`, `scontrol` and `sacctmgr` with managed
+  alternatives.
+- Discovery, scheduler testing, submission and configuration installation are
+  separate. A test grant never grants submission, a test pass returns no job
+  id, drafts never write live config, and installers never edit ACLs or reload
+  automatically.
+- Managed targets reject raw parameters and raw scheduler options; only typed
+  overrides (`nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`,
+  `mode`), queue aliases and bounded walltime are accepted. Missing capability,
+  old helper/protocol, unavailable accounting, malformed output and unsupported
+  site behavior fail closed with no fallback.
+- Existing legacy configs are additive and unchanged. New policy tables switch
+  the merged configuration to strict closed-schema validation. Old helpers and
+  version-2 mux peers keep legacy relay; typed operations are explicitly
+  unsupported. There is no environment expansion.
+- Rollback freezes new starts and probes, keeps observation/reconciliation/
+  cancellation active, drains new-format intents and restores compatible
+  binaries/config only when surviving records are compatible. Never delete job
+  state or restore a stale quota snapshot over live jobs.
+- All repository tests use fake Slurm fixtures and temporary state.
+  **Site-dependent checks are fake-tested only**; complete the operator site
+  checklist before enabling any queue or grant.
+
 ## Host-key verification
 
 The wizard writes `host_key_check = "off"` if you leave the fingerprint blank.
@@ -366,6 +464,10 @@ after recreating. Full reference in [docs/provisioning.md](docs/provisioning.md)
 - [docs/operations.md](docs/operations.md) - running the gateway, the
   `computeMCP-gatewayctl` operator CLI, the enrollment lifecycle, the shipped
   systemd unit, the HTTP API, the MCP bridge setup, and the Terok Shield.
+- [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) - managed Slurm
+  queue profiles, resource pools, permissions, inspection, drafts, scheduler
+  validation, CLI/MCP/HTTP/shim reference, C05 worked example, migration,
+  rollback and site limitations.
 - [docs/troubleshooting.md](docs/troubleshooting.md) - how to read
   `last_error` and a symptom-to-fix table.
 - [docs/architecture.md](docs/architecture.md) - component diagram, the
