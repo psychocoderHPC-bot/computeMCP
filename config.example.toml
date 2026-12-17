@@ -315,15 +315,13 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # Without a [bundle] block, set provision_command/close_command yourself and
 # place the bundle on the target by hand, as before.
 #
-# The bundle is config-driven: it builds the sandbox if missing, submits a
-# single-node allocation, starts the container, and runs a relay from the
-# login node to the container SSH port on the compute node.
+# The bundle is config-driven: it builds the sandbox if missing, submits an
+# allocation, starts the container on the first allocated node, and runs a
+# relay from the login node to the container SSH port on the compute node.
 #
-# Multi-node allocations are not yet end-to-end: the gateway-side plan,
-# mappings, and preview are live for nodes > 1, and the rendered args carry
-# --nodes=N, but the helper exits with "multi-node not yet supported" before
-# sbatch when the request has more than one node.  Use nodes = 1 until the
-# container-startup path lands in a later change.
+# Multi-node allocations are accepted when policy permits them; the container
+# and relay run on the first allocated node.  Per-node container steps and
+# system MPI remain deferred.
 # ---------------------------------------------------------------------------
 # [targets.myTargetHost-slurm]
 # ssh_targets = ["myTargetHost-slurm"]                # login-node alias

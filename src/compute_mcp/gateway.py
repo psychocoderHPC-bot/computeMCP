@@ -2546,8 +2546,23 @@ class Gateway:
         return active[-1]
 
     def _operator_client(self) -> Client:
+        # The local operator console acts as a configured administrator when one
+        # exists, carrying that client's configured job limits and Slurm grants
+        # (no implicit widening).  Without a configured administrator it falls
+        # back to the reserved operator identity, which keeps cleanup paths
+        # working and maps operator-started shared work to the operator bucket.
+        for _name, cfg in sorted(self.config.clients.items()):
+            if cfg.allow_all:
+                return Client(
+                    client_id=cfg.client_id,
+                    allow_all=True,
+                    targets=frozenset(cfg.targets),
+                    label=cfg.label,
+                    job_limits=dict(cfg.job_limits),
+                    slurm_policy=cfg.slurm_policy,
+                )
         return Client(
-            client_id=SHARED_OWNER,
+            client_id=jobcore.OPERATOR_PRINCIPAL,
             allow_all=True,
             targets=frozenset(self.config.targets),
         )
@@ -2723,6 +2738,16 @@ class Gateway:
                 except Exception:  # noqa: BLE001 - record vanished or corrupted
                     continue
                 if current.target != name or current.state != jobcore.READY:
+                    continue
+                if self._record_is_managed(current):
+                    # A managed record has a frozen plan/binding that the
+                    # legacy stage environment cannot reproduce.  Never attach
+                    # it with target defaults; keep the state until a
+                    # plan-bound attach path is persisted.
+                    log.debug(
+                        "job %s: refusing legacy attach for managed job",
+                        current.job_id,
+                    )
                     continue
                 try:
                     payload = await _maybe_await(
@@ -3168,6 +3193,16 @@ class Gateway:
         try:
             updated = await manager.poll(job_id)
             if updated.state == jobcore.STARTING and self._provisioner_available():
+                if self._record_is_managed(updated):
+                    # Fail closed: legacy attach resolves target defaults and
+                    # legacy stage settings, not the frozen managed plan.  Keep
+                    # the charge/state until plan-bound attach is persisted.
+                    log.debug(
+                        "job %s: managed attach requires a plan-bound "
+                        "provisioning lifecycle; refusing legacy attach",
+                        job_id,
+                    )
+                    return updated
                 try:
                     payload = await _maybe_await(
                         self._provisioner_for_target(updated.target).attach(updated)
@@ -6181,27 +6216,6 @@ class Gateway:
 
     # -- managed Slurm HTTP endpoints -------------------------------------
     @staticmethod
-    def _draft_record_owner(
-        draft_service: SlurmDraftService, draft_id: str, target: str
-    ) -> str:
-        store = getattr(draft_service, "_store", None)
-        record = None
-        if store is not None:
-            try:
-                with store.locked():
-                    record = store.load(draft_id)
-            except Exception:  # noqa: BLE001 - fail closed as not found
-                record = None
-        if not isinstance(record, Mapping):
-            raise PolicyError("not_found", "draft not found")
-        if record.get("source_target") != target:
-            raise PolicyError("not_found", "draft not found")
-        owner = record.get("principal")
-        if not isinstance(owner, str) or not owner.strip():
-            raise PolicyError("not_found", "draft not found")
-        return owner
-
-    @staticmethod
     def _query_revision(request: web.Request) -> int | None:
         raw = request.query.get("revision")
         if raw is None:
@@ -6461,12 +6475,10 @@ class Gateway:
             raise PolicyError("invalid_request", "invalid draft revision")
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
-        owner = self._draft_record_owner(draft, draft_id, name)
-        revision_obj = draft.get(owner, draft_id, revision, snapshot=snapshot)
-        artifacts = draft.render_installer_artifacts(
-            revision_obj,
-            redact=False,
-            principal=owner,
+        revision_obj, artifacts = draft.export_artifacts(
+            draft_id,
+            revision=revision,
+            source_target=name,
             snapshot=snapshot,
         )
         payload = {
@@ -6526,12 +6538,10 @@ class Gateway:
             )
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
-        owner = self._draft_record_owner(draft, draft_id, name)
-        revision_obj = draft.get(owner, draft_id, revision, snapshot=snapshot)
-        artifacts = draft.render_installer_artifacts(
-            revision_obj,
-            redact=False,
-            principal=owner,
+        revision_obj, artifacts = draft.export_artifacts(
+            draft_id,
+            revision=revision,
+            source_target=name,
             snapshot=snapshot,
         )
         if not self.config.config_path:

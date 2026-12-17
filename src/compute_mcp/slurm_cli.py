@@ -872,12 +872,28 @@ async def _execute_view(
     return 0
 
 
+_SHIM_VIEWS = frozenset({"sinfo", "squeue", "sacct"})
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    argv_list = list(sys.argv[1:] if argv is None else argv)
+    invoked_as: str | None = None
+    if argv is None:
+        invoked_as = os.path.basename(sys.argv[0] or "")
+        argv_list = list(sys.argv[1:])
+    else:
+        argv_list = list(argv)
+    # Optional operator-created symlinks (sinfo/squeue/sacct) infer the view
+    # from argv[0]; native Slurm command names are rejected with the managed
+    # alternative before parsing or any gateway request.
+    if invoked_as in _FORBIDDEN_COMMANDS:
+        print(_FORBIDDEN_COMMANDS[invoked_as], file=sys.stderr)
+        return 2
     forbidden = _forbidden_command(argv_list)
     if forbidden is not None:
         print(_FORBIDDEN_COMMANDS[forbidden], file=sys.stderr)
         return 2
+    if invoked_as in _SHIM_VIEWS:
+        argv_list.insert(0, invoked_as)
     parser = build_shim_parser()
     try:
         args = parser.parse_args(argv_list)

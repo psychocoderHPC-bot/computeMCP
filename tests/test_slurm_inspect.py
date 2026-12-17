@@ -1746,6 +1746,61 @@ async def test_p03_jobs_accounting_diagnose_and_cursor_isolation(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+async def test_r8_inspection_injected_clock_and_target_config_transport(tmp_path):
+    """Deterministic clock and TargetConfig (custom bundle) at transport."""
+    clock = FakeClock(start=EPOCH)
+    raw = copy.deepcopy(base_raw())
+    snap = snapshot_for(raw)
+    calls = {"inspect": 0}
+
+    class RecordingCapabilitiesTransport(StubTransport):
+        def __init__(self, handler):
+            super().__init__(handler)
+            self.cap_targets: list[object] = []
+
+        def capabilities(self, target):
+            self.cap_targets.append(target)
+            return SimpleNamespace(
+                operations=frozenset({"INSPECT"}),
+                inspect_operations=frozenset({"partitions"}),
+                available=True,
+            )
+
+    def handler(target, request):
+        calls["inspect"] += 1
+        return result([node_record("gpu-debug", "n1", cpus=24)])
+
+    transport = RecordingCapabilitiesTransport(handler)
+    store = JobStore(tmp_path / "state")
+    limiter = RateLimiter(tmp_path / "state", snap)
+    service = SlurmInspectionService(
+        transport=transport,
+        job_store=store,
+        rate_limiter=limiter,
+        request_factory=request_factory,
+        cursor_secret=b"r8-clock-secret",
+        clock=clock.now,
+    )
+    # No explicit now: the injected clock supplies request time and cache TTL.
+    page = await service.inspect(snap, "A", "rosi", "partitions", queue="short")
+    assert page.unavailable is False
+    assert calls["inspect"] == 1
+    target_seen = transport.calls[-1].target
+    assert target_seen is snap.config.targets["rosi"]
+    assert getattr(target_seen, "name", None) == "rosi"
+    assert transport.cap_targets[-1] is snap.config.targets["rosi"]
+
+    clock.advance(10)
+    page = await service.inspect(snap, "A", "rosi", "partitions", queue="short")
+    assert page.unavailable is False
+    assert calls["inspect"] == 1  # cache hit at injected time
+
+    clock.advance(31)
+    page = await service.inspect(snap, "A", "rosi", "partitions", queue="short")
+    assert page.unavailable is False
+    assert calls["inspect"] == 2  # TTL expired under the injected clock
+
+
 async def test_d01_discovery_only_source_without_profile_and_grants(tmp_path):
     records = [
         node_record(

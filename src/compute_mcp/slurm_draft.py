@@ -3825,6 +3825,73 @@ class SlurmDraftService:
                 record, rev, when=when, snapshot=snapshot, redact=True
             )
 
+    def owner_of(
+        self,
+        draft_id: str,
+        *,
+        source_target: str | None = None,
+        now: object = None,
+    ) -> str:
+        """Return the owner principal of a stored draft (operator lookup).
+
+        This is the public replacement for reaching into the draft store.  The
+        same ``not_found`` error is raised for an absent draft, a malformed
+        record, an empty owner or a source-target mismatch so callers cannot
+        distinguish hidden drafts.
+        """
+        self._now(now)
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+            raise _draft_not_found()
+        try:
+            with self._store.locked():
+                record = self._store.load(draft_id)
+        except Exception:  # noqa: BLE001 - fail closed as not found
+            record = None
+        if not isinstance(record, Mapping):
+            raise _draft_not_found()
+        if (
+            source_target is not None
+            and record.get("source_target") != source_target
+        ):
+            raise _draft_not_found()
+        owner = record.get("principal")
+        if not isinstance(owner, str) or not owner.strip():
+            raise _draft_not_found()
+        return owner
+
+    def export_artifacts(
+        self,
+        draft_id: str,
+        *,
+        revision: int | None = None,
+        source_target: str | None = None,
+        now: object = None,
+        snapshot: PolicySnapshot | None = None,
+    ) -> tuple[DraftRevision, DraftArtifacts]:
+        """Public operator export path: full unredacted artifacts for a draft.
+
+        Only the gateway's administrator path or the local operator command
+        should call this.  Ownership is resolved through :meth:`owner_of`; the
+        revision, expiry, revocation, integrity and optional policy/source
+        checks are then enforced exactly as for :meth:`get` and
+        :meth:`render_installer_artifacts`.
+        """
+        when = self._now(now)
+        owner = self.owner_of(
+            draft_id, source_target=source_target, now=when
+        )
+        revision_obj = self.get(
+            owner, draft_id, revision, now=when, snapshot=snapshot
+        )
+        artifacts = self.render_installer_artifacts(
+            revision_obj,
+            redact=False,
+            now=when,
+            principal=owner,
+            snapshot=snapshot,
+        )
+        return revision_obj, artifacts
+
     async def validate_offline(
         self,
         draft_revision: DraftRevision,

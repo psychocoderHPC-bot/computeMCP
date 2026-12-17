@@ -200,16 +200,14 @@ The `[targets.X.container]` block is described in
 resource pools, inspection and typed helper transport are described in
 [slurm-managed-queues.md](slurm-managed-queues.md).
 
-### 1.6 `multi-node not yet supported`
+### 1.6 Multi-node allocations
 
 The gateway computes the allocation plan whenever a request carries `N > 1`
-nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` will include `--nodes=N`.
-But the shipped provisioning helper **exits before `sbatch`** with the message
-`multi-node not yet supported` when `N > 1`. Multi-node allocation is not
-currently supported end-to-end. Use `--set nodes=1` (or `nodes = 1` in the
-config) until support lands. Managed queue profiles, bounds and previews
-compute multi-node costs in the same way, while the provisioning helper still
-rejects multi-node submission.
+nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`. The
+provisioning helper forwards the request to `sbatch` after validating the node
+count (`1..100000`). The existing provisioning lifecycle starts the container
+and relay on the first allocated node; per-node container steps and system MPI
+remain deferred.
 
 ### 1.7 `build-location`
 

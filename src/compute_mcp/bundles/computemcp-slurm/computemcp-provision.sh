@@ -425,9 +425,13 @@ if [ "${#SBATCH_ARGS[@]}" -eq 0 ]; then
 fi
 
 # --- Validation -------------------------------------------------------------
-[[ "$NODES" =~ ^[0-9]+$ ]] || { echo "Invalid node count: $NODES" >&2; exit 2; }
-if (( NODES > 1 )); then
-    echo 'multi-node not yet supported: requested COMPUTEMCP_NODES='"$NODES" >&2
+# The gateway validates policy node caps; repeat a strict positive bound here
+# before any scheduler call so a malformed environment fails closed.  A
+# multi-node allocation keeps the existing provisioning lifecycle: the
+# container and relay run on the first allocated node; per-node container steps
+# and system MPI remain deferred.
+if ! [[ "$NODES" =~ ^[1-9][0-9]{0,5}$ ]] || (( NODES > 100000 )); then
+    echo "Invalid node count: $NODES (expected 1..100000)" >&2
     exit 2
 fi
 for VALUE in "$CONTAINER_PORT" "$SSH_WAIT_SECONDS" "$PORT" "$WAIT_SECONDS"; do

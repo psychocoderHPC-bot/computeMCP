@@ -1273,9 +1273,10 @@ Compatibility and rejected changes:
 - Deferred and not part of this schema: arbitrary batch payloads, interactive
   allocations (`salloc`), containerized multi-node steps, broad configuration
   inspection, time budgets and exceptional approval, Slurmtainer backends, and
-  raw host shell access. Multi-node plans and previews are computed, but the
-  shipped provisioning helper still rejects `nodes > 1` before `sbatch` with
-  `multi-node not yet supported`.
+  raw host shell access. Multi-node plans and previews are computed and
+  accepted when policy permits; the existing provisioning lifecycle starts the
+  container and relay on the first allocated node. Per-node container steps
+  and system MPI remain deferred.
 
 ## 12. Rollback
 
@@ -1363,7 +1364,8 @@ Failure modes and unsupported cases:
 - `computeMCP-slurm` rejects native `sbatch`, `srun`, `salloc`, `scancel`,
   `scontrol`, `sacctmgr`, and arbitrary format strings; there is no native
   binary fallback or shell.
-- Multi-node provisioning remains unsupported in the shipped helper even though
-  plans, bounds and previews compute multi-node costs. System MPI is not
-  implemented by module loading. Arbitrary batch payloads, interactive
-  allocations and raw host commands remain prohibited, not hidden feature flags.
+- Multi-node allocations use the existing provisioning lifecycle: the
+  container and relay run on the first allocated node. Per-node container
+  steps and system MPI are not implemented by module loading. Arbitrary batch
+  payloads, interactive allocations and raw host commands remain prohibited,
+  not hidden feature flags.

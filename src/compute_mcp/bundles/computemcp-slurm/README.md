@@ -3,9 +3,9 @@
 One config-driven bundle replaces the per-system scripts.  The gateway renders a
 resource plan and two argument lists, exports them as `COMPUTEMCP_*` variables,
 and runs `computemcp-provision.sh` on the route (login) node.  The helper builds
-the container and, when the target has a scheduler, submits one single-node
-allocation, starts a relay, and prints `ENDPOINT host:port` once the forwarded
-SSH endpoint answers.  On a host without a scheduler it skips `sbatch`/`srun`
+the container and, when the target has a scheduler, submits one allocation,
+starts the container on the first allocated node, starts a relay, and prints
+`ENDPOINT host:port` once the forwarded SSH endpoint answers.  On a host without a scheduler it skips `sbatch`/`srun`
 and starts the container directly on the route node.
 
 ## Files
@@ -380,12 +380,15 @@ Container homes and immutable base images are preserved by every teardown.  On
 a timeout the job stays tracked so the next `attach` can reuse it.  When a run
 fails after submission, the helper prints the job ID and cluster so a
 half-started allocation is never silent.  `status` reports the job id, numeric
-Slurm id, state, ready node and relay endpoint.  Multi-node requests fail with
-`multi-node not yet supported`.
+Slurm id, state, ready node and relay endpoint.  Multi-node allocations start
+the container and relay on the first allocated node; per-node container steps
+and system MPI remain deferred.  Node counts outside `1..100000` fail before
+any scheduler call.
 
 ## Connect-time overrides
 
 The gateway accepts `--set` overrides before it renders the argument lists, for
 example `--set gpus-per-node=2` or `--set nodes=2`.  Overrides feed the mappings
-and never the other way around.  A `nodes` value above one fails in the helper
-until multi-node support lands.
+and never the other way around.  Multi-node overrides are accepted when the
+configured policy permits them and the allocation renders all per-node
+resources.

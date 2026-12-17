@@ -699,6 +699,78 @@ def test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell(
 # ---------------------------------------------------------------------------
 
 
+def test_r8_shim_symlink_argv0_infers_view_and_rejects_native_names(
+    tmp_path, monkeypatch, capsys
+):
+    seen = []
+
+    async def capture(args, **kwargs):
+        seen.append(args)
+        return 0
+
+    async def explode_gateway(*args, **kwargs):
+        raise AssertionError("shim must not call the gateway in this test")
+
+    monkeypatch.setattr(slurm_cli, "_execute_view", capture)
+    monkeypatch.setattr(slurm_cli, "_post_gateway", explode_gateway)
+    monkeypatch.setenv("COMPUTEMCP_GATEWAY", "http://127.0.0.1:1")
+    monkeypatch.setenv("COMPUTEMCP_TOKEN", "tok")
+
+    cases = (
+        ("sinfo", ["--target", "rosi", "--queue", "short"], "sinfo", {}),
+        ("squeue", ["--target", "rosi", "--json"], "squeue", {}),
+        (
+            "sacct",
+            ["--target", "rosi", "--job-id", "job-example"],
+            "sacct",
+            {"job_id": "job-example"},
+        ),
+    )
+    for name, argv, expected_view, expected_attrs in cases:
+        seen.clear()
+        monkeypatch.setattr(
+            sys, "argv", [str(tmp_path / name), *argv]
+        )
+        assert slurm_cli.main() == 0, name
+        assert len(seen) == 1
+        assert seen[0].view == expected_view
+        assert seen[0].target == "rosi"
+        for attr, value in expected_attrs.items():
+            assert getattr(seen[0], attr) == value
+
+    # Symlink invocation still requires --target and never contacts the gateway.
+    seen.clear()
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "sinfo")])
+    assert slurm_cli.main() == 2
+    assert json.loads(capsys.readouterr().err)["code"] == "invalid_request"
+    assert seen == []
+
+    # Native Slurm command names as argv[0] are rejected with managed
+    # alternatives before parsing or any gateway call.
+    for name, alternative in (
+        ("sbatch", "target-sbatch"),
+        ("srun", "managed"),
+        ("salloc", "managed private job"),
+        ("scancel", "no native"),
+        ("scontrol", "no native"),
+        ("sacctmgr", "no native"),
+    ):
+        seen.clear()
+        monkeypatch.setattr(
+            sys, "argv", [str(tmp_path / name), "--target", "rosi"]
+        )
+        assert slurm_cli.main() == 2, name
+        err = capsys.readouterr().err.lower()
+        assert alternative in err
+        assert seen == []
+
+    # Explicit argv is unaffected by sys.argv[0] inference.
+    seen.clear()
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "sinfo")])
+    assert slurm_cli.main(["--target", "rosi", "squeue"]) == 0
+    assert seen[0].view == "squeue"
+
+
 def test_t04_wheel_entry_points_manifest_package_data_and_help(tmp_path):
     pytest.importorskip("setuptools")
     pytest.importorskip("wheel")

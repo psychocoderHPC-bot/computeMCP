@@ -3533,6 +3533,60 @@ def test_submit_returns_fast_and_observe_reports_each_state(
     assert "STATE terminal" in terminal.stdout, terminal.stdout
 
 
+def test_multi_node_allocation_submits_and_rejects_invalid_node_counts(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Multi-node allocations reach sbatch; invalid node counts fail closed."""
+    sbatch_args = "\n".join(
+        (
+            "--account=proj",
+            "--partition=gpu",
+            "--qos=normal",
+            "--time=00:05:00",
+            "--ntasks-per-node=1",
+            "--nodes=2",
+            "--gres=gpu:1",
+            "--cpus-per-task=4",
+            "--mem=4000M",
+            "--parsable",
+        )
+    )
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "multinode",
+        job_id="mn",
+        extra={
+            "COMPUTEMCP_NODES": "2",
+            "COMPUTEMCP_SBATCH_ARGS": sbatch_args,
+        },
+    )
+    submit = _run_provision(env, workdir, "submit", "mn")
+    assert submit.returncode == 0, submit.stderr
+    assert "JOB_ID mn" in submit.stdout, submit.stdout
+    sbatch_records = [
+        record for record in _fake_records(fake_slurm_env)
+        if record["command"] == "sbatch"
+    ]
+    assert len(sbatch_records) == 1, sbatch_records
+    assert "--nodes=2" in sbatch_records[0]["argv"], sbatch_records[0]
+    assert "multi-node not yet supported" not in submit.stderr
+
+    before = len(sbatch_records)
+    for bad in ("0", "-1", "abc", "01", "100001"):
+        bad_env = dict(env)
+        bad_env["COMPUTEMCP_NODES"] = bad
+        failed = _run_provision(bad_env, workdir, "submit", f"bad-{bad}")
+        assert failed.returncode == 2, (bad, failed.returncode, failed.stderr)
+        assert "Invalid node count" in failed.stderr, failed.stderr
+    after = [
+        record for record in _fake_records(fake_slurm_env)
+        if record["command"] == "sbatch"
+    ]
+    assert len(after) == before
+
+
 def test_attach_starts_relay_only_after_ready(
     tmp_path, stubs, fake_slurm_env, housekeeping
 ):

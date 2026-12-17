@@ -1473,6 +1473,10 @@ class _PreparedOperation:
     project: Callable[
         [tuple[Mapping[str, object], ...], str], _ProjectionResult
     ]
+    #: Resolved target configuration passed to the transport, so bundle
+    #: sources/deploy-dir providers see the configured target rather than a
+    #: bare name.
+    target_config: object | None = None
 
 
 def _default_request_factory(
@@ -1538,6 +1542,7 @@ class SlurmInspectionService:
         cursor_secret: bytes | str | None = None,
         state_root: str | os.PathLike[str] | None = None,
         cache_max_entries: int = _MAX_CACHE_ENTRIES,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._transport = transport
         self._job_store = job_store
@@ -1546,6 +1551,7 @@ class SlurmInspectionService:
         self._state_root = (
             os.fspath(state_root) if state_root is not None else None
         )
+        self._clock = clock
         if cursor_secret is None:
             self._cursor_secret = secrets.token_bytes(32)
         elif isinstance(cursor_secret, str):
@@ -1559,6 +1565,19 @@ class SlurmInspectionService:
         self._sem_loop: asyncio.AbstractEventLoop | None = None
         self._route_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
         self._principal_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
+
+    # -- clock --------------------------------------------------------------
+
+    def _now(self, now: object) -> float:
+        """Resolve the request time, using the injected clock when present."""
+        if now is not None:
+            return _coerce_now(now)
+        if self._clock is not None:
+            try:
+                return _coerce_now(self._clock())
+            except Exception:
+                pass
+        return _coerce_now(None)
 
     # -- overridable request factory ---------------------------------------
 
@@ -1812,7 +1831,7 @@ class SlurmInspectionService:
     async def _capability_allows(
         self,
         transport: object,
-        target: str,
+        target: object,
         kind: str,
         timeout_s: int,
     ) -> bool:
@@ -1867,7 +1886,7 @@ class SlurmInspectionService:
     async def _invoke_transport(
         self,
         transport: object,
-        target: str,
+        target: object,
         request: object,
         *,
         timeout_s: int,
@@ -1944,9 +1963,14 @@ class SlurmInspectionService:
         transport = self._resolve_transport()
         if transport is None:
             return None
+        transport_target = (
+            prepared.target_config
+            if prepared.target_config is not None
+            else prepared.target
+        )
         if not await self._capability_allows(
             transport,
-            prepared.target,
+            transport_target,
             prepared.helper_kind,
             prepared.timeout_s,
         ):
@@ -1980,7 +2004,7 @@ class SlurmInspectionService:
             async with route_sem:
                 result = await self._invoke_transport(
                     transport,
-                    prepared.target,
+                    transport_target,
                     request,
                     timeout_s=prepared.timeout_s,
                     grace=grace,
@@ -2117,6 +2141,7 @@ class SlurmInspectionService:
         return _PreparedOperation(
             operation=operation,
             target=target,
+            target_config=snapshot.config.targets.get(target),
             principal=principal,
             helper_kind=helper_kind,
             filters=dict(filters),
@@ -2926,7 +2951,7 @@ class SlurmInspectionService:
         cursor: str | None = None,
         now: float | None = None,
     ) -> InspectionPage:
-        when = _coerce_now(now)
+        when = self._now(now)
         if not isinstance(snapshot, PolicySnapshot):
             raise _invalid("snapshot must be a PolicySnapshot")
         self._prune_revision(snapshot.revision)
@@ -3004,7 +3029,7 @@ class SlurmInspectionService:
         partition: str | None = None,
         now: float | None = None,
     ) -> InventorySnapshot:
-        when = _coerce_now(now)
+        when = self._now(now)
         if not isinstance(snapshot, PolicySnapshot):
             raise _invalid("snapshot must be a PolicySnapshot")
         self._prune_revision(snapshot.revision)
@@ -3065,7 +3090,7 @@ class SlurmInspectionService:
         *,
         now: float | None = None,
     ) -> dict[str, object]:
-        when = _coerce_now(now)
+        when = self._now(now)
         if not isinstance(snapshot, PolicySnapshot):
             raise _invalid("snapshot must be a PolicySnapshot")
         if not isinstance(record, JobRecord):

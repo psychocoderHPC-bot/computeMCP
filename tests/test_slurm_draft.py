@@ -1667,6 +1667,49 @@ async def test_draft_store_bounds_revisions_expiry_ownership_permissions(tmp_pat
     assert_no_job_records(env_bounds.store)
 
 
+async def test_r8_public_owner_and_operator_export_api(tmp_path):
+    """Gateway/operator paths use public owner/export methods, not _store."""
+    env = make_env(tmp_path)
+    draft = await create_default_draft(env)
+    now = env.clock.now()
+
+    owner = env.service.owner_of(
+        draft.draft_id, source_target="rosi", now=now
+    )
+    assert owner == "A"
+    with pytest.raises(PolicyError) as wrong_target:
+        env.service.owner_of(
+            draft.draft_id, source_target="source", now=now
+        )
+    with pytest.raises(PolicyError) as absent:
+        env.service.owner_of("draft-" + "z" * 24, now=now)
+    with pytest.raises(PolicyError) as malformed:
+        env.service.owner_of("../escape", now=now)
+    assert wrong_target.value.code == absent.value.code == "not_found"
+    assert malformed.value.code == "not_found"
+
+    revision, artifacts = env.service.export_artifacts(
+        draft.draft_id,
+        revision=1,
+        source_target="rosi",
+        snapshot=env.snapshot,
+        now=now,
+    )
+    assert revision.draft_id == draft.draft_id
+    assert revision.revision == 1
+    assert artifacts.redacted is False
+    assert artifacts.toml_fragment
+
+    # Revocation stays public and also blocks the export path.
+    revoked = env.service.revoke("A", draft.draft_id, now=now)
+    assert revoked.status == "revoked"
+    with pytest.raises(PolicyError) as revoked_export:
+        env.service.export_artifacts(
+            draft.draft_id, source_target="rosi", snapshot=env.snapshot, now=now
+        )
+    assert revoked_export.value.code == "draft_revoked"
+
+
 # ---------------------------------------------------------------------------
 # E01 / E02 preconditions
 # ---------------------------------------------------------------------------

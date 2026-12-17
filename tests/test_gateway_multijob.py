@@ -1979,6 +1979,118 @@ async def test_d03_unsupported_site_never_falls_back_and_direct_mux_v3(tmp_path)
             await env.harness.close()
 
 
+async def test_r8_console_operator_identity_configured_admin_and_no_widening(
+    tmp_path,
+):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        operator = env.gw._operator_client()
+        assert operator.client_id == "admin"
+        assert operator.is_admin
+        # Admin has no configured queue/shared grants: the console still fails
+        # closed rather than widening normal client grants.
+        with pytest.raises(PolicyError) as denied:
+            await env.gw.target_shared("rosi", operator)
+        assert denied.value.code == "operation_denied"
+        assert env.helper.submission_requests == 0
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+    raw = managed_raw()
+    raw["clients"]["admin"].update(
+        {
+            "job_limits": {"rosi": 1},
+            "allowed_queues": {"rosi": ["short", "long"]},
+            "shared_create": {"rosi": True},
+        }
+    )
+    env2 = await open_managed_gateway(tmp_path, raw=raw, state_name="state2")
+    try:
+        operator = env2.gw._operator_client()
+        assert operator.client_id == "admin"
+        result = await env2.gw.target_shared("rosi", operator)
+        record = env2.gw.job_store.load_record(result["job_id"])
+        assert record.owner_client_id == "admin"
+        assert record.owner_bucket == "operator"
+        cancelled = await env2.gw.cancel_job(operator, result["job_id"])
+        assert cancelled["state"] == "stopping"
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+def test_r8_operator_client_fallback_uses_operator_principal(tmp_path):
+    targets = {"frontier": _target()}
+    cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets=targets,
+        clients={
+            "agent": ClientConfig(
+                client_id="agent",
+                token_sha256=hash_token("agent-token"),
+                targets=("frontier",),
+            )
+        },
+    )
+    gw = Gateway(cfg, state_root=tmp_path / "state")
+    assert gw._operator_client().client_id == jobs.OPERATOR_PRINCIPAL
+    assert gw._operator_client().is_admin is True
+
+
+async def test_r8_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        client = await managed_client(env.gw)
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "r8-attach-guard"},
+        )
+        assert resp.status == 200, await resp.text()
+        job_id = (await resp.json())["job_id"]
+        record = env.gw.job_store.load_record(job_id)
+        assert record.slurm_job_id == "55555"
+        env.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[
+                {
+                    "scheduler_id": "55555",
+                    "state": "RUNNING",
+                    "partition": "gpu-debug",
+                }
+            ],
+        )
+
+        class AttachSpy:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def attach(self, record):
+                self.calls += 1
+                return {
+                    "node": "n1",
+                    "relay_endpoint": "127.0.0.1:4100",
+                }
+
+        spy = AttachSpy()
+        env.gw.provisioner = spy
+        await env.gw.poll_jobs_once()
+        updated = env.gw.job_store.load_record(job_id)
+        assert updated.state == jobs.STARTING
+        assert updated.charged is True
+        assert updated.relay_endpoint is None
+        assert spy.calls == 0
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
 async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_path):
     env = await open_managed_gateway(tmp_path)
     try:
