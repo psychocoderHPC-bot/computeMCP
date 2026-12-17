@@ -375,3 +375,254 @@ def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
     client = auth.authenticate_bearer("Bearer a-new")
     with pytest.raises(TypeError):
         client.slurm_policy.allowed_queues["rosi"] = frozenset({"long"})
+
+
+# -- config v2 access-tree accessors (QE04 / QE22 / QE23) --------------------
+
+def _v2_client_policy(**overrides):
+    from compute_mcp.slurm_policy import QueueAccess, TargetAccess
+
+    access = {
+        "rosi": TargetAccess(
+            max_jobs=2,
+            shared_create=True,
+            queues=MappingProxyType(
+                {
+                    "gpu-v100": QueueAccess(
+                        environments=frozenset({"development", "benchmark"}),
+                        max_jobs=2,
+                        shared_use=True,
+                    ),
+                    "gpu-h100": QueueAccess(
+                        environments=frozenset({"development"}),
+                        max_jobs=1,
+                    ),
+                    "cpu-new": QueueAccess(
+                        environments=frozenset(),
+                        test=True,
+                        associations=True,
+                    ),
+                }
+            ),
+            environment_limits=MappingProxyType({"development": 1}),
+        )
+    }
+    data = {"access": MappingProxyType(access)}
+    data.update(overrides)
+    return ClientSlurmPolicy(**data)
+
+
+def _v2_auth():
+    from compute_mcp.slurm_policy import QueueAccess, TargetAccess
+
+    return Authenticator(
+        {
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-v2"),
+                targets=("rosi",),
+                allow_all=False,
+                label="Alpaka",
+                slurm_policy=_v2_client_policy(),
+            ),
+            "restricted": ClientConfig(
+                client_id="restricted",
+                token_sha256=hash_token("restricted-v2"),
+                targets=("rosi",),
+                allow_all=False,
+                slurm_policy=ClientSlurmPolicy(
+                    access=MappingProxyType(
+                        {
+                            "rosi": TargetAccess(
+                                max_jobs=1,
+                                queues=MappingProxyType(
+                                    {
+                                        "gpu-v100": QueueAccess(
+                                            environments=frozenset({"development"}),
+                                            max_jobs=1,
+                                        )
+                                    }
+                                ),
+                            )
+                        }
+                    )
+                ),
+            ),
+        }
+    )
+
+
+def test_qe04_v2_authenticated_client_access_tree_helpers_and_hidden_names():
+    auth = _v2_auth()
+    client = auth.authenticate_bearer("Bearer alpaka-v2")
+    assert client.uses_v2_access is True
+    assert client.config_version == 2
+    assert client.job_limit("rosi") == 2
+    assert client.effective_target_max_jobs("rosi") == 2
+    # Unauthorized targets resolve to zero and disclose no queue names.
+    assert client.job_limit("missing") == 0
+    assert client.allowed_queues("rosi") == frozenset(
+        {"gpu-v100", "gpu-h100", "cpu-new"}
+    )
+    assert client.visible_queues("rosi") == client.allowed_queues("rosi")
+    assert client.allowed_queues("missing") == frozenset()
+    assert client.may_use_queue("rosi", "gpu-v100")
+    assert client.may_use_queue("rosi", "cpu-new")
+    assert client.may_use_queue("rosi", "gpu-h100")
+    assert not client.may_use_queue("rosi", "hidden")
+    assert client.queue_limit("rosi", "gpu-v100") == 2
+    assert client.queue_limit("rosi", "gpu-h100") == 1
+    # An omitted queue max inherits the target cap.
+    assert client.queue_limit("rosi", "cpu-new") == 2
+    assert client.queue_limit("rosi", "hidden") == 0
+    assert client.environments("rosi", "gpu-v100") == frozenset(
+        {"development", "benchmark"}
+    )
+    assert client.environments("rosi", "hidden") == frozenset()
+    assert client.may_use_queue_environment("rosi", "gpu-v100", "benchmark")
+    assert not client.may_use_queue_environment(
+        "rosi", "gpu-h100", "benchmark"
+    )
+    assert not client.may_use_queue_environment("rosi", "gpu-v100", "secret")
+    assert client.environment_limit("rosi", "development") == 1
+    assert client.environment_limit("rosi", "benchmark") is None
+    assert client.environment_limits("rosi") == {"development": 1}
+    assert client.environment_limits("missing") == {}
+    assert client.queue_test("rosi", "cpu-new") is True
+    assert client.queue_associations("rosi", "cpu-new") is True
+    assert client.queue_test("rosi", "gpu-v100") is False
+    assert client.queue_associations("rosi", "gpu-v100") is False
+    assert client.may_shared_use("rosi", "gpu-v100") is True
+    assert client.may_shared_use("rosi", "gpu-h100") is False
+    assert client.may_shared_use("rosi", "hidden") is False
+    assert client.may_shared_create("rosi") is True
+    assert client.may_shared_create("missing") is False
+    assert client.shared_create_allowed("rosi", "gpu-v100") is True
+    # gpu-h100 lacks shared-use, so shared creation is not allowed there.
+    assert client.shared_create_allowed("rosi", "gpu-h100") is False
+    assert client.resource_limits("rosi-site") == {}
+    # Legacy partition maps remain empty for config v2.
+    assert client.slurm_discovery("rosi") == frozenset()
+    assert client.slurm_tests("rosi") == frozenset()
+    summary = client.effective_rights_summary()
+    assert set(summary) == {"rosi"}
+    assert set(summary["rosi"]["queues"]) == {"gpu-v100", "gpu-h100", "cpu-new"}
+    assert "hidden" not in summary["rosi"]["queues"]
+    assert summary["rosi"]["queues"]["gpu-v100"]["environments"] == [
+        "benchmark",
+        "development",
+    ]
+    assert summary["rosi"]["environment_limits"] == {"development": 1}
+    assert summary["rosi"]["queues"]["cpu-new"]["test"] is True
+    assert summary["rosi"]["queues"]["cpu-new"]["associations"] is True
+    assert summary["rosi"]["queues"]["gpu-v100"]["shared_use"] is True
+
+
+def test_qe04_v2_empty_access_and_hidden_target_non_disclosure():
+    auth = Authenticator(
+        {
+            "empty": ClientConfig(
+                client_id="empty",
+                token_sha256=hash_token("empty-v2"),
+                targets=(),
+                allow_all=False,
+                slurm_policy=ClientSlurmPolicy(access=MappingProxyType({})),
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer empty-v2")
+    assert client.uses_v2_access is True
+    assert client.job_limit("rosi") == 0
+    assert client.effective_target_max_jobs("rosi") == 0
+    assert client.allowed_queues("rosi") == frozenset()
+    assert client.may_use_queue("rosi", "gpu-v100") is False
+    assert not client.may_access("rosi")
+    assert client.effective_rights_summary() == {}
+
+    restricted = _v2_auth().authenticate_bearer("Bearer restricted-v2")
+    assert restricted.allowed_queues("rosi") == frozenset({"gpu-v100"})
+    assert restricted.environments("rosi", "gpu-v100") == frozenset(
+        {"development"}
+    )
+    assert not restricted.may_use_queue_environment(
+        "rosi", "gpu-v100", "benchmark"
+    )
+    assert restricted.allowed_queues("rosi").isdisjoint({"gpu-h100", "cpu-new"})
+    assert restricted.effective_rights_summary()["rosi"].get("queues", {}).keys() == {
+        "gpu-v100"
+    }
+
+
+def test_qe04_legacy_client_access_helpers_remain_v1_compatible():
+    auth = Authenticator(
+        {
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-token"),
+                targets=("rosi",),
+                job_limits={"rosi": 3},
+                slurm_policy=_client_policy(),
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer alpaka-token")
+    assert client.uses_v2_access is False
+    assert client.config_version == 1
+    assert client.job_limit("rosi") == 3
+    assert client.effective_target_max_jobs("rosi") == 3
+    assert client.allowed_queues("rosi") == frozenset({"short", "long"})
+    assert client.may_use_queue("rosi", "short")
+    assert client.queue_limit("rosi", "long") == 2
+    assert client.queue_limit("rosi", "missing") is None
+    assert client.environments("rosi", "short") == frozenset()
+    assert client.may_use_queue_environment("rosi", "short", "dev") is False
+    assert client.environment_limit("rosi", "dev") is None
+    assert client.queue_test("rosi", "short") is False
+    assert client.queue_associations("rosi", "short") is False
+    assert client.may_shared_use("rosi", "short") is False
+    assert client.may_shared_create("rosi") is True
+    assert client.slurm_discovery("rosi") == frozenset({"gpu-debug", "gpu-long"})
+    assert client.slurm_tests("rosi") == frozenset({"gpu-long"})
+    summary = client.effective_rights_summary()
+    assert set(summary["rosi"]["queues"]) == {"short", "long"}
+    assert summary["rosi"]["max_jobs"] == 3
+
+
+def test_p05_v2_rotation_replace_clients_preserves_access_without_widening():
+    auth = _v2_auth()
+    before = auth.authenticate_bearer("Bearer alpaka-v2")
+    auth.replace_clients(
+        {
+            "alpaka": ClientConfig(
+                client_id="alpaka",
+                token_sha256=hash_token("alpaka-rotated-v2"),
+                targets=("rosi",),
+                allow_all=False,
+                label="Alpaka",
+                slurm_policy=_v2_client_policy(),
+            )
+        }
+    )
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer alpaka-v2")
+    assert auth.known_client("alpaka-v2") is None
+    # The removed restricted principal authenticates nowhere.
+    with pytest.raises(AuthError):
+        auth.authenticate_bearer("Bearer restricted-v2")
+    after = auth.authenticate_bearer("Bearer alpaka-rotated-v2")
+    assert after.slurm_policy == before.slurm_policy
+    assert after.allowed_queues("rosi") == before.allowed_queues("rosi")
+    assert after.environments("rosi", "gpu-v100") == before.environments(
+        "rosi", "gpu-v100"
+    )
+    assert after.job_limit("rosi") == 2
+    assert not after.may_use_queue("rosi", "hidden")
+    # Access mappings are immutable views; a principal cannot widen itself.
+    with pytest.raises(TypeError):
+        after.slurm_policy.access["rosi"] = None  # type: ignore[index]
+    with pytest.raises(TypeError):
+        after.slurm_policy.access["rosi"].queues["gpu-h100"] = None  # type: ignore[index]
+    # A rejected swap leaves the rotated active table untouched.
+    with pytest.raises(ConfigError):
+        auth.replace_clients({})
+    assert auth.authenticate_bearer("Bearer alpaka-rotated-v2").client_id == "alpaka"

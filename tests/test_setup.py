@@ -1850,3 +1850,818 @@ def test_c02_add_target_preserves_existing_grants_and_policy(tmp_path):
     assert after.clients["alpaka"].slurm_policy.resource_limits == {
         "rosi-site": {"max-active-jobs": 2}
     }
+
+
+# ---------------------------------------------------------------------------
+# Config v2 renderers, comments-only defaults, wizard add-target (QE01/QE04/QE22/QE23)
+# ---------------------------------------------------------------------------
+
+def _v2_target_answers(*, with_gpu_hidden: bool = False):
+    from compute_mcp.setup import QueueEnvironmentAnswers
+
+    queues = [
+        QueueProfileAnswers(
+            name="gpu-v100",
+            partition="gpu-v100-int",
+            account="project123",
+            qos="normal",
+            max_nodes=2,
+            max_gpus_per_node=4,
+            max_cpus_per_node=48,
+            max_mem_per_node="300000M",
+            max_time="12:00:00",
+            default_time="01:00:00",
+            default_environment="development",
+            environments=(
+                QueueEnvironmentAnswers(
+                    name="development",
+                    architecture="x86_64",
+                    root_mode="fakeroot",
+                    gpus_per_node=1,
+                    walltime="02:00:00",
+                ),
+                QueueEnvironmentAnswers(
+                    name="benchmark",
+                    image="docker://example.invalid/benchmark:1",
+                    gpus=("nvidia",),
+                    architecture="x86_64",
+                    build_location="compute",
+                    gpus_per_node=4,
+                    walltime="06:00:00",
+                ),
+            ),
+            provision_env_login=("module load apptainer",),
+            provision_env_compute=(
+                "module load apptainer",
+                "module load openmpi/4.1",
+            ),
+        ),
+        QueueProfileAnswers(name="cpu-new", partition="cpu-new", stub=True),
+        QueueProfileAnswers(
+            name="next",
+            partition="gpu-next",
+            stub=True,
+            test=TestPolicyAnswers(
+                partition="gpu-next",
+                pairs=(("project123", "normal"),),
+                max_nodes=1,
+                max_gpus_per_node=1,
+                max_cpus_per_node=16,
+                max_mem_per_node="64000M",
+                max_time="00:10:00",
+            ),
+        ),
+    ]
+    if with_gpu_hidden:
+        queues.insert(
+            1,
+            QueueProfileAnswers(
+                name="gpu-h100",
+                partition="gpu-h100",
+                account="project123",
+                qos="normal",
+                max_nodes=1,
+                max_gpus_per_node=4,
+                max_cpus_per_node=48,
+                max_mem_per_node="300000M",
+                max_time="04:00:00",
+                default_time="00:30:00",
+                default_environment="development",
+                environments=(
+                    QueueEnvironmentAnswers(
+                        name="development",
+                        architecture="x86_64",
+                        gpus_per_node=1,
+                        walltime="01:00:00",
+                    ),
+                ),
+            ),
+        )
+    return TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="site-login",
+        client_key="/home/operator/.ssh/computemcp",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/operator/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        bundle_provision_env=("module load apptainer",),
+        use_slurm=True,
+        node_cpus=48,
+        node_gpus=4,
+        node_memory="300000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=2,
+        sbatch_time="01:00:00",
+        srun_cpu_bind="none",
+        resource_pool="rosi-site",
+        default_queue="gpu-v100",
+        queue_profiles=tuple(queues),
+        inspect_operations=("partitions", "jobs", "accounting", "diagnose"),
+        inspect_timeout_seconds=10,
+        inspect_max_output_bytes=262144,
+        inspect_cache_seconds=30,
+        discovery_fields=(
+            "partition-limits",
+            "node-shapes",
+            "gpu-types",
+            "own-associations",
+        ),
+        config_version=2,
+        environment_recipes=(
+            QueueEnvironmentAnswers(
+                name="development",
+                image="docker://ubuntu:24.04",
+                gpus=("nvidia",),
+                container_user="developer",
+                build_location="login",
+            ),
+        ),
+    )
+
+
+def _v2_grants():
+    return {
+        "rosi": {
+            "max-jobs": 2,
+            "queues": {
+                "gpu-v100": {
+                    "environments": ["development", "benchmark"],
+                    "max-jobs": 2,
+                },
+                "gpu-h100": {"environments": ["development"], "max-jobs": 1},
+                "cpu-new": {},
+                "next": {"test": True, "associations": True},
+            },
+            "environment-limits": {"development": 1},
+        }
+    }
+
+
+def test_qe23_v2_wizard_renderers_roundtrip_exact_grants_and_no_secrets(tmp_path):
+    from compute_mcp.config import load_config
+    from compute_mcp.setup import (
+        QueueEnvironmentAnswers,
+        render_effective_rights,
+        render_v2_access_block,
+        render_v2_environment_recipe_block,
+        render_v2_queue_environment_block,
+    )
+
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    target_text = render_target_file(answers)
+    assert "config-version" not in target_text
+    assert "[targets.rosi.queues.gpu-v100]" in target_text
+    assert "[targets.rosi.queues.gpu-v100.environments.development]" in target_text
+    assert "[targets.rosi.queues.gpu-v100.environments.benchmark]" in target_text
+    assert "[targets.rosi.environments.development]" in target_text
+    assert "[targets.rosi.slurm.inspect]" in target_text
+    assert "fields = [" in target_text
+    assert "[targets.rosi.queues.next.test]" in target_text
+    assert "[targets.rosi.queues.cpu-new]" in target_text
+    assert "slurm.queues" not in target_text
+    assert "slurm.discovery" not in target_text
+    assert "slurm.tests" not in target_text
+    assert "shared-create" not in target_text
+    assert "module load openmpi/4.1" in target_text
+    write_target_file(tmp_path, answers, config_version=2)
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-v2-token") + '"\n'
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label="Alpaka development",
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access=_v2_grants(),
+        client_resource_limits={"rosi-site": {"max-active-jobs": 2}},
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+    )
+    assert "config-version = 2" in main_text
+    assert "alpaka-v2-token" not in main_text
+    assert "token =" not in main_text
+    assert "[clients.alpaka.access.rosi]" in main_text
+    assert 'environments = ["development", "benchmark"]' in main_text
+    assert 'environment-limits = { "development" = 1 }' in main_text
+    assert "targets =" not in main_text
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    cfg = load_config(config_path, token_file=str(tokens))
+    assert cfg.config_version == 2
+    policy = cfg.policy_snapshot.targets["rosi"]
+    assert set(policy.queues) == {"gpu-v100", "gpu-h100", "cpu-new", "next"}
+    assert set(policy.queues["gpu-v100"].environments) == {
+        "development",
+        "benchmark",
+    }
+    assert policy.queues["gpu-v100"].default_environment == "development"
+    assert policy.queues["gpu-v100"].provision_env.login == (
+        "module load apptainer",
+    )
+    assert policy.queues["gpu-v100"].provision_env.compute == (
+        "module load apptainer",
+        "module load openmpi/4.1",
+    )
+    assert policy.queues["next"].test is not None
+    assert policy.inspect is not None
+    assert policy.inspect.fields == frozenset(
+        {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
+    )
+    alpaka = cfg.clients["alpaka"]
+    assert alpaka.targets == ("rosi",)
+    assert alpaka.label == "Alpaka development"
+    from compute_mcp.auth import Authenticator
+
+    client = Authenticator(cfg.clients).authenticate_bearer("Bearer alpaka-v2-token")
+    assert client.allowed_queues("rosi") == frozenset(
+        {"gpu-v100", "gpu-h100", "cpu-new", "next"}
+    )
+    assert client.environments("rosi", "gpu-v100") == frozenset(
+        {"development", "benchmark"}
+    )
+    assert client.environment_limit("rosi", "development") == 1
+    assert client.resource_limit("rosi-site", "max-active-jobs") == 2
+    assert client.queue_test("rosi", "next") is True
+    assert client.queue_associations("rosi", "next") is True
+    rights = render_effective_rights(cfg.policy_snapshot, "alpaka")
+    assert "target rosi: max-jobs=2" in rights
+    assert "environment-limits: development=1" in rights
+    assert "queue next:" in rights
+    assert "reasons=stub_not_runnable" in rights
+    # Standalone environment/access renderers roundtrip too.
+    recipe = render_v2_environment_recipe_block(
+        "rosi",
+        QueueEnvironmentAnswers(
+            name="benchmark",
+            image="docker://example.invalid/benchmark:1",
+            gpus=("nvidia",),
+            architecture="x86_64",
+        ),
+    )
+    assert "[targets.rosi.environments.benchmark]" in recipe
+    env_block = render_v2_queue_environment_block(
+        "rosi",
+        "gpu-v100",
+        QueueEnvironmentAnswers(name="development", gpus_per_node=2),
+    )
+    assert "[targets.rosi.queues.gpu-v100.environments.development]" in env_block
+    empty_access = render_v2_access_block("empty", {})
+    assert empty_access == "[clients.empty.access]\n"
+    assert "[clients.empty.access.rosi]" in render_v2_access_block(
+        "empty", _v2_grants()
+    )
+    assert "alpaka-v2-token" not in render_v2_access_block("empty", _v2_grants())
+
+
+def test_qe23_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
+    from compute_mcp.setup import (
+        QueueEnvironmentAnswers,
+        render_v2_access_block,
+        render_v2_environment_recipe_block,
+        render_v2_policy_snippet,
+        render_v2_queue_block,
+        render_v2_queue_environment_block,
+    )
+
+    # Environment validation (local and recipe).
+    with pytest.raises(ConfigError):
+        render_v2_environment_recipe_block(
+            "rosi",
+            QueueEnvironmentAnswers(
+                name="dev", host_key_sha256="SHA256:" + "a" * 43
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_environment_recipe_block(
+            "rosi", QueueEnvironmentAnswers(name="dev", nodes=1)
+        )
+    with pytest.raises(ConfigError):
+        render_v2_environment_recipe_block(
+            "rosi", QueueEnvironmentAnswers(name="dev", mem_per_node="1M")
+        )
+    with pytest.raises(ConfigError):
+        render_v2_environment_recipe_block(
+            "rosi", QueueEnvironmentAnswers(name="dev", walltime="00:10:00")
+        )
+    for bad_env in (
+        QueueEnvironmentAnswers(name="dev", gpus=("bad",)),
+        QueueEnvironmentAnswers(name="dev", gpus=("nvidia", "nvidia")),
+        QueueEnvironmentAnswers(name="dev", sandbox="yes"),  # type: ignore[arg-type]
+        QueueEnvironmentAnswers(name="dev", image="bad image"),
+        QueueEnvironmentAnswers(name="dev", architecture="../x"),
+        QueueEnvironmentAnswers(name="dev", container_user="root"),
+        QueueEnvironmentAnswers(name="dev", root_mode="clean"),
+        QueueEnvironmentAnswers(
+            name="dev",
+            root_mode="clean",
+            clean_image="/ok.sif",
+            image_digest="sha256:" + "0" * 64,
+            image="docker://ubuntu:24.04",
+        ),
+        QueueEnvironmentAnswers(name="dev", root_mode="fakeroot", clean_image="/ok.sif"),
+        QueueEnvironmentAnswers(name="dev", clean_image="/a/../b"),
+        QueueEnvironmentAnswers(name="dev", image_digest="sha256:bad"),
+        QueueEnvironmentAnswers(name="dev", nodes=0),
+        QueueEnvironmentAnswers(name="dev", mem_per_node="1.5M"),
+        QueueEnvironmentAnswers(name="dev", walltime="bad"),
+        QueueEnvironmentAnswers(name="bad name"),
+    ):
+        with pytest.raises(ConfigError):
+            render_v2_queue_environment_block("rosi", "gpu-v100", bad_env)
+
+    # Queue validation: stubs, default environment, tests, node/allocation.
+    stub = QueueProfileAnswers(name="stub", partition="stub", stub=True)
+    assert render_v2_queue_block("rosi", stub) == "[targets.rosi.queues.stub]\n"
+    stub_diff = QueueProfileAnswers(
+        name="stub2", partition="gpu-next", stub=True
+    )
+    assert 'partition = "gpu-next"' in render_v2_queue_block("rosi", stub_diff)
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="stub",
+                partition="stub",
+                stub=True,
+                environments=(QueueEnvironmentAnswers(name="dev"),),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="stub", partition="stub", stub=True, account="proj"
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(
+                    QueueEnvironmentAnswers(name="a"),
+                    QueueEnvironmentAnswers(name="b"),
+                ),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                default_environment="missing",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q", partition="p", account="proj", qos="normal"
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(
+                    QueueEnvironmentAnswers(name="a"),
+                    QueueEnvironmentAnswers(name="a"),
+                ),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+                test=TestPolicyAnswers(
+                    partition="other",
+                    pairs=(("proj", "normal"),),
+                ),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+                test=TestPolicyAnswers(
+                    partition="p",
+                    pairs=(("proj", "normal"),),
+                    accounts=("proj",),
+                    qos=("normal",),
+                ),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+                node_cpus=24,
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+                provision_env_login=("",),
+            ),
+        )
+    with pytest.raises(ConfigError):
+        render_v2_queue_block(
+            "rosi",
+            QueueProfileAnswers(
+                name="q",
+                partition="p",
+                account="proj",
+                qos="normal",
+                environments=(QueueEnvironmentAnswers(name="a"),),
+                allocation_single="not-a-mode",
+            ),
+        )
+
+    # Access validation and wildcard rejection.
+    with pytest.raises(ConfigError):
+        render_v2_access_block("ci", {"*": {}})
+    with pytest.raises(ConfigError):
+        render_v2_access_block(
+            "ci", {"rosi": {"queues": {"gpu-v100": {"environments": ["*"]}}}}
+        )
+    with pytest.raises(ConfigError):
+        render_v2_access_block("ci", {"rosi": {"max-jobs": True}})
+    with pytest.raises(ConfigError):
+        render_v2_access_block("ci", {"rosi": {"unknown": 1}})
+    with pytest.raises(ConfigError):
+        render_v2_access_block("ci", {"bad name": {}})
+
+    # Mixed legacy/v2 gateway and target renderings are rejected.
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text("[tokens]\n")
+    base_args = dict(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_label=None,
+        token_file=str(tokens),
+    )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base_args,
+            client_targets=("rosi",),
+            config_version=2,
+            client_access={},
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base_args,
+            client_targets=(),
+            config_version=2,
+            client_grants={"allowed_queues": {}},
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base_args,
+            client_targets=("rosi",),
+            config_version=1,
+            client_access={},
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base_args,
+            client_targets=("rosi",),
+            config_version=1,
+            client_resource_limits={},
+        )
+    with pytest.raises(ConfigError):
+        render_gateway_config(
+            **base_args,
+            client_targets=(),
+            config_version=3,
+            client_access={},
+        )
+    answers = _v2_target_answers()
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(**{**answers.__dict__, "shared_create": True})
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(
+                **{**answers.__dict__, "discovery_partitions": ("gpu",)}
+            )
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(
+                **{
+                    **answers.__dict__,
+                    "test_policies": (
+                        TestPolicyAnswers(
+                            partition="gpu", pairs=(("proj", "normal"),)
+                        ),
+                    ),
+                }
+            )
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(**{**answers.__dict__, "resource_pool": None})
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(**{**answers.__dict__, "default_queue": None})
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(**{**answers.__dict__, "inspect_operations": ()})
+        )
+    with pytest.raises(ConfigError):
+        render_target_block(
+            TargetAnswers(**{**answers.__dict__, "config_version": 3})
+        )
+    # Comments-only snippet is comments only and carries no secrets/pins.
+    snippet = render_v2_policy_snippet("rosi")
+    assert all(line.startswith("#") for line in snippet.splitlines())
+    assert "config-version" not in snippet
+    assert "host_key_sha256" not in snippet
+    assert "token" not in snippet
+
+
+def test_qe22_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_path):
+    answers = _full_target()
+    block = render_target_file(answers, config_version=2)
+    assert not any(
+        line.startswith("config-version") for line in block.splitlines()
+    )
+    assert "# [targets.rosi.node]" in block
+    assert "# [targets.rosi.queues.short]" in block
+    assert "# [targets.rosi.queues.short.environments.development]" in block
+    assert "# [targets.rosi.queues.short.test]" in block
+    assert "# [targets.rosi.environments.development]" in block
+    assert "# fields = [" in block
+    parsed_block = tomllib.loads(block)
+    assert "slurm" not in parsed_block["targets"]["rosi"]
+    assert "node" not in parsed_block["targets"]["rosi"]
+    assert "queues" not in parsed_block["targets"]["rosi"]
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "rosi.toml").write_text(block)
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n'
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+    )
+    assert "config-version = 2" in main_text
+    assert "[clients.alpaka.access]" in main_text
+    assert "# [clients.alpaka.access.rosi]" in main_text
+    assert "# allowed_queues" not in main_text
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    cfg = load_config(config_path, token_file=str(tokens))
+    assert cfg.config_version == 2
+    assert cfg.targets["rosi"].slurm_policy is None
+    assert cfg.clients["alpaka"].slurm_policy.access == {}
+    snapshot = cfg.policy_snapshot
+    assert snapshot.clients["alpaka"].access == {}
+
+    # Uncomment the target policy snippet and the resource pool snippet; the
+    # result must load as a canonical v2 target with no automatic client grant.
+    target_lines = block.splitlines()
+    start = next(
+        i for i, line in enumerate(target_lines) if line.startswith("# [targets.rosi.node]")
+    )
+    snippet = []
+    for line in target_lines[start:]:
+        if line.startswith("# "):
+            snippet.append(line[2:])
+        elif line == "#":
+            snippet.append("")
+    target_text = "\n".join(target_lines[:start] + snippet) + "\n"
+    main_lines = main_text.splitlines()
+    pool_start = next(
+        i
+        for i, line in enumerate(main_lines)
+        if line.startswith("# [resource_pools.rosi-site]")
+    )
+    pool_lines = []
+    for line in main_lines[pool_start:]:
+        if line.startswith("# "):
+            pool_lines.append(line[2:])
+        elif line == "#":
+            pool_lines.append("")
+    uncommented_main = "\n".join(main_lines[:pool_start] + pool_lines) + "\n"
+    (systems / "rosi.toml").write_text(target_text)
+    config_path.write_text(uncommented_main)
+    loaded = load_config(config_path, token_file=str(tokens))
+    target_policy = loaded.targets["rosi"].slurm_policy
+    assert target_policy is not None
+    assert set(target_policy.queues) == {"short"}
+    assert set(target_policy.queues["short"].environments) == {"development"}
+    assert target_policy.queues["short"].test is not None
+    assert target_policy.inspect is not None
+    assert target_policy.inspect.fields == frozenset(
+        {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
+    )
+    # Client access stayed comments-only: no grants after uncommenting target.
+    client = loaded.clients["alpaka"]
+    assert client.slurm_policy.access == {}
+    assert client.targets == ()
+    assert "alpaka" in loaded.clients
+    assert "sha256:" in tokens.read_text()
+    assert "token =" not in uncommented_main
+    assert "token =" not in target_text
+
+
+def test_qe23_v2_add_target_detects_config_version_and_preserves_grants(tmp_path):
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    write_target_file(tmp_path, answers, config_version=2)
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-v2-token") + '"\n'
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label="Alpaka",
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+            config_version=2,
+            client_access=_v2_grants(),
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    before = load_config(config_path, token_file=str(tokens))
+    before_policy = before.targets["rosi"].slurm_policy
+    before_grants = before.clients["alpaka"].slurm_policy
+
+    rc = run_add_target(
+        config_path,
+        wizard=_wizard(
+            [
+                "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+                "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
+                "nvidia",
+                "y", "",
+                "y", "direct", "y",
+                "48", "4", "300000M", "", "", "2", "gpu-v100-int",
+                "01:00:00", "project123", "",
+                "short", "", "", "", "development", "",
+                "01:00:00", "", "",
+            ]
+        ),
+    )
+    assert rc == 0
+    new_file = tmp_path / "systems" / "hal.toml"
+    assert new_file.exists()
+    new_text = new_file.read_text()
+    assert "config-version" not in new_text
+    assert "[targets.hal.queues.short]" in new_text
+    assert "[targets.hal.queues.short.environments.development]" in new_text
+    assert "[targets.hal.queues.short]" in new_text
+    assert "slurm.queues" not in new_text
+    assert "slurm.tests" not in new_text
+    main_text = config_path.read_text()
+    assert main_text.count("config-version = 2") == 1
+    assert "[clients.alpaka.access.rosi]" in main_text
+
+    after = load_config(config_path, token_file=str(tokens))
+    assert set(after.targets) == {"rosi", "hal"}
+    assert after.config_version == 2
+    assert after.targets["rosi"].slurm_policy == before_policy
+    assert after.clients["alpaka"].slurm_policy == before_grants
+    assert set(after.targets["hal"].slurm_policy.queues) == {"short"}
+    assert set(
+        after.targets["hal"].slurm_policy.queues["short"].environments
+    ) == {"development"}
+    from compute_mcp.auth import Authenticator
+
+    client = Authenticator(after.clients).authenticate_bearer(
+        "Bearer alpaka-v2-token"
+    )
+    assert client.may_access("rosi")
+    assert not client.may_access("hal")
+    assert client.allowed_queues("hal") == frozenset()
+    # New target is never implicitly granted to existing clients.
+    assert "hal" not in client.effective_rights_summary(after.policy_snapshot)
+    # A failed v2 add-target render rolls back the main config and new file.
+    main_before = config_path.read_text()
+
+    def bad_collect(wizard, existing, **kwargs):
+        bad = _v2_target_answers(with_gpu_hidden=True)
+        bad.name = "broken"
+        bad.resource_pool = None
+        bad.queue_profiles = tuple(bad.queue_profiles)
+        return bad
+
+    import compute_mcp.setup as setup_module
+
+    original = setup_module.collect_target
+    try:
+        setup_module.collect_target = bad_collect
+        with pytest.raises(WizardAbort):
+            run_add_target(config_path, wizard=_wizard([]))
+    finally:
+        setup_module.collect_target = original
+    assert config_path.read_text() == main_before
+    assert not (tmp_path / "systems" / "broken.toml").exists()
+
+
+def test_qe04_v2_effective_rights_unknown_principal_and_legacy_render_preserved(tmp_path):
+    from compute_mcp.setup import render_effective_rights
+
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    write_target_file(tmp_path, answers, config_version=2)
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-v2-token") + '"\n'
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+            config_version=2,
+            client_access=_v2_grants(),
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    cfg = load_config(config_path, token_file=str(tokens))
+    assert render_effective_rights(cfg.policy_snapshot, "missing") == (
+        "missing: no target access\n"
+    )
+    rights = render_effective_rights(cfg.policy_snapshot, "alpaka")
+    assert "target rosi:" in rights
+    assert "queue cpu-new:" in rights
+    assert "reasons=stub_not_runnable" in rights
+    assert "host_key_sha256" not in rights
+    assert "token" not in rights
+    # Legacy v1 rendering stays untouched: no config-version and legacy snippet
+    # keys remain comments-only.
+    legacy = render_target_file(_full_target())
+    assert "config-version" not in legacy
+    assert "# [targets.rosi.slurm.queues.short]" in legacy
+    assert "# [targets.rosi.slurm.discovery]" in legacy
+    parsed_legacy = tomllib.loads(legacy)
+    assert "queues" not in parsed_legacy["targets"]["rosi"]

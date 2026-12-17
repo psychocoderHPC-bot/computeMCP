@@ -30,13 +30,19 @@ from pathlib import Path
 from .auth import hash_token, new_token
 from .config import (
     ALLOCATION_MODES,
+    CONFIG_VERSION_V2,
+    CONTAINER_USER_RE,
     DISCOVERY_FIELDS,
     INSPECT_OPERATIONS,
     MULTI_NODE_MODES,
     OPERATOR_TOKEN_NAME,
+    ROOT_MODES,
     ConfigError,
     _atomic_write,
     _normalize_append_slurm_grants,
+    _toml_inline,
+    _toml_key_path,
+    _toml_quote,
     _validate_positive_int,
     ALL_VISIBLE_DISCOVERY,
     append_include,
@@ -56,6 +62,10 @@ JOB_TRANSPORTS = ("direct", "mux")
 # OpenSSH Host aliases are arbitrary tokens; reject whitespace and glob/negation
 # metacharacters that `ssh -G` would interpret specially.
 _SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
+_V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_V2_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 
 
 class WizardAbort(SystemExit):
@@ -63,8 +73,44 @@ class WizardAbort(SystemExit):
 
 
 @dataclass
+class QueueEnvironmentAnswers:
+    """Operator-approved values for a config v2 queue-local environment.
+
+    ``None`` means "not set here" (inherit from the target container/recipe,
+    or omit the allocation default).  ``gpus=()`` is an explicit empty vendor
+    list that clears an inherited GPU integration.  The same type describes a
+    reusable ``[targets.T.environments.<name>]`` recipe when rendered by
+    :func:`render_v2_environment_recipe_block` (which rejects the local-only
+    host pin and allocation default fields).
+    """
+
+    name: str
+    image: str | None = None
+    gpus: tuple[str, ...] | None = None
+    sandbox: bool | None = None
+    build_location: str | None = None
+    architecture: str | None = None
+    host_key_sha256: str | None = None
+    container_user: str | None = None
+    root_mode: str | None = None
+    clean_image: str | None = None
+    image_digest: str | None = None
+    nodes: int | None = None
+    gpus_per_node: int | None = None
+    cpus_per_node: int | None = None
+    mem_per_node: str | None = None
+    walltime: str | None = None
+
+
+@dataclass
 class QueueProfileAnswers:
-    """Operator-approved values for one ``[targets.X.slurm.queues.<alias>]``."""
+    """Operator-approved values for one queue profile.
+
+    For config v1 these render ``[targets.X.slurm.queues.<alias>]``.  For
+    config v2 the same type renders ``[targets.X.queues.<alias>]`` plus the
+    trailing queue-local environment/default-environment/test/provision-env
+    fields (``stub=True`` renders a discovery-only stub instead).
+    """
 
     name: str
     partition: str
@@ -78,6 +124,25 @@ class QueueProfileAnswers:
     max_mem_per_node: str = "64000M"
     max_time: str = "00:30:00"
     default_time: str = "00:10:00"
+    # Config v2 queue-local fields (ignored by the legacy v1 renderer).
+    default_environment: str | None = None
+    environments: tuple[QueueEnvironmentAnswers, ...] = ()
+    test: TestPolicyAnswers | None = None
+    provision_env_login: tuple[str, ...] = ()
+    provision_env_compute: tuple[str, ...] = ()
+    stub: bool = False
+    # Optional complete queue-local node replacement (config v2 only).  All
+    # three must be set together; queues that inherit the base target node omit
+    # them.
+    node_cpus: int | None = None
+    node_gpus: int | None = None
+    node_memory: str | None = None
+    # Optional queue-local allocation replacement (config v2 only).
+    allocation_single: str | None = None
+    allocation_multi: str | None = None
+    allocation_max_nodes: int | None = None
+    allocation_default_gpus: int | None = None
+    allocation_default_cpus: int | None = None
 
 
 @dataclass
@@ -157,6 +222,12 @@ class TargetAnswers:
     node_cpus: int | None = None
     node_gpus: int | None = None
     node_memory: str | None = None
+    # Optional queue-local allocation replacement (config v2 only).
+    allocation_single: str | None = None
+    allocation_multi: str | None = None
+    allocation_max_nodes: int | None = None
+    allocation_default_gpus: int | None = None
+    allocation_default_cpus: int | None = None
     allocation_single: str | None = None
     allocation_multi: str | None = None
     allocation_max_nodes: int | None = None
@@ -180,6 +251,11 @@ class TargetAnswers:
     discovery_partitions: tuple[str, ...] = ()
     discovery_fields: tuple[str, ...] = ()
     test_policies: tuple[TestPolicyAnswers, ...] = ()
+    # Config schema used when rendering this target.  ``1`` keeps the legacy
+    # snippets byte-compatible; ``2`` renders canonical queue-local
+    # environments (never emitting config-version in an include fragment).
+    config_version: int = 1
+    environment_recipes: tuple[QueueEnvironmentAnswers, ...] = ()
     extra: dict = field(default_factory=dict)
 
 
@@ -494,14 +570,10 @@ def _string_list(
     return [_literal(item, f"{where} entry") for item in items]
 
 
-def render_queue_profile_block(
-    target_name: str, profile: QueueProfileAnswers
-) -> str:
-    """Render one operator-approved queue profile (documented schema names)."""
-    target = validate_target_name(target_name)
-    alias = validate_target_name(profile.name)
-    lines = [f"[targets.{target}.slurm.queues.{alias}]"]
-    lines.append(f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}")
+def _queue_profile_policy_lines(
+    alias: str, profile: QueueProfileAnswers
+) -> list[str]:
+    lines = [f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}"]
     if profile.use_site_account and profile.account is not None:
         raise ConfigError(
             f"queue {alias!r} sets both account and use-site-account"
@@ -552,6 +624,17 @@ def render_queue_profile_block(
         f"max-time = {_toml_str(profile.max_time)}",
         f"default-time = {_toml_str(profile.default_time)}",
     ]
+    return lines
+
+
+def render_queue_profile_block(
+    target_name: str, profile: QueueProfileAnswers
+) -> str:
+    """Render one operator-approved v1 queue profile (documented schema names)."""
+    target = validate_target_name(target_name)
+    alias = validate_target_name(profile.name)
+    lines = [f"[targets.{target}.slurm.queues.{alias}]"]
+    lines += _queue_profile_policy_lines(alias, profile)
     return "\n".join(lines) + "\n"
 
 
@@ -562,8 +645,13 @@ def render_inspect_block(
     timeout_seconds: int | None = None,
     max_output_bytes: int | None = None,
     cache_seconds: int | None = None,
+    fields: Sequence[str] | None = None,
 ) -> str:
-    """Render an operator-approved ``[targets.X.slurm.inspect]`` table."""
+    """Render an operator-approved ``[targets.X.slurm.inspect]`` table.
+
+    ``fields`` adds the config v2 discovery fields (``inspect.fields``); it is
+    omitted from legacy output when ``None``.
+    """
     target = validate_target_name(target_name)
     ops = list(operations)
     if not ops or len(ops) != len(set(ops)):
@@ -575,6 +663,14 @@ def render_inspect_block(
         f"[targets.{target}.slurm.inspect]",
         f"operations = {_toml_array(tuple(ops))}",
     ]
+    if fields is not None:
+        field_list = [_literal(item, "inspect field") for item in fields]
+        if not field_list or len(field_list) != len(set(field_list)):
+            raise ConfigError("inspect fields must be a non-empty unique list")
+        for field in field_list:
+            if field not in DISCOVERY_FIELDS:
+                raise ConfigError(f"unsupported inspect field {field!r}")
+        lines.append(f"fields = {_toml_array(tuple(field_list))}")
     if timeout_seconds is not None:
         lines.append(
             f"timeout-seconds = {_validate_positive_int(timeout_seconds, 'inspect timeout-seconds')}"
@@ -614,12 +710,7 @@ def render_discovery_block(
     return "\n".join(lines) + "\n"
 
 
-def render_tests_block(
-    target_name: str, policy: TestPolicyAnswers
-) -> str:
-    """Render an operator-approved ``[targets.X.slurm.tests.<partition>]``."""
-    target = validate_target_name(target_name)
-    partition = _literal(policy.partition, "partition name")
+def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
     if policy.pairs and (policy.accounts or policy.qos):
         raise ConfigError(
             "test policy must use either pairs or accounts with qos, never both"
@@ -660,8 +751,7 @@ def render_tests_block(
         "test min-interval-seconds",
         allow_zero=True,
     )
-    lines = [
-        f"[targets.{target}.slurm.tests.{partition}]",
+    return [
         *association_lines,
         f"max-nodes = {max_nodes}",
         f"max-gpus-per-node = {max_gpus}",
@@ -670,6 +760,18 @@ def render_tests_block(
         f"max-time = {_toml_str(policy.max_time)}",
         f"max-attempts-per-draft = {attempts}",
         f"min-interval-seconds = {interval}",
+    ]
+
+
+def render_tests_block(
+    target_name: str, policy: TestPolicyAnswers
+) -> str:
+    """Render an operator-approved v1 ``[targets.X.slurm.tests.<partition>]``."""
+    target = validate_target_name(target_name)
+    partition = _literal(policy.partition, "partition name")
+    lines = [
+        f"[targets.{target}.slurm.tests.{partition}]",
+        *_test_policy_field_lines(policy),
     ]
     return "\n".join(lines) + "\n"
 
@@ -765,6 +867,596 @@ def render_client_grants_block(
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# Config v2 (queue-local environments and access trees) renderers
+# ---------------------------------------------------------------------------
+def _v2_validate_path(value: str, what: str) -> str:
+    if not isinstance(value, str) or not _V2_SAFE_PATH_RE.match(value):
+        raise ConfigError(f"{what} must be an absolute safe path")
+    if ".." in Path(value).parts or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        raise ConfigError(f"{what} must be an absolute safe path")
+    return value
+
+
+def _v2_environment_lines(
+    env: QueueEnvironmentAnswers, *, recipe: bool
+) -> list[str]:
+    name = validate_target_name(env.name)
+    where = f"environment {name!r}"
+    lines: list[str] = []
+    if env.image is not None:
+        if not isinstance(env.image, str) or not _V2_IMAGE_RE.match(env.image):
+            raise ConfigError(f"{where}: image is invalid")
+        lines.append(f"image = {_toml_str(env.image)}")
+    if env.gpus is not None:
+        if not isinstance(env.gpus, (list, tuple)) or isinstance(env.gpus, str):
+            raise ConfigError(f"{where}: gpus must be an array of vendor names")
+        gpus: list[str] = []
+        for item in env.gpus:
+            if not isinstance(item, str) or item not in GPU_VENDORS:
+                raise ConfigError(f"{where}: unsupported GPU vendor {item!r}")
+            if item in gpus:
+                raise ConfigError(f"{where}: duplicate GPU vendor {item!r}")
+            gpus.append(item)
+        lines.append(f"gpus = {_toml_array(tuple(gpus))}")
+    if env.sandbox is not None:
+        if type(env.sandbox) is not bool:
+            raise ConfigError(f"{where}: sandbox must be true or false")
+        lines.append(f"sandbox = {'true' if env.sandbox else 'false'}")
+    if env.build_location is not None:
+        location = env.build_location
+        if location == "compute-node":
+            location = "compute"
+        if location not in ("login", "compute"):
+            raise ConfigError(f"{where}: build-location must be login or compute")
+        lines.append(f"build-location = {_toml_str(location)}")
+    if env.architecture is not None:
+        if not isinstance(env.architecture, str) or not _V2_ARCHITECTURE_RE.match(
+            env.architecture
+        ):
+            raise ConfigError(f"{where}: architecture is invalid")
+        lines.append(f"architecture = {_toml_str(env.architecture)}")
+    if env.host_key_sha256 is not None:
+        if recipe:
+            raise ConfigError(
+                f"{where}: host_key_sha256 belongs to a queue-local environment, "
+                "not a target recipe"
+            )
+        if not isinstance(env.host_key_sha256, str) or not env.host_key_sha256.startswith(
+            "SHA256:"
+        ) or len(env.host_key_sha256) < 12:
+            raise ConfigError(f"{where}: host_key_sha256 must look like 'SHA256:...'")
+        lines.append(f"host_key_sha256 = {_toml_str(env.host_key_sha256)}")
+    if env.container_user is not None:
+        if (
+            not isinstance(env.container_user, str)
+            or not CONTAINER_USER_RE.match(env.container_user)
+            or env.container_user == "root"
+        ):
+            raise ConfigError(
+                f"{where}: container_user must be a non-root container username"
+            )
+        lines.append(f"container_user = {_toml_str(env.container_user)}")
+    if env.root_mode is not None:
+        if env.root_mode not in ROOT_MODES:
+            raise ConfigError(
+                f"{where}: root_mode must be one of {', '.join(ROOT_MODES)}"
+            )
+        lines.append(f"root_mode = {_toml_str(env.root_mode)}")
+    if env.clean_image is not None:
+        _v2_validate_path(env.clean_image, f"{where}: clean-image")
+        lines.append(f"clean-image = {_toml_str(env.clean_image)}")
+    if env.image_digest is not None:
+        if not isinstance(env.image_digest, str) or not _V2_IMAGE_DIGEST_RE.match(
+            env.image_digest
+        ):
+            raise ConfigError(f"{where}: image-digest must look like 'sha256:<64 hex>'")
+        lines.append(f"image-digest = {_toml_str(env.image_digest)}")
+    if env.root_mode == "clean":
+        if not env.clean_image or not env.image_digest:
+            raise ConfigError(
+                f"{where}: clean root_mode requires clean_image and image_digest"
+            )
+        if env.image is not None:
+            raise ConfigError(
+                f"{where}: clean root_mode conflicts with explicit image"
+            )
+        if env.build_location is not None:
+            raise ConfigError(
+                f"{where}: clean root_mode conflicts with explicit build-location"
+            )
+    elif (env.clean_image is not None or env.image_digest is not None) and (
+        env.root_mode != "clean"
+    ):
+        raise ConfigError(
+            f"{where}: clean_image/image_digest require root_mode 'clean'"
+        )
+    allocation_fields = (
+        ("nodes", env.nodes, False),
+        ("gpus-per-node", env.gpus_per_node, False),
+        ("cpus-per-node", env.cpus_per_node, False),
+    )
+    if recipe:
+        for key, value, _ in allocation_fields:
+            if value is not None:
+                raise ConfigError(
+                    f"{where}: allocation default {key!r} belongs to a "
+                    "queue-local environment, not a target recipe"
+                )
+        if env.mem_per_node is not None or env.walltime is not None:
+            raise ConfigError(
+                f"{where}: allocation defaults belong to a queue-local "
+                "environment, not a target recipe"
+            )
+        return lines
+    for key, value, _ in allocation_fields:
+        if value is not None:
+            validated = _validate_positive_int(value, f"{where}: {key}")
+            lines.append(f"{key} = {validated}")
+    if env.mem_per_node is not None:
+        parse_memory_mib_exact(env.mem_per_node, where=f"{where}: mem-per-node")
+        lines.append(f"mem-per-node = {_toml_str(str(env.mem_per_node))}")
+    if env.walltime is not None:
+        parse_duration_minutes_exact(env.walltime, where=f"{where}: walltime")
+        lines.append(f"walltime = {_toml_str(env.walltime)}")
+    return lines
+
+
+def render_v2_environment_recipe_block(
+    target_name: str, env: QueueEnvironmentAnswers
+) -> str:
+    """Render an operator-approved reusable ``[targets.T.environments.<name>]``."""
+    target = validate_target_name(target_name)
+    name = validate_target_name(env.name)
+    lines = [f"[targets.{target}.environments.{name}]"]
+    lines += _v2_environment_lines(env, recipe=True)
+    return "\n".join(lines) + "\n"
+
+
+def render_v2_queue_environment_block(
+    target_name: str, queue_alias: str, env: QueueEnvironmentAnswers
+) -> str:
+    """Render an operator-approved ``[targets.T.queues.Q.environments.<name>]``."""
+    target = validate_target_name(target_name)
+    alias = validate_target_name(queue_alias)
+    name = validate_target_name(env.name)
+    lines = [f"[targets.{target}.queues.{alias}.environments.{name}]"]
+    lines += _v2_environment_lines(env, recipe=False)
+    return "\n".join(lines) + "\n"
+
+
+def _v2_provision_env_lines(values: Sequence[str], what: str) -> list[str]:
+    rendered: list[str] = []
+    for value in values:
+        if (
+            not isinstance(value, str)
+            or not value
+            or any(ch in value for ch in ("\x00", "\r", "\n"))
+        ):
+            raise ConfigError(f"{what} entries must be non-empty single-line strings")
+        rendered.append(value)
+    return rendered
+
+
+def render_v2_queue_block(
+    target_name: str, profile: QueueProfileAnswers
+) -> str:
+    """Render one operator-approved config v2 queue profile.
+
+    A full queue renders ``[targets.T.queues.Q]`` with its queue-local
+    environments, optional ``default-environment``, ``provision-env`` and
+    ``Q.test``.  ``stub=True`` renders a discovery-only stub (empty table or
+    only ``partition`` and ``test``); other runnable fields are rejected.
+    """
+    target = validate_target_name(target_name)
+    alias = validate_target_name(profile.name)
+    lines = [f"[targets.{target}.queues.{alias}]"]
+    if profile.stub:
+        if (
+            profile.environments
+            or profile.default_environment is not None
+            or profile.provision_env_login
+            or profile.provision_env_compute
+            or profile.node_cpus is not None
+            or profile.node_gpus is not None
+            or profile.node_memory is not None
+            or profile.allocation_single is not None
+            or profile.allocation_multi is not None
+            or profile.allocation_max_nodes is not None
+            or profile.allocation_default_gpus is not None
+            or profile.allocation_default_cpus is not None
+        ):
+            raise ConfigError(
+                f"stub queue {alias!r} cannot define environments, "
+                "default-environment, provision-env, node or allocation"
+            )
+        if profile.account is not None or profile.qos is not None:
+            raise ConfigError(
+                f"stub queue {alias!r} cannot define account or qos"
+            )
+        if profile.partition and profile.partition != alias:
+            lines.append(
+                f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}"
+            )
+        if profile.test is not None:
+            if profile.test.partition and profile.test.partition not in (
+                alias,
+                profile.partition,
+            ):
+                raise ConfigError(
+                    f"test policy partition {profile.test.partition!r} does not "
+                    f"match stub queue {alias!r}"
+                )
+            lines.append("")
+            lines.append(f"[targets.{target}.queues.{alias}.test]")
+            lines += _test_policy_field_lines(profile.test)
+        return "\n".join(lines) + "\n"
+    lines += _queue_profile_policy_lines(alias, profile)
+    environments = tuple(profile.environments)
+    if not environments:
+        raise ConfigError(
+            f"queue {alias!r} requires at least one queue-local environment"
+        )
+    env_names: list[str] = []
+    for env in environments:
+        if not isinstance(env, QueueEnvironmentAnswers):
+            raise ConfigError("queue environments must be QueueEnvironmentAnswers")
+        env_name = validate_target_name(env.name)
+        if env_name in env_names:
+            raise ConfigError(
+                f"queue {alias!r} contains duplicate environment {env_name!r}"
+            )
+        env_names.append(env_name)
+    if profile.default_environment is not None:
+        default_env = validate_target_name(profile.default_environment)
+        if default_env not in env_names:
+            raise ConfigError(
+                f"queue {alias!r} default-environment {default_env!r} is not a "
+                "queue-local environment"
+            )
+        lines.append(f"default-environment = {_toml_str(default_env)}")
+    elif len(env_names) > 1:
+        raise ConfigError(
+            f"queue {alias!r} with multiple environments requires default_environment"
+        )
+    node_values = (
+        profile.node_cpus,
+        profile.node_gpus,
+        profile.node_memory,
+    )
+    if any(value is not None for value in node_values):
+        if any(value is None for value in node_values):
+            raise ConfigError(
+                f"queue {alias!r} node override requires node_cpus, "
+                "node_gpus and node_memory together"
+            )
+        q_cpus = _validate_positive_int(
+            profile.node_cpus, f"queue {alias!r} node.cpus"
+        )
+        q_gpus = _validate_positive_int(
+            profile.node_gpus,
+            f"queue {alias!r} node.gpus",
+            allow_zero=True,
+        )
+        parse_memory_mib_exact(
+            profile.node_memory, where=f"queue {alias!r} node.memory"
+        )
+        lines.append("")
+        lines.append(f"[targets.{target}.queues.{alias}.node]")
+        lines.append(f"cpus = {q_cpus}")
+        lines.append(f"gpus = {q_gpus}")
+        lines.append(f"memory = {_toml_str(str(profile.node_memory))}")
+    allocation_values = (
+        profile.allocation_single,
+        profile.allocation_multi,
+        profile.allocation_max_nodes,
+        profile.allocation_default_gpus,
+        profile.allocation_default_cpus,
+    )
+    if any(value is not None for value in allocation_values):
+        alloc_lines: list[str] = []
+        if profile.allocation_single is not None:
+            if profile.allocation_single not in ALLOCATION_MODES:
+                raise ConfigError(
+                    f"queue {alias!r} allocation single-node must be one of "
+                    f"{', '.join(ALLOCATION_MODES)}"
+                )
+            alloc_lines.append(
+                f"single-node = {_toml_str(profile.allocation_single)}"
+            )
+        if profile.allocation_multi is not None:
+            if profile.allocation_multi not in MULTI_NODE_MODES:
+                raise ConfigError(
+                    f"queue {alias!r} allocation multi-node must be one of "
+                    f"{', '.join(MULTI_NODE_MODES)}"
+                )
+            alloc_lines.append(
+                f"multi-node = {_toml_str(profile.allocation_multi)}"
+            )
+        if profile.allocation_max_nodes is not None:
+            alloc_lines.append(
+                "max-nodes = "
+                + str(
+                    _validate_positive_int(
+                        profile.allocation_max_nodes,
+                        f"queue {alias!r} allocation.max-nodes",
+                    )
+                )
+            )
+        if profile.allocation_default_gpus is not None:
+            alloc_lines.append(
+                "default-gpus = "
+                + str(
+                    _validate_positive_int(
+                        profile.allocation_default_gpus,
+                        f"queue {alias!r} allocation.default-gpus",
+                    )
+                )
+            )
+        if profile.allocation_default_cpus is not None:
+            alloc_lines.append(
+                "default-cpus = "
+                + str(
+                    _validate_positive_int(
+                        profile.allocation_default_cpus,
+                        f"queue {alias!r} allocation.default-cpus",
+                    )
+                )
+            )
+        lines.append("")
+        lines.append(f"[targets.{target}.queues.{alias}.allocation]")
+        lines.extend(alloc_lines)
+    if profile.provision_env_login or profile.provision_env_compute:
+        lines.append("")
+        lines.append(f"[targets.{target}.queues.{alias}.provision-env]")
+        if profile.provision_env_login:
+            values = _v2_provision_env_lines(
+                profile.provision_env_login, f"queue {alias!r} provision-env.login"
+            )
+            lines.append(f"login = {_toml_array(tuple(values))}")
+        if profile.provision_env_compute:
+            values = _v2_provision_env_lines(
+                profile.provision_env_compute, f"queue {alias!r} provision-env.compute"
+            )
+            lines.append(f"compute = {_toml_array(tuple(values))}")
+    if profile.test is not None:
+        if profile.test.partition and profile.test.partition not in (
+            alias,
+            profile.partition,
+        ):
+            raise ConfigError(
+                f"test policy partition {profile.test.partition!r} does not "
+                f"match queue {alias!r}"
+            )
+        lines.append("")
+        lines.append(f"[targets.{target}.queues.{alias}.test]")
+        lines += _test_policy_field_lines(profile.test)
+    for env in environments:
+        lines.append("")
+        lines.extend(
+            render_v2_queue_environment_block(target, alias, env)
+            .rstrip("\n")
+            .splitlines()
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_v2_access_lines(
+    client_id: str, access: Mapping[str, object]
+) -> list[str]:
+    """Render operator-approved config v2 ``[clients.id.access.*]`` tables.
+
+    Validation and key normalization are delegated to the enrollment grant
+    normalizer (which uses the config writer's key rules) so rendered access
+    tables match what approval persists.  No wildcard, secret or hidden name is
+    ever rendered.
+    """
+    validate_target_name(client_id)
+    from .enrollment import EnrollmentError, normalize_enrollment_grants
+
+    try:
+        normalized = normalize_enrollment_grants(access=access)["access"]
+    except EnrollmentError as exc:
+        raise ConfigError(str(exc)) from exc
+    assert isinstance(normalized, dict)
+    lines: list[str] = []
+    if not normalized:
+        return [f"[{_toml_key_path(('clients', client_id, 'access'))}]"]
+    for target_name in sorted(normalized):
+        tdata = normalized[target_name]
+        assert isinstance(tdata, dict)
+        target_path = ("clients", client_id, "access", target_name)
+        lines.append(f"[{_toml_key_path(target_path)}]")
+        if "max-jobs" in tdata:
+            lines.append(f"max-jobs = {_toml_inline(tdata['max-jobs'])}")
+        if "shared-create" in tdata:
+            lines.append(f"shared-create = {_toml_inline(tdata['shared-create'])}")
+        if "environment-limits" in tdata:
+            limits = tdata["environment-limits"]
+            assert isinstance(limits, dict)
+            rendered = ", ".join(
+                f"{_toml_quote(name)} = {_toml_inline(limits[name])}"
+                for name in sorted(limits)
+            )
+            lines.append(f"environment-limits = {{ {rendered} }}")
+        queues = tdata.get("queues", {})
+        assert isinstance(queues, dict)
+        for alias in sorted(queues):
+            qdata = queues[alias]
+            assert isinstance(qdata, dict)
+            lines.append("")
+            lines.append(
+                f"[{_toml_key_path(target_path + ('queues', alias))}]"
+            )
+            if "environments" in qdata:
+                lines.append(f"environments = {_toml_inline(qdata['environments'])}")
+            if "max-jobs" in qdata:
+                lines.append(f"max-jobs = {_toml_inline(qdata['max-jobs'])}")
+            for flag in ("test", "associations", "shared-use"):
+                if flag in qdata:
+                    lines.append(f"{flag} = {_toml_inline(qdata[flag])}")
+    return lines
+
+
+def render_v2_access_block(client_id: str, access: Mapping[str, object]) -> str:
+    """Render a config v2 access block (``[clients.id.access...]`` tables)."""
+    return "\n".join(render_v2_access_lines(client_id, access)) + "\n"
+
+
+def _commented_v2_client_access_snippet(client_id: str) -> list[str]:
+    client = validate_target_name(client_id)
+    return [
+        "# Slurm access grants (comments only; the empty access table grants nothing).",
+        f"# [clients.{client}.access.rosi]",
+        "# max-jobs = 1",
+        "# shared-create = false",
+        '# environment-limits = { "development" = 1 }',
+        f"# [clients.{client}.access.rosi.queues.short]",
+        '# environments = ["development"]',
+        "# max-jobs = 1",
+        "# test = false",
+        "# associations = false",
+        "# shared-use = false",
+    ]
+
+
+def _commented_v2_policy_snippet(target_name: str) -> list[str]:
+    target = validate_target_name(target_name)
+    return [
+        f"# [targets.{target}.node]",
+        "# cpus = 24",
+        "# gpus = 4",
+        '# memory = "378000M"',
+        f"# [targets.{target}.allocation]",
+        '# single-node = "gpu-proportional"',
+        '# multi-node = "full"',
+        "# max-nodes = 4",
+        f"# [targets.{target}.slurm]",
+        '# resource-pool = "rosi-site"',
+        '# default-queue = "short"',
+        '# shared-queue = "short"',
+        f"# [targets.{target}.slurm.inspect]",
+        '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
+        '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
+        "# timeout-seconds = 10",
+        "# max-output-bytes = 262144",
+        "# cache-seconds = 30",
+        f"# [targets.{target}.slurm.sbatch]",
+        "# ntasks-per-node = 1",
+        f"# [targets.{target}.slurm.sbatch-map]",
+        '# nodes = "nodes"',
+        '# gpus-per-node = "gres"',
+        '# cpus-per-node = "cpus-per-task"',
+        '# memory-per-node = "mem"',
+        '# exclusive = "exclusive"',
+        f"# [targets.{target}.slurm.srun]",
+        "# ntasks-per-node = 1",
+        '# cpu-bind = "none"',
+        f"# [targets.{target}.slurm.srun-map]",
+        '# nodes = "nodes"',
+        '# cpus-per-node = "cpus-per-task"',
+        f"# [targets.{target}.environments.development]",
+        '# image = "docker://ubuntu:24.04"',
+        '# gpus = ["nvidia"]',
+        '# build-location = "login"',
+        f"# [targets.{target}.queues.short]",
+        '# partition = "gpu-debug"',
+        '# account = "proj"',
+        '# qos = "debug"',
+        '# default-environment = "development"',
+        "# max-nodes = 1",
+        "# max-gpus-per-node = 4",
+        "# max-cpus-per-node = 24",
+        '# max-mem-per-node = "378000M"',
+        '# max-time = "00:30:00"',
+        '# default-time = "00:10:00"',
+        f"# [targets.{target}.queues.short.provision-env]",
+        '# login = ["module load apptainer"]',
+        '# compute = ["module load apptainer"]',
+        f"# [targets.{target}.queues.short.test]",
+        '# pairs = [{ account = "proj", qos = "debug" }]',
+        "# max-nodes = 1",
+        "# max-gpus-per-node = 1",
+        "# max-cpus-per-node = 24",
+        '# max-mem-per-node = "64000M"',
+        '# max-time = "00:30:00"',
+        "# max-attempts-per-draft = 5",
+        "# min-interval-seconds = 15",
+        f"# [targets.{target}.queues.short.environments.development]",
+        '# architecture = "x86_64"',
+        '# root_mode = "fakeroot"',
+        "# gpus-per-node = 1",
+        '# walltime = "00:10:00"',
+    ]
+
+
+def render_v2_policy_snippet(target_name: str) -> str:
+    """Render a comments-only config v2 Slurm target snippet.
+
+    Every line is a comment, so uncommenting it is the only way it can grant
+    any policy.  It includes the target node/allocation/stages needed by the
+    canonical queue-local environment schema and never contains secrets, pins
+    or active client grants.
+    """
+    return "\n".join(_commented_v2_policy_snippet(target_name)) + "\n"
+
+
+def render_effective_rights_lines(snapshot, principal: str) -> list[str]:
+    """Render sanitized effective rights (target/queue/environment) lines.
+
+    Uses the policy resolver summary; hidden queue/environment names never
+    appear and no secret, pin or protected path is included.  A target/queue is
+    annotated with allowed maxima and the reasons a queue is not runnable.
+    """
+    from .slurm_policy import effective_access_summary
+
+    summary = effective_access_summary(snapshot, principal)
+    if not summary:
+        return [f"{principal}: no target access"]
+    lines: list[str] = []
+    for target in sorted(summary):
+        info = summary[target]
+        lines.append(
+            f"target {target}: max-jobs={info['max_jobs']} "
+            f"effective-max-jobs={info['effective_max_jobs']} "
+            f"shared-create={'yes' if info['shared_create'] else 'no'}"
+        )
+        limits = info.get("environment_limits") or {}
+        if limits:
+            rendered = ", ".join(
+                f"{name}={limits[name]}" for name in sorted(limits)
+            )
+            lines.append(f"  environment-limits: {rendered}")
+        queues = info.get("queues") or {}
+        for alias in sorted(queues):
+            queue = queues[alias]
+            envs = ", ".join(queue.get("environments", ())) or "(none)"
+            line = (
+                f"  queue {alias}: runnable="
+                f"{'yes' if queue.get('runnable') else 'no'} "
+                f"max-jobs={queue.get('max_jobs')} "
+                f"effective-max-jobs={queue.get('effective_max_jobs')} "
+                f"environments={envs} "
+                f"default-environment={queue.get('default_environment') or '(none)'} "
+                f"submit={'yes' if queue.get('can_submit') else 'no'} "
+                f"test={'yes' if queue.get('can_test') else 'no'} "
+                f"associations={'yes' if queue.get('can_associate') else 'no'} "
+                f"shared-use={'yes' if queue.get('shared_use') else 'no'}"
+            )
+            reasons = queue.get("reasons") or ()
+            if reasons:
+                line += " reasons=" + ",".join(str(reason) for reason in reasons)
+            lines.append(line)
+    return lines
+
+
+def render_effective_rights(snapshot, principal: str) -> str:
+    """Human-readable effective rights display for one principal."""
+    return "\n".join(render_effective_rights_lines(snapshot, principal)) + "\n"
+
+
 def _commented_policy_snippet(target_name: str) -> list[str]:
     """Comments-only discovery defaults for the new Slurm schema.
 
@@ -830,8 +1522,20 @@ _COMMENTED_POOL_SNIPPET = [
 ]
 
 
-def render_target_block(answers: TargetAnswers) -> str:
-    """Render one target as a commented TOML block ending in a newline."""
+def render_target_block(
+    answers: TargetAnswers, *, config_version: int | None = None
+) -> str:
+    """Render one target as a commented TOML block ending in a newline.
+
+    ``config_version`` defaults to ``answers.config_version``.  Version 1 is
+    the historical output (byte-compatible); version 2 renders the canonical
+    queue-local environment schema without ever writing ``config-version`` into
+    an include fragment (the entry file owns that key).
+    """
+    version = answers.config_version if config_version is None else config_version
+    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
+        raise ConfigError(f"unsupported target config_version {version!r}")
+    v2 = version == CONFIG_VERSION_V2
     lines: list[str] = ["", f"[targets.{answers.name}]"]
     if answers.transport == "direct":
         lines.append('transport = "direct"')
@@ -1052,7 +1756,9 @@ def render_target_block(answers: TargetAnswers) -> str:
         or answers.queue_profiles
         or answers.inspect_operations
         or answers.discovery_partitions
+        or answers.discovery_fields
         or answers.test_policies
+        or answers.environment_recipes
     )
     slurm_configured = bool(
         answers.use_slurm
@@ -1068,23 +1774,53 @@ def render_target_block(answers: TargetAnswers) -> str:
         or answers.srun_cpu_bind
         or policy_active
     )
-    if slurm_configured:
+    if slurm_configured and v2 and not answers.queue_profiles:
+        # Comments-only v2 Slurm defaults: the active target stays non-Slurm
+        # (loadable) until the operator uncomments a coherent queue block.
+        if policy_active:
+            raise ConfigError(
+                "config v2 canonical Slurm targets require at least one queue "
+                "profile (use stub=True for a discovery-only stub)"
+            )
         lines.append("")
-        lines.append(f"[targets.{answers.name}.node]")
-        node_active = set()
-        if answers.node_cpus is not None:
-            lines.append(f"cpus = {answers.node_cpus}")
-            node_active.add("cpus")
-        if answers.node_gpus is not None:
-            lines.append(f"gpus = {answers.node_gpus}")
-            node_active.add("gpus")
-        if answers.node_memory:
-            lines.append(f"memory = {_toml_str(answers.node_memory)}")
-            node_active.add("memory")
-        lines += _commented_defaults(
-            [("cpus", 24), ("gpus", 4), ("memory", "378000M")],
-            skip=tuple(node_active),
+        lines.append(
+            "# Managed Slurm policy snippets (config v2; comments only)."
         )
+        lines.append(
+            "# Uncomment and edit to opt in; config-version = 2 lives in the"
+        )
+        lines.append(
+            "# entry file, and client grants live in access trees."
+        )
+        lines.extend(_commented_v2_policy_snippet(answers.name))
+        return "\n".join(lines) + "\n"
+    if slurm_configured:
+        queues_own_nodes = v2 and bool(answers.queue_profiles) and all(
+            profile.stub
+            or (
+                profile.node_cpus is not None
+                and profile.node_gpus is not None
+                and profile.node_memory is not None
+            )
+            for profile in answers.queue_profiles
+        )
+        if not queues_own_nodes:
+            lines.append("")
+            lines.append(f"[targets.{answers.name}.node]")
+            node_active = set()
+            if answers.node_cpus is not None:
+                lines.append(f"cpus = {answers.node_cpus}")
+                node_active.add("cpus")
+            if answers.node_gpus is not None:
+                lines.append(f"gpus = {answers.node_gpus}")
+                node_active.add("gpus")
+            if answers.node_memory:
+                lines.append(f"memory = {_toml_str(answers.node_memory)}")
+                node_active.add("memory")
+            lines += _commented_defaults(
+                [("cpus", 24), ("gpus", 4), ("memory", "378000M")],
+                skip=tuple(node_active),
+            )
 
         lines.append("")
         lines.append(f"[targets.{answers.name}.allocation]")
@@ -1109,11 +1845,16 @@ def render_target_block(answers: TargetAnswers) -> str:
             skip=tuple(allocation_active),
         )
 
+        if v2 and answers.shared_create:
+            raise ConfigError(
+                "config v2 does not support target-level shared-create; grant "
+                "shared-create in a client access tree"
+            )
         if (
             answers.resource_pool
             or answers.default_queue
             or answers.shared_queue
-            or answers.shared_create
+            or (answers.shared_create and not v2)
         ):
             lines.append("")
             lines.append(f"[targets.{answers.name}.slurm]")
@@ -1129,7 +1870,7 @@ def render_target_block(answers: TargetAnswers) -> str:
                 lines.append(
                     f"shared-queue = {_toml_str(validate_target_name(answers.shared_queue))}"
                 )
-            if answers.shared_create:
+            if answers.shared_create and not v2:
                 lines.append("shared-create = true")
 
         lines.append("")
@@ -1179,7 +1920,75 @@ def render_target_block(answers: TargetAnswers) -> str:
         lines.append('# cpus-per-node = "cpus-per-task"')
         lines.append('# memory-per-node = "mem"')
         lines.append('# exclusive = "exclusive"')
-        if policy_active:
+        if v2 and answers.environment_recipes and not slurm_configured:
+            raise ConfigError(
+                "config v2 environment recipes belong to a canonical Slurm target"
+            )
+        if v2 and slurm_configured:
+            if not answers.resource_pool:
+                raise ConfigError(
+                    "config v2 canonical Slurm targets require a resource pool"
+                )
+            if any(not profile.stub for profile in answers.queue_profiles) and not answers.default_queue:
+                raise ConfigError(
+                    "config v2 with a full queue requires default_queue"
+                )
+            if answers.discovery_partitions:
+                raise ConfigError(
+                    "config v2 discovery uses slurm.inspect.fields and client "
+                    "queue access entries, not discovery_partitions"
+                )
+            if answers.test_policies:
+                raise ConfigError(
+                    "config v2 test policy is queue-local; set "
+                    "QueueProfileAnswers.test instead of test_policies"
+                )
+            if answers.discovery_fields and not answers.inspect_operations:
+                raise ConfigError(
+                    "config v2 inspect fields require inspect_operations"
+                )
+        if policy_active and v2:
+            recipe_names: list[str] = []
+            for recipe in answers.environment_recipes:
+                if not isinstance(recipe, QueueEnvironmentAnswers):
+                    raise ConfigError(
+                        "environment_recipes entries must be QueueEnvironmentAnswers"
+                    )
+                recipe_name = validate_target_name(recipe.name)
+                if recipe_name in recipe_names:
+                    raise ConfigError(
+                        f"duplicate environment recipe {recipe_name!r}"
+                    )
+                recipe_names.append(recipe_name)
+            for recipe in answers.environment_recipes:
+                lines.append("")
+                lines.extend(
+                    render_v2_environment_recipe_block(answers.name, recipe)
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            if answers.inspect_operations:
+                lines.append("")
+                lines.extend(
+                    render_inspect_block(
+                        answers.name,
+                        answers.inspect_operations,
+                        timeout_seconds=answers.inspect_timeout_seconds,
+                        max_output_bytes=answers.inspect_max_output_bytes,
+                        cache_seconds=answers.inspect_cache_seconds,
+                        fields=answers.discovery_fields or None,
+                    )
+                    .rstrip("\n")
+                    .splitlines()
+                )
+            for profile in answers.queue_profiles:
+                lines.append("")
+                lines.extend(
+                    render_v2_queue_block(answers.name, profile)
+                    .rstrip("\n")
+                    .splitlines()
+                )
+        elif policy_active:
             for profile in answers.queue_profiles:
                 lines.append("")
                 lines.extend(
@@ -1222,17 +2031,29 @@ def render_target_block(answers: TargetAnswers) -> str:
                 )
         else:
             lines.append("")
-            lines.append(
-                "# Managed Slurm policy snippets (comments only).  Uncomment and"
-            )
-            lines.append(
-                "# edit to opt in; any active new policy key switches the whole"
-            )
-            lines.append(
-                "# configuration to strict validation.  Legacy targets stay"
-            )
-            lines.append("# unchanged while these remain comments.")
-            lines.extend(_commented_policy_snippet(answers.name))
+            if v2:
+                lines.append(
+                    "# Managed Slurm policy snippets (config v2; comments only)."
+                )
+                lines.append(
+                    "# Uncomment and edit to opt in; config-version = 2 lives in"
+                )
+                lines.append(
+                    "# the entry file, and client grants live in access trees."
+                )
+                lines.extend(_commented_v2_policy_snippet(answers.name))
+            else:
+                lines.append(
+                    "# Managed Slurm policy snippets (comments only).  Uncomment and"
+                )
+                lines.append(
+                    "# edit to opt in; any active new policy key switches the whole"
+                )
+                lines.append(
+                    "# configuration to strict validation.  Legacy targets stay"
+                )
+                lines.append("# unchanged while these remain comments.")
+                lines.extend(_commented_policy_snippet(answers.name))
     return "\n".join(lines) + "\n"
 
 
@@ -1248,17 +2069,51 @@ def render_gateway_config(
     include: list[str] | None = None,
     client_grants: Mapping[str, object] | None = None,
     resource_pools: Sequence[ResourcePoolAnswers] | None = None,
+    config_version: int | None = None,
+    client_access: Mapping[str, object] | None = None,
+    client_resource_limits: Mapping[str, object] | None = None,
 ) -> str:
     """Render the whole gateway configuration as commented TOML.
 
     Targets live in their own include files (see :func:`target_relative_path`);
     the main file only lists them under ``include``.
 
-    ``client_grants`` and ``resource_pools`` are operator-approved additions.
-    When omitted, the rendered file carries comments-only empty grant defaults
-    and an illustrative pool snippet: uncommenting a grant line still grants
-    nothing (the empty defaults), and no token or secret is ever rendered.
+    Config v1 (the default when ``config_version`` is omitted) keeps the
+    historical output: ``client_grants`` and ``resource_pools`` are
+    operator-approved additions, and omitted grants render comments-only empty
+    defaults plus an illustrative pool snippet so uncommenting grants nothing.
+
+    Config v2 (``config_version=2``) writes ``config-version = 2`` in this
+    entry file only.  Clients carry no ``targets`` list; ``client_access`` is
+    the operator-approved access tree rendered as ``[clients.<id>.access.*]``
+    tables and omitted access renders an active empty access table (which
+    grants nothing) plus comments-only examples.  Legacy grant maps are
+    rejected; no token or secret is ever rendered.
     """
+    version = 1 if config_version is None else config_version
+    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
+        raise ConfigError(f"unsupported config_version {version!r}")
+    v2 = version == CONFIG_VERSION_V2
+    if v2:
+        if client_grants is not None:
+            raise ConfigError(
+                "config v2 rejects client_grants; use client_access"
+            )
+        if client_targets:
+            raise ConfigError(
+                "config v2 clients do not carry target lists; express grants "
+                "in client_access (pass client_targets=())"
+            )
+    else:
+        if client_access is not None:
+            raise ConfigError(
+                "client_access requires config_version=2"
+            )
+        if client_resource_limits is not None:
+            raise ConfigError(
+                "client_resource_limits requires config_version=2; use "
+                "client_grants resource_limits"
+            )
     lines = [
         "# computeMCP gateway configuration.",
         "#",
@@ -1266,6 +2121,10 @@ def render_gateway_config(
         "# separate file under systems/, included below.  Edit freely; the",
         "# gateway validates the file on start and on reload.",
     ]
+    if v2:
+        lines.append("#")
+        lines.append("# Config v2: queue-local environments and client access trees.")
+        lines.append("config-version = 2")
     if include:
         lines.append("")
         lines.append("include = [")
@@ -1314,36 +2173,62 @@ def render_gateway_config(
         lines.append(f"token_file = {_toml_str(token_file)}")
     lines.append("")
     lines.append("[clients." + client_id + "]")
-    lines.append(f"targets = {_toml_array(client_targets)}")
-    if client_label:
-        lines.append(f"label = {_toml_str(client_label)}")
-    active_grant_lines: list[str] = []
-    if client_grants is not None:
-        if not isinstance(client_grants, Mapping):
-            raise ConfigError("client_grants must be a mapping")
-        unknown = sorted(set(client_grants) - set(_CLIENT_GRANT_KEYS))
-        if unknown:
-            raise ConfigError(
-                f"client_grants has unknown key(s): {', '.join(unknown)}"
+    if v2:
+        if client_label:
+            lines.append(f"label = {_toml_str(client_label)}")
+        if client_resource_limits is not None:
+            if not isinstance(client_resource_limits, Mapping):
+                raise ConfigError("client_resource_limits must be a mapping")
+            lines.extend(
+                _normalize_append_slurm_grants(
+                    client_id,
+                    allowed_queues=None,
+                    queue_limits=None,
+                    slurm_discovery=None,
+                    slurm_tests=None,
+                    shared_create=None,
+                    resource_limits=client_resource_limits,
+                )
             )
-        active_grant_lines = render_client_grant_lines(
-            client_id,
-            **{
-                key: client_grants.get(key)
-                for key in _CLIENT_GRANT_KEYS
-                if key in client_grants
-            },
+        if client_access is None:
+            lines.append(
+                f"[{_toml_key_path(('clients', client_id, 'access'))}]"
+            )
+            lines.extend(_commented_v2_client_access_snippet(client_id))
+        else:
+            lines.append("")
+            lines.extend(render_v2_access_lines(client_id, client_access))
+    else:
+        lines.append(f"targets = {_toml_array(client_targets)}")
+        if client_label:
+            lines.append(f"label = {_toml_str(client_label)}")
+        active_grant_lines: list[str] = []
+        if client_grants is not None:
+            if not isinstance(client_grants, Mapping):
+                raise ConfigError("client_grants must be a mapping")
+            unknown = sorted(set(client_grants) - set(_CLIENT_GRANT_KEYS))
+            if unknown:
+                raise ConfigError(
+                    f"client_grants has unknown key(s): {', '.join(unknown)}"
+                )
+            active_grant_lines = render_client_grant_lines(
+                client_id,
+                **{
+                    key: client_grants.get(key)
+                    for key in _CLIENT_GRANT_KEYS
+                    if key in client_grants
+                },
+            )
+        lines.extend(active_grant_lines)
+        rendered_grant_keys = {
+            line.split("=", 1)[0].strip() for line in active_grant_lines
+        }
+        lines.append(
+            "# Slurm policy grants (comments only; empty defaults grant nothing)."
         )
-    lines.extend(active_grant_lines)
-    rendered_grant_keys = {
-        line.split("=", 1)[0].strip() for line in active_grant_lines
-    }
-    lines.append(
-        "# Slurm policy grants (comments only; empty defaults grant nothing)."
-    )
-    for key in _CLIENT_GRANT_KEYS:
-        if key not in rendered_grant_keys:
-            lines.append(f"# {key} = {{}}")
+        for key in _CLIENT_GRANT_KEYS:
+            if key not in rendered_grant_keys:
+                lines.append(f"# {key} = {{}}")
     if resource_pools is not None:
         for pool in resource_pools:
             if not isinstance(pool, ResourcePoolAnswers):
@@ -1379,27 +2264,47 @@ def target_relative_path(name: str) -> str:
     return f"{SYSTEMS_DIRNAME}/{name}.toml"
 
 
-def render_target_file(answers: TargetAnswers) -> str:
-    """Render one target as a standalone, includable TOML file."""
+def render_target_file(
+    answers: TargetAnswers, *, config_version: int | None = None
+) -> str:
+    """Render one target as a standalone, includable TOML file.
+
+    An include fragment never carries ``config-version`` (entry-file only).
+    """
     header = (
         f"# computeMCP target {answers.name!r}.\n"
         f"# Included by the main gateway configuration; edit freely.\n"
     )
-    return header + render_target_block(answers).strip("\n") + "\n"
+    return (
+        header
+        + render_target_block(answers, config_version=config_version).strip("\n")
+        + "\n"
+    )
 
 
-def write_target_file(config_dir: Path, answers: TargetAnswers) -> Path:
+def write_target_file(
+    config_dir: Path,
+    answers: TargetAnswers,
+    *,
+    config_version: int | None = None,
+) -> Path:
     """Write a target's include file and return its path.
 
     The file lives in a ``systems/`` subdirectory so a target name can never
-    collide with the main config or the token file.
+    collide with the main config or the token file.  ``config_version`` lets a
+    caller match the schema of the existing entry configuration; it is not
+    written into the include file.
     """
     systems_dir = config_dir / SYSTEMS_DIRNAME
     systems_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         systems_dir.chmod(0o700)
     target_path = systems_dir / f"{answers.name}.toml"
-    _atomic_write(target_path, render_target_file(answers), mode=0o600)
+    _atomic_write(
+        target_path,
+        render_target_file(answers, config_version=config_version),
+        mode=0o600,
+    )
     return target_path
 
 
@@ -1438,8 +2343,21 @@ def probe_ssh_alias(alias: str) -> dict | None:
 # ---------------------------------------------------------------------------
 # Target wizard
 # ---------------------------------------------------------------------------
-def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
-    """Ask every question for one target; optional block when applicable."""
+def collect_target(
+    wizard: Wizard,
+    existing: set[str],
+    *,
+    config_version: int = 1,
+    existing_resource_pools: tuple[str, ...] = (),
+) -> TargetAnswers:
+    """Ask every question for one target; optional block when applicable.
+
+    When adding to an existing config v2 file, ``config_version=2`` also asks
+    for the canonical queue/local-environment fields (operator-confirmed) so
+    the rendered include file matches the active schema.
+    """
+    if isinstance(config_version, bool) or config_version not in (1, CONFIG_VERSION_V2):
+        raise WizardAbort(f"unsupported config version {config_version!r}")
     existing_lower = {name.lower() for name in existing}
 
     def unique_name(value: str) -> str | None:
@@ -1747,13 +2665,107 @@ def collect_target(wizard: Wizard, existing: set[str]) -> TargetAnswers:
                 description="step CPU binding; 'none' keeps scheduler defaults",
                 default="none",
             )
+    if answers.use_slurm and config_version == CONFIG_VERSION_V2:
+        wizard.section("Slurm queue (config v2)")
+        if answers.node_cpus is None:
+            answers.node_cpus = 24
+        if answers.node_gpus is None:
+            answers.node_gpus = 1
+        if not answers.node_memory:
+            answers.node_memory = "64000M"
+        if not answers.allocation_single:
+            answers.allocation_single = (
+                "gpu-proportional" if answers.node_gpus else "cpu-proportional"
+            )
+        if not answers.allocation_multi:
+            answers.allocation_multi = "full"
+        if answers.allocation_max_nodes is None:
+            answers.allocation_max_nodes = 1
+        queue_alias = wizard.ask(
+            "Queue alias",
+            description="logical queue name used in client access trees",
+            validator=_validate_target_name,
+        )
+        partition = wizard.ask(
+            "Queue partition",
+            description="physical Slurm partition",
+            default=answers.sbatch_partition or queue_alias,
+        )
+        account = wizard.ask(
+            "Queue account",
+            description="Slurm account (or leave the earlier sbatch account)",
+            default=answers.sbatch_account or None,
+        )
+        qos = wizard.ask(
+            "Queue QoS",
+            description="Slurm QoS",
+            default="normal",
+        )
+        env_name = wizard.ask(
+            "Environment name",
+            description="queue-local environment name",
+            default="development",
+        )
+        image = wizard.ask(
+            "Environment image",
+            description="container image or reference for this environment",
+            default=answers.container_image or "docker://ubuntu:24.04",
+        )
+        max_time = wizard.ask(
+            "Maximum time",
+            description="maximum walltime for this queue",
+            default=answers.sbatch_time or "00:30:00",
+        )
+        default_time = wizard.ask(
+            "Default time",
+            description="default walltime for this queue",
+            default="00:10:00",
+        )
+        pool_default = (
+            sorted(existing_resource_pools)[0] if existing_resource_pools else None
+        )
+        resource_pool = wizard.ask(
+            "Resource pool",
+            description="existing [resource_pools.<name>] table for this target",
+            default=pool_default,
+        )
+        answers.resource_pool = resource_pool
+        answers.default_queue = queue_alias
+        answers.queue_profiles = (
+            QueueProfileAnswers(
+                name=queue_alias,
+                partition=partition,
+                account=account or None,
+                qos=qos,
+                max_nodes=1,
+                max_gpus_per_node=answers.node_gpus,
+                max_cpus_per_node=answers.node_cpus,
+                max_mem_per_node=answers.node_memory,
+                max_time=max_time,
+                default_time=default_time,
+                default_environment=env_name,
+                environments=(
+                    QueueEnvironmentAnswers(
+                        name=env_name,
+                        image=image or None,
+                        architecture="x86_64",
+                        gpus_per_node=1 if answers.node_gpus else None,
+                    ),
+                ),
+            ),
+        )
     return answers
 
 
 # ---------------------------------------------------------------------------
 # Flows
 # ---------------------------------------------------------------------------
-def _run_targets(wizard: Wizard) -> list[TargetAnswers]:
+def _run_targets(
+    wizard: Wizard,
+    *,
+    config_version: int = 1,
+    existing_resource_pools: tuple[str, ...] = (),
+) -> list[TargetAnswers]:
     targets: list[TargetAnswers] = []
     wanted = wizard.confirm(
         "Set up a target now?",
@@ -1762,7 +2774,14 @@ def _run_targets(wizard: Wizard) -> list[TargetAnswers]:
         "'computeMCP-gatewayctl --add-target'",
     )
     while wanted:
-        targets.append(collect_target(wizard, {t.name for t in targets}))
+        targets.append(
+            collect_target(
+                wizard,
+                {t.name for t in targets},
+                config_version=config_version,
+                existing_resource_pools=existing_resource_pools,
+            )
+        )
         wanted = wizard.confirm(
             "Add another target?", default=False, description="repeat the target questions"
         )
@@ -1774,8 +2793,20 @@ def run_bootstrap(
     *,
     force: bool = False,
     wizard: Wizard | None = None,
+    config_version: int | None = None,
+    client_access: Mapping[str, object] | None = None,
 ) -> int:
-    """Create a new gateway configuration interactively."""
+    """Create a new gateway configuration interactively.
+
+    ``config_version=2`` writes the canonical queue-local environment schema
+    with an operator-approved (or empty, grant-nothing) access tree.  Omitted
+    or ``1`` keeps the historical legacy output.
+    """
+    version = 1 if config_version is None else config_version
+    if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
+        raise WizardAbort(f"unsupported config version {version!r}")
+    if version != CONFIG_VERSION_V2 and client_access is not None:
+        raise WizardAbort("client_access requires config_version=2")
     wizard = wizard or Wizard()
     path = Path(config_path)
     token_path = path.parent / Path(default_token_path()).name
@@ -1813,20 +2844,34 @@ def run_bootstrap(
     client_label = "operator"
     client_targets = ("*",)
 
-    targets = _run_targets(wizard)
+    targets = _run_targets(wizard, config_version=version)
 
     token = new_token()
     include = [target_relative_path(t.name) for t in targets]
-    text = render_gateway_config(
-        listen=listen,
-        port=port,
-        allow_enrollment=allow_enrollment,
-        client_id=client_id,
-        client_targets=client_targets,
-        client_label=client_label,
-        token_file=str(token_path),
-        include=include,
-    )
+    if version == CONFIG_VERSION_V2:
+        text = render_gateway_config(
+            listen=listen,
+            port=port,
+            allow_enrollment=allow_enrollment,
+            client_id=client_id,
+            client_targets=(),
+            client_label=client_label,
+            token_file=str(token_path),
+            include=include,
+            config_version=2,
+            client_access=client_access if client_access is not None else {},
+        )
+    else:
+        text = render_gateway_config(
+            listen=listen,
+            port=port,
+            allow_enrollment=allow_enrollment,
+            client_id=client_id,
+            client_targets=client_targets,
+            client_label=client_label,
+            token_file=str(token_path),
+            include=include,
+        )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -1843,7 +2888,11 @@ def run_bootstrap(
         # authenticate from the config alone, without an exported env token.
         _atomic_write(operator_token_path, token + "\n", mode=0o600)
         for target in targets:
-            written_targets.append(write_target_file(path.parent, target))
+            written_targets.append(
+                write_target_file(
+                    path.parent, target, config_version=version
+                )
+            )
         _atomic_write(path, text, mode=0o600)
         load_config(path, token_file=None)
     except (ConfigError, OSError) as exc:
@@ -1882,7 +2931,12 @@ def run_bootstrap(
 
 
 def run_add_target(config_path: str | Path, *, wizard: Wizard | None = None) -> int:
-    """Add one target to an existing configuration as its own include file."""
+    """Add one target to an existing configuration as its own include file.
+
+    The existing entry file's schema version (legacy v1 or config v2) is
+    detected and the new include fragment is rendered in that schema; existing
+    clients and grants are never modified.
+    """
     wizard = wizard or Wizard()
     path = Path(config_path)
     if not path.exists():
@@ -1890,19 +2944,31 @@ def run_add_target(config_path: str | Path, *, wizard: Wizard | None = None) -> 
             f"{path} does not exist; run 'computeMCP-gateway --bootstrap' first"
         )
     config = load_config(path, token_file=None)
-    answers = collect_target(wizard, set(config.targets))
+    version = getattr(config, "config_version", 1)
+    answers = collect_target(
+        wizard,
+        set(config.targets),
+        config_version=version,
+        existing_resource_pools=tuple(getattr(config, "resource_pools", {})),
+    )
 
-    target_path = write_target_file(path.parent, answers)
     relative = target_relative_path(answers.name)
     before = path.read_text()
+    target_path: Path | None = None
     try:
+        target_path = write_target_file(
+            path.parent, answers, config_version=version
+        )
         append_include(path, relative)
         load_config(path, token_file=None)
-    except ConfigError as exc:
+    except (ConfigError, WizardAbort) as exc:
         # Leave the main config as it was and drop the orphaned target file.
         _atomic_write(path, before, mode=0o600)
-        with contextlib.suppress(OSError):
-            target_path.unlink()
+        if target_path is not None:
+            with contextlib.suppress(OSError):
+                target_path.unlink()
+        if isinstance(exc, WizardAbort):
+            raise
         raise WizardAbort(f"adding the target did not validate: {exc}") from exc
 
     wizard.section("Done")

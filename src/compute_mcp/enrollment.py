@@ -29,6 +29,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from .auth import hash_token, new_token
+from .config import (
+    MAX_POLICY_COUNT,
+    ConfigError,
+    _normalize_v2_access_parameter,
+    validate_target_name,
+)
 
 PENDING = "pending"
 APPROVED = "approved"
@@ -118,6 +124,165 @@ def _normalize_bool_map(name: str, raw: object) -> dict[str, bool] | None:
     return result
 
 
+def _v2_nonneg_int(value: object, where: str) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or value > MAX_POLICY_COUNT
+    ):
+        raise EnrollmentError(f"{where} must be a non-negative integer")
+    return value
+
+
+def _v2_bool(value: object, where: str) -> bool:
+    if type(value) is not bool:
+        raise EnrollmentError(f"{where} must be true or false")
+    return value
+
+
+def _normalize_v2_access(raw: object) -> dict[str, object]:
+    """Validate an operator-approved config v2 access tree.
+
+    Key spelling (underscore aliases, dotted aliases, wildcard rejection,
+    duplicate keys, unknown keys) is delegated to the config writer's
+    normalizer so enrollment and ``append_client`` agree exactly.  Value shapes
+    are validated here so a pending request can never store a grant tree that
+    cannot be rendered or reloaded.  Referential checks (target/queue/
+    environment existence) remain with the configuration loader on approve.
+    """
+    try:
+        normalized = _normalize_v2_access_parameter(raw)
+    except ConfigError as exc:
+        raise EnrollmentError(str(exc)) from exc
+    result: dict[str, object] = {}
+    for target_name in sorted(normalized):
+        table = normalized[target_name]
+        if not isinstance(table, dict):
+            raise EnrollmentError(
+                f"access[{target_name!r}] must be a table of target grants"
+            )
+        tdata: dict[str, object] = {}
+        if "max-jobs" in table:
+            tdata["max-jobs"] = _v2_nonneg_int(
+                table["max-jobs"], f"access[{target_name!r}].max-jobs"
+            )
+        if "shared-create" in table:
+            tdata["shared-create"] = _v2_bool(
+                table["shared-create"],
+                f"access[{target_name!r}].shared-create",
+            )
+        if "environment-limits" in table:
+            raw_limits = table["environment-limits"]
+            if not isinstance(raw_limits, Mapping):
+                raise EnrollmentError(
+                    f"access[{target_name!r}].environment-limits must be a table"
+                )
+            limits: dict[str, int] = {}
+            for env_name, limit in raw_limits.items():
+                if not isinstance(env_name, str):
+                    raise EnrollmentError(
+                        "environment-limit keys must be strings"
+                    )
+                try:
+                    validated = validate_target_name(env_name)
+                except ConfigError as exc:
+                    raise EnrollmentError(str(exc)) from exc
+                limits[validated] = _v2_nonneg_int(
+                    limit,
+                    f"access[{target_name!r}].environment-limits[{env_name!r}]",
+                )
+            tdata["environment-limits"] = limits
+        if "queues" in table:
+            raw_queues = table["queues"]
+            if not isinstance(raw_queues, Mapping):
+                raise EnrollmentError(
+                    f"access[{target_name!r}].queues must be a table"
+                )
+            queues: dict[str, object] = {}
+            for alias in sorted(raw_queues):
+                raw_qtable = raw_queues[alias]
+                if not isinstance(alias, str):
+                    raise EnrollmentError("access queue keys must be strings")
+                try:
+                    queue_name = validate_target_name(alias)
+                except ConfigError as exc:
+                    raise EnrollmentError(str(exc)) from exc
+                if not isinstance(raw_qtable, Mapping):
+                    raise EnrollmentError(
+                        f"access[{target_name!r}].queues[{alias!r}] must be a table"
+                    )
+                qdata: dict[str, object] = {}
+                if "environments" in raw_qtable:
+                    raw_envs = raw_qtable["environments"]
+                    if not isinstance(raw_envs, (list, tuple)) or isinstance(
+                        raw_envs, str
+                    ):
+                        raise EnrollmentError(
+                            f"access[{target_name!r}].queues[{alias!r}].environments "
+                            "must be an array of environment names"
+                        )
+                    envs: list[str] = []
+                    for item in raw_envs:
+                        if not isinstance(item, str):
+                            raise EnrollmentError(
+                                f"access[{target_name!r}].queues[{alias!r}].environments "
+                                "must contain only strings"
+                            )
+                        try:
+                            env_name = validate_target_name(item)
+                        except ConfigError as exc:
+                            raise EnrollmentError(str(exc)) from exc
+                        if env_name in envs:
+                            raise EnrollmentError(
+                                f"access[{target_name!r}].queues[{alias!r}].environments "
+                                f"contains duplicate {env_name!r}"
+                            )
+                        envs.append(env_name)
+                    qdata["environments"] = envs
+                if "max-jobs" in raw_qtable:
+                    qdata["max-jobs"] = _v2_nonneg_int(
+                        raw_qtable["max-jobs"],
+                        f"access[{target_name!r}].queues[{alias!r}].max-jobs",
+                    )
+                for flag in ("test", "associations", "shared-use"):
+                    if flag in raw_qtable:
+                        qdata[flag] = _v2_bool(
+                            raw_qtable[flag],
+                            f"access[{target_name!r}].queues[{alias!r}].{flag}",
+                        )
+                queues[queue_name] = qdata
+            tdata["queues"] = queues
+        result[target_name] = tdata
+    return result
+
+
+def _copy_access(access: Mapping[str, object]) -> dict[str, object]:
+    copied: dict[str, object] = {}
+    for target, table in access.items():
+        assert isinstance(table, Mapping)
+        tdata: dict[str, object] = {}
+        for key, value in table.items():
+            if key == "queues" and isinstance(value, Mapping):
+                queues: dict[str, object] = {}
+                for alias, qtable in value.items():
+                    assert isinstance(qtable, Mapping)
+                    qdata: dict[str, object] = {}
+                    for qkey, qvalue in qtable.items():
+                        if isinstance(qvalue, list):
+                            qdata[qkey] = list(qvalue)
+                        else:
+                            qdata[qkey] = qvalue
+                    queues[alias] = qdata
+                tdata[key] = queues
+            elif key == "environment-limits" and isinstance(value, Mapping):
+                tdata[key] = dict(value)
+            else:
+                tdata[key] = value
+        copied[target] = tdata
+    return copied
+
+
 def normalize_enrollment_grants(
     *,
     allowed_queues: object = None,
@@ -126,15 +291,43 @@ def normalize_enrollment_grants(
     slurm_tests: object = None,
     shared_create: object = None,
     resource_limits: object = None,
+    access: object = None,
 ) -> dict[str, object]:
-    """Validate operator-approved Slurm grants before anything is persisted.
+    """Validate operator-approved grants before anything is persisted.
 
-    Returns a dict keyed by the ``[clients.<id>]`` schema names; a key whose
-    input was ``None`` maps to ``None`` so callers can distinguish "leave the
-    stored grant unchanged" from "explicitly empty".  All validation happens
-    before any value is returned or applied, so a rejected approval cannot
+    Legacy callers receive the historical six-key dict keyed by the
+    ``[clients.<id>]`` grant names; a key whose input was ``None`` maps to
+    ``None`` so callers can distinguish "leave unchanged" from "explicitly
+    empty".  A config v2 approval passes ``access`` (the version 2 access
+    tree), which cannot be mixed with legacy grant fields; the result carries
+    only the normalized ``access`` tree and optional pool ``resource_limits``
+    for ``append_client(..., access=..., config_version=2)``.  All validation
+    happens before any value is returned, so a rejected approval cannot
     partially mutate a pending request or a client block.
     """
+    if access is not None:
+        legacy = {
+            name: value
+            for name, value in (
+                ("allowed_queues", allowed_queues),
+                ("queue_limits", queue_limits),
+                ("slurm_discovery", slurm_discovery),
+                ("slurm_tests", slurm_tests),
+                ("shared_create", shared_create),
+            )
+            if value is not None
+        }
+        if legacy:
+            raise EnrollmentError(
+                "cannot mix config v2 access with legacy Slurm grant field(s) "
+                + ", ".join(sorted(legacy))
+            )
+        return {
+            "access": _normalize_v2_access(access),
+            "resource_limits": _normalize_nested_int_map(
+                "resource_limits", resource_limits
+            ),
+        }
     return {
         "allowed_queues": _normalize_list_map("allowed_queues", allowed_queues),
         "queue_limits": _normalize_nested_int_map("queue_limits", queue_limits),
@@ -172,6 +365,10 @@ class PendingEnrollment:
     slurm_tests: dict[str, list[str]] = field(default_factory=dict)
     shared_create: dict[str, bool] = field(default_factory=dict)
     resource_limits: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Operator-approved config v2 access tree (target -> grants).  ``None``
+    # means no v2 tree was approved (legacy clients); an explicitly approved
+    # empty tree is ``{}`` and still grants nothing.
+    access: dict[str, object] | None = None
     # Plaintext token is populated on approval and cleared after first delivery.
     token: str | None = field(default=None, repr=False)
 
@@ -181,11 +378,23 @@ class PendingEnrollment:
     def client_grant_kwargs(self) -> dict[str, object]:
         """Fresh keyword arguments for ``config.append_client``.
 
-        Only the approved Slurm grant fields are returned (``job_limits`` is
-        passed separately by the existing approval flow).  Empty maps render no
-        client keys, so an approval without grants cannot switch a legacy
-        configuration into policy mode or widen another client.
+        Config v2 approvals return only ``access`` plus pool
+        ``resource_limits`` so a caller passes ``targets=()`` and
+        ``config_version=2`` (legacy grant keys are rejected by the v2
+        writer).  Legacy approvals return the historical legacy grant fields
+        (``job_limits`` is passed separately by the existing approval flow).
+        Empty maps render no client keys, so an approval without grants cannot
+        switch a legacy configuration into policy mode or widen another client.
+        Returned structures are copies, never live handles into pending state.
         """
+        if self.access is not None:
+            return {
+                "access": _copy_access(self.access),
+                "resource_limits": {
+                    pool: dict(limits)
+                    for pool, limits in self.resource_limits.items()
+                },
+            }
         return {
             "allowed_queues": {
                 target: list(values)
@@ -296,6 +505,7 @@ class EnrollmentManager:
         slurm_tests: object = None,
         shared_create: object = None,
         resource_limits: object = None,
+        access: object = None,
     ) -> tuple[PendingEnrollment, str]:
         """Mark a pending request approved and mint its token.
 
@@ -310,6 +520,41 @@ class EnrollmentManager:
         invalid or denied approval leaves the pending request untouched.
         """
         request = self.get_by_id(request_id)
+        legacy_fields = {
+            name: value
+            for name, value in (
+                ("job_limits", job_limits),
+                ("allowed_queues", allowed_queues),
+                ("queue_limits", queue_limits),
+                ("slurm_discovery", slurm_discovery),
+                ("slurm_tests", slurm_tests),
+                ("shared_create", shared_create),
+            )
+            if value is not None
+        }
+        if access is not None and legacy_fields:
+            raise EnrollmentError(
+                "cannot mix config v2 access with legacy grant field(s) "
+                + ", ".join(sorted(legacy_fields))
+            )
+        existing_legacy = bool(
+            request.job_limits
+            or request.allowed_queues
+            or request.queue_limits
+            or request.slurm_discovery
+            or request.slurm_tests
+            or request.shared_create
+        )
+        if access is not None and existing_legacy:
+            raise EnrollmentError(
+                "pending request already carries legacy grants; cannot mix "
+                "config v2 access"
+            )
+        if access is None and request.access is not None and legacy_fields:
+            raise EnrollmentError(
+                "pending request already carries config v2 access; cannot mix "
+                "legacy grants"
+            )
         normalized_job_limits: dict[str, int] | None = None
         if job_limits is not None:
             normalized_job_limits = {}
@@ -333,6 +578,7 @@ class EnrollmentManager:
             slurm_tests=slurm_tests,
             shared_create=shared_create,
             resource_limits=resource_limits,
+            access=access,
         )
         if request.status == PENDING:
             status = APPROVED

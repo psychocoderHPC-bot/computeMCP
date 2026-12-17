@@ -260,3 +260,276 @@ def test_c02_approve_without_grants_keeps_legacy_empty_grant_shape():
         value == {}
         for value in pending.client_grant_kwargs().values()
     )
+
+
+# -- config v2 access-tree approval (QE22 / QE23) -----------------------------
+
+def _v2_access():
+    return {
+        "rosi": {
+            "max-jobs": 2,
+            "shared-create": True,
+            "environment-limits": {"development": 1},
+            "queues": {
+                "gpu-v100": {
+                    "environments": ["development", "benchmark"],
+                    "max-jobs": 2,
+                    "test": False,
+                    "associations": False,
+                    "shared-use": True,
+                },
+                "cpu-new": {},
+            },
+        }
+    }
+
+
+def test_qe23_approve_v2_access_tree_sets_grants_without_legacy_fields():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("rosi",), "New CI", "10.0.0.1")
+    assert pending.access is None
+    assert pending.client_grant_kwargs() == {
+        "allowed_queues": {},
+        "queue_limits": {},
+        "slurm_discovery": {},
+        "slurm_tests": {},
+        "shared_create": {},
+        "resource_limits": {},
+    }
+    mgr.approve(
+        pending.request_id,
+        access=_v2_access(),
+        resource_limits={"rosi-site": {"max-active-jobs": 1}},
+    )
+    assert pending.status == APPROVED
+    assert pending.token
+    assert pending.job_limits == {}
+    assert pending.allowed_queues == {}
+    assert pending.queue_limits == {}
+    assert pending.slurm_discovery == {}
+    assert pending.slurm_tests == {}
+    assert pending.shared_create == {}
+    assert pending.resource_limits == {"rosi-site": {"max-active-jobs": 1}}
+    assert pending.access == {
+        "rosi": {
+            "max-jobs": 2,
+            "shared-create": True,
+            "environment-limits": {"development": 1},
+            "queues": {
+                "cpu-new": {},
+                "gpu-v100": {
+                    "environments": ["development", "benchmark"],
+                    "max-jobs": 2,
+                    "test": False,
+                    "associations": False,
+                    "shared-use": True,
+                },
+            },
+        }
+    }
+    kwargs = pending.client_grant_kwargs()
+    assert set(kwargs) == {"access", "resource_limits"}
+    assert kwargs["access"] == pending.access
+    assert kwargs["resource_limits"] == {"rosi-site": {"max-active-jobs": 1}}
+    # Copies are detached from pending state.
+    kwargs["access"]["rosi"]["queues"]["gpu-v100"]["environments"].append("other")
+    kwargs["access"]["rosi"]["queues"]["hidden"] = {}
+    kwargs["resource_limits"]["rosi-site"]["max-active-jobs"] = 9
+    assert pending.access["rosi"]["queues"]["gpu-v100"]["environments"] == [
+        "development",
+        "benchmark",
+    ]
+    assert "hidden" not in pending.access["rosi"]["queues"]
+    assert pending.resource_limits["rosi-site"]["max-active-jobs"] == 1
+
+
+def test_qe22_approve_v2_access_empty_tree_grants_nothing():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", (), None, None)
+    mgr.approve(pending.request_id, access={})
+    assert pending.status == APPROVED
+    assert pending.access == {}
+    assert pending.client_grant_kwargs() == {
+        "access": {},
+        "resource_limits": {},
+    }
+
+
+def test_qe23_approve_v2_access_normalizes_underscore_and_dotted_aliases():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("site.dev",), None, None)
+    mgr.approve(
+        pending.request_id,
+        access={
+            "site.dev": {
+                "max_jobs": 1,
+                "shared_create": False,
+                "environment_limits": {"env.one": 2},
+                "queues": {
+                    "q.one": {
+                        "environments": ["env.one", "env-two"],
+                        "max_jobs": 1,
+                        "test": True,
+                        "associations": True,
+                        "shared_use": True,
+                    }
+                },
+            }
+        },
+    )
+    assert pending.access == {
+        "site.dev": {
+            "max-jobs": 1,
+            "shared-create": False,
+            "environment-limits": {"env.one": 2},
+            "queues": {
+                "q.one": {
+                    "environments": ["env.one", "env-two"],
+                    "max-jobs": 1,
+                    "test": True,
+                    "associations": True,
+                    "shared-use": True,
+                }
+            },
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_access",
+    [
+        ["rosi"],
+        {"*": {}},
+        {"rosi": []},
+        {"rosi": {"max-jobs": -1}},
+        {"rosi": {"max-jobs": True}},
+        {"rosi": {"max-jobs": "2"}},
+        {"rosi": {"shared-create": "yes"}},
+        {"rosi": {"shared-create": 1}},
+        {"rosi": {"max_jobs": 1, "max-jobs": 2}},
+        {"rosi": {"unknown": True}},
+        {"rosi": {"environment-limits": {"development": -1}}},
+        {"rosi": {"environment-limits": {"development": True}}},
+        {"rosi": {"environment-limits": {"*": 1}}},
+        {"rosi": {"queues": []}},
+        {"rosi": {"queues": {"*": {}}}},
+        {"rosi": {"queues": {"gpu-v100": []}}},
+        {"rosi": {"queues": {"gpu-v100": {"environments": "development"}}}},
+        {"rosi": {"queues": {"gpu-v100": {"environments": [1]}}}},
+        {"rosi": {"queues": {"gpu-v100": {"environments": ["dev", "dev"]}}}},
+        {"rosi": {"queues": {"gpu-v100": {"environments": ["*"]}}}},
+        {"rosi": {"queues": {"gpu-v100": {"max-jobs": -1}}}},
+        {"rosi": {"queues": {"gpu-v100": {"max-jobs": True}}}},
+        {"rosi": {"queues": {"gpu-v100": {"max-jobs": None}}}},
+        {"rosi": {"queues": {"gpu-v100": {"test": "yes"}}}},
+        {"rosi": {"queues": {"gpu-v100": {"associations": 1}}}},
+        {"rosi": {"queues": {"gpu-v100": {"shared-use": "true"}}}},
+        {"rosi": {"queues": {"gpu-v100": {"shared_use": True, "shared-use": False}}}},
+        {"rosi": {"queues": {"gpu-v100": {"environment": ["development"]}}}},
+    ],
+)
+def test_qe23_approve_v2_access_invalid_shape_fails_atomically(bad_access):
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("rosi",), None, None)
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access=bad_access)
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.access is None
+    assert pending.job_limits == {}
+    assert all(
+        getattr(pending, name) == {}
+        for name in (
+            "allowed_queues",
+            "queue_limits",
+            "slurm_discovery",
+            "slurm_tests",
+            "shared_create",
+            "resource_limits",
+        )
+    )
+    # A subsequent valid approval still works.
+    mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
+    assert pending.status == APPROVED
+
+
+@pytest.mark.parametrize(
+    "legacy_kwargs",
+    [
+        {"job_limits": {"rosi": 1}},
+        {"allowed_queues": {"rosi": ["short"]}},
+        {"queue_limits": {"rosi": {"short": 1}}},
+        {"slurm_discovery": {"rosi": ["gpu-debug"]}},
+        {"slurm_tests": {"rosi": ["gpu-long"]}},
+        {"shared_create": {"rosi": True}},
+        {"job_limits": {}, "allowed_queues": {}},
+    ],
+)
+def test_qe23_approve_v2_access_rejects_mixing_legacy_fields(legacy_kwargs):
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("newci", ("rosi",), None, None)
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access={"rosi": {}}, **legacy_kwargs)
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.access is None
+    assert pending.job_limits == {}
+    assert pending.allowed_queues == {}
+
+
+def test_qe23_approve_v2_access_does_not_mix_with_existing_legacy_pending():
+    # Legacy approval first, then a v2 access approval on the same request.
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("legacy", ("rosi",), None, None)
+    mgr.approve(pending.request_id, allowed_queues={"rosi": ["short"]})
+    assert pending.status == APPROVED
+    token = pending.token
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access={"rosi": {}})
+    assert pending.status == APPROVED
+    assert pending.token == token
+    assert pending.access is None
+    assert pending.allowed_queues == {"rosi": ["short"]}
+
+    # v2 access first, then a legacy grant update on the same request.
+    other, _ = mgr.create("v2ci", ("rosi",), None, None)
+    mgr.approve(other.request_id, access={"rosi": {"max-jobs": 1}})
+    other_token = other.token
+    with pytest.raises(EnrollmentError):
+        mgr.approve(other.request_id, allowed_queues={"rosi": ["short"]})
+    with pytest.raises(EnrollmentError):
+        mgr.approve(other.request_id, job_limits={"rosi": 2})
+    assert other.status == APPROVED
+    assert other.token == other_token
+    assert other.access == {"rosi": {"max-jobs": 1}}
+    assert other.allowed_queues == {}
+    # resource_limits alone is shared by both schemas and stays allowed.
+    mgr.approve(
+        other.request_id, resource_limits={"rosi-site": {"max-active-jobs": 1}}
+    )
+    assert other.access == {"rosi": {"max-jobs": 1}}
+    assert other.resource_limits == {"rosi-site": {"max-active-jobs": 1}}
+
+
+def test_qe22_v2_pending_creates_no_authority_and_terminal_states_preserved():
+    mgr = EnrollmentManager()
+    pending, secret = mgr.create("newci", ("rosi",), None, None)
+    assert pending.access is None
+    assert mgr.consume(pending) is None
+    mgr.deny(pending.request_id)
+    assert pending.status == DENIED
+    assert pending.token is None
+    with pytest.raises(EnrollmentError):
+        mgr.approve(pending.request_id, access={"rosi": {"max-jobs": 1}})
+    assert pending.access is None
+
+    approved, _ = mgr.create("ci2", ("rosi",), None, None)
+    mgr.approve(approved.request_id, access={"rosi": {"max-jobs": 1}})
+    assert mgr.consume(approved) is not None
+    assert mgr.consume(approved) is None
+    other, _ = mgr.create("ci3", ("rosi",), None, None)
+    mgr.approve(other.request_id, access={"rosi": {"max-jobs": 1}})
+    assert other.token
+    mgr.deny(other.request_id)
+    assert other.status == DENIED and other.token is None
+    assert mgr.consume(other) is None
