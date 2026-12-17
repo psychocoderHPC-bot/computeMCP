@@ -11,6 +11,11 @@ semantic versioning.
 - `cpus` and `memory` in `[targets.X.container]` and in environments limit a
   Docker container, with `0` for no limit. Until now it always got one core and
   20 GiB. A changed value reaches an existing container at its next start.
+- `docker-args` in `[targets.X.container]` and in environments adds
+  `docker create` flags, such as `--memory-swap=2g` for a container without
+  swap. Flags that computeMCP sets itself or that reach the host are refused,
+  each with its reason. A stopped container whose flags changed is recreated at
+  its next start; only its home directory is kept.
 
 ### Changed and compatibility breaks
 

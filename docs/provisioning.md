@@ -436,6 +436,7 @@ array.
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, empty when not set or on a Slurm target. |
+| `COMPUTEMCP_CONTAINER_DOCKER_ARGS` | `container.docker-args`, one flag per line; empty when not set or on a Slurm target. The helper records them in the container label `org.computemcp.docker-args` and recreates a stopped container whose label differs. |
 
 ### 3.4 Bundle-only (only with `[bundle]`)
 

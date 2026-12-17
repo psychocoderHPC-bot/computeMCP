@@ -168,6 +168,19 @@ CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
 CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
 [[ "$CONTAINER_CPUS" =~ ^[0-9]*$ ]] || { echo "Invalid CPU limit: $CONTAINER_CPUS" >&2; exit 2; }
 [[ "$CONTAINER_MEMORY_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory limit: $CONTAINER_MEMORY_MIB" >&2; exit 2; }
+# Further ``docker create`` flags, one per line, checked by the gateway at load.
+CONTAINER_DOCKER_ARGS="${COMPUTEMCP_CONTAINER_DOCKER_ARGS:-}"
+DOCKER_EXTRA_ARGS=()
+if [ -n "$CONTAINER_DOCKER_ARGS" ]; then
+    mapfile -t DOCKER_EXTRA_ARGS <<< "$CONTAINER_DOCKER_ARGS"
+fi
+# The label records them tab-separated: a label value with line breaks is awkward.
+CONTAINER_DOCKER_ARGS_LABEL="${CONTAINER_DOCKER_ARGS//$'\n'/$'\t'}"
+# The swap limit among them, which ``docker update`` has to keep.
+CONTAINER_MEMORY_SWAP=""
+for ARG in "${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"}"; do
+    case "$ARG" in --memory-swap=*) CONTAINER_MEMORY_SWAP="${ARG#--memory-swap=}" ;; esac
+done
 
 if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && [ "$SYSTEM" != .. ]; }; then
     echo "Invalid system name: $SYSTEM" >&2
@@ -1241,6 +1254,7 @@ docker_create_container() {
     printf 'Container home will use %s (uid:gid %s:%s)\n' "$HOST_HOME" "$AGENT_UID" "$AGENT_GID" >&2
     ARGS=(--name "$NAME" --restart "$DOCKER_RESTART"
         --label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM"
+        --label "org.computemcp.docker-args=$CONTAINER_DOCKER_ARGS_LABEL"
         --publish "127.0.0.1::$CONTAINER_PORT"
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
@@ -1286,6 +1300,8 @@ docker_create_container() {
             [ "$GID" = 0 ] || ARGS+=(--group-add "$GID")
         done
     fi
+    # Last, so that the user's --memory-swap replaces Docker's default.
+    ARGS+=("${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"}")
     "${DOCKER_CMD[@]}" create "${ARGS[@]}" "$DOCKER_IMAGE" >&2
     docker_install_entrypoint
 }
@@ -1302,7 +1318,8 @@ docker_endpoint() {
 
 # Bring an existing container to the configured limits.  ``docker update`` ignores
 # 0, so "no limit" becomes the size of the host, and it refuses a memory limit
-# above the old swap limit, so both are set (twice the memory, as at creation).
+# above the old swap limit, so both are set: the configured --memory-swap, or
+# twice the memory, which is Docker's default at creation.
 docker_update_limits() {
     local CPUS="$CONTAINER_CPUS" MEMORY="$CONTAINER_MEMORY_MIB"
     local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
@@ -1317,7 +1334,7 @@ docker_update_limits() {
     if [ -n "$MEMORY" ] && ! { [ "$MEMORY" = 0 ] && [ "$HAVE_MEMORY" = 0 ]; }; then
         [ "$MEMORY" != 0 ] || MEMORY="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)"
         [ "$HAVE_MEMORY" = "$((MEMORY * 1048576))" ] ||
-            ARGS+=(--memory "${MEMORY}m" --memory-swap "$((MEMORY * 2))m")
+            ARGS+=(--memory "${MEMORY}m" --memory-swap "${CONTAINER_MEMORY_SWAP:-$((MEMORY * 2))m}")
     fi
     [ "${#ARGS[@]}" -gt 0 ] || return 0
     # A refused limit must not keep the container from starting.
@@ -1325,12 +1342,41 @@ docker_update_limits() {
         echo "Could not change the limits of $NAME; it keeps its old ones." >&2
 }
 
+# The docker-args a container was created with; empty for one created before.
+docker_created_args() {
+    local ARGS
+    ARGS="$("${DOCKER_CMD[@]}" container inspect --format '{{index .Config.Labels "org.computemcp.docker-args"}}' "$NAME")"
+    [ "$ARGS" = "<no value>" ] || printf '%s' "$ARGS"
+}
+
+docker_args_changed() { [ "$(docker_created_args)" != "$CONTAINER_DOCKER_ARGS_LABEL" ]; }
+
+docker_running() {
+    [ "$("${DOCKER_CMD[@]}" container inspect --format '{{.State.Running}}' "$NAME")" = true ]
+}
+
+# Docker cannot change these flags on a container, so a running one keeps its own.
+docker_note_changed_args() {
+    if docker_running && docker_args_changed; then
+        echo "The docker-args of $NAME changed; they take effect when it is restarted." >&2
+    fi
+}
+
 docker_ensure_started() {
     local EXISTED=false
     if docker_exists; then
         docker_check_owner
-        docker_update_limits
-        EXISTED=true
+        if ! docker_args_changed; then
+            docker_update_limits
+            EXISTED=true
+        elif docker_running; then
+            docker_note_changed_args
+            EXISTED=true
+        else
+            echo "The docker-args of $NAME changed; recreating it. Only its home directory is kept." >&2
+            "${DOCKER_CMD[@]}" rm "$NAME" >&2
+            docker_create_container
+        fi
     else
         docker_create_container
     fi
@@ -1411,7 +1457,7 @@ case "$RUNTIME" in
                 echo "Created $NAME. Run start to launch it." >&2
                 ;;
             configure)
-                if docker_exists; then docker_check_owner; fi
+                if docker_exists; then docker_check_owner; docker_note_changed_args; fi
                 install_authorized_key
                 echo "Configured SSH public key in $HOST_HOME." >&2
                 ;;

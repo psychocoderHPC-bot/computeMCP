@@ -224,12 +224,15 @@ def _container_env_fields(target: TargetConfig) -> dict[str, str]:
         # Limits of a Docker container.  In a Slurm job the allocation decides.
         "COMPUTEMCP_CONTAINER_CPUS": "",
         "COMPUTEMCP_CONTAINER_MEMORY_MIB": "",
+        # Further ``docker create`` flags, one per line (checked at load).
+        "COMPUTEMCP_CONTAINER_DOCKER_ARGS": "",
     }
     if container is not None and target.slurm is None:
         if container.cpus is not None:
             fields["COMPUTEMCP_CONTAINER_CPUS"] = str(container.cpus)
         if container.memory_mib is not None:
             fields["COMPUTEMCP_CONTAINER_MEMORY_MIB"] = str(container.memory_mib)
+        fields["COMPUTEMCP_CONTAINER_DOCKER_ARGS"] = "\n".join(container.docker_args)
     if target.container is not None or target.bundle is not None:
         # The container sshd allows only its own login account (default
         # ``ubuntu``); the helper creates it and AllowUsers it.  The gateway
@@ -3265,6 +3268,7 @@ class Gateway:
                 {
                     "cpus": target.container.cpus,
                     "memory_mib": target.container.memory_mib,
+                    "docker_args": list(target.container.docker_args),
                 }
                 if target.container is not None
                 else None

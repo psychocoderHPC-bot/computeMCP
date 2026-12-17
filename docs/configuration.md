@@ -596,9 +596,27 @@ or compute node. `runtime` is the only required key.
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). `"compute-node"` is an accepted alias normalized to `"compute"`. | `"login"` / `"compute"` (alias `"compute-node"`) | `"login"` |
 | `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → one core |
 | `memory` | optional | string | Memory a Docker container may use, in the units of `node.memory`. `"0"` means no limit. Same scope as `cpus`. | e.g. `"64G"`, `"0"` | not set → 20 GiB |
+| `docker-args` | optional | array of strings | Further `docker create` flags, one per entry, written `--flag=value` or `--flag` for a switch. Same scope as `cpus`; a Slurm target refuses it. See below for the flags that pass. | e.g. `["--memory-swap=2g", "--shm-size=1g"]` | `[]` |
 
 A changed `cpus` or `memory` reaches an existing container at its next start.
 Removing the key keeps the container's current limit.
+
+`docker-args` passes flags that change resources or the container's own
+namespaces: `--memory-swap`, `--memory-reservation`, `--memory-swappiness`,
+`--shm-size`, `--ulimit`, `--pids-limit`, `--cpu-shares`, `--cpu-period`,
+`--cpu-quota`, `--cpuset-cpus`, `--cpuset-mems`, `--blkio-weight`, `--env`,
+`--tmpfs`, `--sysctl`, `--hostname`, `--add-host`, `--dns`, `--dns-search`,
+`--stop-timeout` and `--init`. Any other flag is a load error that names the
+flag and the reason: computeMCP sets it itself (`--memory`, `--cpus`, `--gpus`,
+`--name`, `--publish`, ...), or it gives the container access to the host
+(`--privileged`, `--volume`, `--mount`, `--cap-add`, `--network`, `--pid`, ...),
+or it is not on the list. `--memory-swap` is memory plus swap, as in Docker:
+it needs `memory` with a limit and must not be below it, so
+`memory = "2G"` with `--memory-swap=2g` gives a container without swap.
+
+Docker cannot change these flags on a container. A container whose flags
+changed is recreated at its next start, from the same image; only its home
+directory is kept. A running container keeps its flags until it is stopped.
 
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
@@ -628,7 +646,7 @@ not be taken by another target or environment.
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `docker-args` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | a directory of its own under `storage-root` |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
