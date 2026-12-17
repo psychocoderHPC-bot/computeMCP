@@ -17,6 +17,43 @@ and starts the container directly on the route node.
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy; dials the relay registered for a `job_id` |
+| `computemcp-slurm-ops.py` | Fixed typed operations helper (protocol 1): `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL` over bounded JSON stdin/stdout |
+| `bundle-manifest.json` | Declared bundle revision, helper protocol/capabilities, renderer revision and packaged file list |
+
+## Fixed typed operations helper (protocol 1)
+
+`computemcp-slurm-ops.py` is the managed-path helper.  The legacy shell helper
+above remains unchanged for existing configurations.  The typed helper reads
+one bounded JSON object from stdin and writes one JSON result with
+`status`, `code`, `records`, `observed_at`, `parser_version` and `remote_cost`.
+Requests carry `"protocol_version": 1`; a different or missing version, a
+non-JSON frame or an unknown operation returns `"unsupported"` without running
+any scheduler command.  `--version`, `--capabilities` and `--help` expose the
+fixed interface; there is no generic `EXEC` operation.
+
+* Requests use only typed fields.  `INSPECT` uses fixed `sinfo`, `squeue`,
+  `sacct` and `sacctmgr` templates; `TEST_ONLY` accepts a gateway-rendered
+  `sbatch_argv` plus base64 `sbatch_script` and verifies option uniqueness,
+  constraints, mandatory `--test-only`, forbidden directives (`--wrap`,
+  `--export`, `--get-user-env`, arrays, dependencies, reservations, license and
+  plugin flags, `#SBATCH` lines in the script) and the renderer revision before
+  invoking fixed `sbatch` with the script on stdin.  A failed test never falls
+  back to a submission.  `SUBMIT` additionally requires the additive
+  `sbatch_argv`/`sbatch_script` fields, `--parsable` and a matching
+  `--comment=<correlation_token>`.  `OBSERVE` uses fixed `squeue` with a
+  `sacct` fallback; `CANCEL` runs fixed `scancel <scheduler_id>` only.
+* Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
+  `LC_ALL=C`) and no shell.  The default search directories are
+  `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory
+  `COMPUTEMCP_SLURM_TOOLS_DIR` to replace them.  Inherited `SLURM_*`,
+  `SBATCH_*`, loader and shell startup variables are stripped.
+* Combined stdout and stderr are capped before buffering, every invocation has
+  a wall-clock timeout and the whole child process group is terminated on
+  timeout, truncation or cancellation.  Malformed, control-character,
+  oversized or truncated scheduler output fails closed (`parser_error`,
+  `truncated`) without returning partial records.
+* `bundle-manifest.json` pins the renderer revision
+  (`computemcp-slurm-renderer-v1`) and parser version consumed by the gateway.
 
 The gateway ships this bundle as package data and can deploy it for you: a
 `[targets.X.bundle]` block in the gateway config makes the gateway upload the
@@ -29,7 +66,7 @@ Set `auto-deploy = false` to pin the copy already on the login node.
 `deploy-dir` is optional and defaults to `<container.storage-root>/bundle`.  It
 must be on storage visible to the login node and to the compute nodes: the batch
 step runs `computemcp-job.sh` and `computemcp-container.sh` there, so a per-node
-`/tmp` breaks multi-node and most batch setups.  Place the five code files side
+`/tmp` breaks multi-node and most batch setups.  Place the bundle files side
 by side only when you manage deployment by hand (the manual
 `provision_command`/`close_command` path).  No site name, account, partition,
 image, or path is hardcoded either way.

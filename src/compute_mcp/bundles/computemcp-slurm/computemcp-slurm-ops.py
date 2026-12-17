@@ -1,0 +1,2374 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Fixed-operation Slurm helper for computeMCP managed targets.
+
+This helper is shipped as package data in the provisioning bundle and runs on
+the Slurm login node.  It speaks a single bounded JSON request/response protocol
+over stdin/stdout (direct transport) or over a typed multiplexer stream:
+
+    request:  one JSON object, UTF-8, protocol_version = 1
+    response: one JSON object, UTF-8, RemoteResult fields:
+              status, code, records, observed_at, parser_version, remote_cost
+
+There is no generic EXEC operation and no shell command construction.  Every
+request carries typed fields only; the helper validates each field, builds a
+fixed argv list for a fixed scheduler executable, runs it with a clean
+environment, bounds combined stdout+stderr, enforces a wall-clock timeout and
+kills the whole process group on timeout/truncation/cancellation.
+
+Supported operations:
+
+* ``INSPECT``    - fixed projections over sinfo/squeue/sacct/sacctmgr
+* ``TEST_ONLY``  - validated ``sbatch --test-only`` with the trusted script on
+                   stdin; never submits, reserves or provisions anything
+* ``SUBMIT``     - validated ``sbatch --parsable`` for the managed lifecycle
+* ``OBSERVE``    - own job state via fixed squeue (sacct fallback when absent)
+* ``CANCEL``     - fixed ``scancel <scheduler_id>`` only
+
+``--version`` prints the helper protocol version, ``--capabilities`` prints a
+JSON capability document and ``--help`` documents the fixed interface.
+
+Standard library only and compatible with Python 3.8; this runs with whatever
+``python3`` the login node provides.
+"""
+
+import argparse
+import base64
+import binascii
+import datetime
+import fractions
+import json
+import math
+import os
+import pwd
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+MIN_PYTHON = (3, 8)
+PROTOCOL_VERSION = 1
+HELPER_NAME = "computemcp-slurm-ops"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v1"
+RENDERER_REVISION = "computemcp-slurm-renderer-v1"
+
+OPERATIONS = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+INSPECT_KINDS = (
+    "partitions",
+    "jobs",
+    "accounting",
+    "diagnose",
+    "discover_partitions",
+    "own_associations",
+)
+INSPECT_COSTS = {
+    "partitions": 1,
+    "jobs": 1,
+    "accounting": 1,
+    "diagnose": 1,
+    "discover_partitions": 2,
+    "own_associations": 1,
+}
+
+# Request/response bounds.  The gateway applies the same limits before sending;
+# the helper repeats them so a direct caller cannot bypass them.
+MAX_REQUEST_BYTES = 65536
+MAX_SCRIPT_BYTES = 65536
+MAX_TIMEOUT_SECONDS = 120
+DEFAULT_TIMEOUT_SECONDS = 10
+MAX_OUTPUT_BYTES_LIMIT = 1048576
+DEFAULT_MAX_OUTPUT_BYTES = 262144
+KILL_GRACE_SECONDS = 2.0
+READ_CHUNK = 4096
+
+# Fixed login-node search directories.  A site can point the helper at another
+# trusted directory with COMPUTEMCP_SLURM_TOOLS_DIR (absolute path, single
+# directory, no PATH list); when set it replaces the fixed system directories
+# so tests and isolated sites never fall through to unrelated binaries.
+TOOLS_DIR_ENV = "COMPUTEMCP_SLURM_TOOLS_DIR"
+SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+
+# Fixed projections.  Delimiters are ASCII '|'; parsers are versioned through
+# parser_version and every malformed row fails closed.
+UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
+SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%R|%N|%S"
+SACCT_FORMAT = "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End"
+SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
+
+SINFO_PARSER = "sinfo-delimited-v1"
+SQUEUE_PARSER = "squeue-delimited-v1"
+SACCT_PARSER = "sacct-delimited-v1"
+SACCTMGR_PARSER = "sacctmgr-delimited-v1"
+SBATCH_PARSER = "sbatch-delimited-v1"
+
+# Option names accepted in rendered sbatch argv.  Names outside this set are
+# rejected; the explicit forbidden set exists to give a stable code for the
+# dangerous spellings the guide calls out.
+ALLOCATION_SBATCH_OPTIONS = frozenset(
+    {
+        "account",
+        "partition",
+        "qos",
+        "time",
+        "nodes",
+        "ntasks",
+        "ntasks-per-node",
+        "cpus-per-task",
+        "cpus-per-gpu",
+        "gres",
+        "gpus",
+        "gpus-per-node",
+        "gpus-per-task",
+        "mem",
+        "mem-per-cpu",
+        "mem-per-gpu",
+        "exclusive",
+        "constraint",
+        "threads-per-core",
+        "ntasks-per-core",
+        "cpu-bind",
+        "mincpus",
+        "temporary-disk",
+        "tmp",
+    }
+)
+TEST_ONLY_SBATCH_OPTIONS = ALLOCATION_SBATCH_OPTIONS | frozenset({"test-only"})
+SUBMIT_SBATCH_OPTIONS = ALLOCATION_SBATCH_OPTIONS | frozenset(
+    {"parsable", "comment", "job-name", "output", "error"}
+)
+FLAG_SBATCH_OPTIONS = frozenset({"exclusive", "test-only", "parsable"})
+FORBIDDEN_SBATCH_OPTIONS = frozenset(
+    {
+        "wrap",
+        "export",
+        "get-user-env",
+        "array",
+        "dependency",
+        "dependencies",
+        "dependency-after",
+        "kill-on-invalid-dep",
+        "reservation",
+        "license",
+        "licenses",
+        "het-group",
+        "spank",
+        "plugin",
+        "plugins",
+        "requeue",
+        "no-requeue",
+        "mail-type",
+        "mail-user",
+    }
+)
+IDENTIFIER_SBATCH_OPTIONS = frozenset({"account", "partition", "qos"})
+GPU_SBATCH_OPTIONS = frozenset({"gres", "gpus", "gpus-per-node", "gpus-per-task"})
+CPU_SBATCH_OPTIONS = frozenset({"cpus-per-task", "cpus-per-gpu"})
+MEMORY_SBATCH_OPTIONS = frozenset({"mem", "mem-per-cpu", "mem-per-gpu"})
+
+_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_CORRELATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
+_SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+
+
+class RequestRejected(Exception):
+    """The request was structurally invalid or violated the safety rules."""
+
+    def __init__(self, code, message=""):
+        Exception.__init__(self, message or code)
+        self.code = code
+
+
+class Unsupported(Exception):
+    """The request is valid protocol, but this helper does not support it."""
+
+    def __init__(self, code, message=""):
+        Exception.__init__(self, message or code)
+        self.code = code
+
+
+class FrameError(Exception):
+    """Input is not a protocol v1 JSON frame at all (old/unknown frame)."""
+
+
+class DuplicateKeyError(Exception):
+    pass
+
+
+class NonFiniteNumberError(Exception):
+    pass
+
+
+class RequestTooLargeError(Exception):
+    pass
+
+
+class ToolPathError(Exception):
+    pass
+
+
+class ParserError(Exception):
+    pass
+
+
+def check_python(version_info):
+    """Abort with a clear message when the interpreter is too old."""
+    major, minor = version_info[0], version_info[1]
+    if (major, minor) < MIN_PYTHON:
+        sys.stderr.write(
+            "%s: Python >= %d.%d is required, found %d.%d.\n"
+            % (
+                HELPER_NAME,
+                MIN_PYTHON[0],
+                MIN_PYTHON[1],
+                major,
+                minor,
+            )
+        )
+        raise SystemExit(2)
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Protocol helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_int(value):
+    return type(value) is int
+
+
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateKeyError(key)
+        result[key] = value
+    return result
+
+
+def _reject_non_finite(text):
+    raise NonFiniteNumberError(text)
+
+
+def _check_finite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise NonFiniteNumberError("non-finite number")
+    if isinstance(value, dict):
+        for item in value.values():
+            _check_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_finite(item)
+
+
+def _json_object_end(data):
+    """Index just past the first complete top-level JSON object, or None."""
+    depth = 0
+    in_string = False
+    escape = False
+    started = False
+    for index, byte in enumerate(data):
+        char = chr(byte)
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            started = True
+        elif char in "}]":
+            depth -= 1
+            if started and depth == 0:
+                return index + 1
+        elif char in " \t\r\n":
+            continue
+        elif not started:
+            # An old/unknown non-object frame: stop after the first chunk.
+            return len(data)
+    return None
+
+
+def read_request_bytes(limit=MAX_REQUEST_BYTES):
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    read_one = getattr(stream, "read1", None)
+    data = bytearray()
+    while True:
+        if read_one is not None:
+            chunk = read_one(READ_CHUNK)
+        else:
+            read_pos = getattr(stream, "tell", None)
+            if read_pos is not None:
+                chunk = stream.read(1)
+            else:
+                chunk = stream.read(READ_CHUNK)
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        data.extend(chunk)
+        if len(data) > limit:
+            raise RequestTooLargeError("request exceeds %d bytes" % limit)
+        stripped = bytes(data).lstrip()
+        if stripped and not stripped.startswith(b"{"):
+            # Old/unknown non-object frame: do not wait for more input.
+            end = _json_object_end(bytes(data))
+            if end is not None:
+                break
+            continue
+        end = _json_object_end(bytes(data))
+        if end is not None and end <= len(data):
+            # Complete object present; stop without requiring stream EOF.
+            break
+    return bytes(data)
+
+
+def parse_request_object(data):
+    if len(data) > MAX_REQUEST_BYTES:
+        raise RequestTooLargeError("request exceeds %d bytes" % MAX_REQUEST_BYTES)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise FrameError("invalid UTF-8")
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+        )
+    except DuplicateKeyError:
+        raise RequestRejected("duplicate_key")
+    except NonFiniteNumberError:
+        raise RequestRejected("invalid_number")
+    except json.JSONDecodeError:
+        raise FrameError("invalid JSON")
+    if not isinstance(value, dict):
+        raise FrameError("request must be a JSON object")
+    _check_finite(value)
+    return value
+
+
+def make_result(
+    status,
+    code,
+    *,
+    records=(),
+    observed_at=None,
+    parser_version=PARSER_VERSION,
+    remote_cost=0,
+):
+    return {
+        "status": status,
+        "code": code,
+        "records": list(records),
+        "observed_at": observed_at,
+        "parser_version": parser_version,
+        "remote_cost": int(remote_cost),
+    }
+
+
+def emit_result(result):
+    payload = json.dumps(
+        result, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    stream = getattr(sys.stdout, "buffer", None)
+    data = (payload + "\n").encode("utf-8")
+    if stream is not None:
+        stream.write(data)
+        stream.flush()
+    else:  # pragma: no cover - exotic embedded stdout
+        sys.stdout.write(payload + "\n")
+        sys.stdout.flush()
+
+
+def _require_keys(obj, allowed, required=()):
+    unknown = sorted(set(obj) - set(allowed))
+    if unknown:
+        raise RequestRejected("unknown_field")
+    for key in required:
+        if key not in obj:
+            raise RequestRejected("missing_field")
+
+
+def _validate_request_id(obj):
+    request_id = obj.get("request_id")
+    if not isinstance(request_id, str) or not _REQUEST_ID_RE.match(request_id):
+        raise RequestRejected("invalid_request_id")
+    return request_id
+
+
+def _validate_optional_identifier(value, pattern, code):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not pattern.match(value):
+        raise RequestRejected(code)
+    return value
+
+
+def _validate_plan_digest(value, *, required=False, code="invalid_plan_digest"):
+    if value is None:
+        if required:
+            raise RequestRejected("missing_plan_digest")
+        return None
+    if not isinstance(value, str) or not _PLAN_DIGEST_RE.match(value):
+        raise RequestRejected(code)
+    return value
+
+
+def _validate_runtime_text(value, code, pattern, max_len=256):
+    if not isinstance(value, str):
+        raise RequestRejected(code)
+    if len(value) > max_len:
+        raise RequestRejected(code)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise RequestRejected(code)
+    if not pattern.match(value):
+        raise RequestRejected(code)
+    return value
+
+
+def _decode_base64_script(value):
+    if not isinstance(value, str):
+        raise RequestRejected("invalid_sbatch_script")
+    if len(value) > MAX_SCRIPT_BYTES * 2:
+        raise RequestRejected("invalid_sbatch_script")
+    try:
+        raw = value.encode("ascii")
+        decoded = base64.b64decode(raw, validate=True)
+    except (UnicodeEncodeError, ValueError, binascii.Error):
+        raise RequestRejected("invalid_sbatch_script")
+    if not decoded or len(decoded) > MAX_SCRIPT_BYTES:
+        raise RequestRejected("invalid_sbatch_script")
+    if b"\x00" in decoded:
+        raise RequestRejected("invalid_sbatch_script")
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestRejected("invalid_sbatch_script")
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if stripped[:7].upper() == "#SBATCH":
+            raise RequestRejected("prohibited_script_directive")
+    return decoded
+
+
+# ---------------------------------------------------------------------------
+# Scheduler output parsing
+# ---------------------------------------------------------------------------
+
+
+def _split_records(text):
+    if text == "":
+        return []
+    if text.endswith("\n"):
+        text = text[:-1]
+    lines = text.split("\n")
+    for line in lines:
+        if line == "":
+            raise ParserError("blank record line")
+    return lines
+
+
+def _has_control_characters(text):
+    for ch in text:
+        if ord(ch) < 0x20 and ch != "\n":
+            return True
+        if ord(ch) == 0x7F:
+            return True
+    return False
+
+
+def _parse_nonnegative_int(text, field):
+    if not isinstance(text, str) or not re.match(r"^[0-9]{1,18}$", text):
+        raise ParserError("invalid integer for %s" % field)
+    return int(text)
+
+
+def _parse_positive_int(text, field):
+    value = _parse_nonnegative_int(text, field)
+    if value <= 0:
+        raise ParserError("non-positive integer for %s" % field)
+    return value
+
+
+def parse_time_minutes(text):
+    """Parse a Slurm time string into whole minutes, or raise ParserError."""
+    if not isinstance(text, str):
+        raise ParserError("time must be a string")
+    value = text.strip()
+    if not value:
+        raise ParserError("empty time")
+    days = 0
+    if "-" in value:
+        left, _, right = value.partition("-")
+        days = _parse_nonnegative_int(left, "time days")
+        value = right
+    parts = value.split(":")
+    if len(parts) == 1:
+        hours = 0
+        minutes = _parse_nonnegative_int(parts[0], "time minutes")
+        seconds = 0
+    elif len(parts) == 2:
+        hours = 0
+        minutes = _parse_nonnegative_int(parts[0], "time minutes")
+        seconds = _parse_nonnegative_int(parts[1], "time seconds")
+    elif len(parts) == 3:
+        hours = _parse_nonnegative_int(parts[0], "time hours")
+        minutes = _parse_nonnegative_int(parts[1], "time minutes")
+        seconds = _parse_nonnegative_int(parts[2], "time seconds")
+    else:
+        raise ParserError("invalid time")
+    if minutes >= 60 or seconds >= 60:
+        raise ParserError("time component out of range")
+    if seconds != 0:
+        raise ParserError("lossy time conversion")
+    return days * 1440 + hours * 60 + minutes
+
+
+def parse_memory_mib(text):
+    """Parse a Slurm memory value into an exact MiB Fraction."""
+    if not isinstance(text, str):
+        raise ParserError("memory must be string")
+    value = text.strip()
+    match = re.match(r"^([0-9]+)([KkMmGgTt])?(?:[Ii]?[Bb]?)?$", value)
+    if not match:
+        raise ParserError("invalid memory value")
+    amount = int(match.group(1))
+    unit = (match.group(2) or "M").lower()
+    scale = {
+        "k": fractions.Fraction(1, 1024),
+        "m": fractions.Fraction(1, 1),
+        "g": fractions.Fraction(1024, 1),
+        "t": fractions.Fraction(1024 * 1024, 1),
+    }[unit]
+    return fractions.Fraction(amount, 1) * scale
+
+
+_NODE_UNAVAILABLE_STATES = frozenset(
+    {
+        "down",
+        "draining",
+        "drained",
+        "drain",
+        "fail",
+        "failing",
+        "failed",
+        "maint",
+        "maintenance",
+        "unknown",
+        "planned",
+        "future",
+        "powered_down",
+        "powering_down",
+        "reboot",
+        "reboot_requested",
+        "boot",
+        "blocked",
+        "not_responding",
+    }
+)
+_NODE_AVAILABLE_STATES = frozenset(
+    {"idle", "mixed", "allocated", "alloc", "completing", "reserved", "busy"}
+)
+_NODE_STATE_ALIASES = {
+    "idle": "idle",
+    "mix": "mixed",
+    "mixed": "mixed",
+    "alloc": "allocated",
+    "allocated": "allocated",
+    "comp": "completing",
+    "completing": "completing",
+    "down": "down",
+    "drng": "draining",
+    "drain": "draining",
+    "draining": "draining",
+    "drnd": "drained",
+    "drained": "drained",
+    "fail": "failing",
+    "failing": "failing",
+    "failed": "failing",
+    "maint": "maint",
+    "maintenance": "maint",
+    "resv": "reserved",
+    "reserved": "reserved",
+    "unk": "unknown",
+    "unknown": "unknown",
+    "planned": "planned",
+    "future": "future",
+    "pow_dn": "powered_down",
+    "powered_down": "powered_down",
+    "pow_dl": "powering_down",
+    "powering_down": "powering_down",
+    "reboot": "reboot",
+    "boot": "boot",
+    "blocked": "blocked",
+    "busy": "busy",
+}
+
+
+def normalize_node_state(raw):
+    """Return (state, flags, unavailable) for a Slurm node state token."""
+    if not isinstance(raw, str):
+        raise ParserError("node state must be string")
+    text = raw.strip()
+    if not text:
+        raise ParserError("empty node state")
+    flags = []
+    base_text = text.lower()
+    if "+" in base_text:
+        base_text, rest = base_text.split("+", 1)
+        flags.extend(part for part in re.split(r"[+,]", rest) if part)
+    marker_flags = []
+    while base_text and base_text[-1] in "*~#!$^":
+        marker_flags.append("marker_" + base_text[-1])
+        base_text = base_text[:-1]
+    flags.extend(marker_flags)
+    if not base_text or not re.match(r"^[a-z0-9_]+$", base_text):
+        raise ParserError("invalid node state")
+    state = _NODE_STATE_ALIASES.get(base_text, base_text)
+    for flag in flags:
+        if not (
+            re.match(r"^[a-z0-9_]+$", flag)
+            or re.match(r"^marker_[*~#!$^]$", flag)
+        ):
+            raise ParserError("invalid node state flag")
+    unavailable = (
+        state in _NODE_UNAVAILABLE_STATES
+        or state not in _NODE_AVAILABLE_STATES
+        or any(
+            flag in _NODE_UNAVAILABLE_STATES
+            or flag in ("drain", "draining", "drained", "down", "fail")
+            or flag == "marker_*"
+            for flag in flags
+        )
+    )
+    return state, flags, unavailable
+
+
+def normalize_partition_state(raw):
+    if not isinstance(raw, str):
+        raise ParserError("partition state must be string")
+    text = raw.strip().lower()
+    if not text:
+        raise ParserError("empty partition state")
+    while text and text[-1] in "*~#!$^":
+        text = text[:-1]
+    aliases = {
+        "up": "up",
+        "down": "down",
+        "drain": "draining",
+        "draining": "draining",
+        "drng": "draining",
+        "inactive": "inactive",
+        "inact": "inactive",
+        "fail": "failing",
+        "failing": "failing",
+        "unknown": "unknown",
+    }
+    state = aliases.get(text)
+    if state is None:
+        if not re.match(r"^[a-z0-9_]+$", text):
+            raise ParserError("invalid partition state")
+        state = text
+    return state, state != "up"
+
+
+def _parse_gres_token(entry):
+    """Return (kind, type_or_None, count) for one GRES entry."""
+    token = entry.strip()
+    if token.endswith(")") and "(" in token:
+        token = token[: token.rfind("(")].strip()
+    if not token:
+        raise ParserError("empty gres entry")
+    parts = token.split(":")
+    kind = parts[0]
+    if not re.match(r"^[A-Za-z0-9_.-]+$", kind):
+        raise ParserError("malformed gres entry")
+    gpu_type = None
+    count = 1
+    if len(parts) == 1:
+        pass
+    elif len(parts) == 2:
+        if re.match(r"^[0-9]+$", parts[1]):
+            count = int(parts[1])
+        elif re.match(r"^[A-Za-z0-9_.-]+$", parts[1]):
+            gpu_type = parts[1]
+        else:
+            raise ParserError("malformed gres entry")
+    elif len(parts) == 3:
+        if not re.match(r"^[A-Za-z0-9_.-]+$", parts[1]) or not re.match(
+            r"^[0-9]+$", parts[2]
+        ):
+            raise ParserError("malformed gres entry")
+        gpu_type = parts[1]
+        count = int(parts[2])
+    else:
+        raise ParserError("malformed gres entry")
+    return kind, gpu_type, count
+
+
+def parse_gres(raw):
+    """Return (raw_text, gpus, gpu_count) for a Slurm %G value."""
+    if not isinstance(raw, str):
+        raise ParserError("gres must be string")
+    text = raw.strip()
+    if text in ("", "(null)", "N/A"):
+        return "", [], 0
+    gpus = []
+    total = 0
+    for entry in text.split(","):
+        kind, gpu_type, count = _parse_gres_token(entry)
+        if kind.lower() != "gpu":
+            continue
+        gpus.append({"type": gpu_type, "count": count})
+        total += count
+    return text, gpus, total
+
+
+def parse_features(raw):
+    if not isinstance(raw, str):
+        raise ParserError("features must be string")
+    text = raw.strip()
+    if text in ("", "(null)"):
+        return []
+    features = []
+    for item in text.split(","):
+        feature = item.strip()
+        if not feature or not _SAFE_WORD_RE.match(feature):
+            raise ParserError("malformed feature")
+        features.append(feature)
+    return features
+
+
+def parse_partition_time_limit(raw):
+    if not isinstance(raw, str):
+        raise ParserError("time limit must be string")
+    text = raw.strip()
+    if not text:
+        raise ParserError("empty time limit")
+    if text.lower() in ("infinite", "unlimited", "none"):
+        return None, True
+    return parse_time_minutes(text), False
+
+
+def parse_sinfo_rows(text):
+    rows = []
+    seen = {}
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 10:
+            raise ParserError("sinfo row has %d fields" % len(fields))
+        (
+            node_raw,
+            partition_raw,
+            avail_raw,
+            limit_raw,
+            nodes_raw,
+            state_raw,
+            cpus_raw,
+            memory_raw,
+            gres_raw,
+            features_raw,
+        ) = fields
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ParserError("control character in sinfo row")
+        partition = partition_raw.strip().rstrip("*")
+        if not partition or not _IDENT_RE.match(partition):
+            raise ParserError("invalid partition name")
+        node = node_raw.strip()
+        if not node or not _SAFE_WORD_RE.match(node):
+            raise ParserError("invalid node name")
+        partition_state, partition_unavailable = normalize_partition_state(
+            avail_raw
+        )
+        time_limit, time_unlimited = parse_partition_time_limit(limit_raw)
+        node_count = _parse_nonnegative_int(
+            nodes_raw.strip(), "partition nodes"
+        )
+        state, flags, unavailable = normalize_node_state(state_raw)
+        cpus = _parse_positive_int(cpus_raw.strip(), "cpus")
+        memory_text = memory_raw.strip()
+        if memory_text == "":
+            memory_mib = None
+        else:
+            memory_mib = _parse_nonnegative_int(memory_text, "memory")
+        gres_text, gpus, gpu_count = parse_gres(gres_raw)
+        features = parse_features(features_raw)
+        row = {
+            "partition": partition,
+            "node": node,
+            "state": state,
+            "state_flags": flags,
+            "unavailable": unavailable,
+            "cpus": cpus,
+            "memory_mib": memory_mib,
+            "gres": gres_text,
+            "gpus": gpus,
+            "gpu_count": gpu_count,
+            "features": features,
+            "partition_state": partition_state,
+            "partition_unavailable": partition_unavailable,
+            "partition_time_limit_minutes": time_limit,
+            "partition_time_limit_unlimited": time_unlimited,
+            "partition_node_count": node_count,
+        }
+        key = (partition, node)
+        if key in seen:
+            if seen[key] != row:
+                raise ParserError("conflicting duplicate node row")
+            continue
+        seen[key] = row
+        rows.append(row)
+    return rows
+
+
+def _sanitize_text_field(value, field):
+    if not isinstance(value, str):
+        raise ParserError("%s must be string" % field)
+    if len(value) > 256:
+        raise ParserError("%s too long" % field)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ParserError("control character in %s" % field)
+    return value
+
+
+def parse_squeue_rows(text):
+    rows = []
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 11:
+            raise ParserError("squeue row has %d fields" % len(fields))
+        (
+            jobid,
+            state,
+            partition,
+            name,
+            user,
+            cpus,
+            nodes,
+            elapsed,
+            reason_raw,
+            nodelist_raw,
+            start_raw,
+        ) = fields
+        jobid = jobid.strip()
+        if not re.match(r"^[0-9]{1,20}$", jobid):
+            raise ParserError("invalid job id")
+        state = _sanitize_text_field(state.strip(), "state").strip()
+        if not state or not re.match(r"^[A-Za-z0-9_+.-]+(?: .*)?$", state):
+            raise ParserError("invalid job state")
+        partition = partition.strip().rstrip("*")
+        if not partition or not _IDENT_RE.match(partition):
+            raise ParserError("invalid job partition")
+        name = _sanitize_text_field(name.strip(), "job name")
+        user = user.strip()
+        if not user or not _USER_RE.match(user):
+            raise ParserError("invalid job user")
+        cpus_value = _parse_nonnegative_int(cpus.strip(), "cpus")
+        nodes_value = _parse_nonnegative_int(nodes.strip(), "nodes")
+        elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
+        if not re.match(r"^[0-9:-]+$", elapsed):
+            raise ParserError("invalid elapsed time")
+        reason_text = _sanitize_text_field(reason_raw.strip(), "reason")
+        nodelist = ""
+        reason = None
+        if reason_text.startswith("(") and reason_text.endswith(")"):
+            reason = reason_text[1:-1].strip() or None
+        elif "(" in reason_text and reason_text.endswith(")"):
+            head, _, tail = reason_text.partition("(")
+            nodelist = head.strip()
+            reason = tail[:-1].strip() or None
+        else:
+            nodelist = reason_text
+        if reason is not None:
+            if not reason or len(reason) > 128:
+                raise ParserError("invalid job reason")
+        if nodelist and not all(
+            _SAFE_WORD_RE.match(part) for part in nodelist.split(",")
+        ):
+            raise ParserError("invalid nodelist")
+        start_text = _sanitize_text_field(start_raw.strip(), "start time")
+        if start_text in ("", "N/A", "Unknown", "UNKNOWN", "None"):
+            estimated_start = None
+        else:
+            if not re.match(r"^[A-Za-z0-9_.:@+-]{1,64}$", start_text):
+                raise ParserError("invalid start time")
+            estimated_start = start_text
+        rows.append(
+            {
+                "source": "squeue",
+                "scheduler_id": jobid,
+                "state": state,
+                "partition": partition,
+                "job_name": name,
+                "user": user,
+                "cpus": cpus_value,
+                "nodes": nodes_value,
+                "time": elapsed,
+                "nodelist": nodelist or None,
+                "reason": reason,
+                "estimated_start": estimated_start,
+            }
+        )
+    return rows
+
+
+def parse_sacct_rows(text):
+    rows = []
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 9:
+            raise ParserError("sacct row has %d fields" % len(fields))
+        (
+            jobid,
+            state,
+            partition,
+            account,
+            user,
+            elapsed,
+            exitcode,
+            start,
+            end,
+        ) = fields
+        jobid = jobid.strip()
+        if not re.match(r"^[0-9]{1,20}$", jobid):
+            raise ParserError("invalid sacct job id")
+        state = _sanitize_text_field(state.strip(), "state").strip()
+        if not state:
+            raise ParserError("empty sacct state")
+        partition = partition.strip().rstrip("*")
+        if partition and not _IDENT_RE.match(partition):
+            raise ParserError("invalid sacct partition")
+        account = _sanitize_text_field(account.strip(), "account")
+        if account and not _IDENT_RE.match(account):
+            raise ParserError("invalid sacct account")
+        user = user.strip()
+        if not user or not _USER_RE.match(user):
+            raise ParserError("invalid sacct user")
+        elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
+        if not re.match(r"^[0-9:-]+$", elapsed):
+            raise ParserError("invalid sacct elapsed")
+        exitcode = _sanitize_text_field(exitcode.strip(), "exit code")
+        if not re.match(r"^[0-9]{1,4}:[0-9]{1,4}$", exitcode):
+            raise ParserError("invalid sacct exit code")
+        start = _sanitize_text_field(start.strip(), "start")
+        end = _sanitize_text_field(end.strip(), "end")
+        rows.append(
+            {
+                "source": "sacct",
+                "scheduler_id": jobid,
+                "state": state,
+                "partition": partition or None,
+                "account": account or None,
+                "user": user,
+                "elapsed": elapsed,
+                "exit_code": exitcode,
+                "start": start or None,
+                "end": end or None,
+            }
+        )
+    return rows
+
+
+def parse_sacctmgr_rows(text):
+    rows = []
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 6:
+            raise ParserError("sacctmgr row has %d fields" % len(fields))
+        user, account, partition, qos, default_qos, max_nodes_raw = fields
+        user = user.strip()
+        if not user or not _USER_RE.match(user):
+            raise ParserError("invalid association user")
+        account = _sanitize_text_field(account.strip(), "account")
+        if not account or not _IDENT_RE.match(account):
+            raise ParserError("invalid association account")
+        partition = partition.strip().rstrip("*")
+        if partition and not _IDENT_RE.match(partition):
+            raise ParserError("invalid association partition")
+        qos_text = _sanitize_text_field(qos.strip(), "qos")
+        if qos_text and not re.match(
+            r"^[A-Za-z0-9_.+-]+(?:,[A-Za-z0-9_.+-]+)*$", qos_text
+        ):
+            raise ParserError("invalid association qos")
+        default_text = _sanitize_text_field(
+            default_qos.strip(), "default qos"
+        )
+        if default_text and not _IDENT_RE.match(default_text):
+            raise ParserError("invalid association default qos")
+        max_text = max_nodes_raw.strip()
+        max_unlimited = False
+        if max_text in ("", "(null)", "None"):
+            max_nodes = None
+        elif max_text.lower() in ("unlimited", "infinite", "-1"):
+            max_nodes = None
+            max_unlimited = True
+        else:
+            max_nodes = _parse_nonnegative_int(
+                max_text, "association max nodes"
+            )
+        rows.append(
+            {
+                "source": "sacctmgr",
+                "user": user,
+                "account": account,
+                "partition": partition or None,
+                "qos": qos_text or None,
+                "default_qos": default_text or None,
+                "max_nodes": max_nodes,
+                "max_nodes_unlimited": max_unlimited,
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Fixed subprocess execution
+# ---------------------------------------------------------------------------
+
+
+class CommandOutcome(object):
+    __slots__ = (
+        "status",
+        "code",
+        "returncode",
+        "output",
+        "truncated",
+        "timed_out",
+    )
+
+    def __init__(
+        self,
+        status,
+        code="",
+        returncode=None,
+        output=b"",
+        truncated=False,
+        timed_out=False,
+    ):
+        self.status = status
+        self.code = code
+        self.returncode = returncode
+        self.output = output
+        self.truncated = truncated
+        self.timed_out = timed_out
+
+
+_ACTIVE_PROCESS = None
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _kill_group_quiet(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _terminate_group(proc):
+    pgid = proc.pid
+    _kill_group_quiet(pgid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    # Kill anything left in the group even when the leader exited early, so a
+    # background child of a scheduler wrapper cannot survive a timeout.
+    _kill_group_quiet(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _signal_handler(signum, frame):
+    proc = _ACTIVE_PROCESS
+    if proc is not None:
+        _kill_group_quiet(proc.pid, signal.SIGKILL)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+    os._exit(128 + signum)
+
+
+def install_signal_handlers():
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _signal_handler)
+        except (ValueError, OSError):  # pragma: no cover - non-main thread
+            pass
+
+
+def build_clean_environment():
+    """Return the fixed child environment allowlist."""
+    tools_dir = os.environ.get(TOOLS_DIR_ENV)
+    if tools_dir is not None:
+        if (
+            not tools_dir
+            or not tools_dir.startswith("/")
+            or "\x00" in tools_dir
+            or ":" in tools_dir
+            or "\n" in tools_dir
+            or "\r" in tools_dir
+        ):
+            raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
+        if not os.path.isdir(tools_dir):
+            raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
+        path_value = tools_dir
+    else:
+        path_value = os.pathsep.join(SYSTEM_PATH_DIRS)
+    return {"PATH": path_value, "LANG": "C", "LC_ALL": "C"}
+
+
+def run_fixed_command(
+    executable,
+    args,
+    *,
+    timeout_s,
+    max_output_bytes,
+    stdin_data=None,
+):
+    global _ACTIVE_PROCESS
+    if not isinstance(executable, str) or not re.match(
+        r"^[a-z][a-z0-9_-]{0,31}$", executable
+    ):
+        raise RequestRejected("invalid_executable")
+    if not isinstance(args, (list, tuple)) or not all(
+        isinstance(item, str) for item in args
+    ):
+        raise RequestRejected("invalid_arguments")
+    argv = [executable] + list(args)
+    try:
+        child_env = build_clean_environment()
+    except ToolPathError:
+        return CommandOutcome("exec_error", "tool_path_invalid")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=(
+                subprocess.PIPE
+                if stdin_data is not None
+                else subprocess.DEVNULL
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            start_new_session=True,
+            shell=False,
+            close_fds=True,
+            bufsize=0,
+        )
+    except OSError:
+        return CommandOutcome("exec_error", "tool_unavailable")
+
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCESS = proc
+
+    writer = None
+    if stdin_data is not None:
+
+        def _write_stdin():
+            try:
+                view = memoryview(stdin_data)
+                while view:
+                    written = proc.stdin.write(view)
+                    if not written:
+                        break
+                    view = view[written:]
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+        writer = threading.Thread(target=_write_stdin, daemon=True)
+        writer.start()
+
+    fd = proc.stdout.fileno()
+    chunks = []
+    total = 0
+    deadline = time.monotonic() + timeout_s
+    timed_out = False
+    truncated = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
+            except (OSError, ValueError):
+                break
+            if not ready:
+                if proc.poll() is not None:
+                    try:
+                        ready2, _, _ = select.select([fd], [], [], 0)
+                    except (OSError, ValueError):
+                        ready2 = []
+                    if not ready2:
+                        break
+                continue
+            try:
+                chunk = os.read(fd, READ_CHUNK)
+            except OSError:
+                break
+            if not chunk:
+                break
+            if total + len(chunk) > max_output_bytes:
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if truncated or timed_out:
+            _terminate_group(proc)
+        else:
+            wait_remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=wait_remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_group(proc)
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCESS = None
+        if writer is not None:
+            writer.join(timeout=1.0)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            _terminate_group(proc)
+
+    output = b"".join(chunks)
+    if timed_out:
+        return CommandOutcome(
+            "timeout",
+            "timeout",
+            proc.returncode,
+            output,
+            truncated=False,
+            timed_out=True,
+        )
+    if truncated:
+        return CommandOutcome(
+            "truncated",
+            "output_truncated",
+            proc.returncode,
+            b"",
+            truncated=True,
+            timed_out=False,
+        )
+    return CommandOutcome("ok", "", proc.returncode, output)
+
+
+def _current_user():
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except (KeyError, OSError):
+        raise RequestRejected("user_unavailable")
+    if not isinstance(name, str) or not _USER_RE.match(name):
+        raise RequestRejected("user_unavailable")
+    return name
+
+
+def _decode_bounded_output(outcome, parser_version):
+    """Return (decoded_text_or_None, failure_result_or_None)."""
+    if outcome.status == "timeout":
+        return None, make_result(
+            "timeout", "timeout", parser_version=parser_version
+        )
+    if outcome.status == "truncated":
+        return None, make_result(
+            "truncated", "output_truncated", parser_version=parser_version
+        )
+    if outcome.status == "exec_error":
+        code = outcome.code or "tool_unavailable"
+        return None, make_result(
+            "unavailable", code, parser_version=parser_version
+        )
+    try:
+        text = outcome.output.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, make_result(
+            "inconclusive", "parser_error", parser_version=parser_version
+        )
+    if _has_control_characters(text):
+        return None, make_result(
+            "inconclusive", "parser_error", parser_version=parser_version
+        )
+    return text, None
+
+
+def _sanitized_diagnostic_lines(text, limit=10):
+    lines = []
+    for raw in text.splitlines():
+        clean = "".join(
+            " " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in raw
+        ).strip()
+        if not clean:
+            continue
+        if len(clean) > 240:
+            clean = clean[:240]
+        lines.append(clean)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# INSPECT
+# ---------------------------------------------------------------------------
+
+
+def _inspect_filter_object(obj):
+    raw = obj.get("filters")
+    if not isinstance(raw, dict):
+        raise RequestRejected("invalid_filters")
+    allowed = {"partition", "queue", "managed_job_id", "scheduler_id"}
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise RequestRejected("unknown_field")
+    partition = _validate_optional_identifier(
+        raw.get("partition"), _IDENT_RE, "invalid_partition"
+    )
+    queue = _validate_optional_identifier(
+        raw.get("queue"), _IDENT_RE, "invalid_queue"
+    )
+    managed_job_id = _validate_optional_identifier(
+        raw.get("managed_job_id"), _JOB_ID_RE, "invalid_managed_job_id"
+    )
+    scheduler_id = _validate_optional_identifier(
+        raw.get("scheduler_id"), _SCHEDULER_ID_RE, "invalid_scheduler_id"
+    )
+    if queue is not None and partition is None:
+        # The helper never resolves policy queue aliases to physical
+        # partitions; the gateway must pass the resolved partition.
+        raise RequestRejected("partition_required")
+    return {
+        "partition": partition,
+        "queue": queue,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+    }
+
+
+def _validate_timeout_and_output(obj):
+    timeout_s = obj.get("timeout_s")
+    max_output_bytes = obj.get("max_output_bytes")
+    if not _is_int(timeout_s) or not 1 <= timeout_s <= MAX_TIMEOUT_SECONDS:
+        raise RequestRejected("invalid_timeout")
+    if (
+        not _is_int(max_output_bytes)
+        or not 1 <= max_output_bytes <= MAX_OUTPUT_BYTES_LIMIT
+    ):
+        raise RequestRejected("invalid_max_output_bytes")
+    return timeout_s, max_output_bytes
+
+
+def _failure_cost(kind):
+    return INSPECT_COSTS.get(kind, 1)
+
+
+def _inspect_sinfo(filters, timeout_s, max_output_bytes):
+    args = ["-h", "-N", "-o", UNIFIED_SINFO_FORMAT]
+    if filters["partition"] is not None:
+        args.extend(["-p", filters["partition"]])
+    return run_fixed_command(
+        "sinfo",
+        args,
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _squeue_argv(user, filters):
+    args = ["-h", "-o", SQUEUE_FORMAT, "-u", user]
+    if filters["scheduler_id"] is not None:
+        args.extend(["-j", filters["scheduler_id"]])
+    if filters["partition"] is not None:
+        args.extend(["-p", filters["partition"]])
+    return args
+
+
+def _inspect_squeue(filters, timeout_s, max_output_bytes, user):
+    return run_fixed_command(
+        "squeue",
+        _squeue_argv(user, filters),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _sacct_argv(user, scheduler_id):
+    return [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        scheduler_id,
+        "-u",
+        user,
+        "--format=" + SACCT_FORMAT,
+    ]
+
+
+def _inspect_sacct(filters, timeout_s, max_output_bytes, user):
+    return run_fixed_command(
+        "sacct",
+        _sacct_argv(user, filters["scheduler_id"]),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _sacctmgr_argv(user):
+    return [
+        "-n",
+        "-P",
+        "show",
+        "assoc",
+        "where",
+        "user=" + user,
+        "format=" + SACCTMGR_FORMAT,
+    ]
+
+
+def _inspect_sacctmgr(filters, timeout_s, max_output_bytes, user):
+    return run_fixed_command(
+        "sacctmgr",
+        _sacctmgr_argv(user),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _filter_squeue_rows(rows, filters, user):
+    kept = []
+    for row in rows:
+        if row["user"] != user:
+            continue
+        if (
+            filters["scheduler_id"] is not None
+            and row["scheduler_id"] != filters["scheduler_id"]
+        ):
+            continue
+        if (
+            filters["partition"] is not None
+            and row["partition"] != filters["partition"]
+        ):
+            continue
+        kept.append(row)
+    return kept
+
+
+def _filter_sacct_rows(rows, filters, user):
+    kept = []
+    for row in rows:
+        if row["user"] != user:
+            continue
+        if row["scheduler_id"] != filters["scheduler_id"]:
+            continue
+        if (
+            filters["partition"] is not None
+            and row["partition"] != filters["partition"]
+        ):
+            continue
+        kept.append(row)
+    return kept
+
+
+def _filter_association_rows(rows, filters, user):
+    kept = []
+    for row in rows:
+        if row["user"] != user:
+            continue
+        if filters["partition"] is not None:
+            row_partition = row["partition"]
+            if row_partition is not None and row_partition != filters["partition"]:
+                continue
+        kept.append(row)
+    return kept
+
+
+def handle_inspect(obj):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "kind",
+        "filters",
+        "timeout_s",
+        "max_output_bytes",
+    }
+    _require_keys(obj, allowed, required=("request_id", "kind", "filters"))
+    _validate_request_id(obj)
+    kind = obj.get("kind")
+    if not isinstance(kind, str) or kind not in INSPECT_KINDS:
+        raise Unsupported("unsupported_kind")
+    if "timeout_s" not in obj or "max_output_bytes" not in obj:
+        raise RequestRejected("missing_field")
+    filters = _inspect_filter_object(obj)
+    timeout_s, max_output_bytes = _validate_timeout_and_output(obj)
+    user = _current_user()
+
+    if kind == "accounting":
+        if filters["managed_job_id"] is None or filters["scheduler_id"] is None:
+            raise RequestRejected("missing_required_filter")
+
+    cost = _failure_cost(kind)
+
+    if kind in ("partitions", "discover_partitions"):
+        outcome = _inspect_sinfo(filters, timeout_s, max_output_bytes)
+        parser = SINFO_PARSER
+    elif kind in ("jobs", "diagnose"):
+        if kind == "diagnose" and filters["scheduler_id"] is None:
+            raise RequestRejected("missing_required_filter")
+        outcome = _inspect_squeue(
+            filters, timeout_s, max_output_bytes, user
+        )
+        parser = SQUEUE_PARSER
+    elif kind == "accounting":
+        outcome = _inspect_sacct(filters, timeout_s, max_output_bytes, user)
+        parser = SACCT_PARSER
+    else:  # own_associations
+        outcome = _inspect_sacctmgr(
+            filters, timeout_s, max_output_bytes, user
+        )
+        parser = SACCTMGR_PARSER
+
+    text, failure = _decode_bounded_output(outcome, parser)
+    if failure is not None:
+        failure["remote_cost"] = cost
+        if failure["status"] == "unavailable" and failure["code"] != "tool_path_invalid":
+            failure["code"] = (
+                "accounting_unavailable"
+                if kind in ("accounting", "own_associations")
+                else "scheduler_unavailable"
+            )
+        return failure
+    if outcome.returncode != 0:
+        code = (
+            "accounting_unavailable"
+            if kind in ("accounting", "own_associations")
+            else "scheduler_unavailable"
+        )
+        return make_result(
+            "unavailable",
+            code,
+            parser_version=parser,
+            remote_cost=cost,
+        )
+    try:
+        if kind in ("partitions", "discover_partitions"):
+            rows = parse_sinfo_rows(text)
+            if filters["partition"] is not None:
+                rows = [
+                    row
+                    for row in rows
+                    if row["partition"] == filters["partition"]
+                ]
+        elif kind in ("jobs", "diagnose"):
+            rows = _filter_squeue_rows(parse_squeue_rows(text), filters, user)
+        elif kind == "accounting":
+            rows = _filter_sacct_rows(parse_sacct_rows(text), filters, user)
+        else:
+            rows = _filter_association_rows(
+                parse_sacctmgr_rows(text), filters, user
+            )
+    except ParserError:
+        return make_result(
+            "inconclusive",
+            "parser_error",
+            parser_version=parser,
+            remote_cost=cost,
+        )
+    return make_result(
+        "ok",
+        "ok",
+        records=rows,
+        observed_at=utc_now(),
+        parser_version=parser,
+        remote_cost=cost,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rendered sbatch argv validation
+# ---------------------------------------------------------------------------
+
+
+def parse_sbatch_options(argv, allowed, *, mode):
+    if not isinstance(argv, list) or not argv:
+        raise RequestRejected("invalid_sbatch_argv")
+    options = {}
+    for arg in argv:
+        if not isinstance(arg, str) or not arg:
+            raise RequestRejected("invalid_sbatch_argv")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
+            raise RequestRejected("invalid_sbatch_argv")
+        if not arg.startswith("--") or len(arg) <= 2:
+            # Short options and positional script paths are never accepted:
+            # the trusted script arrives on stdin, and the renderer uses the
+            # long option spellings only.
+            raise RequestRejected("forbidden_option")
+        body = arg[2:]
+        if "=" in body:
+            name, value = body.split("=", 1)
+            has_value = True
+        else:
+            name, value = body, None
+            has_value = False
+        if not _OPTION_NAME_RE.match(name):
+            raise RequestRejected("forbidden_option")
+        if (
+            name in FORBIDDEN_SBATCH_OPTIONS
+            or "plugin" in name
+            or name.startswith("spank")
+        ):
+            raise RequestRejected("forbidden_option")
+        if mode == "submit" and name == "test-only":
+            raise RequestRejected("test_only_not_allowed")
+        if name not in allowed:
+            raise RequestRejected("forbidden_option")
+        if name in options:
+            raise RequestRejected("duplicate_option")
+        if name in FLAG_SBATCH_OPTIONS:
+            if has_value:
+                raise RequestRejected("invalid_option_value")
+            options[name] = True
+            continue
+        if not has_value:
+            raise RequestRejected("invalid_option_value")
+        if not isinstance(value, str):
+            raise RequestRejected("invalid_option_value")
+        if name == "constraint":
+            valid_value = re.match(
+                r"^[A-Za-z0-9_./:@+,=%+*!~&|()\[\]-]{1,512}$", value
+            )
+        else:
+            valid_value = _OPTION_VALUE_RE.match(value)
+        if not valid_value:
+            raise RequestRejected("invalid_option_value")
+        if name in IDENTIFIER_SBATCH_OPTIONS and not _IDENT_RE.match(value):
+            raise RequestRejected("invalid_option_value")
+        options[name] = value
+    return options
+
+
+def _require_option_int(options, name, code="constraint_mismatch"):
+    value = options.get(name)
+    if not isinstance(value, str) or not re.match(r"^[0-9]{1,9}$", value):
+        raise RequestRejected(code)
+    return int(value)
+
+
+def _require_time_minutes(options, name, expected, code="constraint_mismatch"):
+    value = options.get(name)
+    if not isinstance(value, str):
+        raise RequestRejected(code)
+    try:
+        minutes = parse_time_minutes(value)
+    except ParserError:
+        raise RequestRejected(code)
+    if expected is not None and minutes != expected:
+        raise RequestRejected(code)
+    return minutes
+
+
+def _gpu_option_count(name, value):
+    if name in ("gpus", "gpus-per-node", "gpus-per-task"):
+        if not re.match(r"^[0-9]{1,6}$", value):
+            raise RequestRejected("constraint_mismatch")
+        return int(value)
+    total = 0
+    found = False
+    try:
+        entries = value.split(",")
+        for entry in entries:
+            kind, _gpu_type, count = _parse_gres_token(entry)
+            if kind.lower() == "gpu":
+                found = True
+                total += count
+    except ParserError:
+        raise RequestRejected("constraint_mismatch")
+    return total if found else 0
+
+
+def _validate_test_constraints(raw):
+    expected = {
+        "account",
+        "partition",
+        "qos",
+        "time_minutes",
+        "nodes",
+        "gpus_per_node",
+        "cpus_per_node",
+        "mem_mib_per_node",
+    }
+    if not isinstance(raw, dict):
+        raise RequestRejected("invalid_constraints")
+    if set(raw) != expected:
+        raise RequestRejected("invalid_constraints")
+    account = _validate_optional_identifier(
+        raw.get("account"), _IDENT_RE, "invalid_constraints"
+    )
+    if account is None:
+        raise RequestRejected("invalid_constraints")
+    partition = _validate_optional_identifier(
+        raw.get("partition"), _IDENT_RE, "invalid_constraints"
+    )
+    if partition is None:
+        raise RequestRejected("invalid_constraints")
+    qos = raw.get("qos")
+    if qos is not None:
+        qos = _validate_optional_identifier(qos, _IDENT_RE, "invalid_constraints")
+    bounds = {
+        "time_minutes": (1, 525600),
+        "nodes": (1, 100000),
+        "gpus_per_node": (0, 100000),
+        "cpus_per_node": (1, 1000000),
+        "mem_mib_per_node": (1, 1000000000000),
+    }
+    values = {}
+    for key, (minimum, maximum) in bounds.items():
+        value = raw.get(key)
+        if not _is_int(value) or not minimum <= value <= maximum:
+            raise RequestRejected("invalid_constraints")
+        values[key] = value
+    return {
+        "account": account,
+        "partition": partition,
+        "qos": qos,
+        **values,
+    }
+
+
+def _check_conflicting_families(options):
+    gpu = [name for name in GPU_SBATCH_OPTIONS if name in options]
+    if len(gpu) > 1:
+        raise RequestRejected("conflicting_options")
+    cpu = [name for name in CPU_SBATCH_OPTIONS if name in options]
+    if len(cpu) > 1:
+        raise RequestRejected("conflicting_options")
+    memory = [name for name in MEMORY_SBATCH_OPTIONS if name in options]
+    if len(memory) > 1:
+        raise RequestRejected("conflicting_options")
+
+
+def _verify_test_only_argv(options, constraints):
+    if "test-only" not in options:
+        raise RequestRejected("test_only_required")
+    _check_conflicting_families(options)
+    if options.get("account") != constraints["account"]:
+        raise RequestRejected("constraint_mismatch")
+    if options.get("partition") != constraints["partition"]:
+        raise RequestRejected("constraint_mismatch")
+    if constraints["qos"] is None:
+        if "qos" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif options.get("qos") != constraints["qos"]:
+        raise RequestRejected("constraint_mismatch")
+    _require_time_minutes(
+        options, "time", constraints["time_minutes"]
+    )
+    nodes = _require_option_int(options, "nodes")
+    if nodes != constraints["nodes"]:
+        raise RequestRejected("constraint_mismatch")
+    if "cpus-per-task" not in options:
+        raise RequestRejected("constraint_mismatch")
+    cpus = _require_option_int(options, "cpus-per-task")
+    if cpus != constraints["cpus_per_node"]:
+        raise RequestRejected("constraint_mismatch")
+    if "mem" not in options:
+        raise RequestRejected("constraint_mismatch")
+    try:
+        memory = parse_memory_mib(options["mem"])
+    except ParserError:
+        raise RequestRejected("constraint_mismatch")
+    if memory != fractions.Fraction(constraints["mem_mib_per_node"], 1):
+        raise RequestRejected("constraint_mismatch")
+    gpu_names = [name for name in GPU_SBATCH_OPTIONS if name in options]
+    expected_gpus = constraints["gpus_per_node"]
+    if expected_gpus == 0:
+        if gpu_names:
+            raise RequestRejected("constraint_mismatch")
+    else:
+        if len(gpu_names) != 1:
+            raise RequestRejected("constraint_mismatch")
+        count = _gpu_option_count(gpu_names[0], options[gpu_names[0]])
+        if count != expected_gpus:
+            raise RequestRejected("constraint_mismatch")
+
+
+def _validate_submit_argv(options, request):
+    _check_conflicting_families(options)
+    if "parsable" not in options:
+        raise RequestRejected("parsable_required")
+    for required in ("account", "partition", "time", "nodes", "comment"):
+        if required not in options:
+            raise RequestRejected("constraint_mismatch")
+    _require_option_int(options, "nodes")
+    _require_time_minutes(
+        options, "time", request["rounded_walltime_minutes"]
+    )
+    expected_comment = request["correlation_token"]
+    if options.get("comment") != expected_comment:
+        raise RequestRejected("correlation_mismatch")
+
+
+def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, success_records):
+    cost = 1
+    if outcome.status == "timeout":
+        return make_result(
+            "timeout", "timeout", parser_version=SBATCH_PARSER, remote_cost=cost
+        )
+    if outcome.status == "truncated":
+        return make_result(
+            "truncated",
+            "output_truncated",
+            parser_version=SBATCH_PARSER,
+            remote_cost=cost,
+        )
+    if outcome.status == "exec_error":
+        code = (
+            "tool_path_invalid"
+            if outcome.code == "tool_path_invalid"
+            else "sbatch_unavailable"
+        )
+        return make_result(
+            "unavailable", code, parser_version=SBATCH_PARSER, remote_cost=cost
+        )
+    text = outcome.output.decode("utf-8", "replace")
+    if outcome.returncode == 0:
+        return make_result(
+            "ok",
+            "test_passed" if mode == "test_only" else "submitted",
+            records=success_records(outcome, text),
+            observed_at=utc_now(),
+            parser_version=SBATCH_PARSER,
+            remote_cost=cost,
+        )
+    diagnostics = _sanitized_diagnostic_lines(text)
+    record = {
+        "submitted": False if mode == "test_only" else None,
+        "test_only": mode == "test_only",
+        "exit_status": outcome.returncode,
+        "plan_digest": plan_digest,
+        "renderer_revision": renderer_revision,
+        "diagnostics": diagnostics,
+    }
+    if mode == "submit":
+        record.pop("submitted", None)
+    return make_result(
+        "rejected",
+        "scheduler_rejected",
+        records=[record],
+        observed_at=utc_now(),
+        parser_version=SBATCH_PARSER,
+        remote_cost=cost,
+    )
+
+
+def handle_test_only(obj):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "renderer_revision",
+        "sbatch_argv",
+        "sbatch_script",
+        "constraints",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=(
+            "request_id",
+            "plan_digest",
+            "renderer_revision",
+            "sbatch_argv",
+            "sbatch_script",
+            "constraints",
+        ),
+    )
+    _validate_request_id(obj)
+    plan_digest = _validate_plan_digest(obj.get("plan_digest"), required=True)
+    renderer_revision = obj.get("renderer_revision")
+    if not isinstance(renderer_revision, str):
+        raise RequestRejected("invalid_renderer_revision")
+    if renderer_revision != RENDERER_REVISION:
+        raise RequestRejected("renderer_revision_mismatch")
+    constraints = _validate_test_constraints(obj.get("constraints"))
+    script = _decode_base64_script(obj.get("sbatch_script"))
+    argv = obj.get("sbatch_argv")
+    options = parse_sbatch_options(
+        argv, TEST_ONLY_SBATCH_OPTIONS, mode="test_only"
+    )
+    _verify_test_only_argv(options, constraints)
+    outcome = run_fixed_command(
+        "sbatch",
+        list(argv),
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+        stdin_data=script,
+    )
+
+    def _success_records(_outcome, _text):
+        return [
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "plan_digest": plan_digest,
+                "renderer_revision": renderer_revision,
+                "diagnostics": [],
+            }
+        ]
+
+    return _sbatch_outcome_result(
+        outcome,
+        plan_digest=plan_digest,
+        renderer_revision=renderer_revision,
+        mode="test_only",
+        success_records=_success_records,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Management lifecycle operations
+# ---------------------------------------------------------------------------
+
+
+def _lifecycle_common(obj):
+    plan_digest = _validate_plan_digest(obj.get("plan_digest"))
+    managed_job_id = _validate_optional_identifier(
+        obj.get("managed_job_id"), _JOB_ID_RE, "invalid_managed_job_id"
+    )
+    scheduler_id = _validate_optional_identifier(
+        obj.get("scheduler_id"), _SCHEDULER_ID_RE, "invalid_scheduler_id"
+    )
+    correlation_token = _validate_optional_identifier(
+        obj.get("correlation_token"), _CORRELATION_RE, "invalid_correlation_token"
+    )
+    rounded = obj.get("rounded_walltime_minutes")
+    if rounded is not None:
+        if not _is_int(rounded) or not 1 <= rounded <= 525600:
+            raise RequestRejected("invalid_rounded_walltime")
+    return {
+        "plan_digest": plan_digest,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+        "correlation_token": correlation_token,
+        "rounded_walltime_minutes": rounded,
+    }
+
+
+def _handle_submit(obj, fields):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+        "sbatch_argv",
+        "sbatch_script",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=("request_id", "sbatch_argv", "sbatch_script"),
+    )
+    _validate_request_id(obj)
+    if fields["plan_digest"] is None:
+        raise RequestRejected("missing_plan_digest")
+    if fields["managed_job_id"] is None:
+        raise RequestRejected("missing_managed_job_id")
+    if fields["correlation_token"] is None:
+        raise RequestRejected("missing_correlation_token")
+    if fields["rounded_walltime_minutes"] is None:
+        raise RequestRejected("missing_rounded_walltime")
+    if fields["scheduler_id"] is not None:
+        raise RequestRejected("invalid_scheduler_id")
+    script = _decode_base64_script(obj.get("sbatch_script"))
+    argv = obj.get("sbatch_argv")
+    options = parse_sbatch_options(argv, SUBMIT_SBATCH_OPTIONS, mode="submit")
+    _validate_submit_argv(options, fields)
+    outcome = run_fixed_command(
+        "sbatch",
+        list(argv),
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+        stdin_data=script,
+    )
+
+    def _success_records(_outcome, text):
+        line = text.strip().splitlines()[0] if text.strip() else ""
+        match = re.match(
+            r"^([0-9]{1,20})(?:;([A-Za-z0-9_.-]{1,128}))?$", line
+        )
+        if not match:
+            raise ParserError("malformed sbatch acknowledgment")
+        record = {
+            "scheduler_id": match.group(1),
+            "cluster": match.group(2),
+            "managed_job_id": fields["managed_job_id"],
+            "plan_digest": fields["plan_digest"],
+        }
+        return [record]
+
+    try:
+        return _sbatch_outcome_result(
+            outcome,
+            plan_digest=fields["plan_digest"],
+            renderer_revision=RENDERER_REVISION,
+            mode="submit",
+            success_records=_success_records,
+        )
+    except ParserError:
+        # sbatch exited 0 but did not return a parsable binding: the
+        # submission is uncertain, never retried and never reported as ok.
+        return make_result(
+            "inconclusive",
+            "submit_ack_malformed",
+            parser_version=SBATCH_PARSER,
+            remote_cost=1,
+        )
+
+
+def _handle_observe(obj, fields):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+    }
+    _require_keys(obj, allowed, required=("request_id",))
+    _validate_request_id(obj)
+    scheduler_id = fields["scheduler_id"]
+    if scheduler_id is None:
+        raise RequestRejected("missing_required_filter")
+    user = _current_user()
+    filters = {
+        "partition": None,
+        "queue": None,
+        "managed_job_id": fields["managed_job_id"],
+        "scheduler_id": scheduler_id,
+    }
+    outcome = _inspect_squeue(
+        filters,
+        DEFAULT_TIMEOUT_SECONDS,
+        DEFAULT_MAX_OUTPUT_BYTES,
+        user,
+    )
+    text, failure = _decode_bounded_output(outcome, SQUEUE_PARSER)
+    if failure is not None:
+        failure["remote_cost"] = 1
+        return failure
+    if outcome.returncode != 0:
+        return make_result(
+            "unavailable",
+            "scheduler_unavailable",
+            parser_version=SQUEUE_PARSER,
+            remote_cost=1,
+        )
+    try:
+        rows = _filter_squeue_rows(parse_squeue_rows(text), filters, user)
+    except ParserError:
+        return make_result(
+            "inconclusive",
+            "parser_error",
+            parser_version=SQUEUE_PARSER,
+            remote_cost=1,
+        )
+    if rows:
+        return make_result(
+            "ok",
+            "ok",
+            records=rows,
+            observed_at=utc_now(),
+            parser_version=SQUEUE_PARSER,
+            remote_cost=1,
+        )
+    # squeue hides terminal jobs; a fixed sacct lookup scoped to the same
+    # scheduler id and own user supplies authoritative terminal evidence.
+    outcome = run_fixed_command(
+        "sacct",
+        _sacct_argv(user, scheduler_id),
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    text, failure = _decode_bounded_output(outcome, SACCT_PARSER)
+    if failure is not None:
+        failure["remote_cost"] = 1
+        if failure["status"] == "unavailable":
+            failure["code"] = "accounting_unavailable"
+        return failure
+    if outcome.returncode != 0:
+        return make_result(
+            "unavailable",
+            "accounting_unavailable",
+            parser_version=SACCT_PARSER,
+            remote_cost=1,
+        )
+    try:
+        rows = _filter_sacct_rows(parse_sacct_rows(text), filters, user)
+    except ParserError:
+        return make_result(
+            "inconclusive",
+            "parser_error",
+            parser_version=SACCT_PARSER,
+            remote_cost=1,
+        )
+    return make_result(
+        "ok",
+        "ok",
+        records=rows,
+        observed_at=utc_now(),
+        parser_version=SACCT_PARSER,
+        remote_cost=1,
+    )
+
+
+def _handle_cancel(obj, fields):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+    }
+    _require_keys(obj, allowed, required=("request_id",))
+    _validate_request_id(obj)
+    scheduler_id = fields["scheduler_id"]
+    if scheduler_id is None:
+        raise RequestRejected("missing_required_filter")
+    outcome = run_fixed_command(
+        "scancel",
+        [scheduler_id],
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    cost = 1
+    if outcome.status == "timeout":
+        return make_result(
+            "timeout", "timeout", parser_version="scancel-v1", remote_cost=cost
+        )
+    if outcome.status == "truncated":
+        return make_result(
+            "truncated",
+            "output_truncated",
+            parser_version="scancel-v1",
+            remote_cost=cost,
+        )
+    if outcome.status == "exec_error":
+        code = (
+            "tool_path_invalid"
+            if outcome.code == "tool_path_invalid"
+            else "scancel_unavailable"
+        )
+        return make_result(
+            "unavailable", code, parser_version="scancel-v1", remote_cost=cost
+        )
+    text = outcome.output.decode("utf-8", "replace")
+    if outcome.returncode != 0:
+        return make_result(
+            "rejected",
+            "cancel_rejected",
+            records=[
+                {
+                    "scheduler_id": scheduler_id,
+                    "exit_status": outcome.returncode,
+                    "diagnostics": _sanitized_diagnostic_lines(text),
+                }
+            ],
+            observed_at=utc_now(),
+            parser_version="scancel-v1",
+            remote_cost=cost,
+        )
+    return make_result(
+        "ok",
+        "cancel_requested",
+        records=[{"scheduler_id": scheduler_id, "cancel_requested": True}],
+        observed_at=utc_now(),
+        parser_version="scancel-v1",
+        remote_cost=cost,
+    )
+
+
+def handle_lifecycle(obj):
+    common = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+    }
+    unknown = sorted(set(obj) - common - {"sbatch_argv", "sbatch_script"})
+    if unknown:
+        raise RequestRejected("unknown_field")
+    if obj.get("op") == "SUBMIT":
+        # The frozen LifecycleRequest does not carry rendered argv/script;
+        # SUBMIT accepts them as additive typed fields and requires them.
+        if "sbatch_argv" not in obj or "sbatch_script" not in obj:
+            raise Unsupported("submit_argv_required")
+        if "request_id" not in obj:
+            raise RequestRejected("missing_field")
+        fields = _lifecycle_common(obj)
+        return _handle_submit(obj, fields)
+    if "sbatch_argv" in obj or "sbatch_script" in obj:
+        raise RequestRejected("unknown_field")
+    if "request_id" not in obj:
+        raise RequestRejected("missing_field")
+    fields = _lifecycle_common(obj)
+    if obj.get("op") == "OBSERVE":
+        return _handle_observe(obj, fields)
+    return _handle_cancel(obj, fields)
+
+
+# ---------------------------------------------------------------------------
+# Capabilities and entry point
+# ---------------------------------------------------------------------------
+
+
+def capabilities_payload():
+    return {
+        "helper": HELPER_NAME,
+        "protocol_version": PROTOCOL_VERSION,
+        "min_protocol_version": PROTOCOL_VERSION,
+        "operations": list(OPERATIONS),
+        "inspect_kinds": list(INSPECT_KINDS),
+        "renderer_revision": RENDERER_REVISION,
+        "parser_version": PARSER_VERSION,
+        "max_request_bytes": MAX_REQUEST_BYTES,
+        "max_script_bytes": MAX_SCRIPT_BYTES,
+        "default_timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
+        "default_max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
+        "max_output_bytes_limit": MAX_OUTPUT_BYTES_LIMIT,
+        "tools_dir_env": TOOLS_DIR_ENV,
+    }
+
+
+def run_request(raw):
+    try:
+        obj = parse_request_object(raw)
+    except RequestTooLargeError:
+        return make_result("rejected", "request_too_large")
+    except FrameError:
+        return make_result("unsupported", "unsupported_frame")
+    except RequestRejected as exc:
+        return make_result("rejected", exc.code)
+    if "protocol_version" not in obj:
+        return make_result("unsupported", "unsupported_protocol_version")
+    version = obj.get("protocol_version")
+    if not _is_int(version) or version != PROTOCOL_VERSION:
+        return make_result("unsupported", "unsupported_protocol_version")
+    op = obj.get("op")
+    if not isinstance(op, str) or op not in OPERATIONS:
+        return make_result("unsupported", "unsupported_operation")
+    try:
+        if op == "INSPECT":
+            return handle_inspect(obj)
+        if op == "TEST_ONLY":
+            return handle_test_only(obj)
+        return handle_lifecycle(obj)
+    except Unsupported as exc:
+        return make_result("unsupported", exc.code)
+    except RequestRejected as exc:
+        return make_result("rejected", exc.code)
+
+
+def main(argv=None):
+    check_python(sys.version_info)
+    parser = argparse.ArgumentParser(
+        prog=HELPER_NAME,
+        description=(
+            "Fixed typed Slurm operations helper for computeMCP. "
+            "Reads one JSON request on stdin unless --version, "
+            "--capabilities or --help is given."
+        ),
+        epilog=(
+            "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL. "
+            "No generic EXEC and no arbitrary scheduler argv."
+        ),
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--version",
+        action="store_true",
+        help="print the helper protocol version and exit",
+    )
+    group.add_argument(
+        "--capabilities",
+        action="store_true",
+        help="print the JSON capability document and exit",
+    )
+    args = parser.parse_args(argv)
+    if args.version:
+        sys.stdout.write(
+            "%s protocol %d\n" % (HELPER_NAME, PROTOCOL_VERSION)
+        )
+        return 0
+    if args.capabilities:
+        sys.stdout.write(
+            json.dumps(
+                capabilities_payload(),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        return 0
+    install_signal_handlers()
+    try:
+        raw = read_request_bytes()
+    except RequestTooLargeError:
+        emit_result(make_result("rejected", "request_too_large"))
+        return 0
+    emit_result(run_request(raw))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+

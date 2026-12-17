@@ -4421,3 +4421,110 @@ def test_slurm_docker_port_zero_uses_published_host_port(tmp_path, stubs):
         assert "--connect 2222" not in slurm_log, slurm_log
     finally:
         teardown()
+
+
+# --- Fixed typed helper compatibility (S3a) --------------------------------
+#
+# The typed helper is additive: the legacy shell helper and its stage names
+# above stay untouched.  These checks pin the fixed-path/fixed-argv contract
+# and Python 3.8 compatibility of the new entry point.
+
+
+def test_slurm_ops_helper_is_python38_compatible_and_fixed_interface():
+    ops = BUNDLE_DIR / "computemcp-slurm-ops.py"
+    assert ops.is_file()
+    ast.parse(
+        ops.read_text(encoding="utf-8"),
+        filename=ops.name,
+        feature_version=(3, 8),
+    )
+    for legacy in (
+        "computemcp-provision.sh",
+        "computemcp-container.sh",
+        "computemcp-job.sh",
+        "computemcp-relay.py",
+        "computemcp-mux.py",
+    ):
+        assert (BUNDLE_DIR / legacy).is_file(), legacy
+
+    version = subprocess.run(
+        [sys.executable, str(ops), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert version.returncode == 0, version.stderr
+    assert "computemcp-slurm-ops protocol 1" in version.stdout
+
+    caps = subprocess.run(
+        [sys.executable, str(ops), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0, caps.stderr
+    payload = json.loads(caps.stdout)
+    assert payload["protocol_version"] == 1
+    assert payload["operations"] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+    ]
+    assert "EXEC" not in payload["operations"]
+
+    helped = subprocess.run(
+        [sys.executable, str(ops), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert helped.returncode == 0, helped.stderr
+    assert "INSPECT" in helped.stdout
+    assert "TEST_ONLY" in helped.stdout
+
+
+def test_slurm_ops_helper_has_no_generic_action_or_exec_path(tmp_path):
+    ops = BUNDLE_DIR / "computemcp-slurm-ops.py"
+    marker = tmp_path / "touched"
+    # Arbitrary positional actions/commands are rejected by argparse and never
+    # executed; legacy-style "submit" is not a helper argument.
+    for argv in (
+        ["submit"],
+        ["provision"],
+        ["/bin/sh", "-c", f"touch {marker}"],
+    ):
+        result = subprocess.run(
+            [sys.executable, str(ops), *argv],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 2, (argv, result.returncode, result.stderr)
+        assert "Traceback" not in result.stderr
+    assert not marker.exists()
+
+    # A non-JSON (old/unknown) frame returns an explicit unsupported JSON
+    # result with zero scheduler execution instead of running anything.
+    tool_dir = tmp_path / "empty-tools"
+    tool_dir.mkdir()
+    env = {
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tool_dir),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+    }
+    result = subprocess.run(
+        [sys.executable, str(ops)],
+        input=b"submit\n",
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"Traceback" not in result.stderr
+    payload = json.loads(result.stdout.decode("utf-8"))
+    assert payload["status"] == "unsupported"
+    assert payload["code"] == "unsupported_frame"
+    assert payload["remote_cost"] == 0
+    assert list(tool_dir.iterdir()) == []
