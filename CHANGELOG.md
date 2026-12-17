@@ -41,10 +41,20 @@ semantic versioning.
 - Fixed typed operations helper `computemcp-slurm-ops.py` and
   `bundle-manifest.json` (helper protocol 1, renderer
   `computemcp-slurm-renderer-v1`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
-  `OBSERVE`, `CANCEL` operations over direct helper invocation or mux protocol
-  version 3. Typed JSON, fixed scheduler templates, clean environment, bounded
-  output/timeouts and process-group cleanup replace generic command strings on
-  managed paths.
+  `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` operations over direct helper
+  invocation or mux protocol version 3. Typed JSON, fixed scheduler templates,
+  clean environment, bounded output/timeouts and process-group cleanup replace
+  generic command strings on managed paths.
+- Managed Slurm job lifecycle: canonical submission rendering with
+  `--comment=<correlation_token>` and a bound trusted script settings path,
+  schema-v2 records persisting the frozen rendered plan/settings/scheduler
+  binding atomically before dispatch, login `prepare` before `sbatch` writing a
+  protected per-job settings file that survives `--export=NONE`, typed
+  `ATTACH`/`DETACH` relay operations, and gateway wiring so managed jobs support
+  attach, exec, PTY, files, detach, observe and cancel including restart/
+  reattach through the persisted binding. Missing/incomplete managed bindings
+  and old helper/version-2 peers fail closed without legacy attach or duplicate
+  submit.
 - Optional top-level `[drafts]` and `[pagination]` defaults. Documented
   configuration examples for queue profiles, resource pools, inspection,
   discovery, tests, client grants and draft/pagination defaults in

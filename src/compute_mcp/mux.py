@@ -75,7 +75,15 @@ MIN_PROTOCOL_VERSION = 2
 #: Typed operations carried over v3 streams.  The names match the fixed
 #: helper operations; no generic EXEC operation exists.
 TYPED_OPERATIONS = frozenset(
-    {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+    {
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    }
 )
 #: Stream ``kind`` values that keep their historical relay semantics.
 LEGACY_STREAM_KINDS = frozenset({None, "", "legacy", "relay"})

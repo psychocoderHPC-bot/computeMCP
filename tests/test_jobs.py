@@ -669,3 +669,166 @@ def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):
     again = store.record_rejection(job_id, "scheduler_rejected: bad", now=21.0)
     assert again.charged is False
     assert store.load_record(job_id).state == jobs.TERMINAL
+
+
+def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path):
+    from compute_mcp.slurm_policy import PlanInput, ResourceVector
+    from test_quota_concurrency import plan_for, snapshot_for
+
+    _, snapshot = snapshot_for()
+    plan_input = PlanInput(
+        principal="A", target="rosi", kind="private", request_id="cr2-1"
+    )
+    plan = plan_for(snapshot, "A", "rosi", request_id="cr2-1")
+    store = JobStore(tmp_path / "state")
+    seen = {}
+
+    def factory(record, selected_plan):
+        state_dir = f"/scratch/agent/rosi/state/jobs/{record.job_id}"
+        return {
+            "COMPUTEMCP_SYSTEM": "rosi",
+            "COMPUTEMCP_STORAGE_ROOT": "/scratch/agent",
+            "COMPUTEMCP_STATE_DIR": state_dir,
+            "COMPUTEMCP_JOB_ID": record.job_id,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "A",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_SBATCH_ARGS": "--partition=gpu-debug",
+            "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+            "COMPUTEMCP_NODES": "1",
+            "COMPUTEMCP_CPUS_PER_NODE": "24",
+            "COMPUTEMCP_GPUS_PER_NODE": "1",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+        }
+
+    class Scheduler:
+        def __init__(self):
+            self.submit_calls = 0
+            self.calls = []
+
+        def submit(self, record):
+            self.submit_calls += 1
+            # The durable record must already carry the frozen plan/settings.
+            disk = store.load_record(record.job_id)
+            assert disk.has_managed_binding is True
+            assert disk.settings == record.settings
+            assert disk.settings_path == (
+                f"/scratch/agent/rosi/state/jobs/{record.job_id}"
+                "/srun-rosi.settings"
+            )
+            assert "--comment=" + record.correlation_token in disk.rendered_sbatch_argv
+            assert "--parsable" in disk.rendered_sbatch_argv
+            assert disk.rendered_srun_argv == tuple(plan.rendered.srun_argv)
+            assert disk.rendered_renderer_revision == "computemcp-slurm-renderer-v1"
+            assert disk.rendered_sbatch_script_digest.startswith("sha256:")
+            job_dir = store.job_dir(record.job_id)
+            assert (job_dir / "job.json").stat().st_mode & 0o077 == 0
+            assert (job_dir / "settings.env").stat().st_mode & 0o077 == 0
+            self.calls.append(disk)
+            return "4242"
+
+        def query(self, slurm_job_id):
+            return "PENDING"
+
+        def cancel(self, slurm_job_id):
+            return None
+
+        def find_by_token(self, token):
+            return None
+
+    scheduler = Scheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=10))
+    record = asyncio.run(
+        manager.submit_managed(
+            plan, plan_input, snapshot, settings_factory=factory
+        )
+    )
+    assert scheduler.submit_calls == 1
+    assert record.slurm_job_id == "4242"
+    loaded = store.load_record(record.job_id)
+    assert loaded.has_managed_binding is True
+    assert loaded.settings_path.endswith("/srun-rosi.settings")
+    # Replay after restart returns the original frozen binding unchanged.
+    restarted = JobStore(tmp_path / "state")
+    replay_plan = plan_for(snapshot, "A", "rosi", request_id="cr2-1")
+    admission = restarted.reserve_intent(
+        snapshot,
+        plan_input,
+        replay_plan,
+        settings_factory=factory,
+    )
+    assert admission.status == "replay"
+    assert admission.record is not None
+    assert admission.record.rendered_sbatch_argv == loaded.rendered_sbatch_argv
+    assert admission.record.settings == loaded.settings
+
+
+def test_cr2_invalid_settings_factory_fails_closed_without_dispatch(tmp_path):
+    from compute_mcp.slurm_policy import PlanInput
+    from test_quota_concurrency import plan_for, snapshot_for
+
+    _, snapshot = snapshot_for()
+    plan_input = PlanInput(
+        principal="A", target="rosi", kind="private", request_id="cr2-bad"
+    )
+    plan = plan_for(snapshot, "A", "rosi", request_id="cr2-bad")
+    store = JobStore(tmp_path / "state")
+
+    def raising_factory(record, selected_plan):
+        raise RuntimeError("no settings")
+
+    admission = store.reserve_intent(
+        snapshot, plan_input, plan, settings_factory=raising_factory
+    )
+    assert admission.status == "denied"
+    assert admission.code == "managed_settings_invalid"
+    assert store.scan() == []
+
+    def mismatched_factory(record, selected_plan):
+        return {
+            "COMPUTEMCP_SYSTEM": "rosi",
+            "COMPUTEMCP_STORAGE_ROOT": "/scratch/agent",
+            "COMPUTEMCP_STATE_DIR": "/scratch/agent/rosi/state/jobs/wrong-id",
+            "COMPUTEMCP_JOB_ID": record.job_id,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        }
+
+    denied = store.reserve_intent(
+        snapshot, plan_input, plan, settings_factory=mismatched_factory
+    )
+    assert denied.status == "denied"
+    assert denied.code in ("managed_settings_invalid", "managed_plan_invalid")
+    assert store.scan() == []
+
+
+def test_cr2_v1_record_has_no_managed_binding_after_roundtrip():
+    record = JobRecord.from_dict(
+        {
+            "version": 1,
+            "job_id": jobs.new_job_id(),
+            "request_id": "legacy",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+        }
+    )
+    assert record.schema_version == 1
+    assert record.settings == {}
+    assert record.settings_path is None
+    assert record.rendered_sbatch_argv == ()
+    assert record.rendered_srun_argv == ()
+    assert record.rendered_sbatch_script_digest is None
+    assert record.rendered_renderer_revision is None
+    assert record.has_managed_binding is False
+    payload = record.to_dict()
+    assert payload["version"] == 2
+    assert payload["schema_version"] == 1
+    assert payload["settings"] == {}
+    assert payload["settings_path"] is None
+    assert payload["rendered_sbatch_argv"] == []
+    reloaded = JobRecord.from_dict(payload)
+    assert reloaded.schema_version == 1
+    assert reloaded.has_managed_binding is False

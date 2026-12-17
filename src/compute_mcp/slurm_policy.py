@@ -18,6 +18,7 @@ import importlib.resources
 import json
 import functools
 import math
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -89,6 +90,17 @@ _ALLOWED_OVERRIDE_KEYS = (
     "mem-per-node",
     "mode",
 )
+#: Canonical managed submission binding (CR2).  The helper requires
+#: ``--comment=<correlation_token>`` and a trusted script bound to the protected
+#: per-job settings path; the bonded rendering is the only wire-valid SUBMIT
+#: argv for managed targets.
+_CORRELATION_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_JOB_SCRIPT_MARKER = (
+    'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
+)
+_SETTINGS_PATH_SUFFIX = ".settings"
 
 
 def _readonly(mapping: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -807,6 +819,16 @@ class PlanInput:
 
 
 @dataclass(frozen=True)
+class SubmitBinding:
+    """Per-job identity bound into a canonical managed SUBMIT rendering."""
+
+    managed_job_id: str
+    correlation_token: str
+    settings_path: str
+    job_name: str | None = None
+
+
+@dataclass(frozen=True)
 class RenderedPlan:
     sbatch_argv: tuple[str, ...]
     srun_argv: tuple[str, ...]
@@ -814,6 +836,12 @@ class RenderedPlan:
     renderer_revision: str
     plan_digest: str
     mode: str | None = None
+    # Additive CR2 per-job binding fields.  ``None`` for a plan template or a
+    # test-only rendering; all three are set on a canonical managed submission.
+    managed_job_id: str | None = None
+    correlation_token: str | None = None
+    settings_path: str | None = None
+    job_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -891,6 +919,132 @@ def _trusted_job_script() -> bytes | None:
         return (root / "computemcp-job.sh").read_bytes()
     except Exception:
         return None
+
+
+def _validate_managed_path(value: object, *, what: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise PlanInvalid(f"{what} must be an absolute safe path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise PlanInvalid(f"{what} contains a control character")
+    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+        raise PlanInvalid(f"{what} must be an absolute safe path")
+    if value.endswith("/") or "//" in value:
+        raise PlanInvalid(f"{what} is not a canonical path")
+    parts = value.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        raise PlanInvalid(f"{what} is not a canonical path")
+    return value
+
+
+def validate_managed_settings_path(
+    value: object, *, what: str = "settings_path"
+) -> str:
+    """Validate the canonical, shell-safe absolute per-job settings path."""
+    path = _validate_managed_path(value, what=what)
+    if not path.endswith(_SETTINGS_PATH_SUFFIX):
+        raise PlanInvalid(f"{what} must end with {_SETTINGS_PATH_SUFFIX!r}")
+    return path
+
+
+def managed_settings_path(settings: Mapping[str, object]) -> str:
+    """Derive the canonical ``<state>/srun-<system>.settings`` path."""
+    if not isinstance(settings, Mapping):
+        raise PlanInvalid("managed settings must be a mapping")
+    state_dir = _validate_managed_path(
+        settings.get("COMPUTEMCP_STATE_DIR"), what="COMPUTEMCP_STATE_DIR"
+    )
+    system = settings.get("COMPUTEMCP_SYSTEM")
+    job_id = settings.get("COMPUTEMCP_JOB_ID")
+    ident = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    for value, what in ((system, "COMPUTEMCP_SYSTEM"), (job_id, "COMPUTEMCP_JOB_ID")):
+        if (
+            not isinstance(value, str)
+            or not ident.match(value)
+            or value in (".", "..")
+        ):
+            raise PlanInvalid(f"{what} is invalid")
+    if settings.get("COMPUTEMCP_STORAGE_ROOT") is not None:
+        storage_root = _validate_managed_path(
+            settings.get("COMPUTEMCP_STORAGE_ROOT"),
+            what="COMPUTEMCP_STORAGE_ROOT",
+        )
+        expected_state = f"{storage_root}/{system}/state/jobs/{job_id}"
+        if state_dir != expected_state:
+            raise PlanInvalid(
+                "managed state directory does not match the frozen job path"
+            )
+    return validate_managed_settings_path(
+        f"{state_dir}/srun-{system}.settings", what="settings_path"
+    )
+
+
+def _validated_binding(binding: SubmitBinding) -> tuple[str, SubmitBinding]:
+    if not isinstance(binding, SubmitBinding):
+        raise _invalid_request("binding must be a SubmitBinding")
+    job_id = binding.managed_job_id
+    if (
+        not isinstance(job_id, str)
+        or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", job_id)
+        or job_id in (".", "..")
+    ):
+        raise PlanInvalid("managed job id is invalid")
+    if (
+        not isinstance(binding.correlation_token, str)
+        or not _CORRELATION_TOKEN_RE.match(binding.correlation_token)
+    ):
+        raise PlanInvalid("correlation token is invalid")
+    settings_path = validate_managed_settings_path(binding.settings_path)
+    canonical_job_name = f"computemcp-{job_id}"
+    job_name = (
+        binding.job_name
+        if binding.job_name is not None
+        else canonical_job_name
+    )
+    if (
+        not isinstance(job_name, str)
+        or not _JOB_NAME_RE.match(job_name)
+        or job_name != canonical_job_name
+    ):
+        raise PlanInvalid("job name is not the canonical managed job name")
+    normalized = SubmitBinding(
+        managed_job_id=job_id,
+        correlation_token=binding.correlation_token,
+        settings_path=settings_path,
+        job_name=job_name,
+    )
+    return job_name, normalized
+
+
+def bind_job_script(
+    trusted_script: bytes, settings_path: str
+) -> bytes:
+    """Bind the trusted job script to the protected per-job settings path.
+
+    The export is placed immediately before the canonical ``SETTINGS=`` line so
+    it survives ``--export=NONE`` and any custom Slurm export policy.
+    """
+    validate_managed_settings_path(settings_path)
+    if not isinstance(trusted_script, (bytes, bytearray)):
+        raise PlanInvalid("trusted job script is unavailable")
+    try:
+        text = bytes(trusted_script).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PlanInvalid("trusted job script is not UTF-8") from exc
+    lines = text.splitlines(keepends=True)
+    markers = [
+        index
+        for index, line in enumerate(lines)
+        if line.rstrip("\r\n") == _JOB_SCRIPT_MARKER
+    ]
+    if len(markers) != 1:
+        raise PlanInvalid(
+            "trusted job script has an unexpected settings-file marker"
+        )
+    lines.insert(
+        markers[0],
+        f"export COMPUTEMCP_SRUN_SETTINGS_FILE='{settings_path}'\n",
+    )
+    return "".join(lines).encode("utf-8")
 
 
 def _target_policy_for(
@@ -2905,11 +3059,18 @@ def _verify_rendered_against_plan(
             raise PlanInvalid("srun argv exclusive option is not valid")
 
 
-def _render_plan_impl(plan: EffectivePlan, mode: RenderMode) -> RenderedPlan:
+def _render_plan_impl(
+    plan: EffectivePlan,
+    mode: RenderMode,
+    *,
+    binding: SubmitBinding | None = None,
+) -> RenderedPlan:
     if mode not in ("submit", "test_only"):
         raise _invalid_request("invalid render mode")
     if not isinstance(plan, EffectivePlan):
         raise _invalid_request("plan must be an EffectivePlan")
+    if binding is not None and mode != "submit":
+        raise PlanInvalid("test-only rendering cannot carry a submission binding")
     target, resolved, _managed = _validated_plan_render_inputs(plan)
     try:
         sbatch_args, srun_args = allocation_module.render_args(target, resolved)
@@ -2917,6 +3078,7 @@ def _render_plan_impl(plan: EffectivePlan, mode: RenderMode) -> RenderedPlan:
         raise PlanInvalid("the effective plan does not render to valid flags") from exc
     except AssertionError as exc:
         raise PlanInvalid("the effective plan does not render to valid flags") from exc
+    bound_job_name: str | None = None
     if mode == "test_only":
         sbatch_list: list[str] = []
         for arg in sbatch_args:
@@ -2928,16 +3090,52 @@ def _render_plan_impl(plan: EffectivePlan, mode: RenderMode) -> RenderedPlan:
                 continue
             sbatch_list.append(arg)
         sbatch_list.append(TEST_ONLY_FLAG)
+    elif binding is not None:
+        bound_job_name, normalized = _validated_binding(binding)
+        sbatch_list = []
+        for arg in sbatch_args:
+            name, _value = _option_name(arg)
+            canonical = _canonical_opt_name(name)
+            if (
+                canonical in SUBMISSION_ONLY_PROTOCOL_OPTIONS
+                or canonical == "test-only"
+            ):
+                raise PlanInvalid(
+                    "managed submission options are owned by the renderer"
+                )
+            sbatch_list.append(arg)
+        sbatch_list.extend(
+            (
+                f"--job-name={bound_job_name}",
+                f"--comment={normalized.correlation_token}",
+                "--parsable",
+            )
+        )
     else:
         sbatch_list = list(sbatch_args)
         sbatch_list.extend(SUBMISSION_PROTOCOL_FLAGS)
+    script = _trusted_job_script()
+    if binding is not None:
+        if script is None:
+            raise PlanInvalid("trusted job script is unavailable")
+        script = bind_job_script(script, binding.settings_path)
     rendered = RenderedPlan(
         sbatch_argv=tuple(sbatch_list),
         srun_argv=tuple(srun_args),
-        sbatch_script=_trusted_job_script(),
+        sbatch_script=script,
         renderer_revision=RENDERER_REVISION,
         plan_digest=plan.plan_digest,
         mode=mode,
+        managed_job_id=(
+            binding.managed_job_id if binding is not None else None
+        ),
+        correlation_token=(
+            binding.correlation_token if binding is not None else None
+        ),
+        settings_path=(
+            binding.settings_path if binding is not None else None
+        ),
+        job_name=bound_job_name,
     )
     return rendered
 
@@ -2945,9 +3143,37 @@ def _render_plan_impl(plan: EffectivePlan, mode: RenderMode) -> RenderedPlan:
 def render_plan(
     plan: EffectivePlan, *, mode: RenderMode = "submit"
 ) -> RenderedPlan:
+    """Render the plan template (``submit``) or the test-only variant.
+
+    A template submission carries allocation options and ``--parsable`` but no
+    per-job identity; a managed submission must use
+    :func:`bind_submit_rendering`, which adds ``--comment=<correlation_token>``
+    and binds the trusted script to the protected settings path.
+    """
     if mode not in ("submit", "test_only"):
         raise _invalid_request("invalid render mode")
     rendered = _render_plan_impl(plan, mode)
+    verify_rendered_plan(plan, rendered)
+    return rendered
+
+
+def bind_submit_rendering(
+    plan: EffectivePlan,
+    *,
+    managed_job_id: str,
+    correlation_token: str,
+    settings_path: str,
+    job_name: str | None = None,
+) -> RenderedPlan:
+    """Return the canonical per-job SUBMIT rendering for a managed plan."""
+    binding = SubmitBinding(
+        managed_job_id=managed_job_id,
+        correlation_token=correlation_token,
+        settings_path=settings_path,
+        job_name=job_name,
+    )
+    _validated_binding(binding)
+    rendered = _render_plan_impl(plan, "submit", binding=binding)
     verify_rendered_plan(plan, rendered)
     return rendered
 
@@ -2970,6 +3196,41 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
     _validate_argv(rendered.srun_argv, stage="srun", mode="submit")
     _validate_script(rendered.sbatch_script)
     target, _resolved, managed = _validated_plan_render_inputs(plan)
+    has_binding = (
+        rendered.managed_job_id is not None
+        or rendered.correlation_token is not None
+        or rendered.settings_path is not None
+    )
+    if has_binding:
+        if mode != "submit":
+            raise PlanInvalid("only submission rendering may carry a binding")
+        if (
+            rendered.managed_job_id is None
+            or rendered.correlation_token is None
+            or rendered.settings_path is None
+        ):
+            raise PlanInvalid("rendered plan has an incomplete submission binding")
+        binding = SubmitBinding(
+            managed_job_id=rendered.managed_job_id,
+            correlation_token=rendered.correlation_token,
+            settings_path=rendered.settings_path,
+            job_name=rendered.job_name,
+        )
+        expected = _render_plan_impl(plan, mode, binding=binding)
+        if (
+            rendered.sbatch_argv != expected.sbatch_argv
+            or rendered.srun_argv != expected.srun_argv
+            or rendered.sbatch_script != expected.sbatch_script
+            or rendered.renderer_revision != expected.renderer_revision
+            or rendered.plan_digest != expected.plan_digest
+            or rendered.managed_job_id != expected.managed_job_id
+            or rendered.correlation_token != expected.correlation_token
+            or rendered.settings_path != expected.settings_path
+            or rendered.job_name != expected.job_name
+        ):
+            raise PlanInvalid("rendered plan does not match the effective plan")
+        _verify_rendered_against_plan(plan, rendered, target, managed)
+        return None
     expected = _render_plan_impl(plan, mode)
     if (
         rendered.sbatch_argv != expected.sbatch_argv

@@ -11,7 +11,9 @@
     "TEST_ONLY",
     "SUBMIT",
     "OBSERVE",
-    "CANCEL"
+    "CANCEL",
+    "ATTACH",
+    "DETACH"
   ],
   "inspect_kinds": [
     "partitions",
@@ -31,7 +33,9 @@
     "TEST_ONLY": 1,
     "SUBMIT": 1,
     "OBSERVE": 1,
-    "CANCEL": 1
+    "CANCEL": 1,
+    "ATTACH": 1,
+    "DETACH": 1
   },
   "fixed_tools": [
     "sbatch",

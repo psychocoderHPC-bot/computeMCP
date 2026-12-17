@@ -4525,6 +4525,8 @@ def test_slurm_ops_helper_is_python38_compatible_and_fixed_interface():
         "SUBMIT",
         "OBSERVE",
         "CANCEL",
+        "ATTACH",
+        "DETACH",
     ]
     assert "EXEC" not in payload["operations"]
 

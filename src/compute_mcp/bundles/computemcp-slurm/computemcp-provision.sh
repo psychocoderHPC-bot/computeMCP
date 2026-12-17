@@ -50,9 +50,9 @@ export COMPUTEMCP_BUNDLE_DIR="$SCRIPT_DIR"
 ACTION="${1:-provision}"
 shift || true
 case "$ACTION" in
-    submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status) ;;
+    prepare|submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status) ;;
     *)
-        echo "Usage: bash $0 [submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status] [job_id]" >&2
+        echo "Usage: bash $0 [prepare|submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status] [job_id]" >&2
         exit 2
         ;;
 esac
@@ -453,7 +453,7 @@ if [ "$CONTAINER_PORT" != 0 ] && [ "$PORT" != 0 ] && [ "$PORT" = "$CONTAINER_POR
 fi
 # Only the stages that build/start a container need the clean base; teardown
 # and status must keep working without re-supplying it.
-if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = submit ] || [ "$ACTION" = provision ]; }; then
+if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ] || [ "$ACTION" = provision ]; }; then
     if [ "$RUNTIME" = docker ]; then
         echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
         exit 2
@@ -921,6 +921,30 @@ write_settings() {
     chmod 600 "$FILE"
 }
 
+# --- Prepare stage (managed typed helper) ----------------------------------
+# Runs the trusted login-side preparation (hooks + container ensure/configure +
+# durable state + protected per-job settings file) WITHOUT running sbatch.  The
+# typed helper calls this immediately before its own validated sbatch so an
+# allocation can never be created before its settings exist.
+prepare_allocation() {
+    apply_provision_env
+    select_home
+    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+    ensure_container
+    printf '%s\n' slurm > "$STATE/mode"
+    printf '%s\n' "$ROOT_MODE" > "$STATE/root_mode"
+    printf '%s\n' "$JOB_KIND" > "$STATE/job_kind"
+    [ -z "$CLEAN_HOME" ] || printf '%s\n' "$CLEAN_HOME" > "$STATE/clean_home"
+    printf '%s\n' "$HOST_HOME" > "$STATE/home"
+    printf '%s\n' "$NAME" > "$STATE/instance"
+    printf '%s\n' "$RUNTIME" > "$STATE/container.runtime"
+    clear_stale_runtime_state
+    local SETTINGS="$STATE/srun-$SYSTEM.settings"
+    write_settings "$SETTINGS"
+    printf 'STATE_DIR %s\n' "$STATE"
+    printf 'SETTINGS_PATH %s\n' "$SETTINGS"
+}
+
 # --- Submit stage -----------------------------------------------------------
 submit_allocation() {
     apply_provision_env
@@ -1181,6 +1205,10 @@ case "$ACTION" in
         fi
         [ -n "$STATUS_PORT" ] || STATUS_PORT=none
         printf 'endpoint: 127.0.0.1:%s\n' "$STATUS_PORT"
+        exit 0
+        ;;
+    prepare)
+        prepare_allocation
         exit 0
         ;;
     observe)

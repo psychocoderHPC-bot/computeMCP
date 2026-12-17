@@ -577,7 +577,15 @@ def test_mux_constants_negotiate_v3_with_v2_minimum():
     assert PROTOCOL_VERSION == 3
     assert MIN_PROTOCOL_VERSION == 2
     assert TYPED_OPERATIONS == frozenset(
-        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+        {
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "OBSERVE",
+            "CANCEL",
+            "ATTACH",
+            "DETACH",
+        }
     )
 
 

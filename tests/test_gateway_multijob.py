@@ -1107,6 +1107,13 @@ def managed_raw() -> dict:
                     "source": "computemcp-slurm",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/rosi",
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "host-home": "/scratch/agent/rosi/home",
+                },
                 "slurm": {
                     "resource-pool": "rosi-pool",
                     "default-queue": "short",
@@ -2163,6 +2170,146 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
         )
         assert resp.status == 404
         assert len(env.helper.requests) == before
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_r9_incomplete_managed_binding_fails_closed_without_duplicate_submit(
+    tmp_path,
+):
+    from compute_mcp import jobs as jobs_mod
+    from compute_mcp.slurm_policy import ResourceVector
+
+    env = await open_managed_gateway(tmp_path)
+    try:
+        gw = env.gw
+        gw._ensure_jobs()
+        store = gw.job_store
+        incomplete = jobs_mod.JobRecord(
+            job_id=jobs_mod.new_job_id(),
+            request_id="incomplete-ready",
+            owner_client_id="A",
+            target="rosi",
+            kind="private",
+            schema_version=2,
+            state=jobs_mod.READY,
+            slurm_job_id="55555",
+            queue="short",
+            partition="gpu-debug",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=24, memory_mib=64000
+            ),
+            walltime_minutes=10,
+            plan_digest="sha256:" + "b" * 64,
+            policy_revision="sha256:" + "c" * 64,
+            correlation_token="cmcp-broken",
+            scheduler_binding="cmcp-broken",
+        )
+        store.save_record(incomplete)
+        assert incomplete.has_managed_binding is False
+        assert gw._managed_record_complete(incomplete) is False
+
+        class NeverLegacy:
+            def __init__(self):
+                self.calls = 0
+
+            async def attach(self, record):
+                self.calls += 1
+                raise AssertionError("legacy attach must never run")
+
+        spy = NeverLegacy()
+        gw.provisioner = spy
+        env.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[{"scheduler_id": "55555", "state": "RUNNING"}],
+        )
+        assert await gw._managed_attach_dispatch(incomplete) is None
+        assert await gw._managed_detach_dispatch(incomplete) is False
+        await gw._reattach_ready_jobs("rosi")
+        assert spy.calls == 0
+        assert store.load_record(incomplete.job_id).state == jobs_mod.READY
+        assert store.load_record(incomplete.job_id).charged is True
+
+        client = await managed_client(gw)
+        try:
+            resp = await client.post(
+                "/v1/exec",
+                headers=auth("tok-a"),
+                json={
+                    "target": "rosi",
+                    "job_id": incomplete.job_id,
+                    "command": "id",
+                },
+            )
+            assert resp.status == 409, await resp.text()
+
+            try:
+                await gw._managed_submit_dispatch(incomplete)
+            except jobs_mod.SchedulerRejected as exc:
+                assert str(exc) == "managed_binding_missing"
+            else:
+                raise AssertionError("expected SchedulerRejected")
+            assert env.helper.submission_requests == 0
+        finally:
+            await client.close()
+
+        # A STARTING record with an incomplete binding is not attached and
+        # keeps its full charge.
+        starting = jobs_mod.JobRecord(
+            job_id=jobs_mod.new_job_id(),
+            request_id="incomplete-starting",
+            owner_client_id="A",
+            target="rosi",
+            kind="private",
+            schema_version=2,
+            state=jobs_mod.STARTING,
+            slurm_job_id="55555",
+            queue="short",
+            partition="gpu-debug",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=24, memory_mib=64000
+            ),
+            walltime_minutes=10,
+            plan_digest="sha256:" + "d" * 64,
+            policy_revision="sha256:" + "e" * 64,
+            correlation_token="cmcp-broken2",
+            scheduler_binding="cmcp-broken2",
+        )
+        store.save_record(starting)
+        await gw.poll_jobs_once()
+        after = store.load_record(starting.job_id)
+        assert after.state == jobs_mod.STARTING
+        assert after.charged is True
+        assert after.relay_endpoint is None
+        assert spy.calls == 0
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_r9_managed_submit_without_settings_source_fails_closed(tmp_path):
+    raw = managed_raw()
+    raw["targets"]["rosi"]["container"].pop("storage-root")
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        client = await managed_client(env.gw)
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "no-settings-source"},
+        )
+        assert resp.status == 422, await resp.text()
+        body = await resp.json()
+        assert body["code"] in (
+            "managed_settings_invalid",
+            "plan_invalid",
+        )
+        assert env.helper.submission_requests == 0
+        assert env.gw.job_store.scan() == []
         await client.close()
     finally:
         await env.gw.stop()

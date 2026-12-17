@@ -129,6 +129,26 @@ SUBMIT_ARGV_NO_ACCOUNT_QOS = tuple(
     for arg in SUBMIT_ARGV
     if not arg.startswith("--account") and not arg.startswith("--qos")
 )
+SETTINGS_STATE_DIR = "/scratch/agent/rosi/state/jobs/job-1"
+SETTINGS_PATH = SETTINGS_STATE_DIR + "/srun-rosi.settings"
+MANAGED_SETTINGS = {
+    "COMPUTEMCP_SYSTEM": "rosi",
+    "COMPUTEMCP_STORAGE_ROOT": "/scratch/agent",
+    "COMPUTEMCP_STATE_DIR": SETTINGS_STATE_DIR,
+    "COMPUTEMCP_JOB_ID": "job-1",
+    "COMPUTEMCP_JOB_KIND": "private",
+    "COMPUTEMCP_CLIENT_ID": "agent",
+    "COMPUTEMCP_ROOT_MODE": "fakeroot",
+    "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+    "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+    "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+    "COMPUTEMCP_NODES": "1",
+    "COMPUTEMCP_CPUS_PER_NODE": "24",
+    "COMPUTEMCP_GPUS_PER_NODE": "1",
+    "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+    "COMPUTEMCP_SBATCH_ARGS": "",
+    "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+}
 
 
 def _target(tmp_path: Path, *, deploy_dir: str = "/scratch/agent/bundle") -> TargetConfig:
@@ -187,6 +207,9 @@ def _submit(request_id: str = "req-submit", **overrides) -> LifecycleRequest:
         sbatch_script=TRUSTED_SCRIPT,
         renderer_revision=RENDERER_REVISION,
         constraints=TEST_CONSTRAINTS,
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
+        timeout_s=30,
     )
     values.update(overrides)
     return LifecycleRequest(**values)
@@ -620,8 +643,12 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         "scheduler_id",
         "correlation_token",
         "rounded_walltime_minutes",
+        "renderer_revision",
         "sbatch_argv",
         "sbatch_script",
+        "settings",
+        "settings_path",
+        "timeout_s",
         "use_site_account",
         "use_site_qos",
     }
@@ -939,7 +966,15 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
     assert manifest.min_helper_protocol == 1
     assert manifest.renderer_revision == RENDERER_REVISION
     assert frozenset(manifest.operations) == frozenset(
-        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+        {
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "OBSERVE",
+            "CANCEL",
+            "ATTACH",
+            "DETACH",
+        }
     )
     names = {name for name, _ in contents.files}
     assert set(manifest.files) == names
@@ -1692,6 +1727,8 @@ async def test_site_default_plan_transport_transmits_authorization_bits():
         managed_job_id="job-1",
         correlation_token="tok-abc123",
         request_id="wire-submit-test",
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
     )
     assert submit_result.status == "ok", submit_result
     payload = captured[-1]
@@ -1986,6 +2023,54 @@ def _real_bundle_dir() -> Path:
     )
 
 
+def _real_bundle_with_stub_provision(tmp_path: Path) -> Path:
+    """Real mux/helper/job.sh bundle with a deterministic login prepare stub."""
+    source = _real_bundle_dir()
+    dest = tmp_path / "real-bundle"
+    shutil.copytree(source, dest)
+    stub = dest / "computemcp-provision.sh"
+    stub.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+ACTION="${1:-}"; JOB_ID="${2:-}"
+if [ "$ACTION" = prepare ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"; SYSTEM="${COMPUTEMCP_SYSTEM:?}"
+  mkdir -p "$STATE"; chmod 700 "$STATE"
+  SETTINGS="$STATE/srun-$SYSTEM.settings"
+  {
+    printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
+  } > "$SETTINGS.tmp"
+  chmod 600 "$SETTINGS.tmp"
+  mv -- "$SETTINGS.tmp" "$SETTINGS"
+elif [ "$ACTION" = attach ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  printf 'cn1\n' > "$STATE/ready"
+  printf '2345\n' > "$STATE/container.port"
+  printf 'ENDPOINT 127.0.0.1:43210\n'
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return dest
+
+
+def _managed_settings_for_path(root: Path, job_id: str = "job-1"):
+    storage_root = str(root)
+    state_dir = f"{storage_root}/rosi/state/jobs/{job_id}"
+    settings = dict(MANAGED_SETTINGS)
+    settings.update(
+        {
+            "COMPUTEMCP_STORAGE_ROOT": storage_root,
+            "COMPUTEMCP_STATE_DIR": state_dir,
+            "COMPUTEMCP_JOB_ID": job_id,
+        }
+    )
+    return settings, state_dir + "/srun-rosi.settings"
+
+
 def _make_lifecycle_tools(tmp_path: Path, *, barrier_root: Path | None = None):
     """Create fake scheduler tools for the real typed helper lifecycle."""
     tools_dir = tmp_path / "lifecycle-tools"
@@ -2197,12 +2282,20 @@ async def _read_stream_exact(stream, size, timeout=5.0):
 async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_pty(
     tmp_path,
 ):
-    bundle_dir = _real_bundle_dir()
+    bundle_dir = _real_bundle_with_stub_provision(tmp_path)
     mux_helper = bundle_dir / "computemcp-mux.py"
     barrier_root = tmp_path / "barriers"
     barrier_root.mkdir()
     tools_dir, log_path = _make_lifecycle_tools(
         tmp_path, barrier_root=barrier_root
+    )
+    settings, settings_path = _managed_settings_for_path(
+        tmp_path / "store"
+    )
+    from compute_mcp.slurm_policy import bind_job_script as _bind_job_script
+
+    bound_submit_script = _bind_job_script(
+        (bundle_dir / "computemcp-job.sh").read_bytes(), settings_path
     )
     env = dict(os.environ)
     env.update(
@@ -2279,7 +2372,13 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
 
         assert await pty_roundtrip(b"mid\n") == b"mid\n"
         submit_result = await client.lifecycle(
-            target, _submit("t02-real-submit")
+            target,
+            _submit(
+                "t02-real-submit",
+                settings=settings,
+                settings_path=settings_path,
+                sbatch_script=bound_submit_script,
+            ),
         )
         assert submit_result.status == "ok", submit_result
         assert submit_result.code == "submitted"
@@ -2291,6 +2390,36 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
         )
         assert observe_result.status == "ok", observe_result
         assert observe_result.records[0]["state"] == "RUNNING"
+
+        attach_result = await client.attach_job(
+            target,
+            request_id="t02-real-attach",
+            managed_job_id="job-1",
+            scheduler_id="12345",
+            plan_digest=PLAN_DIGEST,
+            settings=settings,
+            settings_path=settings_path,
+            correlation_token="tok-abc123",
+            timeout_s=10,
+        )
+        assert attach_result.status == "ok", attach_result
+        assert attach_result.code == "attached"
+        assert attach_result.records[0]["node"] == "cn1"
+        assert attach_result.records[0]["relay_endpoint"] == "127.0.0.1:43210"
+        assert attach_result.records[0]["container_endpoint"] == "cn1:2345"
+        detach_result = await client.detach_job(
+            target,
+            request_id="t02-real-detach",
+            managed_job_id="job-1",
+            plan_digest=PLAN_DIGEST,
+            scheduler_id="12345",
+            settings=settings,
+            settings_path=settings_path,
+            correlation_token="tok-abc123",
+            timeout_s=10,
+        )
+        assert detach_result.status == "ok", detach_result
+        assert detach_result.code == "detached"
 
         cancel_result = await client.lifecycle(
             target, _cancel("t02-real-cancel")
@@ -2316,7 +2445,10 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
         assert len(test_only_entries) == 1
         assert len(submit_entries) == 1
         assert base64.b64decode(test_only_entries[0]["stdin"]) == TRUSTED_SCRIPT
-        assert base64.b64decode(submit_entries[0]["stdin"]) == TRUSTED_SCRIPT
+        assert (
+            base64.b64decode(submit_entries[0]["stdin"])
+            == bound_submit_script
+        )
         for entry in entries:
             assert entry["env"] == {
                 "PATH": str(tools_dir),
@@ -2439,3 +2571,225 @@ def test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest():
     assert "computemcp-mux.py" in manifest.files
     contents = load_bundle("computemcp-slurm")
     assert dict(contents.files)["computemcp-mux.py"].decode("utf-8") == text
+
+
+# ---------------------------------------------------------------------------
+# CR2: managed binding settings and ATTACH/DETACH typed transport
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSession:
+    """Minimal injected session honoring the typed request contract."""
+
+    def __init__(self, *, protocol: int = 3):
+        self.negotiated_protocol = protocol
+        self.capabilities = (
+            TYPED_OPERATIONS if protocol >= 3 else frozenset()
+        )
+        self.requests: list[tuple[str, dict, str]] = []
+
+    async def request(self, op, payload, *, request_id, timeout=None):
+        self.requests.append((op, dict(payload), request_id))
+        observed = "2023-11-14T22:13:20Z"
+        if op == "ATTACH":
+            return {
+                "status": "ok",
+                "code": "attached",
+                "records": [
+                    {
+                        "managed_job_id": payload.get("managed_job_id"),
+                        "scheduler_id": payload.get("scheduler_id"),
+                        "node": "cn1",
+                        "relay_endpoint": "127.0.0.1:43210",
+                        "container_endpoint": "cn1:2345",
+                    }
+                ],
+                "observed_at": observed,
+                "parser_version": "computemcp-provision-attach-v1",
+                "remote_cost": 1,
+            }
+        if op == "DETACH":
+            return {
+                "status": "ok",
+                "code": "detached",
+                "records": [
+                    {
+                        "managed_job_id": payload.get("managed_job_id"),
+                        "detached": True,
+                    }
+                ],
+                "observed_at": observed,
+                "parser_version": "computemcp-provision-detach-v1",
+                "remote_cost": 1,
+            }
+        return {
+            "status": "ok",
+            "code": "ok",
+            "records": [],
+            "observed_at": observed,
+            "parser_version": "stub",
+            "remote_cost": 0,
+        }
+
+
+async def test_cr2_attach_and_detach_transport_payloads():
+    session = _RecordingSession()
+    client = SlurmOpsTransport("rosi", session=session)
+    target = _target(Path("/tmp"))
+
+    attached = await client.attach_job(
+        target,
+        request_id="attach-1",
+        managed_job_id="job-1",
+        scheduler_id="12345",
+        plan_digest=PLAN_DIGEST,
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
+        correlation_token="tok-abc123",
+        timeout_s=30,
+    )
+    assert attached.status == "ok", attached
+    assert attached.code == "attached"
+    assert attached.records[0]["relay_endpoint"] == "127.0.0.1:43210"
+    op, payload, rid = session.requests[-1]
+    assert (op, rid) == ("ATTACH", "attach-1")
+    assert payload["op"] == "ATTACH"
+    assert payload["managed_job_id"] == "job-1"
+    assert payload["scheduler_id"] == "12345"
+    assert payload["settings"] == MANAGED_SETTINGS
+    assert payload["settings_path"] == SETTINGS_PATH
+    assert payload["timeout_s"] == 30
+    assert "sbatch_argv" not in payload
+
+    detached = await client.detach_job(
+        target,
+        request_id="detach-1",
+        managed_job_id="job-1",
+        plan_digest=PLAN_DIGEST,
+        scheduler_id="12345",
+        settings=MANAGED_SETTINGS,
+        settings_path=SETTINGS_PATH,
+        correlation_token="tok-abc123",
+        timeout_s=30,
+    )
+    assert detached.status == "ok", detached
+    assert detached.code == "detached"
+    op, payload, rid = session.requests[-1]
+    assert (op, rid) == ("DETACH", "detach-1")
+    assert payload["settings_path"] == SETTINGS_PATH
+    assert "sbatch_argv" not in payload
+
+
+async def test_cr2_transport_rejects_invalid_settings_and_binding():
+    session = _RecordingSession()
+    client = SlurmOpsTransport("rosi", session=session)
+    target = _target(Path("/tmp"))
+
+    # Missing settings on attach/detach/submit_plan never reaches the helper.
+    for coro in (
+        client.attach_job(
+            target,
+            request_id="a",
+            managed_job_id="job-1",
+            scheduler_id="12345",
+            plan_digest=PLAN_DIGEST,
+            settings=None,
+            settings_path=SETTINGS_PATH,
+        ),
+        client.detach_job(
+            target,
+            request_id="d",
+            managed_job_id="job-1",
+            plan_digest=PLAN_DIGEST,
+            settings=None,
+            settings_path=SETTINGS_PATH,
+        ),
+    ):
+        result = await coro
+        assert result.status == "rejected"
+        assert result.code == "managed_settings_required"
+    assert session.requests == []
+
+    bad_cases = [
+        (
+            _submit("bad-settings", settings=None),
+            "invalid_settings",
+        ),
+        (
+            _submit("bad-path", settings_path=SETTINGS_PATH + ".other"),
+            "settings_path_mismatch",
+        ),
+        (
+            _submit("bad-token", correlation_token="tok-other"),
+            "correlation_mismatch",
+        ),
+        (
+            _submit(
+                "bad-argv",
+                sbatch_argv=tuple(
+                    a for a in SUBMIT_ARGV if not a.startswith("--comment=")
+                ),
+            ),
+            "correlation_mismatch",
+        ),
+        (
+            _submit(
+                "bad-settings-key",
+                settings={**MANAGED_SETTINGS, "UNEXPECTED": "x"},
+            ),
+            "invalid_settings",
+        ),
+        (
+            _submit("bad-timeout", timeout_s=0),
+            "invalid_timeout",
+        ),
+    ]
+    for request, code in bad_cases:
+        result = await client.lifecycle(target, request)
+        assert result.status == "rejected", (code, result)
+        assert result.code == code, (code, result)
+    assert session.requests == []
+
+    plan = _managed_plan(
+        mode="submit", argv=SUBMIT_ARGV
+    )
+    missing = await client.submit_plan(
+        target,
+        plan,
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        request_id="plan-no-settings",
+    )
+    assert missing.status == "rejected"
+    assert missing.code == "managed_settings_required"
+    assert session.requests == []
+
+
+async def test_cr2_v2_session_attach_detach_unsupported_without_commands():
+    session = _RecordingSession(protocol=2)
+    client = SlurmOpsTransport("rosi", session=session)
+    target = _target(Path("/tmp"))
+    for coro in (
+        client.attach_job(
+            target,
+            request_id="a",
+            managed_job_id="job-1",
+            scheduler_id="12345",
+            plan_digest=PLAN_DIGEST,
+            settings=MANAGED_SETTINGS,
+            settings_path=SETTINGS_PATH,
+        ),
+        client.detach_job(
+            target,
+            request_id="d",
+            managed_job_id="job-1",
+            plan_digest=PLAN_DIGEST,
+            settings=MANAGED_SETTINGS,
+            settings_path=SETTINGS_PATH,
+        ),
+    ):
+        result = await coro
+        assert result.status == "unsupported"
+        assert result.code == "unsupported_protocol"
+        assert result.remote_cost == 0
+    assert session.requests == []

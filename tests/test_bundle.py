@@ -623,7 +623,15 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert manifest.min_helper_protocol == 1
     assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
     assert frozenset(manifest.operations) == frozenset(
-        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+        {
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "OBSERVE",
+            "CANCEL",
+            "ATTACH",
+            "DETACH",
+        }
     )
     assert set(manifest.files) == set(files)
     for legacy in _BUNDLE_FILES:

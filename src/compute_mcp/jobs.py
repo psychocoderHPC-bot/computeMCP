@@ -43,7 +43,7 @@ import socket
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Protocol, Sequence
@@ -67,6 +67,16 @@ SUBMISSION_UNKNOWN = "submission_unknown"
 # the cluster shares.
 REMOTE_STATE_TARGET = "target"
 REMOTE_STATE_GATEWAY = "gateway"
+
+#: The only settings values allowed to carry newlines (the legacy
+#: ``COMPUTEMCP_*_ARGS`` / ``COMPUTEMCP_PROVISION_ENV`` contract).
+_MULTILINE_SETTINGS = frozenset(
+    {
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+    }
+)
 
 VALID_STATES = frozenset(
     {
@@ -467,6 +477,13 @@ class JobRecord:
     uncertainty_code: str | None = None
     owner_bucket: str | None = None
     shared: bool = False
+    # -- additive CR2 frozen managed binding/settings fields ---------------
+    settings: dict[str, str] = field(default_factory=dict)
+    settings_path: str | None = None
+    rendered_sbatch_argv: tuple[str, ...] = ()
+    rendered_srun_argv: tuple[str, ...] = ()
+    rendered_sbatch_script_digest: str | None = None
+    rendered_renderer_revision: str | None = None
 
     def __post_init__(self) -> None:
         validate_job_id(self.job_id)
@@ -515,6 +532,43 @@ class JobRecord:
                         raise JobError(f"invalid resource value for {name!r}")
                     values[name] = value
                 self.resources = ResourceVector(**values)
+        if not isinstance(self.settings, dict):
+            raise JobError("settings must be a dict")
+        cleaned_settings: dict[str, str] = {}
+        for key, value in self.settings.items():
+            if not isinstance(key, str) or not key or not isinstance(value, str):
+                raise JobError("settings must map non-empty strings to strings")
+            if any(ch in key for ch in ("\x00", "\r", "\n")):
+                raise JobError("settings keys contain a forbidden character")
+            if "\x00" in value or "\r" in value:
+                raise JobError(f"setting {key!r} contains a forbidden character")
+            if "\n" in value and key not in _MULTILINE_SETTINGS:
+                raise JobError(f"setting {key!r} contains a newline")
+            cleaned_settings[key] = value
+        self.settings = cleaned_settings
+        for attr in ("rendered_sbatch_argv", "rendered_srun_argv"):
+            value = getattr(self, attr)
+            if isinstance(value, list):
+                value = tuple(value)
+                setattr(self, attr, value)
+            if not isinstance(value, tuple) or any(
+                not isinstance(item, str) or not item for item in value
+            ):
+                raise JobError(f"{attr} must be a tuple of argument strings")
+        if self.settings_path is not None and (
+            not isinstance(self.settings_path, str) or not self.settings_path
+        ):
+            raise JobError("settings_path must be a non-empty string or None")
+        if self.rendered_sbatch_script_digest is not None and (
+            not isinstance(self.rendered_sbatch_script_digest, str)
+            or not self.rendered_sbatch_script_digest.startswith("sha256:")
+        ):
+            raise JobError("rendered script digest is invalid")
+        if self.rendered_renderer_revision is not None and (
+            not isinstance(self.rendered_renderer_revision, str)
+            or not self.rendered_renderer_revision
+        ):
+            raise JobError("rendered renderer revision is invalid")
         if self.owner_bucket is None:
             self.owner_bucket = self.owner_client_id
         if not isinstance(self.owner_bucket, str) or not self.owner_bucket:
@@ -529,6 +583,26 @@ class JobRecord:
     def legacy(self) -> bool:
         """Whether this record was backfilled from a version-1 snapshot."""
         return self.schema_version < 2
+
+    @property
+    def has_managed_binding(self) -> bool:
+        """Whether the frozen plan/settings/binding was persisted.
+
+        A managed record without a complete binding must fail closed on attach
+        and submission instead of falling back to target defaults or the
+        legacy shell stage.
+        """
+        return bool(
+            self.schema_version >= 2
+            and self.plan_digest is not None
+            and self.policy_revision is not None
+            and self.settings
+            and self.settings_path
+            and self.rendered_sbatch_argv
+            and self.rendered_renderer_revision
+            and self.rendered_sbatch_script_digest
+            and self.correlation_token
+        )
 
     # -- serialisation ------------------------------------------------------
 
@@ -579,6 +653,12 @@ class JobRecord:
             "uncertainty_code": self.uncertainty_code,
             "owner_bucket": self.owner_bucket,
             "shared": self.shared,
+            "settings": dict(self.settings),
+            "settings_path": self.settings_path,
+            "rendered_sbatch_argv": list(self.rendered_sbatch_argv),
+            "rendered_srun_argv": list(self.rendered_srun_argv),
+            "rendered_sbatch_script_digest": self.rendered_sbatch_script_digest,
+            "rendered_renderer_revision": self.rendered_renderer_revision,
         }
 
     @classmethod
@@ -622,6 +702,12 @@ class JobRecord:
                 "uncertainty_code": None,
                 "owner_bucket": str(payload["owner_client_id"]),
                 "shared": str(payload["kind"]) == "shared",
+                "settings": {},
+                "settings_path": None,
+                "rendered_sbatch_argv": (),
+                "rendered_srun_argv": (),
+                "rendered_sbatch_script_digest": None,
+                "rendered_renderer_revision": None,
             }
         else:
             extra = {
@@ -640,6 +726,20 @@ class JobRecord:
                 "owner_bucket": payload.get("owner_bucket")
                 or str(payload["owner_client_id"]),
                 "shared": bool(payload.get("shared", str(payload["kind"]) == "shared")),
+                "settings": dict(payload.get("settings") or {}),
+                "settings_path": payload.get("settings_path"),
+                "rendered_sbatch_argv": tuple(
+                    payload.get("rendered_sbatch_argv") or ()
+                ),
+                "rendered_srun_argv": tuple(
+                    payload.get("rendered_srun_argv") or ()
+                ),
+                "rendered_sbatch_script_digest": payload.get(
+                    "rendered_sbatch_script_digest"
+                ),
+                "rendered_renderer_revision": payload.get(
+                    "rendered_renderer_revision"
+                ),
             }
         return cls(
             job_id=str(payload["job_id"]),
@@ -1191,16 +1291,9 @@ class JobStore:
 
     def write_settings(self, job_id: str, settings: Mapping[str, Any]) -> None:
         """Write ``settings.env`` in ``KEY=VALUE`` form, atomically."""
-        lines = []
-        for key in sorted(settings):
-            value = settings[key]
-            text = str(value)
-            if "\n" in text or "\r" in text:
-                raise JobError(f"setting {key!r} contains a newline")
-            lines.append(f"{key}={text}\n")
         self.ensure_job_dir(job_id)
         _atomic_write_bytes(
-            self._file(job_id, "settings.env"), "".join(lines).encode("utf-8")
+            self._file(job_id, "settings.env"), self._settings_bytes(settings)
         )
 
     def read_settings(self, job_id: str) -> str | None:
@@ -1367,7 +1460,11 @@ class JobStore:
         for key in sorted(settings):
             value = settings[key]
             text = str(value)
-            if "\n" in text or "\r" in text:
+            if any(ch in str(key) for ch in ("\x00", "\r", "\n")):
+                raise JobError("setting key contains a forbidden character")
+            if "\x00" in text or "\r" in text:
+                raise JobError(f"setting {key!r} contains a forbidden character")
+            if "\n" in text and key not in _MULTILINE_SETTINGS:
                 raise JobError(f"setting {key!r} contains a newline")
             lines.append(f"{key}={text}\n")
         return "".join(lines).encode("utf-8")
@@ -1402,6 +1499,10 @@ class JobStore:
             "pool_id": record.pool_id,
             "owner_bucket": record.owner_bucket,
             "scheduler_binding": record.scheduler_binding,
+            "settings_path": record.settings_path,
+            "rendered_sbatch_script_digest": (
+                record.rendered_sbatch_script_digest
+            ),
             "updated_at": now,
         }
 
@@ -1505,6 +1606,7 @@ class JobStore:
         plan: Any,
         *,
         now: float | None = None,
+        settings_factory: Callable[[JobRecord, Any], Mapping[str, str]] | None = None,
     ) -> Admission:
         """Atomically validate, reserve and persist a managed job intent.
 
@@ -1803,6 +1905,11 @@ class JobStore:
             job_id = new_job_id()
             dispatch_token = "dispatch-" + uuid.uuid4().hex
             correlation_token = new_correlation_token()
+            initial_settings = (
+                dict(settings)
+                if isinstance(settings, Mapping)
+                else {}
+            )
             record = JobRecord(
                 job_id=job_id,
                 request_id=request_id,
@@ -1831,12 +1938,114 @@ class JobStore:
                 uncertainty_code=None,
                 owner_bucket=owner_bucket,
                 shared=kind == "shared",
+                settings=initial_settings,
             )
+            if settings_factory is not None:
+                try:
+                    built = settings_factory(record, plan)
+                except Exception:  # noqa: BLE001 - fail closed before dispatch
+                    return Admission(
+                        ADMISSION_DENIED,
+                        code="managed_settings_invalid",
+                    )
+                if not isinstance(built, Mapping) or not built:
+                    return Admission(
+                        ADMISSION_DENIED,
+                        code="managed_settings_invalid",
+                    )
+                managed_settings: dict[str, str] = {}
+                for key, value in built.items():
+                    if (
+                        not isinstance(key, str)
+                        or not key
+                        or not isinstance(value, str)
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED,
+                            code="managed_settings_invalid",
+                        )
+                    if any(ch in key for ch in ("\x00", "\r", "\n")):
+                        return Admission(
+                            ADMISSION_DENIED,
+                            code="managed_settings_invalid",
+                        )
+                    if "\x00" in value or "\r" in value:
+                        return Admission(
+                            ADMISSION_DENIED,
+                            code="managed_settings_invalid",
+                        )
+                    if "\n" in value and key not in _MULTILINE_SETTINGS:
+                        return Admission(
+                            ADMISSION_DENIED,
+                            code="managed_settings_invalid",
+                        )
+                    managed_settings[key] = value
+                try:
+                    from . import slurm_policy as _policy_module
+
+                    settings_path = _policy_module.managed_settings_path(
+                        managed_settings
+                    )
+                    bound = _policy_module.bind_submit_rendering(
+                        plan,
+                        managed_job_id=job_id,
+                        correlation_token=correlation_token,
+                        settings_path=settings_path,
+                    )
+                except Exception:  # noqa: BLE001 - no dispatch without a binding
+                    return Admission(
+                        ADMISSION_DENIED,
+                        code="managed_plan_invalid",
+                    )
+                try:
+                    record = replace(
+                        record,
+                        settings=managed_settings,
+                        settings_path=settings_path,
+                        rendered_sbatch_argv=tuple(bound.sbatch_argv),
+                        rendered_srun_argv=tuple(bound.srun_argv),
+                        rendered_sbatch_script_digest=(
+                            "sha256:"
+                            + hashlib.sha256(
+                                bound.sbatch_script or b""
+                            ).hexdigest()
+                        ),
+                        rendered_renderer_revision=bound.renderer_revision,
+                    )
+                except JobError:
+                    return Admission(
+                        ADMISSION_DENIED,
+                        code="managed_settings_invalid",
+                    )
+            else:
+                rendered = getattr(plan, "rendered", None)
+                argv = tuple(getattr(rendered, "sbatch_argv", ()) or ())
+                srun_argv = tuple(getattr(rendered, "srun_argv", ()) or ())
+                if rendered is not None and argv:
+                    script_bytes = getattr(rendered, "sbatch_script", None) or b""
+                    try:
+                        record = replace(
+                            record,
+                            rendered_sbatch_argv=argv,
+                            rendered_srun_argv=srun_argv,
+                            rendered_renderer_revision=getattr(
+                                rendered, "renderer_revision", None
+                            ),
+                            rendered_sbatch_script_digest=(
+                                "sha256:"
+                                + hashlib.sha256(script_bytes).hexdigest()
+                            ),
+                        )
+                    except JobError:
+                        pass
             try:
+                persisted_settings = (
+                    record.settings if record.settings else settings
+                )
                 self._persist_new_job(
                     record,
                     dispatch_token,
-                    settings=settings,
+                    settings=persisted_settings,
                     now=when,
                 )
             except Exception:  # noqa: BLE001 - disk failure fails closed
@@ -3177,6 +3386,8 @@ class JobManager:
         plan: Any,
         request: Any,
         snapshot: Any,
+        *,
+        settings_factory: Callable[[JobRecord, Any], Mapping[str, str]] | None = None,
     ) -> JobRecord:
         """Managed submission: reserve, authorize and dispatch exactly once.
 
@@ -3187,7 +3398,11 @@ class JobManager:
         await self.ensure_reconciled()
         request_id = getattr(request, "request_id", None)
         admission = self.store.reserve_intent(
-            snapshot, request, plan, now=self._now()
+            snapshot,
+            request,
+            plan,
+            now=self._now(),
+            settings_factory=settings_factory,
         )
         if admission.status == ADMISSION_REPLAY:
             if admission.record is None:  # pragma: no cover - defensive

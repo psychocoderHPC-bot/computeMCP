@@ -44,7 +44,15 @@ PROTOCOL_VERSION = 3
 MIN_PROTOCOL_VERSION = 2
 
 TYPED_OPERATIONS = frozenset(
-    ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+    (
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    )
 )
 LEGACY_STREAM_KINDS = (None, "", "legacy", "relay")
 
@@ -56,7 +64,8 @@ MAX_TYPED_RESPONSE_BYTES = 256 * 1024
 MAX_TYPED_STDERR_BYTES = 16 * 1024
 TYPED_DEFAULT_TIMEOUT = 15.0
 TYPED_TIMEOUT_GRACE = 5.0
-TYPED_MAX_TIMEOUT = 125.0
+TYPED_MAX_REQUEST_TIMEOUT = 7200.0
+TYPED_MAX_TIMEOUT = 7205.0
 TYPED_KILL_GRACE = 2.0
 MAX_TYPED_STREAMS = 32
 
@@ -221,7 +230,7 @@ def _request_timeout(data):
     obj = _parse_request_object_loose(data)
     if obj is not None and obj.get("op") == "INSPECT":
         timeout_s = obj.get("timeout_s")
-        if type(timeout_s) is int and 1 <= timeout_s <= 120:
+        if type(timeout_s) is int and 1 <= timeout_s <= TYPED_MAX_REQUEST_TIMEOUT:
             return min(TYPED_MAX_TIMEOUT, float(timeout_s) + TYPED_TIMEOUT_GRACE)
     return TYPED_DEFAULT_TIMEOUT
 

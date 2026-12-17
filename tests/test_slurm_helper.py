@@ -20,6 +20,7 @@ huge output), D04 (TEST_ONLY never submits and never falls back).
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import json
 import os
@@ -170,6 +171,144 @@ class FakeScheduler:
             path.write_text(source, encoding="utf-8")
             path.chmod(0o755)
         self.behavior_path.write_text("{}", encoding="utf-8")
+        self.storage_root = root / "storage"
+        self.storage_root.mkdir()
+        self.provision_log = root / "provision.log"
+        self.bundle_dir = root / "bundle"
+        shutil.copytree(BUNDLE_DIR, self.bundle_dir)
+        self.helper = self.bundle_dir / "computemcp-slurm-ops.py"
+        self._write_provision_stub()
+
+    def _write_provision_stub(self) -> None:
+        log = str(self.provision_log)
+        script = """#!/usr/bin/env bash
+set -euo pipefail
+ACTION="${1:-}"
+JOB_ID="${2:-}"
+LOG=__LOG__
+{
+  printf 'ACTION %s\n' "$ACTION"
+  printf 'JOB_ID %s\n' "$JOB_ID"
+  env | LC_ALL=C sort
+  printf -- '--\n'
+} >> "$LOG"
+if [ -e __FAIL__ ]; then
+  echo "injected prepare failure" >&2
+  exit 7
+fi
+if [ "$ACTION" = prepare ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  SYSTEM="${COMPUTEMCP_SYSTEM:?}"
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+  SETTINGS="$STATE/srun-$SYSTEM.settings"
+  {
+    printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_STATE_DIR=%q\n' "$STATE"
+  } > "$SETTINGS.tmp"
+  chmod 600 "$SETTINGS.tmp"
+  mv -- "$SETTINGS.tmp" "$SETTINGS"
+elif [ "$ACTION" = attach ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  printf 'cn1\n' > "$STATE/ready"
+  printf '2345\n' > "$STATE/container.port"
+  printf 'ENDPOINT 127.0.0.1:43210\n'
+elif [ "$ACTION" = detach ]; then
+  :
+else
+  exit 2
+fi
+exit 0
+""".replace("__LOG__", repr(log)).replace(
+            "__FAIL__", repr(str(self.root / "prepare_fail"))
+        )
+        path = self.bundle_dir / "computemcp-provision.sh"
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _managed_defaults(self, request):
+        op = request.get("op")
+        if op not in ("SUBMIT", "ATTACH", "DETACH"):
+            return request
+        job_id = request.get("managed_job_id") or "job-1"
+        if request.get("settings") is None:
+            state_dir = (
+                self.storage_root / "rosi" / "state" / "jobs" / job_id
+            )
+            request["settings"] = {
+                "COMPUTEMCP_SYSTEM": "rosi",
+                "COMPUTEMCP_STORAGE_ROOT": str(self.storage_root),
+                "COMPUTEMCP_STATE_DIR": str(state_dir),
+                "COMPUTEMCP_JOB_ID": job_id,
+                "COMPUTEMCP_JOB_KIND": "private",
+                "COMPUTEMCP_CLIENT_ID": "agent",
+                "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+                "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+                "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+                "COMPUTEMCP_NODES": "1",
+                "COMPUTEMCP_CPUS_PER_NODE": "24",
+                "COMPUTEMCP_GPUS_PER_NODE": "1",
+                "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+                "COMPUTEMCP_SBATCH_ARGS": "",
+                "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+            }
+        if request.get("settings_path") is None:
+            settings = request["settings"]
+            request["settings_path"] = (
+                settings["COMPUTEMCP_STATE_DIR"]
+                + "/srun-"
+                + settings["COMPUTEMCP_SYSTEM"]
+                + ".settings"
+            )
+        if request.get("timeout_s") is None:
+            request["timeout_s"] = 10
+        if op == "SUBMIT" and request.get("sbatch_script") == "__BOUND__":
+            job_script = (self.bundle_dir / "computemcp-job.sh").read_bytes()
+            marker = b'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"' + b"\n"
+            bound = job_script.replace(
+                marker,
+                (
+                    "export COMPUTEMCP_SRUN_SETTINGS_FILE='%s'\n"
+                    % request["settings_path"]
+                ).encode("utf-8")
+                + marker,
+                1,
+            )
+            request["sbatch_script"] = base64.b64encode(bound).decode("ascii")
+        return request
+
+    def bound_script(self, settings_path: str) -> bytes:
+        job_script = (self.bundle_dir / "computemcp-job.sh").read_bytes()
+        marker = b'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"' + b"\n"
+        return job_script.replace(
+            marker,
+            (
+                "export COMPUTEMCP_SRUN_SETTINGS_FILE='%s'\n"
+                % settings_path
+            ).encode("utf-8")
+            + marker,
+            1,
+        )
+
+    def provision_entries(self) -> list[dict]:
+        if not self.provision_log.exists():
+            return []
+        entries = []
+        current = None
+        for line in self.provision_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ACTION "):
+                current = {"ACTION": line.split(" ", 1)[1], "env": {}}
+                entries.append(current)
+            elif line == "--":
+                current = None
+            elif current is not None and line.startswith("JOB_ID "):
+                current["JOB_ID"] = line.split(" ", 1)[1]
+            elif current is not None and "=" in line:
+                key, value = line.split("=", 1)
+                current["env"][key] = value
+        return entries
 
     def set_behavior(self, tool: str, **config) -> None:
         data = json.loads(self.behavior_path.read_text(encoding="utf-8"))
@@ -224,7 +363,7 @@ class FakeScheduler:
     ):
         env = helper_env if helper_env is not None else self.helper_env(**(env_extra or {}))
         proc = subprocess.run(
-            [sys.executable, str(HELPER)],
+            [sys.executable, str(self.helper)],
             input=payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -242,6 +381,8 @@ class FakeScheduler:
         return proc, json.loads(lines[0].decode("utf-8"))
 
     def call(self, request, **kwargs):
+        if isinstance(request, dict):
+            request = self._managed_defaults(request)
         return self.call_raw(
             json.dumps(request).encode("utf-8"), **kwargs
         )
@@ -367,8 +508,11 @@ def submit_request(**overrides):
         scheduler_id=None,
         correlation_token="tok-abc123",
         rounded_walltime_minutes=10,
+        renderer_revision=RENDERER_REVISION,
         sbatch_argv=list(argv),
-        sbatch_script=base64.b64encode(TRUSTED_SCRIPT).decode("ascii"),
+        sbatch_script="__BOUND__",
+        settings=None,
+        settings_path=None,
     )
     request.update(overrides)
     return request
@@ -433,6 +577,8 @@ def test_helper_version_capabilities_and_help():
         "SUBMIT",
         "OBSERVE",
         "CANCEL",
+        "ATTACH",
+        "DETACH",
     ]
     assert payload["renderer_revision"] == RENDERER_REVISION
     assert "EXEC" not in payload["operations"]
@@ -444,7 +590,15 @@ def test_helper_version_capabilities_and_help():
         timeout=30,
     )
     assert helped.returncode == 0, helped.stderr
-    for name in ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"):
+    for name in (
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    ):
         assert name in helped.stdout
 
 
@@ -1509,7 +1663,12 @@ def test_submit_runs_fixed_parsable_sbatch_and_returns_binding(scheduler):
     assert invocations[0]["argv"] == request["sbatch_argv"]
     assert "--test-only" not in invocations[0]["argv"]
     assert "--parsable" in invocations[0]["argv"]
-    assert base64.b64decode(invocations[0]["stdin_b64"]) == TRUSTED_SCRIPT
+    assert base64.b64decode(invocations[0]["stdin_b64"]) == scheduler.bound_script(
+        request["settings_path"]
+    )
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    assert entries[0]["env"]["COMPUTEMCP_JOB_ID"] == "job-1"
     assert invocations[0]["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("scancel") == []
 
@@ -1667,7 +1826,9 @@ def test_submit_site_default_account_and_qos_never_fabricates_options(
     assert "--parsable" in invocation["argv"]
     assert "--test-only" not in invocation["argv"]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
-    assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
+    assert base64.b64decode(invocation["stdin_b64"]) == scheduler.bound_script(
+        request["settings_path"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1927,6 +2088,210 @@ def test_helper_gres_parser_distinguishes_count_from_type():
 
 
 # ---------------------------------------------------------------------------
+# CR2 managed lifecycle: settings preparation, attach/detach, fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_submit_prepares_protected_settings_before_sbatch(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    rec = result["records"][0]
+    assert rec["settings_path"] == request["settings_path"]
+    assert rec["settings_digest"].startswith("sha256:")
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    env = entries[0]["env"]
+    assert env["COMPUTEMCP_JOB_ID"] == "job-1"
+    assert env["COMPUTEMCP_SYSTEM"] == "rosi"
+    assert env["COMPUTEMCP_STATE_DIR"] == request["settings"]["COMPUTEMCP_STATE_DIR"]
+    assert env["COMPUTEMCP_BUNDLE_DIR"] == str(scheduler.bundle_dir)
+    assert env["LANG"] == "C" and env["LC_ALL"] == "C"
+    assert "COMPUTEMCP_SLURM_TOOLS_DIR" not in env
+    # The prepare stub wrote the per-job settings file; helper verifies it.
+    settings_file = Path(request["settings_path"])
+    assert settings_file.is_file()
+    assert settings_file.stat().st_mode & 0o077 == 0
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert "--comment=tok-abc123" in invocations[0]["argv"]
+    assert "--parsable" in invocations[0]["argv"]
+    assert invocations[0]["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.provision_entries()[-1]["ACTION"] == "prepare"
+    state_dir = Path(request["settings"]["COMPUTEMCP_STATE_DIR"])
+    assert (state_dir / "jobid").read_text().strip() == "9001"
+    assert (state_dir / "cluster").read_text().strip() == "site"
+    assert (state_dir / "correlation_token").read_text().strip() == "tok-abc123"
+
+
+def test_submit_prepare_failure_never_invokes_sbatch(scheduler):
+    (scheduler.root / "prepare_fail").write_text("1")
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["exit_status"] == 7
+    assert scheduler.invocations() == []
+    assert not Path(request["settings_path"]).exists()
+
+
+@pytest.mark.parametrize(
+    "mutate, code",
+    [
+        (
+            lambda req: req.__setitem__("sbatch_script", base64.b64encode(TRUSTED_SCRIPT).decode()),
+            "untrusted_script",
+        ),
+        (
+            lambda req: req.__setitem__("settings_path", req["settings_path"] + ".other"),
+            "settings_path_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("COMPUTEMCP_JOB_ID", "job-2"),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("COMPUTEMCP_STATE_DIR", "/tmp/elsewhere"),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("UNEXPECTED_KEY", "x"),
+            "invalid_settings",
+        ),
+        (
+            lambda req: req["settings"].pop("COMPUTEMCP_SYSTEM"),
+            "invalid_settings",
+        ),
+        (
+            lambda req: req["settings"].__setitem__(
+                "COMPUTEMCP_CPUS_PER_NODE", "8"
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req.__setitem__("renderer_revision", "other"),
+            "renderer_revision_mismatch",
+        ),
+    ],
+)
+def test_submit_rejects_invalid_managed_binding_before_prepare(
+    scheduler, mutate, code
+):
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    mutate(request)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (code, result)
+    assert result["code"] == code, (code, result)
+    assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+    assert scheduler.provision_entries() == []
+
+
+def test_attach_and_detach_use_frozen_settings_without_rebuilding(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    attach = {
+        "protocol_version": 1,
+        "request_id": "attach-1",
+        "op": "ATTACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    _proc, result = scheduler.call(attach)
+    assert result["status"] == "ok", result
+    assert result["code"] == "attached"
+    rec = result["records"][0]
+    assert rec["node"] == "cn1"
+    assert rec["relay_endpoint"] == "127.0.0.1:43210"
+    assert rec["container_endpoint"] == "cn1:2345"
+    assert [entry["ACTION"] for entry in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+    detach = {
+        "protocol_version": 1,
+        "request_id": "detach-1",
+        "op": "DETACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    _proc, result = scheduler.call(detach)
+    assert result["status"] == "ok", result
+    assert result["code"] == "detached"
+    assert result["records"][0] == {
+        "managed_job_id": "job-1",
+        "detached": True,
+    }
+    actions = [entry["ACTION"] for entry in scheduler.provision_entries()]
+    assert actions == ["prepare", "attach", "detach"]
+    assert len(scheduler.invocations("scancel")) == 0
+
+
+def test_attach_fails_closed_when_settings_missing_or_insecure(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    settings_file = Path(request["settings_path"])
+    attach = {
+        "protocol_version": 1,
+        "request_id": "attach-1",
+        "op": "ATTACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    settings_file.chmod(0o644)
+    _proc, result = scheduler.call(copy.deepcopy(attach))
+    assert result["status"] == "unavailable"
+    assert result["code"] == "settings_insecure"
+    settings_file.unlink()
+    _proc, result = scheduler.call(copy.deepcopy(attach))
+    assert result["status"] == "unavailable"
+    assert result["code"] == "settings_missing"
+    assert [entry["ACTION"] for entry in scheduler.provision_entries()] == [
+        "prepare"
+    ]
+
+
+def test_test_only_never_prepares_or_requires_settings(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="sbatch: Job validation passed (test-only)\n", exit_code=0
+    )
+    request = make_test_only_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert scheduler.provision_entries() == []
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert "--test-only" in invocations[0]["argv"]
+
+
+# ---------------------------------------------------------------------------
 # Packaging / manifest / wheel integration (T04)
 # ---------------------------------------------------------------------------
 
@@ -1942,6 +2307,8 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
         "SUBMIT",
         "OBSERVE",
         "CANCEL",
+        "ATTACH",
+        "DETACH",
     ]
     actual_files = {
         path.name for path in BUNDLE_DIR.iterdir() if path.is_file()

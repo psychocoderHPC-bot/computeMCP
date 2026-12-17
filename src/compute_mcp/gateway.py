@@ -103,12 +103,15 @@ from .slurm_policy import (
     PolicyDenied,
     PolicyError,
     StalePolicy,
+    bind_submit_rendering as slurm_bind_submit_rendering,
     build_policy_snapshot,
     effective_pool_limits,
     empty_client_slurm_policy,
     load_policy_snapshot,
+    managed_settings_path as slurm_managed_settings_path,
     plan_summary as slurm_plan_summary,
     resolve_effective_plan,
+    verify_rendered_plan as slurm_verify_rendered_plan,
 )
 from .ssh_backend import HostKeyError, SSHError, SSHBackend
 from .tunnel import (
@@ -211,6 +214,10 @@ POLICY_STATUS_CODES = {
     "operation_denied": 403,
     "not_found": 404,
     "plan_invalid": 422,
+    "managed_settings_invalid": 422,
+    "managed_plan_invalid": 422,
+    "managed_binding_missing": 409,
+    "managed_binding_mismatch": 409,
     "conflict": 409,
     "stale_policy": 409,
     "stale_draft": 409,
@@ -1180,7 +1187,18 @@ class BundleStageProvisioner:
     async def _execute(
         self, action: str, record: "jobcore.JobRecord"
     ) -> dict[str, str]:
+        if self._managed_record(record):
+            raise jobcore.JobError(
+                "managed records use the typed lifecycle helper; the legacy "
+                "provision stage is not permitted"
+            )
         return await self._execute_with_env(action, self._stage_env(record))
+
+    def _managed_record(self, record: "jobcore.JobRecord") -> bool:
+        return bool(
+            getattr(record, "plan_digest", None) is not None
+            and getattr(record, "policy_revision", None) is not None
+        )
 
     async def _execute_with_env(
         self, action: str, env: Mapping[str, str], *, timeout: float | None = None
@@ -1246,6 +1264,8 @@ class BundleStageProvisioner:
 
     # -- JobProvisioner protocol ------------------------------------------
     async def submit(self, record: "jobcore.JobRecord") -> str:
+        if self._managed_record(record):
+            return await self.gateway._managed_submit_dispatch(record)
         parsed = await self._execute("submit", record)
         slurm_id = parsed.get("SLURM_JOB_ID", "")
         if not slurm_id.isdigit():
@@ -1261,6 +1281,8 @@ class BundleStageProvisioner:
 
     async def observe(self, job: "jobcore.JobRecord | str") -> str | None:
         record = self._record_for(job)
+        if self._managed_record(record):
+            return await self.gateway._managed_observe_dispatch(record)
         parsed = await self._execute("observe", record)
         digest = _stage_digest(parsed)
         if digest:
@@ -1284,6 +1306,9 @@ class BundleStageProvisioner:
         """
         token = (token or "").strip()
         if not token:
+            return None
+        if self.gateway._policy_enabled_target(self.target.name):
+            # Managed targets never fall back to the legacy correlation lookup.
             return None
         env = self._common_stage_env()
         env["COMPUTEMCP_CORRELATION_TOKEN"] = token
@@ -1317,6 +1342,11 @@ class BundleStageProvisioner:
     async def attach(
         self, record: "jobcore.JobRecord"
     ) -> Mapping[str, Any] | None:
+        if self._managed_record(record):
+            payload = await self.gateway._managed_attach_dispatch(record)
+            if payload is None:
+                raise jobcore.JobError("managed attach is unavailable")
+            return payload
         parsed = await self._execute("attach", record)
         endpoint = parsed.get("ENDPOINT")
         if not endpoint:
@@ -1333,9 +1363,17 @@ class BundleStageProvisioner:
         return payload
 
     async def cancel(self, job: "jobcore.JobRecord | str") -> None:
-        await self._execute("cancel", self._record_for(job))
+        record = self._record_for(job)
+        if self._managed_record(record):
+            await self.gateway._managed_cancel_dispatch(record)
+            return
+        await self._execute("cancel", record)
 
     async def detach(self, record: "jobcore.JobRecord") -> None:
+        if self._managed_record(record):
+            if not await self.gateway._managed_detach_dispatch(record):
+                raise jobcore.JobError("managed detach is unavailable")
+            return
         await self._execute("detach", record)
 
     def _record_for(
@@ -1502,6 +1540,10 @@ class _GatewayScheduler:
     async def find_by_token(self, token: str) -> str | None:
         for name, target in self._gateway.config.targets.items():
             if not self._gateway._is_multijob(target):
+                continue
+            if self._gateway._record_target_is_managed(name):
+                # Managed targets use the typed helper only; never consult the
+                # legacy shell recovery stage.
                 continue
             try:
                 provisioner = self._gateway._provisioner_for_target(name)
@@ -1959,6 +2001,12 @@ class Gateway:
             and getattr(record, "policy_revision", None) is not None
         )
 
+    def _record_target_is_managed(self, name: str) -> bool:
+        try:
+            return self._policy_enabled_target(name)
+        except Exception:  # noqa: BLE001 - unknown target fails closed here
+            return True
+
     def _shared_use_allowed(self, client: Client, name: str) -> bool:
         target = self.config.targets.get(name)
         if target is None:
@@ -2277,15 +2325,142 @@ class Gateway:
                 return candidate
         return None
 
+    @staticmethod
+    def _managed_record_complete(record: "jobcore.JobRecord") -> bool:
+        if not Gateway._record_is_managed(record):
+            return False
+        if not getattr(record, "has_managed_binding", False):
+            return False
+        token = record.correlation_token
+        if not token or record.scheduler_binding not in (None, token):
+            return False
+        argv = tuple(record.rendered_sbatch_argv or ())
+        if not argv:
+            return False
+        comments = [
+            arg.split("=", 1)[1]
+            for arg in argv
+            if arg.startswith("--comment=")
+        ]
+        if len(comments) != 1 or comments[0] != token:
+            return False
+        if "--parsable" not in argv:
+            return False
+        if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
+            return False
+        try:
+            expected_path = slurm_managed_settings_path(record.settings)
+        except Exception:  # noqa: BLE001 - fail closed on any setting defect
+            return False
+        if expected_path != record.settings_path:
+            return False
+        return True
+
+    @staticmethod
+    def _managed_timeout_seconds(target: TargetConfig) -> int:
+        try:
+            value = float(target.provision_timeout)
+        except (TypeError, ValueError):
+            value = 900.0
+        if value != value or value <= 0:
+            value = 900.0
+        return max(1, min(7200, int(value)))
+
+    def _managed_settings_factory(self, record, plan):
+        target = self.config.targets.get(record.target)
+        if target is None:
+            raise PolicyError("not_found", "target is not configured")
+        return self._build_managed_settings(target, record, plan)
+
+    def _build_managed_settings(
+        self, target: TargetConfig, record, plan
+    ) -> dict[str, str]:
+        if target.container is None or not target.container.storage_root:
+            raise PolicyError(
+                "plan_invalid",
+                "managed target requires container.storage-root",
+            )
+        storage_root = str(target.container.storage_root)
+        if (
+            not storage_root.startswith("/")
+            or storage_root.endswith("/")
+            or "//" in storage_root
+            or any(
+                part in ("", ".", "..")
+                for part in storage_root.split("/")[1:]
+            )
+            or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", storage_root)
+        ):
+            raise PolicyError(
+                "plan_invalid",
+                "managed target storage-root must be an absolute safe path",
+            )
+        env = self._provision_env_from_plan(target, plan)
+        required = (
+            "COMPUTEMCP_SBATCH_ARGS",
+            "COMPUTEMCP_SRUN_ARGS",
+            "COMPUTEMCP_NODES",
+            "COMPUTEMCP_CPUS_PER_NODE",
+            "COMPUTEMCP_GPUS_PER_NODE",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB",
+            "COMPUTEMCP_CONTAINER_RUNTIME",
+            "COMPUTEMCP_STORAGE_ROOT",
+            "COMPUTEMCP_SYSTEM",
+        )
+        if any(key not in env for key in required):
+            raise PolicyError(
+                "plan_invalid",
+                "managed provisioning environment is incomplete",
+            )
+        settings = {str(key): str(value) for key, value in env.items()}
+        system = target.name
+        state_dir = f"{storage_root}/{system}/state/jobs/{record.job_id}"
+        settings.update(
+            {
+                "COMPUTEMCP_JOB_ID": record.job_id,
+                "COMPUTEMCP_JOB_KIND": record.kind,
+                "COMPUTEMCP_CLIENT_ID": (
+                    record.owner_client_id if record.kind == "private" else ""
+                ),
+                "COMPUTEMCP_ROOT_MODE": (
+                    record.root_mode or target.root_mode or "fakeroot"
+                ),
+                "COMPUTEMCP_CLEAN_HOME": (
+                    (record.home or "") if record.kind == "private" else ""
+                ),
+                "COMPUTEMCP_HOME_BASE": target.home_base or "",
+                "COMPUTEMCP_STATE_DIR": state_dir,
+                "COMPUTEMCP_SYSTEM": system,
+            }
+        )
+        for key, value in settings.items():
+            if "\x00" in key or "\x00" in value or "\r" in value:
+                raise PolicyError(
+                    "plan_invalid",
+                    "managed settings contain a forbidden character",
+                )
+        try:
+            slurm_managed_settings_path(settings)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise PolicyError(
+                "plan_invalid",
+                "managed per-job settings path is invalid",
+            ) from exc
+        return settings
+
     async def _managed_submit_dispatch(self, record: "jobcore.JobRecord") -> str:
         plan = self._find_managed_plan(record)
         if plan is None:
+            if not self._managed_record_complete(record):
+                raise jobcore.SchedulerRejected("managed_binding_missing")
             raise jobcore.SchedulerRejected("managed_plan_unavailable")
         return await self._dispatch_managed_submit_plan(record, plan)
 
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
+        if not self._managed_record_complete(record):
+            raise jobcore.SchedulerRejected("managed_binding_missing")
         if str(getattr(plan, "policy_revision", "")) != str(
             self._policy_snapshot().revision
         ):
@@ -2293,25 +2468,60 @@ class Gateway:
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
             raise jobcore.SchedulerRejected("not_found")
+        try:
+            rendered = slurm_bind_submit_rendering(
+                plan,
+                managed_job_id=record.job_id,
+                correlation_token=record.correlation_token,
+                settings_path=record.settings_path,
+            )
+            slurm_verify_rendered_plan(plan, rendered)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise jobcore.SchedulerRejected("managed_plan_unavailable") from exc
+        expected_digest = (
+            "sha256:"
+            + hashlib.sha256(rendered.sbatch_script or b"").hexdigest()
+        )
+        if (
+            tuple(record.rendered_sbatch_argv) != rendered.sbatch_argv
+            or tuple(record.rendered_srun_argv) != rendered.srun_argv
+            or record.rendered_sbatch_script_digest != expected_digest
+            or record.rendered_renderer_revision != rendered.renderer_revision
+        ):
+            raise jobcore.SchedulerRejected("managed_binding_mismatch")
+        timeout_s = self._managed_timeout_seconds(target_cfg)
         transport = self._slurm_transport()
         request_id = "submit-" + uuid.uuid4().hex
         try:
             submit_plan = getattr(transport, "submit_plan", None)
             if callable(submit_plan):
-                outcome = submit_plan(
-                    target_cfg,
-                    plan,
-                    managed_job_id=record.job_id,
-                    correlation_token=record.correlation_token,
-                    request_id=request_id,
-                )
+                try:
+                    outcome = submit_plan(
+                        target_cfg,
+                        plan,
+                        managed_job_id=record.job_id,
+                        correlation_token=record.correlation_token,
+                        request_id=request_id,
+                        rendered=rendered,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    outcome = submit_plan(
+                        target_cfg,
+                        plan,
+                        managed_job_id=record.job_id,
+                        correlation_token=record.correlation_token,
+                        request_id=request_id,
+                    )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
                     raise jobcore.SchedulerRejected("unsupported")
                 from .bundle import LifecycleRequest
 
-                rendered = plan.rendered
                 outcome = lifecycle(
                     target_cfg,
                     LifecycleRequest(
@@ -2326,7 +2536,11 @@ class Gateway:
                         sbatch_script=rendered.sbatch_script or b"",
                         renderer_revision=rendered.renderer_revision,
                         constraints=None,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
                     ),
+                    timeout=float(timeout_s) + 10.0,
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
@@ -2354,6 +2568,180 @@ class Gateway:
         raise RuntimeError(
             f"managed submit {status}: {code}".strip()
         )
+
+    async def _managed_attach_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> Mapping[str, Any] | None:
+        if not self._managed_record_complete(record):
+            log.debug(
+                "job %s: refusing managed attach without a complete binding",
+                record.job_id,
+            )
+            return None
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None or not record.slurm_job_id:
+            return None
+        transport = self._slurm_transport()
+        timeout_s = self._managed_timeout_seconds(target_cfg)
+        request_id = "attach-" + uuid.uuid4().hex
+        try:
+            attach = getattr(transport, "attach_job", None)
+            if callable(attach):
+                try:
+                    outcome = attach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                        timeout_s=timeout_s,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    outcome = attach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                    )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return None
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="ATTACH",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        correlation_token=record.correlation_token,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                    ),
+                    timeout=float(timeout_s) + 10.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:  # noqa: BLE001 - fail closed, keep state/charge
+            log.debug(
+                "job %s: managed attach transport failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
+            return None
+        if str(getattr(outcome, "status", "")) != "ok":
+            log.debug(
+                "job %s: managed attach unavailable: %s",
+                record.job_id,
+                getattr(outcome, "code", ""),
+            )
+            return None
+        records = getattr(outcome, "records", ()) or ()
+        first = records[0] if records else None
+        if not isinstance(first, Mapping):
+            return None
+        endpoint = first.get("relay_endpoint")
+        if not isinstance(endpoint, str) or not re.match(
+            r"^127\.0\.0\.1:[0-9]{1,5}$", endpoint
+        ):
+            return None
+        port = int(endpoint.rsplit(":", 1)[1])
+        if not 1 <= port <= 65535:
+            return None
+        node = first.get("node")
+        if not isinstance(node, str) or not re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", node
+        ):
+            return None
+        payload: dict[str, Any] = {
+            "node": node,
+            "relay_endpoint": endpoint,
+            "generation": record.generation + 1,
+        }
+        container_endpoint = first.get("container_endpoint")
+        if isinstance(container_endpoint, str) and re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[0-9]{1,5}$",
+            container_endpoint,
+        ):
+            payload["container_endpoint"] = container_endpoint
+        return payload
+
+    async def _managed_detach_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> bool:
+        if not self._managed_record_complete(record):
+            return False
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            return False
+        transport = self._slurm_transport()
+        timeout_s = self._managed_timeout_seconds(target_cfg)
+        request_id = "detach-" + uuid.uuid4().hex
+        try:
+            detach = getattr(transport, "detach_job", None)
+            if callable(detach):
+                try:
+                    outcome = detach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                        timeout_s=timeout_s,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    outcome = detach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                    )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return False
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="DETACH",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        correlation_token=record.correlation_token,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                    ),
+                    timeout=float(timeout_s) + 10.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            return False
+        return str(getattr(outcome, "status", "")) == "ok"
 
     async def _managed_observe_dispatch(
         self, record: "jobcore.JobRecord"
@@ -2682,6 +3070,12 @@ class Gateway:
             # dial; a queued or stopping job must not fall through to a stale
             # endpoint.
             raise JobNotReady(record.job_id, record.state)
+        if self._record_is_managed(record) and not self._managed_record_complete(
+            record
+        ):
+            # Fail closed: never dial a managed endpoint whose frozen
+            # settings/binding is missing or incomplete.
+            raise JobNotReady(record.job_id, "incomplete_binding")
         tunnel = await self._job_route_tunnel(record.target)
         mux = getattr(tunnel, "mux", None) if tunnel is not None else None
         if mux is not None:
@@ -2720,7 +3114,7 @@ class Gateway:
         the generation on the existing record so ownership and quota stay
         untouched while stale job connections are fenced.
         """
-        if self.job_store is None or not self._provisioner_available():
+        if self.job_store is None:
             return
         manager = self._ensure_jobs()
         try:
@@ -2740,26 +3134,23 @@ class Gateway:
                 if current.target != name or current.state != jobcore.READY:
                     continue
                 if self._record_is_managed(current):
-                    # A managed record has a frozen plan/binding that the
-                    # legacy stage environment cannot reproduce.  Never attach
-                    # it with target defaults; keep the state until a
-                    # plan-bound attach path is persisted.
-                    log.debug(
-                        "job %s: refusing legacy attach for managed job",
-                        current.job_id,
-                    )
-                    continue
-                try:
-                    payload = await _maybe_await(
-                        self._provisioner_for_target(name).attach(current)
-                    )
-                except Exception as exc:  # noqa: BLE001 - keep other jobs going
-                    log.debug(
-                        "job %s: reattach after route reconnect failed: %s",
-                        current.job_id,
-                        exc,
-                    )
-                    continue
+                    payload = await self._managed_attach_dispatch(current)
+                    if payload is None:
+                        continue
+                else:
+                    if not self._provisioner_available():
+                        continue
+                    try:
+                        payload = await _maybe_await(
+                            self._provisioner_for_target(name).attach(current)
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep other jobs going
+                        log.debug(
+                            "job %s: reattach after route reconnect failed: %s",
+                            current.job_id,
+                            exc,
+                        )
+                        continue
                 if not payload or not payload.get("relay_endpoint"):
                     continue
                 try:
@@ -3080,8 +3471,24 @@ class Gateway:
             else:
                 await self.ensure_connected(name)
 
+    async def _detach_managed_jobs_for_target(self, name: str) -> None:
+        if self.job_store is None:
+            return
+        try:
+            records = list(self.job_store.scan())
+        except Exception:  # noqa: BLE001 - teardown must not be blocked
+            return
+        for record in records:
+            if record.target != name or not self._record_is_managed(record):
+                continue
+            if record.state not in (jobcore.STARTING, jobcore.READY):
+                continue
+            with contextlib.suppress(Exception):
+                await self._managed_detach_dispatch(record)
+
     async def _detach_slurm_target(self, name: str) -> None:
         """Close the route for a Slurm target without signalling the scheduler."""
+        await self._detach_managed_jobs_for_target(name)
         async with self._lock(name):
             await self._stop_locked(name)
         await self.backend.disconnect(name)
@@ -3192,24 +3599,23 @@ class Gateway:
         updated: "jobcore.JobRecord | None" = None
         try:
             updated = await manager.poll(job_id)
-            if updated.state == jobcore.STARTING and self._provisioner_available():
+            if updated.state == jobcore.STARTING:
+                payload = None
                 if self._record_is_managed(updated):
-                    # Fail closed: legacy attach resolves target defaults and
-                    # legacy stage settings, not the frozen managed plan.  Keep
-                    # the charge/state until plan-bound attach is persisted.
-                    log.debug(
-                        "job %s: managed attach requires a plan-bound "
-                        "provisioning lifecycle; refusing legacy attach",
-                        job_id,
-                    )
-                    return updated
-                try:
-                    payload = await _maybe_await(
-                        self._provisioner_for_target(updated.target).attach(updated)
-                    )
-                except Exception as exc:  # noqa: BLE001 - keep polling others
-                    log.debug("job %s: attach failed: %s", job_id, exc)
-                    return updated
+                    # Plan-bound typed attach only; never the legacy stage.
+                    payload = await self._managed_attach_dispatch(updated)
+                    if payload is None:
+                        return updated
+                elif self._provisioner_available():
+                    try:
+                        payload = await _maybe_await(
+                            self._provisioner_for_target(updated.target).attach(
+                                updated
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep polling others
+                        log.debug("job %s: attach failed: %s", job_id, exc)
+                        return updated
                 if payload:
                     try:
                         updated = await manager.mark_ready(
@@ -4071,6 +4477,7 @@ class Gateway:
         target = self._target(name)
         if self._is_multijob(target):
             # Slurm teardown detaches the route; cancellation is a job operation.
+            await self._detach_managed_jobs_for_target(name)
             async with self._lock(name):
                 await self._stop_locked(name)
             await self.backend.disconnect(name)
@@ -5142,7 +5549,10 @@ class Gateway:
                 self._register_managed_plan(key, plan)
                 try:
                     record = await manager.submit_managed(
-                        plan, plan_input, snapshot
+                        plan,
+                        plan_input,
+                        snapshot,
+                        settings_factory=self._managed_settings_factory,
                     )
                 except jobcore.RequestIdConflict as exc:
                     raise PolicyError(
@@ -5319,7 +5729,12 @@ class Gateway:
         )
         self._register_managed_plan(key, plan)
         try:
-            record = await manager.submit_managed(plan, plan_input, snapshot)
+            record = await manager.submit_managed(
+                plan,
+                plan_input,
+                snapshot,
+                settings_factory=self._managed_settings_factory,
+            )
         except jobcore.RequestIdConflict as exc:
             raise PolicyError(
                 "request_id_conflict",
@@ -5463,13 +5878,26 @@ class Gateway:
             await asyncio.sleep(min(self.job_poll_interval, remaining))
         return record
 
-    async def _cleanup_job_resources(self, job_id: str, reason: str) -> None:
+    async def _cleanup_job_resources(
+        self, job_id: str, reason: str, *, detach: bool = True
+    ) -> None:
         """Close only one job's PTY/SFTP/SSH resources.
 
         A stop or terminal transition of job B must never invalidate job A:
         sessions are filtered by ``job_id``, the file service retires only that
         job's state and the backend drops only that job's cached generation.
+        A managed job's login-side relay is stopped through the typed DETACH
+        operation before local resources are dropped (best effort; never
+        scancels the Slurm allocation).
         """
+        if detach:
+            record = None
+            if self.job_store is not None:
+                with contextlib.suppress(Exception):
+                    record = self.job_store.try_load_record(job_id)
+            if record is not None and self._record_is_managed(record):
+                with contextlib.suppress(Exception):
+                    await self._managed_detach_dispatch(record)
         with contextlib.suppress(Exception):
             await self.sessions.close_for_job(job_id, reason=reason)
         with contextlib.suppress(Exception):
@@ -5503,6 +5931,27 @@ class Gateway:
             if record.target == name:
                 with contextlib.suppress(Exception):
                     await self._close_job_forward(record.job_id)
+
+    async def detach_job(self, client: Client, job_id: str) -> dict[str, Any]:
+        """Stop the login relay without cancelling the Slurm allocation."""
+        record = self._authorized_job(client, job_id)
+        if record.kind == "shared" and not client.is_admin:
+            raise web.HTTPForbidden(text="forbidden")
+        if record.state != jobcore.READY:
+            raise web.HTTPConflict(
+                text=f"job {job_id!r} is not ready (state {record.state})"
+            )
+        if self._record_is_managed(record):
+            if not await self._managed_detach_dispatch(record):
+                raise jobcore.JobError("managed detach is unavailable")
+        else:
+            self._ensure_jobs()
+            provisioner = self._provisioner_for_target(record.target)
+            await _maybe_await(provisioner.detach(record))
+        await self._cleanup_job_resources(
+            record.job_id, reason="job detached", detach=False
+        )
+        return _public_job(self.job_store.load_record(record.job_id))
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
         record = self._authorized_job(client, job_id)
@@ -6662,6 +7111,11 @@ class Gateway:
         job_id = request.match_info["job_id"]
         return web.json_response(await self.cancel_job(client, job_id))
 
+    async def h_detach_job(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        job_id = request.match_info["job_id"]
+        return web.json_response(await self.detach_job(client, job_id))
+
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await request.json()
@@ -7521,6 +7975,7 @@ class Gateway:
         router.add_get("/v1/jobs", self.h_list_jobs)
         router.add_get("/v1/jobs/{job_id}", self.h_get_job)
         router.add_post("/v1/jobs/{job_id}/cancel", self.h_cancel_job)
+        router.add_post("/v1/jobs/{job_id}/detach", self.h_detach_job)
         router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)

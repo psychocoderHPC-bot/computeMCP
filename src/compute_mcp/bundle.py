@@ -88,6 +88,8 @@ TYPED_HELPER_OPERATIONS = (
     "SUBMIT",
     "OBSERVE",
     "CANCEL",
+    "ATTACH",
+    "DETACH",
 )
 HELPER_PROTOCOL_VERSION = 1
 #: Hard bounds applied before buffering/sending one helper JSON frame.
@@ -759,6 +761,10 @@ class LifecycleRequest:
     sbatch_script: bytes | str | None = None
     renderer_revision: str | None = None
     constraints: TestConstraints | Mapping[str, object] | None = None
+    # CR2 additive managed lifecycle fields.
+    settings: Mapping[str, str] | None = None
+    settings_path: str | None = None
+    timeout_s: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1116,6 +1122,117 @@ def _build_test_only_payload(
     }
 
 
+_MANAGED_SETTINGS_KEY_RE = re.compile(r"^COMPUTEMCP_[A-Z0-9_]{1,64}$")
+_MANAGED_SETTINGS_MULTILINE = frozenset(
+    {
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+    }
+)
+_MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_LIFECYCLE_MAX_TIMEOUT = 7200
+
+
+def _validate_managed_path_bundle(value: object, code: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise _RequestRejected(code)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise _RequestRejected(code)
+    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+        raise _RequestRejected(code)
+    if value.endswith("/") or "//" in value:
+        raise _RequestRejected(code)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        raise _RequestRejected(code)
+    return value
+
+
+def _managed_settings_dict_bundle(value: object) -> dict[str, str]:
+    if not isinstance(value, Mapping) or not value:
+        raise _RequestRejected("invalid_settings")
+    result: dict[str, str] = {}
+    total = 0
+    for key, item in value.items():
+        if not isinstance(key, str) or not _MANAGED_SETTINGS_KEY_RE.match(key):
+            raise _RequestRejected("invalid_settings")
+        if not isinstance(item, str):
+            raise _RequestRejected("invalid_settings")
+        if "\x00" in item or "\r" in item:
+            raise _RequestRejected("invalid_settings")
+        if "\n" in item and key not in _MANAGED_SETTINGS_MULTILINE:
+            raise _RequestRejected("invalid_settings")
+        if len(item) > 32768:
+            raise _RequestRejected("request_too_large")
+        total += len(key) + len(item)
+        result[key] = item
+    if total > 48000:
+        raise _RequestRejected("request_too_large")
+    return result
+
+
+def _validate_managed_binding_fields(
+    *,
+    settings: object,
+    settings_path: object,
+    managed_job_id: str | None,
+) -> tuple[dict[str, str], str]:
+    parsed = _managed_settings_dict_bundle(settings)
+    path = _validate_managed_path_bundle(
+        settings_path, "invalid_settings_path"
+    )
+    if managed_job_id is None:
+        raise _RequestRejected("missing_managed_job_id")
+    if parsed.get("COMPUTEMCP_JOB_ID") != managed_job_id:
+        raise _RequestRejected("settings_path_mismatch")
+    state_dir = parsed.get("COMPUTEMCP_STATE_DIR")
+    system = parsed.get("COMPUTEMCP_SYSTEM")
+    if state_dir is None or system is None:
+        raise _RequestRejected("invalid_settings")
+    _validate_managed_path_bundle(state_dir, "invalid_settings")
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", system) or system in (
+        ".",
+        "..",
+    ):
+        raise _RequestRejected("invalid_settings")
+    expected = f"{state_dir}/srun-{system}.settings"
+    if path != expected:
+        raise _RequestRejected("settings_path_mismatch")
+    storage_root = parsed.get("COMPUTEMCP_STORAGE_ROOT")
+    if storage_root is not None:
+        _validate_managed_path_bundle(storage_root, "invalid_settings")
+        if state_dir != f"{storage_root}/{system}/state/jobs/{managed_job_id}":
+            raise _RequestRejected("settings_path_mismatch")
+    return parsed, path
+
+
+def _validate_lifecycle_timeout(value: object) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= _LIFECYCLE_MAX_TIMEOUT
+    ):
+        raise _RequestRejected("invalid_timeout")
+    return value
+
+
+def _argv_option_values(argv: list[str], name: str) -> list[str | None]:
+    found: list[str | None] = []
+    for arg in argv:
+        body = arg[2:] if arg.startswith("--") else ""
+        if not body:
+            continue
+        if "=" in body:
+            opt, value = body.split("=", 1)
+            if opt == name:
+                found.append(value)
+        elif body == name:
+            found.append(None)
+    return found
+
+
 def _build_lifecycle_payload(
     request: "LifecycleRequest", manifest: BundleManifest
 ) -> dict[str, object]:
@@ -1124,7 +1241,7 @@ def _build_lifecycle_payload(
     ):
         raise _RequestRejected("invalid_request_id")
     op = request.op
-    if op not in ("SUBMIT", "OBSERVE", "CANCEL"):
+    if op not in ("SUBMIT", "OBSERVE", "CANCEL", "ATTACH", "DETACH"):
         raise _RequestRejected("unsupported_operation", status="unsupported")
     plan_digest = _validate_plan_digest(
         request.plan_digest, required=False
@@ -1147,12 +1264,19 @@ def _build_lifecycle_payload(
         or not 1 <= rounded <= 525600
     ):
         raise _RequestRejected("invalid_rounded_walltime")
+    timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
-        if request.sbatch_argv is not None or request.sbatch_script is not None:
+        if (
+            request.sbatch_argv is not None
+            or request.sbatch_script is not None
+            or request.settings is not None
+            or request.settings_path is not None
+            or timeout_s is not None
+        ):
             raise _RequestRejected("unknown_field")
-        payload: dict[str, object] = {
+        return {
             "protocol_version": HELPER_PROTOCOL_VERSION,
             "request_id": request.request_id,
             "op": op,
@@ -1162,61 +1286,99 @@ def _build_lifecycle_payload(
             "correlation_token": correlation_token,
             "rounded_walltime_minutes": rounded,
         }
-        return payload
-    # SUBMIT (CR1): additive rendered fields are required.
-    if request.sbatch_argv is None or request.sbatch_script is None:
-        raise _RequestRejected(
-            "submit_argv_required", status="unsupported"
+    if request.sbatch_argv is not None or request.sbatch_script is not None:
+        if op != "SUBMIT":
+            raise _RequestRejected("unknown_field")
+    if op == "SUBMIT":
+        if request.sbatch_argv is None or request.sbatch_script is None:
+            raise _RequestRejected(
+                "submit_argv_required", status="unsupported"
+            )
+        if plan_digest is None:
+            raise _RequestRejected("missing_plan_digest")
+        if managed_job_id is None:
+            raise _RequestRejected("missing_managed_job_id")
+        if correlation_token is None:
+            raise _RequestRejected("missing_correlation_token")
+        if rounded is None:
+            raise _RequestRejected("missing_rounded_walltime")
+        if request.scheduler_id is not None:
+            raise _RequestRejected("invalid_scheduler_id")
+        renderer_revision = request.renderer_revision
+        if not isinstance(renderer_revision, str) or not renderer_revision:
+            raise _RequestRejected("invalid_renderer_revision")
+        if renderer_revision != manifest.renderer_revision:
+            raise _RequestRejected("renderer_revision_mismatch")
+        use_site_account = False
+        use_site_qos = False
+        constraints_given = request.constraints is not None
+        if constraints_given:
+            constraints = _constraints_dict(request.constraints)
+            use_site_account = bool(constraints["use_site_account"])
+            use_site_qos = bool(constraints["use_site_qos"])
+        argv = _argv_list(request.sbatch_argv)
+        if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
+            raise _RequestRejected("test_only_not_allowed")
+        if not _argv_option_values(argv, "parsable"):
+            raise _RequestRejected("parsable_required")
+        comments = _argv_option_values(argv, "comment")
+        if len(comments) != 1 or comments[0] != correlation_token:
+            raise _RequestRejected("correlation_mismatch")
+        settings, settings_path = _validate_managed_binding_fields(
+            settings=request.settings,
+            settings_path=request.settings_path,
+            managed_job_id=managed_job_id,
         )
+        script = _encode_script(
+            request.sbatch_script, strict_base64_str=True
+        )
+        payload: dict[str, object] = {
+            "protocol_version": HELPER_PROTOCOL_VERSION,
+            "request_id": request.request_id,
+            "op": "SUBMIT",
+            "plan_digest": plan_digest,
+            "managed_job_id": managed_job_id,
+            "scheduler_id": None,
+            "correlation_token": correlation_token,
+            "rounded_walltime_minutes": rounded,
+            "renderer_revision": renderer_revision,
+            "sbatch_argv": argv,
+            "sbatch_script": script,
+            "settings": settings,
+            "settings_path": settings_path,
+        }
+        if timeout_s is not None:
+            payload["timeout_s"] = timeout_s
+        if constraints_given:
+            payload["use_site_account"] = use_site_account
+            payload["use_site_qos"] = use_site_qos
+        return payload
+    # ATTACH / DETACH
     if plan_digest is None:
         raise _RequestRejected("missing_plan_digest")
     if managed_job_id is None:
         raise _RequestRejected("missing_managed_job_id")
-    if correlation_token is None:
-        raise _RequestRejected("missing_correlation_token")
-    if rounded is None:
-        raise _RequestRejected("missing_rounded_walltime")
-    if request.scheduler_id is not None:
-        raise _RequestRejected("invalid_scheduler_id")
-    if request.renderer_revision is not None:
-        if not isinstance(request.renderer_revision, str) or not request.renderer_revision:
-            raise _RequestRejected("invalid_renderer_revision")
-        if request.renderer_revision != manifest.renderer_revision:
-            raise _RequestRejected("renderer_revision_mismatch")
-    use_site_account = False
-    use_site_qos = False
-    constraints_given = request.constraints is not None
-    if constraints_given:
-        # Validate the constraint shape locally and propagate only the two
-        # additive protocol-1 site-default authorization bits to the helper;
-        # the helper never receives/accepts the full constraints block on
-        # SUBMIT.
-        constraints = _constraints_dict(request.constraints)
-        use_site_account = bool(constraints["use_site_account"])
-        use_site_qos = bool(constraints["use_site_qos"])
-    argv = _argv_list(request.sbatch_argv)
-    if any(
-        arg.split("=", 1)[0] == "--test-only" for arg in argv
-    ):
-        raise _RequestRejected("test_only_not_allowed")
-    script = _encode_script(
-        request.sbatch_script, strict_base64_str=True
+    settings, settings_path = _validate_managed_binding_fields(
+        settings=request.settings,
+        settings_path=request.settings_path,
+        managed_job_id=managed_job_id,
     )
-    payload: dict[str, object] = {
+    if op == "ATTACH" and scheduler_id is None:
+        raise _RequestRejected("missing_required_filter")
+    payload = {
         "protocol_version": HELPER_PROTOCOL_VERSION,
         "request_id": request.request_id,
-        "op": "SUBMIT",
+        "op": op,
         "plan_digest": plan_digest,
         "managed_job_id": managed_job_id,
-        "scheduler_id": None,
+        "scheduler_id": scheduler_id,
         "correlation_token": correlation_token,
         "rounded_walltime_minutes": rounded,
-        "sbatch_argv": argv,
-        "sbatch_script": script,
+        "settings": settings,
+        "settings_path": settings_path,
     }
-    if constraints_given:
-        payload["use_site_account"] = use_site_account
-        payload["use_site_qos"] = use_site_qos
+    if timeout_s is not None:
+        payload["timeout_s"] = timeout_s
     return payload
 
 
@@ -1830,6 +1992,9 @@ class TransportClient:
                 sbatch_script=request.get("sbatch_script"),
                 renderer_revision=request.get("renderer_revision"),
                 constraints=request.get("constraints"),
+                settings=request.get("settings"),
+                settings_path=request.get("settings_path"),
+                timeout_s=request.get("timeout_s"),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")
@@ -2287,6 +2452,22 @@ class TransportClient:
             self._active_tasks.pop(request_id, None)
 
 
+def _validate_binding_argv(
+    argv: tuple[str, ...], correlation_token: str
+) -> None:
+    if not isinstance(correlation_token, str) or not re.match(
+        r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", correlation_token
+    ):
+        raise _RequestRejected("invalid_correlation_token")
+    if not argv:
+        raise _RequestRejected("invalid_sbatch_argv")
+    if not _argv_option_values(list(argv), "parsable"):
+        raise _RequestRejected("parsable_required")
+    comments = _argv_option_values(list(argv), "comment")
+    if len(comments) != 1 or comments[0] != correlation_token:
+        raise _RequestRejected("correlation_mismatch")
+
+
 class SlurmOpsTransport(TransportClient):
     """Typed transport plus managed-plan helpers for S4b/L2.
 
@@ -2323,15 +2504,31 @@ class SlurmOpsTransport(TransportClient):
             raise _RequestRejected("invalid_constraints")
         if not isinstance(partition, str) or not partition:
             raise _RequestRejected("invalid_partition")
+        resources = getattr(plan, "resources", None)
+        nodes = int(getattr(resources, "nodes", 0) or 0)
+        if nodes <= 0:
+            raise _RequestRejected("invalid_constraints")
+
+        def _per_node(attr: str, shape_attr: str) -> int:
+            total = getattr(resources, attr, None)
+            if total is None:
+                total = getattr(node, shape_attr, None)
+            if total is None:
+                raise _RequestRejected("invalid_constraints")
+            value = int(total)
+            if attr != "nodes" and value % nodes != 0:
+                raise _RequestRejected("invalid_constraints")
+            return value if attr == "nodes" else value // nodes
+
         return TestConstraints(
             account=account,
             partition=partition,
             qos=qos,
             time_minutes=int(getattr(plan, "walltime_minutes")),
-            nodes=int(getattr(getattr(plan, "resources"), "nodes")),
-            gpus_per_node=int(getattr(node, "gpus")),
-            cpus_per_node=int(getattr(node, "cpus")),
-            mem_mib_per_node=int(getattr(node, "memory_mib")),
+            nodes=nodes,
+            gpus_per_node=_per_node("gpus", "gpus"),
+            cpus_per_node=_per_node("cpus", "cpus"),
+            mem_mib_per_node=_per_node("memory_mib", "memory_mib"),
             use_site_account=use_site_account,
             use_site_qos=use_site_qos,
         )
@@ -2407,6 +2604,9 @@ class SlurmOpsTransport(TransportClient):
         correlation_token: str,
         request_id: str,
         rendered=None,
+        settings: Mapping[str, str] | None = None,
+        settings_path: str | None = None,
+        timeout_s: int | None = None,
         timeout=None,
     ) -> RemoteResult:
         try:
@@ -2414,6 +2614,10 @@ class SlurmOpsTransport(TransportClient):
             script = getattr(candidate, "sbatch_script", None)
             if not script:
                 raise _RequestRejected("invalid_sbatch_script")
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            argv = tuple(getattr(candidate, "sbatch_argv"))
+            _validate_binding_argv(argv, correlation_token)
             constraints = self._constraints_from_plan(plan)
             request = LifecycleRequest(
                 request_id=request_id,
@@ -2425,12 +2629,79 @@ class SlurmOpsTransport(TransportClient):
                 rounded_walltime_minutes=int(
                     getattr(plan, "walltime_minutes")
                 ),
-                sbatch_argv=tuple(getattr(candidate, "sbatch_argv")),
+                sbatch_argv=argv,
                 sbatch_script=script,
                 renderer_revision=str(
                     getattr(candidate, "renderer_revision")
                 ),
                 constraints=constraints,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def attach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        scheduler_id: str,
+        plan_digest: str,
+        settings: Mapping[str, str] | None,
+        settings_path: str | None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            request = LifecycleRequest(
+                request_id=request_id,
+                op="ATTACH",
+                plan_digest=plan_digest,
+                managed_job_id=managed_job_id,
+                scheduler_id=scheduler_id,
+                correlation_token=correlation_token,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def detach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        plan_digest: str | None = None,
+        scheduler_id: str | None = None,
+        settings: Mapping[str, str] | None,
+        settings_path: str | None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            request = LifecycleRequest(
+                request_id=request_id,
+                op="DETACH",
+                plan_digest=plan_digest,
+                managed_job_id=managed_job_id,
+                scheduler_id=scheduler_id,
+                correlation_token=correlation_token,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
             )
         except _RequestRejected as exc:
             return _reject(exc.code, status=exc.status)

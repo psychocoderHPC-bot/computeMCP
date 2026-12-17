@@ -793,6 +793,64 @@ scheduler options are never overrides. Same `client`/`target`/`request_id` with
 the same canonical intent returns the original job; a changed queue or setting
 is a conflict. Pending and uncertain jobs keep their charge.
 
+### 5.3.1 Managed job lifecycle: settings, attach, exec/PTY/files, detach
+
+Managed submission uses one frozen per-job binding for the whole lifecycle:
+
+- The canonical submission rendering keeps the resolved allocation options and
+  adds exactly one `--comment=<correlation_token>`, `--job-name=computemcp-<job_id>`
+  and `--parsable`. The trusted `computemcp-job.sh` script is bound to the
+  protected per-job settings path through an injected
+  `export COMPUTEMCP_SRUN_SETTINGS_FILE='<state>/srun-<system>.settings'` line
+  placed before the script's `SETTINGS=` lookup, so it survives
+  `--export=NONE` and custom Slurm export policies. `render_plan` produces the
+  plan template and test-only rendering; `bind_submit_rendering` produces the
+  wire-valid per-job rendering and `verify_rendered_plan` verifies both.
+- Before the first scheduler call the gateway atomically persists the frozen
+  rendered plan (`sbatch_argv`, `srun_argv`, trusted script digest, renderer
+  revision), the plan digest/policy revision, the correlation token/scheduler
+  binding, the canonical settings path and the protected per-job settings
+  mapping in the schema-v2 `JobRecord` (job directory 0700, record/settings
+  files 0600, no secrets). Legacy version-1 records are backfilled with empty
+  settings/binding fields, keep `schema_version=1`, and are never relabeled.
+- The trusted typed helper validates the rendered argv, the bound script and
+  the exact settings allowlist/path consistency, then runs the fixed login-side
+  `computemcp-provision.sh prepare` stage (operator login hooks, ensure/build
+  container, durable job state, protected `srun-<system>.settings`) **before**
+  invoking fixed `sbatch`. A prepare or settings failure rejects the submission
+  without calling `sbatch`, so an allocation can never exist without the
+  settings needed to start its container. `TEST_ONLY` never requires or creates
+  settings, never runs `prepare`, and never allocates.
+- `ATTACH` and `DETACH` are additive fixed operations in helper protocol 1 and
+  in the mux v3 capability set (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`,
+  `CANCEL`, `ATTACH`, `DETACH`), available over direct and `MaxSessions=1` mux
+  without a second session or login. `ATTACH` requires the frozen settings and
+  an existing protected settings file with the matching job header; it writes
+  the authoritative scheduler id into the job state and runs the fixed login
+  `attach` stage (start/reuse relay) without replaying hooks or rebuilding the
+  container, returning node/relay/container endpoints. `DETACH` stops the login
+  relay and never calls `scancel`. `OBSERVE` and `CANCEL` keep their fixed
+  scheduler templates; legacy relay streams and version-2 peers are unchanged.
+- Gateway polling moves a managed job from `starting` to `ready` through typed
+  `ATTACH`; `exec`, PTY sessions and job-scoped files then use the existing
+  job-keyed container connection under the same ownership, queue-grant,
+  shared-use and revocation checks as legacy jobs. An authorized owner or
+  administrator can stop the relay explicitly with
+  `POST /v1/jobs/{job_id}/detach`; target stop, explicit cancel/terminal
+  cleanup and gateway shutdown detach managed relays best-effort while keeping
+  the scheduler allocation and charge semantics intact. After a gateway restart
+  or route reconnect, ready jobs are reattached through the persisted settings
+  and scheduler binding (new endpoint generation, same owner and charge, no
+  duplicate submit).
+- A managed record whose settings, settings path or frozen rendered binding is
+  missing/incomplete fails closed: no legacy stage attach is attempted, no
+  duplicate submission is dispatched, and container connections/exec/PTY/files
+  return a not-ready conflict. Revocation blocks new client use through the
+  existing visibility checks, while operator cleanup (attach/detach/cancel)
+  remains available. Old helpers or version-2 peers report `unsupported` for
+  `ATTACH`/`DETACH`; there is no fallback to a legacy target-default stage or a
+  live re-submit.
+
 ### 5.4 Diagnose an owned job
 
 ```sh
@@ -1137,9 +1195,17 @@ a denied managed request.
   `--test-only` on TEST_ONLY before invoking fixed scheduler executables. It
   rejects `--wrap`, `--export`, `--get-user-env`, arrays, dependencies,
   reservations, license/plugin options, heterogeneous jobs and client
-  `#SBATCH` directives in scripts. No live-submit fallback exists.
+  `#SBATCH` directives in scripts. No live-submit fallback exists. For managed
+  SUBMIT it additionally requires the canonical `--comment` correlation token,
+  the trusted script bound to the protected settings path, the exact allowed
+  settings mapping and path/state consistency, runs the fixed login `prepare`
+  stage before `sbatch`, and verifies the resulting protected settings file.
+  ATTACH/DETACH validate the same frozen settings and invoke only the fixed
+  login `attach`/`detach` stage; no generic shell, command or hook replay path
+  exists.
 - Mux mode speaks protocol 3 with minimum compatible version 2. VERSION carries
-  optional `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL` capabilities;
+  optional `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH` and
+  `DETACH` capabilities;
   negotiated capabilities are the local/peer intersection and empty on a
   version-2 negotiation. Legacy `OPEN` (job id and loopback relay endpoint)
   stays unchanged. Typed `OPEN` carries `kind` and `request_id` and no
@@ -1216,6 +1282,7 @@ Before enabling a site, verify that:
 | Operator reserved rate capacity | 120 operations/min/pool |
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
+| Managed job binding | Schema-v2 `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, correlation token and scheduler binding; job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script |
 | Legacy private job default | 1 private job per authorized target unless `job_limits` overrides |
 | Shared job on profiled target | Consumes no private slot; counts once in pool; requires granted fixed shared queue and explicit creation grant |
 
@@ -1256,6 +1323,14 @@ Compatibility and rejected changes:
   operations usable, and reports new typed operations as unsupported with
   operator action required. A version-2 gateway never receives version-3 frames
   or fields. There is no second login or fallback to legacy live submission.
+- Managed lifecycle additions are additive within helper protocol 1 and mux
+  version 3: `ATTACH`/`DETACH` capabilities plus the settings/settings-path/
+  renderer fields on managed lifecycle requests. An old helper fails closed on
+  these requests (unknown field or unsupported) and never receives a legacy
+  target-default stage; the gateway never falls back to the legacy shell attach
+  for a profiled/pooled managed record. Version-1 records remain unchanged;
+  version-2 records without a complete binding fail closed on attach and
+  submission.
 - Existing job records are schema version 1; new records emit version 2 with
   additive fields. Version-1 records load with defaults, count against legacy
   target quota and are never relabeled. Existing public job response fields and
@@ -1315,8 +1390,8 @@ Operator-only site checklist, separate from automated tests:
   trusted state and launchers are not writable, and scheduler sockets cannot be
   reached directly.
 - Verify route and mux behavior under the site's channel limits, including
-  interactive PTY traffic alongside inspect, test, submit, observe and cancel
-  under `MaxSessions=1`.
+  interactive PTY traffic alongside inspect, test, submit, observe, attach/
+  detach and cancel under `MaxSessions=1`.
 - Verify pool coverage: every target using the same physical capacity, including
   aliases and legacy targets, is enrolled in the pool; confirm membership and
   native scheduler limits. Do not claim a site-wide bound if coverage is
@@ -1329,6 +1404,12 @@ Operator-only site checklist, separate from automated tests:
 - Verify `sbatch --test-only` behavior, site plugins and job-submit hooks before
   enabling tests. A pass is not evidence of runtime GPU visibility, `srun`
   behavior, payload validity or future availability.
+- Verify the login `prepare`/`attach`/`detach` stages against the site's shell
+  environment and storage permissions: protected per-job settings under the
+  shared state root, container ensure/configure before `sbatch`, `--export=NONE`
+  transport through the bound batch script, relay start/reuse, and detach
+  without cancellation. Confirm container exec, PTY and file access work on the
+  attached job and that revocation leaves operator detach/cancel available.
 - Pilot read-only inspection first, then authorized test-only on a known small
   shape, then, only under separate explicit approval, one bounded managed canary
   with accounting, cleanup and cancellation verification. Sites unable to
@@ -1347,7 +1428,12 @@ Failure modes and unsupported cases:
 - Missing route, missing helper, old helper or version-2 peer, missing capability,
   unsupported site feature or renderer mismatch: explicit unavailable or
   unsupported result; operator action required; never fall back to legacy
-  submission or a second login.
+  submission, a legacy target-default attach stage or a second login.
+- Missing or insecure (`group/world-readable`) per-job settings, an untrusted or
+  misbound batch script, or a managed record with an incomplete frozen
+  settings/binding fail closed before `sbatch`/attach/exec; inspect the job
+  record, fix the target container storage root/permissions or redeploy the
+  bundle, and do not delete records or resubmit silently.
 - Unavailable accounting, stale cache, zero capacity and missing start estimate
   are reported distinctly. Stale accounting/diagnose/association rows beyond TTL
   are unavailable. Malformed, truncated, oversized, control-character or mixed

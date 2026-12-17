@@ -12,12 +12,12 @@ and starts the container directly on the route node.
 
 | File | Role |
 | --- | --- |
-| `computemcp-provision.sh` | Login-node entry point: `submit`, `observe`, `attach`, `cancel`, `detach`, `teardown`, legacy `provision`, `stop`, `close`, `shell`, `status` |
+| `computemcp-provision.sh` | Login-node entry point: `prepare`, `submit`, `observe`, `attach`, `cancel`, `detach`, `teardown`, legacy `provision`, `stop`, `close`, `shell`, `status` |
 | `computemcp-container.sh` | Runtime dispatcher for `apptainer` and `docker` |
 | `computemcp-job.sh` | Batch script that runs on the compute node and keeps the allocation alive |
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy; dials the relay registered for a `job_id` |
-| `computemcp-slurm-ops.py` | Fixed typed operations helper (protocol 1): `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL` over bounded JSON stdin/stdout |
+| `computemcp-slurm-ops.py` | Fixed typed operations helper (protocol 1): `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` over bounded JSON stdin/stdout |
 | `bundle-manifest.json` | Declared bundle revision, helper protocol/capabilities, renderer revision and packaged file list |
 
 ## Fixed typed operations helper (protocol 1)
@@ -39,9 +39,20 @@ fixed interface; there is no generic `EXEC` operation.
   plugin flags, `#SBATCH` lines in the script) and the renderer revision before
   invoking fixed `sbatch` with the script on stdin.  A failed test never falls
   back to a submission.  `SUBMIT` additionally requires the additive
-  `sbatch_argv`/`sbatch_script` fields, `--parsable` and a matching
-  `--comment=<correlation_token>`.  `OBSERVE` uses fixed `squeue` with a
-  `sacct` fallback; `CANCEL` runs fixed `scancel <scheduler_id>` only.
+  `sbatch_argv`/`sbatch_script` fields, `--parsable`, a matching
+  `--comment=<correlation_token>`, the exact allowlisted per-job `settings`
+  mapping, `settings_path` and `renderer_revision`.  It verifies the script is
+  the trusted sibling `computemcp-job.sh` bound to `settings_path`, runs the
+  fixed login `prepare` stage (hooks, ensure/configure container, durable state,
+  protected settings file) before `sbatch`, and verifies the resulting 0600
+  settings file; any prepare/settings/binding failure is rejected without
+  calling `sbatch`.  `ATTACH` and `DETACH` require the same frozen settings:
+  `ATTACH` verifies the protected settings file and runs the fixed login
+  `attach` stage without replaying hooks or rebuilding the container, returning
+  node/relay/container endpoints; `DETACH` stops the relay only.  `OBSERVE`
+  uses fixed `squeue` with a `sacct` fallback; `CANCEL` runs fixed
+  `scancel <scheduler_id>` only.  `TEST_ONLY` never requires settings or creates
+  submission side effects.
 * Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
   `LC_ALL=C`) and no shell.  The default search directories are
   `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory

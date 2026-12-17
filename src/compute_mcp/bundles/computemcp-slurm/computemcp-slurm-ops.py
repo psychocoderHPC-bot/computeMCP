@@ -26,6 +26,11 @@ Supported operations:
 * ``SUBMIT``     - validated ``sbatch --parsable`` for the managed lifecycle
 * ``OBSERVE``    - own job state via fixed squeue (sacct fallback when absent)
 * ``CANCEL``     - fixed ``scancel <scheduler_id>`` only
+* ``ATTACH``     - fixed login ``prepare``/``attach`` bundle stage with frozen
+                   per-job settings; starts/reuses the relay and reports the
+                   loopback endpoint (never a new login and never a legacy
+                   target-default stage)
+* ``DETACH``     - fixed relay stop; never cancels the scheduler job
 
 ``--version`` prints the helper protocol version, ``--capabilities`` prints a
 JSON capability document and ``--help`` documents the fixed interface.
@@ -39,6 +44,7 @@ import base64
 import binascii
 import datetime
 import fractions
+import hashlib
 import json
 import math
 import os
@@ -46,6 +52,7 @@ import pwd
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -57,7 +64,15 @@ HELPER_NAME = "computemcp-slurm-ops"
 PARSER_VERSION = "computemcp-slurm-ops-parser-v1"
 RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 
-OPERATIONS = ("INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL")
+OPERATIONS = (
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH",
+)
 INSPECT_KINDS = (
     "partitions",
     "jobs",
@@ -105,6 +120,76 @@ SQUEUE_PARSER = "squeue-delimited-v1"
 SACCT_PARSER = "sacct-delimited-v1"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
 SBATCH_PARSER = "sbatch-delimited-v1"
+PROVISION_ATTACH_PARSER = "computemcp-provision-attach-v1"
+PROVISION_DETACH_PARSER = "computemcp-provision-detach-v1"
+DEFAULT_LIFECYCLE_TIMEOUT_SECONDS = 900
+MAX_LIFECYCLE_TIMEOUT_SECONDS = 7200
+MAX_SETTINGS_BYTES = 65536
+
+#: Exact allowlist of protected per-job settings keys (no secrets; the public
+#: SSH key is not secret).  Unknown keys are rejected so a caller can never
+#: smuggle arbitrary host environment into the login-side helper.
+MANAGED_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_SYSTEM",
+        "COMPUTEMCP_STORAGE_ROOT",
+        "COMPUTEMCP_STATE_DIR",
+        "COMPUTEMCP_JOB_ID",
+        "COMPUTEMCP_CONTAINER_NAME",
+        "COMPUTEMCP_BUNDLE_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOST_HOME",
+        "COMPUTEMCP_CONTAINER_RUNTIME",
+        "COMPUTEMCP_ROOT_MODE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_JOB_KIND",
+        "COMPUTEMCP_CLIENT_ID",
+        "COMPUTEMCP_CLEAN_HOME",
+        "COMPUTEMCP_IMAGE",
+        "COMPUTEMCP_GPU_VENDORS",
+        "COMPUTEMCP_BUILD_LOCATION",
+        "COMPUTEMCP_CPUS_PER_NODE",
+        "COMPUTEMCP_GPUS_PER_NODE",
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB",
+        "COMPUTEMCP_CONTAINER_PORT",
+        "COMPUTEMCP_SSH_WAIT_SECONDS",
+        "COMPUTEMCP_SSH_USER",
+        "COMPUTEMCP_SSH_PUBLIC_KEY",
+        "COMPUTEMCP_CPU_BIND",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CORRELATION_TOKEN",
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_NODES",
+        "COMPUTEMCP_EXCLUSIVE",
+        "COMPUTEMCP_MODE",
+        "COMPUTEMCP_CONTAINER_CPUS",
+        "COMPUTEMCP_CONTAINER_MEMORY_MIB",
+        "COMPUTEMCP_SANDBOX",
+        "COMPUTEMCP_WAIT_SECONDS",
+    }
+)
+MANAGED_SETTINGS_REQUIRED = frozenset(
+    {
+        "COMPUTEMCP_SYSTEM",
+        "COMPUTEMCP_STORAGE_ROOT",
+        "COMPUTEMCP_STATE_DIR",
+        "COMPUTEMCP_JOB_ID",
+        "COMPUTEMCP_JOB_KIND",
+        "COMPUTEMCP_ROOT_MODE",
+        "COMPUTEMCP_CONTAINER_RUNTIME",
+    }
+)
+MANAGED_SETTINGS_MULTILINE = frozenset(
+    {
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+    }
+)
+_MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_JOB_SCRIPT_MARKER = 'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
 
 # Option names accepted in rendered sbatch argv.  Names outside this set are
 # rejected; the explicit forbidden set exists to give a stable code for the
@@ -1143,28 +1228,16 @@ def build_clean_environment():
     return {"PATH": path_value, "LANG": "C", "LC_ALL": "C"}
 
 
-def run_fixed_command(
-    executable,
-    args,
+def _run_subprocess(
+    argv,
     *,
+    env,
+    cwd,
     timeout_s,
     max_output_bytes,
     stdin_data=None,
 ):
     global _ACTIVE_PROCESS
-    if not isinstance(executable, str) or not re.match(
-        r"^[a-z][a-z0-9_-]{0,31}$", executable
-    ):
-        raise RequestRejected("invalid_executable")
-    if not isinstance(args, (list, tuple)) or not all(
-        isinstance(item, str) for item in args
-    ):
-        raise RequestRejected("invalid_arguments")
-    argv = [executable] + list(args)
-    try:
-        child_env = build_clean_environment()
-    except ToolPathError:
-        return CommandOutcome("exec_error", "tool_path_invalid")
     try:
         proc = subprocess.Popen(
             argv,
@@ -1175,8 +1248,8 @@ def run_fixed_command(
             ),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=child_env,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            cwd=cwd,
             start_new_session=True,
             shell=False,
             close_fds=True,
@@ -1283,6 +1356,36 @@ def run_fixed_command(
             timed_out=False,
         )
     return CommandOutcome("ok", "", proc.returncode, output)
+
+
+def run_fixed_command(
+    executable,
+    args,
+    *,
+    timeout_s,
+    max_output_bytes,
+    stdin_data=None,
+):
+    if not isinstance(executable, str) or not re.match(
+        r"^[a-z][a-z0-9_-]{0,31}$", executable
+    ):
+        raise RequestRejected("invalid_executable")
+    if not isinstance(args, (list, tuple)) or not all(
+        isinstance(item, str) for item in args
+    ):
+        raise RequestRejected("invalid_arguments")
+    try:
+        child_env = build_clean_environment()
+    except ToolPathError:
+        return CommandOutcome("exec_error", "tool_path_invalid")
+    return _run_subprocess(
+        [executable] + list(args),
+        env=child_env,
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+        stdin_data=stdin_data,
+    )
 
 
 def _current_user():
@@ -2003,6 +2106,418 @@ def handle_test_only(obj):
 
 
 # ---------------------------------------------------------------------------
+# Managed lifecycle: protected settings and fixed bundle stage preparation
+# ---------------------------------------------------------------------------
+
+
+def _bundle_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _validate_managed_path(value, code="invalid_settings"):
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise RequestRejected(code)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise RequestRejected(code)
+    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+        raise RequestRejected(code)
+    if value.endswith("/") or "//" in value:
+        raise RequestRejected(code)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        raise RequestRejected(code)
+    return value
+
+
+def _validate_lifecycle_timeout(request):
+    timeout_s = request.get("timeout_s")
+    if timeout_s is None:
+        return DEFAULT_LIFECYCLE_TIMEOUT_SECONDS
+    if not _is_int(timeout_s) or not 1 <= timeout_s <= MAX_LIFECYCLE_TIMEOUT_SECONDS:
+        raise RequestRejected("invalid_timeout")
+    return timeout_s
+
+
+def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tuple):
+    if not isinstance(raw, dict) or not raw:
+        raise RequestRejected("invalid_settings")
+    result = {}
+    total = 0
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise RequestRejected("invalid_settings")
+        if key not in MANAGED_SETTINGS_KEYS:
+            raise RequestRejected("invalid_settings")
+        if "\x00" in value or "\r" in value:
+            raise RequestRejected("invalid_settings")
+        if "\n" in value and key not in MANAGED_SETTINGS_MULTILINE:
+            raise RequestRejected("invalid_settings")
+        if len(value) > 32768:
+            raise RequestRejected("request_too_large")
+        total += len(key) + len(value)
+        result[key] = value
+    if total > 48000:
+        raise RequestRejected("request_too_large")
+    if MANAGED_SETTINGS_REQUIRED - set(result):
+        raise RequestRejected("invalid_settings")
+    path = _validate_managed_path(settings_path, "invalid_settings_path")
+    if not isinstance(managed_job_id, str) or not _JOB_ID_RE.match(managed_job_id):
+        raise RequestRejected("invalid_managed_job_id")
+    if result["COMPUTEMCP_JOB_ID"] != managed_job_id:
+        raise RequestRejected("constraint_mismatch")
+    system = result["COMPUTEMCP_SYSTEM"]
+    if system in (".", "..") or not _IDENT_RE.match(system):
+        raise RequestRejected("invalid_settings")
+    storage_root = _validate_managed_path(result["COMPUTEMCP_STORAGE_ROOT"])
+    state_dir = _validate_managed_path(result["COMPUTEMCP_STATE_DIR"])
+    expected_state = "%s/%s/state/jobs/%s" % (
+        storage_root,
+        system,
+        managed_job_id,
+    )
+    if state_dir != expected_state:
+        raise RequestRejected("constraint_mismatch")
+    expected_path = "%s/srun-%s.settings" % (state_dir, system)
+    if path != expected_path:
+        raise RequestRejected("settings_path_mismatch")
+    kind = result["COMPUTEMCP_JOB_KIND"]
+    if kind not in ("private", "shared"):
+        raise RequestRejected("invalid_settings")
+    if kind == "private":
+        client_id = result.get("COMPUTEMCP_CLIENT_ID", "")
+        if (
+            not client_id
+            or client_id in (".", "..")
+            or not _IDENT_RE.match(client_id)
+        ):
+            raise RequestRejected("invalid_settings")
+    if result["COMPUTEMCP_ROOT_MODE"] not in ("fakeroot", "clean"):
+        raise RequestRejected("invalid_settings")
+    if result["COMPUTEMCP_CONTAINER_RUNTIME"] not in ("apptainer", "docker"):
+        raise RequestRejected("invalid_settings")
+    token = result.get("COMPUTEMCP_CORRELATION_TOKEN")
+    if token:
+        if not _CORRELATION_RE.match(token):
+            raise RequestRejected("invalid_settings")
+    bundle_dir = _bundle_dir()
+    if "COMPUTEMCP_BUNDLE_DIR" in result:
+        if result["COMPUTEMCP_BUNDLE_DIR"] != bundle_dir:
+            raise RequestRejected("constraint_mismatch")
+    result["COMPUTEMCP_BUNDLE_DIR"] = bundle_dir
+    if round_tuple is not None:
+        _rounded, correlation_token = round_tuple
+        if correlation_token is not None and token and token != correlation_token:
+            raise RequestRejected("correlation_mismatch")
+    return result
+
+
+def _validate_submit_settings_match(options, settings, fields):
+    def _expected_int(key, code="constraint_mismatch"):
+        value = settings.get(key)
+        if not isinstance(value, str) or not re.match(r"^[0-9]{1,12}$", value):
+            raise RequestRejected(code)
+        return int(value)
+
+    nodes = _require_option_int(options, "nodes")
+    if _expected_int("COMPUTEMCP_NODES") != nodes:
+        raise RequestRejected("constraint_mismatch")
+    cpu_names = [name for name in CPU_SBATCH_OPTIONS if name in options]
+    if len(cpu_names) != 1:
+        raise RequestRejected("constraint_mismatch")
+    cpus = _require_option_int(options, cpu_names[0])
+    if _expected_int("COMPUTEMCP_CPUS_PER_NODE") != cpus:
+        raise RequestRejected("constraint_mismatch")
+    if "mem" not in options:
+        raise RequestRejected("constraint_mismatch")
+    try:
+        memory = parse_memory_mib(options["mem"])
+    except ParserError:
+        raise RequestRejected("constraint_mismatch")
+    if memory != fractions.Fraction(_expected_int("COMPUTEMCP_MEMORY_PER_NODE_MIB"), 1):
+        raise RequestRejected("constraint_mismatch")
+    gpu_text = settings.get("COMPUTEMCP_GPUS_PER_NODE")
+    if gpu_text == "":
+        expected_gpus = 0
+    else:
+        expected_gpus = _expected_int("COMPUTEMCP_GPUS_PER_NODE")
+    gpu_names = [name for name in GPU_SBATCH_OPTIONS if name in options]
+    if expected_gpus == 0:
+        if gpu_names:
+            raise RequestRejected("constraint_mismatch")
+    else:
+        if len(gpu_names) != 1:
+            raise RequestRejected("constraint_mismatch")
+        count = _gpu_option_count(gpu_names[0], options[gpu_names[0]])
+        if count != expected_gpus:
+            raise RequestRejected("constraint_mismatch")
+    token = settings.get("COMPUTEMCP_CORRELATION_TOKEN")
+    if token and token != fields["correlation_token"]:
+        raise RequestRejected("correlation_mismatch")
+
+
+def _expected_bound_script(settings_path):
+    path = os.path.join(_bundle_dir(), "computemcp-job.sh")
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Unsupported("operator_action_required")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_SCRIPT_BYTES + 1)
+    except OSError:
+        raise Unsupported("operator_action_required")
+    if len(data) > MAX_SCRIPT_BYTES or b"\x00" in data:
+        raise Unsupported("operator_action_required")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Unsupported("operator_action_required")
+    lines = text.splitlines(keepends=True)
+    markers = [
+        index
+        for index, line in enumerate(lines)
+        if line.rstrip("\r\n") == _JOB_SCRIPT_MARKER
+    ]
+    if len(markers) != 1:
+        raise Unsupported("operator_action_required")
+    lines.insert(
+        markers[0],
+        "export COMPUTEMCP_SRUN_SETTINGS_FILE='%s'\n" % settings_path,
+    )
+    return "".join(lines).encode("utf-8")
+
+
+def _ensure_state_dir(state_dir):
+    path = _validate_managed_path(state_dir)
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    except OSError:
+        raise RequestRejected("state_dir_invalid")
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise RequestRejected("state_dir_invalid")
+    return path
+
+
+def _write_state_file(state_dir, name, data):
+    path = os.path.join(_validate_managed_path(state_dir), name)
+    if os.path.islink(path):
+        raise RequestRejected("state_dir_invalid")
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = None
+    try:
+        fd = os.open(
+            tmp,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.write(fd, data)
+        os.fsync(fd)
+    except OSError:
+        raise RequestRejected("state_write_failed")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise RequestRejected("state_write_failed")
+
+
+def _verify_settings_file(settings_path, managed_job_id):
+    path = _validate_managed_path(settings_path, "invalid_settings_path")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise RequestRejected("settings_missing")
+    if (
+        os.path.islink(path)
+        or not stat.S_ISREG(st.st_mode)
+        or (st.st_mode & 0o077)
+    ):
+        raise RequestRejected("settings_insecure")
+    if st.st_size <= 0 or st.st_size > MAX_SETTINGS_BYTES:
+        raise RequestRejected("settings_invalid")
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_SETTINGS_BYTES + 1)
+    except OSError:
+        raise RequestRejected("settings_invalid")
+    if len(data) > MAX_SETTINGS_BYTES or b"\x00" in data or b"\r" in data:
+        raise RequestRejected("settings_invalid")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestRejected("settings_invalid")
+    first = text.splitlines()[0] if text else ""
+    if not first.startswith(
+        "# computeMCP per-job settings for job %s (" % managed_job_id
+    ):
+        raise RequestRejected("settings_invalid")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _provision_path_for_child():
+    tools_dir = os.environ.get(TOOLS_DIR_ENV)
+    if tools_dir is not None:
+        if (
+            not tools_dir
+            or not tools_dir.startswith("/")
+            or "\x00" in tools_dir
+            or ":" in tools_dir
+            or "\n" in tools_dir
+            or "\r" in tools_dir
+        ):
+            raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
+        if not os.path.isdir(tools_dir):
+            raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
+        return os.pathsep.join(
+            [tools_dir] + list(SYSTEM_PATH_DIRS)
+        )
+    return os.pathsep.join(SYSTEM_PATH_DIRS)
+
+
+def _provision_environment(settings, *, action, timeout_s):
+    env = {
+        "PATH": _provision_path_for_child(),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    try:
+        entry = pwd.getpwuid(os.getuid())
+    except (KeyError, OSError):
+        entry = None
+    if entry is not None and entry.pw_dir:
+        env["HOME"] = entry.pw_dir
+    if entry is not None and entry.pw_name:
+        env["USER"] = entry.pw_name
+        env["LOGNAME"] = entry.pw_name
+    env.update(settings)
+    env["COMPUTEMCP_BUNDLE_DIR"] = _bundle_dir()
+    if action == "attach" and not env.get("COMPUTEMCP_WAIT_SECONDS"):
+        wait = max(1, int(timeout_s) - 5)
+        env["COMPUTEMCP_WAIT_SECONDS"] = str(wait)
+    return env
+
+
+def _validate_attach_state_file(path, pattern, code):
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(1024)
+    except OSError:
+        raise RequestRejected(code)
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise RequestRejected(code)
+    if not text or not pattern.match(text):
+        raise RequestRejected(code)
+    return text
+
+
+def _run_bundle_provision(action, job_id, settings, *, timeout_s):
+    if action not in ("prepare", "attach", "detach"):
+        raise RequestRejected("invalid_action")
+    bundle = _bundle_dir()
+    script = os.path.join(bundle, "computemcp-provision.sh")
+    if os.path.islink(script) or not os.path.isfile(script):
+        return CommandOutcome("exec_error", "provision_unavailable")
+    if os.path.dirname(os.path.realpath(script)) != os.path.realpath(bundle):
+        return CommandOutcome("exec_error", "provision_unavailable")
+    try:
+        env = _provision_environment(
+            settings, action=action, timeout_s=timeout_s
+        )
+    except ToolPathError:
+        return CommandOutcome("exec_error", "tool_path_invalid")
+    return _run_subprocess(
+        ["bash", script, action, job_id],
+        env=env,
+        cwd=bundle,
+        timeout_s=timeout_s,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+
+
+def _provision_failure_result(outcome, parser_version, failure_code, cost=1):
+    if outcome.status == "timeout":
+        return make_result(
+            "timeout", "timeout", parser_version=parser_version, remote_cost=cost
+        )
+    if outcome.status == "truncated":
+        return make_result(
+            "truncated",
+            "output_truncated",
+            parser_version=parser_version,
+            remote_cost=cost,
+        )
+    if outcome.status == "exec_error":
+        code = (
+            "tool_path_invalid"
+            if outcome.code == "tool_path_invalid"
+            else "provision_unavailable"
+        )
+        return make_result(
+            "unavailable", code, parser_version=parser_version, remote_cost=cost
+        )
+    text = outcome.output.decode("utf-8", "replace")
+    diagnostics = _sanitized_diagnostic_lines(text)
+    return make_result(
+        "unavailable",
+        failure_code,
+        records=[
+            {
+                "exit_status": outcome.returncode,
+                "diagnostics": diagnostics,
+            }
+        ],
+        observed_at=utc_now(),
+        parser_version=parser_version,
+        remote_cost=cost,
+    )
+
+
+def _parse_attach_output(data):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestRejected("attach_output_invalid")
+    if _has_control_characters(text):
+        raise RequestRejected("attach_output_invalid")
+    values = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        key, sep, value = line.partition(" ")
+        if not sep or key not in (
+            "ENDPOINT",
+            "NODE",
+            "CONTAINER_PORT",
+            "SLURM_JOB_ID",
+            "JOB_ID",
+            "STATE",
+            "CLUSTER",
+        ):
+            raise RequestRejected("attach_output_invalid")
+        if key in values:
+            raise RequestRejected("attach_output_invalid")
+        values[key] = value.strip()
+    endpoint = values.get("ENDPOINT")
+    if not isinstance(endpoint, str) or not re.match(
+        r"^127\.0\.0\.1:[0-9]{1,5}$", endpoint
+    ):
+        raise RequestRejected("attach_output_invalid")
+    port = int(endpoint.rsplit(":", 1)[1])
+    if not 1 <= port <= 65535:
+        raise RequestRejected("attach_output_invalid")
+    return values, endpoint
+
+
+# ---------------------------------------------------------------------------
 # Management lifecycle operations
 # ---------------------------------------------------------------------------
 
@@ -2045,13 +2560,29 @@ def _handle_submit(obj, fields):
         "sbatch_script",
         "use_site_account",
         "use_site_qos",
+        "renderer_revision",
+        "settings",
+        "settings_path",
+        "timeout_s",
     }
     _require_keys(
         obj,
         allowed,
-        required=("request_id", "sbatch_argv", "sbatch_script"),
+        required=(
+            "request_id",
+            "sbatch_argv",
+            "sbatch_script",
+            "renderer_revision",
+            "settings",
+            "settings_path",
+        ),
     )
     _validate_request_id(obj)
+    renderer_revision = obj.get("renderer_revision")
+    if not isinstance(renderer_revision, str) or not renderer_revision:
+        raise RequestRejected("invalid_renderer_revision")
+    if renderer_revision != RENDERER_REVISION:
+        raise RequestRejected("renderer_revision_mismatch")
     if fields["plan_digest"] is None:
         raise RequestRejected("missing_plan_digest")
     if fields["managed_job_id"] is None:
@@ -2062,6 +2593,7 @@ def _handle_submit(obj, fields):
         raise RequestRejected("missing_rounded_walltime")
     if fields["scheduler_id"] is not None:
         raise RequestRejected("invalid_scheduler_id")
+    timeout_s = _validate_lifecycle_timeout(obj)
     use_site_account = obj.get("use_site_account", False)
     use_site_qos = obj.get("use_site_qos", False)
     if type(use_site_account) is not bool or type(use_site_qos) is not bool:
@@ -2077,6 +2609,86 @@ def _handle_submit(obj, fields):
             "use_site_qos": use_site_qos,
         },
     )
+    settings_path = _validate_managed_path(
+        obj.get("settings_path"), "invalid_settings_path"
+    )
+    settings = _validate_managed_settings(
+        obj.get("settings"),
+        managed_job_id=fields["managed_job_id"],
+        settings_path=settings_path,
+        round_tuple=(
+            fields["rounded_walltime_minutes"],
+            fields["correlation_token"],
+        ),
+    )
+    _validate_submit_settings_match(options, settings, fields)
+    try:
+        expected = _expected_bound_script(settings_path)
+    except Unsupported as exc:
+        return make_result(
+            "unsupported",
+            exc.code,
+            parser_version="computemcp-provision-prepare-v1",
+            remote_cost=0,
+        )
+    if script != expected:
+        raise RequestRejected("untrusted_script")
+    state_dir = settings["COMPUTEMCP_STATE_DIR"]
+    try:
+        _ensure_state_dir(state_dir)
+        _write_state_file(
+            state_dir,
+            "correlation_token",
+            (fields["correlation_token"] + "\n").encode("utf-8"),
+        )
+    except RequestRejected as exc:
+        return make_result(
+            "rejected",
+            exc.code,
+            parser_version="computemcp-provision-prepare-v1",
+            remote_cost=1,
+        )
+    outcome = _run_bundle_provision(
+        "prepare",
+        fields["managed_job_id"],
+        settings,
+        timeout_s=timeout_s,
+    )
+    if outcome.status == "ok" and outcome.returncode == 0:
+        pass
+    elif outcome.status == "ok":
+        text = outcome.output.decode("utf-8", "replace")
+        return make_result(
+            "rejected",
+            "prepare_failed",
+            records=[
+                {
+                    "exit_status": outcome.returncode,
+                    "diagnostics": _sanitized_diagnostic_lines(text),
+                }
+            ],
+            observed_at=utc_now(),
+            parser_version="computemcp-provision-prepare-v1",
+            remote_cost=1,
+        )
+    else:
+        return _provision_failure_result(
+            outcome,
+            "computemcp-provision-prepare-v1",
+            "prepare_failed",
+            cost=1,
+        )
+    try:
+        settings_digest = _verify_settings_file(
+            settings_path, fields["managed_job_id"]
+        )
+    except RequestRejected as exc:
+        return make_result(
+            "rejected",
+            exc.code,
+            parser_version="computemcp-provision-prepare-v1",
+            remote_cost=1,
+        )
     outcome = run_fixed_command(
         "sbatch",
         list(argv),
@@ -2097,11 +2709,13 @@ def _handle_submit(obj, fields):
             "cluster": match.group(2),
             "managed_job_id": fields["managed_job_id"],
             "plan_digest": fields["plan_digest"],
+            "settings_path": settings_path,
+            "settings_digest": settings_digest,
         }
         return [record]
 
     try:
-        return _sbatch_outcome_result(
+        result = _sbatch_outcome_result(
             outcome,
             plan_digest=fields["plan_digest"],
             renderer_revision=RENDERER_REVISION,
@@ -2117,6 +2731,220 @@ def _handle_submit(obj, fields):
             parser_version=SBATCH_PARSER,
             remote_cost=1,
         )
+    if result.get("status") == "ok" and result.get("records"):
+        rec = result["records"][0]
+        try:
+            _write_state_file(
+                state_dir,
+                "jobid",
+                (str(rec["scheduler_id"]) + "\n").encode("utf-8"),
+            )
+            if rec.get("cluster"):
+                _write_state_file(
+                    state_dir,
+                    "cluster",
+                    (str(rec["cluster"]) + "\n").encode("utf-8"),
+                )
+        except RequestRejected:
+            # The gateway persists the authoritative identity; ATTACH rewrites
+            # jobid from its frozen record so the job stays attachable.
+            pass
+    return result
+
+
+def _handle_attach(obj, fields):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+        "settings",
+        "settings_path",
+        "timeout_s",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=("request_id", "settings", "settings_path"),
+    )
+    _validate_request_id(obj)
+    if fields["plan_digest"] is None:
+        raise RequestRejected("missing_plan_digest")
+    if fields["managed_job_id"] is None:
+        raise RequestRejected("missing_managed_job_id")
+    if fields["scheduler_id"] is None:
+        raise RequestRejected("missing_required_filter")
+    timeout_s = _validate_lifecycle_timeout(obj)
+    settings_path = _validate_managed_path(
+        obj.get("settings_path"), "invalid_settings_path"
+    )
+    settings = _validate_managed_settings(
+        obj.get("settings"),
+        managed_job_id=fields["managed_job_id"],
+        settings_path=settings_path,
+        round_tuple=(None, fields["correlation_token"]),
+    )
+    try:
+        _verify_settings_file(settings_path, fields["managed_job_id"])
+    except RequestRejected as exc:
+        return make_result(
+            "unavailable",
+            exc.code,
+            parser_version=PROVISION_ATTACH_PARSER,
+            remote_cost=1,
+        )
+    state_dir = settings["COMPUTEMCP_STATE_DIR"]
+    try:
+        _ensure_state_dir(state_dir)
+        _write_state_file(
+            state_dir,
+            "jobid",
+            (fields["scheduler_id"] + "\n").encode("utf-8"),
+        )
+    except RequestRejected as exc:
+        return make_result(
+            "unavailable",
+            exc.code,
+            parser_version=PROVISION_ATTACH_PARSER,
+            remote_cost=1,
+        )
+    outcome = _run_bundle_provision(
+        "attach",
+        fields["managed_job_id"],
+        settings,
+        timeout_s=timeout_s,
+    )
+    if outcome.status != "ok" or outcome.returncode != 0:
+        return _provision_failure_result(
+            outcome,
+            PROVISION_ATTACH_PARSER,
+            "attach_failed",
+            cost=1,
+        )
+    try:
+        _parsed, endpoint = _parse_attach_output(outcome.output)
+    except RequestRejected as exc:
+        return make_result(
+            "unavailable",
+            exc.code,
+            parser_version=PROVISION_ATTACH_PARSER,
+            remote_cost=1,
+        )
+    try:
+        node = _validate_attach_state_file(
+            os.path.join(state_dir, "ready"),
+            re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"),
+            "attach_state_invalid",
+        )
+    except RequestRejected as exc:
+        return make_result(
+            "unavailable",
+            exc.code,
+            parser_version=PROVISION_ATTACH_PARSER,
+            remote_cost=1,
+        )
+    container_port = None
+    for name, pattern in (
+        ("container.port", re.compile(r"^[0-9]{1,5}$")),
+        (
+            "container.endpoint",
+            re.compile(r"^127\.0\.0\.1:[0-9]{1,5}$"),
+        ),
+    ):
+        try:
+            value = _validate_attach_state_file(
+                os.path.join(state_dir, name), pattern, "attach_state_invalid"
+            )
+        except RequestRejected:
+            continue
+        if name == "container.endpoint":
+            value = value.rsplit(":", 1)[1]
+        port = int(value)
+        if 1 <= port <= 65535:
+            container_port = port
+            break
+    record = {
+        "managed_job_id": fields["managed_job_id"],
+        "scheduler_id": fields["scheduler_id"],
+        "node": node,
+        "relay_endpoint": endpoint,
+    }
+    if container_port is not None:
+        record["container_endpoint"] = "%s:%d" % (node, container_port)
+    return make_result(
+        "ok",
+        "attached",
+        records=[record],
+        observed_at=utc_now(),
+        parser_version=PROVISION_ATTACH_PARSER,
+        remote_cost=1,
+    )
+
+
+def _handle_detach(obj, fields):
+    allowed = {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+        "settings",
+        "settings_path",
+        "timeout_s",
+    }
+    _require_keys(
+        obj,
+        allowed,
+        required=("request_id", "settings", "settings_path"),
+    )
+    _validate_request_id(obj)
+    if fields["plan_digest"] is None:
+        raise RequestRejected("missing_plan_digest")
+    if fields["managed_job_id"] is None:
+        raise RequestRejected("missing_managed_job_id")
+    timeout_s = _validate_lifecycle_timeout(obj)
+    settings_path = _validate_managed_path(
+        obj.get("settings_path"), "invalid_settings_path"
+    )
+    settings = _validate_managed_settings(
+        obj.get("settings"),
+        managed_job_id=fields["managed_job_id"],
+        settings_path=settings_path,
+        round_tuple=(None, fields["correlation_token"]),
+    )
+    outcome = _run_bundle_provision(
+        "detach",
+        fields["managed_job_id"],
+        settings,
+        timeout_s=timeout_s,
+    )
+    if outcome.status != "ok" or outcome.returncode != 0:
+        return _provision_failure_result(
+            outcome,
+            PROVISION_DETACH_PARSER,
+            "detach_failed",
+            cost=1,
+        )
+    return make_result(
+        "ok",
+        "detached",
+        records=[
+            {
+                "managed_job_id": fields["managed_job_id"],
+                "detached": True,
+            }
+        ],
+        observed_at=utc_now(),
+        parser_version=PROVISION_DETACH_PARSER,
+        remote_cost=1,
+    )
 
 
 def _handle_observe(obj, fields):
@@ -2297,32 +3125,44 @@ def handle_lifecycle(obj):
         "correlation_token",
         "rounded_walltime_minutes",
     }
-    additive_submit = {
+    submit_extra = {
         "sbatch_argv",
         "sbatch_script",
         "use_site_account",
         "use_site_qos",
+        "renderer_revision",
     }
-    unknown = sorted(set(obj) - common - additive_submit)
+    managed_extra = {"settings", "settings_path", "timeout_s"}
+    op = obj.get("op")
+    if op == "SUBMIT":
+        allowed = common | submit_extra | managed_extra
+    elif op in ("ATTACH", "DETACH"):
+        allowed = common | managed_extra
+    else:
+        allowed = common
+    unknown = sorted(set(obj) - allowed)
     if unknown:
         raise RequestRejected("unknown_field")
-    if obj.get("op") == "SUBMIT":
-        # The frozen LifecycleRequest does not carry rendered argv/script;
-        # SUBMIT accepts them as additive typed fields and requires them.
-        # use_site_account/use_site_qos are additive protocol-1 authorization
-        # bits for omitting --account/--qos under a site-default policy.
+    if op == "SUBMIT":
         if "sbatch_argv" not in obj or "sbatch_script" not in obj:
             raise Unsupported("submit_argv_required")
         if "request_id" not in obj:
             raise RequestRejected("missing_field")
         fields = _lifecycle_common(obj)
         return _handle_submit(obj, fields)
-    if any(key in obj for key in additive_submit):
+    if op in ("ATTACH", "DETACH"):
+        if "request_id" not in obj:
+            raise RequestRejected("missing_field")
+        fields = _lifecycle_common(obj)
+        if op == "ATTACH":
+            return _handle_attach(obj, fields)
+        return _handle_detach(obj, fields)
+    if any(key in obj for key in (submit_extra | managed_extra)):
         raise RequestRejected("unknown_field")
     if "request_id" not in obj:
         raise RequestRejected("missing_field")
     fields = _lifecycle_common(obj)
-    if obj.get("op") == "OBSERVE":
+    if op == "OBSERVE":
         return _handle_observe(obj, fields)
     return _handle_cancel(obj, fields)
 
@@ -2389,7 +3229,7 @@ def main(argv=None):
             "--capabilities or --help is given."
         ),
         epilog=(
-            "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL. "
+            "Operations: INSPECT, TEST_ONLY, SUBMIT, OBSERVE, CANCEL, ATTACH, DETACH. "
             "No generic EXEC and no arbitrary scheduler argv."
         ),
     )

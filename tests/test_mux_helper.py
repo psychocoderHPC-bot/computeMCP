@@ -695,7 +695,15 @@ async def test_v3_typed_operations_dispatch_to_fixed_sibling_helper_with_clean_e
     try:
         assert mux.negotiated_version == 3
         assert mux.negotiated_capabilities == TYPED_OPERATIONS
-        expected_ops = ["INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"]
+        expected_ops = [
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "OBSERVE",
+            "CANCEL",
+            "ATTACH",
+            "DETACH",
+        ]
         for op in expected_ops:
             rid = "req-" + op.lower()
             raw = await mux.typed_request(
