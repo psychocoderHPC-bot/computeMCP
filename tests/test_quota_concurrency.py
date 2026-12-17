@@ -946,3 +946,52 @@ def test_q06_rate_limiter_race_across_processes_charges_once(tmp_path):
     assert sorted(item["allowed"] for item in results) == [False, True]
     denied = next(item for item in results if not item["allowed"])
     assert denied["retry_after"] == 60
+
+
+@pytest.mark.asyncio
+async def test_restore_counts_schema3_private_and_skips_shared_records():
+    records = [
+        JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id=f"s3-{state}",
+            owner_client_id="A",
+            target="site",
+            kind="private",
+            state=state,
+            schema_version=3,
+            pool_id="pool",
+            partition="p1",
+            queue="q1",
+            environment="dev",
+        )
+        for state in (
+            jobs.SUBMITTING,
+            jobs.SUBMISSION_UNKNOWN,
+            jobs.PENDING,
+            jobs.STARTING,
+            jobs.READY,
+            jobs.STOPPING,
+            jobs.TERMINAL,
+        )
+    ]
+    records.append(
+        JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="s3-shared",
+            owner_client_id="A",
+            target="site",
+            kind="shared",
+            state=jobs.READY,
+            schema_version=3,
+            pool_id="pool",
+            partition="p1",
+            queue="q1",
+            environment="dev",
+        )
+    )
+    quota = QuotaManager({"A": {"site": 10}})
+    await quota.restore(records)
+    # Six active private v3 records are counted; terminal and shared are not.
+    assert quota.counted("A", "site") == 6
+    # Internal buckets use canonical tuple keys, never ambiguous strings.
+    assert QuotaManager._bucket("A", "site") == ("A", "site")

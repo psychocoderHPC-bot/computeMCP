@@ -832,3 +832,53 @@ def test_cr2_v1_record_has_no_managed_binding_after_roundtrip():
     reloaded = JobRecord.from_dict(payload)
     assert reloaded.schema_version == 1
     assert reloaded.has_managed_binding is False
+
+
+def test_c01_legacy_records_gain_empty_schema3_fields_without_relabel(tmp_path):
+    """v1/v2 payloads without schema-3 keys load with empty backfills and keep
+    their original schema version (never relabeled to v3)."""
+    store = JobStore(tmp_path / "state")
+    v1_payload = {
+        "version": 1,
+        "job_id": jobs.new_job_id(),
+        "request_id": "legacy-new-fields",
+        "owner_client_id": "agent",
+        "target": "hal",
+        "kind": "private",
+        "state": jobs.PENDING,
+    }
+    v1 = JobRecord.from_dict(v1_payload)
+    assert v1.schema_version == 1
+    assert v1.environment is None
+    assert v1.deployment_id is None
+    assert v1.deployment_identity == {}
+    assert v1.recipe_build_revision is None
+    assert v1.requested_selectors == {}
+    store.save_record(v1)
+    resaved = store.load_record(v1.job_id)
+    assert resaved.schema_version == 1
+    assert resaved.to_dict()["version"] == 2
+    assert resaved.to_dict()["schema_version"] == 1
+
+    v2_payload = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="legacy-schema2-fields",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=2,
+    ).to_dict()
+    for key in (
+        "environment",
+        "deployment_id",
+        "deployment_identity",
+        "recipe_build_revision",
+        "requested_selectors",
+    ):
+        v2_payload.pop(key)
+    v2 = JobRecord.from_dict(v2_payload)
+    assert v2.schema_version == 2
+    assert v2.environment is None
+    assert v2.deployment_identity == {}
+    assert v2.requested_selectors == {}
+    assert v2.to_dict()["schema_version"] == 2

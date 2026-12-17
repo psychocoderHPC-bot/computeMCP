@@ -43,6 +43,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -388,6 +389,22 @@ def transition(
 # ---------------------------------------------------------------------------
 
 
+def _plain_json_value(value: Any, *, what: str) -> Any:
+    """Convert a mapping/proxy value into plain JSON-compatible containers."""
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise JobError(f"{what} keys must be non-empty strings")
+            result[key] = _plain_json_value(item, what=what)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_plain_json_value(item, what=what) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    raise JobError(f"{what} contains an unsupported value")
+
+
 def _resources_to_payload(resources: Any) -> dict[str, int] | None:
     if resources is None:
         return None
@@ -484,6 +501,12 @@ class JobRecord:
     rendered_srun_argv: tuple[str, ...] = ()
     rendered_sbatch_script_digest: str | None = None
     rendered_renderer_revision: str | None = None
+    # -- additive schema v3 queue-local environment fields ------------------
+    environment: str | None = None
+    deployment_id: str | None = None
+    deployment_identity: dict[str, Any] = field(default_factory=dict)
+    recipe_build_revision: str | None = None
+    requested_selectors: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_job_id(self.job_id)
@@ -506,7 +529,7 @@ class JobRecord:
         if (
             isinstance(self.schema_version, bool)
             or not isinstance(self.schema_version, int)
-            or self.schema_version < 1
+            or self.schema_version not in (1, 2, 3)
         ):
             raise JobError(f"invalid schema_version: {self.schema_version!r}")
         if not isinstance(self.walltime_minutes, int) or isinstance(
@@ -569,6 +592,26 @@ class JobRecord:
             or not self.rendered_renderer_revision
         ):
             raise JobError("rendered renderer revision is invalid")
+        for attr in ("environment", "deployment_id", "recipe_build_revision"):
+            value = getattr(self, attr)
+            if value is None:
+                continue
+            if (
+                not isinstance(value, str)
+                or not value
+                or any(ch in value for ch in ("\x00", "\r", "\n"))
+            ):
+                raise JobError(f"{attr} must be a non-empty string or None")
+        if not isinstance(self.deployment_identity, Mapping):
+            raise JobError("deployment_identity must be a mapping")
+        self.deployment_identity = _plain_json_value(
+            self.deployment_identity, what="deployment_identity"
+        )
+        if not isinstance(self.requested_selectors, Mapping):
+            raise JobError("requested_selectors must be a mapping")
+        self.requested_selectors = _plain_json_value(
+            self.requested_selectors, what="requested_selectors"
+        )
         if self.owner_bucket is None:
             self.owner_bucket = self.owner_client_id
         if not isinstance(self.owner_bucket, str) or not self.owner_bucket:
@@ -592,7 +635,7 @@ class JobRecord:
         and submission instead of falling back to target defaults or the
         legacy shell stage.
         """
-        return bool(
+        complete = bool(
             self.schema_version >= 2
             and self.plan_digest is not None
             and self.policy_revision is not None
@@ -603,6 +646,14 @@ class JobRecord:
             and self.rendered_sbatch_script_digest
             and self.correlation_token
         )
+        if complete and self.schema_version >= 3:
+            complete = bool(
+                self.environment
+                and self.deployment_id
+                and self.deployment_identity
+                and self.recipe_build_revision
+            )
+        return complete
 
     # -- serialisation ------------------------------------------------------
 
@@ -659,6 +710,11 @@ class JobRecord:
             "rendered_srun_argv": list(self.rendered_srun_argv),
             "rendered_sbatch_script_digest": self.rendered_sbatch_script_digest,
             "rendered_renderer_revision": self.rendered_renderer_revision,
+            "environment": self.environment,
+            "deployment_id": self.deployment_id,
+            "deployment_identity": dict(self.deployment_identity),
+            "recipe_build_revision": self.recipe_build_revision,
+            "requested_selectors": dict(self.requested_selectors),
         }
 
     @classmethod
@@ -708,6 +764,11 @@ class JobRecord:
                 "rendered_srun_argv": (),
                 "rendered_sbatch_script_digest": None,
                 "rendered_renderer_revision": None,
+                "environment": None,
+                "deployment_id": None,
+                "deployment_identity": {},
+                "recipe_build_revision": None,
+                "requested_selectors": {},
             }
         else:
             extra = {
@@ -739,6 +800,15 @@ class JobRecord:
                 ),
                 "rendered_renderer_revision": payload.get(
                     "rendered_renderer_revision"
+                ),
+                "environment": payload.get("environment"),
+                "deployment_id": payload.get("deployment_id"),
+                "deployment_identity": dict(
+                    payload.get("deployment_identity") or {}
+                ),
+                "recipe_build_revision": payload.get("recipe_build_revision"),
+                "requested_selectors": dict(
+                    payload.get("requested_selectors") or {}
                 ),
             }
         return cls(
@@ -904,6 +974,16 @@ def _check_profile_caps(
     return None
 
 
+def _canonical_v2_target(snapshot: Any, target: str) -> bool:
+    """Whether ``target`` is a canonical config-v2 Slurm target."""
+    target_policy = snapshot.targets.get(target)
+    return bool(
+        getattr(snapshot, "config_version", 1) == 2
+        and target_policy is not None
+        and target_policy.queues
+    )
+
+
 def _recheck_grants_for_fields(
     snapshot: Any,
     *,
@@ -917,27 +997,101 @@ def _recheck_grants_for_fields(
     root_mode: str | None = None,
     home: str | None = None,
     association: Any = None,
+    environment: str | None = None,
 ) -> str | None:
     """Re-verify grants and hard caps under the durable pool guard."""
+    from .slurm_policy import (
+        QueueProfile,
+        TargetSlurmPolicy,
+        effective_queue_max_jobs,
+        effective_target_max_jobs,
+        empty_client_slurm_policy,
+        environment_granted,
+        environment_limit,
+        queue_access,
+        shared_create_granted,
+        shared_use_granted,
+    )
+
     cfg = snapshot.config
     target_cfg = cfg.targets.get(target)
     client_cfg = cfg.clients.get(principal)
     if target_cfg is None:
         return "not_found"
-    if client_cfg is None or not client_cfg.may_access(target):
-        return "operation_denied"
     policy = snapshot.targets.get(target)
     client_policy = snapshot.clients.get(principal)
     if policy is None or client_policy is None:
-        from .slurm_policy import empty_client_slurm_policy, TargetSlurmPolicy
-
         policy = policy or TargetSlurmPolicy()
         client_policy = client_policy or empty_client_slurm_policy()
+    access = client_policy.access.get(target)
+    if client_cfg is None or (
+        not client_cfg.may_access(target) and access is None
+    ):
+        return "operation_denied"
     values = _resource_values(resources)
     if values is None:
         return "invalid_resources"
     profiled = bool(policy.queues)
     policy_enabled = _policy_enabled_target(snapshot, target)
+    canonical = getattr(snapshot, "config_version", 1) == 2 and profiled
+    if canonical:
+        if access is None:
+            return "operation_denied"
+        if kind not in ("private", "shared"):
+            return "invalid_request"
+        if kind == "shared":
+            shared_queue = policy.shared_queue
+            if shared_queue is None or queue != shared_queue:
+                return "operation_denied"
+            if not shared_use_granted(client_policy, target, queue):
+                return "operation_denied"
+        if queue is None or queue not in policy.queues:
+            return "not_found"
+        profile = policy.queues[queue]
+        if not isinstance(profile, QueueProfile):
+            # Discovery-only stubs can never start or shared-create jobs.
+            return "operation_denied"
+        entry = queue_access(client_policy, target, queue)
+        if entry is None:
+            return "operation_denied"
+        if (
+            not isinstance(environment, str)
+            or not environment
+            or environment not in profile.environments
+        ):
+            return "operation_denied"
+        if not environment_granted(
+            client_policy, target, queue, environment
+        ):
+            return "operation_denied"
+        if kind == "shared":
+            if root_mode is not None or home is not None:
+                return "invalid_request"
+            if not shared_create_granted(
+                client_policy, target, queue, client_cfg
+            ):
+                return "shared_create_denied"
+            default_environment = profile.default_environment
+            if default_environment is None and len(profile.environments) == 1:
+                default_environment = next(iter(profile.environments))
+            if environment != default_environment:
+                return "operation_denied"
+        elif kind == "private":
+            if effective_target_max_jobs(client_policy, target) <= 0:
+                return "job_limit_exceeded"
+            if effective_queue_max_jobs(client_policy, target, queue) <= 0:
+                return "queue_quota_exceeded"
+            limit = environment_limit(client_policy, target, environment)
+            if limit is not None and limit <= 0:
+                return "environment_quota_exceeded"
+        if partition != profile.partition:
+            return "plan_mismatch"
+        if association is not None and association != profile.association:
+            return "plan_mismatch"
+        caps_code = _check_profile_caps(values, walltime_minutes, profile)
+        if caps_code:
+            return caps_code
+        return None
     if profiled:
         if kind == "shared":
             if policy.shared_queue is None:
@@ -1036,6 +1190,194 @@ def _exceeds_usage(
         if proposed > limit:
             return name
     return None
+
+def _active_private_records(
+    records: Iterable[JobRecord], principal: str, target: str
+) -> list[JobRecord]:
+    return [
+        record
+        for record in records
+        if record.state != TERMINAL
+        and record.kind == "private"
+        and record.owner_client_id == principal
+        and record.target == target
+    ]
+
+
+def usage_report(
+    snapshot: Any,
+    records: Iterable[JobRecord],
+    principal: str,
+    target: str,
+) -> dict[str, Any]:
+    """Sanitized per-principal quota usage for preview/status/CLI.
+
+    Return shape::
+
+        {
+          "target": {"max_jobs", "effective_max_jobs", "used", "remaining"},
+          "queues": {alias: {"max_jobs", "effective_max_jobs", "used",
+                             "remaining", "runnable", "reasons"}},
+          "environments": {name: {"limit", "used", "remaining"}},
+        }
+
+    Only private active records (pending/running/cancelling/uncertain) are
+    counted; shared jobs count once in physical pool accounting and never in
+    the displayed private counters.  Hidden queue and environment names are
+    never returned and no pins, protected paths or credentials are exposed.
+    """
+    from .slurm_policy import (
+        QueueProfile,
+        effective_queue_max_jobs,
+        effective_target_max_jobs,
+        empty_client_slurm_policy,
+        environment_limit,
+        queue_access,
+        queue_runnable_reasons,
+        queue_visible,
+    )
+
+    records_list = list(records)
+    cfg = snapshot.config
+    target_cfg = cfg.targets.get(target)
+    client_cfg = cfg.clients.get(principal)
+    target_policy = snapshot.targets.get(target)
+    client_policy = snapshot.clients.get(principal) or empty_client_slurm_policy()
+    private_active = _active_private_records(records_list, principal, target)
+    target_used = len(private_active)
+
+    def _empty(
+        max_jobs: int = 0, effective: int = 0, *, used: int = 0
+    ) -> dict[str, Any]:
+        return {
+            "target": {
+                "max_jobs": int(max_jobs),
+                "effective_max_jobs": int(effective),
+                "used": int(used),
+                "remaining": max(0, int(effective) - int(used)),
+            },
+            "queues": {},
+            "environments": {},
+        }
+
+    if target_cfg is None or client_cfg is None:
+        return _empty()
+    access = client_policy.access.get(target)
+    if not client_cfg.may_access(target) and access is None:
+        return _empty()
+    blocking_reasons = {
+        "missing_queue_grant",
+        "no_environments_granted",
+        "stub_not_runnable",
+        "max_jobs_zero",
+    }
+    if access is not None:
+        effective = effective_target_max_jobs(client_policy, target)
+        queues_report: dict[str, Any] = {}
+        usable_envs: set[str] = set()
+        if target_policy is not None:
+            for queue_name in sorted(target_policy.queues):
+                if not queue_visible(snapshot, principal, target, queue_name):
+                    continue
+                profile = target_policy.queues[queue_name]
+                entry = queue_access(client_policy, target, queue_name)
+                if entry is None:
+                    continue
+                queue_used = sum(
+                    1 for record in private_active if record.queue == queue_name
+                )
+                queue_effective = effective_queue_max_jobs(
+                    client_policy, target, queue_name
+                )
+                reasons = queue_runnable_reasons(
+                    target_policy, client_policy, target, queue_name, client_cfg
+                )
+                queues_report[queue_name] = {
+                    "max_jobs": entry.max_jobs,
+                    "effective_max_jobs": queue_effective,
+                    "used": queue_used,
+                    "remaining": max(0, queue_effective - queue_used),
+                    "runnable": not any(
+                        reason in blocking_reasons for reason in reasons
+                    ),
+                    "reasons": list(reasons),
+                }
+                if isinstance(profile, QueueProfile):
+                    usable_envs.update(
+                        set(entry.environments) & set(profile.environments)
+                    )
+        environments_report: dict[str, Any] = {}
+        for env_name in sorted(access.environment_limits):
+            if env_name not in usable_envs:
+                continue
+            limit = environment_limit(client_policy, target, env_name)
+            if limit is None:
+                continue
+            env_used = sum(
+                1
+                for record in private_active
+                if record.environment == env_name
+            )
+            environments_report[env_name] = {
+                "limit": int(limit),
+                "used": env_used,
+                "remaining": max(0, int(limit) - env_used),
+            }
+        return {
+            "target": {
+                "max_jobs": int(access.max_jobs),
+                "effective_max_jobs": int(effective),
+                "used": target_used,
+                "remaining": max(0, int(effective) - target_used),
+            },
+            "queues": queues_report,
+            "environments": environments_report,
+        }
+    # Legacy v1 target report.
+    max_jobs = int(client_cfg.job_limit(target))
+    queues_report = {}
+    if target_policy is not None:
+        visible = client_policy.allowed_queues.get(target, frozenset())
+        for queue_name in sorted(
+            name for name in target_policy.queues if name in visible
+        ):
+            entry = queue_access(client_policy, target, queue_name)
+            if entry is None:
+                continue
+            queue_used = sum(
+                1 for record in private_active if record.queue == queue_name
+            )
+            raw_limit = client_policy.queue_limits.get(target, {}).get(queue_name)
+            queue_effective = int(raw_limit) if raw_limit is not None else None
+            remaining = (
+                max(0, queue_effective - queue_used)
+                if queue_effective is not None
+                else None
+            )
+            reasons = queue_runnable_reasons(
+                target_policy, client_policy, target, queue_name, client_cfg
+            )
+            queues_report[queue_name] = {
+                "max_jobs": raw_limit,
+                "effective_max_jobs": queue_effective,
+                "used": queue_used,
+                "remaining": remaining,
+                "runnable": not any(
+                    reason in blocking_reasons for reason in reasons
+                ),
+                "reasons": list(reasons),
+            }
+    return {
+        "target": {
+            "max_jobs": max_jobs,
+            "effective_max_jobs": max_jobs,
+            "used": target_used,
+            "remaining": max(0, max_jobs - target_used),
+        },
+        "queues": queues_report,
+        "environments": {},
+    }
+
 
 
 # ---------------------------------------------------------------------------
@@ -1504,6 +1846,11 @@ class JobStore:
             "rendered_sbatch_script_digest": (
                 record.rendered_sbatch_script_digest
             ),
+            "environment": record.environment,
+            "deployment_id": record.deployment_id,
+            "deployment_identity": dict(record.deployment_identity),
+            "recipe_build_revision": record.recipe_build_revision,
+            "requested_selectors": dict(record.requested_selectors),
             "updated_at": now,
         }
 
@@ -1532,6 +1879,11 @@ class JobStore:
                 "pool_id": record.pool_id,
                 "owner_bucket": record.owner_bucket,
                 "scheduler_binding": record.scheduler_binding,
+                "environment": record.environment,
+                "deployment_id": record.deployment_id,
+                "deployment_identity": dict(record.deployment_identity),
+                "recipe_build_revision": record.recipe_build_revision,
+                "requested_selectors": dict(record.requested_selectors),
                 "updated_at": now,
             }
         )
@@ -1621,8 +1973,11 @@ class JobStore:
             EffectivePlan,
             PlanInput,
             PolicyError,
-            empty_client_slurm_policy,
+            QueueProfile,
+            deployment_identity_for,
             effective_pool_limits,
+            effective_target_max_jobs,
+            empty_client_slurm_policy,
             resolve_effective_plan,
         )
 
@@ -1685,6 +2040,24 @@ class JobStore:
                     )
 
         target_policy = snapshot.targets.get(target)
+        canonical_v2 = _canonical_v2_target(snapshot, target)
+        if canonical_v2:
+            # Canonical targets reject legacy job request shapes (no typed
+            # environment selector) and any preset-era marker before auth or
+            # dispatch.  Never ignore a preset and fall back to a default.
+            if not is_plan_input:
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if getattr(plan, "environment", None) is None:
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            for marker in (
+                "preset",
+                "presets",
+                "binding",
+                "bindings",
+                "default-preset",
+            ):
+                if marker in parameters:
+                    return Admission(ADMISSION_DENIED, code="invalid_request")
         pool_id = (
             getattr(target_policy, "resource_pool", None)
             if target_policy is not None
@@ -1727,6 +2100,7 @@ class JobStore:
                     root_mode=root_mode,
                     home=home,
                     association=getattr(plan, "association", None),
+                    environment=getattr(plan, "environment", None),
                 )
                 if denial is not None:
                     return Admission(ADMISSION_DENIED, code=denial)
@@ -1742,6 +2116,34 @@ class JobStore:
                     existing = record
                     break
             if existing is not None:
+                canonical_request = bool(
+                    canonical_v2 or getattr(plan, "environment", None) is not None
+                )
+                if canonical_request:
+                    # Canonical replay compares the persisted original intent
+                    # (including raw selectors/environment identity) after the
+                    # current authorization above.  Old schema records are
+                    # never relabeled as canonical; fail closed.
+                    if (
+                        existing.schema_version < 3
+                        or existing.intent_digest is None
+                        or not existing.environment
+                        or not existing.requested_selectors
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED, code="unsupported_history"
+                        )
+                    if existing.intent_digest == plan.intent_digest:
+                        return Admission(ADMISSION_REPLAY, record=existing)
+                    return Admission(
+                        ADMISSION_CONFLICT, code="request_id_conflict"
+                    )
+                if existing.schema_version >= 3:
+                    # A canonical record replayed as a legacy request cannot be
+                    # reverified against legacy intent; never relabel it.
+                    return Admission(
+                        ADMISSION_DENIED, code="unsupported_history"
+                    )
                 if existing.schema_version >= 2 and existing.intent_digest is not None:
                     if existing.intent_digest == plan.intent_digest:
                         return Admission(ADMISSION_REPLAY, record=existing)
@@ -1779,10 +2181,20 @@ class JobStore:
                 pool_records: list[JobRecord] = []
                 for record in active_records:
                     if record.target in pool_members:
+                        record_canonical = _canonical_v2_target(
+                            snapshot, record.target
+                        )
                         if (
                             record.legacy
                             or record.resources is None
                             or record.pool_id != pool_id
+                            or (
+                                record_canonical
+                                and (
+                                    record.schema_version < 3
+                                    or record.environment is None
+                                )
+                            )
                         ):
                             return Admission(
                                 ADMISSION_DENIED, code="pool_state_unpriced"
@@ -1843,48 +2255,216 @@ class JobStore:
             client_cfg = snapshot.config.clients.get(principal)
             if client_cfg is None:
                 return Admission(ADMISSION_DENIED, code="operation_denied")
-            if kind == "private":
-                limit = client_cfg.job_limit(target)
-                used = sum(
-                    1
-                    for rec in active_records
-                    if rec.kind == "private"
-                    and rec.owner_client_id == principal
-                    and rec.target == target
+            client_policy = snapshot.clients.get(principal)
+            if client_policy is None:
+                client_policy = empty_client_slurm_policy()
+            if canonical_v2:
+                from .slurm_policy import (
+                    effective_queue_max_jobs,
+                    environment_granted,
+                    environment_limit,
+                    shared_create_granted,
+                    shared_use_granted,
                 )
-                if limit == 0 or used + 1 > limit:
-                    return Admission(
-                        ADMISSION_DENIED, code="job_limit_exceeded"
+
+                if kind == "shared":
+                    if plan.queue is None or not shared_use_granted(
+                        client_policy, target, plan.queue
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED, code="operation_denied"
+                        )
+                    if (
+                        plan.environment is None
+                        or not environment_granted(
+                            client_policy,
+                            target,
+                            plan.queue,
+                            plan.environment,
+                        )
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED, code="operation_denied"
+                        )
+                    if not shared_create_granted(
+                        client_policy, target, plan.queue, client_cfg
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED, code="shared_create_denied"
+                        )
+                else:
+                    # Canonical tuple keys: (client, target), (client, target,
+                    # queue) and (client, target, environment).  Only private
+                    # active records are displayed/charged against these caps.
+                    private_active = [
+                        rec for rec in active_records if rec.kind == "private"
+                    ]
+                    target_usage = Counter(
+                        (rec.owner_client_id, rec.target)
+                        for rec in private_active
                     )
-            elif kind == "shared" and plan.queue is not None:
-                # Profiled shared creation/use requires a positive private
-                # allowance.  resolve_effective_plan and
-                # _recheck_grants_for_fields enforce this too; keep an explicit
-                # admission gate here so the shared check cannot drift away.
-                if client_cfg.job_limit(target) <= 0:
-                    return Admission(
-                        ADMISSION_DENIED, code="operation_denied"
+                    queue_usage = Counter(
+                        (rec.owner_client_id, rec.target, rec.queue)
+                        for rec in private_active
                     )
-            if plan.queue is not None:
-                client_policy = snapshot.clients.get(principal)
-                if client_policy is None:
-                    client_policy = empty_client_slurm_policy()
-                qlimit = client_policy.queue_limits.get(target, {}).get(
-                    plan.queue
+                    environment_usage = Counter(
+                        (rec.owner_client_id, rec.target, rec.environment)
+                        for rec in private_active
+                    )
+                    target_limit = effective_target_max_jobs(
+                        client_policy, target
+                    )
+                    target_used = target_usage.get((principal, target), 0)
+                    if target_limit <= 0 or target_used + 1 > target_limit:
+                        return Admission(
+                            ADMISSION_DENIED, code="job_limit_exceeded"
+                        )
+                    if plan.queue is not None:
+                        queue_limit = effective_queue_max_jobs(
+                            client_policy, target, plan.queue
+                        )
+                        queue_used = queue_usage.get(
+                            (principal, target, plan.queue), 0
+                        )
+                        if queue_limit <= 0 or queue_used + 1 > queue_limit:
+                            return Admission(
+                                ADMISSION_DENIED, code="queue_quota_exceeded"
+                            )
+                    if plan.environment is not None:
+                        env_limit = environment_limit(
+                            client_policy, target, plan.environment
+                        )
+                        if env_limit is not None:
+                            env_used = environment_usage.get(
+                                (principal, target, plan.environment), 0
+                            )
+                            if env_limit <= 0 or env_used + 1 > env_limit:
+                                return Admission(
+                                    ADMISSION_DENIED,
+                                    code="environment_quota_exceeded",
+                                )
+            else:
+                target_in_access = target in client_policy.access
+                target_limit_value = (
+                    effective_target_max_jobs(client_policy, target)
+                    if target_in_access
+                    else client_cfg.job_limit(target)
                 )
-                if qlimit is not None:
-                    used_queue = sum(
+                if kind == "private":
+                    limit = target_limit_value
+                    used = sum(
                         1
                         for rec in active_records
-                        if (rec.owner_bucket or rec.owner_client_id)
-                        == owner_bucket
+                        if rec.kind == "private"
+                        and rec.owner_client_id == principal
                         and rec.target == target
-                        and rec.queue == plan.queue
                     )
-                    if qlimit == 0 or used_queue + 1 > qlimit:
+                    if limit == 0 or used + 1 > limit:
                         return Admission(
-                            ADMISSION_DENIED, code="queue_quota_exceeded"
+                            ADMISSION_DENIED, code="job_limit_exceeded"
                         )
+                elif kind == "shared" and plan.queue is not None:
+                    # Profiled shared creation/use requires a positive private
+                    # allowance.  resolve_effective_plan and
+                    # _recheck_grants_for_fields enforce this too; keep an
+                    # explicit admission gate here so the shared check cannot
+                    # drift away.
+                    if target_limit_value <= 0:
+                        return Admission(
+                            ADMISSION_DENIED, code="operation_denied"
+                        )
+                if plan.queue is not None:
+                    qlimit = client_policy.queue_limits.get(target, {}).get(
+                        plan.queue
+                    )
+                    if qlimit is not None:
+                        used_queue = sum(
+                            1
+                            for rec in active_records
+                            if (rec.owner_bucket or rec.owner_client_id)
+                            == owner_bucket
+                            and rec.target == target
+                            and rec.queue == plan.queue
+                        )
+                        if qlimit == 0 or used_queue + 1 > qlimit:
+                            return Admission(
+                                ADMISSION_DENIED, code="queue_quota_exceeded"
+                            )
+
+            schema_version = (
+                3
+                if (
+                    getattr(snapshot, "config_version", 1) == 2
+                    or getattr(plan, "environment", None) is not None
+                )
+                else 2
+            )
+            plan_environment = getattr(plan, "environment", None)
+            plan_deployment_id = getattr(plan, "deployment_id", None)
+            plan_recipe_revision = getattr(plan, "recipe_build_revision", None)
+            plan_identity: dict[str, Any] = {}
+            raw_selectors = getattr(plan, "requested_selectors", None)
+            if isinstance(raw_selectors, Mapping) and raw_selectors:
+                requested_selectors = _plain_json_value(
+                    raw_selectors, what="requested_selectors"
+                )
+            elif canonical_v2 and is_plan_input:
+                requested_selectors = {
+                    "queue": (
+                        {"omitted": True}
+                        if request.queue is None
+                        else {"named": request.queue}
+                    ),
+                    "environment": (
+                        {"omitted": True}
+                        if request.environment is None
+                        else {"named": request.environment}
+                    ),
+                }
+            else:
+                requested_selectors = {}
+            if plan_environment is not None:
+                target_config_obj = snapshot.config.targets.get(target)
+                profile_obj = None
+                if target_policy is not None:
+                    profile_obj = target_policy.queues.get(plan.queue)
+                    if not isinstance(profile_obj, QueueProfile):
+                        profile_obj = None
+                environment_obj = None
+                if profile_obj is not None:
+                    environment_obj = profile_obj.environments.get(
+                        plan_environment
+                    )
+                if (
+                    target_config_obj is None
+                    or profile_obj is None
+                    or environment_obj is None
+                ):
+                    return Admission(
+                        ADMISSION_DENIED, code="managed_plan_invalid"
+                    )
+                try:
+                    identity = deployment_identity_for(
+                        target_config_obj,
+                        profile_obj,
+                        environment_obj,
+                        root_mode=getattr(plan, "root_mode", None),
+                        container_user=getattr(plan, "container_user", None),
+                        home_base=getattr(plan, "home_base", None),
+                    )
+                    plan_identity = _plain_json_value(
+                        identity, what="deployment_identity"
+                    )
+                except Exception:  # noqa: BLE001 - no dispatch without identity
+                    return Admission(
+                        ADMISSION_DENIED, code="managed_plan_invalid"
+                    )
+                if plan_deployment_id is None:
+                    plan_deployment_id = plan_identity.get("deployment_id")
+                if plan_recipe_revision is None:
+                    plan_recipe_revision = plan_identity.get(
+                        "recipe_build_revision"
+                    )
 
             if pool_id:
                 rate_decision = self.rate_limiter._consume_locked(
@@ -1928,7 +2508,7 @@ class JobStore:
                 correlation_token=correlation_token,
                 created_at=when,
                 updated_at=when,
-                schema_version=2,
+                schema_version=schema_version,
                 pool_id=pool_id,
                 partition=plan.partition,
                 queue=plan.queue,
@@ -1943,6 +2523,11 @@ class JobStore:
                 owner_bucket=owner_bucket,
                 shared=kind == "shared",
                 settings=initial_settings,
+                environment=plan_environment,
+                deployment_id=plan_deployment_id,
+                deployment_identity=plan_identity,
+                recipe_build_revision=plan_recipe_revision,
+                requested_selectors=requested_selectors,
             )
             if settings_factory is not None:
                 try:
@@ -2109,6 +2694,20 @@ class JobStore:
                 return Admission(
                     ADMISSION_DENIED, record=aborted, code="stale_policy"
                 )
+            if record.schema_version >= 3 and (
+                not record.environment
+                or not record.deployment_id
+                or not record.deployment_identity
+                or not record.recipe_build_revision
+            ):
+                aborted = self._abort_unsent_locked(
+                    record, "managed_binding_incomplete", when
+                )
+                return Admission(
+                    ADMISSION_DENIED,
+                    record=aborted,
+                    code="managed_binding_incomplete",
+                )
             denial = _recheck_grants_for_fields(
                 snapshot,
                 principal=record.owner_client_id,
@@ -2120,6 +2719,7 @@ class JobStore:
                 walltime_minutes=record.walltime_minutes,
                 root_mode=record.root_mode,
                 home=record.home,
+                environment=record.environment,
             )
             if denial is not None:
                 aborted = self._abort_unsent_locked(record, denial, when)
@@ -2795,7 +3395,7 @@ class QuotaManager:
         self._default_limit = int(default_limit)
         self._snapshot = snapshot
         self._guard = guard
-        self._entries: dict[str, dict[str, str]] = {}
+        self._entries: dict[tuple[str, str], dict[str, str]] = {}
         self._kinds: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._thread_lock = threading.RLock()
@@ -3013,8 +3613,9 @@ class QuotaManager:
                 self._kinds[record.job_id] = record.kind
 
     @staticmethod
-    def _bucket(client_id: str, target: str) -> str:
-        return f"{client_id}\x00{target}"
+    def _bucket(client_id: str, target: str) -> tuple[str, str]:
+        # Canonical tuple key: never join client and target into a string.
+        return (str(client_id), str(target))
 
 
 # ---------------------------------------------------------------------------

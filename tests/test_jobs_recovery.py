@@ -1272,3 +1272,48 @@ def test_r11_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
     assert recovered.charged is True
     assert recovered.uncertainty_code is None
     assert scheduler.submit_calls == 1
+
+
+def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
+    tmp_path,
+):
+    """Pre-upgrade schema-2 records load with empty v3 backfills and still
+    replay identically without being relabeled or resubmitted."""
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    assert snapshot.config_version == 1
+    store = JobStore(tmp_path / "state")
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="legacy-replay"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    first = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert first.status == "reserved"
+    assert first.record.schema_version == 2
+    assert first.record.environment is None
+
+    # Simulate a record written before the schema-3 fields existed.
+    path = store.job_dir(first.record.job_id) / "job.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    for key in (
+        "environment",
+        "deployment_id",
+        "deployment_identity",
+        "recipe_build_revision",
+        "requested_selectors",
+    ):
+        payload.pop(key)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    reloaded = store.load_record(first.record.job_id)
+    assert reloaded.schema_version == 2
+    assert reloaded.environment is None
+    assert reloaded.deployment_identity == {}
+    assert reloaded.requested_selectors == {}
+    assert reloaded.intent_digest == first.record.intent_digest
+
+    restarted = JobStore(tmp_path / "state")
+    replay = restarted.reserve_intent(snapshot, request, plan, now=101.0)
+    assert replay.status == "replay"
+    assert replay.record.job_id == first.record.job_id
+    assert replay.record.schema_version == 2
+    assert replay.record.environment is None
+    assert len(restarted.scan()) == 1

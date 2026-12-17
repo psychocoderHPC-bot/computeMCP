@@ -783,3 +783,47 @@ def test_r13_operator_cleanup_bucket_unchanged(tmp_path):
     assert limiter.consume(
         "site", "A", "submissions", 1, now=102.0
     ).allowed
+
+
+def test_usage_report_legacy_target_private_counts_and_hidden_queues(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    assert snapshot.config_version == 1
+    store = JobStore(tmp_path / "state")
+    for owner, state, queue, kind in (
+        ("A", jobs.PENDING, "short", "private"),
+        ("A", jobs.READY, "long", "private"),
+        ("A", jobs.TERMINAL, "short", "private"),
+        ("A", jobs.PENDING, "short", "shared"),
+        ("B", jobs.PENDING, "short", "private"),
+    ):
+        store.save_record(
+            JobRecord(
+                job_id=jobs.new_job_id(),
+                request_id=f"legacy-usage-{jobs.new_job_id()}",
+                owner_client_id=owner,
+                target="rosi",
+                kind=kind,
+                state=state,
+                schema_version=2,
+                queue=queue,
+            )
+        )
+    report = jobs.usage_report(snapshot, store.scan(), "A", "rosi")
+    assert set(report) == {"target", "queues", "environments"}
+    assert report["target"] == {
+        "max_jobs": 2,
+        "effective_max_jobs": 2,
+        "used": 2,
+        "remaining": 0,
+    }
+    assert set(report["queues"]) == {"short", "long"}
+    assert report["queues"]["short"]["max_jobs"] == 5
+    assert report["queues"]["short"]["used"] == 1
+    assert report["queues"]["long"]["used"] == 1
+    assert report["environments"] == {}
+
+    # B only sees its allowed queue and never A's hidden queue metadata.
+    report_b = jobs.usage_report(snapshot, store.scan(), "B", "rosi")
+    assert set(report_b["queues"]) == {"short"}
+    assert report_b["target"]["max_jobs"] == 1
+    assert report_b["target"]["used"] == 1
