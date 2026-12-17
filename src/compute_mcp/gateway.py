@@ -54,6 +54,7 @@ from .config import (
     parse_job_limits,
     pin_host_key,
     validate_target_name,
+    with_job_profile,
 )
 from .enrollment import (
     APPROVED,
@@ -680,7 +681,9 @@ class BundleStageProvisioner:
         return connection
 
     def _stage_env(self, record: "jobcore.JobRecord") -> dict[str, str]:
-        env = self._common_stage_env(record.parameters.get("set"))
+        env = self._common_stage_env(
+            record.parameters.get("set"), record.parameters.get("profile")
+        )
         private = record.kind == "private"
         env.update(
             {
@@ -715,12 +718,13 @@ class BundleStageProvisioner:
         return {"COMPUTEMCP_STATE_DIR": str(self._job_state_dir(record.job_id))}
 
     def _common_stage_env(
-        self, overrides: Any = None
+        self, overrides: Any = None, profile: Any = None
     ) -> dict[str, str]:
         """Target-level ``COMPUTEMCP_*`` contract shared by every stage.
 
         ``overrides`` are the per-request allocation settings; ``None`` uses
-        the target's own allocation.  A target without a complete allocation
+        the target's own allocation.  ``profile`` names the job profile whose
+        sbatch options the job adds; ``None`` adds none.  A target without a complete allocation
         block still gets a complete stage contract, and the helper reports the
         missing field itself.
         """
@@ -735,10 +739,9 @@ class BundleStageProvisioner:
             overrides = None
         try:
             plan, _provision_env = self.gateway._resolve_allocation(
-                target, overrides
+                target, overrides, profile
             )
-            sbatch, srun = render_args(target, plan)
-            env.update(build_provision_env(target, plan, sbatch, srun))
+            env.update(_provision_env)
         except (ConfigError, ValueError):
             pass
         return env
@@ -1097,6 +1100,28 @@ def _settings_signature(
     )
 
 
+def _job_parameters(
+    parameters: Mapping[str, Any] | None,
+    overrides: dict[str, Any] | None,
+    profile: str | None,
+) -> dict[str, Any]:
+    """A job's stored parameters: the request's own, ``set`` and ``profile``."""
+    params = dict(parameters or {})
+    if overrides:
+        params["set"] = dict(overrides)
+    if profile is not None:
+        params["profile"] = profile
+    return params
+
+
+def _require_job_profile(target: TargetConfig, params: Mapping[str, Any]) -> None:
+    """Refuse a job whose profile the target does not have, before submitting."""
+    try:
+        with_job_profile(target, params.get("profile"))
+    except ConfigError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+
+
 def _public_job(
     record: "jobcore.JobRecord", *, include_owner: bool = False
 ) -> dict[str, Any]:
@@ -1138,6 +1163,8 @@ def validate_config_allocations(config: GatewayConfig) -> None:
     """
     for target in config.targets.values():
         validate_conflicts(target)
+        for profile in target.job_profiles:
+            validate_conflicts(with_job_profile(target, profile))
 
 
 class Gateway:
@@ -2023,7 +2050,10 @@ class Gateway:
         )
 
     def _resolve_allocation(
-        self, target: TargetConfig, overrides: dict[str, Any] | None
+        self,
+        target: TargetConfig,
+        overrides: dict[str, Any] | None,
+        profile: str | None = None,
     ) -> tuple[Any, dict[str, str]]:
         """Resolve plan, per-stage args and the provision environment.
 
@@ -2031,8 +2061,11 @@ class Gateway:
         :func:`compute_plan`, which also re-checks mapping/manual conflicts.
         An override on a target with no ``node``/``allocation``/``slurm`` block
         is refused, so a missing mapping can never be mistaken for successful
-        enforcement.  Raises :class:`ConfigError` (HTTP 400 at the edge).
+        enforcement.  ``profile`` lays that job profile's sbatch options over
+        the target's (:func:`with_job_profile`).  Raises :class:`ConfigError`
+        (HTTP 400 at the edge).
         """
+        target = with_job_profile(target, profile)
         if overrides and not self._allocation_configured(target):
             raise ConfigError(
                 f"target {target.name!r} has no Slurm allocation configuration; "
@@ -2518,11 +2551,14 @@ class Gateway:
         name: str,
         overrides: dict[str, Any] | None = None,
         *,
+        profile: str | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
         client: Client | None = None,
     ) -> dict:
         """Pure allocation preview: no connection, no allocation, no state change.
+
+        ``profile`` previews a job that picks that job profile.
 
         Returns the resolved plan summary, the per-stage rendered args, the
         provision environment contract and the job-selection fields the CLI
@@ -2532,9 +2568,10 @@ class Gateway:
         ``needs_refresh``; a plain connect and a preview never disturb the live
         allocation.
         """
-        target = self._target(name)
+        plain = self._target(name)
         runtime = self.runtimes[name]
-        plan, provision_env = self._resolve_allocation(target, overrides)
+        plan, provision_env = self._resolve_allocation(plain, overrides, profile)
+        target = with_job_profile(plain, profile)
         sbatch, srun = render_args(target, plan)
         summary = plan_summary(target, plan)
         effective_root = root_mode or target.root_mode
@@ -2545,7 +2582,7 @@ class Gateway:
         )
         multijob = self._is_multijob(target)
         shared = self._active_shared_record(name) if multijob else None
-        params = {"set": dict(overrides)} if overrides else {}
+        params = _job_parameters(None, overrides, profile)
         conflict = bool(
             shared is not None
             and _settings_signature(
@@ -2574,6 +2611,7 @@ class Gateway:
             "shared_reuse": shared.job_id if shared is not None else False,
             "settings_conflict": conflict,
             "quota_available": quota_available,
+            "profile": profile,
             "would_emit": {
                 "sbatch": list(sbatch),
                 "srun": list(srun),
@@ -3280,6 +3318,10 @@ class Gateway:
             ]
             if self._is_multijob(target):
                 status["job_transport"] = target.job_transport
+                status["job_profiles"] = {
+                    profile: dict(options)
+                    for profile, options in target.job_profiles.items()
+                }
                 shared = self._active_shared_record(name)
                 status["shared_job_id"] = shared.job_id if shared else None
         else:
@@ -3531,10 +3573,13 @@ class Gateway:
         *,
         overrides: dict[str, Any] | None = None,
         parameters: Mapping[str, Any] | None = None,
+        profile: str | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
     ) -> dict:
         """Get-or-create the target's single shared job (no quota cost).
+
+        ``profile`` names the job profile the job is submitted with.
 
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
@@ -3544,9 +3589,8 @@ class Gateway:
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
         self._require_live_route(name, "target-shared")
         manager = self._ensure_jobs()
-        params = dict(parameters or {})
-        if overrides:
-            params["set"] = dict(overrides)
+        params = _job_parameters(parameters, overrides, profile)
+        _require_job_profile(target, params)
         effective_root = root_mode or target.root_mode
         home = self._resolve_clean_home(
             clean_home, target=target, client_id=client.client_id
@@ -3606,10 +3650,13 @@ class Gateway:
         request_id: str | None = None,
         parameters: Mapping[str, Any] | None = None,
         overrides: dict[str, Any] | None = None,
+        profile: str | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
     ) -> dict:
         """Reserve a quota slot, submit one private job, return it as pending.
+
+        ``profile`` names the job profile the job is submitted with.
 
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
@@ -3621,9 +3668,8 @@ class Gateway:
             )
         self._require_live_route(name, "target-sbatch")
         manager = self._ensure_jobs()
-        params = dict(parameters or {})
-        if overrides:
-            params["set"] = dict(overrides)
+        params = _job_parameters(parameters, overrides, profile)
+        _require_job_profile(target, params)
         # A target-level clean_home is the default; a request value wins.  The
         # resolved path is validated symlink-safely against the private home.
         home = self._resolve_clean_home(
@@ -3811,6 +3857,15 @@ class Gateway:
         return {str(k): v for k, v in parameters.items()}
 
     @staticmethod
+    def _body_profile(body: dict) -> str | None:
+        value = body.get("profile")
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value:
+            raise web.HTTPBadRequest(text="'profile' must be a non-empty string")
+        return value
+
+    @staticmethod
     def _body_request_id(body: dict) -> str | None:
         value = body.get("request_id")
         if value is None:
@@ -3901,6 +3956,7 @@ class Gateway:
             self.preview_target(
                 name,
                 overrides=overrides,
+                profile=self._body_profile(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
                 client=client,
@@ -3952,6 +4008,7 @@ class Gateway:
                 client,
                 overrides=overrides,
                 parameters=self._body_parameters(body),
+                profile=self._body_profile(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
             )
@@ -3976,6 +4033,7 @@ class Gateway:
                 request_id=self._body_request_id(body),
                 parameters=self._body_parameters(body),
                 overrides=self._body_overrides(body),
+                profile=self._body_profile(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
             )

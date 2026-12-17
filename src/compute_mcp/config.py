@@ -793,6 +793,10 @@ class TargetConfig:
     # Seconds without a command or session after which an environment's
     # container is stopped.  0 never stops it.
     idle_stop: float = 0.0
+    # Named sets of further sbatch options a job may pick (``profile``): each
+    # value is that profile's options, ``account`` included.  They are laid
+    # over ``slurm.sbatch`` for that job only; see :func:`with_job_profile`.
+    job_profiles: dict[str, dict[str, object]] = field(default_factory=dict, hash=False)
 
     @property
     def environment_of(self) -> str | None:
@@ -1101,7 +1105,7 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
         proxy_jump=value.get("proxy_jump"),
     )
 
-    return TargetConfig(
+    target = TargetConfig(
         name=name,
         user=user,
         transport=transport,
@@ -1148,7 +1152,83 @@ def _load_target(name: str, value: dict, ssh: SSHConfig) -> TargetConfig:
         root_mode=value.get("root_mode", value.get("root-mode", "fakeroot")),
         clean_home=value.get("clean_home", value.get("clean-home")),
         home_base=value.get("home_base", value.get("home-base")),
+        job_profiles=_load_job_profiles(
+            name, value.get("job-profiles"), value.get("slurm")
+        ),
     )
+    for profile in target.job_profiles:
+        with_job_profile(target, profile)  # refuses what the job would refuse
+    return target
+
+
+def _load_job_profiles(
+    name: str, value: object, slurm_raw: object
+) -> dict[str, dict[str, object]]:
+    """Parse ``[targets.<name>.job-profiles.<profile>]``.
+
+    Each profile is a table of sbatch options in the spelling of
+    ``[slurm.sbatch]`` (``account`` included).  A job that names the profile
+    gets the target's sbatch options with these laid over them; the srun
+    stage, the mapping, ``[node]`` and ``[allocation]`` stay the target's.  A
+    profile needs a ``[slurm]`` block: it only changes Slurm jobs.
+    """
+    if value is None:
+        return {}
+    where = f"[targets.{name}.job-profiles]"
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where} must be a table")
+    if value and not slurm_raw:
+        raise ConfigError(
+            f"{where} needs a [targets.{name}.slurm] block: job profiles only "
+            "change Slurm jobs"
+        )
+    profiles: dict[str, dict[str, object]] = {}
+    for profile, options in value.items():
+        if not isinstance(profile, str) or not TARGET_NAME_RE.match(profile):
+            raise ConfigError(f"{where}: invalid profile name {profile!r}")
+        if not isinstance(options, dict):
+            raise ConfigError(f"[targets.{name}.job-profiles.{profile}] must be a table")
+        for key, option in options.items():
+            if key == "mapping" or isinstance(option, dict):
+                raise ConfigError(
+                    f"[targets.{name}.job-profiles.{profile}]: {key!r} must be an "
+                    "sbatch option (a value or a list), not a table; mappings "
+                    "stay in [slurm.sbatch.mapping]"
+                )
+        _parse_account(options.get("account"), name, f"job-profiles.{profile}")
+        profiles[profile] = dict(options)
+    return profiles
+
+
+def with_job_profile(target: "TargetConfig", profile: str | None) -> "TargetConfig":
+    """The target as a job that picks ``profile`` sees it.
+
+    The profile's options are laid over ``slurm.sbatch``: a key it sets wins,
+    every other option stays, and its ``account`` replaces the stage's.  No
+    profile returns the target unchanged.  An unknown name raises
+    :class:`ConfigError` naming the profiles there are.
+    """
+    if profile is None:
+        return target
+    options = target.job_profiles.get(profile) if isinstance(profile, str) else None
+    if options is None or target.slurm is None:
+        known = ", ".join(sorted(target.job_profiles)) or "none"
+        raise ConfigError(
+            f"target {target.name!r} has no job profile {profile!r} "
+            f"(job profiles: {known})"
+        )
+    stage = target.slurm.sbatch
+    manual = dict(options)
+    account = _parse_account(manual.pop("account", None), target.name, "sbatch")
+    merged = SlurmStageConfig(
+        options={**stage.options, **manual},
+        mapping=dict(stage.mapping),
+        account=account if account is not None else stage.account,
+    )
+    _validate_slurm_mapping(
+        merged.mapping, "sbatch", merged.options, f"{target.name} (job profile {profile!r})"
+    )
+    return replace(target, slurm=replace(target.slurm, sbatch=merged))
 
 
 # What an environment may set.  Everything else describes the machine or the
@@ -1166,7 +1246,7 @@ _ENVIRONMENT_CONTAINER_KEYS = frozenset(
     }
 )
 _ENVIRONMENT_TARGET_KEYS = frozenset(
-    {"auto_connect", "host_key_sha256", "idle_stop", "node_info"}
+    {"auto_connect", "host_key_sha256", "idle_stop", "job-profiles", "node_info"}
 )
 # What an environment must not inherit: the commands and the key pin belong to
 # the target's own container, and a shared host home would join what the
@@ -1174,6 +1254,7 @@ _ENVIRONMENT_TARGET_KEYS = frozenset(
 _NOT_INHERITED = frozenset(
     {
         "environments",
+        "job-profiles",
         "auto_connect",
         "close_command",
         "connect_command",

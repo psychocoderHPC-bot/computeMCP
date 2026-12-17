@@ -8,6 +8,11 @@ semantic versioning.
 
 ### Added
 
+- `[targets.X.job-profiles.<name>]`, also in environments, holds further sbatch
+  options, such as a partition or a time limit, that a Slurm job picks by name:
+  `--profile` for `target-shared` and `target-sbatch`, `profile` in
+  `computeMCP_job_start` and in the HTTP API. The target status lists the
+  profiles as `job_profiles`.
 - `cpus` and `memory` in `[targets.X.container]` and in environments limit a
   Docker container, with `0` for no limit. Until now it always got one core and
   20 GiB. A changed value reaches an existing container at its next start.

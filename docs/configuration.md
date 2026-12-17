@@ -579,6 +579,41 @@ Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
 
+### Job profiles: `[targets.<name>.job-profiles.<profile>]`
+
+A job profile is a named set of further sbatch options that one job can pick,
+for example another partition or a longer time limit:
+
+```toml
+[targets.myTargetHost.job-profiles.a100]
+partition = "gpu-a100"
+time = "04:00:00"
+
+[targets.myTargetHost.job-profiles.low]
+partition = "low"
+account = "low"
+constraint = ["v100", "ib"]
+```
+
+A job that names the profile (`target-shared --profile a100`,
+`target-sbatch --profile a100`, MCP `computeMCP_job_start(profile=...)`, HTTP
+`profile`) gets the options of `[slurm.sbatch]` with the profile's options laid
+over them: a key the profile sets replaces the stage's value, every other option
+stays, and its `account` replaces the stage's account. The srun stage, the
+mappings, `[node]`, and `[allocation]` stay the target's, and `--set` overrides
+work as before. Options follow the rules of `[slurm.sbatch]`; a mapping or
+another table inside a profile is a load error, and every profile is checked
+against the mappings at load time.
+
+Profiles need a `[slurm]` block. An environment has only the profiles in its own
+`[targets.<name>.environments.<env>.job-profiles.<profile>]` tables; it does not
+inherit the target's. Profile names follow the rules of target names. An unknown
+profile is refused with HTTP 400 and the list of the profiles there are. The
+status of a Slurm target (`computeMCP_targets`, `GET /v1/targets`) lists its
+profiles as `job_profiles`, and a job's `parameters` record the `profile` it was
+submitted with. A shared job with another profile than the running one is a
+settings conflict, like other differing settings.
+
 ## 12. `[targets.<name>.container]`
 
 Describes the development-container runtime the gateway provisions. Present
@@ -652,6 +687,7 @@ not be taken by another target or environment.
 | `node_info` | array of strings | Operator hints. | the target's value |
 | `auto_connect` | bool | Connect at gateway startup. | `false` |
 | `idle_stop` | number (seconds) | Stop the container after this time without a command, file transfer, or session. Work started in the background does not count as use. `0` never stops it. Ignored on Slurm targets. | `0` |
+| `job-profiles` | table of tables | This environment's [job profiles](#job-profiles-targetsnamejob-profilesprofile). | none; the target's are not inherited |
 
 Other keys are a load error: everything else describes the connection and comes
 from the target. The target needs a `[container]` and a `[bundle]` block. Its
@@ -814,6 +850,10 @@ Subcommands: `status`, `targets`, `clients`, `sessions`, `reload`,
   `job-wait` the default wait is 30 s and a timeout leaves the job intact.
 - `--dry-run`: preview the allocation without connecting, opening the route,
   starting a shared job, or submitting a private job.
+
+`target-shared` and `target-sbatch` accept `--profile NAME`, one of the
+target's [job profiles](#job-profiles-targetsnamejob-profilesprofile); with
+`--dry-run` it previews that profile's options.
 
 `target-shared` also accepts `--root-mode {fakeroot,clean}` and
 `--clean-home PATH`. A shared job always mounts the shared home, so

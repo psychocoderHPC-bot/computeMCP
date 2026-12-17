@@ -294,6 +294,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
     )
     p.add_argument(
+        "--profile", default=None, metavar="NAME",
+        help="job profile of the target whose sbatch options the job adds",
+    )
+    p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
         help="root filesystem mode for the shared job",
     )
@@ -315,6 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--profile", default=None, metavar="NAME",
+        help="job profile of the target whose sbatch options the job adds",
     )
     p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
@@ -545,7 +553,7 @@ async def _run(args: argparse.Namespace) -> int:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/preview",
                     json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
+                        overrides, args.root_mode, args.clean_home, args.profile
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
@@ -556,7 +564,8 @@ async def _run(args: argparse.Namespace) -> int:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/shared",
                     json_body=_submit_body(
-                        None, overrides, args.root_mode, args.clean_home, None
+                        None, overrides, args.root_mode, args.clean_home, None,
+                        args.profile,
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
@@ -567,7 +576,7 @@ async def _run(args: argparse.Namespace) -> int:
                 body = await control.request(
                     "POST", f"/v1/targets/{args.target}/preview",
                     json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
+                        overrides, args.root_mode, args.clean_home, args.profile
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
@@ -577,7 +586,7 @@ async def _run(args: argparse.Namespace) -> int:
                     "POST", f"/v1/targets/{args.target}/sbatch",
                     json_body=_submit_body(
                         None, overrides, args.root_mode, args.clean_home,
-                        args.request_id,
+                        args.request_id, args.profile,
                     ),
                     timeout=_resolve_timeout(args, config, [args.target]),
                 )
@@ -674,6 +683,7 @@ def _submit_body(
     root_mode: str | None,
     clean_home: str | None,
     request_id: str | None,
+    profile: str | None = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
@@ -691,6 +701,8 @@ def _submit_body(
         body["clean_home"] = clean_home
     if request_id is not None:
         body["request_id"] = request_id
+    if profile is not None:
+        body["profile"] = profile
     return body or None
 
 
@@ -698,6 +710,7 @@ def _preview_body(
     overrides: dict | None,
     root_mode: str | None,
     clean_home: str | None,
+    profile: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
@@ -710,6 +723,8 @@ def _preview_body(
         body["root_mode"] = root_mode
     if clean_home is not None:
         body["clean_home"] = clean_home
+    if profile is not None:
+        body["profile"] = profile
     return body or None
 
 

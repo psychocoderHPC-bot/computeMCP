@@ -510,6 +510,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str,
         kind: str = "private",
         overrides: dict[str, Any] | None = None,
+        profile: str | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
         request_id: str | None = None,
@@ -525,6 +526,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         and consumes one quota slot; it is rejected on a non-Slurm target.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
+        `profile` names one of the target's `job_profiles` (see
+        computeMCP_targets): the job adds that profile's sbatch options, for
+        example another partition or time limit.
         `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
         subdirectory for a private job. `request_id` is an idempotency key.
 
@@ -540,6 +544,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {}
         if overrides:
             body["set"] = overrides
+        if profile:
+            body["profile"] = profile
         if root_mode:
             body["root_mode"] = root_mode
         if kind == "shared":
