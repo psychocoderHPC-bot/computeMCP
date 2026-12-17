@@ -413,6 +413,8 @@ def render_target_block(answers: TargetAnswers) -> str:
         for key, present in (
             ("user", bool(answers.user)),
             ("client_key", bool(answers.client_key)),
+            ("client_public_key", bool(answers.client_public_key)),
+            ("agent_path", bool(answers.agent_path)),
             ("host_key_sha256", bool(answers.host_key_sha256)),
             ("host_key_check", answers.host_key_check != "on"),
             ("host_key_algorithms", bool(answers.host_key_algorithms)),
@@ -435,7 +437,25 @@ def render_target_block(answers: TargetAnswers) -> str:
         ("home_base", "$HOME/computemcp/home"),
         ("clean_home", "benchmarks/run-42"),
     ]
+    if answers.transport == "tunnel":
+        root_entries += [
+            ("transport", "tunnel"),
+            ("remote_host", "127.0.0.1"),
+            ("remote_port", 2222),
+        ]
+    if not answers.user:
+        root_entries.append(("user", ""))
+    if not answers.client_key:
+        root_entries.append(("client_key", "~/.ssh/computemcp_container"))
+    if not answers.client_public_key:
+        root_entries.append(("client_public_key", "~/.ssh/computemcp_container.pub"))
+    if not answers.agent_path:
+        root_entries.append(("agent_path", "SSH_AUTH_SOCK"))
     if not answers.host_key_sha256:
+        root_entries.append(
+            ("host_key_sha256", "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT")
+        )
+    if not answers.known_hosts:
         root_entries.append(("known_hosts", ""))
     # A format-complete placeholder that passes the loader's route host-key
     # check, so uncommenting the line itself keeps the config loadable; the
@@ -448,6 +468,7 @@ def render_target_block(answers: TargetAnswers) -> str:
     if answers.transport == "tunnel":
         root_entries.append(("proxy_jump", ""))
     root_entries += [
+        ("interactive_auth", False),
         ("connect_mode", "shared"),
         ("job_transport", "direct"),
         ("sharing", "unknown"),
@@ -529,6 +550,9 @@ def render_target_block(answers: TargetAnswers) -> str:
             )
         container_entries.append(("sandbox", False))
         container_entries.append(("build-location", "login"))
+        if answers.container_runtime == "docker":
+            container_entries.append(("cpus", 1))
+            container_entries.append(("memory", "20G"))
         container_active = {
             key
             for key, present in (
@@ -540,43 +564,107 @@ def render_target_block(answers: TargetAnswers) -> str:
             if present
         }
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
-    if answers.node_cpus is not None or answers.node_gpus is not None or answers.node_memory:
-        lines.append("")
-        lines.append(f"[targets.{answers.name}.node]")
-        if answers.node_cpus is not None:
-            lines.append(f"cpus = {answers.node_cpus}")
-        if answers.node_gpus is not None:
-            lines.append(f"gpus = {answers.node_gpus}")
-        if answers.node_memory:
-            lines.append(f"memory = {_toml_str(answers.node_memory)}")
-    if (
-        answers.allocation_single
+    slurm_configured = bool(
+        answers.use_slurm
+        or answers.node_cpus is not None
+        or answers.node_gpus is not None
+        or answers.node_memory
+        or answers.allocation_single
         or answers.allocation_multi
         or answers.allocation_max_nodes is not None
-    ):
+        or answers.sbatch_partition
+        or answers.sbatch_time
+        or answers.sbatch_account
+        or answers.srun_cpu_bind
+    )
+    if slurm_configured:
+        lines.append("")
+        lines.append(f"[targets.{answers.name}.node]")
+        node_active = set()
+        if answers.node_cpus is not None:
+            lines.append(f"cpus = {answers.node_cpus}")
+            node_active.add("cpus")
+        if answers.node_gpus is not None:
+            lines.append(f"gpus = {answers.node_gpus}")
+            node_active.add("gpus")
+        if answers.node_memory:
+            lines.append(f"memory = {_toml_str(answers.node_memory)}")
+            node_active.add("memory")
+        lines += _commented_defaults(
+            [("cpus", 24), ("gpus", 4), ("memory", "378000M")],
+            skip=tuple(node_active),
+        )
+
         lines.append("")
         lines.append(f"[targets.{answers.name}.allocation]")
+        allocation_active = set()
         if answers.allocation_single:
             lines.append(f"single-node = {_toml_str(answers.allocation_single)}")
+            allocation_active.add("single-node")
         if answers.allocation_multi:
             lines.append(f"multi-node = {_toml_str(answers.allocation_multi)}")
+            allocation_active.add("multi-node")
         if answers.allocation_max_nodes is not None:
             lines.append(f"max-nodes = {answers.allocation_max_nodes}")
-    if answers.sbatch_partition or answers.sbatch_time or answers.sbatch_account:
+            allocation_active.add("max-nodes")
+        lines += _commented_defaults(
+            [
+                ("default-gpus", 1),
+                ("default-cpus", 4),
+                ("single-node", "gpu-proportional"),
+                ("multi-node", "full"),
+                ("max-nodes", 4),
+            ],
+            skip=tuple(allocation_active),
+        )
+
         lines.append("")
         lines.append(f"[targets.{answers.name}.slurm.sbatch]")
+        sbatch_active = set()
         if answers.sbatch_partition:
             lines.append(f"partition = {_toml_str(answers.sbatch_partition)}")
+            sbatch_active.add("partition")
         if answers.sbatch_time:
             lines.append(f"time = {_toml_str(answers.sbatch_time)}")
+            sbatch_active.add("time")
         if answers.sbatch_account:
             lines.append(f"account = {_toml_str(answers.sbatch_account)}")
+            sbatch_active.add("account")
         lines.append("ntasks-per-node = 1")
-    if answers.srun_cpu_bind:
+        lines += _commented_defaults(
+            [
+                ("partition", "REPLACE_WITH_PARTITION_NAME"),
+                ("time", "02:00:00"),
+                ("account", ""),
+            ],
+            skip=tuple(sbatch_active),
+        )
+        # Calculated-value mapping defaults.  An enabled mapping overrides only
+        # the fields it names; these entries describe the implicit sbatch
+        # defaults the gateway emits when a mapping field is omitted.
+        lines.append(f"# [targets.{answers.name}.slurm.sbatch-map]")
+        lines.append('# gpus-per-node = "gres"')
+        lines.append('# nodes = "nodes"')
+        lines.append('# cpus-per-node = "cpus-per-task"')
+        lines.append('# memory-per-node = "mem"')
+        lines.append('# exclusive = "exclusive"')
+
         lines.append("")
         lines.append(f"[targets.{answers.name}.slurm.srun]")
         lines.append("ntasks-per-node = 1")
-        lines.append(f"cpu-bind = {_toml_str(answers.srun_cpu_bind)}")
+        srun_active = set()
+        if answers.srun_cpu_bind:
+            lines.append(f"cpu-bind = {_toml_str(answers.srun_cpu_bind)}")
+            srun_active.add("cpu-bind")
+        lines += _commented_defaults(
+            [("account", ""), ("cpu-bind", "none")], skip=tuple(srun_active)
+        )
+        lines.append(f"# [targets.{answers.name}.slurm.srun-map]")
+        lines.append('# gpus-per-node = "gres"')
+        lines.append('# nodes = "nodes"')
+        lines.append('# cpus-per-node = "cpus-per-task"')
+        lines.append('# memory-per-node = "mem"')
+        lines.append('# exclusive = "exclusive"')
     return "\n".join(lines) + "\n"
 
 
@@ -619,16 +707,34 @@ def render_gateway_config(
     # Discovery defaults for the bounded enrollment surface; approval itself is
     # always manual.  Both keys have loader defaults in ServerConfig.
     lines += _commented_defaults(
-        [("enroll_ttl", 600.0), ("enroll_max_pending", 32)]
+        [
+            ("request_timeout", 30.0),
+            ("exec_timeout", 900.0),
+            ("max_body_bytes", 268435456),
+            ("enroll_ttl", 600.0),
+            ("enroll_max_pending", 32),
+        ]
     )
-    lines += [
-        "",
-        "[ssh]",
-        "",
-        "[sessions]",
-        "",
-        "[auth]",
-    ]
+    lines += ["", "[ssh]"]
+    lines += _commented_defaults(
+        [
+            ("connect_timeout", 10.0),
+            ("server_alive_interval", 30),
+            ("server_alive_count_max", 3),
+            ("internal_port_min", 31000),
+            ("internal_port_max", 31999),
+            ("config", "/home/USER/.config/computeMCP-gateway/ssh_config"),
+        ]
+    )
+    lines += ["", "[sessions]"]
+    lines += _commented_defaults(
+        [
+            ("idle_timeout", 3600.0),
+            ("max_per_client", 16),
+            ("output_buffer_bytes", 4194304),
+        ]
+    )
+    lines += ["", "[auth]"]
     if token_file:
         lines.append(f"token_file = {_toml_str(token_file)}")
     lines.append("")

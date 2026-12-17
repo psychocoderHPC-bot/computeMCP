@@ -254,10 +254,118 @@ def test_target_block_commented_defaults_present():
     assert "# sandbox = false" in block
     assert "# auto-deploy = true" in block
     assert "# gpus = []" in block
+    assert "# interactive_auth = false" in block
     # A hand-built target that leaves algorithms unset shows the correct
     # commentable default (the wizard always sets the value itself now).
     assert '# host_key_algorithms = ["ssh-ed25519"]' in block
     assert "# host_key_algorithms = []" not in block
+
+
+def test_docker_container_commented_resource_limits():
+    block = render_target_block(
+        TargetAnswers(
+            name="hal",
+            ssh_targets=("hal",),
+            user="agent",
+            client_key="/k",
+            container_runtime="docker",
+        )
+    )
+    assert "# cpus = 1" in block
+    assert '# memory = "20G"' in block
+    # Apptainer rejects Docker-only limits; do not emit them there.
+    apptainer = render_target_block(
+        TargetAnswers(
+            name="hal",
+            ssh_targets=("hal",),
+            user="agent",
+            client_key="/k",
+            container_runtime="apptainer",
+        )
+    )
+    assert "# cpus = 1" not in apptainer
+    assert '# memory = "20G"' not in apptainer
+
+
+def test_slurm_target_commented_defaults_include_mappings():
+    block = render_target_block(_full_target())
+    assert "# [targets.rosi.node]" not in block  # active node values exist
+    assert "# default-gpus = 1" in block
+    assert "# default-cpus = 4" in block
+    assert "# [targets.rosi.slurm.sbatch-map]" in block
+    assert '# gpus-per-node = "gres"' in block
+    assert '# nodes = "nodes"' in block
+    assert '# cpus-per-node = "cpus-per-task"' in block
+    assert '# memory-per-node = "mem"' in block
+    assert '# exclusive = "exclusive"' in block
+    assert "# [targets.rosi.slurm.srun-map]" in block
+    minimal = render_target_block(
+        TargetAnswers(
+            name="rosi",
+            ssh_targets=("rosi",),
+            user="agent",
+            client_key="/k",
+            bundle=True,
+            use_slurm=True,
+            container_runtime="apptainer",
+            container_storage_root="$HOME/computemcp",
+        )
+    )
+    assert '# account = ""' in minimal
+    assert "[targets.rosi.node]" in minimal
+    assert "# cpus = 24" in minimal
+    assert '# memory = "378000M"' in minimal
+    assert '# single-node = "gpu-proportional"' in minimal
+    assert '# multi-node = "full"' in minimal
+    assert "# max-nodes = 4" in minimal
+    assert "# time = \"02:00:00\"" in minimal
+    assert '# cpu-bind = "none"' in minimal
+
+
+def test_slurm_commented_defaults_load_when_uncommented():
+    for answers in (_full_target(), TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        bundle=True,
+        use_slurm=True,
+        container_runtime="apptainer",
+        container_storage_root="$HOME/computemcp",
+    )):
+        block = render_target_block(answers)
+        lines = block.splitlines()
+        out = []
+        uncomment_next = False
+        for line in lines:
+            if line.strip() == f"# [targets.{answers.name}.slurm.sbatch-map]":
+                out.append(line[2:])
+                uncomment_next = True
+                continue
+            if uncomment_next:
+                if line.startswith("# "):
+                    out.append(line[2:])
+                    continue
+                uncomment_next = False
+            out.append(line)
+        candidate = "\n".join(out) + "\n"
+        parsed = tomllib.loads(candidate)
+        mapping = parsed["targets"][answers.name]["slurm"]["sbatch-map"]
+        assert mapping == {
+            "gpus-per-node": "gres",
+            "nodes": "nodes",
+            "cpus-per-node": "cpus-per-task",
+            "memory-per-node": "mem",
+            "exclusive": "exclusive",
+        }
+        # Validate through the real loader.
+        from compute_mcp.config import parse_config
+
+        raw = tomllib.loads(candidate)
+        # parse_config takes a full gateway config; wrap target with a client.
+        raw["clients"] = {"ci": {"token": "secret", "targets": [answers.name]}}
+        cfg = parse_config(raw)
+        assert cfg.targets[answers.name].slurm.sbatch.mapping == mapping
 
 
 def test_target_block_no_duplicate_key_across_comment_and_active():
@@ -589,8 +697,15 @@ def test_commented_default_values_are_valid():
 
 def test_bootstrap_main_config_commented_defaults_parse_and_load(tmp_path):
     config_path, text = _write_and_render(tmp_path, _discovery_target())
+    assert "# request_timeout = 30.0" in text
+    assert "# exec_timeout = 900.0" in text
     assert "# enroll_ttl = 600.0" in text
     assert "# enroll_max_pending = 32" in text
+    assert "# connect_timeout = 10.0" in text
+    assert "# internal_port_min = 31000" in text
+    assert "# idle_timeout = 3600.0" in text
+    assert "# max_per_client = 16" in text
+    assert "# output_buffer_bytes = 4194304" in text
     tomllib.loads(text)
     load_config(config_path)
     # Uncommenting one enrollment default keeps the file valid TOML.
@@ -688,7 +803,9 @@ def test_bootstrap_omits_slurm_account_when_empty(tmp_path):
     assert rc == 0
     target_path = tmp_path / "systems" / "rosi.toml"
     text = target_path.read_text()
-    assert "account" not in text
+    active = [line for line in text.splitlines() if not line.startswith("#")]
+    assert "account" not in "\n".join(active)
+    assert '# account = ""' in text
     assert "[targets.rosi.slurm.sbatch]" in text
     cfg = load_config(config_path)
     assert cfg.targets["rosi"].slurm.sbatch.account is None
