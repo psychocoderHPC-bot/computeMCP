@@ -1433,5 +1433,3 @@ async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(
     assert env.helper.real_submissions == 0
     assert env.helper.submission_requests == 0
     assert_no_job_records(env.store)
-
-

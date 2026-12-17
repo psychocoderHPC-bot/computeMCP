@@ -2834,4 +2834,3 @@ def migrate_config(
         historical_charges=historical_charges,
         state=state,
     )
-
