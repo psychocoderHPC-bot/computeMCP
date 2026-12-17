@@ -714,7 +714,7 @@ class InspectRequest:
 @dataclass(frozen=True)
 class TestConstraints:
     __test__ = False
-    account: str
+    account: str | None
     partition: str
     qos: str | None
     time_minutes: int
@@ -722,6 +722,11 @@ class TestConstraints:
     gpus_per_node: int
     cpus_per_node: int
     mem_mib_per_node: int
+    # Additive protocol-1 site-default authorization bits.  When True the
+    # corresponding named field must be None and the rendered sbatch argv must
+    # omit --account/--qos; the helper never fabricates or adds a value.
+    use_site_account: bool = False
+    use_site_qos: bool = False
 
 
 @dataclass(frozen=True)
@@ -924,12 +929,14 @@ def _constraints_dict(value: object) -> dict[str, object]:
             "gpus_per_node": value.gpus_per_node,
             "cpus_per_node": value.cpus_per_node,
             "mem_mib_per_node": value.mem_mib_per_node,
+            "use_site_account": value.use_site_account,
+            "use_site_qos": value.use_site_qos,
         }
     elif isinstance(value, Mapping):
         raw = dict(value)
     else:
         raise _RequestRejected("invalid_constraints")
-    expected = {
+    required = {
         "account",
         "partition",
         "qos",
@@ -939,18 +946,33 @@ def _constraints_dict(value: object) -> dict[str, object]:
         "cpus_per_node",
         "mem_mib_per_node",
     }
-    if set(raw) != expected:
+    optional = {"use_site_account", "use_site_qos"}
+    keys = set(raw)
+    if not required.issubset(keys) or not keys.issubset(required | optional):
+        raise _RequestRejected("invalid_constraints")
+    use_site_account = raw.get("use_site_account", False)
+    use_site_qos = raw.get("use_site_qos", False)
+    if not isinstance(use_site_account, bool) or not isinstance(
+        use_site_qos, bool
+    ):
         raise _RequestRejected("invalid_constraints")
     account = raw["account"]
     partition = raw["partition"]
-    if not isinstance(account, str) or not _IDENT_RE.match(account):
+    if use_site_account:
+        if account is not None:
+            raise _RequestRejected("invalid_constraints")
+    elif not isinstance(account, str) or not _IDENT_RE.match(account):
         raise _RequestRejected("invalid_constraints")
     if not isinstance(partition, str) or not _IDENT_RE.match(partition):
         raise _RequestRejected("invalid_constraints")
     qos = raw["qos"]
-    if qos is not None and (
+    if use_site_qos:
+        if qos is not None:
+            raise _RequestRejected("invalid_constraints")
+    elif qos is not None and (
         not isinstance(qos, str) or not _IDENT_RE.match(qos)
     ):
+        # qos=null remains the frozen "no --qos option" encoding.
         raise _RequestRejected("invalid_constraints")
     bounds = {
         "time_minutes": (1, 525600),
@@ -963,6 +985,8 @@ def _constraints_dict(value: object) -> dict[str, object]:
         "account": account,
         "partition": partition,
         "qos": qos,
+        "use_site_account": use_site_account,
+        "use_site_qos": use_site_qos,
     }
     for key, (minimum, maximum) in bounds.items():
         number = raw[key]
@@ -1159,10 +1183,17 @@ def _build_lifecycle_payload(
             raise _RequestRejected("invalid_renderer_revision")
         if request.renderer_revision != manifest.renderer_revision:
             raise _RequestRejected("renderer_revision_mismatch")
-    if request.constraints is not None:
-        # Validate shape locally; the v1 helper does not accept this field on
-        # SUBMIT and validates the rendered argv instead.
-        _constraints_dict(request.constraints)
+    use_site_account = False
+    use_site_qos = False
+    constraints_given = request.constraints is not None
+    if constraints_given:
+        # Validate the constraint shape locally and propagate only the two
+        # additive protocol-1 site-default authorization bits to the helper;
+        # the helper never receives/accepts the full constraints block on
+        # SUBMIT.
+        constraints = _constraints_dict(request.constraints)
+        use_site_account = bool(constraints["use_site_account"])
+        use_site_qos = bool(constraints["use_site_qos"])
     argv = _argv_list(request.sbatch_argv)
     if any(
         arg.split("=", 1)[0] == "--test-only" for arg in argv
@@ -1171,7 +1202,7 @@ def _build_lifecycle_payload(
     script = _encode_script(
         request.sbatch_script, strict_base64_str=True
     )
-    return {
+    payload: dict[str, object] = {
         "protocol_version": HELPER_PROTOCOL_VERSION,
         "request_id": request.request_id,
         "op": "SUBMIT",
@@ -1183,6 +1214,10 @@ def _build_lifecycle_payload(
         "sbatch_argv": argv,
         "sbatch_script": script,
     }
+    if constraints_given:
+        payload["use_site_account"] = use_site_account
+        payload["use_site_qos"] = use_site_qos
+    return payload
 
 
 def _reject_json_constant(text: str):
@@ -2267,9 +2302,25 @@ class SlurmOpsTransport(TransportClient):
         node = getattr(plan, "node_shape", None)
         account = getattr(association, "account", None)
         qos = getattr(association, "qos", None)
+        use_site_account = getattr(association, "use_site_account", False)
+        use_site_qos = getattr(association, "use_site_qos", False)
         partition = getattr(plan, "partition", None)
-        if not isinstance(account, str) or not account:
+        if not isinstance(use_site_account, bool) or not isinstance(
+            use_site_qos, bool
+        ):
+            raise _RequestRejected("invalid_constraints")
+        if use_site_account:
+            if account is not None:
+                raise _RequestRejected("invalid_constraints")
+        elif not isinstance(account, str) or not account:
+            # A missing concrete account is only valid when the plan's
+            # association explicitly authorizes the site default.
             raise _RequestRejected("site_account_unresolved")
+        if use_site_qos:
+            if qos is not None:
+                raise _RequestRejected("invalid_constraints")
+        elif qos is not None and (not isinstance(qos, str) or not qos):
+            raise _RequestRejected("invalid_constraints")
         if not isinstance(partition, str) or not partition:
             raise _RequestRejected("invalid_partition")
         return TestConstraints(
@@ -2281,6 +2332,8 @@ class SlurmOpsTransport(TransportClient):
             gpus_per_node=int(getattr(node, "gpus")),
             cpus_per_node=int(getattr(node, "cpus")),
             mem_mib_per_node=int(getattr(node, "memory_mib")),
+            use_site_account=use_site_account,
+            use_site_qos=use_site_qos,
         )
 
     @staticmethod

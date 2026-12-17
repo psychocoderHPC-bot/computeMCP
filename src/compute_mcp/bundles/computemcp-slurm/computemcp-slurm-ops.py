@@ -1719,7 +1719,7 @@ def _gpu_option_count(name, value):
 
 
 def _validate_test_constraints(raw):
-    expected = {
+    required = {
         "account",
         "partition",
         "qos",
@@ -1729,23 +1729,47 @@ def _validate_test_constraints(raw):
         "cpus_per_node",
         "mem_mib_per_node",
     }
+    # Additive protocol-1 site-default authorization bits.  Absent means
+    # concrete (False) so pre-rework callers stay valid; when present they
+    # must be real booleans and are mutually exclusive with named values.
+    optional = {"use_site_account", "use_site_qos"}
     if not isinstance(raw, dict):
         raise RequestRejected("invalid_constraints")
-    if set(raw) != expected:
+    keys = set(raw)
+    if not required.issubset(keys) or not keys.issubset(required | optional):
         raise RequestRejected("invalid_constraints")
-    account = _validate_optional_identifier(
-        raw.get("account"), _IDENT_RE, "invalid_constraints"
-    )
-    if account is None:
+    use_site_account = raw.get("use_site_account", False)
+    use_site_qos = raw.get("use_site_qos", False)
+    if type(use_site_account) is not bool or type(use_site_qos) is not bool:
         raise RequestRejected("invalid_constraints")
+    account_raw = raw.get("account")
+    if use_site_account:
+        if account_raw is not None:
+            raise RequestRejected("invalid_constraints")
+        account = None
+    else:
+        account = _validate_optional_identifier(
+            account_raw, _IDENT_RE, "invalid_constraints"
+        )
+        if account is None:
+            raise RequestRejected("invalid_constraints")
     partition = _validate_optional_identifier(
         raw.get("partition"), _IDENT_RE, "invalid_constraints"
     )
     if partition is None:
         raise RequestRejected("invalid_constraints")
-    qos = raw.get("qos")
-    if qos is not None:
-        qos = _validate_optional_identifier(qos, _IDENT_RE, "invalid_constraints")
+    qos_raw = raw.get("qos")
+    if use_site_qos:
+        if qos_raw is not None:
+            raise RequestRejected("invalid_constraints")
+        qos = None
+    else:
+        # qos=null remains the frozen "no --qos option" encoding;
+        # use_site_qos=true additionally marks a policy site default and is
+        # mutually exclusive with a named value.
+        qos = _validate_optional_identifier(
+            qos_raw, _IDENT_RE, "invalid_constraints"
+        )
     bounds = {
         "time_minutes": (1, 525600),
         "nodes": (1, 100000),
@@ -1763,6 +1787,8 @@ def _validate_test_constraints(raw):
         "account": account,
         "partition": partition,
         "qos": qos,
+        "use_site_account": use_site_account,
+        "use_site_qos": use_site_qos,
         **values,
     }
 
@@ -1783,11 +1809,19 @@ def _verify_test_only_argv(options, constraints):
     if "test-only" not in options:
         raise RequestRejected("test_only_required")
     _check_conflicting_families(options)
-    if options.get("account") != constraints["account"]:
+    if constraints["use_site_account"]:
+        # Explicit site-default account: the rendered plan must omit the
+        # option and the helper never fabricates or adds one.
+        if "account" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif options.get("account") != constraints["account"]:
         raise RequestRejected("constraint_mismatch")
     if options.get("partition") != constraints["partition"]:
         raise RequestRejected("constraint_mismatch")
-    if constraints["qos"] is None:
+    if constraints["use_site_qos"]:
+        if "qos" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif constraints["qos"] is None:
         if "qos" in options:
             raise RequestRejected("constraint_mismatch")
     elif options.get("qos") != constraints["qos"]:
@@ -1828,9 +1862,18 @@ def _validate_submit_argv(options, request):
     _check_conflicting_families(options)
     if "parsable" not in options:
         raise RequestRejected("parsable_required")
-    for required in ("account", "partition", "time", "nodes", "comment"):
-        if required not in options:
+    site_account = request.get("use_site_account", False)
+    site_qos = request.get("use_site_qos", False)
+    required = ["partition", "time", "nodes", "comment"]
+    if not site_account:
+        required.append("account")
+    for required_name in required:
+        if required_name not in options:
             raise RequestRejected("constraint_mismatch")
+    if site_account and "account" in options:
+        raise RequestRejected("constraint_mismatch")
+    if site_qos and "qos" in options:
+        raise RequestRejected("constraint_mismatch")
     _require_option_int(options, "nodes")
     _require_time_minutes(
         options, "time", request["rounded_walltime_minutes"]
@@ -2000,6 +2043,8 @@ def _handle_submit(obj, fields):
         "rounded_walltime_minutes",
         "sbatch_argv",
         "sbatch_script",
+        "use_site_account",
+        "use_site_qos",
     }
     _require_keys(
         obj,
@@ -2017,10 +2062,21 @@ def _handle_submit(obj, fields):
         raise RequestRejected("missing_rounded_walltime")
     if fields["scheduler_id"] is not None:
         raise RequestRejected("invalid_scheduler_id")
+    use_site_account = obj.get("use_site_account", False)
+    use_site_qos = obj.get("use_site_qos", False)
+    if type(use_site_account) is not bool or type(use_site_qos) is not bool:
+        raise RequestRejected("invalid_constraints")
     script = _decode_base64_script(obj.get("sbatch_script"))
     argv = obj.get("sbatch_argv")
     options = parse_sbatch_options(argv, SUBMIT_SBATCH_OPTIONS, mode="submit")
-    _validate_submit_argv(options, fields)
+    _validate_submit_argv(
+        options,
+        {
+            **fields,
+            "use_site_account": use_site_account,
+            "use_site_qos": use_site_qos,
+        },
+    )
     outcome = run_fixed_command(
         "sbatch",
         list(argv),
@@ -2241,19 +2297,27 @@ def handle_lifecycle(obj):
         "correlation_token",
         "rounded_walltime_minutes",
     }
-    unknown = sorted(set(obj) - common - {"sbatch_argv", "sbatch_script"})
+    additive_submit = {
+        "sbatch_argv",
+        "sbatch_script",
+        "use_site_account",
+        "use_site_qos",
+    }
+    unknown = sorted(set(obj) - common - additive_submit)
     if unknown:
         raise RequestRejected("unknown_field")
     if obj.get("op") == "SUBMIT":
         # The frozen LifecycleRequest does not carry rendered argv/script;
         # SUBMIT accepts them as additive typed fields and requires them.
+        # use_site_account/use_site_qos are additive protocol-1 authorization
+        # bits for omitting --account/--qos under a site-default policy.
         if "sbatch_argv" not in obj or "sbatch_script" not in obj:
             raise Unsupported("submit_argv_required")
         if "request_id" not in obj:
             raise RequestRejected("missing_field")
         fields = _lifecycle_common(obj)
         return _handle_submit(obj, fields)
-    if "sbatch_argv" in obj or "sbatch_script" in obj:
+    if any(key in obj for key in additive_submit):
         raise RequestRejected("unknown_field")
     if "request_id" not in obj:
         raise RequestRejected("missing_field")

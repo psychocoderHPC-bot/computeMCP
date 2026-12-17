@@ -1246,6 +1246,245 @@ def test_test_only_missing_sbatch_is_unavailable_without_fallback(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Site-default account/QoS authorization (use-site-account / use-site-qos)
+# ---------------------------------------------------------------------------
+
+SITE_DEFAULT_ACCOUNT_ARGV = _replace_option(TEST_ONLY_ARGV, "account", None)
+SITE_DEFAULT_QOS_ARGV = _replace_option(TEST_ONLY_ARGV, "qos", None)
+SITE_DEFAULT_BOTH_ARGV = _replace_option(
+    SITE_DEFAULT_ACCOUNT_ARGV, "qos", None
+)
+
+
+def _has_account_or_qos_arg(argv):
+    for arg in argv:
+        if arg in ("-A", "-q") or arg.startswith("-A"):
+            return True
+        if arg.startswith("--account") or arg.startswith("--qos"):
+            return True
+    return False
+
+
+def _assert_test_only_invocation(scheduler, argv):
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == list(argv)
+    assert "--test-only" in invocation["argv"]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("srun") == []
+
+
+def test_site_default_account_test_only_omits_account_and_records_exact_argv_env(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "use_site_account": True,
+        "use_site_qos": False,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_ACCOUNT_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["test_only"] is True
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_ACCOUNT_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not any(
+        arg == "--account" or arg.startswith("--account=") or arg.startswith("-A")
+        for arg in argv
+    )
+    assert "--qos=normal" in argv
+
+
+def test_site_default_qos_test_only_omits_qos_and_records_exact_argv_env(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": "proj",
+        "use_site_account": False,
+        "qos": None,
+        "use_site_qos": True,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_QOS_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert result["records"][0]["submitted"] is False
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_QOS_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not any(
+        arg == "--qos" or arg.startswith("--qos=") or arg == "-q"
+        for arg in argv
+    )
+    assert "--account=proj" in argv
+
+
+def test_site_default_account_and_qos_test_only_omits_both_without_fabrication(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "use_site_account": True,
+        "qos": None,
+        "use_site_qos": True,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_BOTH_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert result["records"][0]["submitted"] is False
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_BOTH_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not _has_account_or_qos_arg(argv)
+
+
+def test_legacy_qos_null_constraints_still_omit_qos(scheduler):
+    # The frozen TestConstraints.qos=str|None encoding of "no --qos option"
+    # stays accepted alongside the explicit use_site_qos boolean.
+    constraints = {**TEST_CONSTRAINTS, "qos": None}
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_QOS_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_QOS_ARGV)
+
+
+def test_concrete_account_and_qos_test_only_regression(scheduler):
+    # Explicit concrete constraints (with and without explicit false bits)
+    # preserve the pre-rework argv and environment exactly.
+    for constraints in (
+        TEST_CONSTRAINTS,
+        {
+            **TEST_CONSTRAINTS,
+            "use_site_account": False,
+            "use_site_qos": False,
+        },
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            make_test_only_request(constraints=constraints)
+        )
+        assert result["status"] == "ok", result
+        assert result["code"] == "test_passed"
+        _assert_test_only_invocation(scheduler, TEST_ONLY_ARGV)
+        argv = scheduler.invocations("sbatch")[0]["argv"]
+        assert "--account=proj" in argv
+        assert "--qos=normal" in argv
+
+
+@pytest.mark.parametrize(
+    "name, argv, constraints, code",
+    [
+        (
+            "concrete_account_but_argv_omits",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            TEST_CONSTRAINTS,
+            "constraint_mismatch",
+        ),
+        (
+            "site_account_but_argv_includes",
+            TEST_ONLY_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": None,
+                "use_site_account": True,
+            },
+            "constraint_mismatch",
+        ),
+        (
+            "concrete_qos_but_argv_omits",
+            SITE_DEFAULT_QOS_ARGV,
+            TEST_CONSTRAINTS,
+            "constraint_mismatch",
+        ),
+        (
+            "site_qos_but_argv_includes",
+            TEST_ONLY_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": None,
+                "use_site_qos": True,
+            },
+            "constraint_mismatch",
+        ),
+        (
+            "named_account_and_site_default",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": "proj",
+                "use_site_account": True,
+            },
+            "invalid_constraints",
+        ),
+        (
+            "named_qos_and_site_default",
+            SITE_DEFAULT_QOS_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": "normal",
+                "use_site_qos": True,
+            },
+            "invalid_constraints",
+        ),
+        (
+            "account_omitted_without_authorization",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {**TEST_CONSTRAINTS, "account": None},
+            "invalid_constraints",
+        ),
+        (
+            "site_account_not_bool",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": None,
+                "use_site_account": "yes",
+            },
+            "invalid_constraints",
+        ),
+        (
+            "site_qos_not_bool",
+            SITE_DEFAULT_QOS_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": None,
+                "use_site_qos": 1,
+            },
+            "invalid_constraints",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_site_default_rejects_mismatched_or_unauthorized_states_before_sbatch(
+    scheduler, name, argv, constraints, code
+):
+    request = make_test_only_request(argv=argv, constraints=constraints)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (name, result)
+    assert result["code"] == code, (name, result)
+    assert result["remote_cost"] == 0
+    assert result["records"] == []
+    assert scheduler.invocations() == []
+
+
+# ---------------------------------------------------------------------------
 # Management lifecycle: SUBMIT / OBSERVE / CANCEL with the same safety rules
 # ---------------------------------------------------------------------------
 
@@ -1399,6 +1638,96 @@ def test_submit_rejects_unsafe_rendered_argv_before_sbatch(
         assert result["status"] == "rejected", (code, result)
         assert result["code"] == code, result
     assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+
+
+def test_submit_site_default_account_and_qos_never_fabricates_options(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sbatch", stdout="12346;testcluster\n", exit_code=0
+    )
+    argv = _replace_option(
+        _replace_option(submit_request()["sbatch_argv"], "account", None),
+        "qos",
+        None,
+    )
+    request = submit_request(
+        argv=argv, use_site_account=True, use_site_qos=True
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "submitted"
+    assert result["records"][0]["scheduler_id"] == "12346"
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == argv
+    assert not _has_account_or_qos_arg(invocation["argv"])
+    assert "--parsable" in invocation["argv"]
+    assert "--test-only" not in invocation["argv"]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
+
+
+@pytest.mark.parametrize(
+    "name, overrides, code",
+    [
+        (
+            "account_option_present_under_site_default",
+            {"use_site_account": True},
+            "constraint_mismatch",
+        ),
+        (
+            "qos_option_present_under_site_default",
+            {"use_site_qos": True},
+            "constraint_mismatch",
+        ),
+        (
+            "site_account_not_bool",
+            {"use_site_account": "yes"},
+            "invalid_constraints",
+        ),
+        (
+            "site_qos_not_bool",
+            {"use_site_qos": 1},
+            "invalid_constraints",
+        ),
+        (
+            "account_omitted_without_authorization",
+            {},
+            "constraint_mismatch",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_submit_site_default_rejects_mismatched_or_invalid_flags(
+    scheduler, name, overrides, code
+):
+    request = submit_request(**dict(overrides))
+    if name == "account_omitted_without_authorization":
+        request["sbatch_argv"] = _replace_option(
+            request["sbatch_argv"], "account", None
+        )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (name, result)
+    assert result["code"] == code, (name, result)
+    assert result["remote_cost"] == 0
+    assert result["records"] == []
+    assert scheduler.invocations() == []
+
+
+def test_observe_and_cancel_reject_site_default_fields_as_unknown(scheduler):
+    for op, extra in (
+        ("OBSERVE", {"scheduler_id": "12345"}),
+        ("CANCEL", {"scheduler_id": "12345"}),
+    ):
+        for field in ("use_site_account", "use_site_qos"):
+            _proc, result = scheduler.call(
+                lifecycle_request(op, **extra, **{field: True})
+            )
+            assert result["status"] == "rejected"
+            assert result["code"] == "unknown_field"
     assert scheduler.invocations() == []
 
 

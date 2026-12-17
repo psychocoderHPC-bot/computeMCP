@@ -109,6 +109,22 @@ SUBMIT_ARGV = (
     "--comment=tok-abc123",
     "--parsable",
 )
+TEST_ARGV_NO_ACCOUNT = tuple(
+    arg for arg in TEST_ARGV if not arg.startswith("--account")
+)
+TEST_ARGV_NO_QOS = tuple(
+    arg for arg in TEST_ARGV if not arg.startswith("--qos")
+)
+TEST_ARGV_NO_ACCOUNT_QOS = tuple(
+    arg
+    for arg in TEST_ARGV
+    if not arg.startswith("--account") and not arg.startswith("--qos")
+)
+SUBMIT_ARGV_NO_ACCOUNT_QOS = tuple(
+    arg
+    for arg in SUBMIT_ARGV
+    if not arg.startswith("--account") and not arg.startswith("--qos")
+)
 
 
 def _target(tmp_path: Path, *, deploy_dir: str = "/scratch/agent/bundle") -> TargetConfig:
@@ -602,7 +618,11 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         "rounded_walltime_minutes",
         "sbatch_argv",
         "sbatch_script",
+        "use_site_account",
+        "use_site_qos",
     }
+    assert submit_request["use_site_account"] is False
+    assert submit_request["use_site_qos"] is False
     assert submit_request["protocol_version"] == 1
     assert submit_request["sbatch_argv"] == list(SUBMIT_ARGV)
     assert base64.b64decode(submit_request["sbatch_script"]) == TRUSTED_SCRIPT
@@ -1294,6 +1314,388 @@ async def test_i04_transport_maps_timeout_and_no_cache_across_clients():
     result_a2 = await client_a.inspect(target, _inspect("i04-a2"))
     assert result_a2.records[0]["client"] == "A2"
     assert counters == {"a": 2, "b": 1}
+
+
+# ---------------------------------------------------------------------------
+# Site-default account/QoS propagation and validation (R6)
+# ---------------------------------------------------------------------------
+
+
+def _managed_plan(
+    *,
+    association=None,
+    account="proj",
+    qos="normal",
+    use_site_account=False,
+    use_site_qos=False,
+    argv=TEST_ARGV,
+    mode="test_only",
+):
+    if association is None:
+        association = SimpleNamespace(
+            account=account,
+            qos=qos,
+            use_site_account=use_site_account,
+            use_site_qos=use_site_qos,
+        )
+    return SimpleNamespace(
+        plan_digest=PLAN_DIGEST,
+        partition="gpu-long",
+        walltime_minutes=10,
+        resources=SimpleNamespace(nodes=1),
+        node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+        association=association,
+        rendered=SimpleNamespace(
+            sbatch_argv=argv,
+            srun_argv=(),
+            sbatch_script=TRUSTED_SCRIPT,
+            renderer_revision=RENDERER_REVISION,
+            plan_digest=PLAN_DIGEST,
+            mode=mode,
+        ),
+    )
+
+
+def _direct_ops_client(tmp_path: Path):
+    tools_dir, log_path = _make_t01_tools(tmp_path)
+    bundle_dir = (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+    )
+    target = _target(tmp_path, deploy_dir=str(bundle_dir))
+    connection = _LocalHelperConnection()
+    client = SlurmOpsTransport(
+        target,
+        connection=connection,
+        tools_dir=str(tools_dir),
+        timeout=20.0,
+    )
+    return client, target, tools_dir, log_path
+
+
+def _assert_test_only_tool_log(log_path, tools_dir, argv):
+    records = _read_tool_log(log_path)
+    assert [entry["tool"] for entry in records] == ["sbatch"]
+    sbatch = records[0]
+    assert sbatch["argv"] == list(argv)
+    assert "--test-only" in sbatch["argv"]
+    assert sbatch["env"] == {
+        "PATH": str(tools_dir),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
+    assert not (Path(str(log_path) + ".real-submit")).exists()
+
+
+async def test_site_default_account_plan_test_only_end_to_end(tmp_path):
+    client, target, tools_dir, log_path = _direct_ops_client(tmp_path)
+    plan = _managed_plan(
+        account=None,
+        use_site_account=True,
+        argv=TEST_ARGV_NO_ACCOUNT,
+    )
+    result = await client.test_plan(
+        target, plan, request_id="site-default-account"
+    )
+    assert result.status == "ok", result
+    assert result.code == "test_passed"
+    assert result.records[0]["submitted"] is False
+    assert result.records[0]["test_only"] is True
+    _assert_test_only_tool_log(
+        log_path, tools_dir, TEST_ARGV_NO_ACCOUNT
+    )
+    argv = _read_tool_log(log_path)[0]["argv"]
+    assert not any(
+        arg == "--account" or arg.startswith("--account=") or arg.startswith("-A")
+        for arg in argv
+    )
+
+
+async def test_site_default_qos_plan_test_only_end_to_end(tmp_path):
+    client, target, tools_dir, log_path = _direct_ops_client(tmp_path)
+    plan = _managed_plan(
+        qos=None,
+        use_site_qos=True,
+        argv=TEST_ARGV_NO_QOS,
+    )
+    result = await client.test_plan(
+        target, plan, request_id="site-default-qos"
+    )
+    assert result.status == "ok", result
+    assert result.code == "test_passed"
+    _assert_test_only_tool_log(log_path, tools_dir, TEST_ARGV_NO_QOS)
+    argv = _read_tool_log(log_path)[0]["argv"]
+    assert not any(
+        arg == "--qos" or arg.startswith("--qos=") or arg == "-q"
+        for arg in argv
+    )
+    assert "--account=proj" in argv
+
+
+async def test_site_default_account_and_qos_plan_test_only_end_to_end(
+    tmp_path,
+):
+    client, target, tools_dir, log_path = _direct_ops_client(tmp_path)
+    plan = _managed_plan(
+        account=None,
+        qos=None,
+        use_site_account=True,
+        use_site_qos=True,
+        argv=TEST_ARGV_NO_ACCOUNT_QOS,
+    )
+    result = await client.test_plan(
+        target, plan, request_id="site-default-both"
+    )
+    assert result.status == "ok", result
+    assert result.code == "test_passed"
+    _assert_test_only_tool_log(
+        log_path, tools_dir, TEST_ARGV_NO_ACCOUNT_QOS
+    )
+    argv = _read_tool_log(log_path)[0]["argv"]
+    assert not any(
+        arg.startswith("--account")
+        or arg.startswith("--qos")
+        or arg.startswith("-A")
+        or arg == "-q"
+        for arg in argv
+    )
+
+
+async def test_concrete_account_qos_plan_test_only_regression(tmp_path):
+    client, target, tools_dir, log_path = _direct_ops_client(tmp_path)
+    plan = _managed_plan()
+    result = await client.test_plan(
+        target, plan, request_id="concrete-account-qos"
+    )
+    assert result.status == "ok", result
+    assert result.code == "test_passed"
+    _assert_test_only_tool_log(log_path, tools_dir, TEST_ARGV)
+
+
+async def test_site_default_plan_rejects_mismatched_constraints_and_argv(
+    tmp_path,
+):
+    client, target, tools_dir, log_path = _direct_ops_client(tmp_path)
+    cases = [
+        (
+            _managed_plan(
+                account=None,
+                use_site_account=True,
+                argv=TEST_ARGV,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            _managed_plan(
+                account=None,
+                use_site_account=True,
+                argv=TEST_ARGV_NO_ACCOUNT_QOS,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            _managed_plan(
+                qos=None,
+                use_site_qos=True,
+                argv=TEST_ARGV_NO_ACCOUNT,
+            ),
+            "constraint_mismatch",
+        ),
+    ]
+    for index, (plan, code) in enumerate(cases):
+        result = await client.test_plan(
+            target, plan, request_id=f"site-mismatch-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == code, (index, result)
+        assert result.remote_cost == 0
+        assert result.records == ()
+    assert _read_tool_log(log_path) == []
+
+
+async def test_site_default_plan_constraints_reject_inconsistent_association_before_rpc():
+    called: list[int] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        called.append(1)
+        raise AssertionError("inconsistent constraints reached the helper")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    cases = [
+        (
+            SimpleNamespace(
+                account=None,
+                qos="normal",
+                use_site_account=False,
+                use_site_qos=False,
+            ),
+            "site_account_unresolved",
+        ),
+        (
+            SimpleNamespace(
+                account="proj",
+                qos="normal",
+                use_site_account=True,
+                use_site_qos=False,
+            ),
+            "invalid_constraints",
+        ),
+        (
+            SimpleNamespace(
+                account="proj",
+                qos=123,
+                use_site_account=False,
+                use_site_qos=False,
+            ),
+            "invalid_constraints",
+        ),
+        (
+            SimpleNamespace(
+                account="proj",
+                qos="normal",
+                use_site_account=False,
+                use_site_qos=True,
+            ),
+            "invalid_constraints",
+        ),
+        (
+            SimpleNamespace(
+                account="proj",
+                qos="normal",
+                use_site_account="yes",
+                use_site_qos=False,
+            ),
+            "invalid_constraints",
+        ),
+    ]
+    for index, (association, code) in enumerate(cases):
+        plan = _managed_plan(
+            association=association,
+            argv=TEST_ARGV_NO_ACCOUNT_QOS,
+        )
+        result = await client.test_plan(
+            target, plan, request_id=f"bad-association-{index}"
+        )
+        assert result.status == "rejected", (index, result)
+        assert result.code == code, (index, result)
+        assert result.remote_cost == 0
+    assert called == []
+
+
+async def test_site_default_plan_transport_transmits_authorization_bits():
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        captured.append(payload)
+        if payload["op"] == "TEST_ONLY":
+            body = _ok_response(
+                code="test_passed",
+                records=[
+                    {
+                        "submitted": False,
+                        "test_only": True,
+                        "exit_status": 0,
+                        "plan_digest": PLAN_DIGEST,
+                        "renderer_revision": RENDERER_REVISION,
+                        "diagnostics": [],
+                    }
+                ],
+                parser_version="sbatch-delimited-v1",
+                remote_cost=1,
+            )
+        else:
+            body = _ok_response(
+                code="submitted",
+                records=[
+                    {
+                        "scheduler_id": "12345",
+                        "cluster": None,
+                        "managed_job_id": "job-1",
+                        "plan_digest": PLAN_DIGEST,
+                    }
+                ],
+                parser_version="sbatch-delimited-v1",
+                remote_cost=1,
+            )
+        return SimpleNamespace(exit_status=0, stdout=body, stderr=b"")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    plan = _managed_plan(
+        account=None,
+        qos=None,
+        use_site_account=True,
+        use_site_qos=True,
+        argv=TEST_ARGV_NO_ACCOUNT_QOS,
+    )
+    result = await client.test_plan(target, plan, request_id="wire-test")
+    assert result.status == "ok", result
+    payload = captured[-1]
+    assert payload["op"] == "TEST_ONLY"
+    assert payload["constraints"] == {
+        "account": None,
+        "partition": "gpu-long",
+        "qos": None,
+        "use_site_account": True,
+        "use_site_qos": True,
+        "time_minutes": 10,
+        "nodes": 1,
+        "gpus_per_node": 1,
+        "cpus_per_node": 24,
+        "mem_mib_per_node": 64000,
+    }
+    assert payload["sbatch_argv"] == list(TEST_ARGV_NO_ACCOUNT_QOS)
+
+    submit_plan = _managed_plan(
+        account=None,
+        qos=None,
+        use_site_account=True,
+        use_site_qos=True,
+        argv=SUBMIT_ARGV_NO_ACCOUNT_QOS,
+        mode="submit",
+    )
+    submit_result = await client.submit_plan(
+        target,
+        submit_plan,
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        request_id="wire-submit-test",
+    )
+    assert submit_result.status == "ok", submit_result
+    payload = captured[-1]
+    assert payload["op"] == "SUBMIT"
+    assert payload["use_site_account"] is True
+    assert payload["use_site_qos"] is True
+    assert "constraints" not in payload
+    assert payload["sbatch_argv"] == list(SUBMIT_ARGV_NO_ACCOUNT_QOS)
 
 
 # ---------------------------------------------------------------------------
