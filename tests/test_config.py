@@ -2628,3 +2628,45 @@ def test_c05_worked_example_loads_through_include_and_renders_1_2_4_gpus(tmp_pat
         assert list(plan.rendered.sbatch_argv) == list(sbatch) + ["--parsable"]
         assert plan.rendered.srun_argv == srun
         assert " ".join(plan_summary(plan)["args"]["sbatch"]) == sbatch_text
+
+
+# ---------------------------------------------------------------------------
+# C01 legacy config-version regression
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("version", [1, 3, "2", True, None])
+def test_c01_unsupported_config_version_rejected(version):
+    raw = base_raw()
+    raw["config-version"] = version
+    with pytest.raises(ConfigError, match="config-version"):
+        parse_config(raw)
+
+
+def test_c01_legacy_parser_rejects_v2_markers_without_version():
+    raw = base_raw()
+    raw["targets"]["hal"]["queues"] = {}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(raw)
+    raw = base_raw()
+    raw["clients"]["alpaka"]["access"] = {}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(raw)
+
+
+def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
+    included = tmp_path / "included.toml"
+    included.write_text("config-version = 2\n")
+    entry = tmp_path / "config.toml"
+    entry.write_text('include = ["included.toml"]\n')
+    with pytest.raises(ConfigError, match="entry config file"):
+        load_config(entry)
+    # The versionless parser still loads an ordinary include graph unchanged.
+    included.write_text('[targets.hal]\ntransport = "direct"\nuser = "agent"\n')
+    entry.write_text(
+        'include = ["included.toml"]\n'
+        '[clients.alpaka]\ntoken = "secret"\ntargets = ["hal"]\n'
+    )
+    cfg = load_config(entry)
+    assert cfg.config_version == 1
+    assert "hal" in cfg.targets

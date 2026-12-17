@@ -1,0 +1,2310 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Config v2 (queue-local environments) loader acceptance tests (C1F).
+
+Config-level acceptance coverage for QE01, QE02, QE05, QE15, QE22 and QE23:
+entry-only version dispatch, strict closed v2 schema, include merging,
+queue-local environment/recipe precedence, client access trees, discovery
+stubs, pin write-back and legacy parser compatibility.  Everything is offline
+and uses synthetic fixture values only.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from compute_mcp.config import (
+    CONFIG_VERSION_KEY,
+    CONFIG_VERSION_V2,
+    ConfigError,
+    EnvironmentRecipe,
+    TargetConfig,
+    append_client,
+    append_token_hash,
+    container_login_user,
+    load_config,
+    parse_config,
+    parse_config_v2,
+    pin_queue_environment_host_key,
+)
+from compute_mcp.slurm_policy import (
+    PlanInput,
+    PlanInvalid,
+    PolicyDenied,
+    QueueProfile,
+    StalePolicy,
+    StubQueue,
+    effective_queue_max_jobs,
+    effective_target_max_jobs,
+    environment_limit,
+    queue_access,
+    queue_environments_granted,
+    queue_runnable_reasons,
+    reload_policy_atomic,
+    resolve_effective_plan,
+    resolve_partition_selector,
+    target_access,
+)
+
+PIN_A = "SHA256:" + "A" * 43
+PIN_B = "SHA256:" + "B" * 43
+PIN_C = "SHA256:" + "C" * 43
+PIN_D = "SHA256:" + "D" * 43
+CLEAN_IMAGE = "/scratch/operator/prepared/benchmark.sif"
+IMAGE_DIGEST = "sha256:" + "0123456789abcdef" * 4
+
+
+# The complete v2 example from the follow-up design.  The planning workspace
+# file is used when present; the embedded copy keeps the test repository
+# self-contained.
+COMPLETE_V2_EXAMPLE = """\
+# Proposed computeMCP v2. Synthetic fixture, NOT a working site configuration.
+# Replace SSH aliases, pins, images, modules, accounts, paths and hardware.
+# Provide tokens separately. Never install this example over an existing file.
+config-version = 2
+
+[auth]
+token_file = "/etc/computemcp/tokens.toml"
+
+# Physical cluster budget, shared by every target pointing to this cluster.
+[resource_pools.rosi-site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 768
+max-total-memory = "8192000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+# Physical partition budget, shared even across logical aliases.
+[resource_pools.rosi-site.partitions.gpu-v100-int]
+max-active-jobs = 4
+max-total-nodes = 4
+max-total-gpus = 16
+
+# One login and one deployment service. No per-queue SSH credentials.
+[targets.rosi]
+ssh_targets = ["rosi"]
+user = "site-login"
+container_user = "ubuntu"
+client_key = "/home/operator/.ssh/computemcp"
+route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
+host_key_check = "on"
+job_transport = "mux"
+home_base = "/scratch/operator/homes"
+root_mode = "fakeroot"
+auto_connect = false
+
+[targets.rosi.bundle]
+source = "computemcp-container"
+provision-env = ["module load apptainer"]
+
+[targets.rosi.container]
+runtime = "apptainer"
+storage-root = "/scratch/operator/computemcp"
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+build-location = "login"
+
+[targets.rosi.allocation]
+single-node = "gpu-proportional"
+multi-node = "full"
+max-nodes = 2
+
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "gpu-v100"
+
+[targets.rosi.slurm.inspect]
+operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+timeout-seconds = 10
+max-output-bytes = 262144
+cache-seconds = 30
+
+[targets.rosi.slurm.sbatch]
+ntasks-per-node = 1
+
+[targets.rosi.slurm.sbatch-map]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.rosi.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.rosi.slurm.srun-map]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+# Reusable recipe, not an independent authorization or deployment.
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+container_user = "developer"
+build-location = "login"
+
+# Full runnable queue: purchasing limits, physical node and two environments.
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+max-time = "12:00:00"
+max-nodes = 2
+max-gpus-per-node = 4
+max-cpus-per-node = 48
+max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.rosi.queues.gpu-v100.provision-env]
+login = ["module load apptainer"]
+compute = ["module load apptainer", "module load openmpi/4.1"]
+
+[targets.rosi.queues.gpu-v100.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+architecture = "x86_64"
+container_user = "runner"
+root_mode = "clean"
+clean-image = "/scratch/operator/prepared/benchmark.sif"
+image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+gpus-per-node = 4
+walltime = "06:00:00"
+
+# The same recipe deployed separately on a different physical partition.
+[targets.rosi.queues.gpu-h100]
+partition = "gpu-h100"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "00:30:00"
+max-time = "04:00:00"
+max-nodes = 1
+max-gpus-per-node = 8
+max-cpus-per-node = 128
+max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.node]
+cpus = 128
+gpus = 8
+memory = "1024000M"
+
+[targets.rosi.queues.gpu-h100.environments.development]
+architecture = "x86_64"
+build-location = "compute"
+host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
+gpus-per-node = 2
+walltime = "01:00:00"
+
+# Hardware unknown: inspect only, alias equals the Slurm partition.
+[targets.rosi.queues.cpu-new]
+
+# Hardware unknown: inspect and optionally validate a bounded draft, never submit.
+[targets.rosi.queues.next]
+partition = "gpu-next"
+
+[targets.rosi.queues.next.test]
+pairs = [{account = "project123", qos = "normal"}]
+max-nodes = 1
+max-gpus-per-node = 1
+max-cpus-per-node = 16
+max-mem-per-node = "64000M"
+max-time = "00:10:00"
+max-attempts-per-draft = 5
+min-interval-seconds = 15
+
+# Client policy: all grants and job limits for a target are together.
+[clients.alpaka]
+label = "Alpaka development"
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development", "benchmark"]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-h100]
+environments = ["development"]
+max-jobs = 1
+
+# Empty grant: inspect this queue only.
+[clients.alpaka.access.rosi.queues.cpu-new]
+
+[clients.alpaka.access.rosi.queues.next]
+test = true
+associations = true
+
+[clients.restricted]
+label = "Development only"
+
+[clients.restricted.access.rosi]
+max-jobs = 1
+
+[clients.restricted.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 1
+"""
+
+
+def _example_toml() -> str:
+    source = Path("/workspace/computeMCP-config-v2.example.toml")
+    if source.exists():
+        return source.read_text()
+    return COMPLETE_V2_EXAMPLE
+
+
+def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
+    path = tmp_path / "tokens.toml"
+    lines = ["[tokens]"]
+    for name in names:
+        lines.append(f'{name} = "token-{name}"')
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _load_example(tmp_path: Path):
+    tokens = _write_tokens(tmp_path)
+    return load_config(
+        _example_path(tmp_path), token_file=str(tokens)
+    )
+
+
+def _example_path(tmp_path: Path) -> Path:
+    source = Path("/workspace/computeMCP-config-v2.example.toml")
+    if source.exists():
+        return source
+    path = tmp_path / "config-v2-example.toml"
+    path.write_text(COMPLETE_V2_EXAMPLE)
+    return path
+
+
+def _example_copy(tmp_path: Path) -> Path:
+    """Copy the complete example with a local sibling tokens file for writers."""
+    text = _example_toml()
+    text = text.replace('token_file = "/etc/computemcp/tokens.toml"\n', "")
+    path = tmp_path / "gateway.toml"
+    path.write_text(text)
+    _write_tokens(tmp_path)
+    return path
+
+
+def _v2_raw() -> dict:
+    """Minimal complete canonical v2 target + client fixture."""
+    return copy.deepcopy(
+        {
+            CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+            "resource_pools": {
+                "pool": {
+                    "max-active-jobs": 4,
+                    "max-total-nodes": 4,
+                    "max-total-gpus": 16,
+                    "max-total-cpus": 192,
+                    "max-total-memory": "1200000M",
+                    "max-submissions-per-minute": 10,
+                    "max-inspections-per-minute": 30,
+                    "max-tests-per-minute": 4,
+                }
+            },
+            "targets": {
+                "site": {
+                    "ssh_targets": ["site"],
+                    "user": "site-login",
+                    "container_user": "ubuntu",
+                    "client_key": "/home/operator/.ssh/computemcp",
+                    "route_host_key_sha256": PIN_D,
+                    "host_key_check": "on",
+                    "job_transport": "mux",
+                    "home_base": "/scratch/operator/homes",
+                    "root_mode": "fakeroot",
+                    "bundle": {"source": "computemcp-container"},
+                    "container": {
+                        "runtime": "apptainer",
+                        "storage-root": "/scratch/operator/computemcp",
+                        "image": "docker://ubuntu:24.04",
+                        "gpus": ["nvidia"],
+                        "build-location": "login",
+                    },
+                    "allocation": {
+                        "single-node": "gpu-proportional",
+                        "multi-node": "full",
+                        "max-nodes": 2,
+                    },
+                    "slurm": {
+                        "resource-pool": "pool",
+                        "default-queue": "q1",
+                        "inspect": {
+                            "operations": [
+                                "partitions",
+                                "jobs",
+                                "accounting",
+                                "diagnose",
+                            ],
+                            "fields": [
+                                "partition-limits",
+                                "node-shapes",
+                                "gpu-types",
+                                "own-associations",
+                            ],
+                        },
+                        "sbatch": {"ntasks-per-node": 1},
+                        "sbatch-map": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                            "exclusive": "exclusive",
+                        },
+                        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
+                        "srun-map": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
+                    },
+                    "queues": {
+                        "q1": {
+                            "partition": "p1",
+                            "account": "acct",
+                            "qos": "normal",
+                            "default-environment": "dev",
+                            "default-time": "01:00:00",
+                            "max-time": "12:00:00",
+                            "max-nodes": 2,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 48,
+                            "max-mem-per-node": "300000M",
+                            "node": {
+                                "cpus": 48,
+                                "gpus": 4,
+                                "memory": "300000M",
+                            },
+                            "environments": {
+                                "dev": {
+                                    "architecture": "x86_64",
+                                    "root_mode": "fakeroot",
+                                    "host_key_sha256": PIN_A,
+                                    "gpus-per-node": 1,
+                                    "walltime": "02:00:00",
+                                },
+                                "bench": {
+                                    "architecture": "x86_64",
+                                    "build-location": "compute",
+                                    "host_key_sha256": PIN_B,
+                                    "gpus-per-node": 4,
+                                    "walltime": "04:00:00",
+                                },
+                            },
+                        },
+                        "q-stub": {},
+                        "q-next": {
+                            "partition": "gpu-next",
+                            "test": {
+                                "pairs": [{"account": "acct", "qos": "normal"}],
+                                "max-nodes": 1,
+                                "max-gpus-per-node": 1,
+                                "max-cpus-per-node": 16,
+                                "max-mem-per-node": "64000M",
+                                "max-time": "00:10:00",
+                            },
+                        },
+                    },
+                }
+            },
+            "clients": {
+                "ci": {
+                    "token": "ci-token",
+                    "label": "CI",
+                    "access": {
+                        "site": {
+                            "max-jobs": 2,
+                            "queues": {
+                                "q1": {
+                                    "environments": ["dev", "bench"],
+                                    "max-jobs": 2,
+                                },
+                                "q-stub": {},
+                                "q-next": {
+                                    "test": True,
+                                    "associations": True,
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    )
+
+
+# -- QE01 -------------------------------------------------------------------
+
+
+def test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets(
+    tmp_path: Path,
+):
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "base.toml").write_text(
+        textwrap.dedent(
+            f"""\
+            [resource_pools.rosi-site]
+            max-active-jobs = 8
+            max-total-nodes = 8
+            max-total-gpus = 32
+            max-total-cpus = 768
+            max-total-memory = "8192000M"
+            max-submissions-per-minute = 10
+            max-inspections-per-minute = 30
+            max-tests-per-minute = 4
+
+            [resource_pools.rosi-site.partitions.gpu-v100-int]
+            max-active-jobs = 4
+            max-total-nodes = 4
+            max-total-gpus = 16
+
+            [targets.rosi]
+            ssh_targets = ["rosi"]
+            user = "site-login"
+            container_user = "ubuntu"
+            client_key = "/home/operator/.ssh/computemcp"
+            route_host_key_sha256 = "{PIN_D}"
+            host_key_check = "on"
+            job_transport = "mux"
+            home_base = "/scratch/operator/homes"
+            root_mode = "fakeroot"
+            auto_connect = false
+
+            [targets.rosi.bundle]
+            source = "computemcp-container"
+
+            [targets.rosi.container]
+            runtime = "apptainer"
+            storage-root = "/scratch/operator/computemcp"
+            image = "docker://ubuntu:24.04"
+            gpus = ["nvidia"]
+            build-location = "login"
+
+            [targets.rosi.allocation]
+            single-node = "gpu-proportional"
+            multi-node = "full"
+            max-nodes = 2
+
+            [targets.rosi.slurm]
+            resource-pool = "rosi-site"
+            default-queue = "gpu-v100"
+
+            [targets.rosi.slurm.inspect]
+            operations = ["partitions", "jobs", "accounting", "diagnose"]
+            fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+
+            [targets.rosi.slurm.sbatch]
+            ntasks-per-node = 1
+
+            [targets.rosi.slurm.sbatch-map]
+            nodes = "nodes"
+            gpus-per-node = "gres"
+            cpus-per-node = "cpus-per-task"
+            memory-per-node = "mem"
+            exclusive = "exclusive"
+
+            [targets.rosi.slurm.srun]
+            ntasks-per-node = 1
+            cpu-bind = "none"
+
+            [targets.rosi.slurm.srun-map]
+            nodes = "nodes"
+            cpus-per-node = "cpus-per-task"
+
+            [targets.rosi.environments.development]
+            image = "docker://ubuntu:24.04"
+            gpus = ["nvidia"]
+            container_user = "developer"
+            build-location = "login"
+            """
+        )
+    )
+    (systems / "queues-a-b.toml").write_text(
+        textwrap.dedent(
+            f"""\
+            [targets.rosi.queues.gpu-v100]
+            partition = "gpu-v100-int"
+            account = "project123"
+            qos = "normal"
+            default-environment = "development"
+            default-time = "01:00:00"
+            max-time = "12:00:00"
+            max-nodes = 2
+            max-gpus-per-node = 4
+            max-cpus-per-node = 48
+            max-mem-per-node = "300000M"
+
+            [targets.rosi.queues.gpu-v100.node]
+            cpus = 48
+            gpus = 4
+            memory = "300000M"
+
+            [targets.rosi.queues.gpu-v100.allocation]
+            single-node = "gpu-proportional"
+            multi-node = "full"
+            max-nodes = 2
+
+            [targets.rosi.queues.gpu-v100.provision-env]
+            login = ["module load apptainer"]
+            compute = ["module load apptainer", "module load openmpi/4.1"]
+
+            [targets.rosi.queues.gpu-v100.environments.development]
+            architecture = "x86_64"
+            root_mode = "fakeroot"
+            host_key_sha256 = "{PIN_A}"
+            nodes = 1
+            gpus-per-node = 1
+            walltime = "02:00:00"
+
+            [targets.rosi.queues.gpu-v100.environments.benchmark]
+            image = "docker://example.invalid/benchmark:1"
+            gpus = ["nvidia"]
+            architecture = "x86_64"
+            build-location = "compute"
+            host_key_sha256 = "{PIN_B}"
+            nodes = 1
+            gpus-per-node = 4
+            walltime = "06:00:00"
+
+            [targets.rosi.queues.gpu-h100]
+            partition = "gpu-h100"
+            account = "project123"
+            qos = "normal"
+            default-environment = "development"
+            default-time = "00:30:00"
+            max-time = "04:00:00"
+            max-nodes = 1
+            max-gpus-per-node = 8
+            max-cpus-per-node = 128
+            max-mem-per-node = "1024000M"
+
+            [targets.rosi.queues.gpu-h100.node]
+            cpus = 128
+            gpus = 8
+            memory = "1024000M"
+
+            [targets.rosi.queues.gpu-h100.environments.development]
+            architecture = "x86_64"
+            build-location = "compute"
+            host_key_sha256 = "{PIN_C}"
+            gpus-per-node = 2
+            walltime = "01:00:00"
+            """
+        )
+    )
+    (systems / "stubs-d.toml").write_text(
+        textwrap.dedent(
+            """\
+            [targets.rosi.queues.cpu-new]
+
+            [targets.rosi.queues.next]
+            partition = "gpu-next"
+
+            [targets.rosi.queues.next.test]
+            pairs = [{account = "project123", qos = "normal"}]
+            max-nodes = 1
+            max-gpus-per-node = 1
+            max-cpus-per-node = 16
+            max-mem-per-node = "64000M"
+            max-time = "00:10:00"
+            max-attempts-per-draft = 5
+            min-interval-seconds = 15
+            """
+        )
+    )
+    (systems / "clients-c-d.toml").write_text(
+        textwrap.dedent(
+            """\
+            [clients.alpaka]
+            token = "alpaka-token"
+            label = "Alpaka development"
+
+            [clients.alpaka.access.rosi]
+            max-jobs = 2
+
+            [clients.alpaka.access.rosi.queues.gpu-v100]
+            environments = ["development", "benchmark"]
+            max-jobs = 2
+
+            [clients.alpaka.access.rosi.queues.gpu-h100]
+            environments = ["development"]
+            max-jobs = 1
+
+            [clients.alpaka.access.rosi.queues.cpu-new]
+
+            [clients.alpaka.access.rosi.queues.next]
+            test = true
+            associations = true
+
+            [clients.restricted]
+            token = "restricted-token"
+            label = "Development only"
+
+            [clients.restricted.access.rosi]
+            max-jobs = 1
+
+            [clients.restricted.access.rosi.queues.gpu-v100]
+            environments = ["development"]
+            max-jobs = 1
+            """
+        )
+    )
+    entry = tmp_path / "gateway.toml"
+    entry.write_text(
+        textwrap.dedent(
+            """\
+            config-version = 2
+            include = [
+                "systems/base.toml",
+                "systems/queues-a-b.toml",
+                "systems/stubs-d.toml",
+                "systems/clients-c-d.toml",
+            ]
+            """
+        )
+    )
+    config = load_config(entry)
+    snapshot = config.policy_snapshot
+    assert snapshot is not None
+    assert config.config_version == 2
+    assert snapshot.config_version == 2
+    assert config.include_paths == tuple(
+        str(systems / name)
+        for name in (
+            "base.toml",
+            "queues-a-b.toml",
+            "stubs-d.toml",
+            "clients-c-d.toml",
+        )
+    )
+    # Reusable recipes never synthesize dotted child targets.
+    assert set(config.targets) == {"rosi"}
+    target = config.targets["rosi"]
+    assert set(target.environment_recipes) == {"development"}
+    recipe = target.environment_recipes["development"]
+    assert recipe == EnvironmentRecipe(
+        image="docker://ubuntu:24.04",
+        gpus=("nvidia",),
+        container_user="developer",
+        build_location="login",
+    )
+    policy = snapshot.targets["rosi"]
+    assert isinstance(policy.queues["gpu-v100"], QueueProfile)
+    assert isinstance(policy.queues["gpu-h100"], QueueProfile)
+    assert isinstance(policy.queues["cpu-new"], StubQueue)
+    assert isinstance(policy.queues["next"], StubQueue)
+    assert policy.default_queue == "gpu-v100"
+    assert set(policy.queues["gpu-v100"].environments) == {
+        "development",
+        "benchmark",
+    }
+    assert set(policy.queues["gpu-h100"].environments) == {"development"}
+    deployments = [
+        (queue, env)
+        for queue in ("gpu-v100", "gpu-h100")
+        for env in policy.queues[queue].environments
+    ]
+    assert len(deployments) == 3
+    v100 = policy.queues["gpu-v100"]
+    dev = v100.environments["development"]
+    benchmark = v100.environments["benchmark"]
+    h100_dev = policy.queues["gpu-h100"].environments["development"]
+    # Precedence: container -> same-named recipe -> local.
+    assert dev.image == "docker://ubuntu:24.04"
+    assert dev.defaults_origin["image"] == "recipe"
+    assert dev.container_user == "developer"
+    assert dev.defaults_origin["container_user"] == "recipe"
+    assert dev.build_location == "login"
+    assert dev.defaults_origin["build_location"] == "recipe"
+    assert dev.architecture == "x86_64"
+    assert dev.defaults_origin["architecture"] == "local"
+    assert dev.host_key_sha256 == PIN_A
+    assert dev.defaults_origin["host_key_sha256"] == "local"
+    assert (dev.nodes, dev.gpus_per_node, dev.walltime_minutes) == (1, 1, 120)
+    # Local-only benchmark does not inherit the recipe or the target pin.
+    assert benchmark.image == "docker://example.invalid/benchmark:1"
+    assert benchmark.defaults_origin["image"] == "local"
+    assert benchmark.build_location == "compute"
+    assert benchmark.defaults_origin["build_location"] == "local"
+    assert benchmark.container_user is None
+    assert (benchmark.nodes, benchmark.gpus_per_node, benchmark.walltime_minutes) == (
+        1,
+        4,
+        360,
+    )
+    # Same-named recipe on another queue keeps recipe provenance but local
+    # build-location/gpu defaults replace it.
+    assert h100_dev.image == "docker://ubuntu:24.04"
+    assert h100_dev.defaults_origin["image"] == "recipe"
+    assert h100_dev.container_user == "developer"
+    assert h100_dev.defaults_origin["container_user"] == "recipe"
+    assert h100_dev.build_location == "compute"
+    assert h100_dev.defaults_origin["build_location"] == "local"
+    assert (h100_dev.gpus_per_node, h100_dev.walltime_minutes) == (2, 60)
+    assert h100_dev.host_key_sha256 == PIN_C
+    # Stubs carry registry/discovery semantics only.
+    cpu_stub = policy.queues["cpu-new"]
+    assert (cpu_stub.partition, cpu_stub.explicit_partition, cpu_stub.test) == (
+        "cpu-new",
+        False,
+        None,
+    )
+    next_stub = policy.queues["next"]
+    assert (next_stub.partition, next_stub.explicit_partition) == (
+        "gpu-next",
+        True,
+    )
+    assert next_stub.test is not None
+    assert next_stub.test.pairs == (("project123", "normal"),)
+    # Example C/D client grants round-trip.
+    alpaka = snapshot.clients["alpaka"]
+    restricted = snapshot.clients["restricted"]
+    assert effective_target_max_jobs(alpaka, "rosi") == 2
+    assert effective_queue_max_jobs(alpaka, "rosi", "gpu-v100") == 2
+    assert queue_environments_granted(alpaka, "rosi", "gpu-v100") == frozenset(
+        {"development", "benchmark"}
+    )
+    assert queue_access(alpaka, "rosi", "cpu-new").environments == frozenset()
+    assert queue_access(alpaka, "rosi", "next").test is True
+    assert queue_access(alpaka, "rosi", "next").associations is True
+    assert effective_target_max_jobs(restricted, "rosi") == 1
+    assert queue_environments_granted(
+        restricted, "rosi", "gpu-v100"
+    ) == frozenset({"development"})
+    assert "gpu-h100" not in restricted.access["rosi"].queues
+    assert target_access(alpaka, "rosi").queues["gpu-h100"].max_jobs == 1
+
+
+# -- QE02 -------------------------------------------------------------------
+
+
+def test_qe02_environment_default_selection_and_fail_closed_no_fallback():
+    # Exactly one environment may be the implicit default.
+    raw = _v2_raw()
+    q1 = raw["targets"]["site"]["queues"]["q1"]
+    q1.pop("default-environment")
+    q1["environments"] = {"dev": q1["environments"]["dev"]}
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["environments"] = ["dev"]
+    config = parse_config(raw)
+    queue = config.policy_snapshot.targets["site"].queues["q1"]
+    assert queue.default_environment is None
+    plan = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(principal="ci", target="site"),
+        mode="preview",
+    )
+    assert plan.environment == "dev"
+
+    # Multiple environments without default-environment fail deterministically.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"].pop("default-environment")
+    with pytest.raises(ConfigError, match="default-environment"):
+        parse_config(raw)
+
+    # Missing local default reference is rejected.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["default-environment"] = "ghost"
+    with pytest.raises(ConfigError, match="not a queue-local environment"):
+        parse_config(raw)
+
+    # A target recipe is not a runnable local environment default.
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {
+        "recipe-only": {"image": "docker://ubuntu:24.04", "build-location": "login"}
+    }
+    raw["targets"]["site"]["queues"]["q1"]["default-environment"] = "recipe-only"
+    with pytest.raises(ConfigError, match="not a queue-local environment"):
+        parse_config(raw)
+
+    # Default unauthorized for the caller fails closed (no fallback to another
+    # explicitly granted environment); an explicit authorized alternative works.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"][
+        "environments"
+    ] = ["bench"]
+    config = parse_config(raw)
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(principal="ci", target="site"),
+            mode="preview",
+        )
+    explicit = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci",
+            target="site",
+            queue="q1",
+            environment="bench",
+        ),
+        mode="preview",
+    )
+    assert explicit.environment == "bench"
+
+
+# -- QE05 -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "partition",
+        "account",
+        "qos",
+        "use-site-account",
+        "use-site-qos",
+        "max-nodes",
+        "max-gpus-per-node",
+        "max-cpus-per-node",
+        "max-mem-per-node",
+        "max-time",
+        "default-time",
+        "stages",
+        "provision-env",
+        "runtime",
+        "route",
+        "commands",
+        "host-home",
+        "private_key",
+        "client_key",
+        "default-environment",
+        "bindings",
+        "presets",
+        "default-preset",
+        "unknown-key",
+    ],
+)
+def test_qe05_privileged_queue_local_environment_keys_rejected(key):
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][key] = "value"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+
+def test_qe05_privileged_recipe_and_injected_values_rejected():
+    for key, value in (
+        ("host_key_sha256", PIN_A),
+        ("host-home", "/host/home"),
+        ("auto_connect", False),
+        ("idle_stop", 5),
+        ("node_info", []),
+        ("cpus", 2),
+        ("memory", "1G"),
+        ("nodes", 1),
+        ("gpus-per-node", 1),
+        ("walltime", "01:00:00"),
+        ("partition", "p"),
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["environments"] = {
+            "dev": {"image": "docker://ubuntu:24.04", key: value}
+        }
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    for key, value in (
+        ("image", "docker://ubuntu:24.04 --wrap=evil"),
+        ("image", "docker://ubuntu:24.04\n--wrap=evil"),
+        ("architecture", "x86_64;rm"),
+        ("container_user", "root"),
+        ("container_user", "Bad User"),
+        ("root_mode", "root"),
+        ("clean-image", "/scratch/../etc/passwd"),
+        ("image-digest", "sha256:short"),
+        ("gpus", ["nvidia", "unknown-vendor"]),
+        ("sandbox", "yes"),
+        ("build-location", "elsewhere"),
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][key] = value
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    # Injected scheduler options/stage controls fail closed.
+    for stage_options in (
+        {"ntasks-per-node": 1, "wrap": "evil"},
+        {"ntasks-per-node": 1, "test-only": True},
+        {"ntasks-per-node": 1, "parsable": True},
+        {"ntasks-per-node": 1, "bad option": 1},
+        {"ntasks-per-node": 1, "bad\nkey": 1},
+        {"ntasks-per-node": 1, "nodes": 1, "n": 1},
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"]["sbatch"] = stage_options
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    # Queue-local complete stages may not repeat partition/qos/time/account.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+        "sbatch": {"partition": "p", "ntasks-per-node": 1},
+        "sbatch-map": {
+            "nodes": "nodes",
+            "gpus-per-node": "gres",
+            "cpus-per-node": "cpus-per-task",
+            "memory-per-node": "mem",
+            "exclusive": "exclusive",
+        },
+        "srun": {"ntasks-per-node": 1},
+        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    }
+    with pytest.raises(ConfigError, match="queue-local stages"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+        "sbatch": {"ntasks-per-node": 1, "wrap": "evil"},
+        "sbatch-map": {
+            "nodes": "nodes",
+            "gpus-per-node": "gres",
+            "cpus-per-node": "cpus-per-task",
+            "memory-per-node": "mem",
+            "exclusive": "exclusive",
+        },
+        "srun": {"ntasks-per-node": 1},
+        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    }
+    with pytest.raises(ConfigError, match="not permitted"):
+        parse_config(raw)
+    # Queue provision-env is operator-only table data and rejects bad lines.
+    for provision in (
+        ["module load apptainer"],
+        {"login": ["module load apptainer"], "typo": []},
+        {"login": ["line\x00evil"]},
+        {"compute": ["line\rextra"]},
+        {"login": [""]},
+        {"login": "module load apptainer"},
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"]["provision-env"] = provision
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    # Apptainer-only local settings are rejected on a non-Apptainer runtime.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["runtime"] = "docker"
+    with pytest.raises(ConfigError, match="apptainer"):
+        parse_config(raw)
+
+
+def test_qe05_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path):
+    # v2 rejects legacy slurm placement with migration hints.
+    for slurm_key, value in (
+        ("queues", {"q": {}}),
+        ("discovery", {"partitions": ["p"], "fields": ["node-shapes"]}),
+        ("tests", {"p": {}}),
+        ("shared-create", True),
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"][slurm_key] = value
+        with pytest.raises(ConfigError, match=slurm_key):
+            parse_config(raw)
+    # v2 rejects presets/bindings on queues with a migration hint.
+    for key in ("bindings", "presets", "default-preset"):
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"][key] = {}
+        with pytest.raises(ConfigError, match="config v2 migration"):
+            parse_config(raw)
+    # v2 clients reject every legacy grant list with a migration hint.
+    for key, value in (
+        ("targets", ["site"]),
+        ("job_limits", {"site": 1}),
+        ("allowed_queues", {"site": ["q1"]}),
+        ("queue_limits", {"site": {"q1": 1}}),
+        ("slurm_discovery", {"site": ["p1"]}),
+        ("slurm_tests", {"site": ["p1"]}),
+        ("shared_create", {"site": True}),
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"][key] = value
+        with pytest.raises(ConfigError, match=key):
+            parse_config(raw)
+    # v2 rejects legacy unprofiled Slurm targets and requires explicit queues.
+    raw = _v2_raw()
+    raw["targets"]["site"].pop("queues")
+    with pytest.raises(ConfigError, match="legacy unprofiled Slurm"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"].pop("queues")
+    raw["targets"]["site"].pop("slurm")
+    raw["targets"]["site"]["node"] = {"cpus": 4, "gpus": 1, "memory": "8G"}
+    with pytest.raises(ConfigError, match="legacy unprofiled Slurm"):
+        parse_config(raw)
+    # Unsupported / non-integer versions never fall back to a legacy parser.
+    for version in (1, 3, "2", True, None):
+        raw = _v2_raw()
+        raw[CONFIG_VERSION_KEY] = version
+        with pytest.raises(ConfigError, match="config-version"):
+            parse_config(raw)
+    # Include files may never declare config-version (entry-only).
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "bad.toml").write_text("config-version = 2\n")
+    entry = tmp_path / "entry.toml"
+    entry.write_text('include = ["systems/bad.toml"]\n')
+    with pytest.raises(ConfigError, match="entry config file"):
+        load_config(entry)
+    # Mixed legacy/v2 include graphs are rejected atomically in both directions.
+    (systems / "legacy-slurm.toml").write_text(
+        '[targets.site.slurm.queues.q1]\npartition = "p"\n'
+    )
+    entry.write_text(
+        'config-version = 2\ninclude = ["systems/legacy-slurm.toml"]\n'
+        '[clients.ci]\ntoken = "ci"\n[clients.ci.access.site]\n'
+    )
+    with pytest.raises(ConfigError, match="queues"):
+        load_config(entry)
+    (systems / "v2-queues.toml").write_text(
+        '[targets.site.queues.q1]\npartition = "p"\n'
+    )
+    entry.write_text(
+        'include = ["systems/v2-queues.toml"]\n'
+        '[clients.ci]\ntoken = "ci"\ntargets = ["site"]\n'
+    )
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(entry)
+    # Mixed legacy grant on a v2 client in an include is rejected.
+    (systems / "legacy-client.toml").write_text(
+        '[clients.old]\ntoken = "old"\ntargets = ["site"]\n'
+    )
+    entry.write_text(
+        'config-version = 2\ninclude = ["systems/legacy-client.toml"]\n'
+    )
+    with pytest.raises(ConfigError, match="config v2 migration"):
+        load_config(entry)
+
+
+def test_qe05_atomic_reload_keeps_previous_snapshot_and_rejects_invalid(tmp_path: Path):
+    path = _example_copy(tmp_path)
+    config = load_config(path)
+    snapshot = config.policy_snapshot
+    assert snapshot is not None
+    original_revision = snapshot.revision
+    original_targets = dict(config.targets)
+    original_text = path.read_text()
+
+    # Invalid reload fails without mutating the active config or snapshot.
+    bad = original_text.replace(
+        "[clients.restricted.access.rosi]\nmax-jobs = 1\n",
+        "[clients.restricted.access.rosi]\nmax-jobz = 1\n",
+    )
+    assert bad != original_text
+    path.write_text(bad)
+    with pytest.raises(ConfigError):
+        load_config(path)
+    with pytest.raises(ConfigError):
+        reload_policy_atomic(path, expected_revision=original_revision)
+    assert snapshot.revision == original_revision
+    assert dict(config.targets) == original_targets
+
+    # Restore and confirm reload still matches the previous revision.
+    path.write_text(original_text)
+    reloaded = reload_policy_atomic(path, expected_revision=original_revision)
+    assert reloaded.revision == original_revision
+
+    # A valid grant change reloads with a new revision; stale guard rejects it.
+    changed = original_text.replace(
+        "[clients.restricted.access.rosi]\nmax-jobs = 1\n",
+        "[clients.restricted.access.rosi]\nmax-jobs = 0\n",
+    )
+    path.write_text(changed)
+    changed_config = load_config(path)
+    assert changed_config.policy_snapshot.revision != original_revision
+    with pytest.raises(StalePolicy):
+        reload_policy_atomic(path, expected_revision=original_revision)
+
+
+# -- QE15 -------------------------------------------------------------------
+
+
+LEGACY_DOCKER_CONFIG = """\
+[targets.host]
+user = "me"
+ssh_targets = ["host"]
+client_key = "{key}"
+host_key_check = "off"
+node_info = ["64 cores"]
+home_base = "/srv/homes/"
+
+[targets.host.container]
+runtime = "docker"
+storage-root = "/srv/computemcp"
+image = "ubuntu:24.04"
+gpus = ["nvidia"]
+
+[targets.host.bundle]
+source = "computemcp-container"
+
+[targets.host.environments.a]
+
+[targets.host.environments.b]
+image = "rocm"
+gpus = ["amd"]
+idle_stop = 60
+
+[clients.one]
+token = "one"
+targets = ["host.a"]
+job_limits = {{ "host.a" = 2 }}
+
+[clients.all]
+token = "all"
+targets = ["*"]
+"""
+
+
+def test_qe15_legacy_unprofiled_docker_shared_and_pin_behavior_unchanged(tmp_path: Path):
+    legacy_docker = tmp_path / "legacy-docker.toml"
+    legacy_docker.write_text(LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key"))
+    cfg = load_config(legacy_docker)
+    assert cfg.config_version == 1
+    assert cfg.policy_snapshot.config_version == 1
+    assert list(cfg.targets) == ["host", "host.a", "host.b"]
+    host, env_a, env_b = cfg.targets.values()
+    assert [t.login for t in (host, env_a, env_b)] == ["host"] * 3
+    assert [t.environment_of for t in (host, env_a, env_b)] == [
+        None,
+        "host",
+        "host",
+    ]
+    assert (host.container.image, host.container.gpus) == (
+        "ubuntu:24.04",
+        ("nvidia",),
+    )
+    assert (env_b.container.image, env_b.container.gpus) == ("rocm", ("amd",))
+    assert (env_a.idle_stop, env_b.idle_stop) == (0, 60)
+    assert env_a.home_base == "/srv/homes/host.a"
+    assert env_b.home_base == "/srv/homes/host.b"
+    assert cfg.clients["one"].may_access("host.a")
+    assert not cfg.clients["one"].may_access("host")
+    assert cfg.clients["one"].job_limit("host.a") == 2
+    assert cfg.policy_snapshot.capabilities("one", "host.a").queue_environments is False
+
+    # Unprofiled legacy Slurm and legacy managed shared grants stay parseable.
+    legacy_policy = tmp_path / "legacy-policy.toml"
+    legacy_policy.write_text(
+        textwrap.dedent(
+            """\
+            [resource_pools.pool]
+            max-active-jobs = 4
+            max-total-nodes = 4
+            max-total-gpus = 8
+            max-total-cpus = 64
+            max-total-memory = "256000M"
+            max-submissions-per-minute = 10
+            max-inspections-per-minute = 30
+            max-tests-per-minute = 4
+
+            [targets.rosi]
+            transport = "direct"
+            user = "agent"
+            cluster_id = "cluster-a"
+
+            [targets.rosi.node]
+            cpus = 8
+            gpus = 2
+            memory = "16000M"
+
+            [targets.rosi.allocation]
+            single-node = "gpu-proportional"
+            multi-node = "full"
+            max-nodes = 1
+
+            [targets.rosi.slurm]
+            resource-pool = "pool"
+            default-queue = "short"
+            shared-queue = "short"
+
+            [targets.rosi.slurm.sbatch]
+            ntasks-per-node = 1
+
+            [targets.rosi.slurm.sbatch-map]
+            nodes = "nodes"
+            gpus-per-node = "gres"
+            cpus-per-node = "cpus-per-task"
+            memory-per-node = "mem"
+
+            [targets.rosi.slurm.srun]
+            ntasks-per-node = 1
+
+            [targets.rosi.slurm.srun-map]
+            nodes = "nodes"
+            cpus-per-node = "cpus-per-task"
+
+            [targets.rosi.slurm.queues.short]
+            partition = "gpu-debug"
+            account = "proj"
+            qos = "debug"
+            max-nodes = 1
+            max-gpus-per-node = 2
+            max-cpus-per-node = 8
+            max-mem-per-node = "16000M"
+            max-time = "01:00:00"
+            default-time = "00:30:00"
+
+            [clients.alpaka]
+            token = "secret-a"
+            targets = ["rosi"]
+            job_limits = { rosi = 2 }
+            allowed_queues = { rosi = ["short"] }
+            queue_limits = { rosi = { short = 1 } }
+            shared_create = { rosi = true }
+            """
+        )
+    )
+    legacy_cfg = load_config(legacy_policy)
+    assert legacy_cfg.config_version == 1
+    assert legacy_cfg.policy_snapshot.config_version == 1
+    client = legacy_cfg.policy_snapshot.clients["alpaka"]
+    assert client.allowed_queues["rosi"] == frozenset({"short"})
+    assert client.queue_limits["rosi"]["short"] == 1
+    assert client.shared_create["rosi"] is True
+    assert legacy_cfg.clients["alpaka"].job_limit("rosi") == 2
+
+    # v2 non-Slurm Docker targets keep legacy environment expansion and require
+    # an exact access entry for the dotted environment (no sibling grant).
+    raw = {
+        CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "user": "me",
+                "client_key": str(tmp_path / "key"),
+                "host_key_check": "off",
+                "container": {
+                    "runtime": "docker",
+                    "storage-root": "/srv/computemcp",
+                    "image": "ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                },
+                "bundle": {"source": "computemcp-container"},
+                "environments": {
+                    "a": {},
+                    "b": {"image": "rocm", "gpus": ["amd"], "idle_stop": 60},
+                },
+            }
+        },
+        "clients": {
+            "one": {
+                "token": "one",
+                "access": {"host.a": {"max-jobs": 2}},
+            }
+        },
+    }
+    v2_cfg = parse_config(raw)
+    assert v2_cfg.config_version == 2
+    assert set(v2_cfg.targets) == {"host", "host.a", "host.b"}
+    assert v2_cfg.targets["host.a"].environment_of == "host"
+    assert v2_cfg.targets["host.b"].idle_stop == 60
+    one = v2_cfg.clients["one"]
+    assert one.targets == ("host.a",)
+    assert one.may_access("host.a")
+    assert not one.may_access("host")
+    assert not one.may_access("host.b")
+    assert effective_target_max_jobs(one.slurm_policy, "host.a") == 2
+
+    # Legacy environment host-key write-back still targets its own table.
+    from compute_mcp.config import pin_host_key
+
+    pin_text = LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key").replace(
+        'host_key_check = "off"', 'host_key_check = "accept-new"'
+    )
+    pin_path = tmp_path / "legacy-pin.toml"
+    pin_path.write_text(pin_text)
+    pin_cfg = load_config(pin_path)
+    pinned = pin_host_key(pin_cfg, pin_cfg.targets["host.a"], PIN_A)
+    assert pinned.targets["host.a"].host_key_sha256 == PIN_A
+    assert load_config(pin_path).targets["host.a"].host_key_sha256 == PIN_A
+
+
+# -- QE22 -------------------------------------------------------------------
+
+
+def test_qe22_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp_path: Path):
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    raw = _v2_raw()
+    # Split a target/pool/client fixture across include files.
+    import tomlkit
+
+    base = {
+        "resource_pools": raw["resource_pools"],
+        "targets": {
+            "site": {
+                key: value
+                for key, value in raw["targets"]["site"].items()
+                if key != "queues"
+            }
+        },
+    }
+    queues = {"targets": {"site": {"queues": raw["targets"]["site"]["queues"]}}}
+    clients = {
+        "clients": {
+            "ci": {
+                "label": "CI",
+                "access": raw["clients"]["ci"]["access"],
+            }
+        }
+    }
+    (systems / "base.toml").write_text(tomlkit.dumps(base))
+    (systems / "queues.toml").write_text(tomlkit.dumps(queues))
+    (systems / "clients.toml").write_text(tomlkit.dumps(clients))
+    tokens = _write_tokens(tmp_path, names=("ci",))
+    entry = tmp_path / "gateway.toml"
+    entry.write_text(
+        'config-version = 2\n'
+        'include = ["systems/base.toml", "systems/queues.toml", '
+        '"systems/clients.toml"]\n'
+    )
+    loaded = load_config(entry, token_file=str(tokens))
+    assert loaded.config_version == 2
+    assert loaded.include_paths == tuple(
+        str(systems / n) for n in ("base.toml", "queues.toml", "clients.toml")
+    )
+    ci = loaded.clients["ci"]
+    assert ci.targets == ("site",)
+    assert ci.allow_all is False
+    assert ci.job_limits == {}
+    assert ci.token_sha256.startswith("sha256:")
+    assert ci.slurm_policy.allowed_queues == {}
+    assert ci.slurm_policy.queue_limits == {}
+    assert ci.slurm_policy.shared_create == {}
+    assert effective_target_max_jobs(ci.slurm_policy, "site") == 2
+    # No secret or token hash leaks through the snapshot revision/capabilities.
+    dumped = json.dumps(
+        loaded.policy_snapshot.capabilities("ci", "site").to_dict(),
+        sort_keys=True,
+    )
+    assert "token-ci" not in dumped
+    assert ci.token_sha256 not in dumped
+    assert ci.token_sha256 not in loaded.policy_snapshot.revision
+    # Duplicate leaf across v2 includes is rejected atomically.
+    (systems / "duplicate.toml").write_text(
+        tomlkit.dumps(
+            {"targets": {"site": {"queues": {"q1": {"partition": "p1"}}}}}
+        )
+    )
+    dup_entry = entry.with_name("dup.toml")
+    dup_entry.write_text(
+        'config-version = 2\ninclude = ["systems/base.toml", '
+        '"systems/queues.toml", "systems/duplicate.toml", '
+        '"systems/clients.toml"]\n'
+    )
+    with pytest.raises(ConfigError, match="duplicate configuration value"):
+        load_config(dup_entry, token_file=str(tokens))
+
+    # Wildcards and dotted canonical selectors in access trees are rejected.
+    for mutate in (
+        lambda r: r["clients"]["ci"]["access"].__setitem__("*", {}),
+        lambda r: r["clients"]["ci"]["access"]["site"]["queues"].__setitem__(
+            "*", {}
+        ),
+        lambda r: r["clients"]["ci"]["access"]["site"]["queues"]["q1"].__setitem__(
+            "environments", ["*"]
+        ),
+        lambda r: r["clients"]["ci"]["access"]["site"].__setitem__(
+            "environment-limits", {"*": 1}
+        ),
+        lambda r: r["clients"]["ci"]["access"].__setitem__("site.dev", {}),
+    ):
+        candidate = _v2_raw()
+        mutate(candidate)
+        with pytest.raises(ConfigError):
+            parse_config(candidate)
+
+    # Duplicate physical partition aliases load separately but require a
+    # logical alias and never union client grants across aliases.
+    raw = _v2_raw()
+    q1 = raw["targets"]["site"]["queues"]["q1"]
+    q1_alt = copy.deepcopy(q1)
+    q1_alt["environments"]["dev"]["host_key_sha256"] = PIN_C
+    q1_alt["default-environment"] = "dev"
+    raw["targets"]["site"]["queues"]["q1-alt"] = q1_alt
+    # Both aliases map to physical partition p1; client grants only q1.
+    config = parse_config(raw)
+    policy = config.policy_snapshot.targets["site"]
+    assert policy.queues["q1"].partition == policy.queues["q1-alt"].partition == "p1"
+    with pytest.raises(PlanInvalid):
+        resolve_partition_selector(policy, "p1")
+    assert resolve_partition_selector(policy, "q1") == "q1"
+    client_policy = config.policy_snapshot.clients["ci"]
+    assert queue_environments_granted(client_policy, "site", "q1") == frozenset(
+        {"dev", "bench"}
+    )
+    assert queue_access(client_policy, "site", "q1-alt") is None
+
+    # Mixed pre-v2 ACL keys in a v2 client (access + legacy list) are rejected
+    # atomically rather than merged.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["allowed_queues"] = {"site": ["q1"]}
+    with pytest.raises(ConfigError, match="allowed_queues"):
+        parse_config(raw)
+
+    # Credentials round-trip: duplicate tokens and invalid references reject.
+    raw = _v2_raw()
+    raw["clients"]["other"] = {
+        "token": "ci-token",
+        "access": {"site": {"max-jobs": 1}},
+    }
+    with pytest.raises(ConfigError, match="share the same token"):
+        parse_config(raw)
+
+
+# -- QE23 -------------------------------------------------------------------
+
+
+def test_qe23_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_path: Path):
+    tokens = _write_tokens(tmp_path)
+    example_path = _example_path(tmp_path)
+    config = load_config(example_path, token_file=str(tokens))
+    snapshot = config.policy_snapshot
+    assert config.config_version == 2
+    assert snapshot.config_version == 2
+    assert set(config.targets) == {"rosi"}
+    assert set(config.targets["rosi"].environment_recipes) == {"development"}
+    policy = snapshot.targets["rosi"]
+    assert set(policy.queues) == {"gpu-v100", "gpu-h100", "cpu-new", "next"}
+    assert isinstance(policy.queues["gpu-v100"], QueueProfile)
+    assert isinstance(policy.queues["cpu-new"], StubQueue)
+    assert set(policy.queues["gpu-v100"].environments) == {
+        "development",
+        "benchmark",
+    }
+    assert set(policy.queues["gpu-h100"].environments) == {"development"}
+    assert policy.queues["gpu-v100"].default_environment == "development"
+    assert policy.queues["gpu-v100"].provision_env.login == (
+        "module load apptainer",
+    )
+    assert policy.queues["gpu-v100"].provision_env.compute == (
+        "module load apptainer",
+        "module load openmpi/4.1",
+    )
+    assert policy.inspect is not None
+    assert policy.inspect.fields == frozenset(
+        {
+            "partition-limits",
+            "node-shapes",
+            "gpu-types",
+            "own-associations",
+        }
+    )
+    # Round-trip every example grant and limit.
+    alpaka = snapshot.clients["alpaka"]
+    restricted = snapshot.clients["restricted"]
+    assert target_access(alpaka, "rosi").max_jobs == 2
+    assert queue_access(alpaka, "rosi", "gpu-v100").max_jobs == 2
+    assert queue_environments_granted(alpaka, "rosi", "gpu-v100") == frozenset(
+        {"development", "benchmark"}
+    )
+    assert queue_access(alpaka, "rosi", "gpu-h100").max_jobs == 1
+    assert queue_environments_granted(alpaka, "rosi", "gpu-h100") == frozenset(
+        {"development"}
+    )
+    assert queue_access(alpaka, "rosi", "cpu-new") is not None
+    assert queue_access(alpaka, "rosi", "cpu-new").environments == frozenset()
+    assert queue_access(alpaka, "rosi", "next").test is True
+    assert queue_access(alpaka, "rosi", "next").associations is True
+    assert effective_target_max_jobs(restricted, "rosi") == 1
+    assert effective_queue_max_jobs(restricted, "rosi", "gpu-v100") == 1
+    assert queue_environments_granted(
+        restricted, "rosi", "gpu-v100"
+    ) == frozenset({"development"})
+    assert environment_limit(alpaka, "rosi", "development") is None
+    # Capabilities advertise queue-local environments additively.
+    caps = snapshot.capabilities("alpaka", "rosi", environment_support=True)
+    assert caps.queue_environments is True
+    assert caps.capability_version == 2
+    assert caps.config_versions == (1, 2)
+    assert set(caps.to_dict()["queue_profiles"]) == {
+        "gpu-v100",
+        "gpu-h100",
+        "cpu-new",
+        "next",
+    }
+
+    # Approval/write path: append_client v2 renders the access tree, reloads,
+    # and rolls back invalid or legacy mixed requests.
+    copy_path = _example_copy(tmp_path)
+    before = copy_path.read_text()
+    append_client(
+        copy_path,
+        "newci",
+        (),
+        label="New CI",
+        access={
+            "rosi": {
+                "max-jobs": 2,
+                "environment-limits": {"development": 1},
+                "queues": {
+                    "gpu-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                        "test": False,
+                        "associations": False,
+                        "shared-use": False,
+                    },
+                    "cpu-new": {},
+                },
+            }
+        },
+        resource_limits={"rosi-site": {"max-active-jobs": 1}},
+        config_version=2,
+    )
+    updated = load_config(copy_path)
+    newci = updated.clients["newci"]
+    assert newci.label == "New CI"
+    assert newci.targets == ("rosi",)
+    assert target_access(updated.policy_snapshot.clients["newci"], "rosi").max_jobs == 2
+    assert environment_limit(
+        updated.policy_snapshot.clients["newci"], "rosi", "development"
+    ) == 1
+    assert queue_environments_granted(
+        updated.policy_snapshot.clients["newci"], "rosi", "gpu-v100"
+    ) == frozenset({"development"})
+    assert queue_access(
+        updated.policy_snapshot.clients["newci"], "rosi", "cpu-new"
+    ) is not None
+    assert newci.slurm_policy.resource_limits["rosi-site"]["max-active-jobs"] == 1
+    # Modified file kept all existing grants unchanged.
+    assert queue_environments_granted(
+        updated.policy_snapshot.clients["restricted"], "rosi", "gpu-v100"
+    ) == frozenset({"development"})
+    after_valid = copy_path.read_text()
+    # Invalid v2 append (unknown queue) rolls back the file atomically.
+    with pytest.raises(ConfigError):
+        append_client(
+            copy_path,
+            "bad",
+            (),
+            access={"rosi": {"queues": {"missing": {}}}},
+        )
+    assert copy_path.read_text() == after_valid
+    # Legacy / mixed approval shapes are rejected in v2 and leave file intact.
+    for kwargs in (
+        {"targets": ("rosi",), "access": {"rosi": {}}},
+        {"targets": (), "access": {"rosi": {}}, "allowed_queues": {"rosi": []}},
+        {"targets": (), "access": {"rosi": {}}, "job_limits": {"rosi": 1}},
+        {"targets": (), "access": None},
+    ):
+        with pytest.raises(ConfigError):
+            append_client(copy_path, "mixed", **kwargs)
+        assert copy_path.read_text() == after_valid
+
+    # Misspelled stub/access keys are rejected instead of silently becoming a
+    # different stub/full entry; mixed old/new ACLs reject atomically.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["stub-typo"] = {"partitoin": "p2"}
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q-stub"]["partitoin"] = "p2"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-stub"] = {
+        "assosiations": True
+    }
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["environment"] = [
+        "dev"
+    ]
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-stub"] = {
+        "environments": ["dev"]
+    }
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["max-jobs"] = "2"
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    # A valid copy of the fixture still loads after every rejected attempt.
+    assert parse_config(_v2_raw()).policy_snapshot.config_version == 2
+    # Legacy parser still loads the old policy example unchanged.
+    legacy_example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    legacy = load_config(legacy_example)
+    assert legacy.config_version == 1
+    assert legacy.policy_snapshot.config_version == 1
+    assert legacy.clients and legacy.targets
+
+
+# -- C1F config/API additions -----------------------------------------------
+
+
+def test_v2_recipe_precedence_no_synthetic_targets_and_target_pin_not_inherited():
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {
+        "dev": {
+            "image": "docker://example.invalid/recipe:1",
+            "gpus": ["nvidia"],
+            "sandbox": True,
+            "build-location": "login",
+            "architecture": "x86_64",
+            "container_user": "recipeuser",
+            "root_mode": "fakeroot",
+        }
+    }
+    raw["targets"]["site"]["host_key_sha256"] = PIN_D
+    # Local environment has no pin or root_mode; the target pin must never be
+    # inherited and root_mode comes from the same-named recipe.
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].pop(
+        "host_key_sha256"
+    )
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].pop("root_mode")
+    config = parse_config(raw)
+    assert set(config.targets) == {"site"}
+    assert isinstance(config.targets["site"].environment_recipes["dev"], EnvironmentRecipe)
+    queue = config.policy_snapshot.targets["site"].queues["q1"]
+    env = queue.environments["dev"]
+    assert env.image == "docker://example.invalid/recipe:1"
+    assert env.defaults_origin["image"] == "recipe"
+    assert env.container_user == "recipeuser"
+    assert env.defaults_origin["container_user"] == "recipe"
+    assert env.root_mode == "fakeroot"
+    assert env.defaults_origin["root_mode"] == "recipe"
+    assert env.sandbox is True
+    assert env.host_key_sha256 is None
+    # Local values override the same-named recipe.
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].update(
+        {"image": "docker://example.invalid/local:1", "container_user": "localuser", "gpus": []}
+    )
+    config = parse_config(raw)
+    env = config.policy_snapshot.targets["site"].queues["q1"].environments["dev"]
+    assert env.image == "docker://example.invalid/local:1"
+    assert env.defaults_origin["image"] == "local"
+    assert env.container_user == "localuser"
+    assert env.defaults_origin["container_user"] == "local"
+    assert env.gpus == ()
+    assert env.defaults_origin["gpus"] == "local"
+    # A target recipe alone never makes a queue runnable.
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {
+        "dev": {"image": "docker://ubuntu:24.04"}
+    }
+    raw["targets"]["site"]["queues"]["q1"].pop("environments")
+    raw["targets"]["site"]["queues"]["q1"].pop("default-environment")
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"].pop("environments")
+    with pytest.raises(ConfigError, match="queue-local environment"):
+        parse_config(raw)
+    # Direct recipe validation rejects invalid fields/values.
+    for kwargs in (
+        {"image": "bad image"},
+        {"gpus": ["unknown"]},
+        {"sandbox": "yes"},
+        {"build_location": "somewhere"},
+        {"architecture": "x86;rm"},
+        {"container_user": "root"},
+        {"root_mode": "root"},
+        {"clean_image": "/scratch/../x"},
+        {"image_digest": "sha256:short"},
+    ):
+        with pytest.raises(ConfigError):
+            EnvironmentRecipe(**kwargs)
+
+
+def test_v2_allocation_defaults_validation_clean_artifacts_and_gpu_clearing():
+    # A1F layer validation rejects inconsistent multi-node partial defaults.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].update(
+        {"nodes": 2, "gpus-per-node": 1}
+    )
+    with pytest.raises(ConfigError, match="multi-node"):
+        parse_config(raw)
+    # Queue allocation defaults participate in precedence.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["allocation"] = {
+        "default-gpus": 2,
+        "default-cpus": 8,
+        "single-node": "gpu-proportional",
+        "multi-node": "full",
+        "max-nodes": 2,
+    }
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].pop(
+        "gpus-per-node"
+    )
+    config = parse_config(raw)
+    plan = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(principal="ci", target="site", queue="q1", environment="dev"),
+        mode="preview",
+    )
+    assert plan.resources.gpus == 2
+    assert plan.resources.cpus == 8
+    assert plan.defaults_origin["gpus-per-node"] == "queue"
+    assert plan.defaults_origin["cpus-per-node"] == "queue"
+    # Clean root mode uses inherited container image/build-location provenance,
+    # and rejects explicit local image/build-location conflicts or missing data.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"] = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+        "root_mode": "clean",
+        "clean-image": CLEAN_IMAGE,
+        "image-digest": IMAGE_DIGEST,
+        "host_key_sha256": PIN_B,
+        "gpus-per-node": 4,
+        "walltime": "04:00:00",
+    }
+    config = parse_config(raw)
+    bench = config.policy_snapshot.targets["site"].queues["q1"].environments["bench"]
+    assert bench.root_mode == "clean"
+    assert bench.defaults_origin["image"] == "container"
+    assert bench.defaults_origin["build_location"] == "container"
+    assert bench.clean_image == CLEAN_IMAGE and bench.image_digest == IMAGE_DIGEST
+    for mutate in (
+        lambda env: env.__setitem__("image", "docker://ubuntu:24.04"),
+        lambda env: env.__setitem__("build-location", "compute"),
+        lambda env: env.pop("image-digest"),
+        lambda env: env.pop("clean-image"),
+        lambda env: env.__setitem__("root_mode", "fakeroot"),
+    ):
+        raw = _v2_raw()
+        env = raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"]
+        env.clear()
+        env.update(
+            {
+                "architecture": "x86_64",
+                "container_user": "runner",
+                "root_mode": "clean",
+                "clean-image": CLEAN_IMAGE,
+                "image-digest": IMAGE_DIGEST,
+                "host_key_sha256": PIN_B,
+                "gpus-per-node": 4,
+                "walltime": "04:00:00",
+            }
+        )
+        mutate(env)
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    # Explicit gpus = [] clears inherited vendor integration on a CPU queue.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["cpu"] = {
+        "partition": "cpu",
+        "account": "acct",
+        "qos": "normal",
+        "default-environment": "cpu",
+        "default-time": "00:10:00",
+        "max-time": "01:00:00",
+        "max-nodes": 1,
+        "max-gpus-per-node": 0,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "node": {"cpus": 16, "gpus": 0, "memory": "64000M"},
+        "allocation": {
+            "single-node": "cpu-proportional",
+            "multi-node": "full",
+            "max-nodes": 1,
+        },
+        "environments": {
+            "cpu": {
+                "architecture": "x86_64",
+                "host_key_sha256": PIN_A,
+                "gpus": [],
+                "cpus-per-node": 4,
+                "walltime": "00:10:00",
+            }
+        },
+    }
+    raw["clients"]["ci"]["access"]["site"]["queues"]["cpu"] = {
+        "environments": ["cpu"],
+        "max-jobs": 1,
+    }
+    config = parse_config(raw)
+    cpu_env = config.policy_snapshot.targets["site"].queues["cpu"].environments["cpu"]
+    assert cpu_env.gpus == ()
+    assert cpu_env.defaults_origin["gpus"] == "local"
+    plan = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(principal="ci", target="site", queue="cpu", environment="cpu"),
+        mode="preview",
+    )
+    assert plan.resources.gpus == 0
+    assert not any(
+        "gres" in arg or "gpu" in arg for arg in plan.rendered.sbatch_argv
+    )
+
+
+def test_v2_client_access_limits_inheritance_stubs_and_environment_limits():
+    # Omitted target cap defaults to 1; omitted queue cap inherits it.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"] = {"queues": {"q1": {"environments": ["dev"]}}}
+    config = parse_config(raw)
+    policy = config.policy_snapshot.clients["ci"]
+    assert target_access(policy, "site").max_jobs == 1
+    assert queue_access(policy, "site", "q1").max_jobs is None
+    assert effective_target_max_jobs(policy, "site") == 1
+    assert effective_queue_max_jobs(policy, "site", "q1") == 1
+    # Queue cap above parent is clamped, never raising the parent.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"] = {
+        "max-jobs": 2,
+        "queues": {"q1": {"environments": ["dev"], "max-jobs": 5}},
+    }
+    config = parse_config(raw)
+    policy = config.policy_snapshot.clients["ci"]
+    assert queue_access(policy, "site", "q1").max_jobs == 5
+    assert effective_queue_max_jobs(policy, "site", "q1") == 2
+    # Zero disables starts at target or queue scope, including empty entries.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"] = {
+        "max-jobs": 0,
+        "queues": {"q1": {"environments": ["dev"]}},
+    }
+    config = parse_config(raw)
+    assert effective_queue_max_jobs(config.policy_snapshot.clients["ci"], "site", "q1") == 0
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"] = {
+        "max-jobs": 2,
+        "queues": {"q1": {"environments": ["dev"], "max-jobs": 0}},
+    }
+    config = parse_config(raw)
+    assert effective_queue_max_jobs(config.policy_snapshot.clients["ci"], "site", "q1") == 0
+    # Positive limits on stubs or missing/empty environments are rejected.
+    for qentry in (
+        {"max-jobs": 1},
+        {"environments": [], "max-jobs": 1},
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"]["access"]["site"]["queues"]["q1"] = qentry
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-stub"] = {"max-jobs": 1}
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    # Zero on an empty entry/stub is valid (visible but no new starts).
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"] = {"max-jobs": 0}
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-stub"] = {"max-jobs": 0}
+    config = parse_config(raw)
+    assert effective_queue_max_jobs(config.policy_snapshot.clients["ci"], "site", "q1") == 0
+    # Stubs cannot grant environments; unknown/duplicate/wildcard names reject.
+    for qentry in (
+        {"environments": ["ghost"]},
+        {"environments": ["dev", "dev"]},
+        {"environments": ["*"]},
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"]["access"]["site"]["queues"]["q1"] = qentry
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-stub"] = {"environments": ["dev"]}
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    # test=true requires a queue test policy; associations requires inspect field.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["test"] = True
+    with pytest.raises(ConfigError, match="test policy"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-next"]["test"] = True
+    assert parse_config(raw).policy_snapshot.config_version == 2
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["fields"] = ["partition-limits"]
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-next"]["associations"] = True
+    with pytest.raises(ConfigError, match="own-associations"):
+        parse_config(raw)
+    # shared-use requires a runnable queue and a named environment grant.
+    for queue_name, qentry in (
+        ("q-stub", {"shared-use": True}),
+        ("q1", {"shared-use": True}),
+        ("q1", {"environments": ["dev"], "shared-use": True}),
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"]["access"]["site"]["queues"][queue_name] = qentry
+        if queue_name == "q1" and qentry == {"environments": ["dev"], "shared-use": True}:
+            config = parse_config(raw)
+            assert queue_access(config.policy_snapshot.clients["ci"], "site", "q1").shared_use is True
+        else:
+            with pytest.raises(ConfigError):
+                parse_config(raw)
+    # Environment limits grant no access, require known names, and are bounded.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"] = {
+        "environment-limits": {"dev": 1},
+    }
+    config = parse_config(raw)
+    policy = config.policy_snapshot.clients["ci"]
+    assert environment_limit(policy, "site", "dev") == 1
+    assert queue_access(policy, "site", "q1") is None
+    assert effective_queue_max_jobs(policy, "site", "q1") == 0
+    for limits in (
+        {"ghost": 1},
+        {"dev": -1},
+        {"dev": True},
+        {"dev": "1"},
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"]["access"]["site"] = {"environment-limits": limits}
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    for field, value in (
+        ("max-jobs", -1),
+        ("max-jobs", True),
+        ("max-jobs", "1"),
+        ("shared-create", "yes"),
+    ):
+        raw = _v2_raw()
+        raw["clients"]["ci"]["access"]["site"][field] = value
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    # Resource limits (pool budgets) remain on the client root and validate.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["resource_limits"] = {
+        "pool": {"max-active-jobs": 2, "max-total-gpus": 8}
+    }
+    config = parse_config(raw)
+    ci = config.clients["ci"]
+    assert ci.slurm_policy.resource_limits["pool"]["max-active-jobs"] == 2
+    assert ci.slurm_policy.allowed_queues == {}
+    assert ci.slurm_policy.access["site"].max_jobs == 2
+
+
+def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_path: Path):
+    # v1 append output and validation stay byte-compatible; access is rejected.
+    v1_path = tmp_path / "v1.toml"
+    v1_path.write_text(
+        textwrap.dedent(
+            """\
+            [targets.t]
+            transport = "direct"
+            user = "agent"
+
+            [clients.base]
+            token = "base"
+            targets = ["t"]
+            """
+        )
+    )
+    _write_tokens(tmp_path, names=("new",))
+    append_client(v1_path, "new", ("t",), "New")
+    loaded = load_config(v1_path)
+    assert loaded.config_version == 1
+    assert loaded.clients["new"].targets == ("t",)
+    v1_after = v1_path.read_text()
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        append_client(v1_path, "bad", ("t",), access={"t": {}})
+    assert v1_path.read_text() == v1_after
+    with pytest.raises(ConfigError, match="does not match"):
+        append_client(v1_path, "bad", ("t",), config_version=2)
+
+    # v2 empty access renders an explicit empty access table and round-trips.
+    v2_path = _example_copy(tmp_path)
+    append_token_hash(tmp_path / "tokens.toml", "empty", "token-empty")
+    append_client(v2_path, "empty", (), label="Empty", access={}, config_version=2)
+    updated = load_config(v2_path)
+    empty = updated.clients["empty"]
+    assert empty.targets == ()
+    assert empty.allow_all is False
+    assert dict(empty.slurm_policy.access) == {}
+    with pytest.raises(ConfigError, match="does not match"):
+        append_client(v2_path, "bad", (), access={}, config_version=1)
+    with pytest.raises(ConfigError, match="requires"):
+        append_client(v2_path, "bad", ())
+
+
+def test_v2_pin_queue_environment_host_key_writeback_and_rejections(tmp_path: Path):
+    text = COMPLETE_V2_EXAMPLE
+    text = text.replace('token_file = "/etc/computemcp/tokens.toml"\n', "")
+    text = text.replace(
+        'host_key_check = "on"', 'host_key_check = "accept-new"'
+    )
+    text = text.replace(
+        'host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"\n',
+        "",
+    )
+    path = tmp_path / "gateway.toml"
+    path.write_text(text)
+    _write_tokens(tmp_path)
+    config = load_config(path)
+    old_revision = config.policy_snapshot.revision
+    before = path.read_text()
+    pinned = pin_queue_environment_host_key(
+        config, "rosi", "gpu-h100", "development", PIN_C
+    )
+    assert pinned.config_version == 2
+    env = pinned.policy_snapshot.targets["rosi"].queues["gpu-h100"].environments[
+        "development"
+    ]
+    assert env.host_key_sha256 == PIN_C
+    assert pinned.policy_snapshot.revision != old_revision
+    assert pinned.targets["rosi"].needs_host_key is True
+    recipe = pinned.targets["rosi"].environment_recipes["development"]
+    assert not hasattr(recipe, "host_key_sha256") or recipe.host_key_sha256 is None
+    updated_text = path.read_text()
+    assert updated_text.count("host_key_sha256") == before.count("host_key_sha256") + 1
+    assert "Reusable recipe, not an independent authorization" in updated_text
+    # The file reloads to the same pinned configuration.
+    reloaded = load_config(path)
+    assert (
+        reloaded.policy_snapshot.targets["rosi"]
+        .queues["gpu-h100"]
+        .environments["development"]
+        .host_key_sha256
+        == PIN_C
+    )
+    assert reloaded.policy_snapshot.revision == pinned.policy_snapshot.revision
+    # Existing pin, non-local/recipe environment, stub and non-v2 reject.
+    with pytest.raises(ConfigError, match="already has a host key pin"):
+        pin_queue_environment_host_key(
+            pinned, "rosi", "gpu-h100", "development", PIN_A
+        )
+    with pytest.raises(ConfigError):
+        pin_queue_environment_host_key(
+            pinned, "rosi", "gpu-h100", "benchmark", PIN_A
+        )
+    with pytest.raises(ConfigError):
+        pin_queue_environment_host_key(pinned, "rosi", "next", "dev", PIN_A)
+    with pytest.raises(ConfigError, match="accept-new"):
+        pin_queue_environment_host_key(
+            _load_example(tmp_path), "rosi", "gpu-v100", "development", PIN_A
+        )
+    # Split declaration across files cannot safely receive one pin.
+    env_block = (
+        '[targets.rosi.queues.gpu-h100.environments.development]\n'
+        'architecture = "x86_64"\n'
+        'build-location = "compute"\n'
+        'gpus-per-node = 2\n'
+        'walltime = "01:00:00"'
+    )
+    replacement = (
+        '[targets.rosi.queues.gpu-h100.environments.development]\n'
+        'architecture = "x86_64"\n'
+        'gpus-per-node = 2\n'
+        'walltime = "01:00:00"'
+    )
+    assert env_block in text
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    split_text = text.replace(env_block, replacement).replace(
+        "config-version = 2\n",
+        'config-version = 2\ninclude = ["extra.toml"]\n',
+        1,
+    )
+    (split_dir / "extra.toml").write_text(
+        '[targets.rosi.queues.gpu-h100.environments.development]\n'
+        'build-location = "compute"\n'
+    )
+    split_path = split_dir / "gateway.toml"
+    split_path.write_text(split_text)
+    _write_tokens(split_dir)
+    split_cfg = load_config(split_path)
+    with pytest.raises(ConfigError, match="exactly one file"):
+        pin_queue_environment_host_key(
+            split_cfg, "rosi", "gpu-h100", "development", PIN_C
+        )
+    # Versionless legacy configurations are rejected by the v2 pin writer.
+    legacy_path = tmp_path / "legacy.toml"
+    legacy_path.write_text(
+        '[targets.t]\ntransport = "direct"\nuser = "agent"\n'
+        '[clients.c]\ntoken = "c"\ntargets = ["t"]\n'
+    )
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        pin_queue_environment_host_key(
+            load_config(legacy_path), "t", "q", "e", PIN_A
+        )
+
+
+def test_container_login_user_environment_precedence_and_validation(monkeypatch):
+    from compute_mcp.slurm_policy import resolve_queue_environment
+
+    target = parse_config(_v2_raw()).targets["site"]
+    env = resolve_queue_environment(
+        "dev",
+        container=target.container,
+        local={"container_user": "localuser", "gpus-per-node": 1},
+    )
+    recipe = EnvironmentRecipe(container_user="recipeuser")
+    assert container_login_user(target, env) == "localuser"
+    assert container_login_user(target, recipe) == "recipeuser"
+    assert container_login_user(target, None) == "ubuntu"
+    monkeypatch.setenv("COMPUTEMCP_SSH_USER", "siteagent")
+    no_user_target = copy.copy(target)
+    object.__setattr__(no_user_target, "container_user", None)
+    assert container_login_user(no_user_target, None) == "siteagent"
+    assert container_login_user(no_user_target, recipe) == "recipeuser"
+    monkeypatch.setenv("COMPUTEMCP_SSH_USER", "root")
+    with pytest.raises(ConfigError):
+        container_login_user(no_user_target, None)
+    with pytest.raises(ConfigError):
+        EnvironmentRecipe(container_user="root")
+
+
+def test_parse_config_v2_direct_dispatch_and_absent_version_guard():
+    raw = _v2_raw()
+    config = parse_config_v2(raw)
+    assert config.config_version == CONFIG_VERSION_V2 == 2
+    assert config.policy_snapshot.config_version == 2
+    raw_without_version = _v2_raw()
+    raw_without_version.pop(CONFIG_VERSION_KEY)
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config_v2(raw_without_version)
+    with pytest.raises(ConfigError, match="config-version"):
+        parse_config(raw_without_version)
+
+
+def test_v2_target_clean_policy_not_relaxed_by_local_or_recipe_fakeroot():
+    raw = _v2_raw()
+    raw["targets"]["site"]["root_mode"] = "clean"
+    with pytest.raises(ConfigError, match="relax"):
+        parse_config(raw)
+    # Remove the second environment so each environment can be clean-valid.
+    raw = _v2_raw()
+    site = raw["targets"]["site"]
+    site["root_mode"] = "clean"
+    site["queues"]["q1"]["environments"] = {
+        "dev": {
+            "architecture": "x86_64",
+            "clean-image": CLEAN_IMAGE,
+            "image-digest": IMAGE_DIGEST,
+            "host_key_sha256": PIN_A,
+            "gpus-per-node": 1,
+            "walltime": "02:00:00",
+        }
+    }
+    site["queues"]["q1"]["default-environment"] = "dev"
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["environments"] = ["dev"]
+    config = parse_config(raw)
+    env = config.policy_snapshot.targets["site"].queues["q1"].environments["dev"]
+    assert env.root_mode is None
+    plan = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(principal="ci", target="site", queue="q1", environment="dev"),
+        mode="preview",
+    )
+    assert plan.root_mode == "clean"
+    # A recipe cannot relax a clean target either.
+    raw["targets"]["site"]["environments"] = {"dev": {"root_mode": "fakeroot"}}
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].pop(
+        "clean-image"
+    )
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].pop(
+        "image-digest"
+    )
+    with pytest.raises(ConfigError, match="relax"):
+        parse_config(raw)
+
+
+def test_v2_stub_only_default_queue_rules_and_promotion_no_submission_grant():
+    raw = _v2_raw()
+    site = raw["targets"]["site"]
+    site["queues"] = {"q-stub": {}}
+    site["slurm"].pop("default-queue")
+    raw["clients"]["ci"]["access"]["site"] = {
+        "max-jobs": 2,
+        "queues": {"q-stub": {}},
+    }
+    config = parse_config(raw)
+    policy = config.policy_snapshot.targets["site"]
+    assert policy.default_queue is None
+    assert isinstance(policy.queues["q-stub"], StubQueue)
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(principal="ci", target="site"),
+            mode="preview",
+        )
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(principal="ci", target="site", queue="q-stub"),
+            mode="preview",
+        )
+    # A stub can never be the default-queue or shared-queue.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"] = {"q-stub": {}}
+    raw["clients"]["ci"]["access"]["site"] = {
+        "queues": {"q-stub": {}},
+    }
+    with pytest.raises(ConfigError, match="default-queue"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"] = {"q-stub": {}}
+    raw["targets"]["site"]["slurm"].pop("default-queue")
+    raw["targets"]["site"]["slurm"]["shared-queue"] = "q-stub"
+    raw["clients"]["ci"]["access"]["site"] = {"queues": {"q-stub": {}}}
+    with pytest.raises(ConfigError, match="shared-queue"):
+        parse_config(raw)
+
+    # Promoting a stub to a full queue grants the existing test/association
+    # client no environments or submission rights.
+    raw = _v2_raw()
+    q_next = raw["targets"]["site"]["queues"]["q-next"]
+    q_next.update(
+        {
+            "account": "acct",
+            "qos": "normal",
+            "default-environment": "dev",
+            "default-time": "00:10:00",
+            "max-time": "00:10:00",
+            "max-nodes": 1,
+            "max-gpus-per-node": 1,
+            "max-cpus-per-node": 16,
+            "max-mem-per-node": "64000M",
+            "node": {"cpus": 16, "gpus": 1, "memory": "64000M"},
+            "environments": {
+                "dev": {
+                    "architecture": "x86_64",
+                    "host_key_sha256": PIN_A,
+                    "gpus-per-node": 1,
+                    "walltime": "00:10:00",
+                }
+            },
+        }
+    )
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q-next"] = {
+        "test": True,
+        "associations": True,
+    }
+    config = parse_config(raw)
+    client_policy = config.policy_snapshot.clients["ci"]
+    entry = queue_access(client_policy, "site", "q-next")
+    assert entry is not None
+    assert entry.environments == frozenset()
+    assert entry.max_jobs is None
+    reasons = queue_runnable_reasons(
+        config.policy_snapshot.targets["site"],
+        client_policy,
+        "site",
+        "q-next",
+        config.clients["ci"],
+    )
+    assert "no_environments_granted" in reasons
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(principal="ci", target="site", queue="q-next"),
+            mode="preview",
+        )
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(principal="ci", target="site", queue="q-next"),
+            mode="test",
+        )
