@@ -1228,3 +1228,47 @@ def test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset(
     admitted = store.reserve_intent(snap_after, new_req, new_plan, now=2104.0)
     assert admitted.status == "reserved"
     assert len(_active_records(store)) == 1
+
+
+def test_r11_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
+    class FlakyTokenScheduler(FakeScheduler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.token_available = False
+
+        def find_by_token(self, token: str) -> str | None:
+            if not self.token_available:
+                return None
+            return super().find_by_token(token)
+
+    scheduler = FlakyTokenScheduler()
+    manager, scheduler, store, _quota = build(tmp_path, scheduler)
+    scheduler.accept_then_raise = RuntimeError("lost reply after accept")
+    with pytest.raises(SubmissionUncertain):
+        asyncio.run(manager.submit(request("r11-retry-binding")))
+    record = store.scan()[0]
+    assert record.state == jobs.SUBMISSION_UNKNOWN
+    assert record.slurm_job_id is None
+    assert record.charged is True
+    assert scheduler.submit_calls == 1
+    slurm_id = scheduler.tokens[record.correlation_token]
+
+    # First reconcile: token lookup misses; uncertainty and charge are held.
+    report = asyncio.run(manager.reconcile_all())
+    assert report.uncertain == 1
+    held = store.load_record(record.job_id)
+    assert held.slurm_job_id is None
+    assert held.charged is True
+    assert scheduler.submit_calls == 1
+
+    # Retry via reconcile_job after the binding becomes visible: binds the
+    # scheduler id and keeps the charge without resubmitting.
+    scheduler.token_available = True
+    report = asyncio.run(manager.reconcile_job(record.job_id))
+    assert report.recovered == 1
+    recovered = store.load_record(record.job_id)
+    assert recovered.slurm_job_id == slurm_id
+    assert recovered.state == jobs.PENDING
+    assert recovered.charged is True
+    assert recovered.uncertainty_code is None
+    assert scheduler.submit_calls == 1

@@ -1538,6 +1538,18 @@ class _GatewayScheduler:
         await _maybe_await(provisioner.cancel(slurm_job_id))
 
     async def find_by_token(self, token: str) -> str | None:
+        token = (token or "").strip()
+        if not token:
+            return None
+        managed = self._gateway._managed_records_for_token(token)
+        if managed is None:
+            # Unreadable durable state: retain uncertainty, never guess.
+            return None
+        if managed:
+            if len(managed) != 1:
+                # Conflicting local bindings share one token: fail closed.
+                return None
+            return await self._gateway._managed_recover_binding(managed[0])
         for name, target in self._gateway.config.targets.items():
             if not self._gateway._is_multijob(target):
                 continue
@@ -2743,6 +2755,172 @@ class Gateway:
             return False
         return str(getattr(outcome, "status", "")) == "ok"
 
+    @staticmethod
+    def _managed_binding_row_valid(
+        record: "jobcore.JobRecord", row: Mapping[str, Any]
+    ) -> tuple[str, str, str | None] | None:
+        """Validate one helper binding-recovery row against the persisted job.
+
+        Returns ``(scheduler_id, state, user)`` only when the row proves the
+        persisted managed binding: canonical job name (or managed job id),
+        correlation-token comment, physical partition and user ownership.
+        Any missing or conflicting field fails closed.
+        """
+        sid_raw = row.get("scheduler_id")
+        if sid_raw is None or isinstance(sid_raw, bool):
+            return None
+        sid = str(sid_raw).strip()
+        if not re.match(r"^[0-9]{1,20}$", sid):
+            return None
+        state_raw = row.get("state")
+        if not isinstance(state_raw, str) or not state_raw.strip():
+            return None
+        state = state_raw.strip().upper()
+        partition = row.get("partition")
+        if not isinstance(partition, str) or partition != record.partition:
+            return None
+        expected_name = "computemcp-" + record.job_id
+        name_ok = False
+        job_name = row.get("job_name")
+        if job_name is not None:
+            if not isinstance(job_name, str) or job_name != expected_name:
+                return None
+            name_ok = True
+        managed_hint = row.get("managed_job_id")
+        if managed_hint is not None:
+            if not isinstance(managed_hint, str) or managed_hint != record.job_id:
+                return None
+            name_ok = True
+        if not name_ok:
+            return None
+        token = record.correlation_token
+        token_ok = False
+        comment = row.get("comment")
+        if comment is not None:
+            if not isinstance(comment, str) or comment != token:
+                return None
+            token_ok = True
+        corr = row.get("correlation_token")
+        if corr is not None:
+            if not isinstance(corr, str) or corr != token:
+                return None
+            token_ok = True
+        if not token_ok:
+            return None
+        user = row.get("user")
+        if user is not None:
+            if not isinstance(user, str) or not re.match(
+                r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$", user
+            ):
+                return None
+        return sid, state, user
+
+    def _verify_binding_evidence(
+        self,
+        record: "jobcore.JobRecord",
+        records: Any,
+    ) -> str | None:
+        if not records:
+            return None
+        found: dict[str, str] = {}
+        users: set[str] = set()
+        user_missing = False
+        for row in records:
+            if not isinstance(row, Mapping):
+                return None
+            checked = self._managed_binding_row_valid(record, row)
+            if checked is None:
+                return None
+            sid, state, user = checked
+            if user is None:
+                user_missing = True
+            else:
+                users.add(user)
+            if sid in found and found[sid] != state:
+                # Conflicting scheduler evidence for one id: never guess.
+                return None
+            found[sid] = state
+        if len(found) != 1 or len(users) > 1:
+            return None
+        if users and user_missing:
+            return None
+        return next(iter(found))
+
+    async def _managed_recover_binding(
+        self, record: "jobcore.JobRecord"
+    ) -> str | None:
+        """Recover a lost scheduler id by the persisted managed binding.
+
+        Uses the typed helper's user-scoped squeue/sacct binding templates over
+        the existing route/mux session (no second login).  The full charge is
+        retained by the caller when this returns ``None``; ambiguity or missing
+        evidence never guesses and never triggers a submission.
+        """
+        if not self._managed_record_complete(record):
+            return None
+        token = record.correlation_token
+        if not token or record.scheduler_binding not in (None, token):
+            return None
+        if record.slurm_job_id or record.state == jobcore.TERMINAL:
+            return None
+        if not isinstance(record.partition, str) or not record.partition:
+            return None
+        if record.queue is not None and (
+            not isinstance(record.queue, str) or not record.queue
+        ):
+            return None
+        if record.settings.get("COMPUTEMCP_JOB_ID") != record.job_id:
+            return None
+        if record.settings.get("COMPUTEMCP_SYSTEM") != record.target:
+            return None
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None or not self._is_multijob(target_cfg):
+            return None
+        transport = self._slurm_transport()
+        request_id = "observe-binding-" + uuid.uuid4().hex
+        try:
+            observe = getattr(transport, "observe_job", None)
+            if callable(observe):
+                try:
+                    outcome = observe(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=None,
+                        plan_digest=record.plan_digest,
+                        correlation_token=token,
+                        timeout=25.0,
+                    )
+                except TypeError:
+                    return None
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return None
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="OBSERVE",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=None,
+                        correlation_token=token,
+                    ),
+                    timeout=25.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - fail closed, keep charge
+            return None
+        if str(getattr(outcome, "status", "")) != "ok":
+            return None
+        return self._verify_binding_evidence(
+            record, getattr(outcome, "records", ()) or ()
+        )
+
     async def _managed_observe_dispatch(
         self, record: "jobcore.JobRecord"
     ) -> str | None:
@@ -2754,13 +2932,23 @@ class Gateway:
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):
-                outcome = observe(
-                    target_cfg,
-                    request_id=request_id,
-                    managed_job_id=record.job_id,
-                    scheduler_id=record.slurm_job_id,
-                    plan_digest=record.plan_digest,
-                )
+                try:
+                    outcome = observe(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        correlation_token=record.correlation_token,
+                    )
+                except TypeError:
+                    outcome = observe(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                    )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -2775,6 +2963,7 @@ class Gateway:
                         plan_digest=record.plan_digest,
                         managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
+                        correlation_token=record.correlation_token,
                     ),
                 )
             if inspect.isawaitable(outcome):
@@ -2913,6 +3102,34 @@ class Gateway:
             if record.slurm_job_id == wanted:
                 return record
         return None
+
+    def _managed_records_for_token(
+        self, token: str
+    ) -> list["jobcore.JobRecord"] | None:
+        """Managed records whose stable scheduling binding is ``token``.
+
+        ``None`` means the durable store could not be scanned (fail closed);
+        an empty list means no managed record claims the token and the caller
+        may use the legacy lookup path.
+        """
+        if self.job_store is None:
+            return []
+        wanted = str(token)
+        if not wanted:
+            return []
+        try:
+            records = list(self.job_store.scan())
+        except Exception:  # noqa: BLE001 - unreadable state fails closed
+            return None
+        return [
+            record
+            for record in records
+            if self._record_is_managed(record)
+            and (
+                record.correlation_token == wanted
+                or record.scheduler_binding == wanted
+            )
+        ]
 
     def _active_shared_records(self, name: str) -> list["jobcore.JobRecord"]:
         if self.job_store is None:
@@ -3583,10 +3800,20 @@ class Gateway:
 
         This explicit pass always polls every active job; the background
         monitor uses :meth:`poll_jobs_due` and the adaptive schedule instead.
+        Managed records still awaiting a lost scheduler id retry stable-binding
+        reconciliation here so uncertainty stays retryable without resubmit.
         """
         manager = self._ensure_jobs()
         for record in manager.store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not record.slurm_job_id:
+                if self._record_is_managed(record) and record.state in (
+                    jobcore.SUBMITTING,
+                    jobcore.SUBMISSION_UNKNOWN,
+                ):
+                    with contextlib.suppress(Exception):
+                        await manager.reconcile_job(record.job_id)
                 continue
             await self._poll_one(record.job_id)
 

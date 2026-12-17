@@ -1965,6 +1965,177 @@ def test_observe_requires_scheduler_id(scheduler):
     assert scheduler.invocations() == []
 
 
+def _observe_binding_request(**fields):
+    return lifecycle_request(
+        "OBSERVE",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        **fields,
+    )
+
+
+BINDING_SQUEUE_LINE = (
+    "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123"
+)
+BINDING_SACCT_LINE = (
+    "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123"
+)
+
+
+def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "squeue-binding-v1"
+    assert result["records"] == [
+        {
+            "source": "squeue",
+            "scheduler_id": "55555",
+            "state": "PENDING",
+            "partition": "gpu-debug",
+            "job_name": "computemcp-job-1",
+            "user": USER,
+            "comment": "tok-abc123",
+            "managed_job_id": "job-1",
+        }
+    ]
+    invocation = scheduler.invocations("squeue")[0]
+    assert invocation["argv"] == [
+        "-h",
+        "-o",
+        "%i|%T|%P|%j|%u|%k",
+        "-u",
+        USER,
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=BINDING_SACCT_LINE.format(user=USER) + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v1"
+    row = result["records"][0]
+    assert row["scheduler_id"] == "55555"
+    assert row["state"] == "COMPLETED"
+    assert row["partition"] == "gpu-debug"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+    assert row["user"] == USER
+    sacct_invocation = scheduler.invocations("sacct")[0]
+    assert sacct_invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        USER,
+        "--starttime=now-1days",
+        "--format=JobID,State,Partition,Account,User,JobName,Comment",
+    ]
+    assert sacct_invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+def test_observe_binding_zero_or_mismatched_matches_are_inconclusive(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    mismatched = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|wrong-token\n"
+        "55556|COMPLETED|gpu-debug|proj|{user}|computemcp-other|tok-abc123\n"
+        "55557|COMPLETED|gpu-debug|proj|other-user|computemcp-job-1|tok-abc123\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=mismatched, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    assert result["remote_cost"] == 1
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+@pytest.mark.parametrize("source", ["squeue", "sacct"])
+def test_observe_binding_multiple_matches_fail_closed(scheduler, source):
+    rows = (
+        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+        "55556|RUNNING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+    ).format(user=USER)
+    if source == "squeue":
+        scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    else:
+        scheduler.set_behavior("squeue", stdout="", exit_code=0)
+        sacct_rows = (
+            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123\n"
+            "55556|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123\n"
+        ).format(user=USER)
+        scheduler.set_behavior("sacct", stdout=sacct_rows, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert result["records"] == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_binding_validates_token_and_job_id_formats(scheduler):
+    for fields, code in (
+        ({"correlation_token": "bad token"}, "invalid_correlation_token"),
+        ({"correlation_token": "-leading"}, "invalid_correlation_token"),
+        ({"managed_job_id": "../job"}, "invalid_managed_job_id"),
+        ({"managed_job_id": "job 1"}, "invalid_managed_job_id"),
+        ({"managed_job_id": "job-1", "correlation_token": None},
+         "missing_required_filter"),
+    ):
+        request = lifecycle_request("OBSERVE", **fields)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (fields, result)
+        assert result["code"] == code, (fields, result)
+    assert scheduler.invocations() == []
+
+
+def test_observe_binding_scheduler_failure_is_unavailable_not_guessed(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=1)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "unavailable"
+    assert result["code"] == "scheduler_unavailable"
+    assert result["records"] == []
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_with_scheduler_id_keeps_existing_query_when_token_also_set(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="12345",
+        correlation_token="tok-abc123",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "12345"
+    invocation = scheduler.invocations("squeue")[0]
+    assert invocation["argv"][-2:] == ["-j", "12345"]
+
+
 def test_cancel_runs_only_fixed_scancel_with_validated_id(scheduler):
     scheduler.set_behavior("scancel", stdout="", exit_code=0)
     request = lifecycle_request(

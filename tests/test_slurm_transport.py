@@ -2793,3 +2793,209 @@ async def test_cr2_v2_session_attach_detach_unsupported_without_commands():
         assert result.code == "unsupported_protocol"
         assert result.remote_cost == 0
     assert session.requests == []
+
+
+# ---------------------------------------------------------------------------
+# R11 (DEF-1): token/binding-based OBSERVE for managed recovery
+# ---------------------------------------------------------------------------
+
+BINDING_RECORD = {
+    "source": "squeue",
+    "scheduler_id": "55555",
+    "state": "PENDING",
+    "partition": "gpu-debug",
+    "job_name": "computemcp-job-1",
+    "user": "agent",
+    "comment": "tok-abc123",
+    "managed_job_id": "job-1",
+}
+
+
+async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        captured.append(payload)
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(
+                code="ok",
+                records=[BINDING_RECORD],
+                parser_version="squeue-binding-v1",
+                remote_cost=1,
+            ),
+            stderr=b"",
+        )
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target, helper_runner=fake_runner, deploy_dir="/scratch/agent/bundle"
+    )
+    result = await client.observe_binding(
+        target,
+        request_id="r11-direct",
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        plan_digest=PLAN_DIGEST,
+    )
+    assert result.status == "ok", result
+    assert result.records[0]["scheduler_id"] == "55555"
+    payload = captured[-1]
+    assert payload == {
+        "protocol_version": 1,
+        "request_id": "r11-direct",
+        "op": "OBSERVE",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": None,
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+    }
+
+    captured.clear()
+    via_job = await client.observe_job(
+        target,
+        request_id="r11-direct-job",
+        managed_job_id="job-1",
+        scheduler_id=None,
+        plan_digest=PLAN_DIGEST,
+        correlation_token="tok-abc123",
+    )
+    assert via_job.status == "ok"
+    assert captured[-1]["request_id"] == "r11-direct-job"
+    assert captured[-1]["scheduler_id"] is None
+    assert captured[-1]["correlation_token"] == "tok-abc123"
+
+
+async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
+    mux_a, mux_b = await _socket_mux_pair()
+    seen: list[tuple[str, str, dict]] = []
+
+    async def serve():
+        try:
+            while True:
+                stream = await mux_b.accept()
+                request = b""
+                while True:
+                    chunk = await stream.read(65536)
+                    if not chunk:
+                        break
+                    request += chunk
+                payload = json.loads(request.decode("utf-8"))
+                seen.append((stream.kind, stream.request_id, payload))
+                await stream.write(
+                    _ok_response(
+                        code="ok",
+                        records=[BINDING_RECORD],
+                        parser_version="squeue-binding-v1",
+                        remote_cost=1,
+                    )
+                )
+                await stream.close()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    server = asyncio.create_task(serve())
+    try:
+        target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+        client = SlurmOpsTransport(target, mux=mux_a)
+        result = await client.observe_binding(
+            target,
+            request_id="r11-mux",
+            managed_job_id="job-1",
+            correlation_token="tok-abc123",
+            plan_digest=PLAN_DIGEST,
+        )
+        assert result.status == "ok", result
+        assert result.records[0]["scheduler_id"] == "55555"
+        assert [(kind, rid) for kind, rid, _ in seen] == [
+            ("OBSERVE", "r11-mux")
+        ]
+        payload = seen[0][2]
+        assert payload["protocol_version"] == 1
+        assert payload["op"] == "OBSERVE"
+        assert payload["managed_job_id"] == "job-1"
+        assert payload["scheduler_id"] is None
+        assert payload["correlation_token"] == "tok-abc123"
+    finally:
+        await mux_a.close()
+        await mux_b.close()
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await server
+
+
+async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
+    target = _target(Path("/tmp"))
+    session = _RecordingSession()
+    client = SlurmOpsTransport("rosi", session=session)
+
+    missing = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="r11-missing",
+            op="OBSERVE",
+            managed_job_id="job-1",
+            scheduler_id=None,
+            correlation_token=None,
+        ),
+    )
+    assert missing.status == "rejected"
+    assert missing.code == "missing_required_filter"
+    malformed = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="r11-bad-token",
+            op="OBSERVE",
+            managed_job_id="job-1",
+            scheduler_id=None,
+            correlation_token="bad token",
+        ),
+    )
+    assert malformed.status == "rejected"
+    assert malformed.code == "invalid_correlation_token"
+    cancel_missing = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="r11-cancel-missing",
+            op="CANCEL",
+            managed_job_id="job-1",
+            scheduler_id=None,
+            correlation_token="tok-abc123",
+        ),
+    )
+    assert cancel_missing.status == "rejected"
+    assert cancel_missing.code == "missing_required_filter"
+    assert session.requests == []
+
+    ok = await client.observe_binding(
+        target,
+        request_id="r11-session",
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        plan_digest=PLAN_DIGEST,
+    )
+    assert ok.status == "ok"
+    op, payload, rid = session.requests[-1]
+    assert (op, rid) == ("OBSERVE", "r11-session")
+    assert payload["scheduler_id"] is None
+    assert payload["correlation_token"] == "tok-abc123"
+    assert payload["managed_job_id"] == "job-1"
+
+    old_session = _RecordingSession(protocol=2)
+    old_client = SlurmOpsTransport("rosi", session=old_session)
+    unsupported = await old_client.observe_binding(
+        target,
+        request_id="r11-v2",
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        plan_digest=PLAN_DIGEST,
+    )
+    assert unsupported.status == "unsupported"
+    assert unsupported.code == "unsupported_protocol"
+    assert old_session.requests == []

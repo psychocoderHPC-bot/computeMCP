@@ -2314,3 +2314,291 @@ async def test_r9_managed_submit_without_settings_source_fails_closed(tmp_path):
     finally:
         await env.gw.stop()
         await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# R11 (DEF-1): managed submission uncertainty recovery by stable token binding
+# ---------------------------------------------------------------------------
+
+R11_BINDING_ID = "55555"
+
+
+def _r11_binding_row(record, *, scheduler_id=R11_BINDING_ID, state="PENDING",
+                     partition="gpu-debug", job_name=None, comment=None,
+                     user="agent", managed_job_id=None):
+    return {
+        "source": "squeue",
+        "scheduler_id": scheduler_id,
+        "state": state,
+        "partition": partition,
+        "job_name": job_name if job_name is not None else f"computemcp-{record.job_id}",
+        "comment": comment if comment is not None else record.correlation_token,
+        "user": user,
+        "managed_job_id": managed_job_id if managed_job_id is not None else record.job_id,
+    }
+
+
+def _r11_observe_binding_requests(helper, record):
+    return [
+        req
+        for req in helper.requests
+        if isinstance(req, dict)
+        and req.get("op") == "OBSERVE"
+        and req.get("managed_job_id") == record.job_id
+        and req.get("correlation_token") == record.correlation_token
+        and req.get("scheduler_id") is None
+    ]
+
+
+async def _r11_crash_managed_submit(
+    tmp_path, *, mode, phase, state_name="state"
+):
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
+    env = await open_managed_gateway(tmp_path, raw=raw, mode=mode)
+    request_id = f"r11-{phase}"
+    try:
+        client = await managed_client(env.gw)
+        env.gw._ensure_jobs()
+        if phase == "after_accept":
+            def hook(name, record):
+                if name == "after_submit_accept":
+                    raise RuntimeError("simulated crash after accept")
+            env.gw.jobs._phase_hook = hook
+        else:
+            env.helper.set_result(
+                "SUBMIT", status="timeout", code="timeout", records=[]
+            )
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": request_id},
+        )
+        assert resp.status >= 500, (phase, resp.status, await resp.text())
+        env.gw.jobs._phase_hook = None
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+    records = jobs.JobStore(tmp_path / state_name).scan()
+    assert len(records) == 1
+    crashed = records[0]
+    assert crashed.charged is True
+    assert crashed.slurm_job_id is None
+    if phase == "after_accept":
+        assert crashed.state == jobs.SUBMITTING
+    else:
+        assert crashed.state == jobs.SUBMISSION_UNKNOWN
+    return raw, crashed, request_id
+
+
+@pytest.mark.parametrize("mode", ["direct", "mux"])
+@pytest.mark.parametrize("phase", ["after_accept", "lost_reply"])
+async def test_r11_managed_recovery_by_binding_direct_and_mux(
+    tmp_path, mode, phase
+):
+    raw, crashed, request_id = await _r11_crash_managed_submit(
+        tmp_path, mode=mode, phase=phase
+    )
+    env2 = await open_managed_gateway(
+        tmp_path,
+        raw=raw,
+        mode=mode,
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        env2.helper.set_result(
+            "SUBMIT",
+            status="ok",
+            code="accepted",
+            records=[
+                {
+                    "scheduler_id": R11_BINDING_ID,
+                    "cluster": "testcluster",
+                    "managed_job_id": crashed.job_id,
+                }
+            ],
+        )
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_r11_binding_row(crashed)],
+        )
+        await env2.gw.open_target("rosi")
+        recovered = env2.gw.job_store.load_record(crashed.job_id)
+        assert recovered.slurm_job_id == R11_BINDING_ID
+        assert recovered.state == jobs.PENDING
+        assert recovered.charged is True
+        assert recovered.uncertainty_code is None
+        assert env2.helper.submission_requests == 0
+        binding_requests = _r11_observe_binding_requests(env2.helper, crashed)
+        assert len(binding_requests) == 1
+        assert env2.helper.submission_requests == 0
+
+        # Replay by request id returns the recovered record, no resubmit.
+        client = await managed_client(env2.gw)
+        try:
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": request_id},
+            )
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert body["job_id"] == crashed.job_id
+            assert body["slurm_job_id"] == R11_BINDING_ID
+        finally:
+            await client.close()
+        assert env2.helper.submission_requests == 0
+
+        # Authoritative terminal evidence releases the charge exactly once.
+        releases = []
+        original_release = env2.gw.quota.release
+
+        async def counting_release(job_id, *, definitive=False):
+            if definitive:
+                releases.append(job_id)
+            return await original_release(job_id, definitive=definitive)
+
+        env2.gw.quota.release = counting_release
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_r11_binding_row(crashed, state="COMPLETED")],
+        )
+        await env2.gw.poll_jobs_once()
+        terminal = env2.gw.job_store.load_record(crashed.job_id)
+        assert terminal.state == jobs.TERMINAL
+        assert terminal.charged is False
+        await env2.gw.poll_jobs_once()
+        await env2.gw.jobs.reconcile_all()
+        assert env2.gw.job_store.load_record(crashed.job_id).charged is False
+        assert releases == [crashed.job_id]
+        assert env2.helper.submission_requests == 0
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+async def test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit(
+    tmp_path,
+):
+    raw, crashed, _request_id = await _r11_crash_managed_submit(
+        tmp_path, mode="direct", phase="after_accept"
+    )
+    env2 = await open_managed_gateway(
+        tmp_path,
+        raw=raw,
+        mode="direct",
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        # Zero matches: binding_not_found is inconclusive -> uncertainty stays.
+        env2.helper.set_result(
+            "OBSERVE",
+            status="inconclusive",
+            code="binding_not_found",
+            records=[],
+        )
+        await env2.gw.open_target("rosi")
+        held = env2.gw.job_store.load_record(crashed.job_id)
+        assert held.slurm_job_id is None
+        assert held.state == jobs.SUBMISSION_UNKNOWN
+        assert held.charged is True
+        assert held.uncertainty_code == "reconcile_no_scheduler_record"
+        assert env2.helper.submission_requests == 0
+
+        # Multiple matching scheduler ids: gateway fail-closed even if a
+        # helper returned both; charge retained and no guess.
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[
+                _r11_binding_row(crashed, scheduler_id="55555"),
+                _r11_binding_row(crashed, scheduler_id="55556", state="RUNNING"),
+            ],
+        )
+        await env2.gw.poll_jobs_once()
+        ambiguous = env2.gw.job_store.load_record(crashed.job_id)
+        assert ambiguous.slurm_job_id is None
+        assert ambiguous.charged is True
+        assert ambiguous.state == jobs.SUBMISSION_UNKNOWN
+        assert env2.helper.submission_requests == 0
+
+        # A later reconcile/poll retries and recovers the unique match.
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_r11_binding_row(crashed)],
+        )
+        await env2.gw.poll_jobs_once()
+        recovered = env2.gw.job_store.load_record(crashed.job_id)
+        assert recovered.slurm_job_id == R11_BINDING_ID
+        assert recovered.state == jobs.PENDING
+        assert recovered.charged is True
+        assert env2.helper.submission_requests == 0
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"partition": "gpu-long"},
+        {"comment": "cmcp-wrong"},
+        {"job_name": "computemcp-job-deadbeef"},
+        {"user": ""},
+    ],
+)
+async def test_r11_mismatched_binding_evidence_never_binds_scheduler_id(
+    tmp_path, overrides
+):
+    raw, crashed, _request_id = await _r11_crash_managed_submit(
+        tmp_path, mode="direct", phase="after_accept"
+    )
+    env2 = await open_managed_gateway(
+        tmp_path,
+        raw=raw,
+        mode="direct",
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        bad = _r11_binding_row(crashed, **overrides)
+        env2.helper.set_result(
+            "OBSERVE", status="ok", code="ok", records=[bad]
+        )
+        await env2.gw.open_target("rosi")
+        held = env2.gw.job_store.load_record(crashed.job_id)
+        assert held.slurm_job_id is None
+        assert held.state == jobs.SUBMISSION_UNKNOWN
+        assert held.charged is True
+        assert env2.helper.submission_requests == 0
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+async def test_r11_legacy_find_by_token_path_unchanged(tmp_path):
+    provisioner = FakeProvisioner()
+    provisioner.tokens["cmcp-legacy"] = "4242"
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    gw._ensure_jobs()
+    record = jobs.JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="r11-legacy",
+        owner_client_id="agent",
+        target="frontier",
+        kind="private",
+        correlation_token="cmcp-legacy",
+        schema_version=1,
+    )
+    gw.job_store.save_record(record)
+    assert await gw.jobs.scheduler.find_by_token("cmcp-legacy") == "4242"

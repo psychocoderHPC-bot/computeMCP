@@ -829,8 +829,17 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   the authoritative scheduler id into the job state and runs the fixed login
   `attach` stage (start/reuse relay) without replaying hooks or rebuilding the
   container, returning node/relay/container endpoints. `DETACH` stops the login
-  relay and never calls `scancel`. `OBSERVE` and `CANCEL` keep their fixed
-  scheduler templates; legacy relay streams and version-2 peers are unchanged.
+  relay and never calls `scancel`. `OBSERVE` keeps its fixed scheduler template
+  when a scheduler id is known. When the id was lost after scheduler acceptance
+  but before acknowledgment, `OBSERVE` accepts the gateway-generated managed
+  binding (`managed_job_id` and `correlation_token`) and queries only the
+  authenticated user's jobs with fixed squeue/sacct templates, matching the
+  canonical `computemcp-<job_id>` job name and correlation-token comment. A
+  unique match recovers the scheduler id and keeps the charge; zero, multiple,
+  ambiguous or conflict-verifying evidence leaves the record uncertain and
+  retryable through reconciliation/drain without resubmission. `CANCEL` keeps
+  its fixed `scancel <scheduler_id>` template; legacy relay streams and
+  version-2 peers are unchanged.
 - Gateway polling moves a managed job from `starting` to `ready` through typed
   `ATTACH`; `exec`, PTY sessions and job-scoped files then use the existing
   job-keyed container connection under the same ownership, queue-grant,

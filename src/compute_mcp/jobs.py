@@ -3707,6 +3707,20 @@ class JobManager:
         await self.quota.restore(self.store.scan())
         return report
 
+    async def reconcile_job(self, job_id: str) -> ReconciliationReport:
+        """Reconcile one durable record (retry path for uncertain recovery)."""
+        validate_job_id(job_id)
+        records = self.store.scan()
+        await self.quota.restore(records)
+        record = self.store.load_record(job_id)
+        report = ReconciliationReport(total=1)
+        try:
+            await self._reconcile_one(record, report)
+        except Exception as exc:  # noqa: BLE001 - report and keep charge
+            report.errors.append(f"{record.job_id}: {exc}")
+        await self.quota.restore(self.store.scan())
+        return report
+
     async def _reconcile_one(
         self, record: JobRecord, report: ReconciliationReport
     ) -> None:
@@ -3722,6 +3736,7 @@ class JobManager:
                 record.cluster = persisted.get("cluster") or record.cluster
                 if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
                     transition(record, PENDING, now=self._now())
+                record.uncertainty_code = None
                 self.store.save_record(record)
                 self.store.save_submission(
                     record.job_id, self._submission_payload(record, "accepted")
@@ -3757,6 +3772,7 @@ class JobManager:
                 transition(record, PENDING, now=self._now())
             elif record.state == SUBMISSION_UNKNOWN:
                 transition(record, PENDING, now=self._now())
+            record.uncertainty_code = None
             self.store.save_scheduler(
                 record.job_id, self._scheduler_payload(record, None)
             )

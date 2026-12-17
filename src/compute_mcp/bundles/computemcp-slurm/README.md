@@ -50,9 +50,13 @@ fixed interface; there is no generic `EXEC` operation.
   `ATTACH` verifies the protected settings file and runs the fixed login
   `attach` stage without replaying hooks or rebuilding the container, returning
   node/relay/container endpoints; `DETACH` stops the relay only.  `OBSERVE`
-  uses fixed `squeue` with a `sacct` fallback; `CANCEL` runs fixed
-  `scancel <scheduler_id>` only.  `TEST_ONLY` never requires settings or creates
-  submission side effects.
+  uses fixed `squeue` with a `sacct` fallback; when `scheduler_id` is unknown it
+  accepts the gateway-generated managed binding (`managed_job_id` plus
+  `correlation_token`) and queries only the authenticated user's jobs with
+  fixed squeue/sacct templates, matching the canonical job name
+  `computemcp-<managed_job_id>` and comment token, failing closed on zero or
+  ambiguous matches.  `CANCEL` runs fixed `scancel <scheduler_id>` only.
+  `TEST_ONLY` never requires settings or creates submission side effects.
 * Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
   `LC_ALL=C`) and no shell.  The default search directories are
   `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory

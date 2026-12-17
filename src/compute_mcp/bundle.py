@@ -1266,8 +1266,6 @@ def _build_lifecycle_payload(
         raise _RequestRejected("invalid_rounded_walltime")
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
-        if scheduler_id is None:
-            raise _RequestRejected("missing_required_filter")
         if (
             request.sbatch_argv is not None
             or request.sbatch_script is not None
@@ -1276,6 +1274,16 @@ def _build_lifecycle_payload(
             or timeout_s is not None
         ):
             raise _RequestRejected("unknown_field")
+        if op == "OBSERVE":
+            if scheduler_id is None and (
+                managed_job_id is None or correlation_token is None
+            ):
+                # Additive protocol-1 binding recovery: OBSERVE may omit the
+                # scheduler id only when the gateway-generated managed binding
+                # (managed job id + correlation token) is supplied.
+                raise _RequestRejected("missing_required_filter")
+        elif scheduler_id is None:
+            raise _RequestRejected("missing_required_filter")
         return {
             "protocol_version": HELPER_PROTOCOL_VERSION,
             "request_id": request.request_id,
@@ -2715,6 +2723,7 @@ class SlurmOpsTransport(TransportClient):
         managed_job_id: str | None = None,
         scheduler_id: str | None = None,
         plan_digest: str | None = None,
+        correlation_token: str | None = None,
         timeout=None,
     ) -> RemoteResult:
         request = LifecycleRequest(
@@ -2723,8 +2732,30 @@ class SlurmOpsTransport(TransportClient):
             plan_digest=plan_digest,
             managed_job_id=managed_job_id,
             scheduler_id=scheduler_id,
+            correlation_token=correlation_token,
         )
         return await self.lifecycle(target, request, timeout=timeout)
+
+    async def observe_binding(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        correlation_token: str,
+        plan_digest: str | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        """OBSERVE a managed job by its stable binding when the id is unknown."""
+        return await self.observe_job(
+            target,
+            request_id=request_id,
+            managed_job_id=managed_job_id,
+            scheduler_id=None,
+            plan_digest=plan_digest,
+            correlation_token=correlation_token,
+            timeout=timeout,
+        )
 
     async def cancel_job(
         self,

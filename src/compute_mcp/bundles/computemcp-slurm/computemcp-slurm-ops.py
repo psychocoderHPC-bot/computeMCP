@@ -24,7 +24,10 @@ Supported operations:
 * ``TEST_ONLY``  - validated ``sbatch --test-only`` with the trusted script on
                    stdin; never submits, reserves or provisions anything
 * ``SUBMIT``     - validated ``sbatch --parsable`` for the managed lifecycle
-* ``OBSERVE``    - own job state via fixed squeue (sacct fallback when absent)
+* ``OBSERVE``    - own job state via fixed squeue (sacct fallback when absent);
+                   without a scheduler id, recover an accepted managed job by
+                   its gateway-generated binding (managed job name/comment)
+                   over fixed, user-scoped squeue/sacct templates
 * ``CANCEL``     - fixed ``scancel <scheduler_id>`` only
 * ``ATTACH``     - fixed login ``prepare``/``attach`` bundle stage with frozen
                    per-job settings; starts/reuses the relay and reports the
@@ -114,11 +117,20 @@ UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
 SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%R|%N|%S"
 SACCT_FORMAT = "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End"
 SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
+# Fixed binding-recovery projections: own user only, no caller-supplied job
+# id or filter. The managed binding is verified through the canonical job
+# name and correlation-token comment produced by SUBMIT.
+SQUEUE_BINDING_FORMAT = "%i|%T|%P|%j|%u|%k"
+SACCT_BINDING_FORMAT = "JobID,State,Partition,Account,User,JobName,Comment"
+SACCT_BINDING_STARTTIME = "now-1days"
+BINDING_JOB_NAME_PREFIX = "computemcp-"
 
 SINFO_PARSER = "sinfo-delimited-v1"
 SQUEUE_PARSER = "squeue-delimited-v1"
 SACCT_PARSER = "sacct-delimited-v1"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
+SQUEUE_BINDING_PARSER = "squeue-binding-v1"
+SACCT_BINDING_PARSER = "sacct-binding-v1"
 SBATCH_PARSER = "sbatch-delimited-v1"
 PROVISION_ATTACH_PARSER = "computemcp-provision-attach-v1"
 PROVISION_DETACH_PARSER = "computemcp-provision-detach-v1"
@@ -1072,6 +1084,86 @@ def parse_sacct_rows(text):
                 "exit_code": exitcode,
                 "start": start or None,
                 "end": end or None,
+            }
+        )
+    return rows
+
+
+def parse_squeue_binding_rows(text):
+    """Parse the fixed binding-recovery squeue projection (own user only)."""
+    rows = []
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 6:
+            raise ParserError(
+                "squeue binding row has %d fields" % len(fields)
+            )
+        jobid, state, partition, job_name, user, comment = fields
+        jobid = jobid.strip()
+        if not re.match(r"^[0-9]{1,20}$", jobid):
+            raise ParserError("invalid job id")
+        state = _sanitize_text_field(state.strip(), "state").strip()
+        if not state or not re.match(r"^[A-Za-z0-9_+.-]+(?: .*)?$", state):
+            raise ParserError("invalid job state")
+        partition = partition.strip().rstrip("*")
+        if not partition or not _IDENT_RE.match(partition):
+            raise ParserError("invalid job partition")
+        job_name = _sanitize_text_field(job_name.strip(), "job name")
+        user = user.strip()
+        if not user or not _USER_RE.match(user):
+            raise ParserError("invalid job user")
+        comment = _sanitize_text_field(comment.strip(), "comment")
+        rows.append(
+            {
+                "source": "squeue",
+                "scheduler_id": jobid,
+                "state": state,
+                "partition": partition,
+                "job_name": job_name,
+                "user": user,
+                "comment": comment,
+            }
+        )
+    return rows
+
+
+def parse_sacct_binding_rows(text):
+    """Parse the fixed binding-recovery sacct projection (own user only)."""
+    rows = []
+    for line in _split_records(text):
+        fields = line.split("|")
+        if len(fields) != 7:
+            raise ParserError(
+                "sacct binding row has %d fields" % len(fields)
+            )
+        jobid, state, partition, account, user, job_name, comment = fields
+        jobid = jobid.strip()
+        if not re.match(r"^[0-9]{1,20}$", jobid):
+            raise ParserError("invalid sacct job id")
+        state = _sanitize_text_field(state.strip(), "state").strip()
+        if not state:
+            raise ParserError("empty sacct state")
+        partition = partition.strip().rstrip("*")
+        if partition and not _IDENT_RE.match(partition):
+            raise ParserError("invalid sacct partition")
+        account = _sanitize_text_field(account.strip(), "account")
+        if account and not _IDENT_RE.match(account):
+            raise ParserError("invalid sacct account")
+        user = user.strip()
+        if not user or not _USER_RE.match(user):
+            raise ParserError("invalid sacct user")
+        job_name = _sanitize_text_field(job_name.strip(), "job name")
+        comment = _sanitize_text_field(comment.strip(), "comment")
+        rows.append(
+            {
+                "source": "sacct",
+                "scheduler_id": jobid,
+                "state": state,
+                "partition": partition or None,
+                "account": account or None,
+                "user": user,
+                "job_name": job_name,
+                "comment": comment,
             }
         )
     return rows
@@ -2947,6 +3039,142 @@ def _handle_detach(obj, fields):
     )
 
 
+def _binding_expected_job_name(managed_job_id):
+    return BINDING_JOB_NAME_PREFIX + managed_job_id
+
+
+def _filter_binding_rows(rows, user, job_name, correlation_token):
+    return [
+        row
+        for row in rows
+        if row.get("user") == user
+        and row.get("job_name") == job_name
+        and row.get("comment") == correlation_token
+    ]
+
+
+def _binding_outcome(matches, parser_version, managed_job_id):
+    if len(matches) > 1:
+        return make_result(
+            "inconclusive",
+            "ambiguous_binding",
+            records=[],
+            parser_version=parser_version,
+            remote_cost=1,
+        )
+    if not matches:
+        return None
+    row = dict(matches[0])
+    row["managed_job_id"] = managed_job_id
+    return make_result(
+        "ok",
+        "ok",
+        records=[row],
+        observed_at=utc_now(),
+        parser_version=parser_version,
+        remote_cost=1,
+    )
+
+
+def _observe_by_binding(managed_job_id, correlation_token):
+    """Recover an accepted managed job by its stable gateway binding.
+
+    Queries only the authenticated login user's jobs with fixed squeue/sacct
+    argv templates (no caller-supplied id or filter), bounded output and the
+    default timeout.  A unique canonical job-name/comment match is required;
+    zero or multiple/ambiguous matches fail closed so reconciliation retains
+    uncertainty instead of guessing.
+    """
+    user = _current_user()
+    job_name = _binding_expected_job_name(managed_job_id)
+    outcome = run_fixed_command(
+        "squeue",
+        ["-h", "-o", SQUEUE_BINDING_FORMAT, "-u", user],
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    text, failure = _decode_bounded_output(outcome, SQUEUE_BINDING_PARSER)
+    if failure is not None:
+        failure["remote_cost"] = 1
+        if failure["status"] == "unavailable":
+            failure["code"] = failure.get("code") or "scheduler_unavailable"
+        return failure
+    if outcome.returncode != 0:
+        return make_result(
+            "unavailable",
+            "scheduler_unavailable",
+            parser_version=SQUEUE_BINDING_PARSER,
+            remote_cost=1,
+        )
+    try:
+        rows = parse_squeue_binding_rows(text)
+    except ParserError:
+        return make_result(
+            "inconclusive",
+            "parser_error",
+            parser_version=SQUEUE_BINDING_PARSER,
+            remote_cost=1,
+        )
+    matches = _filter_binding_rows(
+        rows, user, job_name, correlation_token
+    )
+    if matches:
+        return _binding_outcome(
+            matches, SQUEUE_BINDING_PARSER, managed_job_id
+        )
+    # squeue hides terminal/purged jobs; bounded own-user sacct lookup for the
+    # same fixed binding supplies the scheduler id without widening scope.
+    outcome = run_fixed_command(
+        "sacct",
+        [
+            "-X",
+            "-n",
+            "-P",
+            "-u",
+            user,
+            "--starttime=" + SACCT_BINDING_STARTTIME,
+            "--format=" + SACCT_BINDING_FORMAT,
+        ],
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    text, failure = _decode_bounded_output(outcome, SACCT_BINDING_PARSER)
+    if failure is not None:
+        failure["remote_cost"] = 1
+        if failure["status"] == "unavailable":
+            failure["code"] = "accounting_unavailable"
+        return failure
+    if outcome.returncode != 0:
+        return make_result(
+            "unavailable",
+            "accounting_unavailable",
+            parser_version=SACCT_BINDING_PARSER,
+            remote_cost=1,
+        )
+    try:
+        rows = parse_sacct_binding_rows(text)
+    except ParserError:
+        return make_result(
+            "inconclusive",
+            "parser_error",
+            parser_version=SACCT_BINDING_PARSER,
+            remote_cost=1,
+        )
+    matches = _filter_binding_rows(
+        rows, user, job_name, correlation_token
+    )
+    result = _binding_outcome(matches, SACCT_BINDING_PARSER, managed_job_id)
+    if result is not None:
+        return result
+    return make_result(
+        "inconclusive",
+        "binding_not_found",
+        records=[],
+        parser_version=SACCT_BINDING_PARSER,
+        remote_cost=1,
+    )
+
+
 def _handle_observe(obj, fields):
     allowed = {
         "protocol_version",
@@ -2962,7 +3190,11 @@ def _handle_observe(obj, fields):
     _validate_request_id(obj)
     scheduler_id = fields["scheduler_id"]
     if scheduler_id is None:
-        raise RequestRejected("missing_required_filter")
+        managed_job_id = fields["managed_job_id"]
+        correlation_token = fields["correlation_token"]
+        if managed_job_id is None or correlation_token is None:
+            raise RequestRejected("missing_required_filter")
+        return _observe_by_binding(managed_job_id, correlation_token)
     user = _current_user()
     filters = {
         "partition": None,
