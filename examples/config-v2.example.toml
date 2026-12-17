@@ -1,0 +1,284 @@
+# computeMCP config v2 example (queue-local environments).
+# Synthetic fixture, NOT a working site configuration.
+# Replace SSH aliases, pins, images, modules, accounts, paths and hardware.
+# Provide tokens separately (for example copy this file and override [auth]
+# token_file or pass a synthetic tokens file in tests). Never install this
+# example over an existing file and never put real credentials in it.
+#
+# Entry-file rule: config-version = 2 appears only in the entry file, never in
+# an included fragment. An absent config-version keeps the legacy v1 parser.
+# See docs/config-v2.md and docs/configuration.md for the full schema.
+config-version = 2
+
+[auth]
+token_file = "/etc/computemcp/tokens.toml"
+
+# Physical cluster budget, shared by every target pointing to this cluster.
+[resource_pools.rosi-site]
+max-active-jobs = 8
+max-total-nodes = 8
+max-total-gpus = 32
+max-total-cpus = 768
+max-total-memory = "8192000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+# Physical partition budget, shared even across logical aliases.
+[resource_pools.rosi-site.partitions.gpu-v100-int]
+max-active-jobs = 4
+max-total-nodes = 4
+max-total-gpus = 16
+
+# One login and one deployment service. No per-queue SSH credentials.
+[targets.rosi]
+ssh_targets = ["rosi"]
+user = "site-login"
+container_user = "ubuntu"
+client_key = "/home/operator/.ssh/computemcp"
+route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
+host_key_check = "on"
+job_transport = "mux"
+home_base = "/scratch/operator/homes"
+root_mode = "fakeroot"
+auto_connect = false
+
+[targets.rosi.bundle]
+source = "computemcp-container"
+provision-env = ["module load apptainer"]
+
+[targets.rosi.container]
+runtime = "apptainer"
+storage-root = "/scratch/operator/computemcp"
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+build-location = "login"
+
+[targets.rosi.allocation]
+single-node = "gpu-proportional"
+multi-node = "full"
+max-nodes = 2
+
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "gpu-v100"
+
+# Inspect fields live in T.slurm.inspect.fields in config v2 (there is no
+# separate slurm.discovery list). associations grants gate own-associations.
+[targets.rosi.slurm.inspect]
+operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+timeout-seconds = 10
+max-output-bytes = 262144
+cache-seconds = 30
+
+[targets.rosi.slurm.sbatch]
+ntasks-per-node = 1
+
+[targets.rosi.slurm.sbatch-map]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.rosi.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.rosi.slurm.srun-map]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+# Reusable recipe, not an independent authorization or deployment. Recipes
+# hold only image/gpus/sandbox/build-location/architecture/container_user/
+# root_mode/clean-image/image-digest; host pins and allocation defaults are
+# rejected here.
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+container_user = "developer"
+build-location = "login"
+
+# Full runnable queue: purchasing limits, physical node and two environments.
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+max-time = "12:00:00"
+max-nodes = 2
+max-gpus-per-node = 4
+max-cpus-per-node = 48
+max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+# Login and compute hooks are independently resolved; environments cannot
+# inject host shell code. COMPUTEMCP_COMPUTE_PROVISION_ENV may contain multiple
+# newline-separated lines.
+[targets.rosi.queues.gpu-v100.provision-env]
+login = ["module load apptainer"]
+compute = ["module load apptainer", "module load openmpi/4.1"]
+
+# Local environment: inherits T.container, then the same-named recipe, then
+# applies these local values (scalars/arrays replace; no deep merge or chains).
+# host_key_sha256 is synthetic; production pins are independently verified.
+[targets.rosi.queues.gpu-v100.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+# Clean root mode requires an operator-prepared SIF and expected SHA-256. It
+# never builds a writable sandbox and does not erase the private home.
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+architecture = "x86_64"
+container_user = "runner"
+root_mode = "clean"
+clean-image = "/scratch/operator/prepared/benchmark.sif"
+image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+gpus-per-node = 4
+walltime = "06:00:00"
+
+# The same recipe deployed separately on a different physical partition.
+[targets.rosi.queues.gpu-h100]
+partition = "gpu-h100"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "00:30:00"
+max-time = "04:00:00"
+max-nodes = 1
+max-gpus-per-node = 8
+max-cpus-per-node = 128
+max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.node]
+cpus = 128
+gpus = 8
+memory = "1024000M"
+
+[targets.rosi.queues.gpu-h100.environments.development]
+architecture = "x86_64"
+build-location = "compute"
+host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
+gpus-per-node = 2
+walltime = "01:00:00"
+
+# Hardware unknown: inspect only, alias equals the Slurm partition. An empty
+# stub table registers the physical partition; a client needs its own empty
+# queue entry to see it.
+[targets.rosi.queues.cpu-new]
+
+# Hardware unknown: inspect and optionally validate a bounded draft, never
+# submit. Per-queue test policy replaces the legacy target-wide tests table.
+[targets.rosi.queues.next]
+partition = "gpu-next"
+
+[targets.rosi.queues.next.test]
+pairs = [{account = "project123", qos = "normal"}]
+max-nodes = 1
+max-gpus-per-node = 1
+max-cpus-per-node = 16
+max-mem-per-node = "64000M"
+max-time = "00:10:00"
+max-attempts-per-draft = 5
+min-interval-seconds = 15
+
+# Client policy: all grants and job limits for a target are together. Omitted
+# queue max-jobs inherits the target cap; an omitted target cap defaults to 1;
+# zero disables new private starts at that scope. Missing or empty environments
+# means no runnable environment (never an implicit default). No wildcards.
+[clients.alpaka]
+label = "Alpaka development"
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development", "benchmark"]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-h100]
+environments = ["development"]
+max-jobs = 1
+
+# Empty grant: inspect this queue only.
+[clients.alpaka.access.rosi.queues.cpu-new]
+
+[clients.alpaka.access.rosi.queues.next]
+test = true
+associations = true
+
+[clients.restricted]
+label = "Development only"
+
+[clients.restricted.access.rosi]
+max-jobs = 1
+
+[clients.restricted.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 1
+
+# ---------------------------------------------------------------------------
+# Optional commented v2 snippets (synthetic; uncomment with real values).
+#
+# Shared grants: shared-use on a pinned queue plus the named environment grant
+# allows attaching/using the fixed shared job; creation additionally needs
+# shared-create = true and positive target/queue allowances. Shared accounting
+# is charged once physically and does not count against displayed private caps.
+#
+# [clients.alpaka.access.rosi]
+# max-jobs = 2
+# shared-create = false
+#
+# [clients.alpaka.access.rosi.queues.gpu-v100]
+# environments = ["development", "benchmark"]
+# max-jobs = 2
+# shared-use = false
+#
+# Target-wide environment cap across all queues for one recipe name; it grants
+# no access and must not exceed any applicable cap.
+# [clients.alpaka.access.rosi.environment-limits]
+# development = 1
+#
+# Cross-target pool budget (v2 keeps resource_limits on the client):
+# [clients.alpaka.resource_limits.rosi-site]
+# max-active-jobs = 2
+# max-total-nodes = 2
+# max-total-gpus = 8
+#
+# Explicit operator identity: admin = true is v2-only, boolean, and authorizes
+# admin routes (reload, enrollment approval, operator views) only. It never
+# grants target/queue/environment access and never widens the access tree; an
+# admin client still needs its own access entries for job operations.
+#
+# [clients.operator]
+# label = "Gateway operator"
+# admin = true
+#
+# [clients.operator.access.rosi]
+# max-jobs = 1
+#
+# [clients.operator.access.rosi.queues.gpu-v100]
+# environments = ["development"]
+# max-jobs = 1
+#
+# Host-key trust: canonical queue environments write accepted pins only to the
+# declaring queue-local environment table under host_key_check = "accept-new"
+# (with no target pin or known_hosts). Operator pin enrollment runs through the
+# gateway's explicit environment trust API; no HTTP route or CLI subcommand is
+# exposed at this revision. Drafts with pending trust omit the pin, omit hooks
+# and secrets, and never install or grant access.
+#
+# Migration example (offline, report-only by default; never overwrites):
+#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml
+#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml \
+#     --output /tmp/computemcp-v2-candidate

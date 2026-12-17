@@ -15,6 +15,15 @@ scheduler: **site-dependent checks are fake-tested only** and must be verified
 by the site operator before any grant or queue is enabled. See
 [Site checklist and unsupported cases](#site-checklist-and-unsupported-cases).
 
+This page's queue-profile, discovery, test and client-grant tables describe the
+legacy v1 policy schema. Config v2 (`config-version = 2` in the entry file)
+replaces those placements with queue-local environments, access trees,
+discovery stubs and explicit deployment identity. The complete v2 reference is
+[config-v2.md](config-v2.md), the synthetic fixture is
+[examples/config-v2.example.toml](../examples/config-v2.example.toml), and
+[section 14](#14-config-v2-delta-queue-local-environments) summarizes the delta
+while the legacy sections remain valid for existing deployments and rollback.
+
 ## 1. Modes and legacy preservation
 
 The gateway distinguishes five operating modes from the operator configuration:
@@ -26,6 +35,12 @@ The gateway distinguishes five operating modes from the operator configuration:
 | policy-enabled target | Has any new Slurm policy table or key (`inspect`, `discovery`, `tests`, `queues`, `resource-pool`, `default-queue`, `shared-queue`, `shared-create`, `cluster_id`) | Closed schemas, strict option validation and audit apply. Inspection or test policy alone does not create a queue or a submission right. |
 | pooled target | References a `resource_pools` entry, including a target explicitly enrolled by the operator | The target joins the pool's durable aggregate admission, resource accounting and rate limits. Membership is an operator declaration. |
 | unprofiled discovery/test source | Has `discovery` and/or `tests` and/or `inspect` but no `queues` | Discovery, draft and test grants are independent. No queue or submission grant is created. Test policies require a `resource-pool`; discovery, test and pooled targets require `cluster_id`. |
+
+Config v2 is a separate opt-in schema selected only by `config-version = 2` in
+the entry file. It rejects legacy `slurm.queues`, `slurm.discovery`,
+`slurm.tests`, `slurm.shared-create` and legacy client grant keys in v2 files
+with migration hints; it never mixes with v1 includes or falls back to an old
+parser. See [config-v2.md](config-v2.md).
 
 A client is authenticated by its bearer token; its principal is never a request
 parameter. A target identifies a route and runtime. A queue is a policy alias.
@@ -60,11 +75,24 @@ grants only on operator paths. New operations still require target feature
 opt-in and hard bounds. The operator bearer token is never forwarded to MCP,
 the shim, or a remote job.
 
+Config v2 permissions are expressed only by the client access tree:
+`clients.<id>.access.<target>` (`max-jobs`, `shared-create`,
+`environment-limits`) and `.queues.<alias>` (`environments`, `max-jobs`,
+`test`, `associations`, `shared-use`). Missing entries hide targets/queues;
+empty queue entries grant filtered inventory and offline draft only; test and
+association flags require `Q.test` and `T.slurm.inspect.fields`; a shared job
+needs `shared-use` plus the named environment grant, and creation also needs
+`shared-create` and positive allowances. `admin = true` authorizes admin routes
+only and never widens the access tree. See
+[config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
+
 ## 3. Configuration
 
 ### 3.1 Target Slurm policy keys
 
-Under `[targets.<name>.slurm]` the new keys are:
+Under `[targets.<name>.slurm]` the legacy v1 keys are (config v2 moves the
+queue table to `T.queues`, discovery fields to `T.slurm.inspect.fields` and
+queue tests to `Q.test`; see [config-v2.md](config-v2.md)):
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -1029,15 +1057,16 @@ New commands and flags:
 
 | Command | Flags | Behavior |
 |---|---|---|
-| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor` | Calls `POST /v1/targets/{target}/slurm` with a closed operation body. Prints a local table or JSON; structured errors go to stderr. |
-| `target-draft SOURCE` | `--partition P` (required), `--name N` (required), `--set K=V` (repeatable), `--walltime`, `--account`, `--qos`, `--use-site-account`, `--use-site-qos`, `--previous DRAFT_ID` | Calls `POST /v1/targets/{source}/drafts`. Association sides are mutually exclusive. Prints artifacts or JSON. |
-| `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
-| `target-sbatch TARGET` | adds `--queue Q`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout` | `--dry-run` still calls only `/preview` and is strictly offline. Managed submission uses `/sbatch` and requires an open route. |
-| `job-diagnose JOB_ID` | none | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job. |
+| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, and v2 `--environment` | Calls `POST /v1/targets/{target}/slurm` with a closed operation body. Prints a local table or JSON; structured errors go to stderr. |
+| `target-draft SOURCE` | `--partition P` (required), `--name N` (required), `--set K=V` (repeatable), `--walltime`, `--account`, `--qos`, `--use-site-account`, `--use-site-qos`, `--previous DRAFT_ID`, and v2 `--environment` | Calls `POST /v1/targets/{source}/drafts`. Association sides are mutually exclusive. Prints artifacts or JSON. |
+| `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
+| `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; legacy `--preset` warns and is rejected on canonical v2 targets | `--dry-run` still calls only `/preview` and is strictly offline. Managed submission uses `/sbatch` and requires an open route. |
+| `job-diagnose JOB_ID` | v2 `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision` and `--confirm-digest` | Explicit local apply with lock, backups and rollback. |
-| `approve REQUEST_ID` | existing `--job-limit`; new `--allowed-queue TARGET=QUEUE`, `--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`, `--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, `--resource-limit POOL:KEY=VALUE` | Approves enrollment and forwards only operator-supplied grants. |
+| `approve REQUEST_ID` | existing `--job-limit`; new `--allowed-queue TARGET=QUEUE`, `--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`, `--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, `--resource-limit POOL:KEY=VALUE`; config v2 `--access-json JSON`/`--access` and `--access-*` tree flags (cannot mix legacy grant flags) | Approves enrollment and forwards only operator-supplied grants; v2 writes an access tree. |
+| `config-migrate-environments` | v2 `--config PATH`, `--output NEW_DIRECTORY`, `--json` | Local offline v1->v2 report/candidate generator; report-only by default, never overwrites, no gateway/network/reload. Exit nonzero when blocked. See [config-v2.md](config-v2.md#8-migration-from-legacy-v1). |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"]}`) on
 stderr; local validation errors exit 2, gateway errors exit 1, successful
@@ -1049,12 +1078,12 @@ output and error contract.
 
 | Tool | Signature / behavior |
 |---|---|
-| `computeMCP_slurm` | `computeMCP_slurm(target, operation, queue=None, job_id=None, partition=None, cursor=None)`. Read-only closed operation enum: `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. Operation-specific filters are validated locally and at the gateway. |
-| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None)`. Sanitized preview, reserves nothing, opens nothing. |
-| `computeMCP_job_start` | Existing signature plus optional `queue` and `walltime`: `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None)`. Omitting both keeps the legacy payload. |
-| `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None)`. Offline draft with redacted artifacts and incomplete markers. |
-| `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None)`. Dedicated TEST_ONLY route; exactly one selector form; never creates a job. |
-| `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id)`. Owned job projection; no cancellation or resubmission. |
+| `computeMCP_slurm` | `computeMCP_slurm(target, operation, queue=None, job_id=None, partition=None, cursor=None, environment=None)`. Read-only closed operation enum: `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. Operation-specific filters are validated locally and at the gateway; v2 `environment` narrows visible inventory/accounting. |
+| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None)`. Sanitized preview, reserves nothing, opens nothing. |
+| `computeMCP_job_start` | Existing signature plus optional `queue`, `environment` and `walltime`: `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None)`. Omitting them keeps the legacy payload. |
+| `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
+| `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); never creates a job. |
+| `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
 | `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queue profiles, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). |
 
 No MCP tool installs configuration, applies an ACL, exports unredacted
@@ -1067,12 +1096,12 @@ New or extended endpoints, relative to `/v1`:
 
 | HTTP | Purpose |
 |---|---|
-| `GET /targets/{target}/slurm-capabilities` | Client-visible capability set; `GET /targets/{target}` also carries additive `slurm_capabilities`. A missing capability forbids optional flags and is not permission to retry without them. |
-| `POST /targets/{target}/slurm` | Closed inspection operation body `{operation, queue?, job_id?, partition?, cursor?}`; returns the sanitized page. |
-| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, optional `walltime`; preview returns sanitized effective plan and quota. Managed targets use the shared resolver and atomic admission. |
-| `POST /targets/{source}/drafts` | Closed body `{partition, name, overrides?, walltime?, association?, previous?}`; returns the immutable draft revision. |
-| `POST /targets/{target}/sbatch-test` | Closed body with exactly one of `{draft_id, revision}` or `{queue, walltime?, overrides?}`; returns `SchedulerTestResult`; never creates a job record. |
-| `POST /jobs/{job_id}/diagnose` | Owned/operator-visible job diagnosis mapping. |
+| `GET /targets/{target}/slurm-capabilities` | Client-visible capability set; `GET /targets/{target}` also carries additive `slurm_capabilities`. A missing capability forbids optional flags and is not permission to retry without them. Config v2 adds `capability_version=2`, `queue_environments`, `config_versions=[1,2]`, `environment_support` and permitted queue environment metadata. |
+| `POST /targets/{target}/slurm` | Closed inspection operation body `{operation, queue?, job_id?, partition?, cursor?, environment?}`; returns the sanitized page. |
+| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, v2 `environment`, optional `walltime`; preview returns sanitized effective plan and quota. Managed targets use the shared resolver and atomic admission; canonical shared pins its fixed queue/default environment. |
+| `POST /targets/{source}/drafts` | Closed body `{partition, name, overrides?, walltime?, association?, previous?, environment?}`; returns the immutable draft revision. |
+| `POST /targets/{target}/sbatch-test` | Closed body with exactly one of `{draft_id, revision}` or `{queue, walltime?, overrides?, environment?}`; returns `SchedulerTestResult`; never creates a job record. |
+| `POST /jobs/{job_id}/diagnose` | Owned/operator-visible job diagnosis mapping; v2 optional `environment` filter. |
 | `POST /jobs/{job_id}/cancel` | Existing job stop retained. |
 
 New routes reject duplicate JSON keys, unknown nested fields, non-finite
@@ -1090,7 +1119,8 @@ Error mapping for new interfaces:
 | Different intent for same key, stale revision, closed route, active quota or draft state conflict | 409 with distinct stable code and safe remediation (for example `request_id_conflict`, `stale_policy`, `stale_draft`, `draft_expired`, `draft_revoked`, `draft_invalidated`, `draft_incomplete`, `test_attempts_exhausted`). |
 | Structurally valid but impossible plan | 422 `plan_invalid`; expose only permitted bounds. |
 | Rate or attempt limit exceeded | 429 `rate_limited` with `Retry-After`; honor the delay, do not busy-loop or create a new draft to reset limits. |
-| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to legacy submit. |
+| Config v2 environment/target cap reached, old canonical history, installer ACL fragment | 409 `environment_quota_exceeded`/`unsupported_history`; 400 `acl_not_in_fragment`; no side effect. |
+| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to legacy submit. Old helpers without `environment_support` fail closed with 409 `unsupported` on v2 environment plans. |
 
 ### 7.4 `computeMCP-slurm` read-only shim
 
@@ -1102,6 +1132,7 @@ inspection operations:
 computeMCP-slurm --target rosi sinfo
 computeMCP-slurm --target rosi sinfo --queue long
 computeMCP-slurm --target rosi squeue --queue short
+computeMCP-slurm --target rosi squeue --environment development
 computeMCP-slurm --target rosi sacct --job-id job-example
 computeMCP-slurm --target rosi --json sacct --job-id job-example
 ```
@@ -1109,7 +1140,10 @@ computeMCP-slurm --target rosi --json sacct --job-id job-example
 - `sinfo` maps to `partitions`; `squeue` maps to `jobs`; `sacct` maps to
   `accounting` and requires `-j/--job-id`.
 - `--target`, `--cursor` and `--json` may precede or follow the view. `sinfo`
-  and `squeue` accept `--queue`; `--cursor` continues a paginated result.
+  and `squeue` accept `--queue`; config v2 adds `--environment ENV` filter on
+  `sinfo`, `squeue` and `sacct`; `--cursor` continues a paginated result.
+  Wildcard/malformed environment names fail locally with structured
+  `invalid_request` exit 2.
 - Gateway URL and token come only from `COMPUTEMCP_GATEWAY` and
   `COMPUTEMCP_TOKEN`; the bearer token is sent only in the `Authorization`
   header and never placed in a remote job.
@@ -1294,6 +1328,10 @@ Before enabling a site, verify that:
 | Managed job binding | Schema-v2 `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, correlation token and scheduler binding; job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script |
 | Legacy private job default | 1 private job per authorized target unless `job_limits` overrides |
 | Shared job on profiled target | Consumes no private slot; counts once in pool; requires granted fixed shared queue and explicit creation grant |
+| Config v2 target `access.max-jobs` | 1 when omitted; non-negative integer; `0` disables private starts |
+| Config v2 queue `max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
+| Config v2 `environment-limits` | Optional non-negative target-wide private cap across queues; grants no access |
+| Config v2 draft/test/deployment | Draft defaults, attempts and intervals unchanged; clean SIF digest `sha256:` + 64 hex; new canonical job records use schema 3 while legacy schema 1/2 stay readable; state/draft dirs 0700 and files 0600 |
 
 ## 11. Migration and compatibility
 
@@ -1323,6 +1361,15 @@ Upgrade sequence:
    queue is granted. Enrollment approval, approval CLI flags and token rotation
    preserve existing grants without widening them. Token rotation does not
    alter grants.
+
+Config v2 migration uses the offline
+`computeMCP-gatewayctl config-migrate-environments --config PATH [--output
+NEW_DIRECTORY] [--json]` report/candidate generator: report-only by default,
+never overwrites, validates the candidate with the real loader, compares
+effective plans/argv/grants/costs/paths/trust, blocks wildcards/implicit
+base/multi-preset identities/unresolved aliases/visibility mismatches/unpriced
+history, and leaves the legacy config active until operator review. See
+[config-v2.md](config-v2.md#8-migration-from-legacy-v1).
 
 Compatibility and rejected changes:
 
@@ -1383,6 +1430,14 @@ reconciliation and cancellation active:
    added fragment, and reload. ACL changes are always manual and are reverted
    manually from operator review.
 
+Config v2 rollback follows the same sequence: stop new admissions/probes,
+reconcile/drain schema-3/v2 intents, restore compatible config/clients only
+when survivors are compatible, keep observation/cleanup available, and never
+delete job state, legacy deployment directories or client homes or restore a
+stale quota snapshot over live allocations. Preserve the old format until the
+migration candidate is reviewed. See
+[config-v2.md](config-v2.md#12-rollback).
+
 Operator actions for stuck states: keep the state root; do not delete job
 records. For submission uncertainty, reconcile by stable managed identity and
 use trusted scheduler evidence. For missing accounting, keep cleanup available
@@ -1419,6 +1474,12 @@ Operator-only site checklist, separate from automated tests:
   transport through the bound batch script, relay start/reuse, and detach
   without cancellation. Confirm container exec, PTY and file access work on the
   attached job and that revocation leaves operator detach/cancel available.
+- Config v2 additional checks: verify Apptainer 1.x/fakeroot, prepared clean
+  SIF content and SHA-256, UID/GID and per-client home ownership, Apptainer
+  account verification, host-key pin enrollment (`accept-new` with no target
+  pin or via the gateway API), helper/manifest `environment_support`
+  negotiation, manifest verification, generation/writable locks and filesystem
+  boundary isolation under `storage-root`/`home_base`.
 - Pilot read-only inspection first, then authorized test-only on a known small
   shape, then, only under separate explicit approval, one bounded managed canary
   with accounting, cleanup and cancellation verification. Sites unable to
@@ -1464,3 +1525,69 @@ Failure modes and unsupported cases:
   steps and system MPI are not implemented by module loading. Arbitrary batch
   payloads, interactive allocations and raw host commands remain prohibited,
   not hidden feature flags.
+
+
+## 14. Config v2 delta: queue-local environments
+
+Config v2 is opt-in with `config-version = 2` in the entry file only. An absent
+version keeps every legacy behavior in this document. The v2 schema and full
+examples are in [config-v2.md](config-v2.md) and
+[examples/config-v2.example.toml](../examples/config-v2.example.toml); the
+summary below is a map for readers of the legacy sections.
+
+| Area | Legacy v1 in this document | Config v2 |
+|---|---|---|
+| Queue collection | `[targets.<name>.slurm.queues.<alias>]` | `[targets.<name>.queues.<alias>]`; `T.slurm.queues` rejected with migration hint |
+| Runnable software selection | target environments/dotted addressing | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only |
+| Recipe precedence | n/a | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors |
+| Allocation defaults | target/queue defaults and typed overrides | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults |
+| Discovery fields | `T.slurm.discovery` | `T.slurm.inspect.fields`; no separate physical discovery list |
+| Test policy | `T.slurm.tests.<partition>` | `Q.test` per queue/stub |
+| Client policy | `targets`, `job_limits`, `allowed_queues`, `queue_limits`, `slurm_discovery`, `slurm_tests`, `shared_create` | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; `admin = true` v2-only admin-route identity with no grant widening |
+| Stubs | discovery/test grants without queues | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights |
+| Environment selection | n/a | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback |
+| Shared | fixed `shared-queue`, queue grant, `shared_create`, positive job limit | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation; no overrides/root/home/env switching |
+| Deployment paths | `<storage-root>/<target>/state/...` | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes |
+| Container account/root | target `container_user`/`root_mode` defaults | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; `fakeroot` private persistent writable copy; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade |
+| Host trust | target/container pins; accept-new writes declaration | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; pending-trust drafts omit pin/hooks/secrets |
+| Packages/selectors | `--preset` compatibility flag | canonical v2 rejects preset before dispatch; legacy preset warns and forwards; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views; legacy targets reject it |
+| Freeze/persistence | schema 1/2 records | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision; running jobs never re-resolve defaults; old records stay readable |
+| Migration/rollback | additive reload and rollback above | offline `config-migrate-environments` report/candidate; report-only default, never overwrites, blocks unsafe conversions, compares plans/ACL/cost/path/trust; old config active until approval; rollback never deletes legacy dirs or restores quota over stale jobs |
+
+V2 CLI/MCP/HTTP additions:
+
+- `computeMCP-gatewayctl target-sbatch TARGET --queue Q --environment E
+  --set gpus-per-node=2 --dry-run`; `target-shared TARGET --environment E`;
+  `target-sbatch-test TARGET --queue Q --environment E`;
+  `target-draft SOURCE --environment E`; `slurm-inspect TARGET partitions
+  --environment E`; `job-diagnose JOB_ID --environment E`.
+- `approve REQUEST_ID --access-target TARGET=max-jobs=N,shared-create=BOOL
+  --access-environment TARGET:QUEUE:ENV --access-queue-max-jobs
+  TARGET:QUEUE=N --access-queue-test TARGET:QUEUE=BOOL
+  --access-queue-associations TARGET:QUEUE=BOOL --access-queue-shared-use
+  TARGET:QUEUE=BOOL --access-environment-limit TARGET:ENV=N` or
+  `--access-json JSON`/`--access JSON`; legacy grant flags cannot be mixed.
+- `config-migrate-environments --config PATH [--output NEW_DIRECTORY]
+  [--json]` is local/offline and never contacts the gateway.
+- MCP tools keep their names and closed schemas; optional `environment` is
+  accepted on `computeMCP_job_start`, `computeMCP_job_preview`,
+  `computeMCP_slurm`, `computeMCP_target_draft`, `computeMCP_job_test` and
+  `computeMCP_job_diagnose`. `slurm_capabilities` adds `capability_version=2`,
+  `queue_environments`, `config_versions` and `environment_support`.
+- HTTP preview/sbatch/shared/slurm/sbatch-test/drafts/diagnose bodies accept
+  optional `environment`; responses add sanitized `environment`,
+  `deployment_id`, `deployment_digest`, `recipe_build_revision`,
+  `defaults_origin`, `requested_selectors`, `usage` and `effective_rights` where
+  applicable, never `deployment_identity`, pins, protected paths or hooks.
+
+Unsupported or deferred in v2 at this revision: named presets/bindings (absent
+from this branch's v1 schema; raw input is blocked/reported, never cloned),
+per-queue SSH credentials, fourth selector, plugin systems, system MPI,
+separate provisioning allocations, automatic deployment, automatic migration of
+wildcards/implicit base/multi-preset identities/homes/deployment directories,
+automatic home chown/copy/delete, HTTP/CLI endpoint for queue-local pin
+enrollment, automatic first-key exchange during managed job attach, clean or
+fakeroot downgrade, and any raw scheduler/host shell input. Site-dependent
+checks remain fake-tested only; the site checklist in
+[config-v2.md](config-v2.md#13-site-checklist-and-limitations) supplements the
+legacy checklist above.

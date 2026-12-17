@@ -255,9 +255,10 @@ An old version-2 helper negotiated with a version-3 gateway keeps legacy relay
 working and reports typed operations as explicitly unsupported; the gateway
 never opens a second login, never falls back to a live submission, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle manifest pins the helper
-protocol (1), renderer revision (`computemcp-slurm-renderer-v1`) and parser
-revision; all bundle files, including `computemcp-slurm-ops.py` and
-`bundle-manifest.json`, participate in the bundle content digest.
+protocol (1), renderer revision (`computemcp-slurm-renderer-v1`), parser
+revision and additive `environment_support`; all bundle files, including
+`computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in the bundle
+content digest.
 
 ## Managed Slurm policy, inspection and validation
 
@@ -277,6 +278,36 @@ redacted agent artifacts plus a separate operator export and installer path.
 builders and HTTP contract. Operator configuration, permissions, workflow,
 threat model, migration, rollback and site limitations are documented in
 [slurm-managed-queues.md](slurm-managed-queues.md).
+
+## Config v2: queue-local environments and deployment identity
+
+Config v2 (`config-version = 2` in the entry file only) builds on the same
+policy snapshot, resolver, renderer, durable admission and helper transport. The
+snapshot records `config_version=2`; targets hold canonical `T.queues` entries
+(full `QueueProfile` or discovery `StubQueue`) and optional `T.environments`
+recipes; clients hold `ClientSlurmPolicy.access` trees instead of legacy grant
+maps. `slurm_policy.py` resolves a tuple `(client, target, queue, environment,
+overrides)` into one immutable plan with recipe/allocation precedence, clears
+inherited partial per-node defaults for multi-node full/exclusive plans,
+computes recipe build revision and deployment identity, and returns sanitized
+selection/defaults-origin fields. Hidden/absent target, queue, environment and
+partition names follow one fail-closed not-found path; physical-alias selectors
+that match more than one alias are rejected rather than unioning grants.
+
+`bundle.py` owns the pure deployment layout helpers (`S/<target>/queues/
+<queue>/environments/<environment>`, generation templates, private/shared
+writable roots, resolved `home_base`, container account and manifest payloads).
+The gateway merges the resolved identity settings into the managed job's
+protected settings last, verifies helper `environment_support`, and freezes the
+identity on schema-3 job records before dispatch. The shipped bundle enforces
+manifest/clean-SIF verification, protected templates, per-client writable
+copies and lifetime write locks, login/compute hook separation, and
+`clean`/`fakeroot` mode invariants. Drafts and installers consume the same
+layout helpers without running hooks/builds/pins; `slurm_migrate.py` is an
+offline report/candidate generator that validates with the real loader and
+compares effective plans, argv, grants, costs, paths and trust before activation.
+See [config-v2.md](config-v2.md) for the schema, trust, migration, rollback,
+limits and site checklist.
 
 ## Shared and private jobs
 
@@ -330,8 +361,13 @@ cluster, the resolved root mode and home, the ready node and endpoint
 generation, and the terminal or uncertain reason. Managed schema-version-2
 records additionally persist pool identity, queue, partition, resource vector,
 walltime minutes, intent and plan digests, policy revision, scheduler binding,
-charge state, uncertainty code, owner bucket and shared flag. Version-1 records
-load with legacy defaults and are never relabeled.
+charge state, uncertainty code, owner bucket and shared flag. Canonical v2
+records use schema 3 and add `environment`, `deployment_id`,
+`deployment_identity` (protected internal pin/paths), `recipe_build_revision`
+and requested/omitted selectors. Version-1 and version-2 records load with
+legacy defaults and are never relabeled; canonical replay against a pre-schema-3
+record fails closed, and active unmapped history on a pool blocks new
+admissions until reconciled.
 
 Writes are atomic: a temp file, `fsync`, `os.replace`, and a directory `fsync`.
 A crash leaves the previous or the next complete record. Shared-job creation
@@ -428,6 +464,11 @@ update, and end-to-end `computeMCP-handshake` against a live gateway), plus
 provisioning-bridge and SSH-backend unit tests. New suites cover policy
 resolution and rendering, pool admission and crash recovery, typed helper and
 mux protocol version 3, scoped inspection, drafts and installer artifacts,
-CLI/MCP/shim parity and documentation contracts. All scheduler checks use fake
-Slurm executables and temporary state; site-dependent checks are fake-tested
-only. See [slurm-managed-queues.md](slurm-managed-queues.md).
+CLI/MCP/shim parity and documentation contracts. Config v2 suites cover
+queue-local recipe/allocation resolution, access trees/stubs, deployment
+layout/manifest/account/root/home isolation, offline migration reports,
+schema-3 replay/recovery and QE01-QE23 integration behavior. All scheduler and
+Apptainer checks use fake executables, synthetic keys and temporary state;
+site-dependent checks are fake-tested only. See
+[slurm-managed-queues.md](slurm-managed-queues.md) and
+[config-v2.md](config-v2.md).

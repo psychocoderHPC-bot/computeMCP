@@ -8,6 +8,71 @@ semantic versioning.
 
 ### Added
 
+- Config v2 (`config-version = 2` in the entry file only) queue-local
+  environments: `[targets.X.queues.<alias>]` owns physical policy, limits,
+  stages, `provision-env`, `test` and local `environments.<name>` tables;
+  `[targets.X.environments.<name>]` is a reusable recipe with precedence
+  `T.container` -> same-named recipe -> local, scalar/array replacement, no deep
+  merge or inheritance chains, and no inherited host pins/private keys/find
+  host-home paths. Discovery fields move to `T.slurm.inspect.fields` and tests
+  to `Q.test`.
+- Config v2 client access trees under `[clients.<id>.access.<target>]`
+  (`max-jobs`, `shared-create`, optional `environment-limits`) and
+  `.queues.<alias>` (`environments`, `max-jobs`, `test`, `associations`,
+  `shared-use`), with omitted queue cap inheriting target, `min(queue, target)`
+  effective caps, zero disabling private starts, and no implicit default
+  environment or wildcard grants. Explicit v2-only `admin = true` authorizes
+  admin routes only and never widens access or limits.
+- Config v2 discovery-only stubs (empty/subset `{partition, test}` queues),
+  scoped client entry rights, per-queue `Q.test`, ambiguous physical-alias
+  rejection, and canonical offline drafts with separate ACL patch, pending
+  trust status, no host pins/hooks/secrets and no install/grants.
+- Config v2 deployment identity and isolation: per-queue-environment paths
+  under `T.container.storage-root` and resolved `home_base`, `container_user`
+  precedence (local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`, never
+  root), persistent per-client homes, protected `fakeroot` generation templates
+  with per-client/shared writable copies and concurrent-writer locks, and
+  `clean` mode requiring an operator-prepared SIF plus `sha256` digest with
+  `--fakeroot --containall --writable-tmpfs` and no sandbox build/downgrade.
+  Gateway exports frozen v2 identity settings including separate login
+  `COMPUTEMCP_PROVISION_ENV` and multi-line `COMPUTEMCP_COMPUTE_PROVISION_ENV`;
+  helper manifest/helper advertises additive `environment_support`.
+- Config v2 host-key trust: queue-local pins only; `accept-new` writes only to
+  the declaring `Q.environments.E` table under lock with atomic reload, and the
+  gateway exposes `enroll_environment_host_key`/`pin_queue_environment_host_key`
+  for explicit operator enrollment (no HTTP route/CLI subcommand at this
+  revision). Missing/stale pins fail closed; manifests exclude host pins.
+- Config v2 schema-3 job records freezing `environment`, `deployment_id`,
+  `deployment_identity`, `recipe_build_revision` and requested/omitted
+  selectors; canonical tuple quota accounting including target-wide
+  `environment-limits`, `environment_quota_exceeded`/`unsupported_history`
+  mappings, replay across reload/migration, and cleanup without quota release
+  on uncertainty.
+- Offline operator migration `computeMCP-gatewayctl
+  config-migrate-environments --config PATH [--output NEW_DIRECTORY] [--json]`:
+  report-only by default, never overwrites, validates the candidate with the
+  real loader and compares effective plans/argv/grants/costs/paths/trust;
+  blocks wildcards, implicit base/multi-preset identities, unresolved aliases,
+  visibility mismatches, unsafe destinations and unpriced/unmapped historical
+  charges; report only, no gateway/network/reload/live writes.
+- Config v2 CLI/MCP/HTTP/shim selectors: `--environment` on `target-sbatch`,
+  `target-shared`, `target-sbatch-test`, `target-draft`, `slurm-inspect` and
+  `job-diagnose`; typed `--set` overrides; approve access-tree flags
+  (`--access-json`/`--access`, `--access-target`, `--access-environment`,
+  `--access-queue-*`, `--access-environment-limit`) that cannot mix legacy
+  grants; optional `environment` on the six MCP tools' closed schemas; `--environment`
+  on `computeMCP-slurm` `sinfo`/`squeue`/`sacct`; additive capabilities
+  `capability_version=2`, `queue_environments`, `config_versions`,
+  `environment_support`; sanitized preview/status/usage/effective-rights fields;
+  legacy `--preset` deprecation warning and canonical-v2 pre-dispatch rejection.
+- Config v2 documentation and fixtures: `examples/config-v2.example.toml`,
+  `docs/config-v2.md`, updated `config.example.toml` (v1 preserved, v2
+  commented), configuration/operations/provisioning/architecture/troubleshooting
+  references, README, skill, and docs-contract tests covering real v2 example
+  loading with synthetic tokens, CLI/MCP surface sync, links/anchors and
+  security/rollback/migration/site sections. Acceptance summary QE01-QE23 is
+  documented for the integration suite.
+
 - Policy-controlled native Slurm extension: named queue profiles under
   `[targets.X.slurm.queues.<alias>]` with partition, explicit account/QoS or
   explicit site-default booleans, complete node/allocation/stage replacement,
@@ -68,6 +133,17 @@ semantic versioning.
 
 ### Changed and compatibility notes
 
+- Config v2 is opt-in and never mixed: entry-only `config-version = 2`;
+  versionless files with v2 markers fail closed; legacy v1 configurations,
+  unprofiled targets, Docker/non-Slurm targets, legacy dotted environments and
+  shared behavior are unchanged (QE15). Canonical v2 targets reject preset
+  markers before dispatch; legacy targets accept `--preset` with a deprecation
+  notice; legacy targets reject `environment`. MCP closed schemas reject
+  `preset`. Schema 1/2 records remain readable and reconnect with stored
+  bindings; canonical replay against pre-schema-3 history and unmapped active
+  pool charges fail closed until reconciled. Old helpers without
+  `environment_support` fail closed with `unsupported` and no fallback.
+
 - Existing legacy configurations, targets, CLI calls, API payloads, persisted
   job fixtures, quota and shared behavior are preserved. The new schema is
   additive and there are no breaking changes for existing legacy configs. Any
@@ -90,6 +166,17 @@ semantic versioning.
 
 ### Security
 
+- Config v2 enforces gateway authority over queue-local environments: local
+  tables and recipes cannot add permissions, quota, looser limits, scheduler
+  parameters, host shell code, route credentials, storage roots or a more
+  permissive root mode; no inherited host pins/private keys/host-home;
+  `admin = true` authorizes admin routes only without widening grants; hidden
+  and absent names return identical not-found errors; physical-alias grants are
+  never unioned. Drafts and agent-facing outputs omit pins, hooks, secrets and
+  protected paths; clean SIFs require verified content/digest; fakeroot
+  templates are protected from per-client writable copies and concurrent
+  writers are refused/serialized.
+
 - Gateway-managed queue profiles and pools require explicit client grants and
   reject raw parameters, raw scheduler options, account/QoS/partition
   authority, scripts and environment overrides on managed paths. Legacy
@@ -108,6 +195,13 @@ semantic versioning.
   fake-tested only and require the operator checklist before enablement.
 
 ### Rollback
+
+- Config v2 rollback freezes new admissions/probes, reconciles/drains schema-3
+  v2 intents, and restores compatible config/client versions only when surviving
+  records are compatible. Keep the old format active until the offline migration
+  candidate is reviewed; never roll back quota state over live allocations,
+  delete legacy deployment directories/job records/client homes, or rely on an
+  old parser after a v2 failure. Full instructions are in `docs/config-v2.md`.
 
 - Back up TOML, token files, gateway state root, deployed bundle and active
   job bindings before migration. Roll back by freezing new dispatch and probes

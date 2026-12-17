@@ -8,6 +8,18 @@
 # The gateway TOML is the single source of truth for targets.  Values here are
 # never accepted from MCP clients.
 #
+# Two configuration schemas are supported:
+#   * Legacy / v1 (default): omit config-version. Existing keys and behavior
+#     below, including the commented legacy managed Slurm policy tables, stay
+#     valid and are parsed by the previous loader.
+#   * Config v2 (opt-in): add `config-version = 2` as the first bare key in the
+#     entry file only (never in an include fragment). Config v2 replaces
+#     legacy queue profiles/presets/bindings with queue-local environments and
+#     consolidates client policy in an access tree. Mixing v1/v2 fields or
+#     include files is rejected atomically. See examples/config-v2.example.toml
+#     and docs/config-v2.md for the complete synthetic v2 fixture. Never put
+#     real tokens, keys, pins or site paths into examples.
+#
 # Replace every "/home/USER" placeholder with your real home directory.  A
 # literal "USER" path parses fine but makes every exec/session fail with
 # "[Errno 2] No such file or directory".
@@ -589,13 +601,18 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # cpus-per-node = "cpus-per-task"
 
 # ---------------------------------------------------------------------------
-# Managed Slurm queues, inspection, discovery, drafts and tests (optional).
+# Managed Slurm queues, inspection, discovery, drafts and tests (optional,
+# legacy / v1 schema).  Everything below is commented out.  For new
+# deployments use config-version = 2 and the queue-local environment schema
+# documented in docs/config-v2.md and shown in examples/config-v2.example.toml;
+# this v1 block is preserved for existing configurations and rollback.
 #
-# Everything below is commented out.  Enabling any new policy table or key
-# switches the whole configuration to strict closed-schema validation: unknown
-# fields, duplicate option aliases and duplicate table leaves are rejected.
-# Legacy configurations without any of these keys keep their previous
-# behavior and parsing.  Existing targets and clients are unchanged.
+# Enabling any v1 policy table or key switches the whole configuration to
+# strict closed-schema validation: unknown fields, duplicate option aliases
+# and duplicate table leaves are rejected. Legacy configurations without any
+# of these keys keep their previous behavior and parsing. Existing targets and
+# clients are unchanged. In v2, T.slurm.queues, T.slurm.discovery,
+# T.slurm.tests and T.slurm.shared-create are rejected with migration hints.
 #
 # Named queues require an explicit resource pool and an explicit default queue;
 # discovery, test policies and pooled targets require a stable cluster_id
@@ -830,3 +847,230 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # max = 500
 # cursor-ttl-seconds = 600
 # cursor-max-offset = 10000
+
+# ---------------------------------------------------------------------------
+# Config v2: queue-local environments, access trees and deployment identity.
+#
+# Uncomment a v2 block only in a copy that has `config-version = 2` in its
+# entry file, and remove the conflicting legacy v1 forms above. Complete
+# synthetic fixture: examples/config-v2.example.toml. Full schema, examples,
+# migration, rollback, security boundaries, limits, site checklist and the
+# QE01-QE23 summary: docs/config-v2.md.
+#
+# Ownership: target T owns login/route/bundle/runtime/storage-root, common
+# settings and optional reusable recipes; queue Q owns physical partition,
+# account/QoS, limits, stages, provision-env, test policy and local
+# environments; client access tree owns rights and limits; a job freezes its
+# resolved deployment identity. Queue-local environments cannot add
+# permissions, quota, looser limits, host shell code or scheduler parameters.
+# ---------------------------------------------------------------------------
+# config-version = 2
+#
+# Entry-file rule: config-version = 2 is valid only in the entry file. An
+# absent version keeps the legacy v1 parser. Unsupported or mixed v1/v2
+# includes are rejected atomically; an old loader must never ignore v2 access
+# controls, so use a minimum-version preflight and never fall back.
+#
+# [targets.myTargetHost-v2]
+# ssh_targets = ["myTargetHost-v2"]
+# user = "site-login"
+# container_user = "ubuntu"              # local > recipe > target > SSH_USER > ubuntu; never root
+# client_key = "/home/USER/.ssh/computemcp_container"
+# route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_KEY"
+# host_key_check = "on"                  # or "accept-new" for reviewed first-pin enrollment
+# job_transport = "mux"
+# home_base = "/scratch/USER/computemcp/homes"   # optional; resolves once under target/queues/env
+# root_mode = "fakeroot"                 # target default; clean cannot be relaxed to fakeroot
+# auto_connect = false
+#
+# [targets.myTargetHost-v2.bundle]
+# source = "computemcp-container"
+# provision-env = ["module load apptainer"]
+#
+# [targets.myTargetHost-v2.container]
+# runtime = "apptainer"
+# storage-root = "/scratch/USER/computemcp"
+# image = "docker://ubuntu:24.04"
+# gpus = ["nvidia"]
+# build-location = "login"
+#
+# [targets.myTargetHost-v2.allocation]
+# single-node = "gpu-proportional"
+# multi-node = "full"
+# max-nodes = 2
+#
+# [targets.myTargetHost-v2.slurm]
+# resource-pool = "example-site"
+# default-queue = "gpu-v100"
+# shared-queue = "gpu-v100"              # fixed shared queue; full queue with default environment
+#
+# [targets.myTargetHost-v2.slurm.inspect]
+# operations = ["partitions", "jobs", "accounting", "diagnose"]
+# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+# timeout-seconds = 10
+# max-output-bytes = 262144
+# cache-seconds = 30
+#
+# Discovery fields live in T.slurm.inspect.fields (no v2 slurm.discovery list).
+# Test policy lives under each queue as Q.test (no v2 slurm.tests table):
+#
+# Reusable recipe T.environments.<name>: optional target-wide recipe defaults.
+# Precedence is T.container -> same-named recipe -> local Q.environments.<name>;
+# scalars and arrays replace, there is no deep merge and no inheritance chain,
+# and gpus = [] explicitly clears inherited GPU vendors. Recipes cannot carry
+# host_key_sha256, private keys, host-home paths, allocation defaults or
+# scheduler/queue policy. A recipe is not independently runnable or authorized.
+# [targets.myTargetHost-v2.environments.development]
+# image = "docker://ubuntu:24.04"
+# gpus = ["nvidia"]
+# container_user = "developer"
+# build-location = "login"
+#
+# Full runnable queue Q with policy, node shape, independent login/compute
+# hooks, optional Q.test and queue-local environments. Stubs are empty tables
+# or subset {partition, test}: they register discovery-only hardware, never
+# inherit T.node/stages/environment, cannot be default/shared queues and grant
+# nobody access. Discovery needs both a target queue entry and a client empty
+# queue entry plus enabled T.slurm.inspect. Promotion grants no client rights.
+# [targets.myTargetHost-v2.queues.gpu-v100]
+# partition = "gpu-v100-int"
+# account = "project123"
+# qos = "normal"
+# default-environment = "development"    # required when >1 local env; sole env may be implicit
+# default-time = "01:00:00"
+# max-time = "12:00:00"
+# max-nodes = 2
+# max-gpus-per-node = 4
+# max-cpus-per-node = 48
+# max-mem-per-node = "300000M"
+#
+# [targets.myTargetHost-v2.queues.gpu-v100.node]
+# cpus = 48
+# gpus = 4
+# memory = "300000M"
+#
+# [targets.myTargetHost-v2.queues.gpu-v100.provision-env]
+# login = ["module load apptainer"]
+# compute = ["module load apptainer", "module load openmpi/4.1"]   # multi-line allowed
+#
+# [targets.myTargetHost-v2.queues.gpu-v100.environments.development]
+# architecture = "x86_64"
+# root_mode = "fakeroot"
+# host_key_sha256 = "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY"
+# gpus-per-node = 1
+# walltime = "02:00:00"
+#
+# Clean mode requires an operator-prepared immutable SIF and expected digest;
+# it uses --fakeroot --containall --writable-tmpfs (not strictly read-only, no
+# sandbox build, no downgrade). fakeroot uses a protected generation template
+# plus isolated per-client/shared persistent writable roots; homes are keyed
+# by client and persist across generations. Paths: S/<target>/queues/<queue>/
+# environments/<environment>/{images,<gen>/sandbox|base.sif|manifest.json,
+# writable/<gen>/{agents/<client>,shared}/sandbox,home/{agents/<client>,shared}}.
+# [targets.myTargetHost-v2.queues.gpu-v100.environments.benchmark]
+# architecture = "x86_64"
+# container_user = "runner"
+# root_mode = "clean"
+# clean-image = "/scratch/operator/prepared/benchmark.sif"
+# image-digest = "sha256:REPLACE_WITH_64_HEX_DIGEST"
+# host_key_sha256 = "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY"
+# gpus-per-node = 4
+# walltime = "06:00:00"
+#
+# Discovery/test-only stub for hardware that is not runnable yet:
+# [targets.myTargetHost-v2.queues.next]
+# partition = "gpu-next"
+# [targets.myTargetHost-v2.queues.next.test]
+# pairs = [{account = "project123", qos = "normal"}]
+# max-nodes = 1
+# max-gpus-per-node = 1
+# max-cpus-per-node = 16
+# max-mem-per-node = "64000M"
+# max-time = "00:10:00"
+# max-attempts-per-draft = 5
+# min-interval-seconds = 15
+#
+# Client access tree. All grants and limits for a target live together; old
+# target lists, allowed_queues, queue_limits, slurm_discovery, slurm_tests and
+# shared_create are rejected in v2 with migration hints. Every v2 client
+# requires an access table (empty is allowed). Omitted target max-jobs defaults
+# to 1; omitted queue max-jobs inherits the target cap; effective queue cap is
+# min(queue, target); 0 disables new private starts; missing/empty environments
+# means no runnable environment (no implicit default); no wildcards. Rights are
+# additive only within explicit queues; omit an alias to hide it.
+# [clients.alpaka]
+# label = "Alpaka development"
+# # Optional explicit operator identity (v2-only boolean): authorizes admin
+# # routes such as reload/enrollment approval only; never grants target,
+# # queue or environment access and never widens limits. Legacy v1 admins
+# # remain targets = ["*"].
+# # admin = true
+# [clients.alpaka.access.myTargetHost-v2]
+# max-jobs = 2
+# shared-create = false                  # creation also needs shared-use, env grant and positive caps
+# # Optional target-wide cap across all queues for one environment name (grants no access):
+# [clients.alpaka.access.myTargetHost-v2.environment-limits]
+# development = 1
+# [clients.alpaka.access.myTargetHost-v2.queues.gpu-v100]
+# environments = ["development", "benchmark"]
+# max-jobs = 2
+# shared-use = false                     # allows fixed shared preview/attach with env grant
+# [clients.restricted]
+# label = "Development only"
+# [clients.restricted.access.myTargetHost-v2]
+# max-jobs = 1
+# [clients.restricted.access.myTargetHost-v2.queues.gpu-v100]
+# environments = ["development"]
+# max-jobs = 1
+# [clients.restricted.access.myTargetHost-v2.queues.next]
+# test = true                            # bounded TEST_ONLY only; requires Q.test, never submits
+# associations = true                    # requires inspect.fields own-associations
+# [clients.alpaka.resource_limits.example-site]
+# max-active-jobs = 2
+# max-total-nodes = 2
+# max-total-gpus = 8
+#
+# Host-key trust and accepted pins:
+# - Route trust (route_host_key_sha256/known_hosts) is separate from container
+#   deployment trust. Canonical queue environments own their host_key_sha256;
+#   target pins/recipes are never inherited.
+# - With host_key_check = "accept-new" and no target pin/known_hosts, an
+#   authorized explicit runnable queue/local environment may write an accepted
+#   pin under lock only to its declaring
+#   [targets.T.queues.Q.environments.E] table (comments/mode preserved, atomic
+#   reload; never recipes/siblings/target table). Existing pins are reused.
+#   Operator pin enrollment uses Gateway.enroll_environment_host_key /
+#   config.pin_queue_environment_host_key; no HTTP route or CLI subcommand is
+#   exposed at this revision. Missing/stale pins fail closed.
+# - Drafts with pending trust omit host pins, hooks, secrets and protected
+#   paths; they never install or grant access. Pending trust must be resolved
+#   by operator pin enrollment before a canonical job can run.
+#
+# Migration (`config-migrate-environments`) is operator-only, offline and
+# report-only by default; --output writes a validated candidate only into a new
+# or empty directory and never overwrites. It preserves legacy effective plans,
+# ACLs, costs, paths (reported as path_changes) and pins, blocks wildcards,
+# implicit base/multi-preset identities, unresolved aliases, visibility
+# mismatches and unpriced/unmapped historical charges, and never copies tokens
+# or secrets. Keep the old config active until review and cutover:
+#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml
+#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml \
+#     --output /tmp/computemcp-v2-candidate --json
+#
+# Legacy compatibility and rollback:
+# - Absent config-version keeps old parsing (unprofiled/Docker/legacy dotted
+#   environments/shared behavior). Legacy targets accept --preset with a
+#   deprecation warning; canonical v2 targets reject presets before dispatch
+#   (never ignore and submit). Legacy targets reject --environment. Old request
+#   IDs replay only on identical intent; schema 1/2 records stay readable and
+#   canonical replay against pre-schema-3 records fails closed.
+# - v2 requires a compatible gateway/helper (`environment_support`); an old
+#   helper returns explicit unsupported with no fallback. Roll back by freezing
+#   new admissions/probes, reconciling/draining active jobs, then restoring
+#   compatible config/clients; never restore a stale quota snapshot over live
+#   allocations, never delete job state/deployment directories, and keep the
+#   original config until candidate review. Security boundary: no agent
+#   config-write, no secrets/hooks/pins in drafts, no privileged local keys or
+#   scheduler injection, hidden/absent names indistinguishable. Site-dependent
+#   checks are fake-tested only; complete the site checklist before enabling.
+#   Unsupported/deferred scope and QE01-QE23 summary: docs/config-v2.md.

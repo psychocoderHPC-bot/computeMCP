@@ -308,12 +308,15 @@ workflow, quotas, and reconciliation, and
 
 ## Managed Slurm queues, inspection and validation
 
-A policy-enabled Slurm target can define named queue profiles, a resource pool,
-scoped inspection, discovery and scheduler TEST_ONLY grants. Existing configs
-and targets without these new keys keep their legacy behavior. The full
-reference, permissions matrix, JSON/TOML examples, C05 worked GPU example,
-migration, rollback and site checklist are in
-[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md).
+The legacy v1 managed Slurm schema lets a policy-enabled target define named
+queue profiles, a resource pool, scoped inspection, discovery and scheduler
+TEST_ONLY grants. Existing configs and targets without these new keys keep
+their legacy behavior. The full v1 reference, permissions matrix, JSON/TOML
+examples, C05 worked GPU example, migration, rollback and site checklist are in
+[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md). New deployments
+should evaluate config v2 below, which keeps the same safety invariants and
+replaces presets/bindings and target-wide grant lists with queue-local
+environments and access trees.
 
 ```toml
 # Synthetic excerpt: queue profile, pool and client grants (merge into a target).
@@ -404,6 +407,110 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   **Site-dependent checks are fake-tested only**; complete the operator site
   checklist before enabling any queue or grant.
 
+## Config v2: queue-local environments
+
+Config v2 is opt-in (`config-version = 2` in the entry file only); configs
+without it keep the legacy v1 parser unchanged. A target defines queues once,
+each queue owns physical policy/limits/stages/test policy, and each queue-local
+environment owns its recipe, preferred resources, deployment identity and
+optional host pin. Changing only job size uses a typed override instead of a
+new environment. The complete synthetic fixture is
+[examples/config-v2.example.toml](examples/config-v2.example.toml); the full
+reference, deployment paths, migration, rollback, limits, security boundaries,
+site checklist and QE01-QE23 summary are in
+[docs/config-v2.md](docs/config-v2.md).
+
+```toml
+config-version = 2
+
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "gpu-v100"
+
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+max-time = "12:00:00"
+max-nodes = 2
+max-gpus-per-node = 4
+max-cpus-per-node = 48
+max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+[clients.alpaka]
+# token/token_hash/label stay on the client; credentials never go in access.
+[clients.alpaka.access.rosi]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 2
+```
+
+- `T.environments.<name>` tables are reusable recipes, not runnable targets.
+  Precedence is `T.container` defaults, same-named recipe, then local
+  `Q.environments.<name>`; scalars/arrays replace, there are no deep merges or
+  inheritance chains, and host pins/private keys/host-home/allocation defaults
+  are never inherited. Discovery fields move to `T.slurm.inspect.fields`; test
+  policy moves to `Q.test`. Stubs are empty/subset `{partition, test}` queues.
+- Client policy is `clients.<id>.access.<target>` (`max-jobs` default 1,
+  `shared-create` false, optional `environment-limits`) and
+  `.queues.<alias>` (`environments`, `max-jobs` inheriting the target cap,
+  `shared-use` false, `test`, `associations`). Missing/empty environments mean
+  no runnable environment; `0` disables new private starts; no wildcards or
+  hidden-name disclosure. `admin = true` is an explicit v2-only admin-route
+  identity that never widens target/queue/environment access or limits.
+- Deployment paths are
+  `S/<target>/queues/<queue>/environments/<environment>/{images,writable,home}`;
+  `home_base` resolves once and homes are per client. `container_user`
+  precedence is local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`.
+  `fakeroot` uses a protected generation template plus isolated persistent
+  writable copies (concurrent writers refused/serialized); `clean` requires an
+  operator-prepared SIF and `sha256` digest, uses
+  `--fakeroot --containall --writable-tmpfs`, and never downgrades or builds a
+  writable sandbox. Queue-local pins are written only to the declaring local
+  environment table under `accept-new`; operator pin enrollment uses the gateway
+  API (no CLI/HTTP route at this revision), and pending-trust drafts omit pins,
+  hooks and secrets and never install or grant access.
+- CLI/MCP/API additions: `--environment` on `target-sbatch`, `target-shared`,
+  `target-sbatch-test`, `target-draft`, `slurm-inspect` and `job-diagnose`;
+  MCP optional `environment` on six tools; shim `--environment` on
+  `sinfo`/`squeue`/`sacct`; approve access-tree flags (`--access-target`,
+  `--access-environment`, `--access-queue-*`, `--access-environment-limit`,
+  `--access-json`) that cannot mix with legacy grant flags. Capabilities add
+  `capability_version=2`, `queue_environments`, `config_versions` and
+  `environment_support`; old helpers without it fail closed with `unsupported`.
+- Migration: `computeMCP-gatewayctl config-migrate-environments --config PATH
+  [--output NEW_DIRECTORY] [--json]` is offline and report-only by default,
+  never overwrites, validates with the real loader and blocks wildcards,
+  implicit base/multi-preset identities, unresolved aliases, visibility
+  mismatches, unsafe paths and unpriced history. Keep the old format active
+  until review. Canonical v2 targets reject `--preset` before dispatch; legacy
+  targets warn and forward it; MCP closed schemas reject `preset`.
+- Rollback and security: freeze new admissions/probes, reconcile/drain active
+  jobs, then restore compatible config/clients; never restore stale quota over
+  live allocations, delete state/deployment dirs/homes, or rollback
+  schema-3 work to an incompatible parser. Queue-local environments cannot add
+  permissions, quota, host code, scheduler parameters, credentials or a more
+  permissive root mode; drafts never apply themselves. All repository tests are
+  fake-tested only; complete the config v2 site checklist before enabling.
+
 ## Host-key verification
 
 The wizard writes `host_key_check = "off"` if you leave the fingerprint blank.
@@ -464,10 +571,16 @@ after recreating. Full reference in [docs/provisioning.md](docs/provisioning.md)
 - [docs/operations.md](docs/operations.md) - running the gateway, the
   `computeMCP-gatewayctl` operator CLI, the enrollment lifecycle, the shipped
   systemd unit, the HTTP API, the MCP bridge setup, and the Terok Shield.
+- [docs/config-v2.md](docs/config-v2.md) - config v2 queue-local environments,
+  access trees, stubs, deployment identity/clean/fakeroot/homes, host trust,
+  CLI/MCP/HTTP/shim delta, offline migration, legacy compatibility, rollback,
+  security boundaries, limits, site checklist and QE01-QE23 summary.
+- [examples/config-v2.example.toml](examples/config-v2.example.toml) - complete
+  synthetic config v2 fixture.
 - [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) - managed Slurm
-  queue profiles, resource pools, permissions, inspection, drafts, scheduler
-  validation, CLI/MCP/HTTP/shim reference, C05 worked example, migration,
-  rollback and site limitations.
+  legacy v1 queue profiles, resource pools, permissions, inspection, drafts,
+  scheduler validation, CLI/MCP/HTTP/shim reference, C05 worked example,
+  migration, rollback and site limitations.
 - [docs/troubleshooting.md](docs/troubleshooting.md) - how to read
   `last_error` and a symptom-to-fix table.
 - [docs/architecture.md](docs/architecture.md) - component diagram, the

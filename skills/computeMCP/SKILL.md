@@ -1,6 +1,6 @@
 ---
 name: computeMCP
-description: Use the Terok `compute` MCP to work on remote development/compute containers. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queue profiles, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
+description: Use the Terok `compute` MCP to work on remote development/compute containers. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queue profiles, config v2 queue-local environments and access trees, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
 ---
 
 # computeMCP
@@ -172,13 +172,13 @@ Job states: `submitting`, `pending`, `starting`, `ready`, `stopping`,
 Tools:
 
 ```
-computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?)
-computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?)
+computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?)
+computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?)
 computeMCP_job_list(target?)                  # own private jobs + each shared job
 computeMCP_job_status(job_id)                 # state, slurm_job_id, root_mode, home, base_digest, node
 computeMCP_job_wait(job_id, timeout=30.0)     # wait for ready or terminal
 computeMCP_job_stop(job_id)                   # cancel, safe to repeat
-computeMCP_job_diagnose(job_id)               # owned job state/reason/estimate, never cancels
+computeMCP_job_diagnose(job_id, environment?) # owned job state/reason/estimate, never cancels
 ```
 
 ### 1.2 Managed Slurm queues, inspection and validation
@@ -333,6 +333,98 @@ Safety rules for managed Slurm:
   [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md). All
   site-dependent checks are fake-tested only; the operator must complete the
   site checklist before enabling queues or grants.
+
+### 1.3 Config v2 queue-local environments and access trees
+
+Some targets use config v2 (`config-version = 2` in the operator entry file):
+queues own physical policy/limits/stages, queue-local environments own the
+container recipe and default job size, and clients receive explicit access
+trees. Read `slurm_capabilities` from `computeMCP_status(target)`; v2 adds
+`capability_version = 2`, `queue_environments`, `config_versions = [1, 2]` and
+`environment_support`, and lists only permitted environment names with resolved
+default resources/architecture, `default_environment`, queue limits,
+`can_submit`/`can_test`/`can_associate`/`runnable`/`discovery_only`/`stub` and
+sanitized reasons. If `environment_support` is false (old helper/manifest), stop:
+canonical environment jobs fail closed with `unsupported` and zero dispatch.
+
+```
+# Select a queue and queue-local environment; override only job size.
+computeMCP_job_preview(target="rosi", queue="gpu-v100", environment="benchmark")
+computeMCP_job_preview(target="rosi", queue="gpu-v100",
+                       environment="development", overrides={"gpus-per-node": 2})
+computeMCP_job_start(target="rosi", kind="private", queue="gpu-v100",
+                     environment="development", overrides={"gpus-per-node": 2},
+                     request_id="example-42")
+
+# Read-only inspection narrowed to one environment.
+computeMCP_slurm(target="rosi", operation="partitions", environment="development")
+computeMCP_job_test(target="rosi", queue="gpu-v100", environment="development",
+                    walltime="00:10:00")
+computeMCP_job_diagnose(job_id="job-example", environment="development")
+```
+
+- The environment parameter is optional and uses the literal target-name
+  grammar; wildcards are rejected locally. Query environments/queues only from
+  capabilities. Hidden/absent names return the same `not_found`. Omitting the
+  environment selects only the permitted default (or sole local environment);
+  if it is forbidden or missing, the call fails closed — there is no fallback.
+- A recipe name matching the target recipe inherits `T.container` then that
+  recipe then local values (scalars/arrays replace; no deep merge/chain; host
+  pins/private keys/host-home are never inherited). You never supply image,
+  container account, root mode, storage/home paths, host pin, scheduler options
+  or hooks; these are operator policy or typed gateway overrides (`--root-mode`
+  only where the policy allows). `clean` and `fakeroot` are fixed when the
+  operator configures them; never ask for a downgrade.
+- Typed overrides remain only `nodes`, `gpus-per-node`, `cpus-per-node`,
+  `mem-per-node`, `mode`; `walltime` is the request duration. Local defaults are
+  conveniences, not caps or fresh quota. Queue `max-jobs` inherits the target
+  cap; `environment-limits` is a target-wide cap across queues. Displayed
+  `max-jobs` counts private pending/running/cancelling/uncertain jobs, not
+  attaches/previews/tests; shared work counts physically in the pool separately.
+- Shared v2 uses the pinned `shared-queue` default environment. Attaching needs
+  `shared-use` plus the named environment grant; creation also needs
+  `shared-create` and positive allowances. Rejections: `environment_quota_exceeded`,
+  `queue_quota_exceeded`, `job_limit_exceeded`, `shared_create_denied`. No
+  overrides, different environment, root/home changes or implicit shared
+  creation (connect/exec/refresh never creates shared work).
+- Stubs are discovery-only (empty queue entry in your access tree: filtered
+  inventory/offline draft only) or test-only (`test=true` with a created
+  `Q.test` policy and approved pair). They have no default environment,
+  allocation or submission right; promotion of a stub to a runnable queue does
+  not grant you submission. Physical partition selectors matching multiple
+  logical aliases are rejected as ambiguous — use the logical queue alias.
+- Drafts on v2 targets return a canonical local config fragment plus a separate
+  proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
+  secrets and protected paths are omitted; drafts never install or grant
+  access. A test grant never submits, never returns a job id and never creates a
+  job; queue-form `computeMCP_job_test` accepts `environment`, draft form rejects
+  it.
+- `admin = true` is an operator identity for admin routes (reload/enrollment
+  approval/operator views) and never grants target/queue/environment access or
+  widens limits. You never have config-write, migration, install, unredacted
+  export, host pin enrollment or reload tools. Operator-only commands:
+  `computeMCP-gatewayctl config-migrate-environments --config PATH
+  [--output NEW_DIRECTORY] [--json]` (offline report/candidate, report-only
+  default, never overwrites),
+  `approve REQUEST_ID --access-target ... --access-environment ...
+  --access-queue-max-jobs ... --access-queue-test ... --access-queue-associations
+  ... --access-queue-shared-use ... --access-environment-limit ...` (or `--access-json`), plus `--environment`
+  on `target-sbatch`, `target-shared`, `target-sbatch-test`, `target-draft`,
+  `slurm-inspect`, `job-diagnose` and the shim `sinfo`/`squeue`/`sacct`
+  (`--environment`). Legacy `--preset` on legacy targets warns; canonical v2
+  rejects it before dispatch. MCP closed schemas have no `preset` and reject it
+  locally. Old v1 targets reject `environment` explicitly; never fall back or
+  trick a legacy target into accepting it.
+- Host-key trust: a canonical environment's pin lives only on its local queue
+  environment. `accept-new` writes only there under operator control; missing
+  pins fail closed, and explicit operator pin enrollment is a gateway/config
+  action, not an agent action. Do not relax host-key checks. Container
+  provisioning supports multi-line compute hooks (`COMPUTEMCP_COMPUTE_PROVISION_ENV`)
+  separately from login hooks; agents never supply or inject hook lines.
+- Legacy v1 behavior and `--preset` compatibility above remain for legacy
+  targets; read [docs/config-v2.md](../../docs/config-v2.md) for the full v2
+  schema, migration, rollback, security boundaries, limits, site checklist and
+  QE01-QE23 summary. All site checks are fake-tested only.
 
 Rules:
 
@@ -570,12 +662,12 @@ target `pip install --no-index --find-links DIR --target pylibs tabulate` and
 | `computeMCP_targets()` | List available systems + `sharing`/`node_info`/`agent` (do this first) |
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
 | `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?)` | Start the shared job or submit a private Slurm job; optional managed queue/walltime |
-| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?)` | Sanitized preview; never reserves, opens or submits |
-| `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`) |
-| `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete |
-| `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector; never submits or returns a job id |
-| `computeMCP_job_diagnose(job_id)` | Owned job state/reason/estimate and safe suggestion; never cancels or resubmits |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?)` | Start the shared job or submit a private Slurm job; optional managed queue/walltime and config v2 queue-local environment |
+| `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?)` | Sanitized preview; never reserves, opens or submits |
+| `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`); v2 environment narrows scope |
+| `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
+| `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |
+| `computeMCP_job_diagnose(job_id, environment?)` | Owned job state/reason/estimate and safe suggestion; never cancels or resubmits; v2 environment must match |
 | `computeMCP_job_list(target?)` | List your private jobs plus shared jobs |
 | `computeMCP_job_status(job_id)` | One job's state and effective settings |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal; leaves the job intact |
@@ -706,9 +798,15 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   Remote agents lack the Terok skills: review every result locally before
   trusting or reporting it.
 - For managed Slurm targets, read `slurm_capabilities` from
-  `computeMCP_status`; use only granted queue aliases, closed inspection
-  operations and typed overrides. Never send raw scheduler options, scripts,
-  account/QoS/partition authority or free-form parameters.
+  `computeMCP_status`; use only granted queue aliases/environments, closed
+  inspection operations and typed overrides. Never send raw scheduler options,
+  scripts, account/QoS/partition authority or free-form parameters.
+- On config v2 targets, read `queue_environments` and `environment_support`;
+  use only permitted `environment` names and fail closed on missing capability
+  or `unsupported`. Respect `shared-use`/`shared-create`, stub/test-only scope,
+  environment limits, pending-trust drafts and `admin` boundaries. Never rely
+  on legacy preset/environment fallbacks; legacy v1 sections above remain for
+  legacy targets.
 - Keep discovery, scheduler testing, submission and installation separate.
   Preview reserves nothing, TEST_ONLY never submits or returns a job id, a
   test pass is not a submission grant, drafts never write live config and only
@@ -722,5 +820,9 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   the safe error and operator action; do not fall back to a less restricted
   command or the shim's native binary.
 - Read [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md) for the
-  permissions matrix, CLI/MCP/HTTP reference, worked examples, migration,
-  rollback and site checklist. Site-dependent checks are fake-tested only.
+  legacy v1 permissions matrix, CLI/MCP/HTTP reference, worked examples,
+  migration, rollback and site checklist, and
+  [docs/config-v2.md](../../docs/config-v2.md) for config v2 queue-local
+  environments, access trees, deployment paths, migration, rollback, security
+  boundaries, limits, site checklist and QE01-QE23 summary. Site-dependent
+  checks are fake-tested only.

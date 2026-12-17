@@ -33,6 +33,9 @@ the same key-only sshd hardening.
 
 These are **fragments** of `~/.config/computeMCP-gateway/config.toml`.
 Copy the `[targets.X]` / nested-table block into your own config file.
+The config v2 example is a complete synthetic entry file (`config-version = 2`)
+rather than a fragment; see [docs/config-v2.md](../docs/config-v2.md). Never
+install an example over an existing file or use real credentials.
 
 Each example is TOML-valid and parseable by `python3 -c
 "import tomllib; tomllib.load(open(...))"`. The file is valid TOML **on its
@@ -47,6 +50,7 @@ duplicate-sections).
 | [`slurm-gpu-apptainer.toml`](./slurm-gpu-apptainer.toml) | Slurm + GPU + Apptainer bundle target (workflow A, canonical HPC) | Slurm on the cluster, Apptainer on login+compute, shared storage | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root`, `partition` | Parsed by the gateway at `reload`; helper runs on remote |
 | [`non-slurm-docker-host.toml`](./non-slurm-docker-host.toml) | Non-Slurm Docker-host bundle target (workflow A, single dev box) | Docker on the route host; no scheduler needed | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root` | parsed above |
 | [`manual-connect-recovery.toml`](./manual-connect-recovery.toml) | Manual target: `provision_command` + `connect_command` + `close_command` (workflow B, no `[bundle]` block) | Operator-maintained scripts on the remote, container already exists | The three command argvs (absolute paths) | parsed above |
+| [`config-v2.example.toml`](./config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, access trees, stubs, clean/fakeroot and deployment identity | Config v2 compatible gateway/helper; Apptainer prepared SIF and synthetic token file for loading | SSH aliases, pins, images, modules, accounts, paths, hardware, `[auth] token_file` | Full gateway configuration loaded by the gateway/tests |
 
 ## Quick start for each example
 
@@ -92,6 +96,13 @@ ssh <remote-host> chmod +x ~/.config/computeMCP-gateway/ensure-container.sh
 #   connect_command = ["/home/USER/.config/computeMCP-gateway/ensure-container.sh"]
 #   connect_command_mode = "on_failure"   # or "always"
 ```
+
+**Config v2 queue-local environments:**
+
+The complete synthetic fixture is [`config-v2.example.toml`](./config-v2.example.toml).
+It uses placeholder pins/images/paths and requires a tokens file; load it with
+synthetic tokens in tests or replace every value for a real site after reviewing
+[docs/config-v2.md](../docs/config-v2.md), migration and the site checklist.
 
 **Workflow A targets (bundle):**
 

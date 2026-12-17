@@ -198,7 +198,9 @@ cluster. Their full semantics are documented in
 The `[targets.X.container]` block is described in
 [section 2.7](#27-targetsxcontainer-block) below. Managed queue profiles,
 resource pools, inspection and typed helper transport are described in
-[slurm-managed-queues.md](slurm-managed-queues.md).
+[slurm-managed-queues.md](slurm-managed-queues.md). Config v2 queue-local
+environments, deployment paths, clean/fakeroot root modes and isolation are
+described in [config-v2.md](config-v2.md) and section 5 below.
 
 ### 1.6 Multi-node allocations
 
@@ -569,7 +571,94 @@ ssh  <remote-host> chmod +x  ~/.config/computeMCP-gateway/ensure-container.sh
 
 ---
 
-## 5. Examples index
+## 5. Config v2 deployment identity and isolation
+
+Config v2 (`config-version = 2` in the entry file only) resolves a queue-local
+environment into one frozen deployment identity before build, submit or
+reattach. The deployment root is the existing `T.container.storage-root` (`S`);
+let `D = S/<target>/queues/<queue>/environments/<environment>`:
+
+```text
+D/images/<generation>/sandbox/                         protected build template
+D/images/<generation>/base.sif                         verified clean artifact
+D/images/<generation>/manifest.json                    immutable provenance
+D/writable/<generation>/agents/<client>/sandbox/       persistent private root
+D/writable/<generation>/shared/sandbox/                shared job root
+D/home/agents/<client>/                                default private home
+D/home/shared/                                         default shared home
+```
+
+- `T.home_base`, when set, resolves once to
+  `<home_base>/<target>/queues/<queue>/environments/<environment>` instead of
+  `D/home`; it never stacks a legacy dotted-environment suffix. Components are
+  validated against traversal and symlink escapes. Homes are keyed by
+  authenticated client, persist across jobs and generations, and are never
+  copied, chowned or deleted by rebuilds. `clean_home` is a safe relative
+  subdirectory below the private home; shared jobs reject it.
+- Container account precedence is local environment > same-named recipe >
+  target `container_user` > gateway `COMPUTEMCP_SSH_USER` > `ubuntu`. The route
+  login `user` is unchanged. The effective account must be a valid non-root
+  username and is used for the build generation, `COMPUTEMCP_SSH_USER`, SSH
+  server `AllowUsers`/authorized keys, container home, file/PTY/mux/reconnect
+  paths. A mismatch fails closed; never retry as root/site/ubuntu.
+- `root_mode` resolves local > recipe > target. `fakeroot` builds the protected
+  generation template once under a lock, verifies its manifest and gives each
+  client (or the shared job) an isolated persistent writable copy; a second
+  concurrent writer exits 75 before build/start. `clean` requires an
+  operator-prepared `clean-image` SIF and expected `image-digest`
+  (`sha256:<64 hex>`), verifies regular non-symlink content and hash,
+  materializes an immutable 0444 `D/images/<gen>/base.sif` if absent, verifies
+  the prepared image account and runs with `--fakeroot --containall
+  --writable-tmpfs` (disposable writes; not strictly read-only, no sandbox
+  build, no fakeroot/clean downgrade). A missing artifact, digest/account
+  mismatch or explicit image/build conflict fails closed. A host key embedded
+  in a shared SIF is never cloned; trusted provisioning supplies the scoped SSH
+  identity.
+- Gateway → helper v2 settings add the frozen identity and protected paths.
+  `bundle.environment_settings_for_plan` emits `COMPUTEMCP_QUEUE`,
+  `COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
+  `COMPUTEMCP_RECIPE_BUILD_REVISION`, `COMPUTEMCP_ENVIRONMENT_DIR`,
+  `COMPUTEMCP_IMAGE_DIR`, `COMPUTEMCP_SANDBOX_DIR` (template),
+  `COMPUTEMCP_WRITABLE_SANDBOX_DIR`, `COMPUTEMCP_HOME_BASE`,
+  `COMPUTEMCP_SSH_USER`, `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
+  `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
+  `COMPUTEMCP_PROVISION_ENV` (login hooks) and
+  `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line allowed).
+  Login and compute hooks are independently resolved from the queue
+  `provision-env` table; environments cannot inject host code. Previews blank
+  protected paths and hooks; they never expose pins, storage/home roots,
+  clean-image paths or credentials.
+- Manifests record target/queue/environment/deployment id/generation/recipe
+  revision, root mode, account, runtime, image/gpus/build-location,
+  architecture and clean identity, and deliberately exclude the host pin.
+  Submit and attach verify the manifest and clean artifact; mismatches return
+  `manifest_missing`/`deployment_mismatch` and fail closed. Detach/operator
+  cleanup remains available. Rotating the queue-local pin changes the
+  deployment digest while generation reuse stays possible; old jobs reattach
+  only through their stored identity.
+- Host-key trust: route trust is separate from container deployment trust.
+  Queue-local environments own `host_key_sha256` (never inherited from target
+  or recipe). `host_key_check = "accept-new"` with no target pin/known_hosts
+  may write an accepted pin only to the declaring
+  `[targets.T.queues.Q.environments.E]` table under lock while preserving
+  comments/mode and reloading atomically. Operator enrollment uses
+  `Gateway.enroll_environment_host_key`/`config.pin_queue_environment_host_key`;
+  no CLI/HTTP route is exposed at this revision. Missing pins fail closed;
+  do not use `host_key_check = "off"` as a workaround.
+- Run staging/draft validation without building, running hooks or acquiring
+  pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
+  build images, start containers or submit jobs. If the helper/manifest lacks
+  `environment_support`, canonical environment plans fail closed with
+  `unsupported`.
+
+Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
+SIF content and SHA-256, UID/GID and home permissions, shared storage visibility
+and locks on the real site before enabling v2 environments. See
+[config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes).
+
+---
+
+## 6. Examples index
 
 The full six-column table is at
 [`examples/README.md`](../examples/README.md). Inline summary:
@@ -582,6 +671,7 @@ The full six-column table is at
 | [`examples/slurm-gpu-apptainer.toml`](../examples/slurm-gpu-apptainer.toml) | Slurm + GPU + Apptainer bundle target (workflow A) | Slurm cluster, Apptainer on login and compute nodes, login/compute shared storage | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root`, `partition` | Gateway config parse; helper runs on login/compute nodes | `[targets.X.bundle]`, `[targets.X.container]`, `[targets.X.slurm.*]` |
 | [`examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host.toml) | Non-Slurm Docker-host bundle target (workflow A) | Docker on the route host; no Slurm needed | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root` | Gateway config parse; helper runs on the route node | `[targets.X.bundle]`, `[targets.X.container]` |
 | [`examples/manual-connect-recovery.toml`](../examples/manual-connect-recovery.toml) | Manual target: `provision_command` + `connect_command` + `close_command` (workflow B) | Operator-maintained scripts on the remote host, Docker container exists | `provision_command` / `close_command` / `connect_command` absolute paths | Gateway config parse; scripts run on the remote host | `provision_command`, `close_command`, `connect_command` (no `[bundle]` block) |
+| [`examples/config-v2.example.toml`](../examples/config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, access trees, stubs, clean/fakeroot and deployment identity | Config v2 compatible gateway/helper, Apptainer prepared SIF for clean mode, synthetic token file for loading | SSH aliases, pins, images, modules, accounts, paths, hardware, token file | Gateway config loader/tests; helper runs on login/compute nodes | `config-version = 2`, `T.queues`, `Q.environments`, `clients.<id>.access`, `T.slurm.inspect.fields`, `Q.test` |
 
 `examples/README.md` holds the index page with usage and prerequisites. It is
 not itself an executable example, so it is not listed in the table above.

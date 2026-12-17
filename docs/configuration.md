@@ -3,8 +3,16 @@
 This is the detailed configuration reference for the computeMCP gateway. The
 gateway is configured in TOML; this file documents every key the loader
 accepts, with exact key names, types, defaults, constraints, and error
-behavior. Examples are realistic but simplified; for a fully commented
+behavior. Examples are realistic but simplified; for a fully commented legacy
 template start from [config.example.toml](../config.example.toml).
+
+Two schemas are supported. Without `config-version`, the legacy v1 schema
+documented here is unchanged. Adding `config-version = 2` to the entry file
+only selects the queue-local environment schema documented in
+[config-v2.md](config-v2.md) and
+[examples/config-v2.example.toml](../examples/config-v2.example.toml); mixing
+v1 and v2 fields or include files is rejected atomically. The v1 managed
+Slurm sections below are preserved for existing deployments and rollback.
 
 Key conventions used throughout:
 
@@ -223,6 +231,16 @@ Uniqueness: two clients must not resolve to the same token hash. The loader
 checks this explicitly (ordering is insertion order, so the error names the
 two affected ids); a directly built authenticator also fails closed with
 `multiple clients share the same token`.
+
+**Config v2 clients** replace `targets`, `job_limits`, `allowed_queues`,
+`queue_limits`, `slurm_discovery`, `slurm_tests` and `shared_create` with a
+required `access` tree keyed by target (`max-jobs`, `shared-create`, `queues`,
+`environment-limits`), where each queue entry carries `environments`,
+`max-jobs`, `test`, `associations` and `shared-use`. `resource_limits.<pool>`
+stays on the client. An explicit boolean `admin = true` is v2-only and
+authorizes administrator routes only; it never grants target/queue/environment
+access or widens limits. The v2 client, access, limit, shared-use and admin
+semantics are specified in [config-v2.md](config-v2.md).
 
 ## 8. `[targets.<name>]` — route and tunnel scalars
 
@@ -653,6 +671,12 @@ target with a login of its own, not an environment.
 How environments share the connection is described in
 [Operations](operations.md#environments).
 
+On a canonical Slurm target in config v2, `T.environments.<name>` tables are
+reusable recipes rather than runnable dotted targets. Runnable environments are
+declared as `[targets.<name>.queues.<alias>.environments.<env>]`, selected with
+the `environment` parameter/flag, and resolved by the v2 recipe/allocation
+precedence. See [config-v2.md](config-v2.md#2-queue-local-environments-and-recipes).
+
 ## 13. `[targets.<name>.bundle]`
 
 Names the helper bundle the gateway deploys to provision the container.
@@ -807,28 +831,48 @@ and [slurm-managed-queues.md](slurm-managed-queues.md#71-computemcp-gatewayctl).
 - `--dry-run`: preview the allocation without connecting, opening the route,
   starting a shared job, or submitting a private job.
 
-`target-shared` also accepts `--root-mode {fakeroot,clean}` and
-`--clean-home PATH`. A shared job always mounts the shared home, so
-`--clean-home` changes the recorded request, not the shared-home mount.
-`target-shared` requires an already open route (`target-open` first) and never
-opens a connection.
+`target-shared` also accepts `--environment ENVIRONMENT` for config v2
+canonical targets (the fixed shared queue/default environment is pinned; a
+different environment, overrides, root/home changes or downgrade are rejected),
+`--root-mode {fakeroot,clean}` and `--clean-home PATH`. A shared job always
+mounts the shared home, so `--clean-home` changes the recorded request, not the
+shared-home mount. `target-shared` requires an already open route
+(`target-open` first) and never opens a connection. Legacy `--preset` is
+accepted with a deprecation warning on legacy targets and rejected before any
+HTTP call on canonical v2 targets.
 
-`target-sbatch` also accepts `--queue QUEUE` and `--walltime HH:MM:SS` for
-managed queue profiles, `--root-mode {fakeroot,clean}`, `--clean-home PATH`,
-and `--request-id ID` (an idempotency key; reusing it with different settings is
-rejected). It requires an already open route (`target-open` first) and never
-opens a connection. Omitting `--queue` and `--walltime` keeps the legacy
-payload; `--dry-run` calls only the preview route.
+`target-sbatch` also accepts `--queue QUEUE`, `--environment ENVIRONMENT` and
+`--walltime HH:MM:SS` for managed profiles/queue-local environments,
+`--root-mode {fakeroot,clean}`, `--clean-home PATH`, and `--request-id ID` (an
+idempotency key; reusing it with different settings is rejected). It requires
+an already open route (`target-open` first) and never opens a connection.
+Omitting `--queue`, `--environment` and `--walltime` keeps the legacy payload;
+`--dry-run` calls only the preview route. Legacy `--preset` prints a
+deprecation warning and is forwarded on legacy targets; canonical v2 targets
+reject it before dispatch. Other v2-aware selectors: `target-sbatch-test
+--environment`, `target-draft --environment`, `slurm-inspect --environment`,
+`job-diagnose --environment`, and `config-migrate-environments --config PATH
+[--output NEW_DIRECTORY] [--json]` (offline report/candidate generator; see
+[config-v2.md](config-v2.md#8-migration-from-legacy-v1)).
 
 `approve` accepts repeatable `--job-limit TARGET=N` entries plus additive
 managed-grant flags: `--allowed-queue TARGET=QUEUE`,
 `--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`,
 `--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, and
-`--resource-limit POOL:KEY=VALUE`. The gateway writes the maps into the new
-`[clients.<id>]` grant keys, reloads the config, and returns the applied grants
-in the approval response. A job limit of `0` disables private submissions on
-that target for the approved client. Grants are never widened by token
-rotation or reload.
+`--resource-limit POOL:KEY=VALUE`. Config v2 grants use the access tree instead:
+`--access-json JSON` (alias `--access`),
+`--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+`--access-environment TARGET:QUEUE:ENV`,
+`--access-queue-max-jobs TARGET:QUEUE=N`,
+`--access-queue-test TARGET:QUEUE=BOOL`,
+`--access-queue-associations TARGET:QUEUE=BOOL`,
+`--access-queue-shared-use TARGET:QUEUE=BOOL`, and
+`--access-environment-limit TARGET:ENV=N`. Legacy grant flags cannot be mixed
+with access flags. The gateway writes the maps into `[clients.<id>]` (v1
+grants) or `[clients.<id>.access.*]` (v2), reloads the config, and returns the
+applied grants in the approval response. A job limit of `0` disables private
+submissions at that scope for the approved client. Grants are never widened by
+token rotation or reload.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
 `jobs [target]`, `job <job-id>`, and `job-cancel <job-id>` for the same
@@ -862,7 +906,11 @@ The managed Slurm MCP tools (`computeMCP_slurm`, `computeMCP_job_preview`,
 `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`)
 and the additive `queue`/`walltime` options on `computeMCP_job_start` are
 documented in section 23 and
-[slurm-managed-queues.md](slurm-managed-queues.md#72-mcp-tools).
+[slurm-managed-queues.md](slurm-managed-queues.md#72-mcp-tools). Config v2 adds
+an optional `environment` parameter to `computeMCP_job_start`,
+`computeMCP_job_preview`, `computeMCP_slurm`, `computeMCP_target_draft`,
+`computeMCP_job_test` (queue form) and `computeMCP_job_diagnose`; the closed
+schemas reject unknown fields including `preset` before any HTTP call.
 
 ### `computeMCP-slurm`
 
@@ -873,9 +921,9 @@ for the full contract.
 | Flag / view | Meaning |
 |---|---|
 | `--target TARGET` | Required target name; may precede or follow the view. |
-| `sinfo [--queue Q]` | Maps to the `partitions` inspection operation. |
-| `squeue [--queue Q]` | Maps to the `jobs` inspection operation. |
-| `sacct -j/--job-id JOB_ID` | Maps to the `accounting` inspection operation for one owned managed job. |
+| `sinfo [--queue Q] [--environment ENV]` | Maps to the `partitions` inspection operation. |
+| `squeue [--queue Q] [--environment ENV]` | Maps to the `jobs` inspection operation. |
+| `sacct -j/--job-id JOB_ID [--environment ENV]` | Maps to the `accounting` inspection operation for one owned managed job. |
 | `--cursor CURSOR` | Opaque cursor from a previous page. |
 | `--json` | Print the sanitized inspection page JSON instead of a local table. |
 
@@ -960,6 +1008,21 @@ target-level settings.
 | `COMPUTEMCP_HOME_BASE` | `target.home_base`, or `""` when unset. The bundle then uses its own default. |
 | `COMPUTEMCP_CORRELATION_TOKEN` | The scheduler-visible token the bundle passes to `sbatch` as a job comment for reconciliation. |
 
+On a config v2 queue-local environment, the gateway also resolves and exports
+the frozen deployment identity: `COMPUTEMCP_QUEUE`, `COMPUTEMCP_ENVIRONMENT`,
+`COMPUTEMCP_DEPLOYMENT_ID`, `COMPUTEMCP_RECIPE_BUILD_REVISION`,
+`COMPUTEMCP_ENVIRONMENT_DIR`, `COMPUTEMCP_IMAGE_DIR`, `COMPUTEMCP_SANDBOX_DIR`
+(template), `COMPUTEMCP_WRITABLE_SANDBOX_DIR` (selected private/shared copy),
+`COMPUTEMCP_HOME_BASE` (resolved once), `COMPUTEMCP_SSH_USER` (resolved
+container account), `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
+`COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
+`COMPUTEMCP_PROVISION_ENV` (login hooks) and
+`COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line allowed). These
+values are protected infrastructure details and are never returned raw to
+agents; previews blank protected paths/hooks. See
+[config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes) and
+[provisioning.md](provisioning.md#5-config-v2-deployment-identity-and-isolation).
+
 The bundle keeps the job's state under
 `<storage-root>/<target>/state/jobs/<job_id>/` on the cluster, which it
 derives from `COMPUTEMCP_STORAGE_ROOT`, `COMPUTEMCP_SYSTEM` and
@@ -1003,10 +1066,13 @@ there is always exactly one source of truth for the gateway's static
 behavior (the config file) and exactly one source for per-run decisions
 (`--set` / env / CLI).
 
-## 20. Managed Slurm policy tables
+## 20. Managed Slurm policy tables (legacy v1)
 
-These keys are additive. Existing configurations with no new policy keys keep
-legacy parsing and behavior. Once any new policy table or key appears in the
+These keys are the legacy v1 managed Slurm schema. Existing configurations with
+no new policy keys keep legacy parsing and behavior; new deployments use config
+v2 (`config-version = 2`), where queues move to `T.queues`, discovery fields to
+`T.slurm.inspect.fields`, tests to `Q.test`, and client grants to access trees
+(see [config-v2.md](config-v2.md)). Once any new policy table or key appears in the
 merged configuration (including `[resource_pools]`, `[drafts]` or
 `[pagination]`), closed-schema validation applies to the whole configuration:
 unknown keys and duplicate aliases are rejected. There is no environment
@@ -1030,7 +1096,11 @@ Partition, account, QoS, pool and cluster names are literal identifiers
 option fragments. Memory must convert exactly to whole MiB; time must convert
 exactly to whole minutes and be bounded.
 
-## 21. Client Slurm grants
+## 21. Client Slurm grants (legacy v1)
+
+These client keys belong to the legacy v1 schema. Config v2 replaces them with
+`clients.<id>.access.<target>` trees and optional `environment-limits`; see
+[config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
 
 | Client key | Type | Meaning |
 |---|---|---|
@@ -1054,7 +1124,7 @@ Optional top-level `[pagination]` keys: `default` (100), `max` (500),
 be at least `pagination.default`. See the frozen defaults table in
 [slurm-managed-queues.md](slurm-managed-queues.md#10-limits-and-defaults).
 
-## 23. Managed Slurm CLI, MCP and shim
+## 23. Managed Slurm CLI, MCP and shim (legacy v1 unless noted)
 
 New `computeMCP-gatewayctl` commands:
 
@@ -1081,9 +1151,33 @@ keep legacy payloads. New routes return structured JSON errors and a
 `Retry-After` header on 429. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 
+## 24. Config v2 (queue-local environments)
+
+Config v2 is selected only by `config-version = 2` in the entry file. It moves
+the queue collection to `[targets.<name>.queues.<alias>]`, adds runnable
+`[targets.<name>.queues.<alias>.environments.<env>]` tables, keeps
+`T.environments.<name>` as reusable recipes, moves discovery fields to
+`T.slurm.inspect.fields` and queue tests to `Q.test`, and consolidates client
+policy under `clients.<id>.access.<target>` with optional `environment-limits`
+and v2-only `admin = true`. Recipe precedence is `T.container` then same-named
+recipe then local environment, with scalars/arrays replacing and no deep merge,
+inheritance chains, host pin or privileged-key inheritance. Allocation
+precedence is queue defaults, local environment defaults, then typed request
+overrides.
+
+The full v2 key reference, deployment paths, clean/fakeroot and home contract,
+accept-new/operator pin enrollment, CLI/MCP/HTTP/shim delta, migration,
+rollback, security boundaries, limits, site checklist, unsupported/deferred
+items and QE01-QE23 summary are in [config-v2.md](config-v2.md). Complete
+synthetic fixture:
+[examples/config-v2.example.toml](../examples/config-v2.example.toml).
+Legacy v1 tables above remain valid when `config-version` is absent.
+
 ## Cross-references
 
-- Example configuration: [config.example.toml](../config.example.toml)
+- Example configuration (legacy v1): [config.example.toml](../config.example.toml)
+- Config v2 example: [examples/config-v2.example.toml](../examples/config-v2.example.toml)
+- Config v2 reference: [config-v2.md](config-v2.md)
 - Overview and quick start: [README.md](../README.md)
 - Managed Slurm queues, inspection, drafts and validation:
   [slurm-managed-queues.md](slurm-managed-queues.md)

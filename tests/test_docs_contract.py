@@ -532,3 +532,395 @@ def test_security_rollback_and_site_limitation_sections_present():
         "permission",
     ):
         assert phrase.lower() in managed.lower(), f"managed doc omits {phrase}"
+
+
+# ---------------------------------------------------------------------------
+# Config v2: canonical example, CLI/MCP surface, docs/skill sync and sections
+# ---------------------------------------------------------------------------
+
+V2_EXAMPLE = REPO / "examples" / "config-v2.example.toml"
+V2_DOC = REPO / "docs" / "config-v2.md"
+V2_MCP_ENV_TOOLS = (
+    "computeMCP_job_start",
+    "computeMCP_job_preview",
+    "computeMCP_slurm",
+    "computeMCP_target_draft",
+    "computeMCP_job_test",
+    "computeMCP_job_diagnose",
+)
+
+
+def _write_synthetic_tokens(tmp_path: Path) -> Path:
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'
+        'restricted = "synthetic-v2-restricted"\n'
+    )
+    return tokens
+
+
+def test_config_v2_example_loads_with_real_loader(tmp_path):
+    from compute_mcp.slurm_policy import QueueProfile, StubQueue
+
+    assert V2_EXAMPLE.is_file(), "examples/config-v2.example.toml missing"
+    raw = tomllib.loads(V2_EXAMPLE.read_text())
+    assert raw["config-version"] == 2
+    assert "targets" in raw and "clients" in raw
+    tokens = _write_synthetic_tokens(tmp_path)
+    config = load_config(V2_EXAMPLE, token_file=str(tokens))
+    assert config.config_version == 2
+    snapshot = config.policy_snapshot
+    assert snapshot is not None
+    assert snapshot.config_version == 2
+    assert "rosi" in config.targets
+    assert "rosi" not in set(config.clients)
+    assert set(snapshot.targets["rosi"].queues) == {
+        "gpu-v100",
+        "gpu-h100",
+        "cpu-new",
+        "next",
+    }
+    target = snapshot.targets["rosi"]
+    assert target.inspect is not None
+    assert "own-associations" in target.inspect.fields
+    assert "development" in config.targets["rosi"].environment_recipes
+
+    v100 = target.queues["gpu-v100"]
+    assert isinstance(v100, QueueProfile)
+    assert v100.partition == "gpu-v100-int"
+    assert v100.default_environment == "development"
+    assert set(v100.environments) == {"development", "benchmark"}
+    assert v100.environments["development"].root_mode == "fakeroot"
+    assert v100.environments["development"].gpus_per_node == 1
+    assert v100.environments["development"].container_user == "developer"
+    benchmark = v100.environments["benchmark"]
+    assert benchmark.root_mode == "clean"
+    assert benchmark.image_digest.startswith("sha256:")
+    assert benchmark.container_user == "runner"
+    assert v100.provision_env.compute == (
+        "module load apptainer",
+        "module load openmpi/4.1",
+    )
+
+    h100 = target.queues["gpu-h100"]
+    assert isinstance(h100, QueueProfile)
+    assert h100.environments["development"].gpus_per_node == 2
+    # The same-named recipe is deployed independently on another queue.
+    assert (
+        h100.environments["development"].host_key_sha256
+        != v100.environments["development"].host_key_sha256
+    )
+
+    cpu_new = target.queues["cpu-new"]
+    assert isinstance(cpu_new, StubQueue)
+    assert cpu_new.partition == "cpu-new"
+    nxt = target.queues["next"]
+    assert isinstance(nxt, StubQueue)
+    assert nxt.partition == "gpu-next"
+    assert nxt.test is not None
+
+    alpaka = snapshot.clients["alpaka"].access["rosi"]
+    assert alpaka.max_jobs == 2
+    assert alpaka.shared_create is False
+    assert alpaka.queues["gpu-v100"].environments == frozenset(
+        {"development", "benchmark"}
+    )
+    assert alpaka.queues["gpu-v100"].max_jobs == 2
+    assert alpaka.queues["gpu-h100"].environments == frozenset({"development"})
+    assert alpaka.queues["gpu-h100"].max_jobs == 1
+    assert alpaka.queues["cpu-new"].environments == frozenset()
+    assert alpaka.queues["next"].test is True
+    assert alpaka.queues["next"].associations is True
+
+    restricted = snapshot.clients["restricted"].access["rosi"]
+    assert restricted.max_jobs == 1
+    assert set(restricted.queues) == {"gpu-v100"}
+    assert restricted.queues["gpu-v100"].environments == frozenset({"development"})
+    assert restricted.queues["gpu-v100"].max_jobs == 1
+
+
+def test_legacy_config_example_still_loads_v1():
+    config = load_config(REPO / "config.example.toml")
+    assert config.config_version == 1
+    assert config.clients and config.targets
+    assert config.policy_snapshot is not None
+
+
+def test_config_v2_docs_snippets_parse():
+    assert V2_DOC.is_file(), "docs/config-v2.md missing"
+    blocks = _fenced_blocks(V2_DOC.read_text())
+    assert any(language == "toml" for language, _ in blocks)
+    assert any(language == "json" for language, _ in blocks)
+    for language, body in blocks:
+        if language == "toml":
+            tomllib.loads(body)
+        elif language == "json":
+            json.loads(body)
+    # The documented config v2 example is itself valid TOML.
+    tomllib.loads(V2_EXAMPLE.read_text())
+
+
+def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
+    parser = build_control_parser()
+    subcommands = _subcommands(parser)
+    assert "config-migrate-environments" in subcommands
+    expected = {
+        "target-sbatch": {
+            "--queue",
+            "--environment",
+            "--set",
+            "--walltime",
+            "--root-mode",
+            "--clean-home",
+            "--request-id",
+            "--dry-run",
+            "--preset",
+        },
+        "target-shared": {
+            "--environment",
+            "--set",
+            "--root-mode",
+            "--clean-home",
+            "--dry-run",
+            "--preset",
+        },
+        "target-sbatch-test": {"--environment", "--queue", "--set", "--walltime"},
+        "target-draft": {"--environment", "--partition", "--name", "--set"},
+        "slurm-inspect": {"--environment", "--queue", "--job-id", "--partition", "--cursor"},
+        "job-diagnose": {"--environment"},
+        "config-migrate-environments": {"--config", "--output", "--json"},
+        "approve": {
+            "--access-json",
+            "--access",
+            "--access-target",
+            "--access-environment",
+            "--access-queue-max-jobs",
+            "--access-queue-test",
+            "--access-queue-associations",
+            "--access-queue-shared-use",
+            "--access-environment-limit",
+            "--resource-limit",
+        },
+    }
+    for command, flags in expected.items():
+        available = _option_strings(subcommands[command])
+        missing = flags - available
+        assert not missing, f"{command} missing v2 flags {sorted(missing)}"
+        help_text = subcommands[command].format_help()
+        for flag in flags:
+            assert flag in help_text, f"{command} help omits {flag}"
+
+    shim_parser = build_shim_parser()
+    views = _subcommands(shim_parser)
+    for view in SHIM_VIEWS:
+        assert "--environment" in _option_strings(views[view])
+        assert "--environment" in views[view].format_help()
+
+    for path in (REPO / "docs" / "operations.md", V2_DOC):
+        text = path.read_text()
+        for flag in (
+            "--environment",
+            "--access-target",
+            "--access-environment-limit",
+            "config-migrate-environments",
+        ):
+            assert flag in text, f"{path.name} omits {flag}"
+    skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
+    for term in (
+        "config-migrate-environments",
+        "--environment",
+        "--access-target",
+        "--access-environment-limit",
+    ):
+        assert term in skill, f"skill omits {term}"
+
+
+def test_mcp_v2_environment_parameters_exist_in_closed_tool_set():
+    import ast
+
+    source = (REPO / "src" / "compute_mcp" / "mcp_server.py").read_text()
+    tree = ast.parse(source)
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for tool in V2_MCP_ENV_TOOLS:
+        assert tool in functions, f"mcp_server.py missing {tool}"
+        fn = functions[tool]
+        names = [arg.arg for arg in fn.args.args + fn.args.kwonlyargs]
+        assert "environment" in names, f"{tool} missing environment parameter"
+        positional = fn.args.args
+        kwonly = fn.args.kwonlyargs
+        defaults = [None] * (len(positional) - len(fn.args.defaults)) + list(
+            fn.args.defaults
+        )
+        all_defaults = dict(zip([a.arg for a in positional], defaults))
+        all_defaults.update(dict(zip([a.arg for a in kwonly], fn.args.kw_defaults)))
+        default = all_defaults.get("environment")
+        assert isinstance(default, ast.Constant) and default.value is None, (
+            f"{tool} environment default must be None"
+        )
+    # The six tools remain in the closed-schema list and the public tool list.
+    for tool in V2_MCP_ENV_TOOLS:
+        assert f'"{tool}"' in source
+    closed_call = source.rsplit("_close_tool_schemas(", 1)[1]
+    for tool in V2_MCP_ENV_TOOLS:
+        assert f'"{tool}"' in closed_call.split(")", 1)[0]
+    # No MCP tool exposes migration or preset parameters.
+    assert "config-migrate-environments" not in source
+    assert "preset" not in " ".join(
+        arg.arg
+        for tool in V2_MCP_ENV_TOOLS
+        for arg in functions[tool].args.args + functions[tool].args.kwonlyargs
+    )
+
+
+def test_config_v2_docs_and_skill_cover_required_topics():
+    text = V2_DOC.read_text()
+    headings = _headings(V2_DOC)
+    for anchor in (
+        "1-version-dispatch-includes-and-ownership",
+        "2-queue-local-environments-and-recipes",
+        "3-client-access-trees-limits-and-shared-use",
+        "4-discovery-stubs-and-scheduler-test-policy",
+        "5-deployment-identity-root-modes-and-homes",
+        "6-host-key-trust-accept-new-and-operator-pins",
+        "7-cli-mcp-http-and-shim-delta",
+        "8-migration-from-legacy-v1",
+        "9-legacy-compatibility-and-deprecation",
+        "10-security-boundaries-and-threat-model",
+        "11-limits-and-defaults",
+        "12-rollback",
+        "13-site-checklist-and-limitations",
+    ):
+        assert anchor in headings, f"docs/config-v2.md missing anchor {anchor}"
+    lower = text.lower()
+    for phrase in (
+        "config-version = 2",
+        "entry file",
+        "queue-local",
+        "no deep merge",
+        "gpus = []",
+        "t.environments",
+        "t.queues",
+        "t.slurm.inspect.fields",
+        "q.test",
+        "max-jobs",
+        "shared-create",
+        "shared-use",
+        "environment-limits",
+        "admin = true",
+        "stub",
+        "pending trust",
+        "clean-image",
+        "image-digest",
+        "fakeroot",
+        "home_base",
+        "container_user",
+        "accept-new",
+        "host_key_sha256",
+        "config-migrate-environments",
+        "rollback",
+        "security",
+        "site checklist",
+        "unsupported/deferred",
+        "site-dependent checks are fake-tested only",
+        "qe01",
+        "qe23",
+        "multi-line",
+        "no http route or `gatewayctl` subcommand",
+    ):
+        assert phrase in lower, f"docs/config-v2.md omits {phrase}"
+    for qe in range(1, 24):
+        assert f"qe{qe:02d}" in lower, f"docs/config-v2.md omits QE{qe:02d}"
+
+    skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
+    skill_lower = skill.lower()
+    for phrase in (
+        "config v2",
+        "queue-local environments",
+        "environment_support",
+        "queue_environments",
+        "environment-limits",
+        "shared-use",
+        "shared-create",
+        "admin = true",
+        "pending trust",
+        "config-migrate-environments",
+        "--environment",
+        "--access-target",
+        "multi-line compute hooks",
+        "computemcp_compute_provision_env",
+        "never supply image",
+        "no fallback",
+        "hidden/absent names",
+    ):
+        assert phrase in skill_lower, f"skill omits {phrase}"
+    # Required legacy v1 skill sections and commands remain for QE12/QE15.
+    for legacy in (
+        "slurm_capabilities",
+        "gpus-per-node",
+        "fail closed",
+        "fake-tested only",
+        "shared_create",
+        "draft_id",
+        "computeMCP-slurm",
+        "slurm-inspect",
+        "target-sbatch-test",
+    ):
+        assert legacy.lower() in skill_lower, f"skill lost legacy term {legacy}"
+
+    # Config example comments must document both modes without becoming v2.
+    example = (REPO / "config.example.toml").read_text()
+    example_lower = example.lower()
+    for phrase in (
+        "config-version = 2",
+        "legacy / v1",
+        "queues.gpu-v100",
+        "environments.development",
+        "inspect.fields",
+        "q.test",
+        "environment-limits",
+        "shared-create",
+        "shared-use",
+        "admin = true",
+        "clean-image",
+        "image-digest",
+        "home_base",
+        "root_mode",
+        "accept-new",
+        "host_key_sha256",
+        "config-migrate-environments",
+        "pending trust",
+        "rollback",
+        "security boundary",
+        "site checklist",
+        "unsupported/deferred",
+        "qe01-qe23",
+        "multi-line",
+    ):
+        assert phrase in example_lower, f"config.example.toml omits v2 note {phrase}"
+
+    readme = (REPO / "README.md").read_text()
+    for term in (
+        "config-v2.example.toml",
+        "docs/config-v2.md",
+        "config-migrate-environments",
+        "environment-limits",
+        "admin = true",
+        "environment_support",
+        "fake-tested only",
+    ):
+        assert term in readme, f"README omits {term}"
+    changelog = (REPO / "CHANGELOG.md").read_text()
+    for term in (
+        "config v2",
+        "config-migrate-environments",
+        "environment-limits",
+        "admin = true",
+        "QE01-QE23",
+        "rollback",
+        "security",
+    ):
+        assert term.lower() in changelog.lower(), f"CHANGELOG omits {term}"
