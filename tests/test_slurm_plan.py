@@ -968,6 +968,109 @@ def test_test_only_rendering_mandatory_flag_identical_options_and_script():
     verify_rendered_plan(plan, test_only)
 
 
+def _raw_with_test_policy() -> dict:
+    raw = copy.deepcopy(base_raw())
+    raw["clients"]["A"]["slurm_tests"] = {"rosi": ["gpu"]}
+    raw["targets"]["rosi"]["slurm"]["tests"] = {
+        "gpu": {
+            "pairs": [{"account": "proj", "qos": "normal"}],
+            "max-nodes": 2,
+            "max-gpus-per-node": 4,
+            "max-cpus-per-node": 96,
+            "max-mem-per-node": "256000M",
+            "max-time": "02:00:00",
+        }
+    }
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("use_site_account", "use_site_qos"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_site_default_test_plan_round_trips_effective_plan_resources_and_caps(
+    use_site_account, use_site_qos
+):
+    concrete_raw = _raw_with_test_policy()
+    concrete_snap = parse_config(concrete_raw).policy_snapshot
+    assert concrete_snap is not None
+    concrete = resolve_effective_plan(
+        concrete_snap,
+        PlanInput(
+            principal="A",
+            target="rosi",
+            kind="private",
+            queue="long",
+        ),
+        mode="test",
+    )
+    raw = _raw_with_test_policy()
+    profile = raw["targets"]["rosi"]["slurm"]["queues"]["long"]
+    if use_site_account:
+        profile.pop("account")
+        profile["use-site-account"] = True
+    if use_site_qos:
+        profile.pop("qos")
+        profile["use-site-qos"] = True
+    snap = parse_config(raw).policy_snapshot
+    assert snap is not None
+    plan = resolve_effective_plan(
+        snap,
+        PlanInput(
+            principal="A",
+            target="rosi",
+            kind="private",
+            queue="long",
+        ),
+        mode="test",
+    )
+    assert isinstance(plan.resources, ResourceVector)
+    assert plan.resources == concrete.resources
+    assert plan.node_shape == concrete.node_shape
+    assert plan.allocation_mode == concrete.allocation_mode
+    assert plan.association.account == (None if use_site_account else "proj")
+    assert plan.association.use_site_account is use_site_account
+    assert plan.association.qos == (None if use_site_qos else "normal")
+    assert plan.association.use_site_qos is use_site_qos
+    assert plan.plan_digest != concrete.plan_digest
+    rendered = plan.rendered
+    assert rendered.mode == "test_only"
+    assert rendered.sbatch_argv[-1] == "--test-only"
+    account_present = any(
+        arg == "--account" or arg.startswith("--account=") or arg.startswith("-A")
+        for arg in rendered.sbatch_argv
+    )
+    qos_present = any(
+        arg == "--qos" or arg.startswith("--qos=") or arg.startswith("-q")
+        for arg in rendered.sbatch_argv
+    )
+    assert account_present is (not use_site_account)
+    assert qos_present is (not use_site_qos)
+    verify_rendered_plan(plan, rendered)
+    test_only = render_plan(plan, mode="test_only")
+    assert test_only.sbatch_argv == rendered.sbatch_argv
+    assert test_only.srun_argv == rendered.srun_argv
+    assert test_only.sbatch_script == rendered.sbatch_script
+    assert test_only.plan_digest == plan.plan_digest
+    summary = plan_summary(plan)
+    assert summary["resources"] == {
+        "nodes": plan.resources.nodes,
+        "gpus": plan.resources.gpus,
+        "cpus": plan.resources.cpus,
+        "memory_mib": plan.resources.memory_mib,
+    }
+    assert summary["association"] == {
+        "account": None if use_site_account else "proj",
+        "use_site_account": use_site_account,
+        "qos": None if use_site_qos else "normal",
+        "use_site_qos": use_site_qos,
+    }
+    caps = snap.capabilities("A", "rosi")
+    assert caps.queue_profiles["long"]["use_site_account"] is use_site_account
+    assert caps.queue_profiles["long"]["use_site_qos"] is use_site_qos
+    assert caps.scheduler_test is True
+
+
 def test_test_only_removes_submission_only_protocol_flags():
     # A legacy target may carry protocol options in its configured stages; the
     # test-only variant strips those families and keeps allocation options.

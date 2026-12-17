@@ -11,12 +11,15 @@ acceptance matrix can point at concrete evidence.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
+from types import MappingProxyType
 
 import pytest
 
 from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.slurm_policy import (
+    Association,
     PlanInput,
     PlanInvalid,
     PolicyDenied,
@@ -907,6 +910,342 @@ def test_c03_test_mode_requires_physical_grant_pair_and_bounds():
             principal="A",
             target="rosi",
             queue="long",
+        )
+
+
+def _site_default_raw(*, account: bool, qos: bool) -> dict:
+    raw = base_raw()
+    profile = raw["targets"]["rosi"]["slurm"]["queues"]["long"]
+    if account:
+        profile.pop("account", None)
+        profile["use-site-account"] = True
+    if qos:
+        profile.pop("qos", None)
+        profile["use-site-qos"] = True
+    return raw
+
+
+def _has_selector(argv, canonical: str) -> bool:
+    short = {"account": "-A", "qos": "-q"}[canonical]
+    for arg in argv:
+        if (
+            arg == f"--{canonical}"
+            or arg.startswith(f"--{canonical}=")
+            or arg == short
+            or arg.startswith(short)
+        ):
+            return True
+    return False
+
+
+@pytest.mark.parametrize(
+    ("use_site_account", "use_site_qos", "expected_account", "expected_qos"),
+    [
+        (True, False, None, "normal"),
+        (False, True, "proj", None),
+        (True, True, None, None),
+    ],
+)
+def test_c03_site_default_queue_test_authorization_and_rendering(
+    use_site_account, use_site_qos, expected_account, expected_qos
+):
+    _, concrete_snap = snapshot_for()
+    concrete = plan_for(
+        concrete_snap,
+        mode="test",
+        principal="A",
+        target="rosi",
+        queue="long",
+    )
+    snap = snapshot_for(
+        _site_default_raw(account=use_site_account, qos=use_site_qos)
+    )[1]
+    plan = plan_for(
+        snap,
+        mode="test",
+        principal="A",
+        target="rosi",
+        queue="long",
+    )
+    assert isinstance(plan.association, Association)
+    assert plan.association.account == expected_account
+    assert plan.association.use_site_account is use_site_account
+    assert plan.association.qos == expected_qos
+    assert plan.association.use_site_qos is use_site_qos
+    # Effective plan, resources and capabilities stay consistent with the
+    # concrete association; only the association selectors change.
+    assert plan.resources == concrete.resources
+    assert plan.node_shape == concrete.node_shape
+    assert plan.allocation_mode == concrete.allocation_mode
+    assert plan.plan_digest != concrete.plan_digest
+    assert plan.rendered.mode == "test_only"
+    assert plan.rendered.sbatch_argv[-1] == "--test-only"
+    assert _has_selector(plan.rendered.sbatch_argv, "account") is (
+        not use_site_account
+    )
+    assert _has_selector(plan.rendered.sbatch_argv, "qos") is (
+        not use_site_qos
+    )
+    if not use_site_account:
+        assert f"--account={expected_account}" in plan.rendered.sbatch_argv
+    if not use_site_qos:
+        assert f"--qos={expected_qos}" in plan.rendered.sbatch_argv
+    verify_rendered_plan(plan, plan.rendered)
+    test_only = render_plan(plan, mode="test_only")
+    assert test_only.sbatch_argv == plan.rendered.sbatch_argv
+    assert test_only.srun_argv == plan.rendered.srun_argv
+    assert test_only.sbatch_script == plan.rendered.sbatch_script
+    summary = plan_summary(plan)
+    assert summary["association"] == {
+        "account": expected_account,
+        "use_site_account": use_site_account,
+        "qos": expected_qos,
+        "use_site_qos": use_site_qos,
+    }
+    caps = snap.capabilities("A", "rosi")
+    profile_caps = caps.queue_profiles["long"]
+    assert profile_caps["account"] == expected_account
+    assert profile_caps["qos"] == expected_qos
+    assert profile_caps["use_site_account"] is use_site_account
+    assert profile_caps["use_site_qos"] is use_site_qos
+    assert caps.scheduler_test is True
+    assert "test" in caps.operations
+
+
+@pytest.mark.parametrize(
+    ("use_site_account", "use_site_qos"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_c03_site_default_test_still_requires_client_test_grant(
+    use_site_account, use_site_qos
+):
+    raw = _site_default_raw(
+        account=use_site_account, qos=use_site_qos
+    )
+    raw["clients"]["A"]["slurm_tests"] = {"rosi": ["gpu-long"]}
+    _, snap = snapshot_for(raw)
+    with pytest.raises(PolicyDenied) as excinfo:
+        plan_for(
+            snap,
+            mode="test",
+            principal="A",
+            target="rosi",
+            queue="long",
+        )
+    assert excinfo.value.code == "operation_denied"
+    # Preview/submit rights are not widened by the site-default test fix.
+    preview = plan_for(snap, principal="A", target="rosi", queue="long")
+    assert preview.rendered.mode == "submit"
+    # Removing the test grant entirely also denies.
+    raw["clients"]["A"].pop("slurm_tests")
+    _, snap_ungranted = snapshot_for(raw)
+    with pytest.raises(PolicyDenied):
+        plan_for(
+            snap_ungranted,
+            mode="test",
+            principal="A",
+            target="rosi",
+            queue="long",
+        )
+
+
+def test_c03_mismatched_site_default_pairs_denied_by_test_policy():
+    # Site-default account with a concrete QoS outside the approved pairs.
+    raw = _site_default_raw(account=True, qos=False)
+    raw["targets"]["rosi"]["slurm"]["queues"]["long"]["qos"] = "debug"
+    _, snap = snapshot_for(raw)
+    with pytest.raises(PolicyDenied):
+        plan_for(
+            snap,
+            mode="test",
+            principal="A",
+            target="rosi",
+            queue="long",
+        )
+    # Concrete account outside the approved pairs with site-default QoS.
+    raw = _site_default_raw(account=False, qos=True)
+    raw["targets"]["rosi"]["slurm"]["queues"]["long"]["account"] = "other"
+    _, snap = snapshot_for(raw)
+    with pytest.raises(PolicyDenied):
+        plan_for(
+            snap,
+            mode="test",
+            principal="A",
+            target="rosi",
+            queue="long",
+        )
+    # accounts+qos test policy form checks the concrete side only.
+    raw = _site_default_raw(account=True, qos=False)
+    test_policy = raw["targets"]["rosi"]["slurm"]["tests"]["gpu"]
+    test_policy.pop("pairs")
+    test_policy["accounts"] = ["proj"]
+    test_policy["qos"] = ["normal"]
+    _, snap = snapshot_for(raw)
+    ok = plan_for(
+        snap,
+        mode="test",
+        principal="A",
+        target="rosi",
+        queue="long",
+    )
+    assert ok.association.account is None
+    bad_raw = _site_default_raw(account=True, qos=False)
+    bad_raw["targets"]["rosi"]["slurm"]["queues"]["long"]["qos"] = "debug"
+    bad_policy = bad_raw["targets"]["rosi"]["slurm"]["tests"]["gpu"]
+    bad_policy.pop("pairs")
+    bad_policy["accounts"] = ["proj"]
+    bad_policy["qos"] = ["normal"]
+    _, bad_snap = snapshot_for(bad_raw)
+    with pytest.raises(PolicyDenied):
+        plan_for(
+            bad_snap,
+            mode="test",
+            principal="A",
+            target="rosi",
+            queue="long",
+        )
+
+
+@pytest.mark.parametrize(
+    "association",
+    [
+        Association(
+            account="proj",
+            use_site_account=True,
+            qos="normal",
+            use_site_qos=False,
+        ),
+        Association(
+            account=None,
+            use_site_account=False,
+            qos="normal",
+            use_site_qos=False,
+        ),
+        Association(
+            account=None,
+            use_site_account=True,
+            qos="normal",
+            use_site_qos=True,
+        ),
+        Association(
+            account=None,
+            use_site_account=True,
+            qos=None,
+            use_site_qos=False,
+        ),
+        Association(
+            account=None,
+            use_site_account=1,
+            qos=None,
+            use_site_qos=True,
+        ),
+        Association(
+            account="proj",
+            use_site_account=False,
+            qos="normal",
+            use_site_qos="yes",
+        ),
+    ],
+)
+def test_c03_invalid_site_default_association_pairs_fail_closed(association):
+    _, snap = snapshot_for()
+    target_policy = snap.targets["rosi"]
+    queues = dict(target_policy.queues)
+    queues["long"] = dataclasses.replace(
+        queues["long"], association=association
+    )
+    bad_target = dataclasses.replace(
+        target_policy, queues=MappingProxyType(queues)
+    )
+    targets = dict(snap.targets)
+    targets["rosi"] = bad_target
+    bad_snap = dataclasses.replace(
+        snap, targets=MappingProxyType(targets)
+    )
+    for mode in ("preview", "test"):
+        with pytest.raises(PlanInvalid):
+            plan_for(
+                bad_snap,
+                mode=mode,
+                principal="A",
+                target="rosi",
+                queue="long",
+            )
+
+
+def test_c03_unprofiled_implicit_site_default_still_denied_for_tests():
+    raw = {
+        "clients": {
+            "A": {
+                "token": "tok",
+                "targets": ["legacy"],
+                "slurm_tests": {"legacy": ["gpu"]},
+            }
+        },
+        "resource_pools": {
+            "p": {
+                "max-active-jobs": 1,
+                "max-total-nodes": 1,
+                "max-total-gpus": 4,
+                "max-total-cpus": 96,
+                "max-total-memory": "256000M",
+                "max-submissions-per-minute": 1,
+                "max-inspections-per-minute": 1,
+                "max-tests-per-minute": 1,
+            }
+        },
+        "targets": {
+            "legacy": {
+                "transport": "direct",
+                "user": "agent",
+                "cluster_id": "cluster-legacy",
+                "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
+                "allocation": {
+                    "single-node": "gpu-proportional",
+                    "max-nodes": 1,
+                },
+                "slurm": {
+                    "resource-pool": "p",
+                    "sbatch": {
+                        "partition": "gpu",
+                        "time": "01:00:00",
+                        "ntasks-per-node": 1,
+                    },
+                    "sbatch-map": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gres",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
+                    "srun": {"ntasks-per-node": 1},
+                    "srun-map": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                    },
+                    "tests": {
+                        "gpu": {
+                            "pairs": [
+                                {"account": "proj", "qos": "normal"}
+                            ],
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 24,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "00:30:00",
+                        }
+                    },
+                },
+            }
+        },
+    }
+    _, snap = snapshot_for(raw)
+    with pytest.raises(PolicyDenied):
+        plan_for(
+            snap,
+            mode="test",
+            principal="A",
+            target="legacy",
+            overrides={"gpus-per-node": 1},
         )
 
 

@@ -1126,23 +1126,53 @@ def _derived_target(
         raise PlanInvalid("the requested target shape is not valid") from exc
 
 
+def _validate_association(
+    association: Association,
+) -> tuple[str | None, str | None]:
+    """Validate an association and return its concrete (account, qos).
+
+    An explicit site-default dimension is ``None`` with its boolean flag set
+    to ``True``; a named dimension is a non-empty string with the flag
+    ``False``.  Site-default values are never fabricated here.  Inconsistent
+    pairs (named plus site default, missing named value without the site flag,
+    or non-boolean flags) fail closed.
+    """
+    if not isinstance(association, Association):
+        raise PlanInvalid("queue association is inconsistent")
+    if (
+        type(association.use_site_account) is not bool
+        or type(association.use_site_qos) is not bool
+    ):
+        raise PlanInvalid("queue association is inconsistent")
+    if association.use_site_account:
+        if association.account is not None:
+            raise PlanInvalid("queue association is inconsistent")
+        account = None
+    else:
+        account = association.account
+        if not isinstance(account, str) or not account:
+            raise PlanInvalid("queue association is inconsistent")
+    if association.use_site_qos:
+        if association.qos is not None:
+            raise PlanInvalid("queue association is inconsistent")
+        qos = None
+    else:
+        qos = association.qos
+        if not isinstance(qos, str) or not qos:
+            raise PlanInvalid("queue association is inconsistent")
+    return account, qos
+
+
 def _profile_effective_stages(
     profile: QueueProfile, walltime_minutes: int
 ) -> Mapping[str, SlurmStageConfig]:
     association = profile.association
-    if association.use_site_account and association.account is not None:
-        raise PlanInvalid("queue association is inconsistent")
-    if not association.use_site_account and association.account is None:
-        raise PlanInvalid("queue association is inconsistent")
-    if association.use_site_qos and association.qos is not None:
-        raise PlanInvalid("queue association is inconsistent")
-    if not association.use_site_qos and association.qos is None:
-        raise PlanInvalid("queue association is inconsistent")
+    account, qos = _validate_association(association)
     sbatch_template = profile.stages.get("sbatch", SlurmStageConfig())
     srun_template = profile.stages.get("srun", SlurmStageConfig())
     sbatch_options: dict[str, object] = {"partition": profile.partition}
-    if not association.use_site_qos and association.qos is not None:
-        sbatch_options["qos"] = association.qos
+    if qos is not None:
+        sbatch_options["qos"] = qos
     sbatch_options["time"] = format_duration_minutes(walltime_minutes)
     for key, value in sbatch_template.options.items():
         if key in ("partition", "qos", "time", "account"):
@@ -1156,11 +1186,7 @@ def _profile_effective_stages(
     sbatch_stage = SlurmStageConfig(
         options=sbatch_options,
         mapping=dict(sbatch_template.mapping),
-        account=(
-            None
-            if association.use_site_account
-            else association.account
-        ),
+        account=account,
     )
     srun_stage = SlurmStageConfig(
         options=srun_options,
@@ -1237,14 +1263,7 @@ def _compute_profile_values(
     walltime_minutes: int,
 ) -> dict[str, object]:
     _validate_profile_bounds(profile)
-    if profile.association.use_site_account is True and profile.association.account is not None:
-        raise PlanInvalid("queue association is inconsistent")
-    if profile.association.use_site_qos is True and profile.association.qos is not None:
-        raise PlanInvalid("queue association is inconsistent")
-    if not profile.association.use_site_account and profile.association.account is None:
-        raise PlanInvalid("queue association is inconsistent")
-    if not profile.association.use_site_qos and profile.association.qos is None:
-        raise PlanInvalid("queue association is inconsistent")
+    _validate_association(profile.association)
     stages = _profile_effective_stages(profile, walltime_minutes)
     allocation = replace(
         profile.allocation, max_nodes=_effective_max_nodes(profile)
@@ -1544,6 +1563,7 @@ def _check_test_policy(
     node_shape: NodeShape,
     resources: ResourceVector,
     walltime_minutes: int,
+    site_default_authorized: bool,
 ) -> None:
     test_policy = target_policy.tests.get(partition)
     if test_policy is None:
@@ -1551,22 +1571,49 @@ def _check_test_policy(
     grant = client_policy.slurm_tests.get(target, frozenset())
     if partition not in grant:
         raise PolicyDenied("scheduler testing is not permitted")
-    account = (
-        None if association.use_site_account else association.account
-    )
-    qos = None if association.use_site_qos else association.qos
+    account, qos = _validate_association(association)
+    if (
+        association.use_site_account or association.use_site_qos
+    ) and not site_default_authorized:
+        # Only an explicit queue-profile site-default selection authorizes the
+        # scheduler default for tests; inferred legacy omissions stay denied.
+        raise PolicyDenied("scheduler testing is not permitted for this association")
     if test_policy.pairs is not None:
-        if account is None or qos is None:
-            raise PolicyDenied("scheduler testing is not permitted for this association")
         allowed_pairs = set(test_policy.pairs)
-        if (account, qos) not in allowed_pairs:
+        if not allowed_pairs:
+            raise PolicyDenied("scheduler testing is not permitted for this association")
+        if association.use_site_account and association.use_site_qos:
+            # Both dimensions are explicitly authorized site defaults by the
+            # queue profile; the test policy still bounds the request below.
+            pass
+        elif association.use_site_account:
+            # Only the concrete QoS is comparable to approved pairs; the
+            # explicit profile site-default account is never fabricated.
+            if not any(
+                pair_qos == qos for _pair_account, pair_qos in allowed_pairs
+            ):
+                raise PolicyDenied(
+                    "scheduler testing is not permitted for this association"
+                )
+        elif association.use_site_qos:
+            # Only the concrete account is comparable to approved pairs.
+            if not any(
+                pair_account == account
+                for pair_account, _pair_qos in allowed_pairs
+            ):
+                raise PolicyDenied(
+                    "scheduler testing is not permitted for this association"
+                )
+        elif (account, qos) not in allowed_pairs:
             raise PolicyDenied("scheduler testing is not permitted for this association")
     else:
-        if account is None or qos is None:
+        allowed_accounts = test_policy.accounts or ()
+        allowed_qos = test_policy.qos or ()
+        if not allowed_accounts or not allowed_qos:
             raise PolicyDenied("scheduler testing is not permitted for this association")
-        if account not in (test_policy.accounts or ()) or qos not in (
-            test_policy.qos or ()
-        ):
+        if (
+            not association.use_site_account and account not in allowed_accounts
+        ) or (not association.use_site_qos and qos not in allowed_qos):
             raise PolicyDenied("scheduler testing is not permitted for this association")
     if (
         resources.nodes > test_policy.max_nodes
@@ -1872,6 +1919,7 @@ def resolve_effective_plan(
                 node_shape=profile.node,
                 resources=values["resources"],
                 walltime_minutes=walltime_minutes,
+                site_default_authorized=True,
             )
         partition = values["partition"]
         association = values["association"]
@@ -1933,6 +1981,7 @@ def resolve_effective_plan(
                 node_shape=node_shape,
                 resources=resources,
                 walltime_minutes=walltime_minutes,
+                site_default_authorized=False,
             )
 
     runtime = (
@@ -2413,6 +2462,7 @@ def _validated_plan_render_inputs(
         or not isinstance(plan.stages, Mapping)
     ):
         raise PlanInvalid("effective plan fields are not valid")
+    _validate_association(plan.association)
     for value in (
         plan.resources.nodes,
         plan.resources.gpus,
