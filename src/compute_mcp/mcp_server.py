@@ -10,6 +10,7 @@ MCP Python SDK (v2 ``MCPServer``) with stdio transport.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import fnmatch
@@ -42,6 +43,41 @@ EXEC_TIMEOUT_PADDING = 30.0
 JOB_WAIT_MARGIN = 15.0
 # One public message for an unknown job and another client's job.
 JOB_NOT_FOUND_TEXT = "job not found"
+
+# Tool names exposed by build_server(); listed in the CLI help epilog.
+MCP_TOOL_NAMES: tuple[str, ...] = (
+    "computeMCP_targets",
+    "computeMCP_status",
+    "computeMCP_exec",
+    "computeMCP_job_start",
+    "computeMCP_job_preview",
+    "computeMCP_slurm",
+    "computeMCP_target_draft",
+    "computeMCP_job_test",
+    "computeMCP_job_diagnose",
+    "computeMCP_job_list",
+    "computeMCP_job_status",
+    "computeMCP_job_wait",
+    "computeMCP_job_stop",
+    "computeMCP_session_create",
+    "computeMCP_session_write",
+    "computeMCP_session_read",
+    "computeMCP_session_resize",
+    "computeMCP_session_close",
+    "computeMCP_sessions",
+    "computeMCP_file_read",
+    "computeMCP_file_read_base64",
+    "computeMCP_file_write",
+    "computeMCP_file_list",
+    "computeMCP_file_stat",
+    "computeMCP_file_mkdir",
+    "computeMCP_file_remove",
+    "computeMCP_file_rename",
+    "computeMCP_file_upload",
+    "computeMCP_file_upload_tree",
+    "computeMCP_file_download",
+    "computeMCP_file_chmod",
+)
 
 
 class GatewayRequestError(RuntimeError):
@@ -1247,14 +1283,30 @@ def build_server(client: GatewayClient) -> MCPServer:
     return mcp
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        prog="computeMCP-mcp",
+        description=(
+            "Run the computeMCP MCP server over stdio. It reads "
+            "COMPUTEMCP_GATEWAY and COMPUTEMCP_TOKEN from the environment and "
+            "speaks MCP on stdin/stdout to the authenticated gateway."
+        ),
+        epilog="Available tools:\n  " + "\n  ".join(MCP_TOOL_NAMES),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    # argparse handles -h/--help (exit 0) and rejects unknown arguments (exit 2).
+    build_parser().parse_args(argv)
     client = _client_from_env()
     mcp = build_server(client)
     try:
         mcp.run("stdio")
     finally:
         asyncio.run(client.close())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

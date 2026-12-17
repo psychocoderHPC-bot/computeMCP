@@ -2417,6 +2417,3 @@ class MuxTestHarness:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
-
-
-

@@ -775,3 +775,59 @@ async def test_status_passthrough_includes_slurm_capabilities():
     result = await server.call_tool("computeMCP_status", {"target": "rosi"})
     body = _content(result)
     assert body["slurm_capabilities"]["queue_profiles"] == ["short"]
+
+
+# -- CLI help surface (R14 GAP-3) ---------------------------------------------
+
+def test_mcp_cli_help_lists_tools_and_rejects_unknown_args(capsys):
+    from compute_mcp import mcp_server
+
+    with pytest.raises(SystemExit) as excinfo:
+        mcp_server.main(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "usage: computeMCP-mcp" in help_text
+    assert "stdio" in help_text
+    assert "COMPUTEMCP_GATEWAY" in help_text
+    assert "COMPUTEMCP_TOKEN" in help_text
+    for name in mcp_server.MCP_TOOL_NAMES:
+        assert name in help_text, name
+
+    with pytest.raises(SystemExit) as excinfo:
+        mcp_server.main(["--bogus"])
+    assert excinfo.value.code == 2
+    assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+
+
+async def test_mcp_help_lists_every_registered_tool(capsys):
+    from compute_mcp import mcp_server
+
+    registered = {
+        tool.name for tool in await mcp_server.build_server(None).list_tools()
+    }
+    assert registered == set(mcp_server.MCP_TOOL_NAMES)
+    with pytest.raises(SystemExit) as excinfo:
+        mcp_server.main(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    for name in sorted(registered):
+        assert name in help_text, name
+
+
+def test_mcp_main_runs_stdio_serving_when_no_help_requested(monkeypatch):
+    from compute_mcp import mcp_server
+
+    events = []
+
+    class FakeClient:
+        async def close(self):
+            events.append("close")
+
+    class FakeServer:
+        def run(self, transport):
+            events.append(("run", transport))
+
+    monkeypatch.setattr(mcp_server, "_client_from_env", FakeClient)
+    monkeypatch.setattr(mcp_server, "build_server", lambda client: FakeServer())
+    assert mcp_server.main([]) == 0
+    assert events == [("run", "stdio"), "close"]

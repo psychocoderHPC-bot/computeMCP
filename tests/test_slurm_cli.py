@@ -848,6 +848,78 @@ def test_t04_wheel_entry_points_manifest_package_data_and_help(tmp_path):
         assert needle in help_text
 
 
+def test_t04_console_scripts_help_non_empty():
+    repo = Path(__file__).resolve().parent.parent
+    scripts = {
+        "computeMCP-gateway": "compute_mcp.gateway",
+        "computeMCP-mcp": "compute_mcp.mcp_server",
+        "computeMCP-gatewayctl": "compute_mcp.control",
+        "computeMCP-handshake": "compute_mcp.handshake",
+        "computeMCP-slurm": "compute_mcp.slurm_cli",
+    }
+    bin_dir = Path(sys.executable).parent
+    env = dict(os.environ)
+    env.pop("COMPUTEMCP_GATEWAY", None)
+    env.pop("COMPUTEMCP_TOKEN", None)
+    for script, module in scripts.items():
+        installed = bin_dir / script
+        argv = (
+            [str(installed), "--help"]
+            if installed.is_file()
+            else [sys.executable, "-m", module, "--help"]
+        )
+        result = subprocess.run(
+            argv,
+            cwd=str(repo),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, (script, result.stdout, result.stderr)
+        assert result.stdout.strip(), (script, "empty help output")
+        assert "usage:" in result.stdout.lower(), (script, result.stdout)
+
+    # The MCP stdio bridge help is non-empty and names its tools.
+    mcp_help = subprocess.run(
+        [sys.executable, "-m", "compute_mcp.mcp_server", "--help"],
+        cwd=str(repo),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert mcp_help.returncode == 0, mcp_help.stderr
+    for needle in (
+        "computeMCP-mcp",
+        "stdio",
+        "computeMCP_targets",
+        "computeMCP_slurm",
+    ):
+        assert needle in mcp_help.stdout
+
+
+def test_t04_mcp_help_entry_point_unknown_args_fail_clearly():
+    bin_dir = Path(sys.executable).parent
+    installed = bin_dir / "computeMCP-mcp"
+    argv = (
+        [str(installed), "--bogus"]
+        if installed.is_file()
+        else [sys.executable, "-m", "compute_mcp.mcp_server", "--bogus"]
+    )
+    result = subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert "unrecognized arguments: --bogus" in result.stderr
+
+
 # ---------------------------------------------------------------------------
 # P03: two principals / foreign vs unknown remain indistinguishable
 # ---------------------------------------------------------------------------

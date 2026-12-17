@@ -2563,7 +2563,3 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
             "(S5a-owned)"
         )
     assert base + "bundle-manifest.json" in names
-
-
-
-
