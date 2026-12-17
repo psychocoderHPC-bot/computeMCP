@@ -28,6 +28,7 @@ from pydantic import StrictInt
 
 from .slurm_cli import (
     InterfaceError,
+    build_diagnose_body,
     build_draft_body,
     build_inspection_body,
     build_plan_body,
@@ -686,6 +687,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         clean_home: str | None = None,
         request_id: str | None = None,
         queue: str | None = None,
+        environment: str | None = None,
         walltime: str | None = None,
     ) -> dict:
         """Start or submit a job on a target.
@@ -699,11 +701,13 @@ def build_server(client: GatewayClient) -> MCPServer:
         and consumes one quota slot; it is rejected on a non-Slurm target.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
-        Optional `queue` selects an authorized managed queue profile and
-        optional `walltime` requests a managed duration; omitting both keeps
-        the legacy payload byte-for-byte. `root_mode` is `fakeroot` or `clean`.
-        `clean_home` selects a home subdirectory for a private job.
-        `request_id` is an idempotency key.
+        Optional `queue` and `environment` select an authorized managed queue
+        and queue-local environment; optional `walltime` requests a managed
+        duration. Omitting all selectors keeps the legacy payload byte-for-byte.
+        `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
+        subdirectory for a private job. `request_id` is an idempotency key.
+        Queues and environments hidden from this client return the same
+        not-found error as names that do not exist.
 
         The result reports route state separately from job state: for a shared
         start the response carries `route` (`open`/`absent`), `route_state`,
@@ -722,6 +726,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 root_mode=root_mode or None,
                 clean_home=(clean_home or None) if kind == "private" else None,
                 queue=queue,
+                environment=environment,
                 walltime=walltime,
                 request_id=(request_id or None) if kind == "private" else None,
             )
@@ -740,6 +745,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         target: str,
         kind: str = "private",
         queue: str | None = None,
+        environment: str | None = None,
         walltime: str | None = None,
         overrides: dict[str, Any] | None = None,
         root_mode: str | None = None,
@@ -747,12 +753,15 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Preview a managed allocation without reserving or submitting it.
 
-        Returns the gateway's sanitized preview: effective queue, resolved
-        resources, duration, rendered sbatch/srun arguments and remaining
-        quota. Optional `queue`/`walltime` select a managed profile; omitting
+        Returns the gateway's sanitized preview: effective queue and
+        environment selection, resolved resources, duration, rendered
+        sbatch/srun arguments, remaining quota and origin of defaults. Optional
+        `queue`/`environment`/`walltime` select a managed profile; omitting
         them preserves the legacy preview. `kind` must be `private` or
         `shared`. A preview never opens a route, allocates capacity, creates a
-        job or changes configuration.
+        job or changes configuration. Queue-local environments are resolved by
+        the gateway policy; hidden names are indistinguishable from absent
+        ones.
         """
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
@@ -762,6 +771,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 root_mode=root_mode or None,
                 clean_home=clean_home or None,
                 queue=queue,
+                environment=environment,
                 walltime=walltime,
                 kind=kind,
             )
@@ -782,6 +792,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "own_associations",
         ],
         queue: str | None = None,
+        environment: str | None = None,
         job_id: str | None = None,
         partition: str | None = None,
         cursor: str | None = None,
@@ -800,6 +811,8 @@ def build_server(client: GatewayClient) -> MCPServer:
           - `own_associations`: authorized own billing associations for a
             `partition` when the operator granted `own-associations`.
 
+        Optional `environment` filters v2 inventory/accounting views to one
+        permitted queue-local environment; hidden names are not disclosed.
         `cursor` continues a paginated result and is bound to the caller,
         filter and policy revision. Responses are sanitized rows with
         unavailable/stale/zero-capacity flags; hidden records are
@@ -810,6 +823,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             lambda: build_inspection_body(
                 operation,
                 queue=queue,
+                environment=environment,
                 job_id=job_id,
                 partition=partition,
                 cursor=cursor,
@@ -825,6 +839,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         partition: str,
         name: str,
         overrides: dict[str, Any] | None = None,
+        environment: str | None = None,
         walltime: str | None = None,
         association: dict[str, Any] | None = None,
         previous: str | dict[str, Any] | None = None,
@@ -833,18 +848,21 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Drafts are generated deterministically by the gateway from a sanitized
         template using authorized discovery inventory; no live configuration
-        is written and no scheduler job is submitted. `association` is a
-        closed selector object with one of `account`/`use-site-account` and
-        one of `qos`/`use-site-qos`. `previous` is a prior draft id (or
-        `{draft_id, revision}` reference) for a new immutable revision.
-        Redacted host/key references stay marked incomplete; full operator
-        export is a local operator command, never an MCP tool.
+        is written and no scheduler job is submitted. Optional `environment`
+        selects a permitted v2 source environment; it is rejected on legacy
+        targets. `association` is a closed selector object with one of
+        `account`/`use-site-account` and one of `qos`/`use-site-qos`.
+        `previous` is a prior draft id (or `{draft_id, revision}` reference)
+        for a new immutable revision. Redacted host/key references stay marked
+        incomplete; full operator export is a local operator command, never an
+        MCP tool.
         """
         body = _local_validate(
             lambda: build_draft_body(
                 partition,
                 name,
                 overrides=overrides,
+                environment=environment,
                 walltime=walltime,
                 association=association,
                 previous=previous,
@@ -863,14 +881,16 @@ def build_server(client: GatewayClient) -> MCPServer:
         draft_id: str | None = None,
         revision: StrictInt | None = None,
         queue: str | None = None,
+        environment: str | None = None,
         walltime: str | None = None,
         overrides: dict[str, Any] | None = None,
     ) -> dict:
         """Run a dedicated scheduler `--test-only` validation (never submits).
 
         Supply exactly one selector form: either both `draft_id` and
-        `revision`, or a configured `queue` with optional `walltime` and typed
-        `overrides`. Mixed payloads and unknown fields are rejected locally
+        `revision`, or a configured `queue` with optional `environment`,
+        `walltime` and typed `overrides`. Mixed payloads (including a draft
+        selector with `environment`) and unknown fields are rejected locally
         and at the gateway. The response reports `status`
         (`passed`/`rejected`/`inconclusive`/`unsupported`), `tested_at`,
         `plan_digest` and sanitized `diagnostics`; `submitted`,
@@ -884,6 +904,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                 draft_id=draft_id,
                 revision=revision,
                 queue=queue,
+                environment=environment,
                 walltime=walltime,
                 overrides=overrides,
             )
@@ -893,19 +914,28 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
 
     @mcp.tool()
-    async def computeMCP_job_diagnose(job_id: str) -> dict:
+    async def computeMCP_job_diagnose(
+        job_id: str, environment: str | None = None
+    ) -> dict:
         """Diagnose an owned managed job without cancelling or resubmitting it.
 
         Returns projected `state`, raw sanitized `reason` code,
         `estimated_start` (may be null), `observed_at`, `unavailable`/`stale`
-        flags and a safe `suggestion`. A foreign job id and an unknown job id
-        return the identical not-found error; this tool never exposes another
-        principal's job or account data and never starts a diagnostic job.
+        flags and a safe `suggestion`. Optional `environment` filters a v2
+        schema-3 job by its queue-local environment; a different or hidden
+        environment returns the same not-found answer as an absent job. A
+        foreign job id and an unknown job id return the identical not-found
+        error; this tool never exposes another principal's job or account data
+        and never starts a diagnostic job.
         """
+        body = _local_validate(
+            lambda: build_diagnose_body(environment=environment)
+        )
         return await _request_structured(
             client,
             "POST",
             f"/v1/jobs/{job_id}/diagnose",
+            json=body,
         )
 
     @mcp.tool()

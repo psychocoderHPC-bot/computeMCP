@@ -40,11 +40,13 @@ from .config import (
     default_config_path,
     load_config,
     parse_job_limits,
+    validate_target_name,
 )
 from .factor import FactorPromptError, prompt_factor
 from .slurm_cli import (
     INSPECTION_OPERATIONS,
     InterfaceError,
+    build_diagnose_body,
     build_draft_body,
     build_inspection_body,
     build_plan_body,
@@ -184,6 +186,26 @@ def _append_grant_list(
         bucket[target].append(value)
 
 
+def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
+    resource_limits: dict = {}
+    for entry in getattr(args, "resource_limits", None) or ():
+        pool, sep, rest = entry.partition(":")
+        key, sep2, raw = rest.partition("=")
+        pool = pool.strip()
+        key = key.strip()
+        raw = raw.strip()
+        if not sep or not sep2 or not pool or not key or not raw:
+            raise SystemExit(
+                f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
+            )
+        if raw.isdigit():
+            value: object = int(raw)
+        else:
+            value = raw
+        resource_limits.setdefault(pool, {})[key] = value
+    return resource_limits or None
+
+
 def _parse_approval_grants(args: argparse.Namespace) -> dict | None:
     grants: dict = {}
     allowed: dict = {}
@@ -235,25 +257,229 @@ def _parse_approval_grants(args: argparse.Namespace) -> dict | None:
         shared[target] = lowered == "true"
     if shared:
         grants["shared_create"] = shared
-    resource_limits: dict = {}
-    for entry in getattr(args, "resource_limits", None) or ():
-        pool, sep, rest = entry.partition(":")
-        key, sep2, raw = rest.partition("=")
-        pool = pool.strip()
-        key = key.strip()
-        raw = raw.strip()
-        if not sep or not sep2 or not pool or not key or not raw:
-            raise SystemExit(
-                f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
-            )
-        if raw.isdigit():
-            value: object = int(raw)
-        else:
-            value = raw
-        resource_limits.setdefault(pool, {})[key] = value
+    resource_limits = _parse_resource_limits(args)
     if resource_limits:
         grants["resource_limits"] = resource_limits
     return grants or None
+
+
+def _has_legacy_grant_flags(args: argparse.Namespace) -> bool:
+    return any(
+        bool(getattr(args, attr, None))
+        for attr in (
+            "job_limit",
+            "allowed_queues",
+            "queue_limits",
+            "slurm_discovery",
+            "slurm_tests",
+            "shared_create",
+        )
+    )
+
+
+_ACCESS_FLAG_ATTRS = (
+    "access_json",
+    "access_target",
+    "access_environment",
+    "access_queue_max_jobs",
+    "access_queue_test",
+    "access_queue_associations",
+    "access_queue_shared_use",
+    "access_environment_limit",
+)
+
+
+def _has_access_grant_flags(args: argparse.Namespace) -> bool:
+    return any(getattr(args, attr, None) is not None for attr in _ACCESS_FLAG_ATTRS)
+
+
+def _access_name(raw: str, entry: str, flag: str, what: str) -> str:
+    value = raw.strip()
+    if not value:
+        raise SystemExit(f"malformed {flag} {entry!r}: missing {what}")
+    try:
+        return validate_target_name(value)
+    except ConfigError as exc:
+        raise SystemExit(f"malformed {flag} {entry!r}: {exc}") from None
+
+
+def _access_bool(raw: str, entry: str, flag: str) -> bool:
+    lowered = raw.strip().lower()
+    if lowered not in ("true", "false"):
+        raise SystemExit(
+            f"malformed {flag} {entry!r}: expected true|false"
+        )
+    return lowered == "true"
+
+
+def _access_int(raw: str, entry: str, flag: str) -> int:
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError:
+        raise SystemExit(
+            f"malformed {flag} {entry!r}: expected a non-negative integer"
+        ) from None
+    if value < 0:
+        raise SystemExit(
+            f"malformed {flag} {entry!r}: value must be non-negative"
+        )
+    return value
+
+
+def _access_target_table(tree: dict, target: str, entry: str, flag: str) -> dict:
+    table = tree.setdefault(target, {})
+    if not isinstance(table, dict):
+        raise SystemExit(f"malformed {flag} {entry!r}: target table conflict")
+    return table
+
+
+def _access_queue_table(
+    tree: dict, target: str, queue: str, entry: str, flag: str
+) -> dict:
+    tdata = _access_target_table(tree, target, entry, flag)
+    queues = tdata.setdefault("queues", {})
+    if not isinstance(queues, dict):
+        raise SystemExit(f"malformed {flag} {entry!r}: queue table conflict")
+    qtable = queues.setdefault(queue, {})
+    if not isinstance(qtable, dict):
+        raise SystemExit(f"malformed {flag} {entry!r}: queue table conflict")
+    return qtable
+
+
+def _parse_access_flags(args: argparse.Namespace) -> dict:
+    """Build the config v2 access tree from closed CLI approval flags."""
+    if getattr(args, "access_json", None) is not None:
+        other = [
+            attr
+            for attr in _ACCESS_FLAG_ATTRS
+            if attr != "access_json" and getattr(args, attr, None) is not None
+        ]
+        if other:
+            raise SystemExit(
+                "cannot combine --access-json with other access grant flags"
+            )
+        try:
+            parsed = json.loads(args.access_json)
+        except (TypeError, ValueError):
+            raise SystemExit("malformed --access-json: invalid JSON") from None
+        if not isinstance(parsed, dict):
+            raise SystemExit("malformed --access-json: expected a JSON object")
+        return parsed
+    tree: dict = {}
+    for entry in getattr(args, "access_target", None) or ():
+        target_part, sep, rest = entry.partition("=")
+        if not sep or not target_part.strip() or not rest.strip():
+            raise SystemExit(
+                f"malformed --access-target {entry!r}: expected "
+                "TARGET=max-jobs=N,shared-create=BOOL"
+            )
+        target = _access_name(target_part, entry, "--access-target", "target")
+        tdata = _access_target_table(tree, target, entry, "--access-target")
+        for item in rest.split(","):
+            item = item.strip()
+            key_raw, eq, raw = item.partition("=")
+            key = key_raw.strip().replace("_", "-")
+            raw = raw.strip()
+            if not eq or not key or not raw:
+                raise SystemExit(
+                    f"malformed --access-target {entry!r}: expected key=value "
+                    "options (max-jobs, shared-create)"
+                )
+            if key not in ("max-jobs", "shared-create"):
+                raise SystemExit(
+                    f"malformed --access-target {entry!r}: unsupported option "
+                    f"{key_raw.strip()!r}"
+                )
+            if key in tdata:
+                raise SystemExit(
+                    f"malformed --access-target {entry!r}: duplicate option {key!r}"
+                )
+            if key == "max-jobs":
+                tdata[key] = _access_int(raw, entry, "--access-target")
+            else:
+                tdata[key] = _access_bool(raw, entry, "--access-target")
+    for entry in getattr(args, "access_environment", None) or ():
+        parts = entry.split(":")
+        if len(parts) != 3:
+            raise SystemExit(
+                f"malformed --access-environment {entry!r}: expected "
+                "TARGET:QUEUE:ENVIRONMENT"
+            )
+        target = _access_name(parts[0], entry, "--access-environment", "target")
+        queue = _access_name(parts[1], entry, "--access-environment", "queue")
+        env = _access_name(
+            parts[2], entry, "--access-environment", "environment"
+        )
+        qtable = _access_queue_table(
+            tree, target, queue, entry, "--access-environment"
+        )
+        envs = qtable.setdefault("environments", [])
+        if not isinstance(envs, list):
+            raise SystemExit(
+                f"malformed --access-environment {entry!r}: environment conflict"
+            )
+        if env not in envs:
+            envs.append(env)
+    for attr, flag, key, parser in (
+        ("access_queue_max_jobs", "--access-queue-max-jobs", "max-jobs", _access_int),
+        ("access_queue_test", "--access-queue-test", "test", _access_bool),
+        (
+            "access_queue_associations",
+            "--access-queue-associations",
+            "associations",
+            _access_bool,
+        ),
+        (
+            "access_queue_shared_use",
+            "--access-queue-shared-use",
+            "shared-use",
+            _access_bool,
+        ),
+    ):
+        for entry in getattr(args, attr, None) or ():
+            left, eq, raw = entry.partition("=")
+            parts = left.split(":")
+            if not eq or len(parts) != 2:
+                kind = "N" if parser is _access_int else "BOOL"
+                raise SystemExit(
+                    f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
+                )
+            target = _access_name(parts[0], entry, flag, "target")
+            queue = _access_name(parts[1], entry, flag, "queue")
+            if not raw.strip():
+                kind = "N" if parser is _access_int else "BOOL"
+                raise SystemExit(
+                    f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
+                )
+            qtable = _access_queue_table(tree, target, queue, entry, flag)
+            qtable[key] = parser(raw, entry, flag)
+    for entry in getattr(args, "access_environment_limit", None) or ():
+        left, eq, raw = entry.partition("=")
+        parts = left.split(":")
+        if not eq or len(parts) != 2 or not raw.strip():
+            raise SystemExit(
+                f"malformed --access-environment-limit {entry!r}: expected "
+                "TARGET:ENVIRONMENT=N"
+            )
+        target = _access_name(
+            parts[0], entry, "--access-environment-limit", "target"
+        )
+        env = _access_name(
+            parts[1], entry, "--access-environment-limit", "environment"
+        )
+        tdata = _access_target_table(
+            tree, target, entry, "--access-environment-limit"
+        )
+        limits = tdata.setdefault("environment-limits", {})
+        if not isinstance(limits, dict):
+            raise SystemExit(
+                f"malformed --access-environment-limit {entry!r}: "
+                "environment limit conflict"
+            )
+        limits[env] = _access_int(
+            raw, entry, "--access-environment-limit"
+        )
+    return tree
 
 
 def _parse_overrides(entries: list[str] | None) -> dict | None:
@@ -352,6 +578,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="client resource-pool limit (repeatable), e.g. "
         "--resource-limit rosi-site:max-active-jobs=2",
     )
+    p.add_argument(
+        "--access-json", "--access", dest="access_json", default=None,
+        metavar="JSON",
+        help="config v2 access tree as a JSON object (cannot mix with legacy "
+        "Slurm grant flags or other --access-* flags)",
+    )
+    p.add_argument(
+        "--access-target", dest="access_target", action="append", default=None,
+        metavar="TARGET=OPTIONS",
+        help="config v2 target access options (repeatable), e.g. "
+        "--access-target rosi=max-jobs=2,shared-create=true",
+    )
+    p.add_argument(
+        "--access-environment", dest="access_environment", action="append",
+        default=None, metavar="TARGET:QUEUE:ENV",
+        help="grant a queue-local environment (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-max-jobs", dest="access_queue_max_jobs",
+        action="append", default=None, metavar="TARGET:QUEUE=N",
+        help="config v2 queue max-jobs (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-test", dest="access_queue_test", action="append",
+        default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 scheduler test grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-associations", dest="access_queue_associations",
+        action="append", default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 own-association inspection grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-shared-use", dest="access_queue_shared_use",
+        action="append", default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 shared-use grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-environment-limit", dest="access_environment_limit",
+        action="append", default=None, metavar="TARGET:ENV=N",
+        help="config v2 target-wide environment max-jobs (repeatable)",
+    )
     p = sub.add_parser("deny", help="deny an enrollment request (admin)")
     p.add_argument("request_id")
 
@@ -431,6 +699,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
     )
     p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment (config v2; shared pins its fixed "
+        "default environment)",
+    )
+    p.add_argument(
+        "--preset", default=None, metavar="PRESET",
+        help="deprecated legacy preset selector (legacy targets only; "
+        "rejected on canonical v2 targets)",
+    )
+    p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
         help="root filesystem mode for the shared job",
     )
@@ -456,6 +734,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--queue", default=None, metavar="QUEUE",
         help="managed queue alias (policy-enabled/profiled targets)",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment (config v2 canonical targets)",
+    )
+    p.add_argument(
+        "--preset", default=None, metavar="PRESET",
+        help="deprecated legacy preset selector (legacy targets only; "
+        "rejected on canonical v2 targets)",
     )
     p.add_argument(
         "--walltime", default=None, metavar="HH:MM:SS",
@@ -497,6 +784,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="configured queue alias for partitions/jobs views",
     )
     p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment filter (config v2 inventory views)",
+    )
+    p.add_argument(
         "--job-id", default=None, metavar="JOB_ID",
         help="owned computeMCP job id for accounting/diagnose",
     )
@@ -526,6 +817,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
         help="typed resource override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local source environment (config v2 canonical source)",
     )
     p.add_argument(
         "--walltime", default=None, metavar="HH:MM:SS",
@@ -572,6 +867,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="configured queue selector (mutually exclusive with draft flags)",
     )
     p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue selector: queue-local environment (mutually exclusive "
+        "with draft flags)",
+    )
+    p.add_argument(
         "--walltime", default=None, metavar="HH:MM:SS",
         help="queue selector: requested walltime",
     )
@@ -606,6 +906,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="diagnose an owned managed job from projected scheduler state",
     )
     p.add_argument("job_id")
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="config v2 environment filter for a schema-3 job",
+    )
 
     p = sub.add_parser(
         "draft-export",
@@ -658,6 +962,26 @@ def build_parser() -> argparse.ArgumentParser:
             help="redact the preview/apply diff output (unresolved or "
             "redacted placeholders in the fragment are always rejected)",
         )
+
+    p = sub.add_parser(
+        "config-migrate-environments",
+        help="offline report/candidate generator for config v2 queue-local "
+        "environment migration (no gateway, network or reload)",
+    )
+    p.add_argument(
+        "--config", dest="migrate_config", default=None, metavar="PATH",
+        help="gateway config.toml to analyze (default: global --config)",
+    )
+    p.add_argument(
+        "--output", dest="output_directory", default=None,
+        metavar="NEW_DIRECTORY",
+        help="write the validated candidate gateway.v2.toml into this new or "
+        "empty directory (never overwrites)",
+    )
+    p.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS,
+        help="emit the sanitized migration report as JSON",
+    )
 
     for name, help_ in (
         ("client-connect", "connect every target a client may access"),
@@ -774,6 +1098,52 @@ async def _structured_request(
     )
 
 
+def _target_is_canonical_v2(config: GatewayConfig, target: str) -> bool:
+    """True when the loaded local config declares ``target`` as canonical v2.
+
+    Used only to reject legacy preset selectors before any gateway request;
+    the gateway remains the authority for the live configuration.
+    """
+    if getattr(config, "config_version", 1) != 2:
+        return False
+    snapshot = getattr(config, "policy_snapshot", None)
+    targets = getattr(snapshot, "targets", None)
+    if targets is None:
+        return False
+    try:
+        policy = targets.get(target)
+    except AttributeError:
+        return False
+    return bool(policy is not None and getattr(policy, "queues", None))
+
+
+def _reject_canonical_preset(
+    config: GatewayConfig, target: str, preset: str | None
+) -> None:
+    """Reject a legacy preset on a canonical v2 target before HTTP dispatch.
+
+    On legacy targets the selector is forwarded unchanged with a deprecation
+    notice; it is never dropped and replaced by a default submission.
+    """
+    if preset is None:
+        return
+    if _target_is_canonical_v2(config, target):
+        _fail_structured(
+            {
+                "code": "invalid_request",
+                "message": (
+                    "preset selectors are not supported on canonical targets; "
+                    "use --queue and --environment"
+                ),
+            },
+            code=2,
+        )
+    print(
+        "warning: --preset is deprecated; legacy preset selector preserved",
+        file=sys.stderr,
+    )
+
+
 async def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config, token_file=args.token_file)
     base = _resolve_gateway(config, args.gateway)
@@ -816,16 +1186,38 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.request("GET", "/v1/enroll-requests")
             _emit(args, body, _render_enrollments)
         elif cmd == "approve":
-            try:
-                limits = parse_job_limits(args.job_limit)
-            except ConfigError as exc:
-                raise SystemExit(str(exc)) from None
-            grants = _parse_approval_grants(args)
+            access_present = _has_access_grant_flags(args)
+            if access_present and _has_legacy_grant_flags(args):
+                raise SystemExit(
+                    "cannot mix config v2 access grant flags with legacy "
+                    "Slurm grant flags"
+                )
             payload: dict = {}
-            if limits:
-                payload["job_limits"] = limits
-            if grants:
-                payload.update(grants)
+            if access_present:
+                from .enrollment import EnrollmentError, normalize_enrollment_grants
+
+                resource_limits = _parse_resource_limits(args)
+                access_tree = _parse_access_flags(args)
+                try:
+                    normalized = normalize_enrollment_grants(
+                        access=access_tree,
+                        resource_limits=resource_limits,
+                    )
+                except EnrollmentError as exc:
+                    raise SystemExit(str(exc)) from None
+                payload["access"] = normalized["access"]
+                if normalized.get("resource_limits"):
+                    payload["resource_limits"] = normalized["resource_limits"]
+            else:
+                try:
+                    limits = parse_job_limits(args.job_limit)
+                except ConfigError as exc:
+                    raise SystemExit(str(exc)) from None
+                grants = _parse_approval_grants(args)
+                if limits:
+                    payload["job_limits"] = limits
+                if grants:
+                    payload.update(grants)
             body = await control.request(
                 "POST", f"/v1/enroll-requests/{args.request_id}/approve",
                 json_body=payload or None,
@@ -895,17 +1287,24 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_route(args, body)
         elif cmd == "target-shared":
+            _reject_canonical_preset(
+                config, args.target, getattr(args, "preset", None)
+            )
             overrides = _parse_overrides(args.overrides)
             try:
                 if args.dry_run:
                     shared_preview = _preview_body(
-                        overrides, args.root_mode, args.clean_home
+                        overrides, args.root_mode, args.clean_home,
+                        environment=getattr(args, "environment", None),
+                        preset=getattr(args, "preset", None),
                     )
                     shared_submit = None
                 else:
                     shared_preview = None
                     shared_submit = _submit_body(
-                        None, overrides, args.root_mode, args.clean_home, None
+                        None, overrides, args.root_mode, args.clean_home, None,
+                        environment=getattr(args, "environment", None),
+                        preset=getattr(args, "preset", None),
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -928,18 +1327,26 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
+            _reject_canonical_preset(
+                config, args.target, getattr(args, "preset", None)
+            )
             overrides = _parse_overrides(args.overrides)
             try:
                 if args.dry_run:
                     payload = _preview_body(
                         overrides, args.root_mode, args.clean_home,
-                        queue=args.queue, walltime=args.walltime,
+                        queue=args.queue,
+                        environment=getattr(args, "environment", None),
+                        walltime=args.walltime,
+                        preset=getattr(args, "preset", None),
                     )
                 else:
                     payload = _submit_body(
                         None, overrides, args.root_mode, args.clean_home,
                         args.request_id, queue=args.queue,
+                        environment=getattr(args, "environment", None),
                         walltime=args.walltime,
+                        preset=getattr(args, "preset", None),
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -954,8 +1361,12 @@ async def _run(args: argparse.Namespace) -> int:
                 _emit_preview(args, body)
             else:
                 # Preserve the exact legacy error/output contract for calls
-                # that do not use the new managed queue/walltime selectors.
-                if args.queue is not None or args.walltime is not None:
+                # that do not use the new managed queue/environment selectors.
+                if (
+                    args.queue is not None
+                    or getattr(args, "environment", None) is not None
+                    or args.walltime is not None
+                ):
                     body = await _structured_request(control,
                         "POST", f"/v1/targets/{args.target}/sbatch",
                         json_body=payload,
@@ -973,6 +1384,7 @@ async def _run(args: argparse.Namespace) -> int:
                 payload = build_inspection_body(
                     args.operation,
                     queue=args.queue,
+                    environment=getattr(args, "environment", None),
                     job_id=args.job_id,
                     partition=args.partition,
                     cursor=args.cursor,
@@ -995,6 +1407,7 @@ async def _run(args: argparse.Namespace) -> int:
                     args.partition,
                     args.name,
                     overrides=_parse_overrides(args.overrides),
+                    environment=getattr(args, "environment", None),
                     walltime=args.walltime,
                     association=association,
                     previous=args.previous,
@@ -1016,6 +1429,7 @@ async def _run(args: argparse.Namespace) -> int:
                     draft_id=args.draft_id,
                     revision=args.revision,
                     queue=args.queue,
+                    environment=getattr(args, "environment", None),
                     walltime=args.walltime,
                     overrides=_parse_overrides(args.overrides),
                 )
@@ -1061,9 +1475,16 @@ async def _run(args: argparse.Namespace) -> int:
             )
             _emit_job(args, body)
         elif cmd == "job-diagnose":
+            try:
+                diag_body = build_diagnose_body(
+                    environment=getattr(args, "environment", None)
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
                 f"/v1/jobs/{urllib.parse.quote(args.job_id)}/diagnose",
+                json_body=diag_body,
             )
             if args.json:
                 print(json.dumps(body, indent=2))
@@ -1135,7 +1556,9 @@ def _submit_body(
     request_id: str | None,
     *,
     queue: str | None = None,
+    environment: str | None = None,
     walltime: str | None = None,
+    preset: str | None = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
@@ -1147,8 +1570,10 @@ def _submit_body(
         root_mode=root_mode,
         clean_home=clean_home,
         queue=queue,
+        environment=environment,
         walltime=walltime,
         request_id=request_id,
+        preset=preset,
     )
     result = dict(body) if body else {}
     if factor is not None:
@@ -1162,21 +1587,25 @@ def _preview_body(
     clean_home: str | None,
     *,
     queue: str | None = None,
+    environment: str | None = None,
     walltime: str | None = None,
+    preset: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
     The preview mirrors the allocation-selecting submit fields: repeatable
     overrides plus the requested private root mode and clean home, and the
-    optional managed queue/walltime selectors.  A 2FA factor and a submit
-    idempotency id are never part of a preview.
+    optional managed queue/environment/walltime selectors. A 2FA factor and a
+    submit idempotency id are never part of a preview.
     """
     return build_plan_body(
         overrides=overrides,
         root_mode=root_mode,
         clean_home=clean_home,
         queue=queue,
+        environment=environment,
         walltime=walltime,
+        preset=preset,
     )
 
 
@@ -1247,7 +1676,7 @@ def _route_lines(body: dict) -> list[str]:
 
 
 def _job_lines(job: dict) -> list[str]:
-    return [
+    lines = [
         f"job: {job.get('job_id') or '-'}",
         f"target: {job.get('target') or '-'}",
         f"kind: {job.get('kind') or '-'}",
@@ -1260,6 +1689,17 @@ def _job_lines(job: dict) -> list[str]:
         f"node: {job.get('node') or '-'}",
         f"terminal_reason: {job.get('terminal_reason') or '-'}",
     ]
+    # Additive v2 selection fields only when present; deployment_identity is
+    # internal (host pin and protected paths) and is never rendered.
+    for key in ("environment", "deployment_id", "recipe_build_revision"):
+        if job.get(key) is not None:
+            lines.append(f"{key}: {job.get(key)}")
+    selectors = job.get("requested_selectors")
+    if isinstance(selectors, dict) and selectors:
+        lines.append(
+            "requested_selectors: " + json.dumps(selectors, sort_keys=True)
+        )
+    return lines
 
 
 def _emit_route(args, body: dict) -> None:
@@ -1391,6 +1831,18 @@ def _emit_preview(args, body: dict) -> None:
         body, "quota_available", "private_quota_available", "quota"
     )
     print(f"  quota_available: {_preview_display(quota)}")
+    for label, keys in (
+        ("environment", ("environment",)),
+        ("deployment_id", ("deployment_id",)),
+        ("defaults_origin", ("defaults_origin",)),
+        ("requested_selectors", ("requested_selectors",)),
+    ):
+        value = _preview_lookup(body, *keys)
+        if value is not None:
+            print(f"  {label}: {_preview_display(value)}")
+    usage = body.get("usage")
+    if isinstance(usage, dict) and usage:
+        print(f"  usage: {_preview_display(usage)}")
 
     print("planned:")
     print(f"  mode: {plan.get('mode')}")
@@ -1420,6 +1872,94 @@ def _emit_preview(args, body: dict) -> None:
     print(provision_env.get("COMPUTEMCP_SRUN_ARGS", ""))
 
 
+def _rights_lines(summary: object, *, indent: str = "") -> list[str]:
+    """Render a sanitized effective-rights summary (no hidden names)."""
+    if not isinstance(summary, dict):
+        return []
+    lines: list[str] = []
+    for target in sorted(summary):
+        info = summary[target]
+        if not isinstance(info, dict):
+            continue
+        lines.append(
+            f"{indent}target {target}: max-jobs={info.get('max_jobs')} "
+            f"effective-max-jobs={info.get('effective_max_jobs')} "
+            f"shared-create={'yes' if info.get('shared_create') else 'no'}"
+        )
+        limits = info.get("environment_limits") or {}
+        if isinstance(limits, dict) and limits:
+            rendered = ", ".join(
+                f"{name}={limits[name]}" for name in sorted(limits)
+            )
+            lines.append(f"{indent}  environment-limits: {rendered}")
+        queues = info.get("queues") or {}
+        if not isinstance(queues, dict):
+            continue
+        for alias in sorted(queues):
+            queue = queues[alias] or {}
+            if not isinstance(queue, dict):
+                continue
+            envs = ", ".join(queue.get("environments") or ()) or "(none)"
+            line = (
+                f"{indent}  queue {alias}: "
+                f"runnable={'yes' if queue.get('runnable') else 'no'} "
+                f"max-jobs={queue.get('max_jobs')} "
+                f"effective-max-jobs={queue.get('effective_max_jobs')} "
+                f"environments={envs} "
+                f"default-environment={queue.get('default_environment') or '(none)'} "
+                f"submit={'yes' if queue.get('can_submit') else 'no'} "
+                f"test={'yes' if queue.get('can_test') else 'no'} "
+                f"associations={'yes' if queue.get('can_associate') else 'no'} "
+                f"shared-use={'yes' if queue.get('shared_use') else 'no'}"
+            )
+            reasons = queue.get("reasons") or ()
+            if reasons:
+                line += " reasons=" + ",".join(str(reason) for reason in reasons)
+            lines.append(line)
+    return lines
+
+
+def _usage_lines(usage: object, *, indent: str = "") -> list[str]:
+    """Render a sanitized ``usage_report`` summary."""
+    if not isinstance(usage, dict):
+        return []
+    lines: list[str] = []
+    target = usage.get("target") or {}
+    if isinstance(target, dict) and target:
+        lines.append(
+            f"{indent}target max-jobs={target.get('max_jobs')} "
+            f"effective-max-jobs={target.get('effective_max_jobs')} "
+            f"used={target.get('used')} remaining={target.get('remaining')}"
+        )
+    queues = usage.get("queues") or {}
+    if isinstance(queues, dict):
+        for alias in sorted(queues):
+            info = queues[alias] or {}
+            if not isinstance(info, dict):
+                continue
+            line = (
+                f"{indent}queue {alias}: max-jobs={info.get('max_jobs')} "
+                f"effective-max-jobs={info.get('effective_max_jobs')} "
+                f"used={info.get('used')} remaining={info.get('remaining')} "
+                f"runnable={'yes' if info.get('runnable') else 'no'}"
+            )
+            reasons = info.get("reasons") or ()
+            if reasons:
+                line += " reasons=" + ",".join(str(reason) for reason in reasons)
+            lines.append(line)
+    environments = usage.get("environments") or {}
+    if isinstance(environments, dict):
+        for name in sorted(environments):
+            info = environments[name] or {}
+            if not isinstance(info, dict):
+                continue
+            lines.append(
+                f"{indent}environment {name}: limit={info.get('limit')} "
+                f"used={info.get('used')} remaining={info.get('remaining')}"
+            )
+    return lines
+
+
 def _emit_status(args, body: dict) -> None:
     if args.json:
         print(json.dumps(body, indent=2))
@@ -1443,6 +1983,19 @@ def _emit_status(args, body: dict) -> None:
             f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
             f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
         )
+    # Additive v2 access/usage summary; legacy payloads omit these keys and
+    # keep the exact pre-existing table output.
+    for t in body["targets"]:
+        rights = t.get("effective_rights")
+        if isinstance(rights, dict) and rights:
+            print(f"effective_rights ({t['name']}):")
+            for line in _rights_lines({t["name"]: rights}, indent="  "):
+                print(line)
+        usage = t.get("usage")
+        if isinstance(usage, dict) and usage:
+            print(f"usage ({t['name']}):")
+            for line in _usage_lines(usage, indent="  "):
+                print(line)
 
 
 def _render_enrollments(body: dict) -> str:
@@ -1469,6 +2022,16 @@ def _emit_clients(args, body: dict) -> None:
             f"{c['name']:<18}{(c.get('label') or '-'):<22}{targets:<40}"
             f"{c['session_count']}"
         )
+    for c in body["clients"]:
+        rights = c.get("effective_rights")
+        if isinstance(rights, dict):
+            print(f"effective_rights ({c['name']}):")
+            lines = _rights_lines(rights, indent="  ")
+            if lines:
+                for line in lines:
+                    print(line)
+            else:
+                print("  (none)")
 
 
 def _emit_client(args, body: dict) -> None:
@@ -1483,6 +2046,15 @@ def _emit_client(args, body: dict) -> None:
     print(f"sessions:  {body['session_count']}")
     for s in body["sessions"]:
         print(f"  {s['session_id']}  target={s['target']}  idle={s['idle']}")
+    rights = body.get("effective_rights")
+    if isinstance(rights, dict):
+        print("effective_rights:")
+        lines = _rights_lines(rights, indent="  ")
+        if lines:
+            for line in lines:
+                print(line)
+        else:
+            print("  (none)")
 
 
 def _emit_sessions(args, body: dict) -> None:
@@ -1709,8 +2281,105 @@ def _run_installer_local(args: argparse.Namespace) -> int:
     return 0
 
 
+def _migration_text(value: object) -> str:
+    """Strip terminal control characters from a report field for display."""
+    text = "" if value is None else str(value)
+    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _render_migration_report(report) -> str:
+    lines = [
+        f"status: {report.status}",
+        f"source_config: {_migration_text(report.source_config)}",
+    ]
+    if report.output_directory is not None:
+        lines.append(
+            f"output_directory: {_migration_text(report.output_directory)}"
+        )
+    lines.append(
+        f"writes_performed: {'true' if report.writes_performed else 'false'}"
+    )
+    if report.generated_files:
+        lines.append("generated_files:")
+        for path in report.generated_files:
+            lines.append(f"  {_migration_text(path)}")
+    else:
+        lines.append("generated_files: -")
+    if report.issues:
+        lines.append("issues:")
+        for issue in report.issues:
+            location = []
+            for key in ("target", "client", "queue", "environment", "path"):
+                value = getattr(issue, key, None)
+                if value:
+                    location.append(f"{key}={_migration_text(value)}")
+            suffix = f" ({', '.join(location)})" if location else ""
+            lines.append(
+                f"  [{issue.severity}] {issue.code}: "
+                f"{_migration_text(issue.message)}{suffix}"
+            )
+            hint = getattr(issue, "hint", None)
+            if hint:
+                lines.append(f"    hint: {_migration_text(hint)}")
+    else:
+        lines.append("issues: -")
+    if report.comparisons:
+        lines.append("comparisons:")
+        for item in report.comparisons:
+            lines.append(
+                f"  client={_migration_text(item.client)} "
+                f"target={_migration_text(item.target)} "
+                f"queue={_migration_text(item.queue or '-')} "
+                f"environment={_migration_text(item.environment or '-')} "
+                f"equal={'yes' if item.equal else 'no'} "
+                f"old_plan_digest={_migration_text(item.old_plan_digest or '-')} "
+                f"new_plan_digest={_migration_text(item.new_plan_digest or '-')}"
+            )
+            for difference in item.differences:
+                lines.append(
+                    f"    difference: {_migration_text(difference)}"
+                )
+            for change in item.path_changes:
+                lines.append(f"    path_change: {_migration_text(change)}")
+    else:
+        lines.append("comparisons: -")
+    return "\n".join(lines)
+
+
+def _run_config_migrate(args: argparse.Namespace) -> int:
+    """Offline v1 -> v2 migration report/candidate generator (no gateway)."""
+    from .slurm_migrate import migrate_config, plan_environment_migration
+
+    config_path = getattr(args, "migrate_config", None) or args.config
+    output = getattr(args, "output_directory", None)
+    try:
+        if output is not None:
+            report = migrate_config(
+                Path(config_path), output_dir=Path(output), write=True
+            )
+        else:
+            report = plan_environment_migration(Path(config_path))
+    except (ConfigError, ValueError, OSError) as exc:
+        code = "invalid_config" if isinstance(exc, ConfigError) else "migration_failed"
+        print(
+            json.dumps(
+                {"error": {"code": code, "message": str(exc)[:500]}},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), sort_keys=True))
+    else:
+        print(_render_migration_report(report))
+    return 0 if report.status == "ok" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "command", None) == "config-migrate-environments":
+        return _run_config_migrate(args)
     if getattr(args, "command", None) == "draft-export":
         return _run_draft_export(args)
     if getattr(args, "command", None) in ("installer-preview", "installer-apply"):

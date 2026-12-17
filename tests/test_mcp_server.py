@@ -831,3 +831,25 @@ def test_mcp_main_runs_stdio_serving_when_no_help_requested(monkeypatch):
     monkeypatch.setattr(mcp_server, "build_server", lambda client: FakeServer())
     assert mcp_server.main([]) == 0
     assert events == [("run", "stdio"), "close"]
+
+
+async def test_v2_selector_fields_are_additive_and_schemas_stay_closed():
+    from compute_mcp.mcp_server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(None).list_tools()}
+    for name in (
+        "computeMCP_job_start",
+        "computeMCP_job_preview",
+        "computeMCP_slurm",
+        "computeMCP_target_draft",
+        "computeMCP_job_test",
+        "computeMCP_job_diagnose",
+    ):
+        schema = tools[name].input_schema
+        assert schema.get("additionalProperties") is False, name
+        assert "environment" in schema["properties"], name
+        assert schema["properties"]["environment"]["default"] is None
+    # Preset is not part of the closed MCP surface; unknown extras still fail.
+    start = tools["computeMCP_job_start"].input_schema
+    assert "preset" not in start["properties"]
+    assert "preset" not in tools["computeMCP_job_preview"].input_schema["properties"]

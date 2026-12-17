@@ -1645,3 +1645,68 @@ async def test_control_approve_rejects_malformed_grant_flags(monkeypatch):
             ["approve", "req", "--resource-limit", "pool-only"],
             {"request_id": "req", "client_id": "alpaka"},
         )
+
+
+# -- config v2 interface legacy regressions (U1F) ---------------------------
+
+
+def test_parser_accepts_v2_environment_preset_and_migration_flags():
+    parser = build_parser()
+    base = ["--config", "x.toml"]
+    cases = (
+        (["target-sbatch", "rosi", "--queue", "q", "--environment", "dev"], {
+            "queue": "q", "environment": "dev",
+        }),
+        (["target-shared", "rosi", "--environment", "dev", "--preset", "old"], {
+            "environment": "dev", "preset": "old",
+        }),
+        (["target-sbatch", "rosi", "--preset", "old"], {"preset": "old"}),
+        (["slurm-inspect", "rosi", "partitions", "--environment", "dev"], {
+            "environment": "dev",
+        }),
+        (
+            ["target-draft", "rosi", "--partition", "p", "--name", "n",
+             "--environment", "dev"],
+            {"environment": "dev"},
+        ),
+        (
+            ["target-sbatch-test", "rosi", "--queue", "q",
+             "--environment", "dev"],
+            {"environment": "dev"},
+        ),
+        (["job-diagnose", "job-1", "--environment", "dev"], {
+            "environment": "dev",
+        }),
+        (
+            ["config-migrate-environments", "--config", "c.toml",
+             "--output", "out", "--json"],
+            {"migrate_config": "c.toml", "output_directory": "out", "json": True},
+        ),
+        (
+            ["approve", "req", "--access-target", "rosi=max-jobs=1",
+             "--access-queue-test", "rosi:q=true"],
+            {"access_target": ["rosi=max-jobs=1"],
+             "access_queue_test": ["rosi:q=true"]},
+        ),
+    )
+    for argv, expected in cases:
+        args = parser.parse_args(base + argv)
+        assert args.command == argv[0]
+        for key, value in expected.items():
+            assert getattr(args, key) == value, (argv, key)
+
+
+async def test_control_legacy_preset_forwarded_with_deprecation_notice(
+    monkeypatch, capsys
+):
+    job = {"job_id": "J9", "target": "rosi", "state": "pending"}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-sbatch", "rosi", "--preset", "legacy-a"],
+        job,
+    )
+    # The legacy selector is forwarded unchanged, not dropped before submit.
+    assert calls == [
+        ("POST", "/v1/targets/rosi/sbatch", {"preset": "legacy-a"})
+    ]
+    assert "deprecated" in capsys.readouterr().err.lower()

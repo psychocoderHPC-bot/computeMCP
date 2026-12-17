@@ -23,6 +23,8 @@ from typing import Any
 
 import aiohttp
 
+from .config import ConfigError, validate_target_name
+
 #: Closed set of inspection operations accepted by ``POST /v1/targets/T/slurm``.
 INSPECTION_OPERATIONS: tuple[str, ...] = (
     "partitions",
@@ -53,7 +55,8 @@ _FORBIDDEN_COMMANDS = {
     "sbatch": (
         "sbatch is not available through computeMCP-slurm. Use the managed "
         "operator command 'computeMCP-gatewayctl target-sbatch TARGET "
-        "[--queue QUEUE] [--dry-run]' or the managed MCP tools "
+        "[--queue QUEUE] [--environment ENVIRONMENT] [--dry-run]' or the "
+        "managed MCP tools "
         "(computeMCP_job_preview / computeMCP_job_start / "
         "computeMCP_job_test); this shim never calls a native sbatch."
     ),
@@ -183,6 +186,30 @@ def _nonempty_str(value: object, field: str) -> str:
     return value
 
 
+def validate_environment_name(value: object) -> str | None:
+    """Validate an optional queue-local environment selector.
+
+    Uses the same literal name grammar as target names and rejects wildcards
+    so a malformed selector can never reach the gateway or be dropped.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or "*" in value:
+        raise _invalid("'environment' must be a valid environment name")
+    try:
+        return validate_target_name(value)
+    except ConfigError as exc:
+        raise _invalid("'environment' must be a valid environment name") from exc
+
+
+def _validate_preset(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or "*" in value:
+        raise _invalid("preset must be a non-empty literal name")
+    return value
+
+
 def validate_overrides(overrides: object) -> dict[str, object] | None:
     """Strict structural validation of typed allocation overrides.
 
@@ -278,6 +305,7 @@ def build_inspection_body(
     operation: str,
     *,
     queue: str | None = None,
+    environment: str | None = None,
     job_id: str | None = None,
     partition: str | None = None,
     cursor: str | None = None,
@@ -287,6 +315,7 @@ def build_inspection_body(
         raise _invalid("unknown inspection operation")
     if queue is not None:
         _nonempty_str(queue, "queue")
+    environment_v = validate_environment_name(environment)
     if job_id is not None:
         _nonempty_str(job_id, "job_id")
     if partition is not None:
@@ -311,6 +340,8 @@ def build_inspection_body(
     body: dict[str, object] = {"operation": operation}
     if queue is not None:
         body["queue"] = queue
+    if environment_v is not None:
+        body["environment"] = environment_v
     if job_id is not None:
         body["job_id"] = job_id
     if partition is not None:
@@ -320,20 +351,36 @@ def build_inspection_body(
     return body
 
 
+def build_diagnose_body(
+    *,
+    environment: str | None = None,
+) -> dict[str, object] | None:
+    """Build the optional closed diagnose body (environment filter only)."""
+    environment_v = validate_environment_name(environment)
+    if environment_v is None:
+        return None
+    return {"environment": environment_v}
+
+
 def build_plan_body(
     *,
     overrides: object = None,
     root_mode: str | None = None,
     clean_home: str | None = None,
     queue: str | None = None,
+    environment: str | None = None,
     walltime: str | None = None,
     request_id: str | None = None,
     kind: str | None = None,
+    preset: str | None = None,
 ) -> dict[str, object] | None:
     """Build the legacy preview/sbatch/shared body with queue/walltime added.
 
     The legacy override key stays ``set`` so old gateway payload contracts are
-    byte-for-byte preserved when the new options are omitted.
+    byte-for-byte preserved when the new options are omitted.  ``environment``
+    is additive and validated with the literal name grammar; ``preset`` is the
+    legacy selector forwarded only for legacy targets (canonical targets reject
+    it before dispatch).
     """
     body: dict[str, object] = {}
     validated = validate_overrides(overrides)
@@ -349,6 +396,9 @@ def build_plan_body(
     if queue is not None:
         _nonempty_str(queue, "queue")
         body["queue"] = queue
+    environment_v = validate_environment_name(environment)
+    if environment_v is not None:
+        body["environment"] = environment_v
     if walltime is not None:
         _nonempty_str(walltime, "walltime")
         body["walltime"] = walltime
@@ -359,6 +409,9 @@ def build_plan_body(
         if kind not in ("private", "shared"):
             raise _invalid("kind must be 'private' or 'shared'")
         body["kind"] = kind
+    preset_v = _validate_preset(preset)
+    if preset_v is not None:
+        body["preset"] = preset_v
     return body or None
 
 
@@ -367,6 +420,7 @@ def build_draft_body(
     name: object,
     *,
     overrides: object = None,
+    environment: str | None = None,
     walltime: object = None,
     association: object = None,
     previous: object = None,
@@ -375,6 +429,9 @@ def build_draft_body(
     partition_v = _nonempty_str(partition, "partition")
     name_v = _nonempty_str(name, "name")
     body: dict[str, object] = {"partition": partition_v, "name": name_v}
+    environment_v = validate_environment_name(environment)
+    if environment_v is not None:
+        body["environment"] = environment_v
     validated_overrides = validate_overrides(overrides)
     if validated_overrides:
         body["overrides"] = validated_overrides
@@ -394,6 +451,7 @@ def build_sbatch_test_body(
     draft_id: object = None,
     revision: object = None,
     queue: object = None,
+    environment: str | None = None,
     walltime: object = None,
     overrides: object = None,
 ) -> dict[str, object]:
@@ -411,6 +469,9 @@ def build_sbatch_test_body(
         raw["revision"] = revision
     if queue is not None:
         raw["queue"] = queue
+    environment_v = validate_environment_name(environment)
+    if environment_v is not None:
+        raw["environment"] = environment_v
     if walltime is not None:
         raw["walltime"] = walltime
     if overrides is not None:
@@ -424,6 +485,8 @@ def build_sbatch_test_body(
             "revision": parsed["revision"],
         }
     body: dict[str, object] = {"queue": parsed["queue"]}
+    if parsed.get("environment") is not None:
+        body["environment"] = parsed["environment"]
     if parsed.get("walltime") is not None:
         body["walltime"] = parsed["walltime"]
     if parsed.get("overrides"):
@@ -708,10 +771,16 @@ def _forbidden_command(argv: Sequence[str]) -> str | None:
         if skip_next:
             skip_next = False
             continue
-        if token in ("--target", "--cursor", "--queue", "--job-id", "-j"):
+        if token in (
+            "--target", "--cursor", "--queue", "--environment", "--job-id", "-j"
+        ):
             skip_next = True
             continue
-        if token.startswith("--target=") or token.startswith("--cursor="):
+        if (
+            token.startswith("--target=")
+            or token.startswith("--cursor=")
+            or token.startswith("--environment=")
+        ):
             continue
         if token.startswith("-"):
             continue
@@ -735,6 +804,7 @@ def build_shim_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples: computeMCP-slurm --target rosi sinfo; "
             "computeMCP-slurm --target rosi squeue --queue short; "
+            "computeMCP-slurm --target rosi sinfo --environment development; "
             "computeMCP-slurm --target rosi sacct --job-id job-..."
         ),
     )
@@ -755,6 +825,12 @@ def build_shim_parser() -> argparse.ArgumentParser:
             metavar="CURSOR",
             default=argparse.SUPPRESS,
             help="opaque pagination cursor from a previous page",
+        )
+        child.add_argument(
+            "--environment",
+            metavar="ENVIRONMENT",
+            default=argparse.SUPPRESS,
+            help="queue-local environment filter for partitions/jobs/accounting",
         )
         child.add_argument(
             "--json",
@@ -804,20 +880,30 @@ def build_shim_parser() -> argparse.ArgumentParser:
 
 
 def _view_operation(args: argparse.Namespace) -> tuple[str, dict[str, object]]:
+    environment = getattr(args, "environment", None)
     if args.view == "sinfo":
         operation = "partitions"
         body = build_inspection_body(
-            operation, queue=args.queue, cursor=args.cursor
+            operation,
+            queue=args.queue,
+            environment=environment,
+            cursor=args.cursor,
         )
     elif args.view == "squeue":
         operation = "jobs"
         body = build_inspection_body(
-            operation, queue=args.queue, cursor=args.cursor
+            operation,
+            queue=args.queue,
+            environment=environment,
+            cursor=args.cursor,
         )
     elif args.view == "sacct":
         operation = "accounting"
         body = build_inspection_body(
-            operation, job_id=args.job_id, cursor=args.cursor
+            operation,
+            job_id=args.job_id,
+            environment=environment,
+            cursor=args.cursor,
         )
     else:  # pragma: no cover - argparse subparser choices enforce this
         raise _invalid("unsupported view")

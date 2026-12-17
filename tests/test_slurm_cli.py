@@ -1363,3 +1363,34 @@ def test_draft_export_writes_operator_artifacts_and_refuses_overwrite(
     assert rc == 1
     err = json.loads(capsys.readouterr().err)
     assert err["error"]["code"] == "conflict"
+
+
+def test_legacy_builder_payloads_unchanged_when_v2_arguments_omitted():
+    """C01/QE15 regression: v2 selectors are strictly additive."""
+    from compute_mcp.slurm_cli import (
+        build_draft_body,
+        build_inspection_body,
+        build_plan_body,
+        build_sbatch_test_body,
+    )
+
+    assert build_plan_body() is None
+    assert build_plan_body(
+        overrides={"gpus-per-node": 2}, queue="long", walltime="01:00:00"
+    ) == {
+        "set": {"gpus-per-node": 2},
+        "queue": "long",
+        "walltime": "01:00:00",
+    }
+    assert build_inspection_body("partitions", queue="long") == {
+        "operation": "partitions",
+        "queue": "long",
+    }
+    assert build_draft_body(
+        "gpu-long", "rosi-long", overrides={"nodes": 2}
+    ) == {
+        "partition": "gpu-long",
+        "name": "rosi-long",
+        "overrides": {"nodes": 2},
+    }
+    assert build_sbatch_test_body(queue="short") == {"queue": "short"}
