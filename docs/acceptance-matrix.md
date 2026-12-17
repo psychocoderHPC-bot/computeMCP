@@ -291,6 +291,125 @@ R12 (`impl/r12-recovery-fixture`) aligned integration fixtures to that contract:
 - Site isolation prerequisites (untrusted container cannot authenticate to Slurm, reach sockets, modify trusted helpers/credentials) and operator-only production bundle deployment/auto-deploy remain site checks.
 - Interactive/MFA route opening and real remote-home expansion were not tested; `open_target` used the route-opener test seam.
 - Final documentation/skill/config-example/doc-contract sweep was completed by L3 at `543a8c5` (`config.example.toml` loads, `tests/test_docs_contract.py` 10 passed, worked C05 renders 1/2/4 GPUs); live site values and the operator-only site checklist review remain operator checks.
-- The F2 queue-environments follow-up (QE01-QE23) is out of scope for this branch.
+- The F2 queue-environments follow-up (QE01-QE23) was out of scope for the L3 phase-1 branch; it is covered by the F2 section appended below on the stacked F2 branch.
 - Clean-wheel T04 install in the fresh L3 `venv-l3b` succeeded using the container's populated pip cache/package index for third-party dependencies (asyncssh, aiohttp, mcp, tomlkit); a populated cache or package index remains an environment prerequisite (not faked), and wheel contents/entry points/package data/manifest were independently verified.
 - Existing fixed-port-31000 `tests/test_tunnel.py` tests were not part of the I1 suite; L3 ran them in the serialized full-suite runs and they passed (run 2: 1826 passed, 0 failed). Concurrent pytest runs or an externally occupied port 31000 remain an environmental constraint; serialize full-suite runs.
+
+---
+
+# F2 queue-local environments acceptance matrix (QE01-QE23)
+
+This section covers the config v2 / queue-local environments follow-up
+(`computeMCP-queue-environments-follow-up.md`) on the stacked F2 branch. The
+phase-1 32-ID evidence above (C01-C05, P01-P05, Q01-Q06, I01-I04, D01-D05,
+T01-T04, E01-E03) remains mapped and is exercised unchanged by the legacy
+suite (`tests/integration/test_legacy_regression.py` plus the existing
+integration/e2e files).
+
+All QE integration/e2e tests use real TOML config/include/token files passed
+through `load_config`, a real `Gateway` behind an in-process aiohttp
+`TestServer` on an ephemeral port, real `computeMCP-gatewayctl` /
+`computeMCP-slurm` subprocesses and the in-process MCP server. Scheduler,
+SSH, container runtime and bundled shell helpers are fakes executed inside
+per-test temporary roots; no live cluster, network host or secret is used.
+
+| ID | Integration/e2e evidence (branch tests) | Result |
+|---|---|---|
+| QE01 | `tests/integration/test_qe_config_env.py::test_qe01_examples_a_d_load_two_queues_three_deployments_recipe_precedence_no_synthetic_targets` | PASSED |
+| QE02 | `tests/integration/test_qe_config_env.py::test_qe02_environment_default_implicit_failure_no_fallback_http_cli_mcp` | PASSED |
+| QE03 | `tests/integration/test_qe_config_env.py::test_qe03_example_e_table_cpu_only_over_cap_full_node_conflicts_cli_http_mcp_no_submit` | PASSED |
+| QE04 | `tests/integration/test_qe_access_isolation.py::test_qe04_two_users_inherited_dotted_wildcard_cache_pagination_no_disclosure` | PASSED |
+| QE05 | `tests/integration/test_qe_config_env.py::test_qe05_privileged_local_keys_injected_params_mixed_schema_atomic_reload` | PASSED |
+| QE06 | `tests/integration/test_qe_lifecycle_quota.py::test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_after_restart` | PASSED |
+| QE07 | `tests/integration/test_qe_deployment.py::test_qe07_same_recipe_two_queues_pin_rotation_generation_reattach_direct_mux[direct]` and `[mux]` (fake typed transport on direct/mux managed route; isolated env dirs, pin rotation, stale generation, frozen reattach, no duplicate submit) | PASSED |
+| QE08 | `tests/integration/test_qe_deployment.py::test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hooks` | PASSED |
+| QE09 | `tests/integration/test_qe_stubs.py::test_qe09_discoverable_non_submittable_draft_canonical_pending_trust_no_install_grants` | PASSED |
+| QE10 | `tests/integration/test_qe_migration.py::test_qe10_offline_migration_single_binding_include_grants_preserves_effective_no_live_writes` | PASSED |
+| QE11 | `tests/integration/test_qe_migration.py::test_qe11_multi_preset_single_deployment_implicit_base_unresolved_blocking` | PASSED |
+| QE12 | `tests/integration/test_qe_migration.py::test_qe12_legacy_cli_mcp_preset_canonical_unsupported_gateway_explicit_failure` | PASSED |
+| QE13 | `tests/integration/test_qe_lifecycle_quota.py::test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback`; `test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach` | PASSED |
+| QE14 | `tests/integration/test_qe_parity.py::test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; `tests/test_slurm_cli_v2.py::test_qe14_*` | PASSED |
+| QE15 | `tests/integration/test_qe_legacy_inclusion.py::test_qe15_legacy_loader_unprofiled_environment_docker_shared_unchanged`; legacy 32-ID suite (`tests/integration/test_legacy_regression.py`, 87 existing integration/e2e tests) | PASSED |
+| QE16 | `tests/integration/test_qe_deployment.py::test_qe16_container_account_precedence_two_accounts_route_unchanged_fail_closed` | PASSED |
+| QE17 | `tests/integration/test_qe_deployment.py::test_qe17_home_base_clean_home_shared_clean_home_traversal_rebuild` | PASSED |
+| QE18 | `tests/integration/test_qe_deployment.py::test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurrency`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach` | PASSED |
+| QE19 | `tests/integration/test_qe_stubs.py::test_qe19_empty_stub_with_without_client_entry_no_allocation_test_implicit_env` | PASSED |
+| QE20 | `tests/integration/test_qe_stubs.py::test_qe20_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit_grant` | PASSED |
+| QE21 | `tests/integration/test_qe_lifecycle_quota.py::test_qe21_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero` | PASSED |
+| QE22 | `tests/integration/test_qe_migration.py::test_qe22_split_includes_credentials_legacy_quotas_dotted_wildcard_aliases_unpriced` | PASSED |
+| QE23 | `tests/integration/test_qe_config_env.py::test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typo_legacy`; `tests/integration/test_qe_legacy_inclusion.py::test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact` | PASSED |
+
+Additional focused unit evidence on the F2 branch: `tests/test_config_v2.py`,
+`test_slurm_policy_v2.py`, `test_slurm_plan_v2.py`, `test_jobs_v2.py`,
+`test_environment_deployment.py`, `test_slurm_inspect_v2.py`,
+`test_slurm_draft_v2.py`, `test_slurm_migrate.py`, `test_auth.py`,
+`test_enrollment.py`, `test_setup.py`, `test_gateway_v2.py`,
+`test_slurm_cli_v2.py`, `test_bundle_v2.py` (328 passed in the I1F baseline
+collection).
+
+## F2 decisions recorded by I1F
+
+- **Presets/bindings absent on actual base:** the actual v1 base has no
+  `Q.bindings`/`Q.presets`/`Q.default-preset` or provisioning hooks. v2
+  rejects those keys with migration hints; the offline migration reports
+  synthetic/legacy preset-binding inputs as blocking unresolved conversions.
+  QE10 validates a single explicit environment/legacy dotted binding through a
+  split include graph; QE11 verifies multi-preset/multi-alias/implicit-base/
+  unresolved-alias variants block without splitting identities or cloning keys.
+- **Discovery/test placement:** `T.slurm.inspect.fields` and queue-local
+  `Q.test` are authoritative. v2 rejects `T.slurm.discovery`, `T.slurm.tests`,
+  `T.slurm.queues` and legacy client grant lists atomically.
+- **Version and include semantics:** absent `config-version` keeps the legacy
+  parser unchanged; `config-version = 2` is entry-only (include files may not
+  declare it); unsupported/mixed schemas fail closed and never fall back to a
+  legacy parser. Old helpers advertise `environment_support = false` and
+  canonical environment submit fails with stable `unsupported`.
+- **Admin identity:** v2 uses explicit `[clients.<id>] admin = true` (boolean,
+  default false). It authorizes operator/admin routes only and never sets
+  `allow_all`, wildcard targets, queue/environment grants or quota widening.
+  Legacy v1 admin remains `targets = ["*"]` (`allow_all`).
+- **Pins:** local `Q.environments.<name>.host_key_sha256` owns deployment
+  trust; target recipes cannot set pins and target pins are not inherited.
+  Write-back edits only the single declaring queue-local env table
+  (`pin_queue_environment_host_key` / context-aware accept-new). No HTTP or
+  CLI route for queue-local pin enrollment exists yet; operator config/API
+  enrollment remains an operator step.
+- **Multi-node accounting/rendering:** Example E table values are per node;
+  gateway `resources` reports total `nodes * per-node` while rendered argv
+  carries per-node flags. Multi-node full/exclusive requests clear inherited
+  partial environment defaults and reject explicit partial overrides before
+  any remote submission.
+- **Shared jobs:** v2 shared use/create is separate from displayed private
+  max-jobs and charged once physically on pool/partition; legacy v1 shared
+  queue-limit behavior is preserved unchanged.
+- **Drafts:** v2 include fragments omit `config-version` (entry-only), carry
+  no clients/credentials/pins/hooks/protected paths, use a separate ACL patch,
+  mark `trust_status: pending`, and stub drafts emit no installer artifact and
+  no grants.
+- **Migration safety:** candidate output is a single offline
+  `gateway.v2.toml` (0700 dir / 0600 file); report-only default never writes;
+  destination overwrite/symlink/unsafe path blocks; path relocation is
+  reported for operator review; inputs and legacy active config remain
+  untouched until an explicit operator switch.
+
+## F2 site-dependent / unverified limitations and follow-ups
+
+- Real Slurm scheduler versions/projections, `sbatch --test-only` site plugin
+  behavior, Apptainer/clean SIF account/UID/GID verification, host filesystem
+  permissions and login-node module hooks are exercised only against fake
+  executors, loopback/fake transport helpers and temporary roots. Site
+  validation remains an operator check.
+- Existing e2e test `test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_isolation`
+  can intermittently fail when the random `secrets.token_urlsafe` enrollment
+  request id begins with `-`; gatewayctl argparse then treats the positional
+  request id as an option (`the following arguments are required: request_id`).
+  This is a pre-existing CLI input-validation defect unrelated to F2; new
+  tests use deterministic ids. See `artifacts/f2/i1f/defects.md`.
+- S1F owns `config.example.toml`, `examples/**`, docs/skill/CHANGELOG updates
+  and `tests/test_docs_contract.py` v2 assertions; this branch's QE14
+  integration test asserts the packaged CLI/MCP/shim help surface, the
+  existing `config.example.toml` real-loader check and both legacy/QE matrix
+  mappings. Full v2 documentation contract completion is owned by S1F.
+- No live cluster, production secret, wheel/clean-venv install or operator
+  pin-enrollment route was exercised by I1F; validation is the serialized
+  `pytest -q tests/integration tests/e2e` command and focused QE files.
