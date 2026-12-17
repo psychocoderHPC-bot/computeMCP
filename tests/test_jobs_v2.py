@@ -2270,3 +2270,71 @@ def test_qe22_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
         snap_unpriced, unpriced_req, unpriced_plan, now=22.0
     )
     assert allowed.status == "reserved"
+
+
+def test_multiline_compute_provision_env_allowed_and_non_allowlisted_newline_rejected(
+    tmp_path,
+):
+    """Defect 1: config v2 multi-line compute hooks survive admission/dispatch."""
+    _cfg, snapshot = snapshot_for(v2_raw())
+    manager, scheduler, store = make_manager(tmp_path / "multiline")
+
+    def multiline_factory(record: JobRecord, plan) -> dict[str, str]:
+        values = settings_factory(record, plan)
+        values["COMPUTEMCP_PROVISION_ENV"] = "module load apptainer"
+        values["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = (
+            "module load apptainer\nmodule load openmpi/4.1"
+        )
+        return values
+
+    req = request("A", queue="q1", environment="dev", request_id="multi-ok")
+    plan = resolve_effective_plan(snapshot, req, mode="submit")
+    record = asyncio.run(
+        manager.submit_managed(
+            plan, req, snapshot, settings_factory=multiline_factory
+        )
+    )
+    assert scheduler.submit_calls == 1
+    assert record.settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == (
+        "module load apptainer\nmodule load openmpi/4.1"
+    )
+    settings_file = store.job_dir(record.job_id) / "settings.env"
+    assert (
+        b"COMPUTEMCP_COMPUTE_PROVISION_ENV=module load apptainer\n"
+        b"module load openmpi/4.1\n"
+    ) in settings_file.read_bytes()
+
+    def bad_factory(record: JobRecord, plan) -> dict[str, str]:
+        values = multiline_factory(record, plan)
+        values["COMPUTEMCP_IMAGE"] = "docker://ubuntu:24.04\nmodule load injected"
+        return values
+
+    bad_req = request("A", queue="q1", environment="dev", request_id="multi-bad")
+    bad_plan = resolve_effective_plan(snapshot, bad_req, mode="submit")
+    admission = store.reserve_intent(
+        snapshot, bad_req, bad_plan, settings_factory=bad_factory
+    )
+    assert admission.status == "denied"
+    assert admission.code == "managed_settings_invalid"
+    assert scheduler.submit_calls == 1
+
+    accepted = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="record-ok",
+        owner_client_id="A",
+        target="site",
+        kind="private",
+        settings={
+            "COMPUTEMCP_COMPUTE_PROVISION_ENV": "one\ntwo",
+        },
+    )
+    assert accepted.settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == "one\ntwo"
+    with pytest.raises(jobs.JobError, match="newline"):
+        JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="record-bad",
+            owner_client_id="A",
+            target="site",
+            kind="private",
+            settings={"COMPUTEMCP_IMAGE": "one\ntwo"},
+        )

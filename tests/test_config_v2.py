@@ -2308,3 +2308,59 @@ def test_v2_stub_only_default_queue_rules_and_promotion_no_submission_grant():
             PlanInput(principal="ci", target="site", queue="q-next"),
             mode="test",
         )
+
+
+def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
+    raw = _v2_raw()
+    raw["clients"]["operator"] = {
+        "token": "operator-token",
+        "label": "Operator",
+        "admin": True,
+        "access": {},
+    }
+    raw["clients"]["ci"]["admin"] = False
+    cfg = parse_config(raw)
+    operator = cfg.clients["operator"]
+    assert operator.admin is True
+    assert operator.allow_all is False
+    assert operator.targets == ()
+    assert operator.may_access("site") is False
+    assert cfg.clients["ci"].admin is False
+    # Explicit admin rights still come only from the access tree.
+    raw_granted = copy.deepcopy(raw)
+    raw_granted["clients"]["operator"]["access"] = {
+        "site": {"max-jobs": 1, "queues": {"q1": {"environments": ["dev"]}}}
+    }
+    granted = parse_config(raw_granted).clients["operator"]
+    assert granted.admin is True
+    assert granted.allow_all is False
+    assert granted.targets == ("site",)
+    assert granted.may_access("site") is True
+    assert granted.may_access("other") is False
+    assert granted.slurm_policy.access["site"].max_jobs == 1
+    # Absent admin defaults false; non-bool values are rejected without widening.
+    assert parse_config(_v2_raw()).clients["ci"].admin is False
+    for bad in ("true", 1, 0, "operator", [], None):
+        broken = copy.deepcopy(raw)
+        broken["clients"]["operator"]["admin"] = bad
+        with pytest.raises(ConfigError, match="admin"):
+            parse_config(broken)
+    # Legacy v1 parsing is unchanged: an unknown client key is not parsed into
+    # the operator identity and never grants admin rights (v1 admin remains
+    # targets = ["*"] -> allow_all).
+    legacy = {
+        "targets": {"t": {"transport": "direct", "user": "agent"}},
+        "clients": {
+            "c": {"token": "c-token", "targets": ["t"], "admin": True}
+        },
+    }
+    legacy_cfg = parse_config(legacy)
+    assert legacy_cfg.clients["c"].admin is False
+    assert legacy_cfg.clients["c"].allow_all is False
+    v1_admin = parse_config(
+        {
+            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "clients": {"a": {"token": "a-token", "targets": ["*"]}},
+        }
+    ).clients["a"]
+    assert v1_admin.allow_all is True and v1_admin.admin is False

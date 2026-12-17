@@ -34,7 +34,7 @@ from aiohttp import web
 
 from . import __version__
 from . import jobs as jobcore
-from .auth import AuthError, Authenticator, Client, ForbiddenTarget
+from .auth import AuthError, Authenticator, Client, ForbiddenTarget, is_v2_client_config
 from .allocation import (
     compute_plan,
     plan_summary,
@@ -65,6 +65,7 @@ from .config import (
     load_config,
     parse_job_limits,
     pin_host_key,
+    pin_queue_environment_host_key as _pin_queue_environment_host_key,
     validate_target_name,
 )
 from .enrollment import (
@@ -107,7 +108,9 @@ from .slurm_policy import (
     PlanInput,
     PolicyDenied,
     PolicyError,
+    QueueProfile,
     StalePolicy,
+    StubQueue,
     bind_submit_rendering as slurm_bind_submit_rendering,
     build_policy_snapshot,
     deployment_identity_for,
@@ -1877,7 +1880,7 @@ class Gateway:
         if client is not None:
             return client.client_id
         for client_id, cfg in sorted(self.config.clients.items()):
-            if cfg.allow_all:
+            if cfg.allow_all or getattr(cfg, "admin", False):
                 return client_id
         raise PolicyError(
             "operation_denied", "an authenticated principal is required"
@@ -2164,7 +2167,9 @@ class Gateway:
         target = self.config.targets.get(name)
         if target is None:
             return False
-        if client is not None and client.is_admin:
+        # Only the legacy wildcard administrator implicitly passes; a config v2
+        # admin flag authorizes administrator routes but never widens grants.
+        if client is not None and client.allow_all:
             return True
         if not self._policy_enabled_target(name):
             return True
@@ -2180,7 +2185,7 @@ class Gateway:
         return "shared_use" in caps.operations
 
     def _private_job_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
-        if client is not None and client.is_admin:
+        if client is not None and client.allow_all:
             return True
         if not self._policy_enabled_target(record.target):
             return True
@@ -2245,7 +2250,7 @@ class Gateway:
         return False
 
     def _job_record_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
-        if client is not None and client.is_admin:
+        if client is not None and client.allow_all:
             return True
         if record.kind == "shared":
             if not self._policy_enabled_target(record.target):
@@ -3710,14 +3715,16 @@ class Gateway:
         # bucket.  A configured administrator client keeps its own principal
         # bucket so shared jobs stay within that client's resource limits.
         for _name, cfg in sorted(self.config.clients.items()):
-            if cfg.allow_all:
+            if cfg.allow_all or getattr(cfg, "admin", False):
                 return Client(
                     client_id=cfg.client_id,
-                    allow_all=True,
+                    allow_all=bool(cfg.allow_all),
                     targets=frozenset(cfg.targets),
                     label=cfg.label,
                     job_limits=dict(cfg.job_limits),
                     slurm_policy=cfg.slurm_policy,
+                    config_version=2 if is_v2_client_config(cfg) else 1,
+                    admin=bool(getattr(cfg, "admin", False)),
                 )
         return Client(
             client_id=jobcore.OPERATOR_PRINCIPAL,
@@ -3875,6 +3882,21 @@ class Gateway:
         else:
             host, port = self._job_endpoint(record, over_mux=False)
             transport = None
+        if self._is_canonical_v2_target(record.target):
+            # Queue-local pins live only in the frozen deployment identity for a
+            # job; never inherit a legacy target-level container pin here.
+            identity = getattr(record, "deployment_identity", None)
+            pin = (
+                identity.get("host_key_sha256")
+                if isinstance(identity, Mapping)
+                else None
+            )
+            target = dataclasses.replace(
+                target,
+                host_key_sha256=(
+                    pin if isinstance(pin, str) and pin else None
+                ),
+            )
         return await self.backend.job_connection(
             target,
             record.job_id,
@@ -5737,38 +5759,249 @@ class Gateway:
             and not self._target_connected_live(target, runtime)
         )
 
-    async def _accept_new_host_key(self, name: str) -> TargetConfig:
-        """Serialize first contact with route changes and concurrent dedicated dials."""
+    async def _probe_host_key(
+        self,
+        name: str,
+        target: TargetConfig,
+        host: str,
+        port: int,
+        *,
+        sock: Any = None,
+    ) -> str:
+        """Perform key exchange only and return the presented SHA256 fingerprint."""
+        try:
+            # Key exchange only. Never send credentials until the new pin is
+            # durable and a normal, verified connection can use it.
+            async with asyncio.timeout(self.config.ssh.connect_timeout):
+                key = await asyncssh.get_server_host_key(
+                    host,
+                    port,
+                    config=None,
+                    sock=sock,
+                    server_host_key_algs=target.host_key_algorithms or (),
+                )
+        except (asyncssh.Error, OSError, ValueError) as exc:
+            raise HostKeyError(
+                f"target {name!r}: cannot pin first host key: {exc}"
+            ) from exc
+        if key is None:
+            raise HostKeyError(f"target {name!r} presented no SSH host key")
+        return key.get_fingerprint("sha256")
+
+    def _environment_host_trust_context(
+        self,
+        name: str,
+        queue: str | None,
+        environment: str | None,
+        client: Client | None,
+    ) -> tuple[QueueProfile, object]:
+        """Resolve an unambiguous, authorized queue-local environment context.
+
+        Canonical config v2 pins live only in one declaring
+        ``targets.<T>.queues.<Q>.environments.<E>`` table.  A missing or
+        ambiguous selector fails closed instead of falling back to a target
+        pin, target recipe or sibling queue.
+        """
+        snapshot = self._policy_snapshot()
+        policy = snapshot.targets.get(name)
+        if policy is None:
+            raise HostKeyError(f"target {name!r}: unknown target")
+        if not queue or not environment:
+            raise HostKeyError(
+                f"target {name!r}: canonical v2 host trust belongs to a "
+                "queue-local environment; refusing to save a target-level pin. "
+                "Select an explicit queue and environment or pin the local "
+                "environment table"
+            )
+        if not isinstance(queue, str) or not isinstance(environment, str):
+            raise HostKeyError(
+                f"target {name!r}: queue and environment must be strings"
+            )
+        try:
+            validate_target_name(queue)
+            validate_target_name(environment)
+        except ConfigError as exc:
+            raise HostKeyError(f"target {name!r}: {exc}") from exc
+        profile = policy.queues.get(queue)
+        if not isinstance(profile, QueueProfile) or isinstance(profile, StubQueue):
+            raise HostKeyError(
+                f"target {name!r}: queue {queue!r} is not a runnable queue with "
+                "queue-local environments"
+            )
+        env_obj = profile.environments.get(environment)
+        if env_obj is None:
+            raise HostKeyError(
+                f"target {name!r}: queue {queue!r} declares no local "
+                f"environment {environment!r}; host pins are never written to "
+                "target recipes or another queue"
+            )
+        if client is not None:
+            authorized = bool(client.is_admin)
+            if not authorized and self._client_may_access_target(client, name):
+                client_policy = snapshot.clients.get(client.client_id)
+                authorized = bool(
+                    client_policy is not None
+                    and environment_granted(
+                        client_policy, name, queue, environment
+                    )
+                )
+            if not authorized:
+                raise HostKeyError(
+                    f"target {name!r}: client is not authorized to enroll the "
+                    f"host key for queue {queue!r} environment {environment!r}"
+                )
+        return profile, env_obj
+
+    async def _commit_environment_host_pin_locked(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        fingerprint: str,
+    ) -> TargetConfig:
+        """Write one accepted pin to the local queue environment table only."""
+        try:
+            updated = _pin_queue_environment_host_key(
+                self.config, name, queue, environment, fingerprint
+            )
+            await self.apply_config(updated)
+        except (ConfigError, ValueError, OSError) as exc:
+            raise HostKeyError(
+                f"target {name!r}: cannot pin queue-local host key: {exc}"
+            ) from exc
+        log.info(
+            "target %s: saved first SSH host key %s for queue %s environment %s",
+            name,
+            fingerprint,
+            queue,
+            environment,
+        )
+        # Never reuse a connection cached under a previous trust policy.
+        await self.backend.disconnect(name)
+        return dataclasses.replace(
+            self._target(name), host_key_sha256=fingerprint
+        )
+
+    async def enroll_environment_host_key(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        fingerprint: str,
+        *,
+        client: Client | None = None,
+    ) -> TargetConfig:
+        """Operator trust path: pin an explicit canonical queue environment."""
         async with self._lock(name):
             target = self._target(name)
+            if not self._is_canonical_v2_target(name):
+                raise HostKeyError(
+                    f"target {name!r} is not a config v2 canonical queue target"
+                )
+            _profile, env_obj = self._environment_host_trust_context(
+                name, queue, environment, client
+            )
+            if getattr(env_obj, "host_key_sha256", None) is not None:
+                raise HostKeyError(
+                    f"target {name!r}: queue {queue!r} environment "
+                    f"{environment!r} already has a host key pin"
+                )
+            if not (
+                target.host_key_check == "accept-new"
+                and not (target.host_key_sha256 or target.known_hosts)
+            ):
+                raise HostKeyError(
+                    f"target {name!r}: queue {queue!r} environment "
+                    f"{environment!r} requires host_key_check = 'accept-new' "
+                    "with no target pin or known_hosts for first pin enrollment"
+                )
+            if not isinstance(fingerprint, str) or not fingerprint.strip():
+                raise HostKeyError(
+                    f"target {name!r}: host key fingerprint is required"
+                )
+            return await self._commit_environment_host_pin_locked(
+                name, queue, environment, fingerprint.strip()
+            )
+
+    async def _accept_new_host_key(
+        self,
+        name: str,
+        *,
+        queue: str | None = None,
+        environment: str | None = None,
+        client: Client | None = None,
+    ) -> TargetConfig:
+        """Serialize first contact with route changes and concurrent dedicated dials.
+
+        Legacy/v1 targets write the target-table pin exactly as before.  For
+        config v2 canonical targets the pin is written only to the explicitly
+        selected queue-local environment table through the C1F write-back API;
+        missing or ambiguous context fails closed and never falls back to a
+        target/recipe pin.
+        """
+        async with self._lock(name):
+            target = self._target(name)
+            if self._is_canonical_v2_target(name):
+                _profile, env_obj = self._environment_host_trust_context(
+                    name, queue, environment, client
+                )
+                existing_pin = getattr(env_obj, "host_key_sha256", None)
+                if existing_pin is not None:
+                    return dataclasses.replace(
+                        target, host_key_sha256=existing_pin
+                    )
+                if not (
+                    target.host_key_check == "accept-new"
+                    and not (target.host_key_sha256 or target.known_hosts)
+                ):
+                    raise HostKeyError(
+                        f"target {name!r}: queue {queue!r} environment "
+                        f"{environment!r} has no host key pin; configure "
+                        "host_key_sha256 on that local environment or "
+                        "host_key_check = 'accept-new' with no target pin/known_hosts"
+                    )
+                host, port = self._endpoint(self.runtimes[name])
+                fingerprint = await self._probe_host_key(
+                    name, target, host, port
+                )
+                assert queue is not None and environment is not None
+                return await self._commit_environment_host_pin_locked(
+                    name, queue, environment, fingerprint
+                )
             if not target.needs_host_key:
                 return target  # Another dial already saved the pin.
             host, port = self._endpoint(self.runtimes[name])
+            fingerprint = await self._probe_host_key(name, target, host, port)
             try:
-                # Key exchange only. Never send credentials until the new pin
-                # is durable and a normal, verified connection can use it.
-                async with asyncio.timeout(self.config.ssh.connect_timeout):
-                    key = await asyncssh.get_server_host_key(
-                        host, port, config=None, server_host_key_algs=target.host_key_algorithms or (),
-                    )
-                if key is None:
-                    raise HostKeyError(f"target {name!r} presented no SSH host key")
-                fingerprint = key.get_fingerprint("sha256")
                 self.config = pin_host_key(self.config, target, fingerprint)
-            except (asyncssh.Error, OSError, ValueError) as exc:
-                raise HostKeyError(f"target {name!r}: cannot pin first host key: {exc}") from exc
+            except (ConfigError, ValueError, OSError) as exc:
+                raise HostKeyError(
+                    f"target {name!r}: cannot pin first host key: {exc}"
+                ) from exc
             log.info("target %s: saved first SSH host key %s", name, fingerprint)
             # Never reuse a connection cached under a previous trust policy.
             await self.backend.disconnect(name)
             return self._target(name)
 
-    async def _open_container_conn(self, name: str, force_dedicated: bool = False):
+    async def _open_container_conn(
+        self,
+        name: str,
+        force_dedicated: bool = False,
+        *,
+        queue: str | None = None,
+        environment: str | None = None,
+        client: Client | None = None,
+    ):
         """Open the container SSH connection for a target.
 
         The container hop is key-only: an interactive (2FA) target must already
         have been connected by an explicit ``--2fa`` request.  Otherwise this
         raises :class:`InteractiveAuthRequired` with the actionable command.
+        For a config v2 canonical target an explicit queue/environment context
+        selects the local environment whose host key is verified or enrolled.
         """
+        if client is None:
+            client = self._session_client.get() or self._file_client.get()
         target = self._target(name)
         self.runtimes[name].last_used = asyncio.get_running_loop().time()
         try:
@@ -5807,7 +6040,14 @@ class Gateway:
 
         async def dial():
             nonlocal target
-            if target.needs_host_key:
+            if self._is_canonical_v2_target(name):
+                target = await self._accept_new_host_key(
+                    name,
+                    queue=queue,
+                    environment=environment,
+                    client=client,
+                )
+            elif target.needs_host_key:
                 target = await self._accept_new_host_key(name)
             return await self._dial_container_guarded(name, target, dedicated, attempt)
 
@@ -8363,6 +8603,7 @@ class Gateway:
             "name": cfg.client_id,
             "label": cfg.label,
             "allow_all": cfg.allow_all,
+            "admin": bool(getattr(cfg, "admin", False) or cfg.allow_all),
             "targets": sorted(self.config.targets) if cfg.allow_all else list(cfg.targets),
             "job_limits": dict(cfg.job_limits),
             "session_count": self.sessions.count_for_client(cfg.client_id),

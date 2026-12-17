@@ -70,12 +70,15 @@ REMOTE_STATE_TARGET = "target"
 REMOTE_STATE_GATEWAY = "gateway"
 
 #: The only settings values allowed to carry newlines (the legacy
-#: ``COMPUTEMCP_*_ARGS`` / ``COMPUTEMCP_PROVISION_ENV`` contract).
+#: ``COMPUTEMCP_*_ARGS`` / ``COMPUTEMCP_PROVISION_ENV`` contract plus the
+#: config v2 queue-local compute hook list, matching
+#: :data:`compute_mcp.bundle._MANAGED_SETTINGS_MULTILINE`).
 _MULTILINE_SETTINGS = frozenset(
     {
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_SRUN_ARGS",
         "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
     }
 )
 

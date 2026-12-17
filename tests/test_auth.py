@@ -626,3 +626,32 @@ def test_p05_v2_rotation_replace_clients_preserves_access_without_widening():
     with pytest.raises(ConfigError):
         auth.replace_clients({})
     assert auth.authenticate_bearer("Bearer alpaka-rotated-v2").client_id == "alpaka"
+
+
+def test_v2_explicit_admin_requires_admin_without_target_widening():
+    auth = Authenticator(
+        {
+            "operator": ClientConfig(
+                client_id="operator",
+                token_sha256=hash_token("operator-token"),
+                targets=(),
+                allow_all=False,
+                admin=True,
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer operator-token")
+    assert client.admin is True
+    assert client.allow_all is False
+    assert client.config_version == 2
+    assert client.is_admin is True
+    client.require_admin()
+    assert not client.may_access("site")
+    with pytest.raises(ForbiddenTarget):
+        client.require_target("site")
+    known = auth.known_client("operator-token")
+    assert known is not None and known.is_admin and not known.may_access("site")
+    # Legacy wildcard administrator behavior is unchanged.
+    legacy = make_auth().authenticate_bearer("Bearer admin-token")
+    assert legacy.allow_all is True and legacy.admin is False
+    assert legacy.is_admin is True and legacy.may_access("anything")

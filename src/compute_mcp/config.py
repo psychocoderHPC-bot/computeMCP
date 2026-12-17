@@ -2223,6 +2223,19 @@ class ClientConfig:
     slurm_policy: "ClientSlurmPolicy" = field(
         default_factory=_default_client_slurm_policy
     )
+    # Config v2 explicit operator/administrator identity.  It authorizes the
+    # administrator-only gateway routes (reload, enrollment approval, draft
+    # export/installer, cross-client session/job views) but never implies
+    # ``allow_all`` or any target/queue/environment grant: v2 rights still come
+    # only from the access tree.  Legacy v1 administrators remain
+    # ``allow_all`` members of ``targets = ["*"]``.
+    admin: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.admin) is not bool:
+            raise ConfigError(
+                f"[clients.{self.client_id}] admin must be true or false"
+            )
 
     def may_access(self, target: str) -> bool:
         return self.allow_all or target in self.targets
@@ -4633,7 +4646,7 @@ def _load_targets_v2(
 
 
 _V2_CLIENT_KEYS = frozenset(
-    {"token", "token_hash", "label", "access", "resource_limits"}
+    {"token", "token_hash", "label", "access", "resource_limits", "admin"}
 )
 _V2_CLIENT_HINTS = {
     "targets": "config v2 migration: use [clients.<id>.access.<target>]",
@@ -4877,6 +4890,11 @@ def _load_clients_v2(
         resource_limits = _load_client_resource_limits(
             client_id, value.get("resource_limits"), pools
         )
+        admin = value.get("admin", False)
+        if type(admin) is not bool:
+            raise ConfigError(
+                f"[clients.{client_id}] admin must be true or false"
+            )
         label = value.get("label")
         previous = seen_hashes.get(token_hash)
         if previous is not None:
@@ -4896,6 +4914,7 @@ def _load_clients_v2(
                 resource_limits=resource_limits,
                 access=access,
             ),
+            admin=admin,
         )
     return clients
 

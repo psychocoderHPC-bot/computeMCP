@@ -89,10 +89,15 @@ class Client:
     # Config schema version the principal was loaded from.  ``1`` preserves the
     # legacy accessors; ``2`` selects the effective values of the access tree.
     config_version: int = 1
+    # Config v2 explicit operator/administrator flag.  Authorizes the
+    # administrator routes without implying ``allow_all`` (v2 target, queue and
+    # environment rights still come only from the access tree).  Legacy v1
+    # administrators keep ``allow_all=True``.
+    admin: bool = False
 
     @property
     def is_admin(self) -> bool:
-        return self.allow_all
+        return self.allow_all or self.admin
 
     @property
     def uses_v2_access(self) -> bool:
@@ -292,7 +297,7 @@ class Client:
         return summary
 
     def require_admin(self) -> None:
-        if not self.allow_all:
+        if not self.is_admin:
             raise ForbiddenTarget("*")
 
     def may_access(self, target: str) -> bool:
@@ -384,6 +389,7 @@ class Authenticator:
             job_limits=dict(client.job_limits),
             slurm_policy=client.slurm_policy,
             config_version=2 if is_v2_client_config(client) else 1,
+            admin=bool(getattr(client, "admin", False)),
         )
 
     def known_client(self, token: str) -> Client | None:
@@ -398,4 +404,5 @@ class Authenticator:
             job_limits=dict(client.job_limits),
             slurm_policy=client.slurm_policy,
             config_version=2 if is_v2_client_config(client) else 1,
+            admin=bool(getattr(client, "admin", False)),
         )

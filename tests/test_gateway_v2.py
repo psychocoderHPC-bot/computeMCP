@@ -90,18 +90,8 @@ LEGACY_PREVIEW_KEYS = (
 
 
 def gateway_raw() -> dict:
-    """Complete v2 fixture with a single-line compute hook.
-
-    The compute provision-env hook is kept to one line because jobs.py's
-    settings newline allowlist (``_MULTILINE_SETTINGS``) does not yet include
-    ``COMPUTEMCP_COMPUTE_PROVISION_ENV``; that defect is reported separately
-    rather than worked around in gateway code.
-    """
-    raw = copy.deepcopy(base_v2_raw())
-    raw["targets"]["rosi"]["queues"]["q-v100"]["provision-env"]["compute"] = [
-        "module load openmpi/4.1"
-    ]
-    return raw
+    """Complete v2 fixture including the two-line queue compute hook."""
+    return copy.deepcopy(base_v2_raw())
 
 
 def shared_raw() -> dict:
@@ -1699,7 +1689,7 @@ async def test_qe16_qe18_gateway_account_precedence_clean_fakeroot_and_reattach(
         assert dev_settings["COMPUTEMCP_IMAGE_DIGEST"] == ""
         assert dev_settings["COMPUTEMCP_PROVISION_ENV"] == "module load apptainer"
         assert dev_settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == (
-            "module load openmpi/4.1"
+            "module load apptainer\nmodule load openmpi/4.1"
         )
         assert dev_settings["COMPUTEMCP_ENVIRONMENT_DIR"] == (
             f"{STORAGE_ROOT}/rosi/queues/q-v100/environments/development"
@@ -2541,3 +2531,301 @@ async def test_gateway_v2_rate_limit_preserves_retry_after_header(tmp_path):
     finally:
         await client.close()
         await env.gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# R-F2A: explicit v2 admin identity and accept-new queue-local pin write-back
+# ---------------------------------------------------------------------------
+
+
+async def test_v2_explicit_admin_client_http_operator_routes_and_no_grant_widening(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["server"] = {"allow_enrollment": True}
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text("[tokens]\n", encoding="utf-8")
+    raw["auth"] = {"token_file": str(tokens)}
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "label": "Operator",
+        "admin": True,
+        "access": {},
+    }
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    assert cfg.clients["operator"].admin is True
+    assert cfg.clients["operator"].allow_all is False
+    assert cfg.clients["operator"].targets == ()
+    env = await open_gateway(
+        tmp_path,
+        cfg=cfg,
+        config_path=config_path,
+        transport=FakeTransport(),
+        open_route=False,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # Admin-only client listing is reachable with the configured operator
+        # identity, and the operator flag does not imply wildcard target access.
+        listed = await client.get("/v1/clients", headers=auth("tok-operator"))
+        assert listed.status == 200, await listed.text()
+        by_name = {item["name"]: item for item in (await listed.json())["clients"]}
+        assert by_name["operator"]["admin"] is True
+        assert by_name["operator"]["allow_all"] is False
+        assert by_name["operator"]["targets"] == []
+        denied = await client.get("/v1/clients", headers=auth("tok-alpaka"))
+        assert denied.status == 403
+        # Target access still comes only from the access tree: empty access
+        # hides the target and never widens preview/submit rights.
+        hidden = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-operator"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert hidden.status == 404
+        assert (await hidden.json())["code"] == "not_found"
+        operator = env.gw._operator_client()
+        assert operator.client_id == "operator"
+        assert operator.is_admin is True and operator.allow_all is False
+        assert operator.may_access("rosi") is False
+        # Reload admin route works from the real v2 config file.
+        reloaded = await client.post("/v1/reload", headers=auth("tok-operator"))
+        assert reloaded.status == 200, await reloaded.text()
+        assert (await reloaded.json())["reloaded"] is True
+        # Enrollment approval admin route works from the same config file.
+        created = await client.post(
+            "/v1/enroll", json={"client_id": "newci", "label": "New CI"}
+        )
+        assert created.status == 200, await created.text()
+        enrollment = await created.json()
+        request_id = enrollment["request_id"]
+        secret = enrollment["poll_secret"]
+        approve_body = {
+            "access": {
+                "rosi": {
+                    "max-jobs": 1,
+                    "queues": {
+                        "q-v100": {
+                            "environments": ["development"],
+                            "max-jobs": 1,
+                        }
+                    },
+                }
+            }
+        }
+        denied_approve = await client.post(
+            f"/v1/enroll-requests/{request_id}/approve",
+            headers=auth("tok-alpaka"),
+            json=approve_body,
+        )
+        assert denied_approve.status == 403
+        approved = await client.post(
+            f"/v1/enroll-requests/{request_id}/approve",
+            headers=auth("tok-operator"),
+            json=approve_body,
+        )
+        assert approved.status == 200, await approved.text()
+        polled = await client.get(
+            f"/v1/enroll/{request_id}", headers={"X-Enroll-Secret": secret}
+        )
+        assert polled.status == 200, await polled.text()
+        assert "newci" in config_path.read_text(encoding="utf-8")
+        # Draft export/installer admin routes reach their draft lookup instead
+        # of rejecting the operator identity with 403.
+        for route in (
+            "/v1/targets/rosi/drafts/draft-does-not-exist/export",
+            "/v1/targets/rosi/drafts/draft-does-not-exist/installer-preview",
+        ):
+            response = await client.post(
+                route, headers=auth("tok-operator"), json={}
+            )
+            assert response.status in (400, 404, 409), (route, await response.text())
+            forbidden = await client.post(
+                route, headers=auth("tok-alpaka"), json={}
+            )
+            assert forbidden.status == 403
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_accept_new_host_key_writes_only_selected_queue_environment(
+    tmp_path,
+):
+    import asyncssh
+
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.ssh_backend import HostKeyError
+    from test_host_keys import LOCALHOST, RouteServer
+
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[key]
+    ) as server:
+        raw = gateway_raw()
+        target_raw = raw["targets"]["rosi"]
+        target_raw.pop("ssh_targets", None)
+        target_raw.pop("known_hosts", None)
+        target_raw.pop("route_host_key_sha256", None)
+        target_raw["transport"] = "direct"
+        target_raw["remote_host"] = LOCALHOST
+        target_raw["remote_port"] = server.get_port()
+        target_raw["host_key_check"] = "accept-new"
+        target_raw["user"] = "tester"
+        target_raw["job_transport"] = "direct"
+        target_raw.pop("bundle", None)
+        for queue in ("q-v100", "q-h100"):
+            for env_table in (
+                raw["targets"]["rosi"]["queues"][queue]["environments"].values()
+            ):
+                env_table.pop("host_key_sha256", None)
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+        config_path.chmod(0o600)
+        cfg = load_config(config_path)
+        gw = Gateway(
+            cfg,
+            state_root=tmp_path / "state",
+            slurm_transport=FakeTransport(),
+        )
+        try:
+            before = config_path.read_text(encoding="utf-8")
+            # Missing or ambiguous context fails closed and writes nothing.
+            for kwargs in ({}, {"queue": "q-v100"}, {"environment": "development"}):
+                with pytest.raises(HostKeyError):
+                    await gw._accept_new_host_key("rosi", **kwargs)
+            # Unknown, stub and recipe-only selectors fail closed too.
+            with pytest.raises(HostKeyError):
+                await gw._accept_new_host_key(
+                    "rosi", queue="q-v100", environment="ghost"
+                )
+            with pytest.raises(HostKeyError):
+                await gw._accept_new_host_key(
+                    "rosi", queue="cpu-new", environment="development"
+                )
+            # Unauthorized clients cannot trigger pin write-back.
+            outsider = gw.auth.authenticate_bearer("Bearer tok-cpuonly")
+            with pytest.raises(HostKeyError):
+                await gw._accept_new_host_key(
+                    "rosi",
+                    queue="q-v100",
+                    environment="development",
+                    client=outsider,
+                )
+            assert config_path.read_text(encoding="utf-8") == before
+            assert gw.config.targets["rosi"].host_key_sha256 is None
+
+            # Authorized accept-new writes only the selected local env table.
+            alpaka = gw.auth.authenticate_bearer("Bearer tok-alpaka")
+            fingerprint = key.get_fingerprint("sha256")
+            effective = await gw._accept_new_host_key(
+                "rosi",
+                queue="q-v100",
+                environment="development",
+                client=alpaka,
+            )
+            assert effective.host_key_sha256 == fingerprint
+            updated_text = config_path.read_text(encoding="utf-8")
+            assert updated_text.count(fingerprint) == 1
+            reloaded = load_config(config_path)
+            rosi = reloaded.policy_snapshot.targets["rosi"]
+            assert (
+                rosi.queues["q-v100"].environments["development"].host_key_sha256
+                == fingerprint
+            )
+            assert (
+                rosi.queues["q-v100"].environments["benchmark"].host_key_sha256
+                is None
+            )
+            assert (
+                rosi.queues["q-h100"].environments["development"].host_key_sha256
+                is None
+            )
+            assert reloaded.targets["rosi"].host_key_sha256 is None
+            recipe = reloaded.targets["rosi"].environment_recipes["development"]
+            assert getattr(recipe, "host_key_sha256", None) is None
+            assert gw.config.targets["rosi"].host_key_sha256 is None
+            assert (
+                gw.policy_snapshot.targets["rosi"]
+                .queues["q-v100"].environments["development"].host_key_sha256
+                == fingerprint
+            )
+            # Reusing an existing pin returns the effective dial target without
+            # rewriting the file.
+            persisted = config_path.read_text(encoding="utf-8")
+            reused = await gw._accept_new_host_key(
+                "rosi",
+                queue="q-v100",
+                environment="development",
+                client=alpaka,
+            )
+            assert reused.host_key_sha256 == fingerprint
+            assert config_path.read_text(encoding="utf-8") == persisted
+            # The same recipe name on another queue is an isolated table.
+            other = await gw._accept_new_host_key(
+                "rosi",
+                queue="q-h100",
+                environment="development",
+                client=alpaka,
+            )
+            assert other.host_key_sha256 == fingerprint
+            reloaded2 = load_config(config_path)
+            rosi2 = reloaded2.policy_snapshot.targets["rosi"]
+            assert (
+                rosi2.queues["q-v100"].environments["development"].host_key_sha256
+                == fingerprint
+            )
+            assert (
+                rosi2.queues["q-h100"].environments["development"].host_key_sha256
+                == fingerprint
+            )
+            assert (
+                rosi2.queues["q-v100"].environments["benchmark"].host_key_sha256
+                is None
+            )
+            assert reloaded2.targets["rosi"].host_key_sha256 is None
+        finally:
+            await gw.backend.close_all()
+            await gw.stop()
+
+
+async def test_accept_new_host_key_legacy_v1_unchanged(tmp_path):
+    import asyncssh
+
+    from compute_mcp.gateway import Gateway
+    from test_host_keys import LOCALHOST, RouteServer
+
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[key]
+    ) as server:
+        config_path = tmp_path / "legacy.toml"
+        config_path.write_text(
+            f'''[clients.local]
+token = "test-token"
+targets = ["test"]
+
+[targets.test]
+remote_host = "{LOCALHOST}"
+remote_port = {server.get_port()}
+host_key_algorithms = ["ssh-ed25519"]
+host_key_check = "accept-new"
+''',
+            encoding="utf-8",
+        )
+        config_path.chmod(0o600)
+        gw = Gateway(load_config(config_path))
+        try:
+            effective = await gw._accept_new_host_key("test")
+            fingerprint = key.get_fingerprint("sha256")
+            assert effective.host_key_sha256 == fingerprint
+            assert gw.config.targets["test"].host_key_sha256 == fingerprint
+            assert load_config(config_path).targets["test"].host_key_sha256 == (
+                fingerprint
+            )
+        finally:
+            await gw.backend.close_all()
+            await gw.stop()
