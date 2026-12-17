@@ -1,0 +1,256 @@
+# Acceptance matrix — computeMCP native Slurm extension
+
+Run: `cm-slurm-20261217` · Worker: I1 · Branch: `impl/i1-acceptance` · Commit base: `4f2a2b7a00810bbf77df02679c1e699431160ecc` (S5b docs not included).
+
+This matrix records actual results from this branch. Product defects are listed in `artifacts/i1/defects.md` (DEF-1, DEF-2, DEF-3); failing tests are retained as evidence and were not weakened or skipped.
+
+## Environment and validation runs
+
+- OS/Python: Linux x86_64, Python 3.12.3, pytest 9.2.0; venv `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-i1` (`pip install -e ".[test]" setuptools wheel`).
+- Integration/e2e: `pytest -q tests/integration tests/e2e` → **4 failed, 64 passed** (80 s), log `artifacts/i1/final-integration-e2e.log`. The only failures are the DEF-1/DEF-2/DEF-3 proof tests below; all pre-existing legacy e2e tests and all other new integration/e2e tests pass.
+- Unit evidence (referenced files): `pytest -q` on 24 unit files → **1125 passed** (61 s, `artifacts/i1/pytest-unit-referenced.log`); `tests/test_gateway.py tests/test_gateway_production.py` → **177 passed** (`artifacts/i1/pytest-gateway-extra.log`); `tests/test_gateway_e2e.py tests/test_gateway_multijob.py` → **33 passed**; `tests/test_fake_slurm.py` → **10 passed**. No referenced unit test failed or was skipped.
+- Wheel smoke (T04): copied `src` + `pyproject.toml` to a temp dir, `pip wheel --no-deps --no-build-isolation`, installed into a fresh venv (dependencies resolved from the local pip cache/PyPI — environment prerequisite: populated pip cache or package index access), ran installed entry points and inspected installed bundle/manifest. PASSED (`test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`).
+- All tests are fake Slurm/SSH only (FakeSlurm, RecordingSlurmHelper, MuxTestHarness, StubSlurmTransport); ephemeral localhost ports only; per-test `tmp_path` state; no live cluster/credentials contacted. No test binds port 31000.
+
+## Per-ID evidence and results (32 IDs)
+
+### C01
+
+- **Pass condition:** Load unchanged included, flat, Docker, direct and mux configs; run existing control/MCP calls; legacy plans, job limits, roots, shared behavior and response contracts unchanged.
+- **Unit evidence:** `tests/test_config.py::test_c01_legacy_config_keeps_permissive_unknown_keys_and_behavior`; `tests/test_config.py::test_c01_policy_opt_in_switches_root_target_client_and_slurm_to_strict`; `tests/test_quota_config.py::test_c01_legacy_config_keeps_permissive_unknown_and_empty_grants`; `tests/test_jobs.py::test_c01_legacy_v1_record_backfills_charged_and_is_never_relabeled`; `tests/test_auth.py::test_c01_legacy_client_constructor_and_authenticator_unchanged`; `tests/test_config.py::test_back_compat_config_without_new_tables_loads`; `tests/test_config.py::test_config_example_loads_through_real_loader`; `tests/test_config.py::test_include_relative_path_resolves_against_including_file`; `tests/test_allocation.py::test_preview_and_execution_argv_parity_matrix`; `tests/test_gateway.py::test_reload_malformed_keeps_old_config`; `tests/test_gateway_multijob.py::test_non_multijob_direct_regression`; `tests/test_gateway_multijob.py::test_shared_reuse_and_conflict`; `tests/test_control.py::test_parser_accepts_all_commands`; `tests/test_control.py::test_control_target_sbatch_body`; `tests/test_mcp_server.py::test_job_tools_registered_with_schemas`; `tests/test_mcp_server.py::test_job_start_private_forwards_request_fields`; `tests/test_gateway_e2e.py::test_gateway_exec_and_files_200`
+- **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c01_legacy_flat_included_docker_direct_mux_control_mcp_http_unchanged (flat/included/docker/direct/mux)`; `tests/integration/test_legacy_regression.py::test_c01_legacy_job_limits_roots_shared_and_response_contracts_unchanged`
+- **Result on this branch:** **PASSED**
+
+### C02
+
+- **Pass condition:** Merge main, discovery, tests and pool snippets; round-trip wizard, approval, token rotation, reload; no grant widening; duplicate keys, unresolved references and invalid reload rejected atomically.
+- **Unit evidence:** `tests/test_slurm_policy.py::test_c02_missing_and_empty_grants_deny_named_queues_without_base_fallback`; `tests/test_slurm_policy.py::test_c02_shared_queue_omitted_disables_agent_shared_access`; `tests/test_slurm_policy.py::test_c02_unprofiled_pooled_target_keeps_legacy_plan_and_explicit_shared_rule`; `tests/test_config.py::test_c02_include_merge_policy_pool_discovery_tests_and_grants`; `tests/test_config.py::test_c02_append_client_persists_slurm_grants_roundtrip`; `tests/test_config.py::test_c02_append_client_invalid_grant_keeps_file_and_existing_grants`; `tests/test_enrollment.py::test_c02_approve_records_operator_slurm_grants`; `tests/test_enrollment.py::test_c02_approve_invalid_slurm_grants_fails_atomically`; `tests/test_enrollment.py::test_c02_multiple_pending_enrollments_are_independent`; `tests/test_enrollment.py::test_c02_approve_without_grants_keeps_legacy_empty_grant_shape`; `tests/test_setup.py::test_c02_wizard_policy_snippets_use_documented_schema_and_comments_only`; `tests/test_setup.py::test_c02_wizard_commented_policy_snippet_uncomments_as_valid_config`; `tests/test_setup.py::test_c02_wizard_active_policy_only_when_operator_supplies_and_exact_grants`; `tests/test_setup.py::test_c02_wizard_bootstrap_legacy_config_keeps_comments_only_policy`; `tests/test_setup.py::test_c02_add_target_preserves_existing_grants_and_policy`; `tests/test_quota_config.py::test_c02_wizard_policy_snippets_roundtrip_exact_grants`; `tests/test_quota_config.py::test_c02_merge_split_policy_includes_and_reject_duplicate_leaf`; `tests/test_quota_config.py::test_c02_approval_token_rotation_reload_preserves_grants`; `tests/test_auth.py::test_c02_authenticated_client_carries_exact_slurm_grants`; `tests/test_auth.py::test_c02_default_client_policy_denies_all_new_grants_and_is_per_instance`; `tests/test_enrollment.py::test_approve_delivers_token_once`; `tests/test_gateway.py::test_enroll_request_approve_delivers_token`; `tests/test_gateway.py::test_approve_rolls_back_token_when_config_append_fails`
+- **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c02_wizard_approval_token_rotation_reload_no_grant_widening`; `tests/integration/test_legacy_regression.py::test_c02_duplicate_keys_unresolved_refs_invalid_reload_rejected_atomically`
+- **Result on this branch:** **PASSED**
+
+### C03
+
+- **Pass condition:** Missing default, missing grant, empty list, renamed queue, duplicate flags, invalid names/units, invalid site-default pair; fail closed before any RPC, valid old configuration remains active.
+- **Unit evidence:** `tests/test_slurm_policy.py::test_c03_renamed_queue_fails_closed_no_rpc_and_valid_config_remains_active`; `tests/test_slurm_policy.py::test_c03_mode_override_on_named_queue_only_equals_configured_mode`; `tests/test_slurm_policy.py::test_c03_shared_fixed_queue_pinned_plan_and_explicit_grant`; `tests/test_slurm_policy.py::test_c03_test_mode_requires_physical_grant_pair_and_bounds`; `tests/test_slurm_policy.py::test_c03_site_default_queue_test_authorization_and_rendering`; `tests/test_slurm_policy.py::test_c03_site_default_test_still_requires_client_test_grant`; `tests/test_slurm_policy.py::test_c03_mismatched_site_default_pairs_denied_by_test_policy`; `tests/test_slurm_policy.py::test_c03_invalid_site_default_association_pairs_fail_closed`; `tests/test_slurm_policy.py::test_c03_unprofiled_implicit_site_default_still_denied_for_tests`; `tests/test_slurm_policy.py::test_c03_profile_rendering_matches_worked_gpu_values_and_cpu_replacement`; `tests/test_config.py::test_c03_config_rejects_missing_default_pool_cluster_and_bad_site_pairs`; `tests/test_config.py::test_c03_config_rejects_invalid_names_units_times_gpus_and_stage_aliases`; `tests/test_config.py::test_c03_new_tables_unknown_keys_bool_negative_overflow_and_references`; `tests/test_config.py::test_c03_discovery_test_grants_and_test_policies_validate`; `tests/test_config.py::test_c03_drafts_and_pagination_tables_strict_and_bounded`; `tests/test_setup.py::test_c03_wizard_policy_renderers_fail_closed_on_invalid_values`; `tests/test_quota_config.py::test_c03_invalid_reload_fails_closed_atomically`
+- **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c03_invalid_defaults_grants_names_units_site_pairs_fail_closed_no_rpc_old_config_active`
+- **Result on this branch:** **PASSED**
+
+### C04
+
+- **Pass condition:** CPU replacement and alternate GPU stage maps, manual mem conflict and task mapping conflict; no GPU leakage; checked stage output, impossible combinations rejected.
+- **Unit evidence:** `tests/test_slurm_plan.py::test_c04_cpu_replacement_has_no_gpu_flags_and_rejects_gpu_override`; `tests/test_slurm_plan.py::test_c04_cpu_replacement_never_inherits_gpu_mapping_or_manual_flags`; `tests/test_slurm_plan.py::test_c04_alternate_gpu_stage_maps_do_not_cross_leak`; `tests/test_slurm_plan.py::test_c04_manual_mem_and_task_mapping_conflicts_rejected`; `tests/test_slurm_plan.py::test_c04_managed_manual_resource_owner_rejected_for_every_family`; `tests/test_allocation.py::test_stages_checked_independently`; `tests/test_allocation.py::test_conflicts_between_mapping_and_manual_options`; `tests/test_allocation.py::test_validate_managed_stages_rejects_manual_resource_owners`
+- **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mcp`
+- **Result on this branch:** **PASSED**
+
+### C05
+
+- **Pass condition:** Load worked example through an include; render one, two and four GPUs; match worked CPU, GPU and memory values and step flags.
+- **Unit evidence:** `tests/test_slurm_plan.py::test_c05_worked_example_from_include_renders_1_2_4_gpus`; `tests/test_config.py::test_c05_worked_example_loads_through_include_and_renders_1_2_4_gpus`; `tests/test_config.py::test_config_example_loads_through_real_loader`
+- **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c05_worked_example_include_preview_cli_mcp_renders_1_2_4_gpus`
+- **Result on this branch:** **PASSED**
+- **Note:** S5b docs/config-example/skill updates are not in this branch; C05 uses the guide worked-example fixture and E02 verifies real parser/help/MCP tool registrations. Refresh docs-evidence after S5b/L3.
+
+### P01
+
+- **Pass condition:** Request exact bound then one over for every dimension, duration, node shape, full/exclusive, zero, booleans and huge numbers; correct effective cost or denial; no clipping or integer wrap.
+- **Unit evidence:** `tests/test_slurm_policy.py::test_p01_exact_bound_accepted_long_queue`; `tests/test_slurm_policy.py::test_p01_one_over_denied_no_clipping`; `tests/test_slurm_policy.py::test_p01_short_queue_bounds_and_time_exact`; `tests/test_slurm_policy.py::test_p01_zero_bool_huge_lossy_and_forbidden_override_fail_closed`; `tests/test_slurm_policy.py::test_p01_cpu_queue_zero_gpu_capacity_and_gpu_denial`; `tests/test_slurm_policy.py::test_p01_full_and_exclusive_cost_full_shape_and_partial_override_rejected`; `tests/test_slurm_policy.py::test_p01_memory_and_time_units_normalize_exactly_without_rounding`; `tests/test_slurm_plan.py::test_p01_exact_bound_passes_every_dimension`; `tests/test_slurm_plan.py::test_p01_one_over_bound_denied_no_clipping`; `tests/test_slurm_plan.py::test_p01_cpu_shape_exact_and_one_over`; `tests/test_slurm_plan.py::test_p01_full_and_exclusive_charge_full_shape_and_reject_partial_overrides`; `tests/test_slurm_plan.py::test_p01_zero_bool_huge_lossy_values_fail_closed`; `tests/test_slurm_plan.py::test_p01_zero_gpu_only_where_policy_permits`; `tests/test_slurm_plan.py::test_p01_charged_resource_overflow_is_rejected_not_wrapped`; `tests/test_allocation.py::test_capacity_ceiling_rejects_request_above_capacity`; `tests/test_allocation.py::test_gpu_proportional_over_capacity_gpus_rejected`; `tests/test_allocation.py::test_override_parsing_rejects_unknown_key_and_bad_values`
+- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p01_exact_bound_and_one_over_http_preview_sbatch_cli_mcp_costs_zero_rpc`
+- **Result on this branch:** **PASSED**
+
+### P02
+
+- **Pass condition:** Try shared create, connect/refresh, no-ID exec, PTY, file access and reused job after revocation; no implicit allocation or cross-queue access; allowed operator cleanup survives.
+- **Unit evidence:** `tests/test_quota_config.py::test_p02_reduced_grants_take_effect_and_revoked_principal_is_denied`; `tests/test_auth.py::test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache`; `tests/test_jobs_hardening.py::test_p02_shared_job_is_charged_once_to_creator_and_obeys_pool_limits`; `tests/test_jobs_hardening.py::test_p02_shared_and_private_share_queue_limit_without_bypass`; `tests/test_jobs_hardening.py::test_p02_revoked_shared_grant_blocks_new_but_operator_cleanup_works`; `tests/test_jobs_hardening.py::test_p02_profiled_target_rejects_raw_parameters_in_job_request`; `tests/test_gateway_multijob.py::test_shared_reuse_and_conflict`; `tests/test_gateway_multijob.py::test_job_commands_require_live_route_without_opening`; `tests/test_gateway_multijob.py::test_two_clients_visibility_and_auth`; `tests/e2e/test_fixture_gaps.py::test_non_slurm_open_starts_nothing_and_sbatch_is_actionable`; `tests/e2e/test_fixture_gaps.py::test_job_id_authorization_foreign_equals_unknown`
+- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revocation_no_cross_queue`; `tests/integration/test_principal_isolation.py::test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_jobs`
+- **Result on this branch:** **PASSED**
+
+### P03
+
+- **Pass condition:** Two principals sharing one login; hidden alias, draft, job and cached inventory; no foreign record or metadata via lists, errors, pagination, status or logs.
+- **Unit evidence:** `tests/test_slurm_policy.py::test_p03_hidden_queue_indistinguishable_from_unknown_and_not_in_capabilities`; `tests/test_slurm_policy.py::test_p03_default_and_grant_denials_do_not_name_hidden_queues`; `tests/test_slurm_policy.py::test_p03_plan_summary_is_sanitized_and_secret_free`; `tests/test_slurm_policy.py::test_p03_unauthorized_target_and_unknown_target_do_not_leak`; `tests/test_slurm_inspect.py::test_p03_hidden_queue_and_partition_identical_to_absent`; `tests/test_slurm_inspect.py::test_p03_jobs_accounting_diagnose_and_cursor_isolation`; `tests/test_slurm_cli.py::test_p03_foreign_and_unknown_responses_identical_no_leakage_across_cli_mcp_shim`; `tests/test_jobs_hardening.py::test_p03_foreign_request_id_is_owner_scoped_and_hidden_alias_denied`; `tests/test_gateway.py::test_session_isolation_between_clients`; `tests/test_gateway.py::test_discovery_hides_unauthorized_targets`; `tests/test_gateway_multijob.py::test_two_clients_visibility_and_auth`; `tests/e2e/test_fixture_gaps.py::test_job_id_authorization_foreign_equals_unknown`
+- **Integration/e2e evidence:** `tests/integration/test_principal_isolation.py::test_p03_two_principals_shared_login_lists_errors_pagination_status_logs_cache_isolated`
+- **Result on this branch:** **PASSED**
+
+### P04
+
+- **Pass condition:** Direct HTTP bypasses shim with raw parameters, nested flags, conflicting aliases or unknown operation; same denial as MCP/CLI; fake launcher has zero calls.
+- **Unit evidence:** `tests/test_slurm_plan.py::test_p04_plan_input_rejects_raw_parameters_and_forbidden_overrides`; `tests/test_slurm_plan.py::test_p04_conflicting_aliases_in_policy_stages_rejected`; `tests/test_slurm_plan.py::test_p04_resolver_is_pure_no_rpc_and_deterministic`; `tests/test_slurm_plan.py::test_p04_hidden_queue_denial_is_indistinguishable_for_direct_plan_calls`; `tests/test_slurm_cli.py::test_p04_raw_mixed_and_unknown_inputs_rejected_by_cli_mcp_shim_zero_launcher_calls`; `tests/test_control.py::test_control_target_sbatch_test_rejects_mixed_payload_before_gateway`; `tests/test_control.py::test_control_slurm_inspect_rejects_mixed_filters_before_gateway`; `tests/test_control.py::test_control_target_draft_site_default_and_rejects_conflicting_flags`; `tests/test_mcp_server.py::test_slurm_tool_forwards_closed_operations_and_rejects_mismatches`; `tests/test_mcp_server.py::test_target_draft_tool_forwards_body_and_rejects_raw_overrides`; `tests/test_mcp_server.py::test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload`; `tests/test_slurm_cli.py::test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell`
+- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p04_direct_http_bypass_raw_nested_conflicting_unknown_zero_launcher_calls`; `tests/e2e/test_parity_e2e.py::test_e02_cli_http_mcp_same_fixture_plan_costs_denial_redaction_documented_commands (structured denial parity)`
+- **Result on this branch:** **PASSED**
+
+### P05
+
+- **Pass condition:** Change policy during preview, dispatch, pending test, replay and draft export; stale operations rejected, no second dispatch, invalidated access cannot read cached result.
+- **Unit evidence:** `tests/test_jobs_recovery.py::test_p05_policy_revision_change_during_dispatch_pending_and_replay`; `tests/test_slurm_policy.py::test_p05_policy_revision_is_deterministic_sha256_without_secrets`; `tests/test_slurm_policy.py::test_p05_reload_stale_revision_rejected_and_invalid_reload_keeps_old_snapshot`; `tests/test_slurm_policy.py::test_p05_intent_stable_across_default_change_but_plan_digest_changes`; `tests/test_slurm_plan.py::test_p05_policy_change_invalidates_old_plan_and_grant_without_leak`; `tests/test_slurm_plan.py::test_p05_rendered_plan_bound_to_plan_digest_and_renderer_revision`; `tests/test_auth.py::test_p05_token_rotation_preserves_grants_and_revokes_old_token`; `tests/test_auth.py::test_p05_replace_clients_invalid_input_keeps_old_credentials_active`; `tests/test_slurm_draft.py::test_d03_missing_grants_invalid_pair_and_policy_change_no_rpc`; `tests/test_slurm_draft.py::test_d03_edited_revision_expired_revoked_and_unsupported_site`; `tests/test_quota_config.py::test_c03_invalid_reload_fails_closed_atomically`
+- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p05_policy_change_preview_dispatch_pending_test_replay_draft_export_stale_rejected`
+- **Result on this branch:** **PASSED**
+
+### Q01
+
+- **Pass condition:** Two processes on different target aliases compete for last pool slot using a barrier; exactly one durable charge and one scheduler submit; repeat across principals.
+- **Unit evidence:** `tests/test_quota_concurrency.py::test_q01_pool_guard_is_single_cross_process_authority`; `tests/test_quota_concurrency.py::test_q01_two_processes_different_aliases_compete_for_last_pool_slot`; `tests/test_quota_concurrency.py::test_q01_two_principals_on_aliases_compete_for_last_pool_slot`; `tests/test_jobs_hardening.py::test_q01_pool_lock_is_released_before_scheduler_network_wait`
+- **Integration/e2e evidence:** `tests/integration/test_pool_concurrency.py::test_q01_two_processes_aliases_barrier_one_charge_one_submit_repeat_principals_http`
+- **Result on this branch:** **PASSED**
+
+### Q02
+
+- **Pass condition:** Race same request ID, change intent, retry after default change and gateway restart; one job only, changed intent conflicts, old result never relabeled.
+- **Unit evidence:** `tests/test_jobs_recovery.py::test_q02_replay_after_default_change_never_relabels_or_resubmits`; `tests/test_quota_concurrency.py::test_q02_two_processes_same_request_id_reserve_and_submit_once`; `tests/test_jobs.py::test_request_id_returns_existing_job_without_resubmitting`; `tests/test_jobs.py::test_request_id_reuse_with_different_parameters_conflicts`
+- **Integration/e2e evidence:** `tests/integration/test_pool_concurrency.py::test_q02_request_id_race_changed_intent_default_change_gateway_restart_http`
+- **Result on this branch:** **PASSED**
+
+### Q03
+
+- **Pass condition:** Kill process before persistence, after durable intent, after scheduler acceptance and before acknowledgment; no uncharged submit or automatic duplicate; ambiguous state retains cost.
+- **Unit evidence:** `tests/test_jobs_recovery.py::test_q03_crash_before_persistence_is_safe_to_retry`; `tests/test_jobs_recovery.py::test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_authorize_before_submit_never_redispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_scheduler_accept_before_ack_recovers_by_identity`; `tests/e2e/test_crash_matrix.py::test_submission_window_recovers_without_resubmit`; `tests/e2e/test_crash_matrix.py::test_ready_window_restores_endpoints_without_resubmit`
+- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack (direct/mux; before_persist, after_intent, before_ack pass; after_accept fails DEF-1)`
+- **Result on this branch:** **FAILED (DEF-1: after_accept crash does not reconcile scheduler id by managed identity; charge held/no duplicate pass)**
+- **Defect:** DEF-1 (`artifacts/i1/defects.md`). before_persist/after_intent/before_ack pass for direct and mux; after_accept fails recovery assertion while retaining charge and avoiding duplicates.
+
+### Q04
+
+- **Pass condition:** Pending, running, suspended, requeued, cancelled, detached, accounting delay, terminal repeated twice; full charge through uncertainty, one release only on authoritative evidence.
+- **Unit evidence:** `tests/test_jobs_recovery.py::test_q04_suspended_requeued_detached_delayed_and_terminal_charge_once`; `tests/test_jobs_hardening.py::test_counted_state_holds_the_slot_until_a_definitive_release`; `tests/test_jobs_hardening.py::test_cancelling_holds_the_slot_until_terminal_is_confirmed`; `tests/test_jobs_hardening.py::test_route_loss_restart_and_unknown_reply_never_release`
+- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice`
+- **Result on this branch:** **PASSED**
+
+### Q05
+
+- **Pass condition:** Corrupt snapshot, disk full, old live records, concurrent reload lowering caps; fail closed for new work; reconcile or drain legacy jobs; no hidden quota reset.
+- **Unit evidence:** `tests/test_jobs_recovery.py::test_q05_corrupt_snapshot_fails_closed_but_reconcile_and_drain_work`; `tests/test_jobs_recovery.py::test_q05_disk_full_and_write_failure_fail_closed_without_charge`; `tests/test_jobs_recovery.py::test_q05_legacy_active_record_on_pool_target_fails_closed_until_drained`; `tests/test_jobs_recovery.py::test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset`; `tests/test_gateway.py::test_reload_malformed_keeps_old_config`; `tests/test_quota_config.py::test_c03_invalid_reload_fails_closed_atomically`
+- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering_caps`
+- **Result on this branch:** **PASSED**
+
+### Q06
+
+- **Pass condition:** Repeated new drafts, denied attempts, multiple credentials, service restart and rate-window boundary; limits persist and operator cleanup remains possible.
+- **Unit evidence:** `tests/test_quota_concurrency.py::test_q06_rate_limiter_rolling_window_boundaries_and_restart`; `tests/test_quota_concurrency.py::test_q06_rate_limiter_multiple_principals_and_denied_attempts_preserve_limits`; `tests/test_quota_concurrency.py::test_q06_rate_limiter_operator_reserve_is_independent`; `tests/test_quota_concurrency.py::test_q06_rate_limiter_race_across_processes_charges_once`; `tests/test_slurm_draft.py::test_d04_rate_limiter_min_interval_and_queue_attempt_bounds`; `tests/test_slurm_draft.py::test_draft_store_bounds_revisions_expiry_ownership_permissions`; `tests/test_slurm_inspect.py::test_i04_rate_limiter_required_fail_closed_and_retry_after`
+- **Integration/e2e evidence:** `tests/integration/test_pool_concurrency.py::test_q06_repeated_drafts_denied_multiple_credentials_restart_rate_window_operator_cleanup`
+- **Result on this branch:** **PASSED**
+
+### I01
+
+- **Pass condition:** Idle, mixed, allocated, down, draining, duplicate node rows and partitions sharing nodes; stable deduplicated counts, unavailable precedence, no promise of runnable capacity.
+- **Unit evidence:** `tests/test_slurm_inspect.py::test_i01_partitions_deduplicate_nodes_unavailable_precedence`; `tests/test_slurm_inspect.py::test_i01_zero_capacity_is_distinct_from_unavailable`; `tests/test_fake_slurm.py::test_sinfo_reports_one_partition_and_reset_clears`
+- **Integration/e2e evidence:** `tests/integration/test_inspection_http.py::test_i01_partitions_mixed_states_duplicates_shared_nodes_unavailable_precedence_http (direct/mux)`
+- **Result on this branch:** **PASSED**
+
+### I02
+
+- **Pass condition:** Heterogeneous GPUs, CPU-only, SMT, missing memory, multiple valid projects, unavailable sacctmgr; no fabricated shape or billing choice; ask for missing data.
+- **Unit evidence:** `tests/test_slurm_inspect.py::test_i02_heterogeneous_gpus_cpu_only_smt_missing_memory`; `tests/test_slurm_inspect.py::test_i02_multiple_projects_and_unavailable_sacctmgr`; `tests/test_slurm_draft.py::test_i02_heterogeneous_missing_memory_no_combined_shape_or_billing`; `tests/test_slurm_draft.py::test_i02_ambiguous_and_unavailable_associations_ask_operator`
+- **Integration/e2e evidence:** `tests/integration/test_inspection_http.py::test_i02_heterogeneous_gpus_cpu_smt_missing_memory_projects_unavailable_sacctmgr_http`
+- **Result on this branch:** **PASSED**
+
+### I03
+
+- **Pass condition:** Recycled job ID, same UID, private accounting, missing start estimate and unknown reason; verified bindings only, diagnostics do not imply start or cancellation.
+- **Unit evidence:** `tests/test_slurm_inspect.py::test_i03_accounting_recycled_ids_and_verified_bindings`; `tests/test_slurm_inspect.py::test_i03_same_uid_jobs_and_private_rows_are_isolated`; `tests/test_slurm_inspect.py::test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action`; `tests/test_slurm_helper.py::test_inspect_diagnose_requires_scheduler_id_and_uses_squeue_only`; `tests/test_slurm_helper.py::test_inspect_accounting_requires_binding_and_filters_own_user`
+- **Integration/e2e evidence:** `tests/integration/test_inspection_http.py::test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unknown_reason_http`
+- **Result on this branch:** **PASSED**
+
+### I04
+
+- **Pass condition:** Stale cache, malformed/delimited/JSON output, control characters, huge stderr and timeout; no poisoned cache, leakage, unbounded memory or orphan remote process.
+- **Unit evidence:** `tests/test_slurm_inspect.py::test_i04_failure_modes_fail_closed_without_poisoning_cache`; `tests/test_slurm_inspect.py::test_i04_stale_cache_ttl_window_and_accounting_no_stale`; `tests/test_slurm_inspect.py::test_i04_cache_is_bounded_by_entry_count`; `tests/test_slurm_inspect.py::test_i04_pagination_cursor_bounds_binding_and_expiry`; `tests/test_slurm_inspect.py::test_i04_concurrency_limits_route_and_principal`; `tests/test_slurm_inspect.py::test_i04_rate_limiter_required_fail_closed_and_retry_after`; `tests/test_slurm_inspect.py::test_i04_missing_capability_registry_and_field_grant_fail_closed`; `tests/test_slurm_transport.py::test_i04_malformed_truncated_oversize_fail_closed_without_cache`; `tests/test_slurm_transport.py::test_i04_timeout_cancel_and_oversize_process_cleanup`; `tests/test_slurm_transport.py::test_i04_transport_maps_timeout_and_no_cache_across_clients`; `tests/test_slurm_helper.py::test_inspect_malformed_json_control_and_non_utf8_output_fail_closed`; `tests/test_slurm_helper.py::test_inspect_truncation_and_huge_stderr_are_bounded`; `tests/test_slurm_helper.py::test_inspect_timeout_kills_process_group`; `tests/test_slurm_helper.py::test_inspect_sigterm_cancellation_kills_child_group`; `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
+- **Integration/e2e evidence:** `tests/integration/test_inspection_http.py::test_i04_stale_cache_malformed_delimited_json_control_huge_stderr_timeout_http_no_poison`
+- **Result on this branch:** **PASSED**
+
+### D01
+
+- **Pass condition:** Source open with no allocation, discover-only permission, new destination without profile; draft generated offline, no scheduler test or submit; second client denied.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_d01_discovery_only_source_draft_offline_second_client_denied`; `tests/test_slurm_draft.py::test_d01_invalid_source_conflicting_target_and_bad_inputs_no_rpc`; `tests/test_slurm_inspect.py::test_d01_discovery_only_source_without_profile_and_grants`; `tests/test_control.py::test_control_target_draft_posts_closed_body`
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d01_discover_only_source_offline_draft_no_test_submit_second_client_denied_http_cli_mcp`
+- **Result on this branch:** **PASSED**
+
+### D02
+
+- **Pass condition:** Reject first GPU representation; accept second under approved pair; exact final TOML round-trip and tested digest; bounded attempts, zero submissions.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_d02_gpu_representation_rejected_then_second_revision_passes_round_trip`; `tests/test_slurm_draft.py::test_d02_attempt_budget_shared_across_revisions_zero_submissions`; `tests/test_slurm_transport.py::test_renderer_revision_alignment_and_rendered_test_only_validates`
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissions`
+- **Result on this branch:** **PASSED on F1 RecordingSlurmHelper; real-helper path BLOCKED by DEF-2**
+- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+
+### D03
+
+- **Pass condition:** Missing test grant, revoked account, invalid pair, edited revision, expired draft or unsupported site; no unsafe fallback, stale success invalidated, narrowed policy takes effect.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_d03_missing_grants_invalid_pair_and_policy_change_no_rpc`; `tests/test_slurm_draft.py::test_d03_edited_revision_expired_revoked_and_unsupported_site`; `tests/test_slurm_draft.py::test_d03_site_default_draft_uses_plan_flags_without_fabrication`; `tests/test_slurm_policy.py::test_c03_test_mode_requires_physical_grant_pair_and_bounds`; `tests/test_slurm_draft.py::test_e02_precondition_errors_and_result_serialization_deterministic`
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expired_unsupported_no_fallback`
+- **Result on this branch:** **PASSED**
+
+### D04
+
+- **Pass condition:** Test a configured queue and a draft via gatewayctl and MCP; try mixed payload; only dedicated TEST_ONLY path; tests never enter JobManager.submit or create jobs.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_d04_dedicated_test_only_for_configured_queue_and_draft`; `tests/test_slurm_draft.py::test_d04_test_plan_path_and_mixed_payload_rejection`; `tests/test_slurm_draft.py::test_d04_rate_limiter_min_interval_and_queue_attempt_bounds`; `tests/test_slurm_transport.py::test_d04_test_only_path_never_touches_job_manager_or_submits`; `tests/test_slurm_cli.py::test_d04_configured_and_draft_tests_only_dedicated_route_no_job_manager`; `tests/test_mcp_server.py::test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload`; `tests/test_control.py::test_control_target_sbatch_test_selector_body_and_exit_codes`; `tests/test_control.py::test_control_target_sbatch_test_rejects_mixed_payload_before_gateway`
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixed_rejected_no_job (direct/mux)`
+- **Result on this branch:** **PASSED on F1 RecordingSlurmHelper; real-helper path BLOCKED by DEF-2/DEF-3**
+- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+
+### D05
+
+- **Pass condition:** Root fingerprint redaction, invalid include path, symlink, conflicting target, installer interrupted or rerun; no secret export; preview leaves config unchanged; recovery and idempotent install.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_d05_root_fingerprint_redaction_and_no_secret_export`; `tests/test_slurm_installer.py::test_d05_installer_preview_is_read_only_and_redacted`; `tests/test_slurm_installer.py::test_d05_installer_apply_atomic_idempotent_and_no_acl_write`; `tests/test_slurm_installer.py::test_d05_installer_recovers_interrupted_stage_and_rolls_back`; `tests/test_slurm_installer.py::test_d05_installer_rejects_symlink_traversal_duplicate_and_unsafe`; `tests/test_slurm_installer.py::test_d05_staged_installer_script_preview_and_apply_gating`; `tests/test_control.py::test_installer_preview_and_apply_local_commands`; `tests/test_control.py::test_draft_export_command_surfaces_structured_not_found`; `tests/test_slurm_cli.py::test_draft_export_writes_operator_artifacts_and_refuses_overwrite`; `tests/test_config.py::test_include_missing_file_rejected`; `tests/test_config.py::test_include_cycle_rejected`; `tests/test_config.py::test_include_duplicate_leaf_names_both_files`
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d05_installer_preview_apply_redaction_invalid_include_symlink_conflict_interrupted_rerun`; `tests/e2e/test_installer_workflow_e2e.py::test_d05_operator_preview_apply_through_cli_and_real_loader_config_unchanged_and_idempotent`
+- **Result on this branch:** **PASSED**
+
+### T01
+
+- **Pass condition:** Fake executables record exact argv, stdin and environment across tests and inspection; no shell interpolation, arbitrary scripts, hostile env, injected flags, host bash or raw command.
+- **Unit evidence:** `tests/test_slurm_transport.py::test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_typed_stdin`; `tests/test_slurm_transport.py::test_t01_helper_environment_rejects_hostile_overrides`; `tests/test_ssh_backend.py::test_t01_run_helper_fixed_argv_clean_env_and_bounded_io`; `tests/test_slurm_helper.py::test_test_only_invokes_fixed_sbatch_records_exact_argv_stdin_env`; `tests/test_slurm_helper.py::test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env`; `tests/test_slurm_helper.py::test_submit_runs_fixed_parsable_sbatch_and_returns_binding`; `tests/test_slurm_helper.py::test_helper_rejects_arbitrary_argv_without_executing`
+- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell_hostile_env (inspect clean-env path: PASSED)`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_test_only_constraints_effective_plan (FAILED: DEF-2)`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_submit_protocol_flags_effective_argv (FAILED: DEF-3)`
+- **Result on this branch:** **FAILED (DEF-2 real TEST_ONLY constraint_mismatch; DEF-3 real SUBMIT missing --comment; clean-env inspect path passed)**
+- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+
+### T02
+
+- **Pass condition:** Direct and MaxSessions=1 mux with live PTY, inspect, test, submit, observe, cancel and disconnect; no second session, deadlock, starvation, leaked stream or duplicate command.
+- **Unit evidence:** `tests/test_slurm_transport.py::test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty`; `tests/test_slurm_transport.py::test_t02_direct_max_sessions_one_never_opens_second_session`; `tests/test_slurm_transport.py::test_t02_transport_client_uses_v3_mux_typed_streams_end_to_end`; `tests/test_slurm_transport.py::test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_pty`; `tests/test_mux_protocol.py::test_v3_negotiation_and_typed_stream_exchange`; `tests/test_mux_protocol.py::test_fair_round_robin_across_streams`; `tests/test_mux_protocol.py::test_typed_stream_timeout_cancel_oversize_and_fair_scheduling`; `tests/test_mux_helper.py::test_v3_typed_operations_dispatch_to_fixed_sibling_helper_with_clean_env`; `tests/test_mux_helper.py::test_typed_cancel_kills_only_target_child_and_other_streams_continue`; `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
+- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_pty (direct/mux)`; `tests/e2e/test_managed_lifecycle_e2e.py::test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_disconnect (direct/mux)`
+- **Result on this branch:** **PASSED**
+
+### T03
+
+- **Pass condition:** Old helper/gateway/client combinations, downgrade, unknown frame, bad version, cancellation and timeout; legacy operations remain usable; new operations explicitly unsupported, never downgraded to live submit.
+- **Unit evidence:** `tests/test_slurm_transport.py::test_t03_v2_session_returns_unsupported_without_remote_commands`; `tests/test_slurm_transport.py::test_t03_direct_old_helper_capability_returns_unsupported_without_call`; `tests/test_slurm_transport.py::test_t03_test_only_missing_flag_or_mixed_op_never_downgrades_to_submit`; `tests/test_slurm_transport.py::test_t03_transport_client_v2_mux_peer_returns_unsupported_no_frames`; `tests/test_slurm_transport.py::test_t03_real_v2_mux_helper_negotiates_legacy_and_refuses_typed`; `tests/test_ssh_backend.py::test_t03_run_helper_channel_refusal_is_unavailable_without_redial`; `tests/test_slurm_helper.py::test_bad_frames_and_versions_are_graceful_and_run_nothing`; `tests/test_slurm_helper.py::test_missing_or_overlong_request_is_rejected_without_execution`; `tests/test_mux_protocol.py::test_bad_frame_version_is_fatal_after_emitting_reset`; `tests/test_mux_protocol.py::test_version_mismatch_fails_handshake`; `tests/test_mux_protocol.py::test_v2_peer_negotiates_legacy_relay_only_and_sends_no_v3_fields`; `tests/test_mux_protocol.py::test_v3_unknown_kind_and_missing_capability_return_open_err_and_keep_link`; `tests/test_mux_protocol.py::test_v2_peer_open_with_v3_kind_is_rejected_as_unsupported_protocol`; `tests/test_mux_helper.py::test_v3_gateway_with_v2_helper_negotiates_legacy_only`; `tests/test_mux_helper.py::test_v2_gateway_with_v3_helper_negotiates_legacy_only`; `tests/test_mux_helper.py::test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed`
+- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t03_old_helper_v2_new_ops_unsupported_legacy_works_never_downgrade_to_submit (direct/mux)`; `tests/integration/test_transport_direct_mux.py::test_t03_v2_gateway_v3_helper_bad_version_unknown_frame_timeout_cancel`; `tests/e2e/test_managed_lifecycle_e2e.py::test_t03_old_helper_v2_new_ops_unsupported_legacy_pty_never_submit`
+- **Result on this branch:** **PASSED**
+
+### T04
+
+- **Pass condition:** Install built wheel in a clean environment and inspect packaged helpers, entry points and help; matching bundle revision and all declared interfaces present.
+- **Unit evidence:** `tests/test_bundle.py::test_t04_bundle_ships_typed_helper_manifest_revision_and_modes`; `tests/test_bundle.py::test_t04_load_bundle_rejects_missing_or_mismatched_manifest`; `tests/test_slurm_transport.py::test_t04_bundle_manifest_revision_and_fixed_helper_path`; `tests/test_slurm_transport.py::test_t04_manifest_validation_rejects_revision_and_file_mismatch`; `tests/test_slurm_transport.py::test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest`; `tests/test_slurm_cli.py::test_t04_wheel_entry_points_manifest_package_data_and_help`; `tests/test_slurm_helper.py::test_bundle_manifest_matches_helper_capabilities_and_files`; `tests/test_slurm_helper.py::test_bundle_loader_includes_helper_and_manifest_with_legacy_files`; `tests/test_slurm_helper.py::test_built_wheel_ships_typed_helper_and_manifest`; `tests/test_bundle.py::test_package_data_ships_mux_helper_in_built_wheel`
+- **Integration/e2e evidence:** `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`
+- **Result on this branch:** **PASSED**
+
+### E01
+
+- **Pass condition:** End-to-end three identities: operator, A and B; A tests long then gets separate approval; B restricted to short; before approval no live grant; after approval A submits once; B cannot list or cancel it.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_e01_precondition_draft_and_test_do_not_grant_or_install`; `tests/test_enrollment.py::test_e01_pending_enrollment_creates_no_authority_or_grants`; `tests/test_enrollment.py::test_e01_denial_is_terminal_and_discards_undelivered_token`; `tests/test_enrollment.py::test_e01_denied_request_persists_across_lookup_and_cannot_be_approved`; `tests/test_slurm_transport.py::test_e01_transport_clients_do_not_share_results_or_submission_state`; `tests/test_enrollment.py::test_approve_delivers_token_once`; `tests/test_enrollment.py::test_c02_approve_records_operator_slurm_grants`; `tests/test_auth.py::test_c02_authenticated_client_carries_exact_slurm_grants`; `tests/test_gateway_multijob.py::test_two_clients_visibility_and_auth`
+- **Integration/e2e evidence:** `tests/e2e/test_three_identity_workflow.py::test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_isolation`
+- **Result on this branch:** **PASSED**
+
+### E02
+
+- **Pass condition:** CLI, HTTP and MCP request same fixture plan and observe same diagnostic error; same normalized options, costs, denial and redaction; all documented commands parse.
+- **Unit evidence:** `tests/test_slurm_draft.py::test_e02_precondition_errors_and_result_serialization_deterministic`; `tests/test_slurm_cli.py::test_e02_cli_http_mcp_same_request_and_diagnostic_error`; `tests/test_slurm_cli.py::test_e02_all_documented_commands_parse_with_help`; `tests/test_control.py::test_parser_accepts_slurm_interface_commands`; `tests/test_control.py::test_parser_help_documents_new_commands_and_flags`; `tests/test_control.py::test_control_slurm_inspect_posts_closed_operation_bodies`; `tests/test_control.py::test_control_target_draft_posts_closed_body`; `tests/test_control.py::test_control_target_sbatch_queue_walltime_body_and_offline_dry_run`; `tests/test_control.py::test_control_target_sbatch_test_selector_body_and_exit_codes`; `tests/test_control.py::test_control_job_diagnose_posts_diagnose_and_renders`; `tests/test_mcp_server.py::test_slurm_tools_registered_with_closed_schemas`; `tests/test_mcp_server.py::test_job_start_forwards_queue_walltime_and_preserves_legacy_body`; `tests/test_mcp_server.py::test_job_preview_forwards_closed_body_and_rejects_unknown_kind`; `tests/test_mcp_server.py::test_slurm_tool_forwards_closed_operations_and_rejects_mismatches`; `tests/test_mcp_server.py::test_target_draft_tool_forwards_body_and_rejects_raw_overrides`; `tests/test_mcp_server.py::test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload`; `tests/test_mcp_server.py::test_job_diagnose_tool_route_and_structured_error_mapping`; `tests/test_mcp_server.py::test_status_passthrough_includes_slurm_capabilities`
+- **Integration/e2e evidence:** `tests/e2e/test_parity_e2e.py::test_e02_cli_http_mcp_same_fixture_plan_costs_denial_redaction_documented_commands`
+- **Result on this branch:** **PASSED**
+- **Note:** S5b docs/config-example/skill updates are not in this branch; C05 uses the guide worked-example fixture and E02 verifies real parser/help/MCP tool registrations. Refresh docs-evidence after S5b/L3.
+
+### E03
+
+- **Pass condition:** Audit records for success, rejection, timeout, malformed output and rate-limit denial; no secrets, full scripts, raw scheduler output or unrelated IDs in client-facing artifacts.
+- **Unit evidence:** none
+- **Integration/e2e evidence:** `tests/integration/test_audit_redaction.py::test_e03_audit_success_rejection_timeout_malformed_rate_limit_no_secrets_scripts_raw_output_foreign_ids`
+- **Result on this branch:** **PASSED**
+
+## Site-dependent / unverified limitations
+
+- Real Slurm scheduler/version behavior: exact `sinfo`/`squeue`/`sacct`/`sacctmgr` formats, private accounting, site plugins for `sbatch --test-only`, association/billing visibility, and scheduler-side account/QoS enforcement were not exercised; only fixed fake outputs/harness were used.
+- Real SSH MaxSessions=1 server behavior: managed direct/mux lifecycle uses F1 `MuxTestHarness` with in-process session accounting; pre-existing legacy e2e tests use in-process AsyncSSH loopback, but the managed typed path was not run against a real sshd.
+- Site isolation prerequisites (untrusted container cannot authenticate to Slurm, reach sockets, modify trusted helpers/credentials) and operator-only production bundle deployment/auto-deploy remain site checks.
+- Interactive/MFA route opening and real remote-home expansion were not tested; `open_target` used the route-opener test seam.
+- S5b documentation/skill/config.example/link/doc-contract updates are pending and not part of this branch (base `4f2a2b7`).
+- The F2 queue-environments follow-up (QE01-QE23) is out of scope for this branch.
+- Clean-wheel T04 install depends on the container pip cache/package index for third-party dependencies (asyncssh, aiohttp, mcp, tomlkit); wheel contents/entry points/package data/manifest were independently verified.
+- Existing fixed-port-31000 `tests/test_tunnel.py` tests were not rerun as part of the I1 suite (avoided concurrent-port collision); all other referenced unit suites passed.
