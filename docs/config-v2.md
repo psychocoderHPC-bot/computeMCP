@@ -491,6 +491,7 @@ computeMCP-gatewayctl approve REQ \
   --access-environment rosi:gpu-v100:development \
   --access-queue-max-jobs rosi:gpu-v100=2 \
   --access-queue-test rosi:gpu-v100=true \
+  --access-queue-shared-use rosi:gpu-v100=true \
   --access-environment-limit rosi:development=1
 ```
 

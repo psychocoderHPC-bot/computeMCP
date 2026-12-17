@@ -799,17 +799,26 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Run one closed, read-only managed Slurm inspection operation.
 
-        `operation` is a closed enum:
-          - `partitions`: configured queue capacity and node states (optional
-            `queue` alias filter);
+        `operation` is a closed enum. `queue` is always a configured queue
+        alias filter (never a physical partition name); `partition` is always
+        a physical Slurm partition name or inventory selector and is accepted
+        only by `discover_partitions` and `own_associations`. Any selector not
+        listed for the chosen operation is rejected locally:
+          - `partitions`: configured queue capacity, node states and effective
+            caps; optional `queue` configured-alias filter;
           - `jobs`: caller-visible managed jobs enriched only from verified
-            matches (optional `queue`);
-          - `accounting`: selected accounting fields for one owned `job_id`;
+            matches; optional `queue` configured-alias filter;
+          - `accounting`: selected accounting fields for one owned `job_id`; no
+            `queue` or `partition` filter;
           - `diagnose`: projected state/reason/estimate for one owned `job_id`;
-          - `discover_partitions`: authorized physical partition `partition`
-            inventory;
+            no `queue` or `partition` filter;
+          - `discover_partitions`: authorized physical partition inventory
+            addressed by physical Slurm partition names; optional `partition`
+            filter (not a queue alias);
           - `own_associations`: authorized own billing associations for a
-            `partition` when the operator granted `own-associations`.
+            physical `partition` when the operator granted
+            `own-associations`; optional `partition` filter (not a queue
+            alias).
 
         Optional `environment` filters v2 inventory/accounting views to one
         permitted queue-local environment; hidden names are not disclosed.

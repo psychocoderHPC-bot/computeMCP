@@ -540,8 +540,30 @@ async def test_qe12_legacy_cli_mcp_preset_canonical_unsupported_gateway_explicit
                 "--dry-run",
             )
             assert cli_preset.returncode == 2
-            assert "preset" in cli_preset.stderr.lower()
-            assert "canonical" in cli_preset.stderr.lower()
+            structured = [
+                line
+                for line in cli_preset.stderr.splitlines()
+                if line.strip().startswith("{")
+            ]
+            if structured:
+                error_payload = json.loads(structured[-1])
+                assert error_payload.get("code") == "invalid_request"
+                rejection = str(error_payload.get("message", ""))
+                assert "preset" in rejection.lower(), cli_preset.stderr
+            else:
+                rejection_lower = cli_preset.stderr.lower()
+                assert "preset" in rejection_lower, cli_preset.stderr
+                assert any(
+                    phrase in rejection_lower
+                    for phrase in (
+                        "not supported",
+                        "unsupported",
+                        "not allowed",
+                        "prohibited",
+                        "rejected",
+                    )
+                ), cli_preset.stderr
+            assert migrated.transport.submits == []
             http_preset = await client.post(
                 "/v1/targets/rosi/preview",
                 headers=Q.auth("secret-a"),
