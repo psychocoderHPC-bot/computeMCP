@@ -435,6 +435,15 @@ above. An empty `[targets.<name>.slurm]` table is equivalent to no slurm block
 at all. A missing stage becomes an empty stage configuration (no args
 rendered).
 
+The setup wizard (`computeMCP-gateway --bootstrap` and
+`computeMCP-gatewayctl --add-target`) writes every option left at its default
+as a commented `# key = default` line. For Slurm targets this includes the
+`node`, `allocation`, `slurm.sbatch`, `slurm.sbatch-map`, `slurm.srun`, and
+`slurm.srun-map` tables. The commented sbatch map lists the default
+representations: `gpus-per-node = "gres"`, `nodes = "nodes"`,
+`cpus-per-node = "cpus-per-task"`, `memory-per-node = "mem"`, and
+`exclusive = "exclusive"`.
+
 ### `account` (reserved first-class key, per stage)
 
 `account` is pulled out of the manual options into a first-class field and
