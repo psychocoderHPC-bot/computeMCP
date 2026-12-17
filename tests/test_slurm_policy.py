@@ -1471,3 +1471,51 @@ def test_policy_snapshot_and_types_are_immutable():
         snap.targets["rosi"].queues["new"] = None  # type: ignore[index]
     with pytest.raises(TypeError):
         snap.clients["A"].allowed_queues["rosi"] = frozenset()  # type: ignore[index]
+
+
+# -- F2: legacy v1 preservation for additive policy v2 -----------------------
+
+def test_f2_legacy_v1_environment_selector_rejected_and_capability_additive():
+    from compute_mcp.slurm_policy import (
+        CAPABILITY_VERSION,
+        effective_access_summary,
+        effective_queue_max_jobs,
+        queue_visible,
+        target_access,
+    )
+
+    cfg, snap = snapshot_for()
+    assert snap.config_version == 1
+    # A v1 target never silently accepts the v2 environment selector.
+    with pytest.raises(PolicyError) as excinfo:
+        plan_for(snap, principal="A", target="rosi", environment="development")
+    assert excinfo.value.code == "invalid_request"
+    plan = plan_for(snap, principal="A", target="rosi", queue="long")
+    assert plan.environment is None
+    assert plan.requested_selectors == {}
+    assert "environment" not in plan_summary(plan)
+    caps = snap.capabilities("A", "rosi")
+    payload = caps.to_dict()
+    assert caps.capability_version == CAPABILITY_VERSION == 2
+    assert caps.queue_environments is False
+    assert caps.config_versions == (1, 2)
+    assert caps.environment_support is False
+    assert payload["capability_version"] == 2
+    assert payload["queue_environments"] is False
+    assert payload["config_versions"] == [1, 2]
+    assert payload["environment_support"] is False
+    # Existing v1 fields and scoping are unchanged.
+    assert set(caps.queue_profiles) == {"short", "long"}
+    assert "long" not in json.dumps(
+        snap.capabilities("B", "rosi").to_dict()
+    )
+    # Unified access helpers keep working from the legacy v1 grant maps.
+    assert target_access(snap.clients["A"], "rosi").max_jobs == 1
+    assert effective_queue_max_jobs(snap.clients["A"], "rosi", "short") == 1
+    assert queue_visible(snap, "A", "rosi", "long") is True
+    assert queue_visible(snap, "B", "rosi", "long") is False
+    summary_a = effective_access_summary(snap, "A")
+    summary_b = effective_access_summary(snap, "B")
+    assert set(summary_a["rosi"]["queues"]) == {"short", "long"}
+    assert set(summary_b["rosi"]["queues"]) == {"short"}
+    assert "long" not in json.dumps(summary_b, sort_keys=True)

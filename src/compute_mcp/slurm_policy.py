@@ -18,10 +18,11 @@ import importlib.resources
 import json
 import functools
 import math
+import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, Mapping, NewType
 
 from . import allocation as allocation_module
@@ -29,6 +30,9 @@ from .allocation import ResolvedPlan
 from .config import (
     ALLOCATION_MODES,
     ALL_VISIBLE_DISCOVERY,
+    CONTAINER_USER_RE,
+    DEFAULT_JOB_LIMIT,
+    DISCOVERY_FIELDS,
     MAPPING_VOCABULARY,
     MAX_CHARGED_RESOURCE,
     MAX_POLICY_COUNT,
@@ -44,6 +48,7 @@ from .config import (
     TargetConfig,
     TransportConfig,
     ClientConfig,
+    container_login_user,
     format_duration_minutes,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
@@ -59,6 +64,8 @@ RenderMode = Literal["submit", "test_only"]
 RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 #: Helper protocol revision advertised by policy capabilities.
 HELPER_PROTOCOL_VERSION = 1
+#: Additive policy capability contract version (queue-local environments).
+CAPABILITY_VERSION = 2
 #: Fixed protocol flag added to a submission argv (removed for test-only).
 SUBMISSION_PROTOCOL_FLAGS: tuple[str, ...] = ("--parsable",)
 TEST_ONLY_FLAG = "--test-only"
@@ -101,6 +108,102 @@ _JOB_SCRIPT_MARKER = (
     'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"'
 )
 _SETTINGS_PATH_SUFFIX = ".settings"
+#: Fields a queue-local environment (and the reusable recipe it may inherit)
+#: may set.  Nothing that owns scheduler authority, host hooks or trust policy
+#: is accepted here.
+_LOCAL_ENVIRONMENT_KEYS = frozenset(
+    {
+        "image",
+        "gpus",
+        "sandbox",
+        "build-location",
+        "architecture",
+        "host_key_sha256",
+        "container_user",
+        "root_mode",
+        "clean-image",
+        "image-digest",
+        "nodes",
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+        "walltime",
+    }
+)
+_RECIPE_ENVIRONMENT_KEYS = frozenset(
+    {
+        "image",
+        "gpus",
+        "sandbox",
+        "build_location",
+        "architecture",
+        "container_user",
+        "root_mode",
+        "clean_image",
+        "image_digest",
+    }
+)
+_LOCAL_KEY_TO_FIELD = {
+    "image": "image",
+    "gpus": "gpus",
+    "sandbox": "sandbox",
+    "build-location": "build_location",
+    "architecture": "architecture",
+    "host_key_sha256": "host_key_sha256",
+    "container_user": "container_user",
+    "root_mode": "root_mode",
+    "clean-image": "clean_image",
+    "image-digest": "image_digest",
+    "nodes": "nodes",
+    "gpus-per-node": "gpus_per_node",
+    "cpus-per-node": "cpus_per_node",
+    "mem-per-node": "mem_per_node_mib",
+    "walltime": "walltime_minutes",
+}
+_RECIPE_FORBIDDEN_HINTS = frozenset(
+    {
+        "host_key_sha256",
+        "host-home",
+        "host_home",
+        "auto_connect",
+        "idle_stop",
+        "node_info",
+        "nodes",
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+        "walltime",
+        "partition",
+        "account",
+        "qos",
+        "max-nodes",
+        "max-gpus-per-node",
+        "max-cpus-per-node",
+        "max-mem-per-node",
+        "max-time",
+        "default-time",
+        "stages",
+        "provision-env",
+        "runtime",
+        "route",
+        "commands",
+        "private_key",
+        "client_key",
+    }
+)
+_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
+_GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
+_DEFAULT_ORIGINS = frozenset(
+    {"container", "recipe", "target", "local", "queue", "request"}
+)
+_MERGED_DEFAULT_KEYS = (
+    "nodes",
+    "gpus-per-node",
+    "cpus-per-node",
+    "mem-per-node",
+)
 
 
 def _readonly(mapping: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -137,6 +240,240 @@ class Association:
 
 
 @dataclass(frozen=True)
+class QueueProvisionEnv:
+    """Trusted operator host setup lines owned by a queue (never by an env)."""
+
+    login: tuple[str, ...] = ()
+    compute: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        normalized: dict[str, tuple[str, ...]] = {}
+        for label, value in (("login", self.login), ("compute", self.compute)):
+            if not isinstance(value, (tuple, list)):
+                raise ConfigError(
+                    f"queue provision-env {label!r} must be an array of strings"
+                )
+            entries: list[str] = []
+            for line in value:
+                if not isinstance(line, str) or not line.strip():
+                    raise ConfigError(
+                        f"queue provision-env {label!r} entries must be non-empty strings"
+                    )
+                if "\x00" in line or "\r" in line:
+                    raise ConfigError(
+                        f"queue provision-env {label!r} entries must not contain a NUL byte or carriage return"
+                    )
+                entries.append(line)
+            normalized[label] = tuple(entries)
+        object.__setattr__(self, "login", normalized["login"])
+        object.__setattr__(self, "compute", normalized["compute"])
+
+
+@dataclass(frozen=True)
+class StubQueue:
+    """Discovery-only physical partition entry with no runnable profile."""
+
+    name: str
+    partition: str
+    explicit_partition: bool = False
+    test: TestPolicy | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            validate_target_name(self.name)
+            validate_literal_name(self.partition, what="partition name")
+        except ConfigError:
+            raise
+        if not isinstance(self.explicit_partition, bool):
+            raise ConfigError("stub queue explicit_partition must be a boolean")
+        if self.test is not None and not isinstance(self.test, TestPolicy):
+            raise ConfigError("stub queue test policy is not valid")
+
+
+@dataclass(frozen=True)
+class QueueEnvironment:
+    """Resolved queue-local environment recipe and preferred resources.
+
+    The recipe fields are already merged in the frozen precedence
+    ``T.container`` -> same-named recipe -> local queue entry, and
+    ``defaults_origin`` records which source supplied each field.  Target-level
+    ``container_user``/``root_mode`` defaults are intentionally not folded in
+    here so a request override remains possible when neither recipe nor local
+    setting fixes the mode.
+    """
+
+    name: str
+    image: str | None = None
+    gpus: tuple[str, ...] = ()
+    sandbox: bool = False
+    build_location: str = "login"
+    architecture: str | None = None
+    host_key_sha256: str | None = None
+    container_user: str | None = None
+    root_mode: str | None = None
+    clean_image: str | None = None
+    image_digest: str | None = None
+    nodes: int | None = None
+    gpus_per_node: int | None = None
+    cpus_per_node: int | None = None
+    mem_per_node_mib: int | None = None
+    walltime_minutes: int | None = None
+    defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
+
+    def __post_init__(self) -> None:
+        try:
+            validate_target_name(self.name)
+        except ConfigError as exc:
+            raise ConfigError(f"invalid environment name {self.name!r}") from exc
+        if self.image is not None:
+            if (
+                not isinstance(self.image, str)
+                or not self.image.strip()
+                or not _IMAGE_RE.match(self.image)
+            ):
+                raise ConfigError(
+                    f"environment {self.name!r}: image must be a safe single-token image reference"
+                )
+        if isinstance(self.gpus, str) or not isinstance(self.gpus, (tuple, list)):
+            raise ConfigError(
+                f"environment {self.name!r}: gpus must be a list of vendor names"
+            )
+        vendors: list[str] = []
+        for vendor in self.gpus:
+            if not isinstance(vendor, str) or vendor not in _GPU_VENDORS:
+                raise ConfigError(
+                    f"environment {self.name!r}: unknown GPU vendor {vendor!r}"
+                )
+            if vendor not in vendors:
+                vendors.append(vendor)
+        object.__setattr__(self, "gpus", tuple(vendors))
+        if type(self.sandbox) is not bool:
+            raise ConfigError(
+                f"environment {self.name!r}: sandbox must be true or false"
+            )
+        if not isinstance(self.build_location, str):
+            raise ConfigError(
+                f"environment {self.name!r}: build-location must be 'login' or 'compute'"
+            )
+        build_location = self.build_location.strip().lower()
+        if build_location == "compute-node":
+            build_location = "compute"
+        if build_location not in ("login", "compute"):
+            raise ConfigError(
+                f"environment {self.name!r}: build-location must be 'login' or 'compute'"
+            )
+        object.__setattr__(self, "build_location", build_location)
+        if self.architecture is not None:
+            if not isinstance(self.architecture, str) or not _ARCHITECTURE_RE.match(
+                self.architecture
+            ):
+                raise ConfigError(
+                    f"environment {self.name!r}: architecture is not a valid identifier"
+                )
+        if self.host_key_sha256 is not None:
+            if not isinstance(self.host_key_sha256, str):
+                raise ConfigError(
+                    f"environment {self.name!r}: host_key_sha256 must look like 'SHA256:...'"
+                )
+            fingerprint = self.host_key_sha256.strip()
+            if not fingerprint.startswith("SHA256:") or len(fingerprint) < 12:
+                raise ConfigError(
+                    f"environment {self.name!r}: host_key_sha256 must look like 'SHA256:...'"
+                )
+            object.__setattr__(self, "host_key_sha256", fingerprint)
+        if self.container_user is not None:
+            if (
+                not isinstance(self.container_user, str)
+                or not CONTAINER_USER_RE.match(self.container_user)
+                or self.container_user == "root"
+            ):
+                raise ConfigError(
+                    f"environment {self.name!r}: container_user must match "
+                    "'^[a-z_][a-z0-9_-]*$' and must not be 'root'"
+                )
+        if self.root_mode is not None and self.root_mode not in ROOT_MODES:
+            raise ConfigError(
+                f"environment {self.name!r}: root_mode must be one of "
+                f"{', '.join(ROOT_MODES)}"
+            )
+        if self.clean_image is not None:
+            if not isinstance(self.clean_image, str):
+                raise ConfigError(
+                    f"environment {self.name!r}: clean-image must be an absolute safe path"
+                )
+            _validate_safe_absolute_path(
+                self.clean_image,
+                what=f"environment {self.name!r} clean-image",
+                error_cls=ConfigError,
+            )
+        if self.image_digest is not None:
+            if not isinstance(self.image_digest, str) or not _IMAGE_DIGEST_RE.match(
+                self.image_digest
+            ):
+                raise ConfigError(
+                    f"environment {self.name!r}: image-digest must look like 'sha256:<64 hex>'"
+                )
+        for label, value, minimum, maximum in (
+            ("nodes", self.nodes, 1, MAX_POLICY_COUNT),
+            ("gpus_per_node", self.gpus_per_node, 1, MAX_POLICY_COUNT),
+            ("cpus_per_node", self.cpus_per_node, 1, MAX_POLICY_COUNT),
+            ("mem_per_node_mib", self.mem_per_node_mib, 1, MAX_POLICY_MEMORY_MIB),
+            ("walltime_minutes", self.walltime_minutes, 1, MAX_POLICY_MINUTES),
+        ):
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < minimum
+                or value > maximum
+            ):
+                raise ConfigError(
+                    f"environment {self.name!r}: {label} is out of range"
+                )
+        if not isinstance(self.defaults_origin, Mapping):
+            raise ConfigError(
+                f"environment {self.name!r}: defaults_origin must be a mapping"
+            )
+        origins: dict[str, str] = {}
+        for key, value in self.defaults_origin.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ConfigError(
+                    f"environment {self.name!r}: defaults_origin entries must be strings"
+                )
+            if value not in _DEFAULT_ORIGINS:
+                raise ConfigError(
+                    f"environment {self.name!r}: unknown defaults_origin {value!r}"
+                )
+            origins[key] = value
+        object.__setattr__(
+            self, "defaults_origin", MappingProxyType(origins)
+        )
+        if self.root_mode == "clean":
+            if not self.clean_image or not self.image_digest:
+                raise ConfigError(
+                    f"environment {self.name!r}: clean root_mode requires "
+                    "clean-image and image-digest"
+                )
+            if origins.get("image") in ("local", "recipe") and self.image is not None:
+                raise ConfigError(
+                    f"environment {self.name!r}: clean root_mode conflicts with an "
+                    "explicit image setting"
+                )
+            if origins.get("build_location") in ("local", "recipe"):
+                raise ConfigError(
+                    f"environment {self.name!r}: clean root_mode conflicts with an "
+                    "explicit build-location setting"
+                )
+        elif self.root_mode == "fakeroot" and (
+            self.clean_image is not None or self.image_digest is not None
+        ):
+            raise ConfigError(
+                f"environment {self.name!r}: clean-image/image-digest require root_mode 'clean'"
+            )
+
+
+@dataclass(frozen=True)
 class QueueProfile:
     name: str
     partition: str
@@ -150,6 +487,10 @@ class QueueProfile:
     max_mem_mib_per_node: int
     max_time_minutes: int
     default_time_minutes: int
+    environments: Mapping[str, QueueEnvironment] = field(default_factory=_empty_map)
+    default_environment: str | None = None
+    provision_env: QueueProvisionEnv = field(default_factory=QueueProvisionEnv)
+    test: TestPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +499,7 @@ class InspectionPolicy:
     timeout_seconds: int
     max_output_bytes: int
     cache_seconds: int
+    fields: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -183,6 +525,103 @@ class TestPolicy:
 
 
 @dataclass(frozen=True)
+class QueueAccess:
+    environments: frozenset[str] = frozenset()
+    max_jobs: int | None = None
+    test: bool = False
+    associations: bool = False
+    shared_use: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.environments, str) or not isinstance(
+            self.environments, (frozenset, set, tuple, list)
+        ):
+            raise ConfigError("queue access environments must be a set of names")
+        environments: list[str] = []
+        for name in self.environments:
+            try:
+                validate_target_name(name)
+            except ConfigError as exc:
+                raise ConfigError(f"invalid environment grant {name!r}") from exc
+            if name not in environments:
+                environments.append(name)
+        object.__setattr__(self, "environments", frozenset(environments))
+        if self.max_jobs is not None:
+            if (
+                isinstance(self.max_jobs, bool)
+                or not isinstance(self.max_jobs, int)
+                or self.max_jobs < 0
+                or self.max_jobs > MAX_POLICY_COUNT
+            ):
+                raise ConfigError(
+                    "queue access max-jobs must be a non-negative integer"
+                )
+        for label, value in (
+            ("test", self.test),
+            ("associations", self.associations),
+            ("shared-use", self.shared_use),
+        ):
+            if type(value) is not bool:
+                raise ConfigError(f"queue access {label} must be true or false")
+
+
+@dataclass(frozen=True)
+class TargetAccess:
+    max_jobs: int = 1
+    shared_create: bool = False
+    queues: Mapping[str, QueueAccess] = field(default_factory=_empty_map)
+    environment_limits: Mapping[str, int] = field(default_factory=_empty_map)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_jobs, bool)
+            or not isinstance(self.max_jobs, int)
+            or self.max_jobs < 0
+            or self.max_jobs > MAX_POLICY_COUNT
+        ):
+            raise ConfigError(
+                "target access max-jobs must be a non-negative integer"
+            )
+        if type(self.shared_create) is not bool:
+            raise ConfigError("target access shared-create must be true or false")
+        if not isinstance(self.queues, Mapping):
+            raise ConfigError("target access queues must be a mapping")
+        queues: dict[str, QueueAccess] = {}
+        for alias, entry in self.queues.items():
+            try:
+                validate_target_name(alias)
+            except ConfigError as exc:
+                raise ConfigError(f"invalid queue grant {alias!r}") from exc
+            if not isinstance(entry, QueueAccess):
+                raise ConfigError(
+                    f"queue access for {alias!r} must be a QueueAccess"
+                )
+            queues[alias] = entry
+        object.__setattr__(self, "queues", MappingProxyType(queues))
+        if not isinstance(self.environment_limits, Mapping):
+            raise ConfigError("target environment-limits must be a mapping")
+        limits: dict[str, int] = {}
+        for name, value in self.environment_limits.items():
+            try:
+                validate_target_name(name)
+            except ConfigError as exc:
+                raise ConfigError(f"invalid environment limit name {name!r}") from exc
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+                or value > MAX_POLICY_COUNT
+            ):
+                raise ConfigError(
+                    "target environment-limits values must be non-negative integers"
+                )
+            limits[name] = value
+        object.__setattr__(
+            self, "environment_limits", MappingProxyType(limits)
+        )
+
+
+@dataclass(frozen=True)
 class TargetSlurmPolicy:
     cluster_id: str | None = None
     resource_pool: str | None = None
@@ -190,7 +629,7 @@ class TargetSlurmPolicy:
     shared_queue: str | None = None
     shared_create_default: bool = False
     inspect: InspectionPolicy | None = None
-    queues: Mapping[str, QueueProfile] = field(default_factory=_empty_map)
+    queues: Mapping[str, QueueProfile | StubQueue] = field(default_factory=_empty_map)
     discovery: DiscoveryPolicy | None = None
     tests: Mapping[str, TestPolicy] = field(default_factory=_empty_map)
 
@@ -203,6 +642,7 @@ class ClientSlurmPolicy:
     slurm_tests: Mapping[str, frozenset[str]] = field(default_factory=_empty_map)
     shared_create: Mapping[str, bool] = field(default_factory=_empty_map)
     resource_limits: Mapping[str, Mapping[str, int]] = field(default_factory=_empty_map)
+    access: Mapping[str, TargetAccess] = field(default_factory=_empty_map)
 
 
 @dataclass(frozen=True)
@@ -368,6 +808,7 @@ def empty_client_slurm_policy() -> ClientSlurmPolicy:
         slurm_tests=MappingProxyType({}),
         shared_create=MappingProxyType({}),
         resource_limits=MappingProxyType({}),
+        access=MappingProxyType({}),
     )
 
 
@@ -375,12 +816,49 @@ def empty_client_slurm_policy() -> ClientSlurmPolicy:
 # Frozen snapshot, canonical revision and capabilities
 # ---------------------------------------------------------------------------
 
+def _freeze_queue_environment(environment: QueueEnvironment) -> QueueEnvironment:
+    return replace(
+        environment,
+        gpus=tuple(environment.gpus),
+        defaults_origin=MappingProxyType(dict(environment.defaults_origin)),
+    )
+
+
+def _freeze_queue(value: QueueProfile | StubQueue) -> QueueProfile | StubQueue:
+    if isinstance(value, StubQueue):
+        return value
+    if not isinstance(value, QueueProfile):
+        return value
+    environments = MappingProxyType(
+        {
+            name: _freeze_queue_environment(environment)
+            for name, environment in value.environments.items()
+        }
+    )
+    stages = MappingProxyType(dict(value.stages))
+    provision_env = value.provision_env
+    if not isinstance(provision_env, QueueProvisionEnv):
+        provision_env = QueueProvisionEnv()
+    return replace(
+        value,
+        stages=stages,
+        environments=environments,
+        provision_env=provision_env,
+    )
+
+
 def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
-    queues = MappingProxyType(dict(policy.queues))
+    queues = MappingProxyType(
+        {name: _freeze_queue(queue) for name, queue in policy.queues.items()}
+    )
     tests = MappingProxyType(dict(policy.tests))
     inspect = policy.inspect
-    if inspect is not None and not isinstance(inspect.operations, frozenset):
-        inspect = replace(inspect, operations=frozenset(inspect.operations))
+    if inspect is not None:
+        inspect = replace(
+            inspect,
+            operations=frozenset(inspect.operations),
+            fields=frozenset(inspect.fields),
+        )
     discovery = policy.discovery
     if discovery is not None:
         discovery = replace(
@@ -397,19 +875,27 @@ def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
     )
 
 
-def _freeze_client_policy(policy: ClientSlurmPolicy) -> ClientSlurmPolicy:
-    def outer(raw: Mapping[str, Any]) -> Mapping[str, Any]:
-        return MappingProxyType(
+def _freeze_target_access(access: TargetAccess) -> TargetAccess:
+    return TargetAccess(
+        max_jobs=access.max_jobs,
+        shared_create=access.shared_create,
+        queues=MappingProxyType(
             {
-                str(target): (
-                    MappingProxyType(dict(value))
-                    if isinstance(value, Mapping)
-                    else frozenset(value)
+                name: QueueAccess(
+                    environments=frozenset(entry.environments),
+                    max_jobs=entry.max_jobs,
+                    test=entry.test,
+                    associations=entry.associations,
+                    shared_use=entry.shared_use,
                 )
-                for target, value in raw.items()
+                for name, entry in access.queues.items()
             }
-        )
+        ),
+        environment_limits=MappingProxyType(dict(access.environment_limits)),
+    )
 
+
+def _freeze_client_policy(policy: ClientSlurmPolicy) -> ClientSlurmPolicy:
     return ClientSlurmPolicy(
         allowed_queues=MappingProxyType(
             {t: frozenset(v) for t, v in policy.allowed_queues.items()}
@@ -431,6 +917,12 @@ def _freeze_client_policy(policy: ClientSlurmPolicy) -> ClientSlurmPolicy:
             {
                 t: MappingProxyType(dict(v))
                 for t, v in policy.resource_limits.items()
+            }
+        ),
+        access=MappingProxyType(
+            {
+                target: _freeze_target_access(access)
+                for target, access in policy.access.items()
             }
         ),
     )
@@ -478,10 +970,78 @@ def _canonical_stages(stages: Mapping[str, SlurmStageConfig]) -> dict[str, Any]:
     return {name: _canonical_stage(stage) for name, stage in sorted(stages.items())}
 
 
+def _canonical_recipe(recipe: Any) -> dict[str, Any] | None:
+    if recipe is None:
+        return None
+    values: dict[str, Any] = {}
+    mapping = recipe if isinstance(recipe, Mapping) else None
+    for field_name, attr_name in (
+        ("image", "image"),
+        ("gpus", "gpus"),
+        ("sandbox", "sandbox"),
+        ("build_location", "build_location"),
+        ("architecture", "architecture"),
+        ("container_user", "container_user"),
+        ("root_mode", "root_mode"),
+        ("clean_image", "clean_image"),
+        ("image_digest", "image_digest"),
+    ):
+        if mapping is not None:
+            value = mapping.get(attr_name, mapping.get(field_name))
+        else:
+            value = getattr(recipe, attr_name, None)
+        if isinstance(value, (tuple, list, set, frozenset)):
+            value = list(value)
+        values[field_name] = value
+    return values
+
+
+def _canonical_queue_environment(environment: QueueEnvironment) -> dict[str, Any]:
+    return {
+        "name": environment.name,
+        "image": environment.image,
+        "gpus": list(environment.gpus),
+        "sandbox": environment.sandbox,
+        "build_location": environment.build_location,
+        "architecture": environment.architecture,
+        "host_key_sha256": environment.host_key_sha256,
+        "container_user": environment.container_user,
+        "root_mode": environment.root_mode,
+        "clean_image": environment.clean_image,
+        "image_digest": environment.image_digest,
+        "nodes": environment.nodes,
+        "gpus_per_node": environment.gpus_per_node,
+        "cpus_per_node": environment.cpus_per_node,
+        "mem_per_node_mib": environment.mem_per_node_mib,
+        "walltime_minutes": environment.walltime_minutes,
+        "defaults_origin": dict(environment.defaults_origin),
+    }
+
+
+def _canonical_test(test: TestPolicy | None) -> dict[str, Any] | None:
+    if test is None:
+        return None
+    return {
+        "partition": test.partition,
+        "accounts": list(test.accounts) if test.accounts is not None else None,
+        "qos": list(test.qos) if test.qos is not None else None,
+        "pairs": [list(pair) for pair in test.pairs] if test.pairs is not None else None,
+        "max_nodes": test.max_nodes,
+        "max_gpus_per_node": test.max_gpus_per_node,
+        "max_cpus_per_node": test.max_cpus_per_node,
+        "max_mem_mib_per_node": test.max_mem_mib_per_node,
+        "max_time_minutes": test.max_time_minutes,
+        "max_attempts_per_draft": test.max_attempts_per_draft,
+        "min_interval_seconds": test.min_interval_seconds,
+    }
+
+
 def _canonical_target_base(target: TargetConfig) -> dict[str, Any]:
     node = target.node
     allocation = target.allocation
     slurm = target.slurm
+    container = target.container
+    recipes = getattr(target, "environment_recipes", None) or {}
     return {
         "name": target.name,
         "node": (
@@ -512,15 +1072,45 @@ def _canonical_target_base(target: TargetConfig) -> dict[str, Any]:
             if slurm is not None
             else None
         ),
+        "container": (
+            {
+                "runtime": container.runtime,
+                "storage_root": container.storage_root,
+                "image": container.image,
+                "gpus": list(container.gpus),
+                "sandbox": container.sandbox,
+                "build_location": container.build_location,
+            }
+            if container is not None
+            else None
+        ),
+        "container_user": target.container_user,
+        "home_base": target.home_base,
         "root_mode": target.root_mode,
+        "environment_recipes": {
+            name: _canonical_recipe(recipe)
+            for name, recipe in sorted(
+                recipes.items(), key=lambda kv: str(kv[0])
+            )
+        },
     }
 
 
 def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
-    queues = {}
+    queues: dict[str, Any] = {}
     for name in sorted(policy.queues):
         queue = policy.queues[name]
+        if isinstance(queue, StubQueue):
+            queues[name] = {
+                "kind": "stub",
+                "name": queue.name,
+                "partition": queue.partition,
+                "explicit_partition": queue.explicit_partition,
+                "test": _canonical_test(queue.test),
+            }
+            continue
         queues[name] = {
+            "kind": "queue",
             "name": queue.name,
             "partition": queue.partition,
             "association": {
@@ -548,23 +1138,21 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
             "max_mem_mib_per_node": queue.max_mem_mib_per_node,
             "max_time_minutes": queue.max_time_minutes,
             "default_time_minutes": queue.default_time_minutes,
+            "environments": {
+                env_name: _canonical_queue_environment(env)
+                for env_name, env in sorted(queue.environments.items())
+            },
+            "default_environment": queue.default_environment,
+            "provision_env": {
+                "login": list(queue.provision_env.login),
+                "compute": list(queue.provision_env.compute),
+            },
+            "test": _canonical_test(queue.test),
         }
-    tests = {}
-    for partition in sorted(policy.tests):
-        test = policy.tests[partition]
-        tests[partition] = {
-            "partition": test.partition,
-            "accounts": list(test.accounts) if test.accounts is not None else None,
-            "qos": list(test.qos) if test.qos is not None else None,
-            "pairs": [list(pair) for pair in test.pairs] if test.pairs is not None else None,
-            "max_nodes": test.max_nodes,
-            "max_gpus_per_node": test.max_gpus_per_node,
-            "max_cpus_per_node": test.max_cpus_per_node,
-            "max_mem_mib_per_node": test.max_mem_mib_per_node,
-            "max_time_minutes": test.max_time_minutes,
-            "max_attempts_per_draft": test.max_attempts_per_draft,
-            "min_interval_seconds": test.min_interval_seconds,
-        }
+    tests = {
+        partition: _canonical_test(policy.tests[partition])
+        for partition in sorted(policy.tests)
+    }
     inspect = None
     if policy.inspect is not None:
         inspect = {
@@ -572,6 +1160,7 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
             "timeout_seconds": policy.inspect.timeout_seconds,
             "max_output_bytes": policy.inspect.max_output_bytes,
             "cache_seconds": policy.inspect.cache_seconds,
+            "fields": sorted(policy.inspect.fields),
         }
     discovery = None
     if policy.discovery is not None:
@@ -617,6 +1206,26 @@ def _canonical_client_policy(policy: ClientSlurmPolicy) -> dict[str, Any]:
             p: dict(sorted(v.items()))
             for p, v in sorted(policy.resource_limits.items())
         },
+        "access": {
+            target: {
+                "max_jobs": access.max_jobs,
+                "shared_create": access.shared_create,
+                "queues": {
+                    queue: {
+                        "environments": sorted(entry.environments),
+                        "max_jobs": entry.max_jobs,
+                        "test": entry.test,
+                        "associations": entry.associations,
+                        "shared_use": entry.shared_use,
+                    }
+                    for queue, entry in sorted(access.queues.items())
+                },
+                "environment_limits": dict(
+                    sorted(access.environment_limits.items())
+                ),
+            }
+            for target, access in sorted(policy.access.items())
+        },
     }
 
 
@@ -651,8 +1260,10 @@ def _compute_policy_revision(
     pools: Mapping[str, ResourcePoolPolicy],
     draft_defaults: DraftDefaults,
     pagination: PaginationPolicy,
+    config_version: int = 1,
 ) -> PolicyRevision:
     canonical = {
+        "config_version": config_version,
         "targets": {
             name: {
                 "base": _canonical_target_base(config.targets[name]),
@@ -709,6 +1320,10 @@ class CapabilitySet:
     shared_create: bool
     shared_queue: str | None = None
     helper_protocol: int = HELPER_PROTOCOL_VERSION
+    capability_version: int = CAPABILITY_VERSION
+    queue_environments: bool = False
+    config_versions: tuple[int, ...] = (1, 2)
+    environment_support: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -722,6 +1337,10 @@ class CapabilitySet:
             "shared_create": self.shared_create,
             "shared_queue": self.shared_queue,
             "helper_protocol": self.helper_protocol,
+            "capability_version": self.capability_version,
+            "queue_environments": self.queue_environments,
+            "config_versions": list(self.config_versions),
+            "environment_support": self.environment_support,
         }
 
 
@@ -734,9 +1353,21 @@ class PolicySnapshot:
     pools: Mapping[str, ResourcePoolPolicy]
     draft_defaults: DraftDefaults
     pagination: PaginationPolicy
+    config_version: int = 1
 
-    def capabilities(self, principal: str, target: str) -> CapabilitySet:
-        return _capabilities(self, principal, target)
+    def capabilities(
+        self,
+        principal: str,
+        target: str,
+        *,
+        environment_support: bool = False,
+    ) -> CapabilitySet:
+        return _capabilities(
+            self,
+            principal,
+            target,
+            environment_support=environment_support,
+        )
 
 
 def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
@@ -760,8 +1391,19 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         )
     draft_defaults = getattr(config, "draft_defaults", None) or DraftDefaults()
     pagination = getattr(config, "pagination", None) or PaginationPolicy()
+    config_version = getattr(config, "config_version", 1)
+    if isinstance(config_version, bool) or not isinstance(config_version, int):
+        raise ConfigError("config_version must be an integer")
+    if config_version not in (1, 2):
+        raise ConfigError(f"unsupported config_version {config_version!r}")
     revision = _compute_policy_revision(
-        config, targets, clients, pools, draft_defaults, pagination
+        config,
+        targets,
+        clients,
+        pools,
+        draft_defaults,
+        pagination,
+        config_version,
     )
     return PolicySnapshot(
         revision=revision,
@@ -771,6 +1413,7 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         pools=_readonly(pools),
         draft_defaults=draft_defaults,
         pagination=pagination,
+        config_version=config_version,
     )
 
 
@@ -816,6 +1459,7 @@ class PlanInput:
     root_mode: str | None = None
     home: str | None = None
     request_id: str | None = None
+    environment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -871,6 +1515,17 @@ class EffectivePlan:
         default=None, repr=False, compare=False
     )
     _managed: bool = field(default=False, repr=False, compare=False)
+    environment: str | None = None
+    deployment_id: str | None = None
+    deployment_digest: str | None = None
+    recipe_build_revision: str | None = None
+    container_user: str | None = None
+    root_mode: str | None = None
+    clean_image: str | None = None
+    image_digest: str | None = None
+    home_base: str | None = None
+    defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
+    requested_selectors: Mapping[str, object] = field(default_factory=_empty_map)
 
 
 # ---------------------------------------------------------------------------
@@ -1076,7 +1731,14 @@ def _authorize_target(
     if target_config is None:
         raise _not_found()
     client_config = snapshot.config.clients.get(principal)
-    if client_config is None or not client_config.may_access(target):
+    if client_config is None:
+        raise PolicyDenied("target access denied")
+    allowed = client_config.may_access(target)
+    if not allowed and snapshot.config_version == 2:
+        client_policy = snapshot.clients.get(principal)
+        if client_policy is not None and target in client_policy.access:
+            allowed = True
+    if not allowed:
         raise PolicyDenied("target access denied")
     return client_config, target_config
 
@@ -1117,6 +1779,13 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             validate_target_name(request.queue)
         except ConfigError as exc:
             raise _invalid_request("invalid queue alias") from exc
+    if request.environment is not None:
+        if not isinstance(request.environment, str):
+            raise _invalid_request("environment must be a string or omitted")
+        try:
+            validate_target_name(request.environment)
+        except ConfigError as exc:
+            raise _invalid_request("invalid environment name") from exc
     walltime_minutes: int | None = None
     if request.walltime is not None:
         if not isinstance(request.walltime, str):
@@ -1183,24 +1852,39 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
     }
 
 
+def _selector_for(name: str | None) -> Mapping[str, object]:
+    return {"omitted": True} if name is None else {"named": name}
+
+
+def _requested_selectors_for(
+    request: PlanInput,
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "queue": _selector_for(request.queue),
+            "environment": _selector_for(request.environment),
+        }
+    )
+
+
 def _intent_digest_for(
     request: PlanInput,
     normalized: Mapping[str, object],
+    *,
+    include_environment: bool = False,
 ) -> str:
     payload = {
         "principal": request.principal,
         "target": request.target,
         "kind": request.kind,
-        "queue": (
-            {"omitted": True}
-            if request.queue is None
-            else {"named": request.queue}
-        ),
+        "queue": _selector_for(request.queue),
         "walltime_minutes": normalized["walltime_minutes"],
         "overrides": normalized["overrides"],
         "root_mode": request.root_mode,
         "home": request.home,
     }
+    if include_environment:
+        payload["environment"] = _selector_for(request.environment)
     return _digest(payload)
 
 
@@ -1221,6 +1905,14 @@ def _plan_digest_for(
     runtime: str | None,
     bundle_revision: str | None,
     shared: bool,
+    environment: str | None = None,
+    deployment_id: str | None = None,
+    deployment_digest: str | None = None,
+    recipe_build_revision: str | None = None,
+    container_user: str | None = None,
+    root_mode: str | None = None,
+    clean_image: str | None = None,
+    image_digest: str | None = None,
 ) -> str:
     payload = {
         "intent_digest": intent_digest,
@@ -1254,6 +1946,17 @@ def _plan_digest_for(
         "renderer_revision": RENDERER_REVISION,
         "shared": shared,
     }
+    if deployment_id is not None or environment is not None:
+        payload["environment_identity"] = {
+            "environment": environment,
+            "deployment_id": deployment_id,
+            "deployment_digest": deployment_digest,
+            "recipe_build_revision": recipe_build_revision,
+            "container_user": container_user,
+            "root_mode": root_mode,
+            "clean_image": clean_image,
+            "image_digest": image_digest,
+        }
     return _digest(payload)
 
 
@@ -1410,6 +2113,1150 @@ def _validate_profile_bounds(profile: QueueProfile) -> None:
         raise PlanInvalid("queue policy bounds exceed the node shape")
 
 
+# ---------------------------------------------------------------------------
+# Queue-local environment recipes, deployment identity and access helpers
+# ---------------------------------------------------------------------------
+
+
+def _validate_safe_absolute_path(
+    value: object, *, what: str, error_cls: type[Exception] = PlanInvalid
+) -> str:
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise error_cls(f"{what} must be an absolute safe path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise error_cls(f"{what} contains a control character")
+    if value == "/":
+        return "/"
+    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+        raise error_cls(f"{what} must be an absolute safe path")
+    if value.endswith("/") or "//" in value:
+        raise error_cls(f"{what} is not a canonical path")
+    parts = value.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        raise error_cls(f"{what} is not a canonical path")
+    return value
+
+
+def _recipe_field_values(recipe: object) -> dict[str, object]:
+    if recipe is None:
+        return {}
+    if isinstance(recipe, Mapping):
+        values: dict[str, object] = {}
+        for key, value in recipe.items():
+            if not isinstance(key, str):
+                raise ConfigError("environment recipe keys must be strings")
+            normalized = key.replace("-", "_")
+            if normalized not in _RECIPE_ENVIRONMENT_KEYS:
+                raise ConfigError(
+                    f"environment recipe may not set {key!r}; editable recipe "
+                    "fields are image, gpus, sandbox, build-location, "
+                    "architecture, container_user, root_mode, clean-image and "
+                    "image-digest"
+                )
+            if value is not None:
+                values[normalized] = value
+        return values
+    if getattr(recipe, "host_key_sha256", None) is not None:
+        raise ConfigError(
+            "environment recipe may not set host_key_sha256; only the "
+            "queue-local environment owns its host pin"
+        )
+    for forbidden in (
+        "nodes",
+        "gpus_per_node",
+        "cpus_per_node",
+        "mem_per_node_mib",
+        "walltime_minutes",
+    ):
+        if getattr(recipe, forbidden, None) is not None:
+            raise ConfigError(
+                f"environment recipe may not set {forbidden!r}; allocation "
+                "defaults are local queue-environment settings"
+            )
+    values = {}
+    for attr in _RECIPE_ENVIRONMENT_KEYS:
+        value = getattr(recipe, attr, None)
+        if value is not None:
+            values[attr] = value
+    return values
+
+
+def _normalize_recipe_value(
+    name: str, field: str, value: object
+) -> object:
+    if field == "gpus":
+        if isinstance(value, str) or not isinstance(value, (tuple, list)):
+            raise ConfigError(
+                f"environment {name!r}: gpus must be a list of vendor names"
+            )
+        return tuple(value)
+    if field == "sandbox":
+        if type(value) is not bool:
+            raise ConfigError(
+                f"environment {name!r}: sandbox must be true or false"
+            )
+        return value
+    return value
+
+
+def _normalize_local_environment_value(
+    name: str, key: str, value: object
+) -> tuple[str, object]:
+    if value is None:
+        raise ConfigError(
+            f"environment {name!r}: {key!r} must not be null"
+        )
+    field = _LOCAL_KEY_TO_FIELD[key]
+    if key == "gpus":
+        if isinstance(value, str) or not isinstance(value, (tuple, list)):
+            raise ConfigError(
+                f"environment {name!r}: gpus must be a list of vendor names"
+            )
+        return field, tuple(value)
+    if key == "sandbox":
+        if type(value) is not bool:
+            raise ConfigError(
+                f"environment {name!r}: sandbox must be true or false"
+            )
+        return field, value
+    if key == "mem-per-node":
+        try:
+            return field, parse_memory_mib_exact(
+                value, where=f"environment {name!r} mem-per-node"
+            )
+        except ConfigError:
+            raise
+    if key == "walltime":
+        if isinstance(value, int) and not isinstance(value, bool):
+            minutes = value
+        else:
+            minutes = parse_duration_minutes_exact(
+                value, where=f"environment {name!r} walltime"
+            )
+        return field, minutes
+    return field, value
+
+
+def resolve_queue_environment(
+    name: str,
+    *,
+    container: Any | None = None,
+    recipe: Any | None = None,
+    local: Mapping[str, object] | None = None,
+) -> QueueEnvironment:
+    """Merge a queue-local environment recipe in the frozen precedence.
+
+    Precedence is ``T.container`` defaults, then the same-named reusable
+    ``T.environments`` recipe, then the local queue entry.  Scalars and arrays
+    replace (an empty ``gpus`` list clears inherited GPU integration); there
+    is no deep merge and no inheritance chain.  Host pins, private keys and
+    host-home paths are never inherited from a recipe or target.
+    """
+    try:
+        validate_target_name(name)
+    except ConfigError as exc:
+        raise ConfigError(f"invalid environment name {name!r}") from exc
+    if local is None:
+        local_map: dict[str, object] = {}
+    elif isinstance(local, Mapping):
+        local_map = dict(local)
+    else:
+        raise ConfigError(f"environment {name!r} local entry must be a table")
+    unknown = sorted(set(local_map) - _LOCAL_ENVIRONMENT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"environment {name!r} has unsupported key(s): {', '.join(unknown)}; "
+            "queue-local environments may not own scheduler authority, limits, "
+            "stages, host hooks, runtime, route or trust policy"
+        )
+
+    values: dict[str, object] = {
+        "image": None,
+        "gpus": (),
+        "sandbox": False,
+        "build_location": "login",
+        "architecture": None,
+        "host_key_sha256": None,
+        "container_user": None,
+        "root_mode": None,
+        "clean_image": None,
+        "image_digest": None,
+        "nodes": None,
+        "gpus_per_node": None,
+        "cpus_per_node": None,
+        "mem_per_node_mib": None,
+        "walltime_minutes": None,
+    }
+    origins: dict[str, str] = {}
+    if container is not None:
+        if container.image is not None:
+            values["image"] = container.image
+            origins["image"] = "container"
+        values["gpus"] = tuple(getattr(container, "gpus", ()) or ())
+        values["sandbox"] = bool(getattr(container, "sandbox", False))
+        values["build_location"] = getattr(container, "build_location", "login")
+        origins["gpus"] = "container"
+        origins["sandbox"] = "container"
+        origins["build_location"] = "container"
+    else:
+        origins["gpus"] = "target"
+        origins["sandbox"] = "target"
+        origins["build_location"] = "target"
+
+    recipe_values = _recipe_field_values(recipe)
+    for field, raw in recipe_values.items():
+        normalized = _normalize_recipe_value(name, field, raw)
+        values[field] = normalized
+        origins[field] = "recipe"
+
+    for key, raw in sorted(local_map.items()):
+        field, normalized = _normalize_local_environment_value(name, key, raw)
+        values[field] = normalized
+        origins[field] = "local"
+
+    return QueueEnvironment(
+        name=name,
+        **values,
+        defaults_origin=origins,
+    )
+
+
+def _validate_container_user_value(
+    value: object, *, error_cls: type[Exception]
+) -> str:
+    if (
+        not isinstance(value, str)
+        or not CONTAINER_USER_RE.match(value)
+        or value == "root"
+    ):
+        raise error_cls(
+            "effective container_user must match '^[a-z_][a-z0-9_-]*$' and "
+            "must not be 'root'"
+        )
+    return value
+
+
+def _effective_container_user_for(
+    target: TargetConfig,
+    environment: QueueEnvironment | None,
+    *,
+    error_cls: type[Exception] = PlanInvalid,
+) -> str:
+    candidate: object | None = None
+    if environment is not None and environment.container_user is not None:
+        candidate = environment.container_user
+    elif target.container_user is not None:
+        candidate = target.container_user
+    else:
+        try:
+            if environment is not None:
+                try:
+                    candidate = container_login_user(target, environment)  # type: ignore[call-arg]
+                except TypeError:
+                    candidate = container_login_user(target)
+            else:
+                candidate = container_login_user(target)
+        except ConfigError as exc:
+            raise error_cls(str(exc)) from exc
+    return _validate_container_user_value(candidate, error_cls=error_cls)
+
+
+def _validate_environment_effective(
+    target: TargetConfig,
+    environment: QueueEnvironment,
+    *,
+    requested_root_mode: str | None = None,
+    error_cls: type[Exception] = PlanInvalid,
+) -> tuple[str, str]:
+    if target.container is not None and target.container.runtime != "apptainer":
+        if (
+            environment.root_mode is not None
+            or environment.clean_image is not None
+            or environment.image_digest is not None
+            or environment.build_location != "login"
+            or environment.sandbox
+        ):
+            raise error_cls(
+                "queue-local environment settings require container runtime "
+                "'apptainer'"
+            )
+    fixed = environment.root_mode
+    if requested_root_mode is not None:
+        if fixed is not None and requested_root_mode != fixed:
+            raise error_cls(
+                "root_mode override conflicts with the configured environment"
+            )
+        if (
+            fixed is None
+            and target.root_mode == "clean"
+            and requested_root_mode == "fakeroot"
+        ):
+            raise error_cls(
+                "root_mode override may not relax the target policy"
+            )
+    effective_root = (
+        requested_root_mode
+        if requested_root_mode is not None
+        else (fixed if fixed is not None else target.root_mode)
+    )
+    if effective_root not in ROOT_MODES:
+        raise error_cls("root_mode is not valid")
+    origins = environment.defaults_origin
+    if effective_root == "clean":
+        if environment.clean_image is None or environment.image_digest is None:
+            raise error_cls(
+                "clean root_mode requires clean-image and image-digest for "
+                "this environment"
+            )
+        image_origin = origins.get("image")
+        if environment.image is not None:
+            if image_origin in ("local", "recipe"):
+                raise error_cls(
+                    "clean root_mode conflicts with an explicit image setting"
+                )
+            if image_origin not in ("container", "target"):
+                raise error_cls(
+                    "clean root_mode requires inherited container image provenance"
+                )
+        build_origin = origins.get("build_location")
+        if build_origin in ("local", "recipe"):
+            raise error_cls(
+                "clean root_mode conflicts with an explicit build-location setting"
+            )
+        if build_origin not in ("container", "target"):
+            raise error_cls(
+                "clean root_mode requires inherited build-location provenance"
+            )
+        _validate_safe_absolute_path(
+            environment.clean_image,
+            what="clean-image",
+            error_cls=error_cls,
+        )
+        if not _IMAGE_DIGEST_RE.match(environment.image_digest):
+            raise error_cls("image-digest is not a valid sha256 digest")
+    else:
+        if (
+            environment.clean_image is not None
+            or environment.image_digest is not None
+        ):
+            raise error_cls(
+                "clean-image/image-digest require root_mode 'clean'"
+            )
+        if environment.image is None:
+            raise error_cls("environment image is not configured")
+    container_user = _effective_container_user_for(
+        target, environment, error_cls=error_cls
+    )
+    return effective_root, container_user
+
+
+def deployment_id_for(target: str, queue: str, environment: str) -> str:
+    """Canonical deployment identity path component tuple rendered as text."""
+    for value, what in (
+        (target, "target"),
+        (queue, "queue"),
+        (environment, "environment"),
+    ):
+        if not isinstance(value, str):
+            raise _invalid_request(f"{what} must be a string")
+        try:
+            validate_target_name(value)
+        except ConfigError as exc:
+            raise PlanInvalid(f"invalid {what} name") from exc
+    return f"{target}/queues/{queue}/environments/{environment}"
+
+
+def _coerce_environment(
+    profile: QueueProfile | StubQueue, environment: object
+) -> QueueEnvironment:
+    if not isinstance(profile, QueueProfile):
+        raise PlanInvalid("stub queues do not provide environments")
+    if isinstance(environment, QueueEnvironment):
+        looked_up = profile.environments.get(environment.name)
+        if looked_up is None:
+            raise PlanInvalid("environment is not configured for this queue")
+        return looked_up
+    if isinstance(environment, str):
+        env = profile.environments.get(environment)
+        if env is None:
+            raise PlanInvalid("environment is not configured for this queue")
+        return env
+    raise _invalid_request("environment must be a name or QueueEnvironment")
+
+
+def _resolve_home_base(
+    target_config: TargetConfig, queue: str, environment: str
+) -> str:
+    try:
+        from . import bundle as bundle_module
+
+        resolver = getattr(bundle_module, "resolved_home_base", None)
+    except Exception:  # pragma: no cover - bundle import is expected to work
+        resolver = None
+    if resolver is not None:
+        result = resolver(target_config, queue, environment)
+        return _validate_safe_absolute_path(
+            result, what="environment home base", error_cls=PlanInvalid
+        )
+    storage_root = (
+        target_config.container.storage_root
+        if target_config.container is not None
+        else None
+    )
+    if target_config.home_base is not None:
+        base = target_config.home_base.rstrip("/")
+        if base == "":
+            base = "/"
+        _validate_safe_absolute_path(
+            base, what="home_base", error_cls=PlanInvalid
+        )
+        prefix = "" if base == "/" else base
+        result = (
+            f"{prefix}/{target_config.name}/queues/{queue}/environments/"
+            f"{environment}"
+        )
+    else:
+        if storage_root is None:
+            raise PlanInvalid(
+                "environment home_base requires a container storage-root or "
+                "target home_base"
+            )
+        root = storage_root.rstrip("/")
+        if root == "":
+            root = "/"
+        _validate_safe_absolute_path(
+            root, what="container storage-root", error_cls=PlanInvalid
+        )
+        prefix = "" if root == "/" else root
+        result = (
+            f"{prefix}/{target_config.name}/queues/{queue}/environments/"
+            f"{environment}/home"
+        )
+    return _validate_safe_absolute_path(
+        result, what="environment home base", error_cls=PlanInvalid
+    )
+
+
+def recipe_build_revision_for(
+    target_config: TargetConfig,
+    profile: QueueProfile | StubQueue,
+    environment: str | QueueEnvironment,
+    *,
+    root_mode: str | None = None,
+    container_user: str | None = None,
+) -> str:
+    """Deterministic digest of the resolved recipe/build identity."""
+    if not isinstance(profile, QueueProfile):
+        raise PlanInvalid("stub queues do not provide environment builds")
+    env = _coerce_environment(profile, environment)
+    if root_mode is None or container_user is None:
+        eff_root, eff_user = _validate_environment_effective(
+            target_config,
+            env,
+            requested_root_mode=root_mode,
+            error_cls=PlanInvalid,
+        )
+    else:
+        eff_root = root_mode
+        eff_user = _validate_container_user_value(
+            container_user, error_cls=PlanInvalid
+        )
+    if eff_root not in ROOT_MODES:
+        raise PlanInvalid("root_mode is not valid")
+    runtime = (
+        target_config.container.runtime
+        if target_config.container is not None
+        else None
+    )
+    payload = {
+        "target": target_config.name,
+        "queue": profile.name,
+        "environment": env.name,
+        "image": env.image,
+        "gpus": list(env.gpus),
+        "sandbox": env.sandbox,
+        "build_location": env.build_location,
+        "architecture": env.architecture,
+        "clean_image": env.clean_image,
+        "image_digest": env.image_digest,
+        "root_mode": eff_root,
+        "container_user": eff_user,
+        "runtime": runtime,
+    }
+    return _digest(payload)
+
+
+def deployment_identity_for(
+    target_config: TargetConfig,
+    profile: QueueProfile | StubQueue,
+    environment: str | QueueEnvironment,
+    *,
+    root_mode: str | None = None,
+    container_user: str | None = None,
+    home_base: str | None = None,
+) -> Mapping[str, object]:
+    """Frozen, sanitized deployment identity for one queue environment."""
+    if not isinstance(profile, QueueProfile):
+        raise PlanInvalid("stub queues do not provide deployment identities")
+    env = _coerce_environment(profile, environment)
+    if root_mode is None or container_user is None:
+        eff_root, eff_user = _validate_environment_effective(
+            target_config,
+            env,
+            requested_root_mode=root_mode,
+            error_cls=PlanInvalid,
+        )
+    else:
+        eff_root = root_mode
+        eff_user = _validate_container_user_value(
+            container_user, error_cls=PlanInvalid
+        )
+    resolved_home = (
+        home_base
+        if home_base is not None
+        else _resolve_home_base(target_config, profile.name, env.name)
+    )
+    _validate_safe_absolute_path(
+        resolved_home, what="environment home base", error_cls=PlanInvalid
+    )
+    revision = recipe_build_revision_for(
+        target_config,
+        profile,
+        env,
+        root_mode=eff_root,
+        container_user=eff_user,
+    )
+    runtime = (
+        target_config.container.runtime
+        if target_config.container is not None
+        else None
+    )
+    storage_root = (
+        target_config.container.storage_root
+        if target_config.container is not None
+        else None
+    )
+    identity = {
+        "target": target_config.name,
+        "queue": profile.name,
+        "environment": env.name,
+        "partition": profile.partition,
+        "deployment_id": deployment_id_for(
+            target_config.name, profile.name, env.name
+        ),
+        "architecture": env.architecture,
+        "image": env.image,
+        "gpus": list(env.gpus),
+        "sandbox": env.sandbox,
+        "build_location": env.build_location,
+        "container_user": eff_user,
+        "root_mode": eff_root,
+        "clean_image": env.clean_image,
+        "image_digest": env.image_digest,
+        "host_key_sha256": env.host_key_sha256,
+        "runtime": runtime,
+        "storage_root": storage_root,
+        "home_base": resolved_home,
+        "recipe_build_revision": revision,
+    }
+    return MappingProxyType(identity)
+
+
+def deployment_digest_for(
+    target_config: TargetConfig,
+    profile: QueueProfile | StubQueue,
+    environment: str | QueueEnvironment,
+    *,
+    root_mode: str | None = None,
+    container_user: str | None = None,
+    home_base: str | None = None,
+) -> str:
+    identity = deployment_identity_for(
+        target_config,
+        profile,
+        environment,
+        root_mode=root_mode,
+        container_user=container_user,
+        home_base=home_base,
+    )
+    return _digest(dict(identity))
+
+
+def _queue_allocation_defaults(profile: QueueProfile) -> dict[str, object]:
+    defaults: dict[str, object] = {}
+    allocation = profile.allocation
+    if allocation.default_gpus is not None:
+        defaults["gpus-per-node"] = allocation.default_gpus
+    if allocation.default_cpus is not None:
+        defaults["cpus-per-node"] = allocation.default_cpus
+    return defaults
+
+
+def _environment_allocation_defaults(
+    environment: QueueEnvironment,
+) -> dict[str, object]:
+    defaults: dict[str, object] = {}
+    for key, attr in (
+        ("nodes", "nodes"),
+        ("gpus-per-node", "gpus_per_node"),
+        ("cpus-per-node", "cpus_per_node"),
+        ("mem-per-node", "mem_per_node_mib"),
+    ):
+        value = getattr(environment, attr)
+        if value is not None:
+            defaults[key] = value
+    return defaults
+
+
+def _fallback_validate_environment_defaults(
+    queue_defaults: Mapping[str, object],
+    environment_defaults: Mapping[str, object],
+) -> None:
+    for label, values in (
+        ("queue", queue_defaults),
+        ("environment", environment_defaults),
+    ):
+        nodes = values.get("nodes")
+        if (
+            isinstance(nodes, int)
+            and not isinstance(nodes, bool)
+            and nodes > 1
+        ):
+            partial = [
+                key
+                for key in ("gpus-per-node", "cpus-per-node", "mem-per-node")
+                if values.get(key) is not None
+            ]
+            if partial:
+                raise ConfigError(
+                    f"{label} defaults combine a multi-node allocation with "
+                    f"partial per-node defaults: {', '.join(partial)}"
+                )
+
+
+def _validate_environment_defaults_for(
+    profile: QueueProfile, environment: QueueEnvironment
+) -> None:
+    queue_defaults = _queue_allocation_defaults(profile)
+    env_defaults = _environment_allocation_defaults(environment)
+    helper = getattr(allocation_module, "validate_environment_defaults", None)
+    if helper is not None:
+        helper(
+            queue_defaults=queue_defaults,
+            environment_defaults=env_defaults,
+        )
+    else:
+        _fallback_validate_environment_defaults(queue_defaults, env_defaults)
+
+
+def _fallback_merge_plan_defaults(
+    *,
+    queue_defaults: Mapping[str, object] | None,
+    environment_defaults: Mapping[str, object] | None,
+    explicit_overrides: Mapping[str, object] | None,
+    queue_mode: str | None = None,
+) -> SimpleNamespace:
+    merged: dict[str, object] = {}
+    origins: dict[str, str] = {}
+    for source, values in (
+        ("queue", queue_defaults or {}),
+        ("environment", environment_defaults or {}),
+    ):
+        for key in _MERGED_DEFAULT_KEYS:
+            if key in values and values[key] is not None:
+                merged[key] = values[key]
+                origins[key] = source
+    for key, value in (explicit_overrides or {}).items():
+        if value is None:
+            continue
+        merged[key] = value
+        origins[key] = "request"
+    cleared: list[str] = []
+    nodes = merged.get("nodes", 1)
+    mode = merged.get("mode", queue_mode)
+    if (
+        isinstance(nodes, int)
+        and not isinstance(nodes, bool)
+        and nodes > 1
+        and mode in ("full", "exclusive")
+    ):
+        for key in ("gpus-per-node", "cpus-per-node", "mem-per-node"):
+            if key in merged and origins.get(key) in ("queue", "environment"):
+                del merged[key]
+                del origins[key]
+                cleared.append(key)
+    return SimpleNamespace(
+        overrides=merged,
+        origins=origins,
+        cleared=tuple(cleared),
+    )
+
+
+def _merge_plan_defaults_for(
+    profile: QueueProfile,
+    environment: QueueEnvironment,
+    explicit_overrides: Mapping[str, object],
+) -> Any:
+    queue_defaults = _queue_allocation_defaults(profile)
+    env_defaults = _environment_allocation_defaults(environment)
+    explicit = dict(explicit_overrides)
+    tentative_nodes = explicit.get("nodes", env_defaults.get("nodes", 1))
+    if isinstance(tentative_nodes, int) and not isinstance(tentative_nodes, bool) and tentative_nodes > 1:
+        configured_mode = profile.allocation.multi_node or "full"
+    else:
+        configured_mode = profile.allocation.single_node or "gpu-proportional"
+    explicit_mode = explicit.get("mode")
+    queue_mode = (
+        explicit_mode
+        if isinstance(explicit_mode, str)
+        else configured_mode
+    )
+    helper = getattr(allocation_module, "merge_plan_defaults", None)
+    if helper is not None:
+        result = helper(
+            queue_defaults=queue_defaults,
+            environment_defaults=env_defaults,
+            explicit_overrides=explicit,
+            queue_mode=queue_mode,
+            max_nodes=_effective_max_nodes(profile),
+        )
+    else:
+        result = _fallback_merge_plan_defaults(
+            queue_defaults=queue_defaults,
+            environment_defaults=env_defaults,
+            explicit_overrides=explicit,
+            queue_mode=queue_mode,
+        )
+    if not isinstance(result.overrides, Mapping) or not isinstance(
+        result.origins, Mapping
+    ):
+        raise PlanInvalid("merged plan defaults are not valid")
+    return result
+
+
+# -- unified access helpers ------------------------------------------------
+
+
+def _legacy_target_access_synthesized(
+    policy: ClientSlurmPolicy, target: str
+) -> TargetAccess | None:
+    legacy_queues = policy.allowed_queues.get(target)
+    legacy_limits = policy.queue_limits.get(target)
+    legacy_tests = policy.slurm_tests.get(target, frozenset())
+    if (
+        legacy_queues is None
+        and not legacy_limits
+        and not legacy_tests
+        and target not in policy.shared_create
+        and target not in policy.slurm_discovery
+    ):
+        return None
+    queues: dict[str, QueueAccess] = {}
+    for queue in sorted(legacy_queues or ()):
+        queues[queue] = QueueAccess(
+            environments=frozenset(),
+            max_jobs=(legacy_limits or {}).get(queue),
+            test=False,
+            associations=False,
+            shared_use=False,
+        )
+    return TargetAccess(
+        max_jobs=DEFAULT_JOB_LIMIT,
+        shared_create=policy.shared_create.get(target) is True,
+        queues=MappingProxyType(queues),
+        environment_limits=MappingProxyType({}),
+    )
+
+
+def target_access(
+    policy: ClientSlurmPolicy, target: str
+) -> TargetAccess | None:
+    """Return the explicit v2 target access tree or a legacy synthesis."""
+    access = policy.access.get(target)
+    if access is not None:
+        return access
+    return _legacy_target_access_synthesized(policy, target)
+
+
+def queue_access(
+    policy: ClientSlurmPolicy, target: str, queue: str
+) -> QueueAccess | None:
+    if target in policy.access:
+        return policy.access[target].queues.get(queue)
+    access = _legacy_target_access_synthesized(policy, target)
+    if access is None:
+        return None
+    return access.queues.get(queue)
+
+
+def effective_target_max_jobs(
+    policy: ClientSlurmPolicy,
+    target: str,
+    *,
+    legacy_target: bool = False,
+) -> int:
+    access = policy.access.get(target)
+    if access is not None:
+        return access.max_jobs
+    if legacy_target:
+        return DEFAULT_JOB_LIMIT
+    return 0
+
+
+def effective_queue_max_jobs(
+    policy: ClientSlurmPolicy, target: str, queue: str
+) -> int:
+    if target in policy.access:
+        access = policy.access[target]
+        entry = access.queues.get(queue)
+        if entry is None:
+            return 0
+        parent = access.max_jobs
+        if entry.max_jobs is None:
+            return parent
+        return min(entry.max_jobs, parent)
+    legacy_limits = policy.queue_limits.get(target)
+    if legacy_limits is not None and queue in legacy_limits:
+        return int(legacy_limits[queue])
+    return DEFAULT_JOB_LIMIT
+
+
+def queue_environments_granted(
+    policy: ClientSlurmPolicy, target: str, queue: str
+) -> frozenset[str]:
+    entry = queue_access(policy, target, queue)
+    if entry is None:
+        return frozenset()
+    return frozenset(entry.environments)
+
+
+def environment_granted(
+    policy: ClientSlurmPolicy, target: str, queue: str, environment: str
+) -> bool:
+    return environment in queue_environments_granted(policy, target, queue)
+
+
+def environment_limit(
+    policy: ClientSlurmPolicy, target: str, environment: str
+) -> int | None:
+    access = policy.access.get(target)
+    if access is None:
+        return None
+    return access.environment_limits.get(environment)
+
+
+def shared_use_granted(
+    policy: ClientSlurmPolicy, target: str, queue: str
+) -> bool:
+    if target in policy.access:
+        entry = policy.access[target].queues.get(queue)
+        return bool(entry is not None and entry.shared_use)
+    return False
+
+
+def shared_create_granted(
+    policy: ClientSlurmPolicy,
+    target: str,
+    queue: str,
+    client_cfg: ClientConfig,
+) -> bool:
+    if target not in policy.access:
+        return bool(
+            policy.shared_create.get(target) is True
+            and client_cfg.may_access(target)
+            and client_cfg.job_limit(target) > 0
+        )
+    access = policy.access[target]
+    if not access.shared_create:
+        return False
+    if access.max_jobs <= 0:
+        return False
+    entry = access.queues.get(queue)
+    if entry is None or not entry.shared_use:
+        return False
+    if entry.max_jobs is not None and entry.max_jobs <= 0:
+        return False
+    return effective_queue_max_jobs(policy, target, queue) > 0
+
+
+def resolve_partition_selector(
+    target_policy: TargetSlurmPolicy,
+    selector: str,
+    *,
+    permitted_queues: frozenset[str] | None = None,
+) -> str:
+    """Resolve a logical queue alias or a unique physical partition selector.
+
+    A physical partition mapped to more than one logical alias is ambiguous and
+    must be rejected; callers must use a logical queue alias rather than
+    unioning grants across aliases.
+    """
+    if not isinstance(selector, str) or not selector:
+        raise _invalid_request("partition selector must be a non-empty string")
+    if selector in target_policy.queues:
+        if permitted_queues is not None and selector not in permitted_queues:
+            raise _not_found()
+        return selector
+    aliases = tuple(
+        sorted(
+            name
+            for name, queue in target_policy.queues.items()
+            if queue.partition == selector
+        )
+    )
+    if not aliases:
+        raise _not_found()
+    if len(aliases) > 1:
+        raise PlanInvalid(
+            "physical partition selector is ambiguous; use a logical queue alias"
+        )
+    alias = aliases[0]
+    if permitted_queues is not None and alias not in permitted_queues:
+        raise _not_found()
+    return alias
+
+
+def _effective_default_environment(
+    profile: QueueProfile | StubQueue,
+) -> str | None:
+    if not isinstance(profile, QueueProfile):
+        return None
+    if profile.default_environment is not None:
+        return profile.default_environment
+    if len(profile.environments) == 1:
+        return next(iter(profile.environments))
+    return None
+
+
+def queue_visible(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    queue: str,
+) -> bool:
+    if target not in snapshot.config.targets:
+        return False
+    client = snapshot.config.clients.get(principal)
+    if client is None:
+        return False
+    policy = snapshot.clients.get(principal) or _empty_client_policy()
+    if target in policy.access:
+        return queue in policy.access[target].queues
+    if not client.may_access(target):
+        return False
+    return queue in policy.allowed_queues.get(target, frozenset())
+
+
+def queue_runnable_reasons(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    queue: str,
+    client_cfg: ClientConfig | None = None,
+) -> tuple[str, ...]:
+    """Sanitized reasons a queue is not runnable for the client.
+
+    Hidden queue names are never named here; the caller must only invoke this
+    for queues it is allowed to display.
+    """
+    if queue not in target_policy.queues:
+        return ("missing_queue_grant",)
+    if target in client_policy.access:
+        access = client_policy.access[target]
+        entry = access.queues.get(queue)
+        if entry is None:
+            return ("missing_queue_grant",)
+        profile = target_policy.queues[queue]
+        reasons: list[str] = []
+        if isinstance(profile, StubQueue):
+            reasons.append("stub_not_runnable")
+            if effective_queue_max_jobs(client_policy, target, queue) <= 0:
+                reasons.append("max_jobs_zero")
+            return tuple(reasons)
+        if effective_queue_max_jobs(client_policy, target, queue) <= 0:
+            reasons.append("max_jobs_zero")
+        local_envs = set(profile.environments)
+        granted = set(entry.environments)
+        unknown = granted - local_envs
+        if unknown:
+            reasons.append("unknown_environment")
+        usable = granted & local_envs
+        if not usable:
+            reasons.append("no_environments_granted")
+        default_env = _effective_default_environment(profile)
+        if default_env is None or default_env not in usable:
+            reasons.append("default_environment_not_granted")
+        if (
+            target_policy.shared_queue == queue
+            and not entry.shared_use
+        ):
+            reasons.append("shared_use_disabled")
+        return tuple(reasons)
+    # Legacy v1 target grants.
+    legacy_queues = client_policy.allowed_queues.get(target, frozenset())
+    if queue not in legacy_queues:
+        return ("missing_queue_grant",)
+    reasons = []
+    legacy_limit = client_policy.queue_limits.get(target, {}).get(queue)
+    if legacy_limit is not None and int(legacy_limit) <= 0:
+        reasons.append("max_jobs_zero")
+    if target_policy.shared_queue == queue and not client_policy.shared_create.get(target, False):
+        reasons.append("shared_use_disabled")
+    return tuple(reasons)
+
+
+def effective_access_summary(
+    snapshot: PolicySnapshot, principal: str
+) -> Mapping[str, object]:
+    """Sanitized effective rights for one principal (no hidden names)."""
+    if not isinstance(snapshot, PolicySnapshot):
+        raise _invalid_request("snapshot must be a PolicySnapshot")
+    client_cfg = snapshot.config.clients.get(principal)
+    if client_cfg is None:
+        return MappingProxyType({})
+    client_policy = snapshot.clients.get(principal) or _empty_client_policy()
+    targets: dict[str, object] = {}
+    for target_name in sorted(snapshot.config.targets):
+        target_config = snapshot.config.targets[target_name]
+        target_policy = _target_policy_for(snapshot, target_name)
+        has_access = bool(
+            target_name in client_policy.access
+            or (
+                target_name not in client_policy.access
+                and client_cfg.may_access(target_name)
+                and (
+                    client_policy.allowed_queues.get(target_name) is not None
+                    or target_name in client_policy.slurm_discovery
+                )
+            )
+        )
+        if not has_access:
+            continue
+        v2_access = target_name in client_policy.access
+        visible_queues: list[str] = []
+        if v2_access:
+            for name in target_policy.queues:
+                if name in client_policy.access[target_name].queues:
+                    visible_queues.append(name)
+        else:
+            for name in target_policy.queues:
+                if name in client_policy.allowed_queues.get(
+                    target_name, frozenset()
+                ):
+                    visible_queues.append(name)
+        queue_summary: dict[str, object] = {}
+        for queue_name in visible_queues:
+            profile = target_policy.queues[queue_name]
+            entry = queue_access(client_policy, target_name, queue_name)
+            reasons = queue_runnable_reasons(
+                target_policy,
+                client_policy,
+                target_name,
+                queue_name,
+                client_cfg,
+            )
+            usable_envs: list[str] = []
+            default_env: str | None = None
+            if (
+                v2_access
+                and isinstance(profile, QueueProfile)
+                and entry is not None
+            ):
+                allowed_names = set(entry.environments) & set(
+                    profile.environments
+                )
+                usable_envs = sorted(allowed_names)
+                candidate_default = _effective_default_environment(profile)
+                if candidate_default in allowed_names:
+                    default_env = candidate_default
+            blocking = {
+                "missing_queue_grant",
+                "no_environments_granted",
+                "stub_not_runnable",
+                "max_jobs_zero",
+            }
+            runnable = not any(reason in blocking for reason in reasons)
+            if v2_access:
+                queue_fetch = entry
+                allowed_max = (
+                    queue_fetch.max_jobs if queue_fetch is not None else None
+                )
+            else:
+                legacy_limits = client_policy.queue_limits.get(target_name, {})
+                allowed_max = (
+                    int(legacy_limits[queue_name])
+                    if queue_name in legacy_limits
+                    else None
+                )
+            queue_summary[queue_name] = {
+                "max_jobs": allowed_max,
+                "effective_max_jobs": effective_queue_max_jobs(
+                    client_policy, target_name, queue_name
+                ),
+                "environments": usable_envs,
+                "default_environment": default_env,
+                "runnable": runnable,
+                "can_submit": runnable
+                and effective_queue_max_jobs(
+                    client_policy, target_name, queue_name
+                )
+                > 0,
+                "can_test": bool(
+                    entry is not None
+                    and entry.test
+                    and (
+                        (
+                            isinstance(profile, StubQueue)
+                            and profile.test is not None
+                        )
+                        or (
+                            isinstance(profile, QueueProfile)
+                            and profile.test is not None
+                            and bool(usable_envs)
+                        )
+                    )
+                ),
+                "can_associate": bool(
+                    entry is not None
+                    and entry.associations
+                    and target_policy.inspect is not None
+                    and "own-associations"
+                    in target_policy.inspect.fields
+                ),
+                "shared_use": bool(entry is not None and entry.shared_use),
+                "reasons": list(reasons),
+            }
+        environment_limits: dict[str, int] = {}
+        access_obj = client_policy.access.get(target_name)
+        if access_obj is not None:
+            environment_limits = dict(access_obj.environment_limits)
+        targets[target_name] = {
+            "max_jobs": (
+                access_obj.max_jobs
+                if access_obj is not None
+                else client_cfg.job_limit(target_name)
+            ),
+            "effective_max_jobs": (
+                effective_target_max_jobs(client_policy, target_name)
+                if v2_access
+                else client_cfg.job_limit(target_name)
+            ),
+            "shared_create": (
+                shared_create_granted(
+                    client_policy,
+                    target_name,
+                    target_policy.shared_queue or "",
+                    client_cfg,
+                )
+                if target_policy.shared_queue
+                else False
+            ),
+            "environment_limits": environment_limits,
+            "queues": queue_summary,
+        }
+    return targets
+
+
 def _compute_profile_values(
     target: TargetConfig,
     profile: QueueProfile,
@@ -1513,6 +3360,182 @@ def _compute_profile_values(
     }
 
 
+def _v2_policy_detected(policy: TargetSlurmPolicy) -> bool:
+    for queue in policy.queues.values():
+        if isinstance(queue, StubQueue):
+            return True
+        if isinstance(queue, QueueProfile):
+            if (
+                queue.environments
+                or queue.default_environment is not None
+                or queue.provision_env.login
+                or queue.provision_env.compute
+                or queue.test is not None
+            ):
+                return True
+    return bool(policy.inspect is not None and policy.inspect.fields)
+
+
+def _validate_canonical_environment_config(
+    target: TargetConfig,
+    profile: QueueProfile,
+    environment: QueueEnvironment,
+) -> None:
+    try:
+        _validate_environment_effective(
+            target, environment, error_cls=ConfigError
+        )
+        if (
+            environment.walltime_minutes is not None
+            and environment.walltime_minutes > profile.max_time_minutes
+        ):
+            raise ConfigError(
+                f"environment {environment.name!r} walltime exceeds the "
+                "queue max-time"
+            )
+        _validate_environment_defaults_for(profile, environment)
+        merged = _merge_plan_defaults_for(profile, environment, {})
+        walltime = (
+            environment.walltime_minutes
+            if environment.walltime_minutes is not None
+            else profile.default_time_minutes
+        )
+        _compute_profile_values(
+            target, profile, dict(merged.overrides), walltime
+        )
+        if _effective_max_nodes(profile) >= 2:
+            merged_multi = _merge_plan_defaults_for(
+                profile, environment, {"nodes": 2}
+            )
+            _compute_profile_values(
+                target, profile, dict(merged_multi.overrides), walltime
+            )
+    except PolicyError as exc:
+        raise ConfigError(
+            f"target {target.name!r}: queue {profile.name!r} environment "
+            f"{environment.name!r} is not a valid plan: {exc.safe_message}"
+        ) from exc
+
+
+def _validate_v2_target_policy(target: TargetConfig, policy: TargetSlurmPolicy) -> None:
+    if policy.tests:
+        raise ConfigError(
+            f"target {target.name!r}: target-level slurm.tests is not supported "
+            "in config v2; configure test policy under the queue"
+        )
+    if policy.discovery is not None:
+        raise ConfigError(
+            f"target {target.name!r}: slurm.discovery is not supported in "
+            "config v2; put discovery fields under slurm.inspect.fields"
+        )
+    if policy.shared_create_default:
+        raise ConfigError(
+            f"target {target.name!r}: target-level shared-create is not "
+            "supported in config v2; grant shared-create in client access"
+        )
+    if policy.inspect is not None:
+        unknown_fields = sorted(
+            set(policy.inspect.fields) - set(DISCOVERY_FIELDS)
+        )
+        if unknown_fields:
+            raise ConfigError(
+                f"target {target.name!r}: inspect.fields contains unknown "
+                f"field(s): {', '.join(unknown_fields)}"
+            )
+    full_queues: list[str] = []
+    for name, queue in policy.queues.items():
+        if isinstance(queue, StubQueue):
+            if queue.name != name:
+                raise ConfigError(
+                    f"target {target.name!r}: queue mapping key {name!r} does "
+                    f"not match stub name {queue.name!r}"
+                )
+            if queue.test is not None:
+                if queue.test.partition != queue.partition:
+                    raise ConfigError(
+                        f"target {target.name!r}: stub queue {name!r} test "
+                        "partition does not match named partition"
+                    )
+            continue
+        if not isinstance(queue, QueueProfile):
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} has an unsupported type"
+            )
+        if queue.name != name:
+            raise ConfigError(
+                f"target {target.name!r}: queue mapping key {name!r} does not "
+                f"match profile name {queue.name!r}"
+            )
+        full_queues.append(name)
+        if not queue.environments:
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} must declare at least "
+                "one queue-local environment"
+            )
+        if queue.default_environment is None:
+            if len(queue.environments) > 1:
+                raise ConfigError(
+                    f"target {target.name!r}: queue {name!r} with multiple "
+                    "environments requires default-environment"
+                )
+        elif queue.default_environment not in queue.environments:
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} default-environment "
+                f"{queue.default_environment!r} is not a local environment"
+            )
+        try:
+            _validate_profile_bounds(queue)
+            _validate_association(queue.association)
+        except PolicyError as exc:
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} is not valid: "
+                f"{exc.safe_message}"
+            ) from exc
+        for env_name, environment in queue.environments.items():
+            if not isinstance(environment, QueueEnvironment):
+                raise ConfigError(
+                    f"target {target.name!r}: queue {name!r} environment "
+                    f"{env_name!r} has an unsupported type"
+                )
+            if environment.name != env_name:
+                raise ConfigError(
+                    f"target {target.name!r}: queue {name!r} environment key "
+                    f"{env_name!r} does not match name {environment.name!r}"
+                )
+            _validate_canonical_environment_config(target, queue, environment)
+        if queue.test is not None and queue.test.partition not in (
+            queue.partition,
+            name,
+        ):
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} test partition does "
+                "not match the queue partition or alias"
+            )
+    if policy.default_queue is None:
+        if full_queues:
+            raise ConfigError(
+                f"target {target.name!r}: a target with runnable queues "
+                "requires default-queue"
+            )
+    else:
+        default_queue = policy.queues.get(policy.default_queue)
+        if not isinstance(default_queue, QueueProfile):
+            raise ConfigError(
+                f"target {target.name!r}: default-queue must name a full queue"
+            )
+    if policy.shared_queue is not None:
+        shared_queue = policy.queues.get(policy.shared_queue)
+        if not isinstance(shared_queue, QueueProfile):
+            raise ConfigError(
+                f"target {target.name!r}: shared-queue must name a full queue"
+            )
+        if _effective_default_environment(shared_queue) is None:
+            raise ConfigError(
+                f"target {target.name!r}: shared-queue requires a default "
+                "environment"
+            )
+
+
 def validate_target_policy(target: TargetConfig) -> None:
     """Config-load validation of a policy-enabled target.
 
@@ -1528,7 +3551,14 @@ def validate_target_policy(target: TargetConfig) -> None:
             allocation_module.validate_conflicts(target)
         except ConfigError:
             raise
+    if _v2_policy_detected(policy):
+        _validate_v2_target_policy(target, policy)
+        return
     for name, profile in policy.queues.items():
+        if isinstance(profile, StubQueue):
+            raise ConfigError(
+                f"target {target.name!r}: queue {name!r} is not a full queue"
+            )
         if profile.name != name:
             raise ConfigError(
                 f"target {target.name!r}: queue mapping key {name!r} does not "
@@ -1614,22 +3644,294 @@ def _shared_create_allowed(
     return False
 
 
+def _environment_resolved_defaults(
+    target_config: TargetConfig,
+    profile: QueueProfile,
+    environment: QueueEnvironment,
+) -> dict[str, object]:
+    merged = _merge_plan_defaults_for(profile, environment, {})
+    walltime = (
+        environment.walltime_minutes
+        if environment.walltime_minutes is not None
+        else profile.default_time_minutes
+    )
+    values = _compute_profile_values(
+        target_config, profile, dict(merged.overrides), walltime
+    )
+    resolved = values["resolved"]
+    return {
+        "nodes": resolved.nodes,
+        "gpus_per_node": resolved.gpus_per_node or 0,
+        "cpus_per_node": resolved.cpus_per_node or 0,
+        "mem_per_node_mib": resolved.memory_per_node_mib or 0,
+        "walltime_minutes": walltime,
+        "architecture": environment.architecture,
+    }
+
+
+def _capabilities_v2(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    target_config: TargetConfig,
+    client_config: ClientConfig,
+    policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    *,
+    environment_support: bool,
+) -> CapabilitySet:
+    inspect_policy = policy.inspect
+    inspect_operations = (
+        frozenset(inspect_policy.operations)
+        if inspect_policy is not None
+        else frozenset()
+    )
+    inspect_fields = (
+        frozenset(inspect_policy.fields)
+        if inspect_policy is not None
+        else frozenset()
+    )
+    visible_queues = [
+        name
+        for name in policy.queues
+        if queue_visible(snapshot, principal, target, name)
+    ]
+    queue_profiles: dict[str, Mapping[str, object]] = {}
+    any_runnable = False
+    any_can_submit = False
+    any_can_test = False
+    any_associations = False
+    for name in visible_queues:
+        queue = policy.queues[name]
+        entry = queue_access(client_policy, target, name)
+        if entry is None:
+            continue
+        reasons = queue_runnable_reasons(
+            policy, client_policy, target, name, client_config
+        )
+        if isinstance(queue, StubQueue):
+            effective_max = effective_queue_max_jobs(
+                client_policy, target, name
+            )
+            can_test = bool(entry.test and queue.test is not None)
+            can_associate = bool(
+                entry.associations
+                and inspect_policy is not None
+                and "own-associations" in inspect_fields
+            )
+            if can_test:
+                any_can_test = True
+            if can_associate:
+                any_associations = True
+            queue_profiles[name] = MappingProxyType(
+                {
+                    "partition": queue.partition,
+                    "account": None,
+                    "use_site_account": False,
+                    "qos": None,
+                    "use_site_qos": False,
+                    "max_nodes": None,
+                    "max_gpus_per_node": None,
+                    "max_cpus_per_node": None,
+                    "max_mem_per_node_mib": None,
+                    "max_time_minutes": None,
+                    "default_time_minutes": None,
+                    "environments": MappingProxyType({}),
+                    "default_environment": None,
+                    "max_jobs": entry.max_jobs,
+                    "effective_max_jobs": effective_max,
+                    "can_submit": False,
+                    "can_test": can_test,
+                    "can_associate": can_associate,
+                    "discovery_only": True,
+                    "runnable": False,
+                    "stub": True,
+                    "reasons": list(reasons),
+                }
+            )
+            continue
+        local_names = set(queue.environments)
+        usable_names = sorted(set(entry.environments) & local_names)
+        environments: dict[str, object] = {}
+        for env_name in usable_names:
+            environment = queue.environments[env_name]
+            environments[env_name] = MappingProxyType(
+                _environment_resolved_defaults(
+                    target_config, queue, environment
+                )
+            )
+        default_candidate = _effective_default_environment(queue)
+        default_environment = (
+            default_candidate
+            if default_candidate in set(usable_names)
+            else None
+        )
+        effective_max = effective_queue_max_jobs(
+            client_policy, target, name
+        )
+        runnable = bool(usable_names)
+        can_submit = bool(runnable and effective_max > 0)
+        can_test = bool(
+            entry.test
+            and queue.test is not None
+            and bool(usable_names)
+        )
+        can_associate = bool(
+            entry.associations
+            and inspect_policy is not None
+            and "own-associations" in inspect_fields
+        )
+        if runnable:
+            any_runnable = True
+        if can_submit:
+            any_can_submit = True
+        if can_test:
+            any_can_test = True
+        if can_associate:
+            any_associations = True
+        queue_profiles[name] = MappingProxyType(
+            {
+                "partition": queue.partition,
+                "account": queue.association.account,
+                "use_site_account": queue.association.use_site_account,
+                "qos": queue.association.qos,
+                "use_site_qos": queue.association.use_site_qos,
+                "max_nodes": queue.max_nodes,
+                "max_gpus_per_node": queue.max_gpus_per_node,
+                "max_cpus_per_node": queue.max_cpus_per_node,
+                "max_mem_per_node_mib": queue.max_mem_mib_per_node,
+                "max_time_minutes": queue.max_time_minutes,
+                "default_time_minutes": queue.default_time_minutes,
+                "environments": MappingProxyType(environments),
+                "default_environment": default_environment,
+                "max_jobs": entry.max_jobs,
+                "effective_max_jobs": effective_max,
+                "can_submit": can_submit,
+                "can_test": can_test,
+                "can_associate": can_associate,
+                "discovery_only": not runnable,
+                "runnable": runnable,
+                "stub": False,
+                "reasons": list(reasons),
+            }
+        )
+    drafts = bool(inspect_policy is not None and visible_queues)
+    discovery_visible = bool(
+        inspect_policy is not None
+        and inspect_fields
+        and visible_queues
+    )
+    own_associations = bool(
+        discovery_visible
+        and "own-associations" in inspect_fields
+        and any_associations
+    )
+    shared_use_allowed = False
+    shared_queue_visible: str | None = None
+    shared_create_allowed = False
+    shared_queue = policy.shared_queue
+    if shared_queue is not None:
+        shared_profile = policy.queues.get(shared_queue)
+        if (
+            isinstance(shared_profile, QueueProfile)
+            and queue_visible(snapshot, principal, target, shared_queue)
+        ):
+            shared_entry = queue_access(
+                client_policy, target, shared_queue
+            )
+            shared_default = _effective_default_environment(shared_profile)
+            env_ok = bool(
+                shared_default is not None
+                and shared_entry is not None
+                and shared_default in shared_entry.environments
+            )
+            if (
+                shared_entry is not None
+                and shared_entry.shared_use
+                and env_ok
+            ):
+                shared_use_allowed = True
+                shared_queue_visible = shared_queue
+                shared_create_allowed = shared_create_granted(
+                    client_policy,
+                    target,
+                    shared_queue,
+                    client_config,
+                )
+    operations: set[str] = set()
+    if any_runnable:
+        operations.add("preview")
+    if any_can_submit:
+        operations.add("submit")
+    if inspect_operations:
+        operations.add("inspect")
+    if discovery_visible:
+        operations.add("discover_partitions")
+    if own_associations:
+        operations.add("own_associations")
+    if any_can_test:
+        operations.add("test")
+    if shared_use_allowed:
+        operations.add("shared_use")
+    if shared_create_allowed:
+        operations.add("shared_create")
+    return CapabilitySet(
+        target=target,
+        policy_revision=snapshot.revision,
+        operations=frozenset(operations),
+        inspect_operations=inspect_operations,
+        queue_profiles=MappingProxyType(queue_profiles),
+        drafts=drafts,
+        scheduler_test=any_can_test,
+        shared_create=shared_create_allowed,
+        shared_queue=shared_queue_visible,
+        helper_protocol=HELPER_PROTOCOL_VERSION,
+        capability_version=CAPABILITY_VERSION,
+        queue_environments=True,
+        config_versions=(1, 2),
+        environment_support=environment_support,
+    )
+
+
 def _capabilities(
-    snapshot: PolicySnapshot, principal: str, target: str
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    *,
+    environment_support: bool = False,
 ) -> CapabilitySet:
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise _not_found()
     client_config = snapshot.config.clients.get(principal)
-    if client_config is None or not client_config.may_access(target):
+    if client_config is None or not (
+        client_config.may_access(target)
+        or (
+            snapshot.config_version == 2
+            and target in (_client_policy_for(snapshot, principal).access)
+        )
+    ):
         raise PolicyDenied("target access denied")
     policy = _target_policy_for(snapshot, target)
     client_policy = _client_policy_for(snapshot, principal)
+    if snapshot.config_version == 2 and policy.queues:
+        return _capabilities_v2(
+            snapshot,
+            principal,
+            target,
+            target_config,
+            client_config,
+            policy,
+            client_policy,
+            environment_support=environment_support,
+        )
     profiled = bool(policy.queues)
     visible_queues = _visible_queue_names(policy, client_policy, target)
     queue_profiles: dict[str, Mapping[str, object]] = {}
     for name in visible_queues:
         queue = policy.queues[name]
+        if isinstance(queue, StubQueue):
+            continue
         queue_profiles[name] = MappingProxyType(
             {
                 "partition": queue.partition,
@@ -1704,27 +4006,21 @@ def _capabilities(
         shared_create=shared_create_allowed,
         shared_queue=shared_queue_visible,
         helper_protocol=HELPER_PROTOCOL_VERSION,
+        capability_version=CAPABILITY_VERSION,
+        queue_environments=False,
+        config_versions=(1, 2),
+        environment_support=environment_support,
     )
 
 
-def _check_test_policy(
-    target_policy: TargetSlurmPolicy,
-    client_policy: ClientSlurmPolicy,
-    target: str,
+def _check_test_policy_common(
+    test_policy: TestPolicy,
     *,
-    partition: str,
     association: Association,
-    node_shape: NodeShape,
     resources: ResourceVector,
     walltime_minutes: int,
     site_default_authorized: bool,
 ) -> None:
-    test_policy = target_policy.tests.get(partition)
-    if test_policy is None:
-        raise PolicyDenied("scheduler testing is not enabled")
-    grant = client_policy.slurm_tests.get(target, frozenset())
-    if partition not in grant:
-        raise PolicyDenied("scheduler testing is not permitted")
     account, qos = _validate_association(association)
     if (
         association.use_site_account or association.use_site_qos
@@ -1777,8 +4073,6 @@ def _check_test_policy(
         or walltime_minutes > test_policy.max_time_minutes
     ):
         raise PlanInvalid("test request exceeds permitted bounds")
-    # A queue profile's node-shape caps are already enforced; the test policy
-    # additionally bounds the per-node requested values.
     nodes = resources.nodes
     if (
         nodes <= 0
@@ -1787,6 +4081,33 @@ def _check_test_policy(
         or resources.memory_mib // nodes > test_policy.max_mem_mib_per_node
     ):
         raise PlanInvalid("test request exceeds permitted bounds")
+
+
+def _check_test_policy(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    *,
+    partition: str,
+    association: Association,
+    node_shape: NodeShape,
+    resources: ResourceVector,
+    walltime_minutes: int,
+    site_default_authorized: bool,
+) -> None:
+    test_policy = target_policy.tests.get(partition)
+    if test_policy is None:
+        raise PolicyDenied("scheduler testing is not enabled")
+    grant = client_policy.slurm_tests.get(target, frozenset())
+    if partition not in grant:
+        raise PolicyDenied("scheduler testing is not permitted")
+    _check_test_policy_common(
+        test_policy,
+        association=association,
+        resources=resources,
+        walltime_minutes=walltime_minutes,
+        site_default_authorized=site_default_authorized,
+    )
 
 
 def _legacy_association_and_partition(
@@ -1936,6 +4257,450 @@ def _compute_legacy_values(
 # Public resolver
 # ---------------------------------------------------------------------------
 
+def _canonical_test_association(test_policy: TestPolicy) -> Association:
+    if test_policy.pairs is not None:
+        if not test_policy.pairs:
+            raise PolicyDenied(
+                "scheduler testing is not permitted for this association"
+            )
+        account, qos = test_policy.pairs[0]
+        return Association(
+            account=account,
+            use_site_account=False,
+            qos=qos,
+            use_site_qos=False,
+        )
+    accounts = test_policy.accounts or ()
+    qos_values = test_policy.qos or ()
+    if not accounts or not qos_values:
+        raise PolicyDenied(
+            "scheduler testing is not permitted for this association"
+        )
+    return Association(
+        account=accounts[0],
+        use_site_account=False,
+        qos=qos_values[0],
+        use_site_qos=False,
+    )
+
+
+def _stub_test_probe_fields(
+    target_config: TargetConfig,
+    stub: StubQueue,
+    explicit_overrides: Mapping[str, object],
+    requested_minutes: int | None,
+) -> dict[str, object]:
+    test_policy = stub.test
+    if test_policy is None:
+        raise PolicyDenied("scheduler testing is not enabled")
+    association = _canonical_test_association(test_policy)
+    node_shape = NodeShape(
+        cpus=test_policy.max_cpus_per_node,
+        gpus=test_policy.max_gpus_per_node,
+        memory_mib=test_policy.max_mem_mib_per_node,
+    )
+    allocation = AllocationConfig(
+        single_node="full",
+        multi_node="full",
+        max_nodes=test_policy.max_nodes,
+    )
+    mapping = {
+        "nodes": "nodes",
+        "cpus-per-node": "cpus-per-task",
+        "memory-per-node": "mem",
+    }
+    if test_policy.max_gpus_per_node > 0:
+        mapping["gpus-per-node"] = "gres"
+    stages = MappingProxyType(
+        {
+            "sbatch": SlurmStageConfig(
+                options={"ntasks-per-node": 1},
+                mapping=mapping,
+            ),
+            "srun": SlurmStageConfig(
+                options={"ntasks-per-node": 1, "cpu-bind": "none"},
+                mapping={
+                    "nodes": "nodes",
+                    "cpus-per-node": "cpus-per-task",
+                },
+            ),
+        }
+    )
+    profile = QueueProfile(
+        name=stub.name,
+        partition=stub.partition,
+        association=association,
+        node=node_shape,
+        allocation=allocation,
+        stages=stages,
+        max_nodes=test_policy.max_nodes,
+        max_gpus_per_node=test_policy.max_gpus_per_node,
+        max_cpus_per_node=test_policy.max_cpus_per_node,
+        max_mem_mib_per_node=test_policy.max_mem_mib_per_node,
+        max_time_minutes=test_policy.max_time_minutes,
+        default_time_minutes=test_policy.max_time_minutes,
+    )
+    walltime = (
+        requested_minutes
+        if requested_minutes is not None
+        else test_policy.max_time_minutes
+    )
+    if walltime > test_policy.max_time_minutes:
+        raise PlanInvalid(
+            "requested duration exceeds the permitted queue bounds"
+        )
+    values = _compute_profile_values(
+        target_config, profile, dict(explicit_overrides), walltime
+    )
+    _check_test_policy_common(
+        test_policy,
+        association=association,
+        resources=values["resources"],
+        walltime_minutes=walltime,
+        site_default_authorized=False,
+    )
+    origins: dict[str, str] = {
+        key: "request" for key in explicit_overrides
+    }
+    origins["walltime_minutes"] = (
+        "request" if requested_minutes is not None else "target"
+    )
+    return {
+        "queue": stub.name,
+        "profile": profile,
+        "environment": None,
+        "partition": values["partition"],
+        "association": values["association"],
+        "node_shape": values["node_shape"],
+        "resources": values["resources"],
+        "allocation_mode": values["allocation_mode"],
+        "stages": values["stages"],
+        "resolved": values["resolved"],
+        "derived": values["derived"],
+        "walltime_minutes": walltime,
+        "defaults_origin": MappingProxyType(origins),
+        "deployment_id": None,
+        "deployment_digest": None,
+        "recipe_build_revision": None,
+        "container_user": None,
+        "root_mode": None,
+        "clean_image": None,
+        "image_digest": None,
+        "home_base": None,
+    }
+
+
+def _canonical_environment_fields(
+    target_config: TargetConfig,
+    profile: QueueProfile,
+    environment: QueueEnvironment,
+    *,
+    explicit_overrides: Mapping[str, object],
+    requested_minutes: int | None,
+    request_root_mode: str | None,
+) -> dict[str, object]:
+    try:
+        _validate_environment_defaults_for(profile, environment)
+    except ConfigError as exc:
+        raise PlanInvalid(str(exc)) from exc
+    effective_root, container_user = _validate_environment_effective(
+        target_config,
+        environment,
+        requested_root_mode=request_root_mode,
+        error_cls=PlanInvalid,
+    )
+    merged = _merge_plan_defaults_for(
+        profile, environment, explicit_overrides
+    )
+    if "mode" in explicit_overrides:
+        nodes_requested = merged.overrides.get("nodes", 1)
+        if isinstance(nodes_requested, bool) or not isinstance(
+            nodes_requested, int
+        ) or nodes_requested < 1:
+            raise PlanInvalid("requested node count is not valid")
+        configured = (
+            (profile.allocation.single_node or "gpu-proportional")
+            if nodes_requested == 1
+            else (profile.allocation.multi_node or "full")
+        )
+        if explicit_overrides["mode"] != configured:
+            raise _invalid_request(
+                "mode changes are not permitted on named queues"
+            )
+    walltime = (
+        requested_minutes
+        if requested_minutes is not None
+        else (
+            environment.walltime_minutes
+            if environment.walltime_minutes is not None
+            else profile.default_time_minutes
+        )
+    )
+    if walltime > profile.max_time_minutes:
+        raise PlanInvalid(
+            "requested duration exceeds the permitted queue bounds"
+        )
+    values = _compute_profile_values(
+        target_config, profile, dict(merged.overrides), walltime
+    )
+    origins: dict[str, str] = {}
+    origins.update(dict(environment.defaults_origin))
+    for key, value in merged.origins.items():
+        origins[str(key)] = str(value)
+    origins["walltime_minutes"] = (
+        "request"
+        if requested_minutes is not None
+        else (
+            "environment"
+            if environment.walltime_minutes is not None
+            else "queue"
+        )
+    )
+    if request_root_mode is not None and environment.root_mode is None:
+        origins["root_mode"] = "request"
+    elif environment.root_mode is not None:
+        origins["root_mode"] = environment.defaults_origin.get(
+            "root_mode", "local"
+        )
+    else:
+        origins["root_mode"] = "target"
+    if environment.container_user is not None:
+        origins["container_user"] = environment.defaults_origin.get(
+            "container_user", "local"
+        )
+    else:
+        origins["container_user"] = "target"
+    home_base = _resolve_home_base(
+        target_config, profile.name, environment.name
+    )
+    deployment_id = deployment_id_for(
+        target_config.name, profile.name, environment.name
+    )
+    recipe_revision = recipe_build_revision_for(
+        target_config,
+        profile,
+        environment,
+        root_mode=effective_root,
+        container_user=container_user,
+    )
+    deployment_digest = deployment_digest_for(
+        target_config,
+        profile,
+        environment,
+        root_mode=effective_root,
+        container_user=container_user,
+        home_base=home_base,
+    )
+    return {
+        "queue": profile.name,
+        "profile": profile,
+        "environment": environment.name,
+        "partition": values["partition"],
+        "association": values["association"],
+        "node_shape": values["node_shape"],
+        "resources": values["resources"],
+        "allocation_mode": values["allocation_mode"],
+        "stages": values["stages"],
+        "resolved": values["resolved"],
+        "derived": values["derived"],
+        "walltime_minutes": walltime,
+        "defaults_origin": MappingProxyType(origins),
+        "deployment_id": deployment_id,
+        "deployment_digest": deployment_digest,
+        "recipe_build_revision": recipe_revision,
+        "container_user": container_user,
+        "root_mode": effective_root,
+        "clean_image": environment.clean_image,
+        "image_digest": environment.image_digest,
+        "home_base": home_base,
+    }
+
+
+def _resolve_canonical_plan(
+    snapshot: PolicySnapshot,
+    request: PlanInput,
+    mode: PlanMode,
+    normalized: Mapping[str, object],
+    target_config: TargetConfig,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    client_config: ClientConfig,
+) -> tuple[dict[str, object], bool]:
+    target_name = request.target
+    principal = request.principal
+    overrides = dict(normalized["overrides"])
+    requested_minutes = normalized["walltime_minutes"]
+    if request.kind == "shared":
+        if mode == "test":
+            raise _invalid_request("shared plans cannot be scheduler-tested")
+        shared_queue = target_policy.shared_queue
+        if shared_queue is None:
+            raise PolicyDenied("shared access is not enabled")
+        if request.queue is not None:
+            if (
+                request.queue not in target_policy.queues
+                or not queue_visible(
+                    snapshot, principal, target_name, request.queue
+                )
+            ):
+                raise _not_found()
+            if request.queue != shared_queue:
+                raise PolicyDenied("shared jobs use the fixed shared queue")
+        else:
+            if (
+                shared_queue not in target_policy.queues
+                or not queue_visible(
+                    snapshot, principal, target_name, shared_queue
+                )
+            ):
+                raise PolicyDenied("shared queue is not permitted")
+        queue_name = shared_queue
+        profile = target_policy.queues.get(queue_name)
+        if not isinstance(profile, QueueProfile):
+            raise PolicyDenied("shared queue is not runnable")
+        entry = queue_access(client_policy, target_name, queue_name)
+        if entry is None:
+            raise PolicyDenied("shared queue is not permitted")
+        if not shared_use_granted(client_policy, target_name, queue_name):
+            raise PolicyDenied("shared access is not permitted")
+        default_env = _effective_default_environment(profile)
+        if (
+            default_env is None
+            or default_env not in profile.environments
+        ):
+            raise PolicyDenied("default environment is not available")
+        if (
+            request.environment is not None
+            and request.environment != default_env
+        ):
+            raise PolicyDenied("shared jobs use the pinned environment")
+        if not environment_granted(
+            client_policy, target_name, queue_name, default_env
+        ):
+            raise PolicyDenied("default environment is not permitted")
+        environment = profile.environments[default_env]
+        if overrides:
+            raise _invalid_request(
+                "overrides are not permitted for shared jobs"
+            )
+        if request.root_mode is not None or request.home is not None:
+            raise _invalid_request(
+                "root/home overrides are not permitted for shared jobs"
+            )
+        if mode in ("shared_create", "submit"):
+            if not shared_create_granted(
+                client_policy, target_name, queue_name, client_config
+            ):
+                raise PolicyDenied("shared creation is not permitted")
+        pinned_walltime = (
+            environment.walltime_minutes
+            if environment.walltime_minutes is not None
+            else profile.default_time_minutes
+        )
+        if (
+            requested_minutes is not None
+            and requested_minutes != pinned_walltime
+        ):
+            raise PolicyDenied("shared jobs use the pinned plan")
+        fields = _canonical_environment_fields(
+            target_config,
+            profile,
+            environment,
+            explicit_overrides={},
+            requested_minutes=None,
+            request_root_mode=None,
+        )
+        return fields, True
+
+    # Private canonical plan.
+    if request.queue is not None:
+        if (
+            request.queue not in target_policy.queues
+            or not queue_visible(
+                snapshot, principal, target_name, request.queue
+            )
+        ):
+            raise _not_found()
+        queue_name = request.queue
+        queue_omitted = False
+    else:
+        default_queue = target_policy.default_queue
+        if (
+            default_queue is None
+            or default_queue not in target_policy.queues
+        ):
+            raise PolicyDenied("default queue is not available")
+        if not queue_visible(
+            snapshot, principal, target_name, default_queue
+        ):
+            raise PolicyDenied("default queue is not permitted")
+        queue_name = default_queue
+        queue_omitted = True
+    queue = target_policy.queues[queue_name]
+    if isinstance(queue, StubQueue):
+        if queue_omitted:
+            raise PolicyDenied("default queue is not available")
+        if mode != "test":
+            raise PolicyDenied("queue is not runnable")
+        if request.environment is not None:
+            raise PlanInvalid("queue does not provide environments")
+        entry = queue_access(client_policy, target_name, queue_name)
+        if entry is None or not entry.test:
+            raise PolicyDenied("scheduler testing is not permitted")
+        if queue.test is None:
+            raise PolicyDenied("scheduler testing is not enabled")
+        fields = _stub_test_probe_fields(
+            target_config, queue, overrides, requested_minutes
+        )
+        return fields, False
+    if not isinstance(queue, QueueProfile):
+        raise PolicyDenied("queue is not runnable")
+    entry = queue_access(client_policy, target_name, queue_name)
+    if entry is None:
+        raise _not_found()
+    if request.environment is not None:
+        environment = queue.environments.get(request.environment)
+        if environment is None:
+            raise _not_found()
+        if not environment_granted(
+            client_policy, target_name, queue_name, request.environment
+        ):
+            raise _not_found()
+        environment_name = request.environment
+    else:
+        default_env = _effective_default_environment(queue)
+        if default_env is None or default_env not in queue.environments:
+            raise PolicyDenied("default environment is not available")
+        if not environment_granted(
+            client_policy, target_name, queue_name, default_env
+        ):
+            raise PolicyDenied("default environment is not permitted")
+        environment_name = default_env
+        environment = queue.environments[default_env]
+    if mode == "test":
+        if not entry.test:
+            raise PolicyDenied("scheduler testing is not permitted")
+        if queue.test is None:
+            raise PolicyDenied("scheduler testing is not enabled")
+    fields = _canonical_environment_fields(
+        target_config,
+        queue,
+        environment,
+        explicit_overrides=overrides,
+        requested_minutes=requested_minutes,
+        request_root_mode=request.root_mode,
+    )
+    if mode == "test":
+        _check_test_policy_common(
+            queue.test,
+            association=fields["association"],
+            resources=fields["resources"],
+            walltime_minutes=fields["walltime_minutes"],
+            site_default_authorized=True,
+        )
+    return fields, False
+
+
 def resolve_effective_plan(
     snapshot: PolicySnapshot,
     request: PlanInput,
@@ -1962,33 +4727,103 @@ def resolve_effective_plan(
     client_policy = _client_policy_for(snapshot, request.principal)
     profiled = bool(target_policy.queues)
     policy_enabled = _policy_enabled(target_config, target_policy)
+    canonical = snapshot.config_version == 2 and profiled
+    if not canonical and request.environment is not None:
+        raise _invalid_request(
+            "environment selection is not supported for this target"
+        )
     overrides = dict(normalized["overrides"])
     requested_minutes = normalized["walltime_minutes"]
-    intent_digest = _intent_digest_for(request, normalized)
+    intent_digest = _intent_digest_for(
+        request, normalized, include_environment=canonical
+    )
 
-    if profiled:
-        queue_name: str
-        if request.kind == "shared":
-            if mode == "test":
-                raise _invalid_request("shared plans cannot be scheduler-tested")
-            if target_policy.shared_queue is None:
-                raise PolicyDenied("shared access is not enabled")
-            allowed = client_policy.allowed_queues.get(
-                request.target, frozenset()
-            )
-            if request.queue is not None:
+    if canonical:
+        fields, shared = _resolve_canonical_plan(
+            snapshot,
+            request,
+            mode,
+            normalized,
+            target_config,
+            target_policy,
+            client_policy,
+            client_config,
+        )
+        queue_value = fields["queue"]
+        partition = fields["partition"]
+        association = fields["association"]
+        node_shape = fields["node_shape"]
+        resources = fields["resources"]
+        allocation_mode = fields["allocation_mode"]
+        stages = fields["stages"]
+        resolved = fields["resolved"]
+        derived = fields["derived"]
+        walltime_minutes = fields["walltime_minutes"]
+        environment_value = fields["environment"]
+        deployment_id = fields["deployment_id"]
+        deployment_digest = fields["deployment_digest"]
+        recipe_build_revision = fields["recipe_build_revision"]
+        container_user = fields["container_user"]
+        root_mode_value = fields["root_mode"]
+        clean_image = fields["clean_image"]
+        image_digest = fields["image_digest"]
+        home_base = fields["home_base"]
+        defaults_origin = fields["defaults_origin"]
+        requested_selectors = _requested_selectors_for(request)
+    else:
+        if profiled:
+            queue_name: str
+            if request.kind == "shared":
+                if mode == "test":
+                    raise _invalid_request(
+                        "shared plans cannot be scheduler-tested"
+                    )
+                if target_policy.shared_queue is None:
+                    raise PolicyDenied("shared access is not enabled")
+                allowed = client_policy.allowed_queues.get(
+                    request.target, frozenset()
+                )
+                if request.queue is not None:
+                    if (
+                        request.queue not in target_policy.queues
+                        or request.queue not in allowed
+                    ):
+                        raise _not_found()
+                    if request.queue != target_policy.shared_queue:
+                        raise PolicyDenied(
+                            "shared jobs use the fixed shared queue"
+                        )
+                queue_name = target_policy.shared_queue
+                if queue_name not in allowed:
+                    raise PolicyDenied("shared queue is not permitted")
+                if mode in ("shared_create", "submit"):
+                    if not _shared_create_allowed(
+                        target_config,
+                        target_policy,
+                        client_config,
+                        client_policy,
+                        request.target,
+                        profiled=True,
+                    ):
+                        raise PolicyDenied("shared creation is not permitted")
+                if overrides:
+                    raise _invalid_request(
+                        "overrides are not permitted for shared jobs"
+                    )
+                if request.root_mode is not None or request.home is not None:
+                    raise _invalid_request(
+                        "root/home overrides are not permitted for shared jobs"
+                    )
+                profile = target_policy.queues[queue_name]
+                if isinstance(profile, StubQueue):
+                    raise PolicyDenied("queue is not runnable")
+                walltime_minutes = profile.default_time_minutes
                 if (
-                    request.queue not in target_policy.queues
-                    or request.queue not in allowed
+                    requested_minutes is not None
+                    and requested_minutes != walltime_minutes
                 ):
-                    raise _not_found()
-                if request.queue != target_policy.shared_queue:
-                    raise PolicyDenied("shared jobs use the fixed shared queue")
-            queue_name = target_policy.shared_queue
-            if queue_name not in allowed:
-                raise PolicyDenied("shared queue is not permitted")
-            if mode in ("shared_create", "submit"):
-                if not _shared_create_allowed(
+                    raise PolicyDenied("shared jobs use the pinned plan")
+                if mode == "shared_create" and not _shared_create_allowed(
                     target_config,
                     target_policy,
                     client_config,
@@ -1997,146 +4832,147 @@ def resolve_effective_plan(
                     profiled=True,
                 ):
                     raise PolicyDenied("shared creation is not permitted")
-            if overrides:
-                raise _invalid_request(
-                    "overrides are not permitted for shared jobs"
-                )
-            if request.root_mode is not None or request.home is not None:
-                raise _invalid_request(
-                    "root/home overrides are not permitted for shared jobs"
-                )
-            profile = target_policy.queues[queue_name]
-            walltime_minutes = profile.default_time_minutes
-            if requested_minutes is not None and requested_minutes != walltime_minutes:
-                raise PolicyDenied("shared jobs use the pinned plan")
-            if mode == "shared_create" and not _shared_create_allowed(
-                target_config,
-                target_policy,
-                client_config,
-                client_policy,
-                request.target,
-                profiled=True,
-            ):
-                raise PolicyDenied("shared creation is not permitted")
-        else:
-            allowed = client_policy.allowed_queues.get(
-                request.target, frozenset()
-            )
-            if request.queue is not None:
-                if (
-                    request.queue not in target_policy.queues
-                    or request.queue not in allowed
-                ):
-                    raise _not_found()
-                queue_name = request.queue
             else:
-                default_queue = target_policy.default_queue
-                if (
-                    default_queue is None
-                    or default_queue not in target_policy.queues
-                ):
-                    raise PolicyDenied("default queue is not available")
-                if default_queue not in allowed:
-                    raise PolicyDenied("default queue is not permitted")
-                queue_name = default_queue
-            profile = target_policy.queues[queue_name]
-            if "mode" in overrides:
-                nodes_requested = int(overrides.get("nodes", 1))
-                configured = (
-                    profile.allocation.single_node or "gpu-proportional"
-                    if nodes_requested == 1
-                    else profile.allocation.multi_node or "full"
+                allowed = client_policy.allowed_queues.get(
+                    request.target, frozenset()
                 )
-                if overrides["mode"] != configured:
-                    raise _invalid_request(
-                        "mode changes are not permitted on named queues"
+                if request.queue is not None:
+                    if (
+                        request.queue not in target_policy.queues
+                        or request.queue not in allowed
+                    ):
+                        raise _not_found()
+                    queue_name = request.queue
+                else:
+                    default_queue = target_policy.default_queue
+                    if (
+                        default_queue is None
+                        or default_queue not in target_policy.queues
+                    ):
+                        raise PolicyDenied(
+                            "default queue is not available"
+                        )
+                    if default_queue not in allowed:
+                        raise PolicyDenied(
+                            "default queue is not permitted"
+                        )
+                    queue_name = default_queue
+                profile = target_policy.queues[queue_name]
+                if isinstance(profile, StubQueue):
+                    raise PolicyDenied("queue is not runnable")
+                if "mode" in overrides:
+                    nodes_requested = int(overrides.get("nodes", 1))
+                    configured = (
+                        profile.allocation.single_node
+                        or "gpu-proportional"
+                        if nodes_requested == 1
+                        else profile.allocation.multi_node or "full"
                     )
-            walltime_minutes = (
-                int(requested_minutes)
-                if requested_minutes is not None
-                else profile.default_time_minutes
+                    if overrides["mode"] != configured:
+                        raise _invalid_request(
+                            "mode changes are not permitted on named queues"
+                        )
+                walltime_minutes = (
+                    int(requested_minutes)
+                    if requested_minutes is not None
+                    else profile.default_time_minutes
+                )
+                if walltime_minutes > profile.max_time_minutes:
+                    raise PlanInvalid(
+                        "requested duration exceeds the permitted queue bounds"
+                    )
+            values = _compute_profile_values(
+                target_config, profile, overrides, walltime_minutes
             )
-            if walltime_minutes > profile.max_time_minutes:
-                raise PlanInvalid(
-                    "requested duration exceeds the permitted queue bounds"
-                )
-        values = _compute_profile_values(
-            target_config, profile, overrides, walltime_minutes
-        )
-        if mode == "test":
-            _check_test_policy(
-                target_policy,
-                client_policy,
-                request.target,
-                partition=profile.partition,
-                association=profile.association,
-                node_shape=profile.node,
-                resources=values["resources"],
-                walltime_minutes=walltime_minutes,
-                site_default_authorized=True,
-            )
-        partition = values["partition"]
-        association = values["association"]
-        node_shape = values["node_shape"]
-        resources = values["resources"]
-        allocation_mode = values["allocation_mode"]
-        stages = values["stages"]
-        resolved = values["resolved"]
-        derived = values["derived"]
-        queue_value: str | None = queue_name
-    else:
-        if request.queue is not None:
-            raise _not_found()
-        if policy_enabled and request.kind == "shared":
-            if overrides:
-                raise _invalid_request(
-                    "overrides are not permitted for shared jobs"
-                )
-            if request.root_mode is not None or request.home is not None:
-                raise _invalid_request(
-                    "root/home overrides are not permitted for shared jobs"
-                )
-            if mode in ("shared_create", "submit"):
-                if not _shared_create_allowed(
-                    target_config,
+            if mode == "test":
+                _check_test_policy(
                     target_policy,
-                    client_config,
                     client_policy,
                     request.target,
-                    profiled=False,
-                ):
-                    raise PolicyDenied("shared creation is not permitted")
-        values = _compute_legacy_values(
-            target_config, overrides, strict=policy_enabled
-        )
-        partition = values["partition"]
-        association = values["association"]
-        node_shape = values["node_shape"]
-        resources = values["resources"]
-        allocation_mode = values["allocation_mode"]
-        stages = values["stages"]
-        resolved = values["resolved"]
-        derived = target_config
-        configured_minutes = values["configured_walltime_minutes"]
-        if requested_minutes is not None:
-            walltime_minutes = int(requested_minutes)
-        elif isinstance(configured_minutes, int) and configured_minutes > 0:
-            walltime_minutes = configured_minutes
+                    partition=profile.partition,
+                    association=profile.association,
+                    node_shape=profile.node,
+                    resources=values["resources"],
+                    walltime_minutes=walltime_minutes,
+                    site_default_authorized=True,
+                )
+            partition = values["partition"]
+            association = values["association"]
+            node_shape = values["node_shape"]
+            resources = values["resources"]
+            allocation_mode = values["allocation_mode"]
+            stages = values["stages"]
+            resolved = values["resolved"]
+            derived = values["derived"]
+            queue_value = queue_name
         else:
-            walltime_minutes = 0
-        queue_value = None
-        if mode == "test":
-            _check_test_policy(
-                target_policy,
-                client_policy,
-                request.target,
-                partition=partition,
-                association=association,
-                node_shape=node_shape,
-                resources=resources,
-                walltime_minutes=walltime_minutes,
-                site_default_authorized=False,
+            if request.queue is not None:
+                raise _not_found()
+            if policy_enabled and request.kind == "shared":
+                if overrides:
+                    raise _invalid_request(
+                        "overrides are not permitted for shared jobs"
+                    )
+                if request.root_mode is not None or request.home is not None:
+                    raise _invalid_request(
+                        "root/home overrides are not permitted for shared jobs"
+                    )
+                if mode in ("shared_create", "submit"):
+                    if not _shared_create_allowed(
+                        target_config,
+                        target_policy,
+                        client_config,
+                        client_policy,
+                        request.target,
+                        profiled=False,
+                    ):
+                        raise PolicyDenied("shared creation is not permitted")
+            values = _compute_legacy_values(
+                target_config, overrides, strict=policy_enabled
             )
+            partition = values["partition"]
+            association = values["association"]
+            node_shape = values["node_shape"]
+            resources = values["resources"]
+            allocation_mode = values["allocation_mode"]
+            stages = values["stages"]
+            resolved = values["resolved"]
+            derived = target_config
+            configured_minutes = values["configured_walltime_minutes"]
+            if requested_minutes is not None:
+                walltime_minutes = int(requested_minutes)
+            elif (
+                isinstance(configured_minutes, int)
+                and configured_minutes > 0
+            ):
+                walltime_minutes = configured_minutes
+            else:
+                walltime_minutes = 0
+            queue_value = None
+            if mode == "test":
+                _check_test_policy(
+                    target_policy,
+                    client_policy,
+                    request.target,
+                    partition=partition,
+                    association=association,
+                    node_shape=node_shape,
+                    resources=resources,
+                    walltime_minutes=walltime_minutes,
+                    site_default_authorized=False,
+                )
+        environment_value = None
+        deployment_id = None
+        deployment_digest = None
+        recipe_build_revision = None
+        container_user = None
+        root_mode_value = None
+        clean_image = None
+        image_digest = None
+        home_base = None
+        defaults_origin = _empty_map()
+        requested_selectors = _empty_map()
+        shared = request.kind == "shared"
 
     runtime = (
         target_config.container.runtime
@@ -2144,7 +4980,6 @@ def resolve_effective_plan(
         else None
     )
     bundle_revision = _bundle_revision(target_config)
-    shared = request.kind == "shared"
     plan_digest = _plan_digest_for(
         intent_digest=intent_digest,
         policy_revision=snapshot.revision,
@@ -2161,6 +4996,14 @@ def resolve_effective_plan(
         runtime=runtime,
         bundle_revision=bundle_revision,
         shared=shared,
+        environment=environment_value,
+        deployment_id=deployment_id,
+        deployment_digest=deployment_digest,
+        recipe_build_revision=recipe_build_revision,
+        container_user=container_user,
+        root_mode=root_mode_value,
+        clean_image=clean_image,
+        image_digest=image_digest,
     )
     effective = EffectivePlan(
         principal=request.principal,
@@ -2190,6 +5033,17 @@ def resolve_effective_plan(
         _target_config=derived,
         _resolved_plan=resolved,
         _managed=bool(policy_enabled or profiled),
+        environment=environment_value,
+        deployment_id=deployment_id,
+        deployment_digest=deployment_digest,
+        recipe_build_revision=recipe_build_revision,
+        container_user=container_user,
+        root_mode=root_mode_value,
+        clean_image=clean_image,
+        image_digest=image_digest,
+        home_base=home_base,
+        defaults_origin=defaults_origin,
+        requested_selectors=requested_selectors,
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -2653,6 +5507,14 @@ def _validated_plan_render_inputs(
         runtime=plan.runtime,
         bundle_revision=plan.bundle_revision,
         shared=plan.shared,
+        environment=plan.environment,
+        deployment_id=plan.deployment_id,
+        deployment_digest=plan.deployment_digest,
+        recipe_build_revision=plan.recipe_build_revision,
+        container_user=plan.container_user,
+        root_mode=plan.root_mode,
+        clean_image=plan.clean_image,
+        image_digest=plan.image_digest,
     )
     if expected_digest != plan.plan_digest:
         raise PlanInvalid("effective plan digest does not match the plan fields")
@@ -3296,6 +6158,22 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
             "shared": plan.shared,
         }
     )
+    if plan.environment is not None or plan.deployment_id is not None:
+        summary.update(
+            {
+                "environment": plan.environment,
+                "deployment_id": plan.deployment_id,
+                "deployment_digest": plan.deployment_digest,
+                "recipe_build_revision": plan.recipe_build_revision,
+                "container_user": plan.container_user,
+                "root_mode": plan.root_mode,
+                "image_digest": plan.image_digest,
+                "defaults_origin": dict(plan.defaults_origin),
+                "requested_selectors": _jsonable(
+                    plan.requested_selectors
+                ),
+            }
+        )
     return summary
 
 
