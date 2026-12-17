@@ -68,7 +68,17 @@ from .slurm_policy import (
     PolicyError,
     PolicyRevision,
     PolicySnapshot,
+    QueueProfile,
+    StubQueue,
     TargetSlurmPolicy,
+    deployment_digest_for,
+    deployment_identity_for,
+    deployment_id_for,
+    environment_granted,
+    queue_access,
+    queue_environments_granted,
+    queue_visible,
+    resolve_partition_selector,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, bundle types owned by S3b
@@ -232,9 +242,10 @@ class InspectionPage:
     next_cursor: str | None
     unavailable: bool
     zero_capacity: bool
+    selection: Mapping[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "operation": self.operation,
             "observed_at": self.observed_at,
             "stale": self.stale,
@@ -244,6 +255,9 @@ class InspectionPage:
             "unavailable": self.unavailable,
             "zero_capacity": self.zero_capacity,
         }
+        if self.selection is not None:
+            payload["selection"] = _copy_value(dict(self.selection))
+        return payload
 
 
 @dataclass(frozen=True)
@@ -254,14 +268,18 @@ class InventorySnapshot:
     stale: bool
     partitions: tuple[Mapping[str, object], ...]
     node_shapes: tuple[Mapping[str, object], ...]
+    selection: Mapping[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "observed_at": self.observed_at,
             "stale": self.stale,
             "partitions": [dict(row) for row in self.partitions],
             "node_shapes": [dict(row) for row in self.node_shapes],
         }
+        if self.selection is not None:
+            payload["selection"] = _copy_value(dict(self.selection))
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +433,7 @@ def _parse_slurm_time(value: object) -> float | None:
 
 
 def _copy_value(value: Any) -> Any:
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {str(k): _copy_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_copy_value(item) for item in value]
@@ -594,6 +612,365 @@ def _legacy_partition(target_config: TargetConfig) -> str | None:
     return None
 
 
+def _v2_slurm(snapshot: PolicySnapshot, target_policy: TargetSlurmPolicy) -> bool:
+    """Whether this target uses the canonical v2 Slurm access tree."""
+    if snapshot.config_version != 2:
+        return False
+    return bool(
+        target_policy.queues
+        or target_policy.inspect is not None
+        or target_policy.resource_pool is not None
+        or target_policy.default_queue is not None
+    )
+
+
+def _v2_visible_queue_names(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    target_policy: TargetSlurmPolicy,
+) -> tuple[str, ...]:
+    """Visible queues, including empty stub grants, via the P1F helper."""
+    return tuple(
+        name
+        for name in target_policy.queues
+        if queue_visible(snapshot, principal, target, name)
+    )
+
+
+def _v2_permitted_environments(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    alias: str,
+) -> tuple[str, ...]:
+    """Queue-local environments both configured and granted for the caller."""
+    profile = target_policy.queues.get(alias)
+    if not isinstance(profile, QueueProfile):
+        return ()
+    granted = queue_environments_granted(client_policy, target, alias)
+    return tuple(sorted(set(granted) & set(profile.environments)))
+
+
+def _v2_scoped_aliases(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    environment: str | None,
+    *,
+    base: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Restrict ``base`` (default: visible queues) to those granting env."""
+    aliases = (
+        tuple(base)
+        if base is not None
+        else _v2_visible_queue_names(
+            snapshot, principal, target, target_policy
+        )
+    )
+    if environment is None:
+        return aliases
+    scoped = tuple(
+        alias
+        for alias in aliases
+        if environment
+        in _v2_permitted_environments(
+            target_policy, client_policy, target, alias
+        )
+    )
+    if not scoped:
+        raise _not_found()
+    return scoped
+
+
+def _v2_queue_associations_granted(
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    alias: str,
+) -> bool:
+    entry = queue_access(client_policy, target, alias)
+    return bool(entry is not None and entry.associations)
+
+
+def _sanitized_environment_identity(
+    target_config: TargetConfig,
+    target_policy: TargetSlurmPolicy,
+    alias: str,
+    environment: str,
+) -> dict[str, object]:
+    """Agent-safe deployment identity fields (never paths, pins, accounts)."""
+    profile = target_policy.queues.get(alias)
+    if not isinstance(profile, QueueProfile):
+        return {}
+    env = profile.environments.get(environment)
+    if env is None:
+        return {}
+    result: dict[str, object] = {
+        "deployment_id": deployment_id_for(
+            target_config.name, alias, environment
+        )
+    }
+    try:
+        identity = deployment_identity_for(target_config, profile, env)
+    except Exception:
+        return result
+    for key in ("recipe_build_revision", "root_mode", "image_digest"):
+        value = identity.get(key)
+        if value is not None:
+            result[key] = value
+    try:
+        result["deployment_digest"] = deployment_digest_for(
+            target_config, profile, env
+        )
+    except Exception:
+        pass
+    return result
+
+
+def _v2_queue_metadata(
+    context: dict[str, object],
+    aliases: Sequence[str],
+    *,
+    environment: str | None = None,
+) -> dict[str, dict[str, object]]:
+    """Authorized per-queue metadata mirrored from v2 capabilities."""
+    snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+    principal: str = context["principal"]  # type: ignore[assignment]
+    target: str = context["target"]  # type: ignore[assignment]
+    target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
+    target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+    client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+    capabilities = snapshot.capabilities(principal, target)
+    profiles = capabilities.queue_profiles
+    result: dict[str, dict[str, object]] = {}
+    for alias in sorted(set(aliases)):
+        raw = profiles.get(alias)
+        if not isinstance(raw, Mapping):
+            continue
+        entry = queue_access(client_policy, target, alias)
+        raw_envs = raw.get("environments") or {}
+        if environment is None:
+            env_names = sorted(raw_envs)
+        else:
+            env_names = (
+                [environment] if environment in raw_envs else []
+            )
+        environments: dict[str, dict[str, object]] = {}
+        for env_name in env_names:
+            env_raw = raw_envs.get(env_name)
+            if not isinstance(env_raw, Mapping):
+                continue
+            env_meta: dict[str, object] = {
+                key: env_raw.get(key)
+                for key in (
+                    "nodes",
+                    "gpus_per_node",
+                    "cpus_per_node",
+                    "mem_per_node_mib",
+                    "walltime_minutes",
+                    "architecture",
+                )
+            }
+            env_meta.update(
+                _sanitized_environment_identity(
+                    target_config,
+                    target_policy,
+                    alias,
+                    env_name,
+                )
+            )
+            environments[env_name] = env_meta
+        default_env = raw.get("default_environment")
+        if environment is not None and default_env not in environments:
+            default_env = None
+        result[alias] = {
+            "partition": raw.get("partition"),
+            "stub": bool(raw.get("stub", False)),
+            "runnable": bool(raw.get("runnable", False)),
+            "discovery_only": bool(raw.get("discovery_only", False)),
+            "can_submit": bool(raw.get("can_submit", False)),
+            "can_test": bool(raw.get("can_test", False)),
+            "can_associate": bool(raw.get("can_associate", False)),
+            "shared_use": bool(entry is not None and entry.shared_use),
+            "max_jobs": raw.get("max_jobs"),
+            "effective_max_jobs": raw.get("effective_max_jobs"),
+            "default_environment": default_env,
+            "reasons": [str(reason) for reason in (raw.get("reasons") or ())],
+            "environments": environments,
+        }
+    return result
+
+
+def _v2_selection(
+    context: dict[str, object],
+    environment: str | None,
+    queue_name: str | None,
+    aliases: Sequence[str],
+) -> dict[str, object]:
+    return {
+        "queue": queue_name,
+        "environment": environment,
+        "queues": _v2_queue_metadata(
+            context, aliases, environment=environment
+        ),
+    }
+
+
+def _v2_discovery_scope(
+    context: dict[str, object],
+    *,
+    associations: bool,
+) -> tuple[
+    tuple[str, ...],
+    dict[str, list[str]],
+    frozenset[str],
+]:
+    snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+    principal: str = context["principal"]  # type: ignore[assignment]
+    target: str = context["target"]  # type: ignore[assignment]
+    target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+    client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+    environment: str | None = context.get("environment")  # type: ignore[assignment]
+    policy = target_policy.inspect
+    if policy is None:
+        raise _denied("discovery is not permitted")
+    fields = frozenset(getattr(policy, "fields", frozenset()))
+    if not fields:
+        raise _denied("discovery is not permitted")
+    visible = _v2_visible_queue_names(
+        snapshot, principal, target, target_policy
+    )
+    if not visible:
+        raise _denied("discovery is not permitted")
+    if associations:
+        if "own-associations" not in fields:
+            raise _denied("discovery of associations is not permitted")
+        base = tuple(
+            alias
+            for alias in visible
+            if _v2_queue_associations_granted(
+                client_policy, target, alias
+            )
+        )
+        if not base:
+            raise _denied("discovery of associations is not permitted")
+    else:
+        base = visible
+    scoped = _v2_scoped_aliases(
+        snapshot,
+        principal,
+        target,
+        target_policy,
+        client_policy,
+        environment,
+        base=base,
+    )
+    partition_map: dict[str, list[str]] = {}
+    for alias in scoped:
+        profile = target_policy.queues[alias]
+        partition_map.setdefault(profile.partition, []).append(alias)
+    for aliases in partition_map.values():
+        aliases.sort()
+    return scoped, partition_map, frozenset(partition_map)
+
+
+def _v2_partition_scope(
+    context: dict[str, object],
+    scoped_aliases: Sequence[str],
+    partition_map: Mapping[str, Sequence[str]],
+    requested: str | None,
+) -> tuple[
+    str | None,
+    set[str],
+    dict[str, list[str]],
+    tuple[str, ...],
+]:
+    """Resolve a physical/logical selector without unioning alias grants."""
+    target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+    if requested is None:
+        return (
+            None,
+            set(partition_map),
+            {key: list(value) for key, value in partition_map.items()},
+            tuple(scoped_aliases),
+        )
+    resolved = resolve_partition_selector(
+        target_policy,
+        requested,
+        permitted_queues=frozenset(scoped_aliases),
+    )
+    profile = target_policy.queues[resolved]
+    physical = profile.partition
+    return physical, {physical}, {physical: [resolved]}, (resolved,)
+
+
+def _record_environment(record: JobRecord) -> str | None:
+    value = getattr(record, "environment", None)
+    return value if isinstance(value, str) and value else None
+
+
+def _v2_record_visible(
+    snapshot: PolicySnapshot,
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    record: JobRecord,
+    *,
+    operator: bool,
+    principal: str,
+    environment_filter: str | None = None,
+) -> bool:
+    env = _record_environment(record)
+    if operator:
+        if (
+            environment_filter is not None
+            and env is not None
+            and env != environment_filter
+        ):
+            return False
+        return True
+    visible = _v2_visible_queue_names(
+        snapshot, principal, target, target_policy
+    )
+    if not visible:
+        return False
+
+    def queue_allows(alias: str) -> bool:
+        if alias not in visible:
+            return False
+        profile = target_policy.queues.get(alias)
+        if not isinstance(profile, QueueProfile):
+            return False
+        if env is not None:
+            if env not in profile.environments:
+                return False
+            if not environment_granted(client_policy, target, alias, env):
+                return False
+        elif environment_filter is not None:
+            if environment_filter not in profile.environments:
+                return False
+            if not environment_granted(
+                client_policy, target, alias, environment_filter
+            ):
+                return False
+        if environment_filter is not None and env is not None:
+            if env != environment_filter:
+                return False
+        return True
+
+    if record.queue is not None:
+        return queue_allows(record.queue)
+    if record.partition is not None:
+        return any(
+            target_policy.queues[alias].partition == record.partition
+            and queue_allows(alias)
+            for alias in visible
+        )
+    return False
+
+
 def _record_visible(
     target_policy: TargetSlurmPolicy,
     client_policy: ClientSlurmPolicy,
@@ -601,8 +978,26 @@ def _record_visible(
     record: JobRecord,
     *,
     operator: bool,
+    snapshot: PolicySnapshot | None = None,
+    principal: str | None = None,
+    environment_filter: str | None = None,
 ) -> bool:
-    """Whether ``record`` remains within the caller's current queue scope."""
+    """Whether ``record`` remains within the caller's current scope."""
+    if (
+        snapshot is not None
+        and principal is not None
+        and _v2_slurm(snapshot, target_policy)
+    ):
+        return _v2_record_visible(
+            snapshot,
+            target_policy,
+            client_policy,
+            target,
+            record,
+            operator=operator,
+            principal=principal,
+            environment_filter=environment_filter,
+        )
     if operator:
         return True
     if not target_policy.queues:
@@ -826,6 +1221,7 @@ def _aggregate_partitions(
     *,
     allowed_partitions: set[str] | None,
     queue_map: Mapping[str, Sequence[str]] | None,
+    queue_metadata: Mapping[str, Mapping[str, object]] | None = None,
 ) -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
     filtered = [
         row
@@ -924,32 +1320,38 @@ def _aggregate_partitions(
         aliases: list[str] = []
         if queue_map is not None:
             aliases = sorted(queue_map.get(partition, ()))
-        partition_summaries.append(
-            {
-                "partition": partition,
-                "queues": aliases,
-                "partition_state": meta.partition_state,
-                "partition_unavailable": meta.partition_unavailable,
-                "time_limit_minutes": meta.partition_time_limit_minutes,
-                "time_limit_unlimited": meta.partition_time_limit_unlimited,
-                "configured_node_count": meta.partition_node_count,
-                "total_nodes": total_nodes,
-                "idle_nodes": idle,
-                "mixed_nodes": mixed,
-                "allocated_nodes": allocated,
-                "unavailable_nodes": unavailable,
-                "unknown_nodes": unknown,
-                "total_cpus": total_cpus,
-                "total_gpus": total_gpus,
-                "total_memory_mib": (
-                    memory_total if memory_complete else None
-                ),
-                "memory_complete": memory_complete,
-                "heterogeneous": len(shape_rows) > 1,
-                "features": sorted(feature_union),
-                "node_shapes": shape_rows,
-            }
-        )
+        summary_row: dict[str, object] = {
+            "partition": partition,
+            "queues": aliases,
+            "partition_state": meta.partition_state,
+            "partition_unavailable": meta.partition_unavailable,
+            "time_limit_minutes": meta.partition_time_limit_minutes,
+            "time_limit_unlimited": meta.partition_time_limit_unlimited,
+            "configured_node_count": meta.partition_node_count,
+            "total_nodes": total_nodes,
+            "idle_nodes": idle,
+            "mixed_nodes": mixed,
+            "allocated_nodes": allocated,
+            "unavailable_nodes": unavailable,
+            "unknown_nodes": unknown,
+            "total_cpus": total_cpus,
+            "total_gpus": total_gpus,
+            "total_memory_mib": (
+                memory_total if memory_complete else None
+            ),
+            "memory_complete": memory_complete,
+            "heterogeneous": len(shape_rows) > 1,
+            "features": sorted(feature_union),
+            "node_shapes": shape_rows,
+        }
+        if queue_metadata is not None:
+            per_queue: dict[str, object] = {}
+            for alias in aliases:
+                meta_entry = queue_metadata.get(alias)
+                if meta_entry is not None:
+                    per_queue[alias] = _copy_value(meta_entry)
+            summary_row["queue_metadata"] = per_queue
+        partition_summaries.append(summary_row)
 
     global_shapes: dict[tuple, list[object]] = {}
     for _node_name, (hw, features, node) in global_nodes.items():
@@ -1477,6 +1879,8 @@ class _PreparedOperation:
     #: sources/deploy-dir providers see the configured target rather than a
     #: bare name.
     target_config: object | None = None
+    #: Additive v2 sanitized selection/queue/environment metadata.
+    selection: Mapping[str, object] | None = None
 
 
 def _default_request_factory(
@@ -2123,6 +2527,7 @@ class SlurmInspectionService:
         project: Callable[
             [tuple[Mapping[str, object], ...], str], _ProjectionResult
         ],
+        selection: Mapping[str, object] | None = None,
     ) -> _PreparedOperation:
         filter_digest = _digest(
             {
@@ -2158,6 +2563,7 @@ class SlurmInspectionService:
             filter_digest=filter_digest,
             cache_key=cache_key,
             project=project,
+            selection=selection,
         )
 
     def _prepare(
@@ -2170,6 +2576,7 @@ class SlurmInspectionService:
         queue: object,
         job_id: object,
         partition: object,
+        environment: object = None,
         when: float,
     ) -> _PreparedOperation:
         if not isinstance(snapshot, PolicySnapshot):
@@ -2183,11 +2590,35 @@ class SlurmInspectionService:
         target_config = snapshot.config.targets.get(target)
         if target_config is None:
             raise _not_found()
-        client_config = snapshot.config.clients.get(principal)
-        if client_config is None or not client_config.may_access(target):
-            raise _denied("target access denied")
         target_policy = _target_policy(snapshot, target)
         client_policy = _client_policy(snapshot, principal)
+        client_config = snapshot.config.clients.get(principal)
+        if client_config is None:
+            if snapshot.config_version == 2:
+                raise _not_found()
+            raise _denied("target access denied")
+        allowed = client_config.may_access(target)
+        if not allowed and snapshot.config_version == 2:
+            allowed = target in client_policy.access
+        if not allowed:
+            if snapshot.config_version == 2:
+                raise _not_found()
+            raise _denied("target access denied")
+        env_name: str | None = None
+        if environment is not None:
+            if not isinstance(environment, str):
+                raise _invalid("environment must be a string")
+            if snapshot.config_version != 2:
+                raise _invalid(
+                    "environment filter is not supported for this target"
+                )
+            env_name = _validate_filter_identifier(
+                environment, field="environment"
+            )
+            if not _v2_slurm(snapshot, target_policy):
+                raise _invalid(
+                    "environment filter is not supported for this target"
+                )
         route_key = getattr(target_config, "login", None) or target
         context = {
             "snapshot": snapshot,
@@ -2196,7 +2627,9 @@ class SlurmInspectionService:
             "target_config": target_config,
             "target_policy": target_policy,
             "client_policy": client_policy,
+            "client_config": client_config,
             "route_key": route_key,
+            "environment": env_name,
             "when": when,
         }
         if operation == "partitions":
@@ -2239,13 +2672,65 @@ class SlurmInspectionService:
 
     def _standard_queue_scope(
         self,
-        target_config: TargetConfig,
-        target_policy: TargetSlurmPolicy,
-        client_policy: ClientSlurmPolicy,
-        target: str,
+        context: dict[str, object],
         queue: object,
-    ) -> tuple[str | None, set[str] | None, str | None, dict[str, list[str]]]:
+    ) -> tuple[
+        str | None,
+        set[str] | None,
+        str | None,
+        dict[str, list[str]],
+        tuple[str, ...],
+    ]:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
         queue_name = _validate_filter_identifier(queue, field="queue", queue=True)
+        if _v2_slurm(snapshot, target_policy):
+            visible = _v2_visible_queue_names(
+                snapshot, principal, target, target_policy
+            )
+            if queue_name is not None:
+                if (
+                    queue_name not in target_policy.queues
+                    or queue_name not in visible
+                ):
+                    raise _not_found()
+                if env_filter is not None and env_filter not in _v2_permitted_environments(
+                    target_policy, client_policy, target, queue_name
+                ):
+                    raise _not_found()
+                profile = target_policy.queues[queue_name]
+                return (
+                    queue_name,
+                    {profile.partition},
+                    profile.partition,
+                    {profile.partition: [queue_name]},
+                    (queue_name,),
+                )
+            if not visible:
+                raise _denied("queue access is not permitted")
+            scoped = _v2_scoped_aliases(
+                snapshot,
+                principal,
+                target,
+                target_policy,
+                client_policy,
+                env_filter,
+                base=visible,
+            )
+            queue_map: dict[str, list[str]] = {}
+            for alias in sorted(scoped):
+                profile = target_policy.queues[alias]
+                queue_map.setdefault(profile.partition, []).append(alias)
+            selected = set(queue_map)
+            rpc_partition = (
+                next(iter(selected)) if len(selected) == 1 else None
+            )
+            return None, selected, rpc_partition, queue_map, tuple(scoped)
         if target_policy.queues:
             visible = _visible_queues(target_policy, client_policy, target)
             visible_set = set(visible)
@@ -2261,10 +2746,11 @@ class SlurmInspectionService:
                     {profile.partition},
                     profile.partition,
                     {profile.partition: [queue_name]},
+                    (),
                 )
             if not visible_set:
                 raise _denied("queue access is not permitted")
-            queue_map: dict[str, list[str]] = {}
+            queue_map = {}
             for alias in sorted(visible_set):
                 profile = target_policy.queues[alias]
                 queue_map.setdefault(profile.partition, []).append(alias)
@@ -2272,13 +2758,13 @@ class SlurmInspectionService:
             rpc_partition = (
                 next(iter(selected)) if len(selected) == 1 else None
             )
-            return None, selected, rpc_partition, queue_map
+            return None, selected, rpc_partition, queue_map, ()
         if queue_name is not None:
             raise _not_found()
         legacy = _legacy_partition(target_config)
         if legacy is not None:
-            return None, {legacy}, legacy, {legacy: []}
-        return None, None, None, {}
+            return None, {legacy}, legacy, {legacy: []}, ()
+        return None, None, None, {}, ()
 
     def _prepare_partitions(
         self, context: dict[str, object], *, queue: object
@@ -2291,11 +2777,23 @@ class SlurmInspectionService:
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
         _require_inspect_operation(target_policy, "partitions")
-        queue_name, selected, rpc_partition, queue_map = (
-            self._standard_queue_scope(
-                target_config, target_policy, client_policy, target, queue
+        v2 = _v2_slurm(snapshot, target_policy)
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        (
+            queue_name,
+            selected,
+            rpc_partition,
+            queue_map,
+            scoped_aliases,
+        ) = self._standard_queue_scope(context, queue)
+        selection = (
+            _v2_selection(
+                context, env_filter, queue_name, scoped_aliases
             )
+            if v2
+            else None
         )
+        metadata = selection["queues"] if selection is not None else None
         filters = _filters(partition=rpc_partition, queue=queue_name)
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -2309,6 +2807,7 @@ class SlurmInspectionService:
                 node_rows,
                 allowed_partitions=selected,
                 queue_map=queue_map,
+                queue_metadata=metadata,  # type: ignore[arg-type]
             )
             return _ProjectionResult(
                 tuple(summaries),
@@ -2316,6 +2815,15 @@ class SlurmInspectionService:
                 shapes,
             )
 
+        cache_extra: tuple[object, ...] = (
+            sorted(selected) if selected is not None else None,
+            queue_name,
+        )
+        if v2:
+            cache_extra += (
+                env_filter,
+                sorted(scoped_aliases),
+            )
         return self._build_prepared(
             snapshot=snapshot,
             principal=principal,
@@ -2325,14 +2833,12 @@ class SlurmInspectionService:
             operation="partitions",
             helper_kind="partitions",
             filters=filters,
-            cache_extra=(
-                sorted(selected) if selected is not None else None,
-                queue_name,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     def _prepare_jobs(
@@ -2346,10 +2852,21 @@ class SlurmInspectionService:
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
         _require_inspect_operation(target_policy, "jobs")
-        queue_name, selected, rpc_partition, _queue_map = (
-            self._standard_queue_scope(
-                target_config, target_policy, client_policy, target, queue
+        v2 = _v2_slurm(snapshot, target_policy)
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        (
+            queue_name,
+            selected,
+            rpc_partition,
+            _queue_map,
+            scoped_aliases,
+        ) = self._standard_queue_scope(context, queue)
+        selection = (
+            _v2_selection(
+                context, env_filter, queue_name, scoped_aliases
             )
+            if v2
+            else None
         )
         store = self._resolve_store()
         if store is None:
@@ -2362,7 +2879,11 @@ class SlurmInspectionService:
             raise _LocalUnavailable()
         operator = principal == OPERATOR_PRINCIPAL
         visible_queues = set(
-            _visible_queues(target_policy, client_policy, target)
+            _v2_visible_queue_names(
+                snapshot, principal, target, target_policy
+            )
+            if v2
+            else _visible_queues(target_policy, client_policy, target)
         )
         allowed_partitions = set(selected) if selected is not None else None
         candidates: list[JobRecord] = []
@@ -2382,7 +2903,50 @@ class SlurmInspectionService:
                 and record.cluster != target_policy.cluster_id
             ):
                 continue
-            if target_policy.queues and not operator:
+            if v2:
+                if not operator:
+                    if not _v2_record_visible(
+                        snapshot,
+                        target_policy,
+                        client_policy,
+                        target,
+                        record,
+                        operator=False,
+                        principal=principal,
+                        environment_filter=env_filter,
+                    ):
+                        continue
+                    if queue_name is not None:
+                        if record.queue is not None:
+                            if record.queue != queue_name:
+                                continue
+                        elif record.partition is not None:
+                            if (
+                                allowed_partitions is None
+                                or record.partition not in allowed_partitions
+                            ):
+                                continue
+                        else:
+                            continue
+                else:
+                    if queue_name is not None:
+                        profile = target_policy.queues.get(queue_name)
+                        if (
+                            profile is not None
+                            and record.partition is not None
+                            and record.partition != profile.partition
+                        ):
+                            continue
+                        if (
+                            record.queue is not None
+                            and record.queue != queue_name
+                        ):
+                            continue
+                    if env_filter is not None:
+                        rec_env = _record_environment(record)
+                        if rec_env is not None and rec_env != env_filter:
+                            continue
+            elif target_policy.queues and not operator:
                 if record.queue is not None:
                     if record.queue not in visible_queues:
                         continue
@@ -2460,22 +3024,23 @@ class SlurmInspectionService:
                     normalize_scheduler_state(row["state"])
                     or str(row["state"])
                 )
-                output.append(
-                    {
-                        "managed_job_id": record.job_id,
-                        "scheduler_id": row["scheduler_id"],
-                        "state": state,
-                        "partition": row["partition"],
-                        "queue": record.queue,
-                        "job_name": row["job_name"],
-                        "cpus": row["cpus"],
-                        "nodes": row["nodes"],
-                        "time": row["time"],
-                        "nodelist": row["nodelist"],
-                        "reason": row["reason"],
-                        "estimated_start": row["estimated_start"],
-                    }
-                )
+                output_row: dict[str, object] = {
+                    "managed_job_id": record.job_id,
+                    "scheduler_id": row["scheduler_id"],
+                    "state": state,
+                    "partition": row["partition"],
+                    "queue": record.queue,
+                    "job_name": row["job_name"],
+                    "cpus": row["cpus"],
+                    "nodes": row["nodes"],
+                    "time": row["time"],
+                    "nodelist": row["nodelist"],
+                    "reason": row["reason"],
+                    "estimated_start": row["estimated_start"],
+                }
+                if v2:
+                    output_row["environment"] = _record_environment(record)
+                output.append(output_row)
             return _ProjectionResult(tuple(output))
 
         candidate_fingerprint = tuple(
@@ -2485,11 +3050,19 @@ class SlurmInspectionService:
                     str(record.slurm_job_id),
                     record.partition,
                     record.queue,
+                    _record_environment(record),
                     record.state,
                 )
                 for record in candidates
             )
         )
+        cache_extra: tuple[object, ...] = (
+            sorted(selected) if selected is not None else None,
+            queue_name,
+            candidate_fingerprint,
+        )
+        if v2:
+            cache_extra += (env_filter, sorted(scoped_aliases))
         return self._build_prepared(
             snapshot=snapshot,
             principal=principal,
@@ -2499,15 +3072,12 @@ class SlurmInspectionService:
             operation="jobs",
             helper_kind="jobs",
             filters=filters,
-            cache_extra=(
-                sorted(selected) if selected is not None else None,
-                queue_name,
-                candidate_fingerprint,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     def _load_owned_record(
@@ -2550,13 +3120,36 @@ class SlurmInspectionService:
         _require_inspect_operation(target_policy, "accounting")
         if job_id is None:
             raise _invalid("job_id is required")
+        v2 = _v2_slurm(snapshot, target_policy)
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        scoped_aliases: tuple[str, ...] = ()
+        if v2:
+            visible = _v2_visible_queue_names(
+                snapshot, principal, target, target_policy
+            )
+            scoped_aliases = _v2_scoped_aliases(
+                snapshot,
+                principal,
+                target,
+                target_policy,
+                client_policy,
+                env_filter,
+                base=visible,
+            )
         store = self._resolve_store()
         if store is None:
             raise _LocalUnavailable()
         record = self._load_owned_record(store, principal, target, job_id)
         operator = principal == OPERATOR_PRINCIPAL
         if not _record_visible(
-            target_policy, client_policy, target, record, operator=operator
+            target_policy,
+            client_policy,
+            target,
+            record,
+            operator=operator,
+            snapshot=snapshot,
+            principal=principal,
+            environment_filter=env_filter,
         ):
             raise _not_found()
         if (
@@ -2605,7 +3198,7 @@ class SlurmInspectionService:
                     "ambiguous accounting rows for scheduler id"
                 )
             row = bound[0]
-            output = {
+            output: dict[str, object] = {
                 "managed_job_id": record.job_id,
                 "scheduler_id": row["scheduler_id"],
                 "state": row["state"],
@@ -2616,8 +3209,23 @@ class SlurmInspectionService:
                 "start": row["start"],
                 "end": row["end"],
             }
+            if v2:
+                output["queue"] = record.queue
+                output["environment"] = _record_environment(record)
             return _ProjectionResult((output,))
 
+        selection = (
+            _v2_selection(context, env_filter, None, scoped_aliases)
+            if v2
+            else None
+        )
+        cache_extra: tuple[object, ...] = (
+            record.job_id,
+            scheduler_id,
+            expected_partition,
+        )
+        if v2:
+            cache_extra += (env_filter, sorted(scoped_aliases))
         return self._build_prepared(
             snapshot=snapshot,
             principal=principal,
@@ -2627,15 +3235,12 @@ class SlurmInspectionService:
             operation="accounting",
             helper_kind="accounting",
             filters=filters,
-            cache_extra=(
-                record.job_id,
-                scheduler_id,
-                expected_partition,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     def _prepare_diagnose(
@@ -2653,12 +3258,14 @@ class SlurmInspectionService:
             raise _LocalUnavailable()
         record = self._load_owned_record(store, principal, target, job_id)
         operator = principal == OPERATOR_PRINCIPAL
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
         return self._prepare_diagnose_record(
             snapshot,
             principal,
             target,
             record,
             operator_request=operator,
+            environment_filter=env_filter,
         )
 
     def _prepare_diagnose_record(
@@ -2669,22 +3276,48 @@ class SlurmInspectionService:
         record: JobRecord,
         *,
         operator_request: bool,
+        environment_filter: str | None = None,
     ) -> _PreparedOperation:
         target_config = snapshot.config.targets.get(target)
         if target_config is None:
             raise _not_found()
-        client_config = snapshot.config.clients.get(principal)
-        if client_config is None or not client_config.may_access(target):
-            raise _denied("target access denied")
         target_policy = _target_policy(snapshot, target)
         client_policy = _client_policy(snapshot, principal)
+        client_config = snapshot.config.clients.get(principal)
+        allowed = bool(
+            client_config is not None and client_config.may_access(target)
+        )
+        if not allowed and snapshot.config_version == 2:
+            allowed = target in client_policy.access
+        if not allowed:
+            if snapshot.config_version == 2:
+                raise _not_found()
+            raise _denied("target access denied")
         _require_inspect_operation(target_policy, "diagnose")
+        v2 = _v2_slurm(snapshot, target_policy)
+        scoped_aliases: tuple[str, ...] = ()
+        if v2:
+            visible = _v2_visible_queue_names(
+                snapshot, principal, target, target_policy
+            )
+            scoped_aliases = _v2_scoped_aliases(
+                snapshot,
+                principal,
+                target,
+                target_policy,
+                client_policy,
+                environment_filter,
+                base=visible,
+            )
         if not _record_visible(
             target_policy,
             client_policy,
             target,
             record,
             operator=operator_request or principal == OPERATOR_PRINCIPAL,
+            snapshot=snapshot,
+            principal=principal,
+            environment_filter=environment_filter,
         ):
             raise _not_found()
         if (
@@ -2730,7 +3363,7 @@ class SlurmInspectionService:
                     normalize_scheduler_state(record.scheduler_state)
                     or record.state.upper()
                 )
-                mapping = {
+                mapping: dict[str, object] = {
                     "job_id": record.job_id,
                     "state": registry_state,
                     "reason": record.terminal_reason,
@@ -2743,6 +3376,9 @@ class SlurmInspectionService:
                     ),
                     "unavailable": False,
                 }
+                if v2:
+                    mapping["queue"] = record.queue
+                    mapping["environment"] = _record_environment(record)
                 return _ProjectionResult((mapping,))
             if len(bound) > 1:
                 raise _ProjectionError(
@@ -2761,8 +3397,37 @@ class SlurmInspectionService:
                 "suggestion": _suggestion_for(state, row["reason"]),
                 "unavailable": False,
             }
+            if v2:
+                mapping["queue"] = record.queue
+                mapping["environment"] = _record_environment(record)
             return _ProjectionResult((mapping,))
 
+        selection = None
+        if v2:
+            diag_context = {
+                "snapshot": snapshot,
+                "principal": principal,
+                "target": target,
+                "target_config": target_config,
+                "target_policy": target_policy,
+                "client_policy": client_policy,
+            }
+            selection = _v2_selection(
+                diag_context,
+                environment_filter,
+                None,
+                scoped_aliases,
+            )
+        cache_extra: tuple[object, ...] = (
+            record.job_id,
+            scheduler_id,
+            expected_partition,
+        )
+        if v2:
+            cache_extra += (
+                environment_filter,
+                sorted(scoped_aliases),
+            )
         return self._build_prepared(
             snapshot=snapshot,
             principal=principal,
@@ -2772,15 +3437,12 @@ class SlurmInspectionService:
             operation="diagnose",
             helper_kind="diagnose",
             filters=filters,
-            cache_extra=(
-                record.job_id,
-                scheduler_id,
-                expected_partition,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     def _prepare_discover(
@@ -2792,22 +3454,57 @@ class SlurmInspectionService:
         target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
-        scope = _discovery_scope(target_policy, client_policy, target)
-        if scope is None:
-            raise _denied("discovery is not permitted")
-        all_visible, allowed_parts = scope
+        v2 = _v2_slurm(snapshot, target_policy)
         requested = _validate_filter_identifier(partition, field="partition")
-        if requested is not None and not all_visible:
-            if allowed_parts is None or requested not in allowed_parts:
-                raise _not_found()
-        allowed_filter: set[str] | None
-        if requested is not None:
-            allowed_filter = {requested}
-        elif all_visible:
-            allowed_filter = None
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        selection: dict[str, object] | None = None
+        metadata: Mapping[str, Mapping[str, object]] | None = None
+        queue_map: dict[str, list[str]] = {}
+        if v2:
+            scoped_aliases, partition_map, _allowed_parts = (
+                _v2_discovery_scope(context, associations=False)
+            )
+            (
+                physical_requested,
+                allowed_set,
+                queue_map,
+                metadata_aliases,
+            ) = _v2_partition_scope(
+                context, scoped_aliases, partition_map, requested
+            )
+            allowed_filter: set[str] | None = allowed_set
+            filters = _filters(partition=physical_requested)
+            selection = _v2_selection(
+                context, env_filter, None, metadata_aliases
+            )
+            metadata = selection["queues"]  # type: ignore[assignment]
+            cache_extra: tuple[object, ...] = (
+                sorted(allowed_set),
+                requested,
+                env_filter,
+                sorted(metadata_aliases),
+            )
         else:
-            allowed_filter = set(allowed_parts or ())
-        filters = _filters(partition=requested)
+            scope = _discovery_scope(target_policy, client_policy, target)
+            if scope is None:
+                raise _denied("discovery is not permitted")
+            all_visible, allowed_parts = scope
+            if requested is not None and not all_visible:
+                if allowed_parts is None or requested not in allowed_parts:
+                    raise _not_found()
+            if requested is not None:
+                allowed_filter = {requested}
+            elif all_visible:
+                allowed_filter = None
+            else:
+                allowed_filter = set(allowed_parts or ())
+            filters = _filters(partition=requested)
+            cache_extra = (
+                sorted(allowed_filter)
+                if allowed_filter is not None
+                else None,
+                requested,
+            )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
@@ -2819,7 +3516,8 @@ class SlurmInspectionService:
             summaries, shapes = _aggregate_partitions(
                 node_rows,
                 allowed_partitions=allowed_filter,
-                queue_map={},
+                queue_map=queue_map if v2 else {},
+                queue_metadata=metadata,
             )
             return _ProjectionResult(
                 tuple(summaries),
@@ -2836,16 +3534,12 @@ class SlurmInspectionService:
             operation="discover_partitions",
             helper_kind="discover_partitions",
             filters=filters,
-            cache_extra=(
-                sorted(allowed_filter)
-                if allowed_filter is not None
-                else None,
-                requested,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     def _prepare_own_associations(
@@ -2857,18 +3551,56 @@ class SlurmInspectionService:
         target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
-        scope = _discovery_scope(target_policy, client_policy, target)
-        if scope is None:
-            raise _denied("discovery is not permitted")
-        discovery = target_policy.discovery
-        if discovery is None or "own-associations" not in discovery.fields:
-            raise _denied("discovery of associations is not permitted")
-        all_visible, allowed_parts = scope
+        v2 = _v2_slurm(snapshot, target_policy)
         requested = _validate_filter_identifier(partition, field="partition")
-        if requested is not None and not all_visible:
-            if allowed_parts is None or requested not in allowed_parts:
-                raise _not_found()
-        filters = _filters(partition=requested)
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        selection: dict[str, object] | None = None
+        if v2:
+            scoped_aliases, partition_map, _allowed_parts = (
+                _v2_discovery_scope(context, associations=True)
+            )
+            (
+                physical_requested,
+                allowed_filter_v2,
+                _queue_map,
+                metadata_aliases,
+            ) = _v2_partition_scope(
+                context, scoped_aliases, partition_map, requested
+            )
+            all_visible = False
+            allowed_parts: frozenset[str] | None = frozenset(
+                allowed_filter_v2
+            )
+            filters = _filters(partition=physical_requested)
+            selection = _v2_selection(
+                context, env_filter, None, metadata_aliases
+            )
+            cache_extra: tuple[object, ...] = (
+                requested,
+                sorted(allowed_filter_v2),
+                all_visible,
+                env_filter,
+                sorted(metadata_aliases),
+            )
+        else:
+            scope = _discovery_scope(target_policy, client_policy, target)
+            if scope is None:
+                raise _denied("discovery is not permitted")
+            discovery = target_policy.discovery
+            if discovery is None or "own-associations" not in discovery.fields:
+                raise _denied("discovery of associations is not permitted")
+            all_visible, allowed_parts = scope
+            if requested is not None and not all_visible:
+                if allowed_parts is None or requested not in allowed_parts:
+                    raise _not_found()
+            allowed_filter_v2 = set(allowed_parts or ())
+            physical_requested = requested
+            filters = _filters(partition=requested)
+            cache_extra = (
+                requested,
+                sorted(allowed_parts) if allowed_parts is not None else None,
+                all_visible,
+            )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
@@ -2880,18 +3612,25 @@ class SlurmInspectionService:
             output: list[dict[str, object]] = []
             for row in parsed:
                 row_partition = row["partition"]
-                if requested is not None:
+                if v2:
                     if (
                         row_partition is not None
-                        and row_partition != requested
+                        and row_partition not in allowed_filter_v2
                     ):
                         continue
-                if not all_visible and row_partition is not None:
-                    if (
-                        allowed_parts is None
-                        or row_partition not in allowed_parts
-                    ):
-                        continue
+                else:
+                    if requested is not None:
+                        if (
+                            row_partition is not None
+                            and row_partition != requested
+                        ):
+                            continue
+                    if not all_visible and row_partition is not None:
+                        if (
+                            allowed_parts is None
+                            or row_partition not in allowed_parts
+                        ):
+                            continue
                 output.append(
                     {
                         "account": row["account"],
@@ -2925,15 +3664,12 @@ class SlurmInspectionService:
             operation="own_associations",
             helper_kind="own_associations",
             filters=filters,
-            cache_extra=(
-                requested,
-                sorted(allowed_parts) if allowed_parts is not None else None,
-                all_visible,
-            ),
+            cache_extra=cache_extra,
             timeout_s=timeout,
             max_output_bytes=max_output,
             cache_seconds=cache_seconds,
             project=project,
+            selection=selection,
         )
 
     # -- public API ---------------------------------------------------------
@@ -2948,6 +3684,7 @@ class SlurmInspectionService:
         queue: str | None = None,
         job_id: str | None = None,
         partition: str | None = None,
+        environment: str | None = None,
         cursor: str | None = None,
         now: float | None = None,
     ) -> InspectionPage:
@@ -2964,6 +3701,7 @@ class SlurmInspectionService:
                 queue=queue,
                 job_id=job_id,
                 partition=partition,
+                environment=environment,
                 when=when,
             )
         except _LocalUnavailable:
@@ -2996,6 +3734,7 @@ class SlurmInspectionService:
                 next_cursor=None,
                 unavailable=True,
                 zero_capacity=False,
+                selection=prepared.selection,
             )
         page_size = min(default_size, maximum)
         end = offset + page_size
@@ -3018,6 +3757,7 @@ class SlurmInspectionService:
             next_cursor=next_cursor,
             unavailable=False,
             zero_capacity=view.zero_capacity,
+            selection=prepared.selection,
         )
 
     async def inventory(
@@ -3027,6 +3767,7 @@ class SlurmInspectionService:
         target: str,
         *,
         partition: str | None = None,
+        environment: str | None = None,
         now: float | None = None,
     ) -> InventorySnapshot:
         when = self._now(now)
@@ -3042,6 +3783,7 @@ class SlurmInspectionService:
                 queue=None,
                 job_id=None,
                 partition=partition,
+                environment=environment,
                 when=when,
             )
         except _LocalUnavailable:
@@ -3058,12 +3800,14 @@ class SlurmInspectionService:
                 stale=False,
                 partitions=(),
                 node_shapes=(),
+                selection=prepared.selection,
             )
         return InventorySnapshot(
             observed_at=view.observed_at,
             stale=view.stale,
             partitions=_copy_rows(view.rows),
             node_shapes=_copy_rows(view.node_shapes),
+            selection=prepared.selection,
         )
 
     def _unavailable_diagnosis(
@@ -3147,6 +3891,7 @@ async def inspect_slurm(
     queue: str | None = None,
     job_id: str | None = None,
     partition: str | None = None,
+    environment: str | None = None,
     cursor: str | None = None,
     now: float | None = None,
     service: SlurmInspectionService | None = None,
@@ -3161,6 +3906,7 @@ async def inspect_slurm(
         queue=queue,
         job_id=job_id,
         partition=partition,
+        environment=environment,
         cursor=cursor,
         now=now,
     )

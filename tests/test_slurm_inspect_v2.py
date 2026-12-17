@@ -1,0 +1,1914 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Config v2 (queue-local environment) inspection acceptance tests (N1F).
+
+Named acceptance coverage for the inspection service portions of QE04, QE09,
+QE14 (filtered inventory), QE19 and QE20: access-tree authorization, stub
+visibility, environment selection/defaults, physical partition filtering,
+duplicate-alias ambiguity, cache/cursor isolation and sanitized metadata.
+Everything is offline and uses StubTransport/FakeClock with configs loaded
+through the real C1F v2 parser.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import json
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+
+from compute_mcp.config import parse_config
+from compute_mcp.jobs import JobRecord, JobStore, RateLimiter
+from compute_mcp.slurm_inspect import (
+    INSPECT_OPERATIONS,
+    InventorySnapshot,
+    SlurmInspectionService,
+    inspect_slurm,
+)
+from compute_mcp.slurm_policy import (
+    PlanInput,
+    PlanInvalid,
+    PolicyDenied,
+    PolicyError,
+    build_policy_snapshot,
+    resolve_effective_plan,
+)
+
+from fakes.slurm_ops import FakeClock
+
+OBSERVED = "2023-11-14T22:13:20Z"
+EPOCH = 1_700_000_000.0
+PIN_A = "SHA256:" + "A" * 43
+PIN_B = "SHA256:" + "B" * 43
+PIN_C = "SHA256:" + "C" * 43
+PIN_D = "SHA256:" + "D" * 43
+IMAGE_DIGEST = "sha256:" + "0123456789abcdef" * 4
+CLEAN_IMAGE = "/scratch/operator/prepared/benchmark.sif"
+STORAGE_ROOT = "/scratch/operator/computemcp"
+HOME_BASE = "/scratch/operator/homes"
+
+ALL_PARTITIONS = (
+    "gpu-v100-int",
+    "gpu-h100",
+    "cpu-new",
+    "gpu-next",
+    "hidden-part",
+)
+
+
+# ---------------------------------------------------------------------------
+# C1F config fixture
+# ---------------------------------------------------------------------------
+
+
+def base_v2_raw() -> dict:
+    return copy.deepcopy(
+        {
+            "config-version": 2,
+            "resource_pools": {
+                "rosi-site": {
+                    "max-active-jobs": 8,
+                    "max-total-nodes": 8,
+                    "max-total-gpus": 32,
+                    "max-total-cpus": 768,
+                    "max-total-memory": "8192000M",
+                    "max-submissions-per-minute": 10,
+                    "max-inspections-per-minute": 120,
+                    "max-tests-per-minute": 4,
+                }
+            },
+            "targets": {
+                "rosi": {
+                    "ssh_targets": ["rosi"],
+                    "user": "site-login",
+                    "container_user": "ubuntu",
+                    "client_key": "/home/operator/.ssh/computemcp",
+                    "route_host_key_sha256": PIN_D,
+                    "host_key_check": "on",
+                    "job_transport": "mux",
+                    "home_base": HOME_BASE,
+                    "root_mode": "fakeroot",
+                    "bundle": {"source": "computemcp-container"},
+                    "container": {
+                        "runtime": "apptainer",
+                        "storage-root": STORAGE_ROOT,
+                        "image": "docker://ubuntu:24.04",
+                        "gpus": ["nvidia"],
+                        "build-location": "login",
+                    },
+                    "allocation": {
+                        "single-node": "gpu-proportional",
+                        "multi-node": "full",
+                        "max-nodes": 2,
+                    },
+                    "slurm": {
+                        "resource-pool": "rosi-site",
+                        "default-queue": "q-v100",
+                        "inspect": {
+                            "operations": [
+                                "partitions",
+                                "jobs",
+                                "accounting",
+                                "diagnose",
+                            ],
+                            "fields": [
+                                "partition-limits",
+                                "node-shapes",
+                                "gpu-types",
+                                "own-associations",
+                            ],
+                        },
+                        "sbatch": {"ntasks-per-node": 1},
+                        "sbatch-map": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                            "exclusive": "exclusive",
+                        },
+                        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
+                        "srun-map": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
+                    },
+                    "environments": {
+                        "development": {
+                            "image": "docker://ubuntu:24.04",
+                            "gpus": ["nvidia"],
+                            "container_user": "developer",
+                            "build-location": "login",
+                        }
+                    },
+                    "queues": {
+                        "q-v100": {
+                            "partition": "gpu-v100-int",
+                            "account": "project123",
+                            "qos": "normal",
+                            "default-environment": "development",
+                            "default-time": "01:00:00",
+                            "max-time": "12:00:00",
+                            "max-nodes": 2,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 48,
+                            "max-mem-per-node": "300000M",
+                            "node": {
+                                "cpus": 48,
+                                "gpus": 4,
+                                "memory": "300000M",
+                            },
+                            "environments": {
+                                "development": {
+                                    "architecture": "x86_64",
+                                    "root_mode": "fakeroot",
+                                    "host_key_sha256": PIN_A,
+                                    "gpus-per-node": 1,
+                                    "walltime": "02:00:00",
+                                },
+                                "benchmark": {
+                                    "architecture": "x86_64",
+                                    "container_user": "runner",
+                                    "root_mode": "clean",
+                                    "clean-image": CLEAN_IMAGE,
+                                    "image-digest": IMAGE_DIGEST,
+                                    "host_key_sha256": PIN_B,
+                                    "gpus-per-node": 4,
+                                    "walltime": "06:00:00",
+                                },
+                            },
+                        },
+                        "q-h100": {
+                            "partition": "gpu-h100",
+                            "account": "project123",
+                            "qos": "normal",
+                            "default-environment": "development",
+                            "default-time": "00:30:00",
+                            "max-time": "04:00:00",
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 8,
+                            "max-cpus-per-node": 128,
+                            "max-mem-per-node": "1024000M",
+                            "node": {
+                                "cpus": 128,
+                                "gpus": 8,
+                                "memory": "1024000M",
+                            },
+                            "environments": {
+                                "development": {
+                                    "architecture": "x86_64",
+                                    "build-location": "compute",
+                                    "host_key_sha256": PIN_C,
+                                    "gpus-per-node": 2,
+                                    "walltime": "01:00:00",
+                                }
+                            },
+                        },
+                        "cpu-new": {},
+                        "next": {
+                            "partition": "gpu-next",
+                            "test": {
+                                "pairs": [
+                                    {"account": "project123", "qos": "normal"}
+                                ],
+                                "max-nodes": 1,
+                                "max-gpus-per-node": 1,
+                                "max-cpus-per-node": 16,
+                                "max-mem-per-node": "64000M",
+                                "max-time": "00:10:00",
+                                "max-attempts-per-draft": 5,
+                                "min-interval-seconds": 15,
+                            },
+                        },
+                    },
+                }
+            },
+            "clients": {
+                "alpaka": {
+                    "token": "tok-alpaka",
+                    "label": "Alpaka development",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 2,
+                            "queues": {
+                                "q-v100": {
+                                    "environments": [
+                                        "development",
+                                        "benchmark",
+                                    ],
+                                    "max-jobs": 2,
+                                },
+                                "q-h100": {
+                                    "environments": ["development"],
+                                    "max-jobs": 1,
+                                },
+                                "cpu-new": {},
+                                "next": {
+                                    "test": True,
+                                    "associations": True,
+                                },
+                            },
+                        }
+                    },
+                },
+                "restricted": {
+                    "token": "tok-restricted",
+                    "label": "Development only",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {
+                                "q-v100": {
+                                    "environments": ["development"],
+                                    "max-jobs": 1,
+                                }
+                            },
+                        }
+                    },
+                },
+                "cpuonly": {
+                    "token": "tok-cpuonly",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {"cpu-new": {}},
+                        }
+                    },
+                },
+                "outsider": {"token": "tok-outsider", "access": {}},
+            },
+        }
+    )
+
+
+def snapshot_for(raw: dict | None = None):
+    cfg = parse_config(raw if raw is not None else base_v2_raw())
+    snap = cfg.policy_snapshot
+    assert snap is not None
+    return snap
+
+
+def _replace_policy_fields(snapshot, **policy_updates):
+    """Build a new snapshot after editing the target policy (manual tests)."""
+    config = snapshot.config
+    target = config.targets["rosi"]
+    policy = target.slurm_policy
+    assert policy is not None
+    new_policy = dataclasses.replace(policy, **policy_updates)
+    new_target = dataclasses.replace(target, slurm_policy=new_policy)
+    new_config = dataclasses.replace(
+        config,
+        targets={**config.targets, "rosi": new_target},
+        policy_snapshot=None,
+    )
+    return build_policy_snapshot(new_config)
+
+
+def _replace_stub(snapshot, alias: str, stub):
+    policy = snapshot.targets["rosi"]
+    queues = dict(policy.queues)
+    queues[alias] = stub
+    return _replace_policy_fields(snapshot, queues=MappingProxyType(queues))
+
+
+# ---------------------------------------------------------------------------
+# Transport, records and service helpers
+# ---------------------------------------------------------------------------
+
+
+class StubTransport:
+    def __init__(self, handler=None):
+        self.handler = handler
+        self.calls: list[SimpleNamespace] = []
+
+    async def inspect(self, target, request):
+        self.calls.append(SimpleNamespace(target=target, request=request))
+        if self.handler is None:
+            return result()
+        outcome = self.handler(target, request)
+        if asyncio.iscoroutine(outcome):
+            outcome = await outcome
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def request_factory(
+    *, request_id, op, kind, filters, timeout_s, max_output_bytes
+):
+    return SimpleNamespace(
+        request_id=request_id,
+        op=op,
+        kind=kind,
+        filters=SimpleNamespace(**filters),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def result(
+    records=(),
+    *,
+    status="ok",
+    code="ok",
+    observed_at=OBSERVED,
+    parser_version="stub-parser-v1",
+    remote_cost=1,
+):
+    return SimpleNamespace(
+        status=status,
+        code=code,
+        records=records,
+        observed_at=observed_at,
+        parser_version=parser_version,
+        remote_cost=remote_cost,
+    )
+
+
+def node_record(partition, node=None, **overrides):
+    row = {
+        "partition": partition,
+        "node": node or f"{partition}-n1",
+        "state": "idle",
+        "state_flags": [],
+        "unavailable": False,
+        "cpus": 48,
+        "memory_mib": 300000,
+        "gres": "",
+        "gpus": [],
+        "gpu_count": 0,
+        "features": [],
+        "partition_state": "up",
+        "partition_unavailable": False,
+        "partition_time_limit_minutes": 60,
+        "partition_time_limit_unlimited": False,
+        "partition_node_count": 1,
+    }
+    row.update(overrides)
+    return row
+
+
+def job_row(scheduler_id="500", **overrides):
+    row = {
+        "source": "squeue",
+        "scheduler_id": scheduler_id,
+        "state": "PENDING",
+        "partition": "gpu-v100-int",
+        "job_name": "job",
+        "user": "alice",
+        "cpus": 4,
+        "nodes": 1,
+        "time": "00:01:00",
+        "nodelist": None,
+        "reason": "Resources",
+        "estimated_start": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def accounting_row(scheduler_id="500", **overrides):
+    row = {
+        "source": "sacct",
+        "scheduler_id": scheduler_id,
+        "state": "COMPLETED",
+        "partition": "gpu-v100-int",
+        "account": "project123",
+        "user": "alice",
+        "elapsed": "00:01:00",
+        "exit_code": "0:0",
+        "start": OBSERVED,
+        "end": "2023-11-14T22:15:20Z",
+    }
+    row.update(overrides)
+    return row
+
+
+def assoc_row(account="project123", **overrides):
+    row = {
+        "source": "sacctmgr",
+        "user": "alice",
+        "account": account,
+        "partition": None,
+        "qos": "normal",
+        "default_qos": "normal",
+        "max_nodes": None,
+        "max_nodes_unlimited": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def partition_rows(partitions=ALL_PARTITIONS):
+    return [node_record(partition) for partition in partitions]
+
+
+def association_rows(partitions=("gpu-next", "gpu-h100", "hidden-part")):
+    return [
+        assoc_row(f"acct-{index}", partition=partition)
+        for index, partition in enumerate(partitions)
+    ]
+
+
+class MemoryStore:
+    def __init__(self, records):
+        self.records = list(records)
+        self.last_scan_errors = []
+
+    def scan(self):
+        return list(self.records)
+
+    def try_load_record(self, job_id):
+        for record in self.records:
+            if record.job_id == job_id:
+                return record
+        return None
+
+
+def make_job_record(owner, *, request_id, queue, partition, environment, sid):
+    record = JobRecord(
+        job_id="job-" + __import__("hashlib").sha256(
+            f"{owner}:{request_id}".encode("utf-8")
+        ).hexdigest()[:32],
+        request_id=request_id,
+        owner_client_id=owner,
+        target="rosi",
+        kind="private",
+        state="pending",
+        slurm_job_id=sid,
+        partition=partition,
+        queue=queue,
+        created_at=EPOCH,
+        updated_at=EPOCH,
+        submitted_at=EPOCH,
+    )
+    record.environment = environment  # additive F2 identity (J1F field later)
+    return record
+
+
+def make_service(
+    tmp_path,
+    *,
+    snapshot=None,
+    transport=None,
+    store=None,
+    limiter=None,
+    cursor_secret=b"v2-test-cursor-secret",
+    **kwargs,
+):
+    snap = snapshot if snapshot is not None else snapshot_for()
+    store = store if store is not None else JobStore(tmp_path / "state")
+    if limiter is None:
+        limiter = RateLimiter(tmp_path / "state", snap)
+    transport = transport if transport is not None else StubTransport()
+    service = SlurmInspectionService(
+        transport=transport,
+        job_store=store,
+        rate_limiter=limiter,
+        request_factory=request_factory,
+        cursor_secret=cursor_secret,
+        **kwargs,
+    )
+    return SimpleNamespace(
+        snapshot=snap,
+        store=store,
+        limiter=limiter,
+        transport=transport,
+        service=service,
+    )
+
+
+def rows_by_partition(rows):
+    return {row["partition"]: row for row in rows}
+
+
+def _plan(
+    snapshot,
+    principal,
+    *,
+    queue=None,
+    environment=None,
+    mode="preview",
+    kind="private",
+):
+    return resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal=principal,
+            target="rosi",
+            queue=queue,
+            environment=environment,
+            kind=kind,
+            request_id="req",
+        ),
+        mode=mode,
+    )
+
+
+def _assert_no_protected_fields(payload):
+    dumped = json.dumps(payload, sort_keys=True)
+    for forbidden in (
+        STORAGE_ROOT,
+        HOME_BASE,
+        CLEAN_IMAGE,
+        "host_key_sha256",
+        "clean-image",
+        "clean_image",
+        "tok-alpaka",
+        "tok-restricted",
+        "tok-cpuonly",
+        PIN_A,
+        PIN_B,
+        PIN_C,
+        PIN_D,
+    ):
+        assert forbidden not in dumped
+    assert "SHA256:" not in dumped
+
+
+# ---------------------------------------------------------------------------
+# QE04: two users, environment scopes, dotted/wildcard, cache/pagination
+# ---------------------------------------------------------------------------
+
+
+async def test_qe04_two_users_inherited_local_envs_dotted_wildcard_cache_pagination_no_disclosure(
+    tmp_path,
+):
+    snap = snapshot_for()
+    transport = StubTransport(
+        lambda target, request: result(partition_rows())
+        if request.kind in ("partitions", "discover_partitions")
+        else result(association_rows())
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    # Restricted sees only its granted queue/physical partition and the local
+    # environment it was granted (never benchmark, h100, or stubs).
+    restricted = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "partitions", now=clock.now()
+    )
+    assert restricted.unavailable is False
+    assert set(rows_by_partition(restricted.rows)) == {"gpu-v100-int"}
+    row = rows_by_partition(restricted.rows)["gpu-v100-int"]
+    assert row["queues"] == ["q-v100"]
+    assert set(row["queue_metadata"]) == {"q-v100"}
+    meta = row["queue_metadata"]["q-v100"]
+    assert meta["runnable"] is True and meta["can_submit"] is True
+    assert set(meta["environments"]) == {"development"}
+    assert meta["default_environment"] == "development"
+    assert restricted.selection["queue"] is None
+    assert set(restricted.selection["queues"]) == {"q-v100"}
+    restricted_dump = json.dumps(restricted.to_dict(), sort_keys=True)
+    for hidden in (
+        "benchmark",
+        "q-h100",
+        "gpu-h100",
+        "cpu-new",
+        "gpu-next",
+        "hidden-part",
+    ):
+        assert hidden not in restricted_dump
+    _assert_no_protected_fields(restricted.to_dict())
+
+    # Second identical call is a cache hit for the same principal.
+    calls = len(transport.calls)
+    cached = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "partitions", now=clock.now()
+    )
+    assert len(transport.calls) == calls
+    assert cached.rows == restricted.rows
+
+    # Alpaka sees all its granted queues including both stubs; the ungranted
+    # physical partition returned by the adapter is filtered before caching.
+    alpaka = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "partitions", now=clock.now()
+    )
+    assert len(transport.calls) == calls + 1  # no cross-principal cache
+    assert set(rows_by_partition(alpaka.rows)) == {
+        "gpu-v100-int",
+        "gpu-h100",
+        "cpu-new",
+        "gpu-next",
+    }
+    assert "hidden-part" not in rows_by_partition(alpaka.rows)
+    assert set(alpaka.selection["queues"]) == {
+        "q-v100",
+        "q-h100",
+        "cpu-new",
+        "next",
+    }
+    assert set(
+        rows_by_partition(alpaka.rows)["gpu-v100-int"]["queue_metadata"][
+            "q-v100"
+        ]["environments"]
+    ) == {"development", "benchmark"}
+
+    # Environment filter narrows queues and metadata; ungranted/hidden names
+    # are indistinguishable from absent names and never reach the transport.
+    dev_restricted = await env.service.inspect(
+        env.snapshot,
+        "restricted",
+        "rosi",
+        "partitions",
+        environment="development",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(dev_restricted.rows)) == {"gpu-v100-int"}
+    dev_meta = dev_restricted.selection["queues"]["q-v100"]
+    assert set(dev_meta["environments"]) == {"development"}
+    calls = len(transport.calls)
+    for bad_env in ("benchmark", "q-v100.development", "no-such-env"):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                env.snapshot,
+                "restricted",
+                "rosi",
+                "partitions",
+                environment=bad_env,
+                now=clock.now(),
+            )
+        assert exc.value.code == "not_found"
+        assert exc.value.safe_message == "the requested object is not available"
+    assert len(transport.calls) == calls
+
+    bench_alpaka = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(bench_alpaka.rows)) == {"gpu-v100-int"}
+    assert set(bench_alpaka.selection["queues"]) == {"q-v100"}
+    bench_meta = bench_alpaka.selection["queues"]["q-v100"]
+    assert set(bench_meta["environments"]) == {"benchmark"}
+    assert bench_meta["default_environment"] is None
+    assert "development" not in json.dumps(bench_meta, sort_keys=True)
+
+    # Same queue+partition but a different environment selector is a distinct
+    # cache entry and cannot reuse another environment's metadata/cursor.
+    calls = len(transport.calls)
+    q_dev = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="q-v100",
+        environment="development",
+        now=clock.now(),
+    )
+    q_bench = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="q-v100",
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert len(transport.calls) == calls + 2
+    assert set(q_dev.selection["queues"]["q-v100"]["environments"]) == {
+        "development"
+    }
+    assert set(q_bench.selection["queues"]["q-v100"]["environments"]) == {
+        "benchmark"
+    }
+    calls = len(transport.calls)
+    await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="q-v100",
+        environment="development",
+        now=clock.now(),
+    )
+    assert len(transport.calls) == calls  # exact cache key hit
+
+    # Dotted selectors and unknown targets are second entry points that fail
+    # closed; wildcard selectors are rejected before any RPC.
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as dotted_queue:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            queue="q-v100.development",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as unknown_queue:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            queue="no-such-queue",
+            now=clock.now(),
+        )
+    assert dotted_queue.value.code == unknown_queue.value.code == "not_found"
+    assert dotted_queue.value.safe_message == unknown_queue.value.safe_message
+    with pytest.raises(PolicyError) as hidden_target:
+        await env.service.inspect(
+            env.snapshot, "outsider", "rosi", "partitions", now=clock.now()
+        )
+    with pytest.raises(PolicyError) as unknown_target:
+        await env.service.inspect(
+            env.snapshot, "outsider", "no-such-target", "partitions",
+            now=clock.now(),
+        )
+    assert hidden_target.value.code == unknown_target.value.code == "not_found"
+    assert hidden_target.value.safe_message == unknown_target.value.safe_message
+    for kwargs in (
+        {"queue": "*"},
+        {"environment": "*"},
+    ):
+        with pytest.raises(PolicyError) as wildcard:
+            await env.service.inspect(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "partitions",
+                now=clock.now(),
+                **kwargs,
+            )
+        assert wildcard.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as wildcard_part:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "discover_partitions",
+            partition="*",
+            now=clock.now(),
+        )
+    assert wildcard_part.value.code == "invalid_request"
+    assert len(transport.calls) == calls
+
+    # Discovery for restricted filters hidden partitions before caching.
+    disc = await env.service.inspect(
+        env.snapshot,
+        "restricted",
+        "rosi",
+        "discover_partitions",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(disc.rows)) == {"gpu-v100-int"}
+    assert disc.rows[0]["queues"] == ["q-v100"]
+    assert "hidden-part" not in rows_by_partition(disc.rows)
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as hidden_part:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "discover_partitions",
+            partition="gpu-h100",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as absent_part:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "discover_partitions",
+            partition="no-such-partition",
+            now=clock.now(),
+        )
+    assert hidden_part.value.code == absent_part.value.code == "not_found"
+    assert hidden_part.value.safe_message == absent_part.value.safe_message
+    assert len(transport.calls) == calls
+
+    # Pagination/cursor binding across principal, environment selector and
+    # policy revision (pagination snapshot with page size 1).
+    raw_pag = base_v2_raw()
+    raw_pag["pagination"] = {
+        "default": 1,
+        "max": 2,
+        "cursor-ttl-seconds": 600,
+        "cursor-max-offset": 100,
+    }
+    snap_pag = snapshot_for(raw_pag)
+    pag_transport = StubTransport(
+        lambda target, request: result(partition_rows())
+    )
+    pag_env = make_service(
+        tmp_path / "pag",
+        snapshot=snap_pag,
+        transport=pag_transport,
+    )
+    first = await pag_env.service.inspect(
+        pag_env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        environment="development",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(first.rows)) == {"gpu-h100"}
+    assert first.next_cursor is not None
+    cursor = first.next_cursor
+    with pytest.raises(PolicyError) as env_changed:
+        await pag_env.service.inspect(
+            pag_env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            environment="benchmark",
+            cursor=cursor,
+            now=clock.now(),
+        )
+    assert env_changed.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as foreign_cursor:
+        await pag_env.service.inspect(
+            pag_env.snapshot,
+            "restricted",
+            "rosi",
+            "partitions",
+            environment="development",
+            cursor=cursor,
+            now=clock.now(),
+        )
+    assert foreign_cursor.value.code == "invalid_request"
+    assert foreign_cursor.value.safe_message == env_changed.value.safe_message
+    second = await pag_env.service.inspect(
+        pag_env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        environment="development",
+        cursor=cursor,
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(second.rows)) == {"gpu-v100-int"}
+    assert len(pag_transport.calls) == 1
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS
+        for call in transport.calls + pag_transport.calls
+    )
+
+
+async def test_qe04_duplicate_physical_aliases_reject_ambiguous_selector_never_union(
+    tmp_path,
+):
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["queues"]["q-v100-b"] = copy.deepcopy(
+        raw["targets"]["rosi"]["queues"]["q-v100"]
+    )
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["q-v100-b"] = {
+        "environments": ["development"],
+        "max-jobs": 1,
+    }
+    snap = snapshot_for(raw)
+    transport = StubTransport(
+        lambda target, request: result(partition_rows())
+        if request.kind in ("partitions", "discover_partitions")
+        else result(association_rows())
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    # Unfiltered aliases are listed separately with per-alias metadata; the
+    # broader benchmark grant on q-v100 never appears on q-v100-b.
+    page = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "partitions", now=clock.now()
+    )
+    row = rows_by_partition(page.rows)["gpu-v100-int"]
+    assert row["queues"] == ["q-v100", "q-v100-b"]
+    assert set(row["queue_metadata"]) == {"q-v100", "q-v100-b"}
+    assert set(row["queue_metadata"]["q-v100"]["environments"]) == {
+        "development",
+        "benchmark",
+    }
+    assert set(row["queue_metadata"]["q-v100-b"]["environments"]) == {
+        "development"
+    }
+
+    calls = len(transport.calls)
+    for principal, operation in (
+        ("alpaka", "discover_partitions"),
+        ("restricted", "discover_partitions"),
+        ("alpaka", "own_associations"),
+    ):
+        with pytest.raises(PlanInvalid) as ambiguous:
+            await env.service.inspect(
+                env.snapshot,
+                principal,
+                "rosi",
+                operation,
+                partition="gpu-v100-int",
+                now=clock.now(),
+            )
+        assert ambiguous.value.code == "plan_invalid"
+    with pytest.raises(PolicyError) as no_assoc:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "own_associations",
+            partition="gpu-v100-int",
+            now=clock.now(),
+        )
+    assert no_assoc.value.code == "operation_denied"
+    assert len(transport.calls) == calls
+
+    # A logical alias resolves without unioning the other alias's metadata.
+    for alias, expected_envs in (
+        ("q-v100", {"development", "benchmark"}),
+        ("q-v100-b", {"development"}),
+    ):
+        resolved = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "discover_partitions",
+            partition=alias,
+            now=clock.now(),
+        )
+        assert set(rows_by_partition(resolved.rows)) == {"gpu-v100-int"}
+        single = rows_by_partition(resolved.rows)["gpu-v100-int"]
+        assert single["queues"] == [alias]
+        assert set(single["queue_metadata"]) == {alias}
+        assert set(single["queue_metadata"][alias]["environments"]) == (
+            expected_envs
+        )
+        assert set(resolved.selection["queues"]) == {alias}
+        other = "q-v100-b" if alias == "q-v100" else "q-v100"
+        assert other not in single["queue_metadata"]
+        assert other not in resolved.selection["queues"]
+        dumped = json.dumps(resolved.to_dict(), sort_keys=True)
+        assert f'"{other}"' not in dumped
+
+    # Physical partition input is never accepted as a queue alias.
+    with pytest.raises(PolicyError) as physical_as_queue:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            queue="gpu-v100-int",
+            now=clock.now(),
+        )
+    assert physical_as_queue.value.code == "not_found"
+    # An ungranted duplicate alias remains hidden from restricted.
+    with pytest.raises(PolicyError) as hidden_alias:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "partitions",
+            queue="q-v100-b",
+            now=clock.now(),
+        )
+    assert hidden_alias.value.code == "not_found"
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS for call in transport.calls
+    )
+
+
+async def test_qe04_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosure(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec_dev = make_job_record(
+        "alpaka",
+        request_id="dev",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="500",
+    )
+    rec_bench = make_job_record(
+        "alpaka",
+        request_id="bench",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="benchmark",
+        sid="501",
+    )
+    # Owned by restricted, but benchmark is not granted on q-v100: current
+    # queue+environment authorization hides it identically to an absent job.
+    rec_forbidden = make_job_record(
+        "restricted",
+        request_id="forbidden",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="benchmark",
+        sid="502",
+    )
+    store = MemoryStore([rec_dev, rec_bench, rec_forbidden])
+    rows = [
+        job_row("500"),
+        job_row("501"),
+        job_row("502"),
+    ]
+
+    def handler(target, request):
+        if request.kind == "jobs":
+            return result(rows)
+        if request.kind == "accounting":
+            sid = request.filters.scheduler_id
+            return result([accounting_row(sid)])
+        return result([job_row(request.filters.scheduler_id or "500")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path, snapshot=snap, transport=transport, store=store
+    )
+    clock = FakeClock()
+
+    jobs_alpaka = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "jobs", now=clock.now()
+    )
+    assert [row["managed_job_id"] for row in jobs_alpaka.rows] == [
+        rec_dev.job_id,
+        rec_bench.job_id,
+    ]
+    assert [row["environment"] for row in jobs_alpaka.rows] == [
+        "development",
+        "benchmark",
+    ]
+    jobs_dev = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "jobs",
+        environment="development",
+        now=clock.now(),
+    )
+    assert [row["managed_job_id"] for row in jobs_dev.rows] == [
+        rec_dev.job_id
+    ]
+    jobs_bench = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "jobs",
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert [row["managed_job_id"] for row in jobs_bench.rows] == [
+        rec_bench.job_id
+    ]
+
+    jobs_restricted = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "jobs", now=clock.now()
+    )
+    assert jobs_restricted.rows == ()
+    jobs_restricted_dev = await env.service.inspect(
+        env.snapshot,
+        "restricted",
+        "rosi",
+        "jobs",
+        environment="development",
+        now=clock.now(),
+    )
+    assert jobs_restricted_dev.rows == ()
+
+    # Accounting/diagnose for a hidden environment record are identical to an
+    # absent job id and never reach the transport.
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as hidden_job:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "accounting",
+            job_id=rec_forbidden.job_id,
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as absent_job:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "accounting",
+            job_id="job-" + "0" * 32,
+            now=clock.now(),
+        )
+    assert hidden_job.value.code == absent_job.value.code == "not_found"
+    assert hidden_job.value.safe_message == absent_job.value.safe_message
+    with pytest.raises(PolicyError) as hidden_diag:
+        await env.service.inspect(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "diagnose",
+            job_id=rec_forbidden.job_id,
+            now=clock.now(),
+        )
+    assert hidden_diag.value.code == "not_found"
+    assert len(transport.calls) == calls
+    with pytest.raises(PolicyError) as public_hidden:
+        await env.service.diagnose(env.snapshot, rec_forbidden, now=clock.now())
+    assert public_hidden.value.code == "not_found"
+
+    # Explicit environment filter must match the record environment.
+    with pytest.raises(PolicyError) as env_mismatch:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id=rec_bench.job_id,
+            environment="development",
+            now=clock.now(),
+        )
+    with pytest.raises(PolicyError) as missing_job:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id="job-" + "1" * 32,
+            environment="development",
+            now=clock.now(),
+        )
+    assert env_mismatch.value.code == missing_job.value.code == "not_found"
+    acct = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec_bench.job_id,
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert acct.unavailable is False
+    assert acct.rows[0]["environment"] == "benchmark"
+    assert acct.rows[0]["queue"] == "q-v100"
+    assert acct.selection["environment"] == "benchmark"
+    assert set(acct.selection["queues"]["q-v100"]["environments"]) == {
+        "benchmark"
+    }
+    diag = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "diagnose",
+        job_id=rec_bench.job_id,
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert diag.unavailable is False
+    assert diag.rows[0]["environment"] == "benchmark"
+    assert diag.rows[0]["queue"] == "q-v100"
+    public_diag = await env.service.diagnose(
+        env.snapshot, rec_bench, now=clock.now()
+    )
+    assert public_diag["environment"] == "benchmark"
+    assert public_diag["queue"] == "q-v100"
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS for call in transport.calls
+    )
+
+
+# ---------------------------------------------------------------------------
+# QE09: discoverable non-submittable partition (inventory side)
+# ---------------------------------------------------------------------------
+
+
+async def test_qe09_discoverable_non_submittable_inventory_no_default_env_or_grants(
+    tmp_path,
+):
+    snap = snapshot_for()
+    transport = StubTransport(
+        lambda target, request: result(partition_rows())
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    inventory = await env.service.inventory(
+        env.snapshot, "alpaka", "rosi", now=clock.now()
+    )
+    assert isinstance(inventory, InventorySnapshot)
+    assert set(rows_by_partition(inventory.partitions)) == {
+        "gpu-v100-int",
+        "gpu-h100",
+        "cpu-new",
+        "gpu-next",
+    }
+    cpu_new = rows_by_partition(inventory.partitions)["cpu-new"]
+    assert cpu_new["queues"] == ["cpu-new"]
+    meta = cpu_new["queue_metadata"]["cpu-new"]
+    assert meta["stub"] is True
+    assert meta["discovery_only"] is True
+    assert meta["runnable"] is False
+    assert meta["can_submit"] is False
+    assert meta["can_test"] is False
+    assert meta["can_associate"] is False
+    assert meta["shared_use"] is False
+    assert meta["default_environment"] is None
+    assert meta["environments"] == {}
+    assert "stub_not_runnable" in meta["reasons"]
+    assert inventory.selection["queues"]["cpu-new"] == meta
+
+    # A filtered inventory for the alias resolves to the same stub partition.
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        partition="cpu-new",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(page.rows)) == {"cpu-new"}
+    assert page.rows[0]["queue_metadata"]["cpu-new"] == meta
+    assert page.selection["queues"]["cpu-new"] == meta
+
+    # No default environment, allocation, test or shared reservation is
+    # reachable through the stub (policy probe fails closed).
+    for kwargs in (
+        {"queue": "cpu-new", "mode": "preview"},
+        {"queue": "cpu-new", "mode": "submit"},
+        {"queue": "cpu-new", "environment": "development"},
+        {"queue": "cpu-new", "mode": "test"},
+        {"queue": "cpu-new", "mode": "shared_create", "kind": "shared"},
+    ):
+        with pytest.raises(PolicyError):
+            _plan(snap, "alpaka", **kwargs)
+
+    # The stub is never the configured default queue.
+    default_plan = _plan(snap, "alpaka")
+    assert default_plan.queue == "q-v100"
+    assert default_plan.partition == "gpu-v100-int"
+    assert default_plan.environment == "development"
+
+    # Inspection never executes test/submit operations and unknown operations
+    # fail closed before any remote call.
+    calls = len(transport.calls)
+    for bad_operation in ("test", "submit", "shared_create", "allocate"):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                bad_operation,
+                now=clock.now(),
+            )
+        assert exc.value.code == "invalid_request"
+    assert len(transport.calls) == calls
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS for call in transport.calls
+    )
+    _assert_no_protected_fields(inventory.to_dict())
+    _assert_no_protected_fields(page.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# QE14: filtered inventory parity
+# ---------------------------------------------------------------------------
+
+
+async def test_qe14_inventory_parity_equal_filtered_inventory_across_entry_shapes(
+    tmp_path,
+):
+    snap = snapshot_for()
+    transport_a = StubTransport(
+        lambda target, request: result(partition_rows())
+    )
+    transport_b = StubTransport(
+        lambda target, request: result(partition_rows())
+    )
+    env_a = make_service(
+        tmp_path / "a", snapshot=snap, transport=transport_a
+    )
+    env_b = make_service(
+        tmp_path / "b", snapshot=snap, transport=transport_b
+    )
+    clock = FakeClock()
+
+    page = await env_a.service.inspect(
+        env_a.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        environment="development",
+        now=clock.now(),
+    )
+    inventory = await env_b.service.inventory(
+        env_b.snapshot,
+        "alpaka",
+        "rosi",
+        environment="development",
+        now=clock.now(),
+    )
+    module_page = await inspect_slurm(
+        env_a.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        environment="development",
+        now=clock.now(),
+        service=env_a.service,
+    )
+    # Same service result through the module helper (CLI/MCP/HTTP all read this
+    # payload) and the same filtered rows/selection from inventory.
+    assert module_page.to_dict() == page.to_dict()
+    assert list(inventory.partitions) == list(page.rows)
+    assert inventory.selection == page.selection
+    assert inventory.observed_at == page.observed_at
+    assert inventory.stale == page.stale
+    assert json.dumps(
+        [dict(row) for row in inventory.partitions], sort_keys=True
+    ) == json.dumps([dict(row) for row in page.rows], sort_keys=True)
+
+    # Filtering by logical alias or unique physical selector yields the same
+    # normalized single-queue inventory.
+    alias_page = await env_a.service.inspect(
+        env_a.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        partition="q-v100",
+        environment="development",
+        now=clock.now(),
+    )
+    physical_page = await env_a.service.inspect(
+        env_a.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        partition="gpu-v100-int",
+        environment="development",
+        now=clock.now(),
+    )
+    alias_inv = await env_b.service.inventory(
+        env_b.snapshot,
+        "alpaka",
+        "rosi",
+        partition="q-v100",
+        environment="development",
+        now=clock.now(),
+    )
+    assert alias_page.to_dict() == physical_page.to_dict()
+    assert list(alias_inv.partitions) == list(alias_page.rows)
+    assert alias_inv.selection == alias_page.selection
+    single = rows_by_partition(alias_page.rows)["gpu-v100-int"]
+    assert single["queues"] == ["q-v100"]
+    assert set(single["queue_metadata"]) == {"q-v100"}
+    assert set(single["queue_metadata"]["q-v100"]["environments"]) == {
+        "development"
+    }
+
+    # Inventory metadata mirrors P1F capability defaults/flags for the same
+    # normalized fixture (no divergent per-entry calculations).
+    caps = snap.capabilities("alpaka", "rosi")
+    for alias, queue_meta in single["queue_metadata"].items():
+        cap_queue = caps.queue_profiles[alias]
+        for key in (
+            "partition",
+            "stub",
+            "runnable",
+            "discovery_only",
+            "can_submit",
+            "can_test",
+            "can_associate",
+            "default_environment",
+        ):
+            assert queue_meta[key] == cap_queue[key]
+        assert queue_meta["reasons"] == list(cap_queue["reasons"])
+        assert set(queue_meta["environments"]) == {"development"}
+        for env_name, actual in queue_meta["environments"].items():
+            expected = cap_queue["environments"][env_name]
+            for key, value in expected.items():
+                assert actual[key] == value
+            assert actual["deployment_id"] == (
+                f"rosi/queues/{alias}/environments/{env_name}"
+            )
+
+    # Unfiltered metadata carries every permitted environment for the queue.
+    unfiltered = await env_b.service.inventory(
+        env_b.snapshot, "alpaka", "rosi", now=clock.now()
+    )
+    unfiltered_caps = snap.capabilities("alpaka", "rosi").queue_profiles
+    for row in unfiltered.partitions:
+        for alias, queue_meta in row["queue_metadata"].items():
+            assert set(queue_meta["environments"]) == set(
+                unfiltered_caps[alias]["environments"]
+            )
+            for env_name, actual in queue_meta["environments"].items():
+                expected = unfiltered_caps[alias]["environments"][env_name]
+                for key, value in expected.items():
+                    assert actual[key] == value
+    assert "hidden-part" not in json.dumps(
+        unfiltered.to_dict(), sort_keys=True
+    )
+
+    # Deterministic JSON payloads and no protected paths/pins/credentials.
+    first_dump = json.dumps(page.to_dict(), sort_keys=True)
+    second_dump = json.dumps(module_page.to_dict(), sort_keys=True)
+    assert first_dump == second_dump
+    _assert_no_protected_fields(page.to_dict())
+    _assert_no_protected_fields(inventory.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# QE19: empty stubs with and without matching client entries
+# ---------------------------------------------------------------------------
+
+
+async def test_qe19_empty_stub_with_without_client_entry_no_allocation_test_implicit_env(
+    tmp_path,
+):
+    snap = snapshot_for()
+    transport = StubTransport(
+        lambda target, request: result(partition_rows())
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    # cpuonly has an empty client entry for the empty target stub cpu-new.
+    inventory = await env.service.inventory(
+        env.snapshot, "cpuonly", "rosi", now=clock.now()
+    )
+    assert set(rows_by_partition(inventory.partitions)) == {"cpu-new"}
+    assert inventory.partitions[0]["queues"] == ["cpu-new"]
+    meta = inventory.selection["queues"]["cpu-new"]
+    assert meta["stub"] is True
+    assert meta["discovery_only"] is True
+    assert meta["runnable"] is False
+    assert meta["can_submit"] is False
+    assert meta["can_test"] is False
+    assert meta["can_associate"] is False
+    assert meta["shared_use"] is False
+    assert meta["default_environment"] is None
+    assert meta["environments"] == {}
+    assert meta["reasons"] == ["stub_not_runnable"]
+    dump = json.dumps(inventory.to_dict(), sort_keys=True)
+    for hidden in (
+        "q-v100",
+        "q-h100",
+        "gpu-v100-int",
+        "gpu-h100",
+        "gpu-next",
+        "next",
+        "benchmark",
+    ):
+        assert hidden not in dump
+    _assert_no_protected_fields(inventory.to_dict())
+
+    # The same empty stub is visible by its logical alias, but guessed aliases,
+    # physical partition mismatch, environment defaults and hidden queues fail
+    # closed without touching the transport.
+    visible = await env.service.inspect(
+        env.snapshot,
+        "cpuonly",
+        "rosi",
+        "partitions",
+        queue="cpu-new",
+        now=clock.now(),
+    )
+    assert set(rows_by_partition(visible.rows)) == {"cpu-new"}
+    assert visible.rows[0]["queue_metadata"]["cpu-new"] == meta
+    calls = len(transport.calls)
+    for kwargs in (
+        {"queue": "next"},
+        {"queue": "q-v100"},
+        {"queue": "cpu-new.stub"},
+        {"queue": "gpu-next"},
+    ):
+        with pytest.raises(PolicyError) as hidden:
+            await env.service.inspect(
+                env.snapshot,
+                "cpuonly",
+                "rosi",
+                "partitions",
+                now=clock.now(),
+                **kwargs,
+            )
+        assert hidden.value.code == "not_found"
+        assert hidden.value.safe_message == "the requested object is not available"
+    with pytest.raises(PolicyError) as env_denied:
+        await env.service.inspect(
+            env.snapshot,
+            "cpuonly",
+            "rosi",
+            "partitions",
+            environment="development",
+            now=clock.now(),
+        )
+    assert env_denied.value.code == "not_found"
+    for bad_partition in ("gpu-next", "gpu-v100-int", "no-such-partition"):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                env.snapshot,
+                "cpuonly",
+                "rosi",
+                "discover_partitions",
+                partition=bad_partition,
+                now=clock.now(),
+            )
+        assert exc.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+    # Without the matching client entry the target stub is hidden (restricted
+    # has q-v100 but no cpu-new grant); an ungranted tail queue is also hidden.
+    restricted = await env.service.inspect(
+        env.snapshot, "restricted", "rosi", "partitions", now=clock.now()
+    )
+    assert set(rows_by_partition(restricted.rows)) == {"gpu-v100-int"}
+    assert set(restricted.selection["queues"]) == {"q-v100"}
+    calls = len(transport.calls)
+    for principal, queue in (
+        ("restricted", "cpu-new"),
+        ("cpuonly", "next"),
+        ("cpuonly", "q-h100"),
+    ):
+        with pytest.raises(PolicyError) as hidden:
+            await env.service.inspect(
+                env.snapshot,
+                principal,
+                "rosi",
+                "partitions",
+                queue=queue,
+                now=clock.now(),
+            )
+        with pytest.raises(PolicyError) as absent:
+            await env.service.inspect(
+                env.snapshot,
+                principal,
+                "rosi",
+                "partitions",
+                queue="no-such-queue",
+                now=clock.now(),
+            )
+        assert hidden.value.code == absent.value.code == "not_found"
+        assert hidden.value.safe_message == absent.value.safe_message
+    assert len(transport.calls) == calls
+
+    # The client entry alone does not grant allocation/test/default/shared.
+    for kwargs in (
+        {"queue": "cpu-new", "mode": "preview"},
+        {"queue": "cpu-new", "mode": "submit"},
+        {"queue": "cpu-new", "mode": "test"},
+        {"queue": "cpu-new", "mode": "shared_create", "kind": "shared"},
+    ):
+        with pytest.raises(PolicyError):
+            _plan(snap, "cpuonly", **kwargs)
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS for call in transport.calls
+    )
+
+
+# ---------------------------------------------------------------------------
+# QE20: stub test grant, hidden associations, activation after config
+# ---------------------------------------------------------------------------
+
+
+async def test_qe20_stub_test_grant_missing_pair_hidden_association_activation_no_submission(
+    tmp_path,
+):
+    snap = snapshot_for()
+    transport = StubTransport(
+        lambda target, request: (
+            result(partition_rows())
+            if request.kind in ("partitions", "discover_partitions")
+            else result(association_rows())
+        )
+    )
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+
+    # Stub test/association grant exposes only grants, never submission.
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="next",
+        now=clock.now(),
+    )
+    meta = page.selection["queues"]["next"]
+    assert meta["stub"] is True
+    assert meta["runnable"] is False
+    assert meta["discovery_only"] is True
+    assert meta["can_submit"] is False
+    assert meta["can_test"] is True
+    assert meta["can_associate"] is True
+    assert meta["default_environment"] is None
+    assert meta["environments"] == {}
+    assert meta["reasons"] == ["stub_not_runnable"]
+    caps_next = snap.capabilities("alpaka", "rosi").queue_profiles["next"]
+    assert meta["can_test"] is True
+    assert meta["can_test"] == caps_next["can_test"]
+    assert meta["can_submit"] is False
+    assert meta["can_submit"] == caps_next["can_submit"]
+
+    # Alignment with the P1F synthetic stub test probe: test-only render with
+    # policy bounds only, no environment/deployment/allocation.
+    probe = _plan(snap, "alpaka", queue="next", mode="test")
+    assert probe.rendered.mode == "test_only"
+    assert "--test-only" in probe.rendered.sbatch_argv
+    assert "--parsable" not in probe.rendered.sbatch_argv
+    assert probe.queue == "next"
+    assert probe.partition == "gpu-next"
+    assert probe.environment is None
+    assert probe.deployment_id is None
+    assert probe.association.account == "project123"
+    assert probe.association.qos == "normal"
+    assert (
+        probe.node_shape.cpus,
+        probe.node_shape.gpus,
+        probe.node_shape.memory_mib,
+    ) == (16, 1, 64000)
+    assert probe.resources.cpus == 16
+    assert probe.resources.gpus == 1
+    assert probe.resources.memory_mib == 64000
+    assert probe.walltime_minutes == 10
+    for mode in ("preview", "submit"):
+        with pytest.raises(PolicyError):
+            _plan(snap, "alpaka", queue="next", mode=mode)
+
+    # Own associations is scoped to association-granted queues and filters
+    # hidden/ungranted physical partitions before caching/pagination.
+    assoc = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "own_associations",
+        now=clock.now(),
+    )
+    assert assoc.unavailable is False
+    assert {row["partition"] for row in assoc.rows} == {"gpu-next"}
+    assert set(assoc.selection["queues"]) == {"next"}
+    assert assoc.selection["queues"]["next"]["can_associate"] is True
+    assert "hidden-part" not in json.dumps(assoc.to_dict(), sort_keys=True)
+    by_alias = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "own_associations",
+        partition="next",
+        now=clock.now(),
+    )
+    assert {row["partition"] for row in by_alias.rows} == {"gpu-next"}
+    assert transport.calls[-1].request.filters.partition == "gpu-next"
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as stub_env:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "own_associations",
+            environment="development",
+            now=clock.now(),
+        )
+    assert stub_env.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+    # Hidden association: association flag absent on the client entry.
+    raw_no_flag = base_v2_raw()
+    raw_no_flag["clients"]["assoc_off"] = {
+        "token": "tok-assoc-off",
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {"next": {"test": True}},
+            }
+        },
+    }
+    snap_no_flag = snapshot_for(raw_no_flag)
+    env_no_flag = make_service(
+        tmp_path / "noflag",
+        snapshot=snap_no_flag,
+        transport=StubTransport(lambda t, r: result(association_rows())),
+    )
+    meta_no_flag = (
+        await env_no_flag.service.inspect(
+            env_no_flag.snapshot,
+            "assoc_off",
+            "rosi",
+            "partitions",
+            queue="next",
+            now=clock.now(),
+        )
+    ).selection["queues"]["next"]
+    assert meta_no_flag["can_test"] is True
+    assert meta_no_flag["can_associate"] is False
+    with pytest.raises(PolicyError) as denied_flag:
+        await env_no_flag.service.inspect(
+            env_no_flag.snapshot,
+            "assoc_off",
+            "rosi",
+            "own_associations",
+            now=clock.now(),
+        )
+    assert denied_flag.value.code == "operation_denied"
+    assert env_no_flag.transport.calls[-1].request.kind == "partitions"
+    assert len(env_no_flag.transport.calls) == 1
+
+    # Hidden association: client flag set but target field absent (manual
+    # snapshot) must also fail closed for inspection and metadata.
+    policy = snap.targets["rosi"]
+    snap_no_field = _replace_policy_fields(
+        snap,
+        inspect=dataclasses.replace(
+            policy.inspect, fields=frozenset({"partition-limits"})
+        ),
+    )
+    env_no_field = make_service(
+        tmp_path / "nofield",
+        snapshot=snap_no_field,
+        transport=StubTransport(lambda t, r: result(association_rows())),
+    )
+    meta_no_field = (
+        await env_no_field.service.inspect(
+            env_no_field.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            queue="next",
+            now=clock.now(),
+        )
+    ).selection["queues"]["next"]
+    assert meta_no_field["can_associate"] is False
+    assert meta_no_field["can_test"] is True
+    with pytest.raises(PolicyError) as denied_field:
+        await env_no_field.service.inspect(
+            env_no_field.snapshot,
+            "alpaka",
+            "rosi",
+            "own_associations",
+            now=clock.now(),
+        )
+    assert denied_field.value.code == "operation_denied"
+    assert len(env_no_field.transport.calls) == 1
+
+    # No inspect fields at all disables discovery/association operations.
+    snap_no_fields = _replace_policy_fields(
+        snap,
+        inspect=dataclasses.replace(
+            policy.inspect, fields=frozenset()
+        ),
+    )
+    env_no_fields = make_service(
+        tmp_path / "nofields",
+        snapshot=snap_no_fields,
+        transport=StubTransport(lambda t, r: result(partition_rows())),
+    )
+    for operation in ("discover_partitions", "own_associations"):
+        with pytest.raises(PolicyError) as denied:
+            await env_no_fields.service.inspect(
+                env_no_fields.snapshot,
+                "alpaka",
+                "rosi",
+                operation,
+                now=clock.now(),
+            )
+        assert denied.value.code == "operation_denied"
+    assert env_no_fields.transport.calls == []
+
+    # Missing approved test pair fails closed in the P1F synthetic probe; the
+    # inspection service never performs a test/submit/allocation.
+    stub = policy.queues["next"]
+    assert stub.test is not None
+    bad_stub = dataclasses.replace(
+        stub, test=dataclasses.replace(stub.test, pairs=())
+    )
+    snap_bad_pair = _replace_stub(snap, "next", bad_stub)
+    with pytest.raises(PolicyDenied):
+        _plan(snap_bad_pair, "alpaka", queue="next", mode="test")
+    env_bad_pair = make_service(
+        tmp_path / "badpair",
+        snapshot=snap_bad_pair,
+        transport=StubTransport(lambda t, r: result(partition_rows())),
+    )
+    await env_bad_pair.service.inspect(
+        env_bad_pair.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="next",
+        now=clock.now(),
+    )
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS
+        for call in env_bad_pair.transport.calls
+    )
+
+    # Activation after queue configuration: promote the stub to a full queue.
+    # The existing test/association-only grant stays visible but gains no
+    # environment, test or submission right.
+    raw_promoted = base_v2_raw()
+    raw_promoted["targets"]["rosi"]["queues"]["next"] = {
+        "partition": "gpu-next",
+        "account": "project123",
+        "qos": "normal",
+        "default-environment": "development",
+        "default-time": "00:10:00",
+        "max-time": "00:10:00",
+        "max-nodes": 1,
+        "max-gpus-per-node": 1,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "node": {"cpus": 16, "gpus": 1, "memory": "64000M"},
+        "test": {
+            "pairs": [{"account": "project123", "qos": "normal"}],
+            "max-nodes": 1,
+            "max-gpus-per-node": 1,
+            "max-cpus-per-node": 16,
+            "max-mem-per-node": "64000M",
+            "max-time": "00:10:00",
+        },
+        "environments": {
+            "development": {
+                "architecture": "x86_64",
+                "root_mode": "fakeroot",
+                "host_key_sha256": PIN_A,
+                "gpus-per-node": 1,
+                "walltime": "00:10:00",
+            }
+        },
+    }
+    snap_promoted = snapshot_for(raw_promoted)
+    assert snap_promoted.revision != snap.revision
+    env_promoted = make_service(
+        tmp_path / "promoted",
+        snapshot=snap_promoted,
+        transport=StubTransport(lambda t, r: result(partition_rows())),
+    )
+    promoted_meta = (
+        await env_promoted.service.inspect(
+            env_promoted.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            queue="next",
+            now=clock.now(),
+        )
+    ).selection["queues"]["next"]
+    assert promoted_meta["stub"] is False
+    assert promoted_meta["runnable"] is False
+    assert promoted_meta["discovery_only"] is True
+    assert promoted_meta["can_submit"] is False
+    assert promoted_meta["can_test"] is False
+    assert promoted_meta["can_associate"] is True
+    assert promoted_meta["default_environment"] is None
+    assert promoted_meta["environments"] == {}
+    assert "no_environments_granted" in promoted_meta["reasons"]
+    assert "default_environment_not_granted" in promoted_meta["reasons"]
+    caps_promoted = snap_promoted.capabilities(
+        "alpaka", "rosi"
+    ).queue_profiles["next"]
+    assert promoted_meta["can_submit"] is False
+    assert promoted_meta["can_submit"] == caps_promoted["can_submit"]
+    assert promoted_meta["can_test"] is False
+    assert promoted_meta["can_test"] == caps_promoted["can_test"]
+    for kwargs in (
+        {"queue": "next", "mode": "preview"},
+        {"queue": "next", "mode": "submit"},
+        {"queue": "next", "mode": "test"},
+        {"queue": "next", "environment": "development", "mode": "preview"},
+    ):
+        with pytest.raises(PolicyError):
+            _plan(snap_promoted, "alpaka", **kwargs)
+    assert all(
+        call.request.kind in INSPECT_OPERATIONS
+        for call in env_promoted.transport.calls
+    )

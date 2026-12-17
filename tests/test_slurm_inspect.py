@@ -2062,3 +2062,133 @@ async def test_i04_missing_capability_registry_and_field_grant_fail_closed(
     )
     assert ok.unavailable is False
     assert os.environ.get("COMPUTEMCP_STATE_DIR") is None
+
+
+# ---------------------------------------------------------------------------
+# Legacy v1 regression: additive v2 selection/metadata never changes v1 shape
+# ---------------------------------------------------------------------------
+
+
+async def test_legacy_v1_inspection_payload_unchanged_and_environment_filter_rejected(
+    tmp_path,
+):
+    records = [
+        node_record("gpu-debug", "n1"),
+        node_record("gpu", "n2"),
+        node_record("gpu-long", "n3"),
+    ]
+    associations = [
+        assoc_row("proj-a", partition="gpu-long", user="alice"),
+    ]
+
+    def handler(target, request):
+        if request.kind in ("partitions", "discover_partitions"):
+            return result(records)
+        if request.kind == "jobs":
+            return result([job_row("500", partition="gpu")])
+        if request.kind == "accounting":
+            return result([accounting_row("500", partition="gpu")])
+        if request.kind == "diagnose":
+            return result([job_row("500", partition="gpu")])
+        return result(associations)
+
+    env = make_service(
+        tmp_path,
+        transport=StubTransport(handler),
+    )
+    clock = FakeClock()
+    rec = save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="legacy",
+    )
+
+    partitions = await env.service.inspect(
+        env.snapshot, "A", "rosi", "partitions", queue="short",
+        now=clock.now(),
+    )
+    assert partitions.selection is None
+    assert "selection" not in partitions.to_dict()
+    short_row = _rows_by_partition(partitions)["gpu-debug"]
+    assert short_row["queues"] == ["short"]
+    assert "queue_metadata" not in short_row
+
+    discover = await env.service.inspect(
+        env.snapshot, "A", "rosi", "discover_partitions",
+        partition="gpu-long", now=clock.now(),
+    )
+    assert discover.selection is None
+    assert discover.rows[0]["queues"] == []
+    assert "queue_metadata" not in discover.rows[0]
+
+    inventory = await env.service.inventory(
+        env.snapshot, "A", "rosi", partition="gpu-long", now=clock.now()
+    )
+    assert inventory.selection is None
+    assert "selection" not in inventory.to_dict()
+    assert all("queue_metadata" not in row for row in inventory.partitions)
+
+    jobs = await env.service.inspect(
+        env.snapshot, "A", "rosi", "jobs", now=clock.now()
+    )
+    assert [row["managed_job_id"] for row in jobs.rows] == [rec.job_id]
+    assert "environment" not in jobs.rows[0]
+    accounting = await env.service.inspect(
+        env.snapshot, "A", "rosi", "accounting",
+        job_id=rec.job_id, now=clock.now(),
+    )
+    assert "environment" not in accounting.rows[0]
+    assert "queue" not in accounting.rows[0]
+    diagnose = await env.service.inspect(
+        env.snapshot, "A", "rosi", "diagnose",
+        job_id=rec.job_id, now=clock.now(),
+    )
+    assert "environment" not in diagnose.rows[0]
+    assert "queue" not in diagnose.rows[0]
+    own = await env.service.inspect(
+        env.snapshot, "A", "rosi", "own_associations",
+        partition="gpu-long", now=clock.now(),
+    )
+    assert own.selection is None
+
+    calls = len(env.transport.calls)
+    for operation, kwargs in (
+        ("partitions", {}),
+        ("jobs", {}),
+        ("accounting", {"job_id": rec.job_id}),
+        ("diagnose", {"job_id": rec.job_id}),
+        ("discover_partitions", {"partition": "gpu-long"}),
+        ("own_associations", {"partition": "gpu-long"}),
+    ):
+        with pytest.raises(PolicyError) as exc:
+            await env.service.inspect(
+                env.snapshot,
+                "A",
+                "rosi",
+                operation,
+                environment="development",
+                now=clock.now(),
+                **kwargs,
+            )
+        assert exc.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as inv_exc:
+        await env.service.inventory(
+            env.snapshot, "A", "rosi", environment="development",
+            now=clock.now(),
+        )
+    assert inv_exc.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as module_exc:
+        await inspect_slurm(
+            env.snapshot,
+            "A",
+            "rosi",
+            "partitions",
+            environment="development",
+            now=clock.now(),
+            service=env.service,
+        )
+    assert module_exc.value.code == "invalid_request"
+    assert len(env.transport.calls) == calls
