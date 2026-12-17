@@ -1,0 +1,3162 @@
+# SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+#
+# SPDX-License-Identifier: ISC
+"""Scoped Slurm inspection, inventory and diagnostics.
+
+This module is the policy-side service behind ``POST /v1/targets/{target}/slurm``
+and ``POST /v1/jobs/{job_id}/diagnose``.  It performs authorization, rate
+limiting, caching, pagination, response projection and fail-closed handling.
+It never imports the gateway and it never talks to SSH or a scheduler directly:
+a transport object is injected (or lazily wired through the default factory) and
+must expose ``inspect(target, InspectRequest) -> RemoteResult`` with the frozen
+field names from the interface contract.
+
+Design boundaries:
+
+* The public transport dataclasses (``InspectRequest``, ``InspectFilters``,
+  ``RemoteResult``, ``CapabilitySet``) live in :mod:`compute_mcp.bundle`.  This
+  module only builds requests through
+  :meth:`SlurmInspectionService.build_request` and reads responses through
+  attribute/mapping access; the default wiring imports the bundle types lazily
+  so tests can inject a self-contained stub.
+* Every operation is authorized independently from the authenticated principal
+  (never a request parameter) and the frozen policy snapshot.  Hidden and absent
+  objects raise the identical ``not_found`` error.
+* Cache keys include principal, target, operation, resolved filter and policy
+  revision.  Cached data is never shared across principals and is invalidated
+  when the policy revision changes.  Cursors are opaque HMAC-signed tokens bound
+  to the same key.
+* Every remote failure (malformed, truncated, control characters, oversized,
+  timeout, unavailable, unsupported capability/helper) fails closed: no partial
+  rows and no cache write.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import calendar
+import hashlib
+import hmac
+import inspect as inspectlib
+import json
+import math
+import os
+import re
+import secrets
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from .config import ALL_VISIBLE_DISCOVERY, TargetConfig
+from .jobs import (
+    OPERATOR_PRINCIPAL,
+    RATE_BUCKET_BY_OPERATION,
+    REMOTE_COSTS,
+    JobRecord,
+    JobStore,
+    normalize_scheduler_state,
+    validate_job_id,
+)
+from .slurm_policy import (
+    ClientSlurmPolicy,
+    PolicyDenied,
+    PolicyError,
+    PolicyRevision,
+    PolicySnapshot,
+    TargetSlurmPolicy,
+)
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, bundle types owned by S3b
+    from .bundle import RemoteResult
+
+__all__ = [
+    "INSPECT_OPERATIONS",
+    "InspectionPage",
+    "InventorySnapshot",
+    "SlurmInspectionService",
+    "diagnose_job",
+    "inspect_slurm",
+]
+
+#: Frozen operation enum for the inspection service.
+INSPECT_OPERATIONS: tuple[str, ...] = (
+    "partitions",
+    "jobs",
+    "accounting",
+    "diagnose",
+    "discover_partitions",
+    "own_associations",
+)
+
+_INSPECT_POLICY_OPERATIONS = frozenset(
+    {"partitions", "jobs", "accounting", "diagnose"}
+)
+#: Operations that may serve an expired cache entry (stale=True) up to the
+#: maximum stale display age when the refresh fails.  Accounting, diagnose and
+#: association data never display stale rows.
+_STALE_ALLOWED_OPERATIONS = frozenset(
+    {"partitions", "discover_partitions", "jobs"}
+)
+
+# Frozen defaults (see contract section 7 / signoff.yaml).
+_DEFAULT_TIMEOUT_SECONDS = 10
+_MAX_TIMEOUT_SECONDS = 120
+_DEFAULT_MAX_OUTPUT_BYTES = 262144
+_MAX_OUTPUT_BYTES_LIMIT = 1048576
+_DEFAULT_CACHE_SECONDS = 30
+_DEFAULT_MAX_STALE_DISPLAY_SECONDS = 300
+_DEFAULT_PAGE_SIZE = 100
+_MAX_PAGE_SIZE = 500
+_DEFAULT_CURSOR_TTL_SECONDS = 600
+_DEFAULT_CURSOR_MAX_OFFSET = 10000
+_DEFAULT_ROUTE_CONCURRENCY = 4
+_DEFAULT_PRINCIPAL_CONCURRENCY = 2
+_DEFAULT_KILL_GRACE_SECONDS = 2.0
+_MAX_RECORDS = 50000
+_MAX_CACHE_ENTRIES = 256
+_MAX_CURSOR_BYTES = 2048
+_TIME_TOLERANCE_SECONDS = 300.0
+
+# Identifier shapes mirror the fixed helper protocol.
+_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_QUEUE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_ELAPSED_RE = re.compile(r"^[0-9:-]{1,32}$")
+_EXIT_CODE_RE = re.compile(r"^[0-9]{1,4}:[0-9]{1,4}$")
+_QOS_RE = re.compile(r"^[A-Za-z0-9_.+-]+(?:,[A-Za-z0-9_.+-]+)*$")
+_OBSERVED_AT_RE = re.compile(r"^[A-Za-z0-9:.+_-]{4,64}$")
+
+_ALLOCATED_STATES = frozenset(
+    {"allocated", "completing", "reserved", "busy"}
+)
+_TERMINAL_SCHEDULER_STATES = frozenset(
+    {
+        "COMPLETED",
+        "CANCELLED",
+        "CANCELED",
+        "FAILED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+    }
+)
+
+_PARTITION_KEYS = frozenset(
+    {
+        "partition",
+        "node",
+        "state",
+        "state_flags",
+        "unavailable",
+        "cpus",
+        "memory_mib",
+        "gres",
+        "gpus",
+        "gpu_count",
+        "features",
+        "partition_state",
+        "partition_unavailable",
+        "partition_time_limit_minutes",
+        "partition_time_limit_unlimited",
+        "partition_node_count",
+    }
+)
+_JOB_KEYS = frozenset(
+    {
+        "source",
+        "scheduler_id",
+        "state",
+        "partition",
+        "job_name",
+        "user",
+        "cpus",
+        "nodes",
+        "time",
+        "nodelist",
+        "reason",
+        "estimated_start",
+    }
+)
+_ACCOUNTING_KEYS = frozenset(
+    {
+        "source",
+        "scheduler_id",
+        "state",
+        "partition",
+        "account",
+        "user",
+        "elapsed",
+        "exit_code",
+        "start",
+        "end",
+    }
+)
+_ASSOCIATION_KEYS = frozenset(
+    {
+        "source",
+        "user",
+        "account",
+        "partition",
+        "qos",
+        "default_qos",
+        "max_nodes",
+        "max_nodes_unlimited",
+    }
+)
+_GPU_ENTRY_KEYS = frozenset({"type", "count"})
+
+
+# ---------------------------------------------------------------------------
+# Public result types
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InspectionPage:
+    """One paginated inspection result."""
+
+    operation: str
+    observed_at: str | None
+    stale: bool
+    policy_revision: PolicyRevision
+    rows: tuple[Mapping[str, object], ...]
+    next_cursor: str | None
+    unavailable: bool
+    zero_capacity: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "operation": self.operation,
+            "observed_at": self.observed_at,
+            "stale": self.stale,
+            "policy_revision": self.policy_revision,
+            "rows": [dict(row) for row in self.rows],
+            "next_cursor": self.next_cursor,
+            "unavailable": self.unavailable,
+            "zero_capacity": self.zero_capacity,
+        }
+
+
+@dataclass(frozen=True)
+class InventorySnapshot:
+    """Deduplicated discovery inventory (partition summaries and shapes)."""
+
+    observed_at: str | None
+    stale: bool
+    partitions: tuple[Mapping[str, object], ...]
+    node_shapes: tuple[Mapping[str, object], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "observed_at": self.observed_at,
+            "stale": self.stale,
+            "partitions": [dict(row) for row in self.partitions],
+            "node_shapes": [dict(row) for row in self.node_shapes],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Internal errors / helpers
+# ---------------------------------------------------------------------------
+
+
+class _ProjectionError(Exception):
+    """Remote records could not be projected safely; fail closed."""
+
+
+class _LocalUnavailable(Exception):
+    """A required local dependency (registry, binding) is unavailable."""
+
+
+def _not_found() -> PolicyError:
+    # Identical error for hidden and absent objects (no hidden inventory).
+    return PolicyError("not_found", "the requested object is not available")
+
+
+def _invalid(message: str) -> PolicyError:
+    return PolicyError("invalid_request", message)
+
+
+def _denied(message: str = "operation denied") -> PolicyDenied:
+    return PolicyDenied(message)
+
+
+def _iso(timestamp: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
+
+
+def _coerce_now(now: object) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise _invalid("now must be a finite epoch timestamp")
+    value = float(now)
+    if not math.isfinite(value):
+        raise _invalid("now must be a finite epoch timestamp")
+    return value
+
+
+def _clean_str(
+    value: object,
+    *,
+    field: str,
+    max_len: int = 256,
+    allow_none: bool = False,
+    allow_empty: bool = False,
+) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise _ProjectionError(f"{field} must be a string")
+    if not isinstance(value, str):
+        raise _ProjectionError(f"{field} must be a string")
+    if len(value) > max_len:
+        raise _ProjectionError(f"{field} is too long")
+    if not allow_empty and not value:
+        raise _ProjectionError(f"{field} is empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise _ProjectionError(f"{field} contains control characters")
+    return value
+
+
+def _clean_int(
+    value: object,
+    *,
+    field: str,
+    minimum: int = 0,
+    maximum: int = 2**63 - 1,
+    allow_none: bool = False,
+) -> int | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise _ProjectionError(f"{field} must be an integer")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _ProjectionError(f"{field} must be an integer")
+    if value < minimum or value > maximum:
+        raise _ProjectionError(f"{field} is out of range")
+    return value
+
+
+def _clean_bool(value: object, *, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise _ProjectionError(f"{field} must be a boolean")
+    return value
+
+
+def _clean_identifier(
+    value: object,
+    *,
+    field: str,
+    required: bool = True,
+) -> str | None:
+    if value is None:
+        if required:
+            raise _ProjectionError(f"{field} is required")
+        return None
+    if not isinstance(value, str):
+        raise _ProjectionError(f"{field} must be a string")
+    if len(value) > 128 or not _IDENT_RE.match(value):
+        raise _ProjectionError(f"{field} is invalid")
+    return value
+
+
+def _validate_filter_identifier(
+    value: object, *, field: str, queue: bool = False
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _invalid(f"{field} must be a string")
+    pattern = _QUEUE_ALIAS_RE if queue else _IDENT_RE
+    if not pattern.match(value):
+        raise _invalid(f"invalid {field}")
+    return value
+
+
+def _validate_observed_at(value: object) -> str:
+    if value is None:
+        raise _ProjectionError("observed_at is required for ok results")
+    if not isinstance(value, str):
+        raise _ProjectionError("observed_at must be a string")
+    if len(value) > 64 or not _OBSERVED_AT_RE.match(value):
+        raise _ProjectionError("observed_at is malformed")
+    return value
+
+
+def _parse_slurm_time(value: object) -> float | None:
+    if value is None or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or text in ("Unknown", "UNKNOWN", "None", "N/A"):
+        return None
+    formats = (
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+    )
+    for fmt in formats:
+        try:
+            parsed = time.strptime(text, fmt)
+            return float(calendar.timegm(parsed))
+        except ValueError:
+            continue
+    return None
+
+
+def _copy_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _copy_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_value(item) for item in value)
+    return value
+
+
+def _copy_rows(
+    rows: Sequence[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        {str(k): _copy_value(v) for k, v in row.items()} for row in rows
+    )
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def _records_within_bounds(
+    records: object,
+    *,
+    max_bytes: int,
+    max_records: int = _MAX_RECORDS,
+) -> tuple[Mapping[str, object], ...]:
+    """Validate a remote record list and bound its size before staging."""
+    if not isinstance(records, (list, tuple)):
+        raise _ProjectionError("records must be a list")
+    if len(records) > max_records:
+        raise _ProjectionError("too many records")
+    total = 0
+    staged: list[Mapping[str, object]] = []
+    for row in records:
+        if not isinstance(row, Mapping):
+            raise _ProjectionError("record must be an object")
+        total += _bounded_size(row, limit=max_bytes - total, depth=0)
+        if total > max_bytes:
+            raise _ProjectionError("records exceed output bound")
+        staged.append(row)
+    return tuple(staged)
+
+
+def _bounded_size(value: object, *, limit: int, depth: int) -> int:
+    if limit < 0:
+        raise _ProjectionError("records exceed output bound")
+    if depth > 16:
+        raise _ProjectionError("nested record too deep")
+    if value is None or isinstance(value, bool):
+        return 4
+    if isinstance(value, int):
+        return len(str(value))
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _ProjectionError("non-finite number")
+        return 24
+    if isinstance(value, str):
+        return len(value.encode("utf-8")) + 2
+    if isinstance(value, (list, tuple)):
+        total = 2
+        for item in value:
+            total += (
+                _bounded_size(item, limit=limit - total, depth=depth + 1) + 1
+            )
+            if total > limit:
+                raise _ProjectionError("records exceed output bound")
+        return total
+    if isinstance(value, Mapping):
+        total = 2
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _ProjectionError("record keys must be strings")
+            total += len(key.encode("utf-8")) + 3
+            total += _bounded_size(item, limit=limit - total, depth=depth + 1)
+            if total > limit:
+                raise _ProjectionError("records exceed output bound")
+        return total
+    raise _ProjectionError("record contains unsupported value")
+
+
+def _require_keys(
+    row: Mapping[str, object], allowed: frozenset[str], field: str
+) -> None:
+    keys = set(row.keys())
+    missing = sorted(allowed - keys)
+    extra = sorted(keys - allowed)
+    if missing:
+        raise _ProjectionError(
+            f"{field} record is missing fields: {', '.join(missing)}"
+        )
+    if extra:
+        raise _ProjectionError(
+            f"{field} record has unknown fields: {', '.join(extra)}"
+        )
+
+
+def _rget(obj: object, name: str, default: object = None) -> object:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+# ---------------------------------------------------------------------------
+# Authorization helpers
+# ---------------------------------------------------------------------------
+
+
+def _client_policy(snapshot: PolicySnapshot, principal: str) -> ClientSlurmPolicy:
+    policy = snapshot.clients.get(principal)
+    if policy is not None:
+        return policy
+    return ClientSlurmPolicy()
+
+
+def _target_policy(snapshot: PolicySnapshot, target: str) -> TargetSlurmPolicy:
+    policy = snapshot.targets.get(target)
+    if policy is not None:
+        return policy
+    return TargetSlurmPolicy()
+
+
+def _visible_queues(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+) -> tuple[str, ...]:
+    granted = client_policy.allowed_queues.get(target, frozenset())
+    return tuple(name for name in target_policy.queues if name in granted)
+
+
+def _discovery_scope(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+) -> tuple[bool, frozenset[str] | None] | None:
+    """Return ``(all_visible, explicit_partitions)`` or None when denied."""
+    discovery = target_policy.discovery
+    if discovery is None:
+        return None
+    grant = client_policy.slurm_discovery.get(target, frozenset())
+    if not grant:
+        return None
+    client_all = ALL_VISIBLE_DISCOVERY in grant
+    target_all = bool(discovery.all_visible)
+    if client_all and target_all:
+        return True, None
+    if client_all:
+        parts = frozenset(discovery.partitions or ())
+        return (False, parts) if parts else None
+    if target_all:
+        explicit = frozenset(
+            entry for entry in grant if entry != ALL_VISIBLE_DISCOVERY
+        )
+        return (False, explicit) if explicit else None
+    parts = frozenset(grant) & frozenset(discovery.partitions or ())
+    return (False, parts) if parts else None
+
+
+def _legacy_partition(target_config: TargetConfig) -> str | None:
+    slurm = target_config.slurm
+    if slurm is None:
+        return None
+    raw = slurm.sbatch.options.get("partition")
+    if isinstance(raw, str) and _IDENT_RE.match(raw):
+        return raw
+    return None
+
+
+def _record_visible(
+    target_policy: TargetSlurmPolicy,
+    client_policy: ClientSlurmPolicy,
+    target: str,
+    record: JobRecord,
+    *,
+    operator: bool,
+) -> bool:
+    """Whether ``record`` remains within the caller's current queue scope."""
+    if operator:
+        return True
+    if not target_policy.queues:
+        return True
+    visible = frozenset(_visible_queues(target_policy, client_policy, target))
+    if not visible:
+        return False
+    if record.queue is not None:
+        return record.queue in visible
+    if record.partition is not None:
+        return any(
+            target_policy.queues[name].partition == record.partition
+            for name in visible
+        )
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Record validation and projection
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _GpuEntry:
+    type: str | None
+    count: int
+
+
+@dataclass(frozen=True)
+class _NodeRow:
+    partition: str
+    node: str
+    state: str
+    state_flags: tuple[str, ...]
+    unavailable: bool
+    cpus: int
+    memory_mib: int | None
+    gpus: tuple[_GpuEntry, ...]
+    gpu_count: int
+    features: tuple[str, ...]
+    partition_state: str
+    partition_unavailable: bool
+    partition_time_limit_minutes: int | None
+    partition_time_limit_unlimited: bool
+    partition_node_count: int
+
+    def hardware_key(self) -> tuple:
+        return (
+            self.cpus,
+            self.memory_mib,
+            tuple(sorted((g.type or "", g.count) for g in self.gpus)),
+        )
+
+    def shape_key(self) -> tuple:
+        return self.hardware_key() + (tuple(sorted(self.features)),)
+
+
+def _validate_partition_records(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[_NodeRow, ...]:
+    normalized: list[_NodeRow] = []
+    seen: dict[tuple[str, str], _NodeRow] = {}
+    for raw in records:
+        _require_keys(raw, _PARTITION_KEYS, "partition")
+        partition = _clean_identifier(raw.get("partition"), field="partition")
+        assert partition is not None
+        node = _clean_str(raw.get("node"), field="node", max_len=256)
+        assert node is not None
+        if not _SAFE_WORD_RE.match(node):
+            raise _ProjectionError("invalid node name")
+        state = _clean_str(raw.get("state"), field="state", max_len=64)
+        assert state is not None
+        flags_raw = raw.get("state_flags")
+        if not isinstance(flags_raw, (list, tuple)):
+            raise _ProjectionError("state_flags must be a list")
+        if len(flags_raw) > 32:
+            raise _ProjectionError("too many state flags")
+        flags: list[str] = []
+        for entry in flags_raw:
+            text = _clean_str(entry, field="state_flag", max_len=64)
+            assert text is not None
+            if not _SAFE_WORD_RE.match(text):
+                raise _ProjectionError("invalid state flag")
+            flags.append(text)
+        unavailable = _clean_bool(raw.get("unavailable"), field="unavailable")
+        cpus = _clean_int(raw.get("cpus"), field="cpus", minimum=1)
+        assert cpus is not None
+        memory_mib = _clean_int(
+            raw.get("memory_mib"),
+            field="memory_mib",
+            minimum=0,
+            allow_none=True,
+        )
+        gpus_raw = raw.get("gpus")
+        if not isinstance(gpus_raw, (list, tuple)):
+            raise _ProjectionError("gpus must be a list")
+        if len(gpus_raw) > 64:
+            raise _ProjectionError("too many gpu entries")
+        gpus: list[_GpuEntry] = []
+        for entry in gpus_raw:
+            if not isinstance(entry, Mapping):
+                raise _ProjectionError("gpu entry must be an object")
+            _require_keys(entry, _GPU_ENTRY_KEYS, "gpu")
+            gtype = entry.get("type")
+            if gtype is not None:
+                if not isinstance(gtype, str) or not _IDENT_RE.match(gtype):
+                    raise _ProjectionError("invalid gpu type")
+            gcount = _clean_int(
+                entry.get("count"), field="gpu count", minimum=1
+            )
+            assert gcount is not None
+            gpus.append(_GpuEntry(type=gtype, count=gcount))
+        gpu_count = _clean_int(
+            raw.get("gpu_count"), field="gpu_count", minimum=0
+        )
+        assert gpu_count is not None
+        if gpu_count != sum(entry.count for entry in gpus):
+            raise _ProjectionError("gpu_count does not match gpus")
+        if raw.get("gres") is not None:
+            _clean_str(
+                raw.get("gres"), field="gres", max_len=256, allow_empty=True
+            )
+        features_raw = raw.get("features")
+        if not isinstance(features_raw, (list, tuple)):
+            raise _ProjectionError("features must be a list")
+        if len(features_raw) > 128:
+            raise _ProjectionError("too many features")
+        features: list[str] = []
+        for entry in features_raw:
+            text = _clean_str(entry, field="feature", max_len=256)
+            assert text is not None
+            if not _SAFE_WORD_RE.match(text):
+                raise _ProjectionError("invalid feature")
+            features.append(text)
+        partition_state = _clean_str(
+            raw.get("partition_state"), field="partition_state", max_len=64
+        )
+        assert partition_state is not None
+        partition_unavailable = _clean_bool(
+            raw.get("partition_unavailable"), field="partition_unavailable"
+        )
+        time_limit = _clean_int(
+            raw.get("partition_time_limit_minutes"),
+            field="partition_time_limit_minutes",
+            minimum=0,
+            allow_none=True,
+        )
+        time_unlimited = _clean_bool(
+            raw.get("partition_time_limit_unlimited"),
+            field="partition_time_limit_unlimited",
+        )
+        if time_unlimited and time_limit is not None:
+            raise _ProjectionError("unlimited time limit carries minutes")
+        if not time_unlimited and time_limit is None:
+            raise _ProjectionError("finite time limit is missing")
+        node_count = _clean_int(
+            raw.get("partition_node_count"),
+            field="partition_node_count",
+            minimum=0,
+        )
+        assert node_count is not None
+        row = _NodeRow(
+            partition=partition,
+            node=node,
+            state=state,
+            state_flags=tuple(flags),
+            unavailable=unavailable,
+            cpus=cpus,
+            memory_mib=memory_mib,
+            gpus=tuple(gpus),
+            gpu_count=gpu_count,
+            features=tuple(features),
+            partition_state=partition_state,
+            partition_unavailable=partition_unavailable,
+            partition_time_limit_minutes=time_limit,
+            partition_time_limit_unlimited=time_unlimited,
+            partition_node_count=node_count,
+        )
+        key = (partition, node)
+        previous = seen.get(key)
+        if previous is not None:
+            if previous != row:
+                raise _ProjectionError("conflicting duplicate node row")
+            continue
+        seen[key] = row
+        normalized.append(row)
+    return tuple(normalized)
+
+
+def _shape_payload(
+    node: _NodeRow,
+    *,
+    count: int,
+    features: Sequence[str] | None = None,
+) -> dict[str, object]:
+    gpus_sorted = sorted(
+        node.gpus,
+        key=lambda entry: (
+            entry.type is not None,
+            entry.type or "",
+            entry.count,
+        ),
+    )
+    return {
+        "cpus": node.cpus,
+        "memory_mib": node.memory_mib,
+        "gpus": [
+            {"type": entry.type, "count": entry.count}
+            for entry in gpus_sorted
+        ],
+        "gpu_count": node.gpu_count,
+        "features": sorted(
+            features if features is not None else node.features
+        ),
+        "count": count,
+    }
+
+
+def _aggregate_partitions(
+    rows: Sequence[_NodeRow],
+    *,
+    allowed_partitions: set[str] | None,
+    queue_map: Mapping[str, Sequence[str]] | None,
+) -> tuple[tuple[dict[str, object], ...], tuple[dict[str, object], ...]]:
+    filtered = [
+        row
+        for row in rows
+        if allowed_partitions is None or row.partition in allowed_partitions
+    ]
+    partitions: dict[str, list[_NodeRow]] = {}
+    for row in filtered:
+        partitions.setdefault(row.partition, []).append(row)
+
+    partition_summaries: list[dict[str, object]] = []
+    global_nodes: dict[str, tuple[tuple, set[str], _NodeRow]] = {}
+
+    for partition in sorted(partitions):
+        nodes = partitions[partition]
+        meta = nodes[0]
+        for node in nodes[1:]:
+            if (
+                node.partition_state != meta.partition_state
+                or node.partition_unavailable != meta.partition_unavailable
+                or node.partition_time_limit_minutes
+                != meta.partition_time_limit_minutes
+                or node.partition_time_limit_unlimited
+                != meta.partition_time_limit_unlimited
+                or node.partition_node_count != meta.partition_node_count
+            ):
+                raise _ProjectionError("conflicting partition metadata")
+        unique_nodes: dict[str, _NodeRow] = {}
+        for node in nodes:
+            existing = unique_nodes.get(node.node)
+            if existing is not None and existing != node:
+                raise _ProjectionError("conflicting duplicate node identity")
+            unique_nodes[node.node] = node
+        idle = mixed = allocated = unavailable = unknown = 0
+        shape_counts: dict[tuple, list[object]] = {}
+        total_cpus = 0
+        total_gpus = 0
+        memory_total = 0
+        memory_complete = True
+        feature_union: set[str] = set()
+        for node in unique_nodes.values():
+            feature_union.update(node.features)
+            effective_unavailable = (
+                node.unavailable or meta.partition_unavailable
+            )
+            if node.state == "unknown":
+                unknown += 1
+            elif effective_unavailable:
+                unavailable += 1
+            elif node.state == "idle":
+                idle += 1
+            elif node.state == "mixed":
+                mixed += 1
+            elif node.state in _ALLOCATED_STATES:
+                allocated += 1
+            else:
+                unavailable += 1
+            key = node.shape_key()
+            bucket = shape_counts.get(key)
+            if bucket is None:
+                shape_counts[key] = [node, 1]
+            else:
+                bucket[1] = int(bucket[1]) + 1
+            total_cpus += node.cpus
+            total_gpus += node.gpu_count
+            if node.memory_mib is None:
+                memory_complete = False
+            else:
+                memory_total += node.memory_mib
+
+            existing_global = global_nodes.get(node.node)
+            hw = node.hardware_key()
+            if existing_global is None:
+                global_nodes[node.node] = (hw, set(node.features), node)
+            else:
+                prev_hw, prev_features, _ = existing_global
+                if prev_hw != hw:
+                    raise _ProjectionError(
+                        "conflicting node shape across partitions"
+                    )
+                prev_features.update(node.features)
+
+        shape_rows = [
+            _shape_payload(node, count=int(count))
+            for _key, (node, count) in sorted(
+                shape_counts.items(),
+                key=lambda item: (
+                    item[0][0],
+                    -1 if item[0][1] is None else item[0][1],
+                    item[0][2],
+                    item[0][3],
+                ),
+            )
+        ]
+        total_nodes = len(unique_nodes)
+        aliases: list[str] = []
+        if queue_map is not None:
+            aliases = sorted(queue_map.get(partition, ()))
+        partition_summaries.append(
+            {
+                "partition": partition,
+                "queues": aliases,
+                "partition_state": meta.partition_state,
+                "partition_unavailable": meta.partition_unavailable,
+                "time_limit_minutes": meta.partition_time_limit_minutes,
+                "time_limit_unlimited": meta.partition_time_limit_unlimited,
+                "configured_node_count": meta.partition_node_count,
+                "total_nodes": total_nodes,
+                "idle_nodes": idle,
+                "mixed_nodes": mixed,
+                "allocated_nodes": allocated,
+                "unavailable_nodes": unavailable,
+                "unknown_nodes": unknown,
+                "total_cpus": total_cpus,
+                "total_gpus": total_gpus,
+                "total_memory_mib": (
+                    memory_total if memory_complete else None
+                ),
+                "memory_complete": memory_complete,
+                "heterogeneous": len(shape_rows) > 1,
+                "features": sorted(feature_union),
+                "node_shapes": shape_rows,
+            }
+        )
+
+    global_shapes: dict[tuple, list[object]] = {}
+    for _node_name, (hw, features, node) in global_nodes.items():
+        key = hw + (tuple(sorted(features)),)
+        bucket = global_shapes.get(key)
+        if bucket is None:
+            global_shapes[key] = [node, 1]
+        else:
+            bucket[1] = int(bucket[1]) + 1
+    global_rows = [
+        _shape_payload(node, count=int(count), features=features)
+        for _key, (node, count, features) in sorted(
+            (
+                (
+                    key,
+                    (
+                        value[0],
+                        int(value[1]),
+                        sorted(key[-1]),
+                    ),
+                )
+                for key, value in global_shapes.items()
+            ),
+            key=lambda item: (
+                item[0][0],
+                -1 if item[0][1] is None else item[0][1],
+                item[0][2],
+                item[0][3],
+            ),
+        )
+    ]
+    return tuple(partition_summaries), tuple(global_rows)
+
+
+def _validate_job_records(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, object], ...]:
+    normalized: list[dict[str, object]] = []
+    for raw in records:
+        _require_keys(raw, _JOB_KEYS, "jobs")
+        source = _clean_str(raw.get("source"), field="source", max_len=32)
+        if source != "squeue":
+            raise _ProjectionError("unexpected jobs source")
+        scheduler_id = _clean_str(
+            raw.get("scheduler_id"), field="scheduler_id", max_len=20
+        )
+        assert scheduler_id is not None
+        if not _SCHEDULER_ID_RE.match(scheduler_id):
+            raise _ProjectionError("invalid scheduler_id")
+        state = _clean_str(raw.get("state"), field="state", max_len=64)
+        assert state is not None
+        partition = _clean_identifier(raw.get("partition"), field="partition")
+        assert partition is not None
+        job_name = _clean_str(
+            raw.get("job_name"),
+            field="job_name",
+            max_len=256,
+            allow_empty=True,
+        )
+        assert job_name is not None
+        user = _clean_str(raw.get("user"), field="user", max_len=64)
+        assert user is not None
+        if not _USER_RE.match(user):
+            raise _ProjectionError("invalid user")
+        cpus = _clean_int(raw.get("cpus"), field="cpus", minimum=0)
+        assert cpus is not None
+        nodes = _clean_int(raw.get("nodes"), field="nodes", minimum=0)
+        assert nodes is not None
+        elapsed = _clean_str(raw.get("time"), field="time", max_len=32)
+        assert elapsed is not None
+        if not _ELAPSED_RE.match(elapsed):
+            raise _ProjectionError("invalid elapsed time")
+        nodelist = _clean_str(
+            raw.get("nodelist"),
+            field="nodelist",
+            max_len=256,
+            allow_none=True,
+            allow_empty=True,
+        )
+        if nodelist:
+            if not all(
+                _SAFE_WORD_RE.match(part) for part in nodelist.split(",")
+            ):
+                raise _ProjectionError("invalid nodelist")
+        else:
+            nodelist = None
+        reason = _clean_str(
+            raw.get("reason"),
+            field="reason",
+            max_len=128,
+            allow_none=True,
+            allow_empty=True,
+        )
+        reason = reason or None
+        estimated = raw.get("estimated_start")
+        if estimated is not None:
+            estimated = _clean_str(
+                estimated,
+                field="estimated_start",
+                max_len=64,
+                allow_none=True,
+                allow_empty=True,
+            )
+            if estimated in ("", "N/A", "Unknown", "UNKNOWN", "None"):
+                estimated = None
+            elif estimated is not None and not re.match(
+                r"^[A-Za-z0-9_.:@+-]{1,64}$", estimated
+            ):
+                raise _ProjectionError("invalid estimated_start")
+        normalized.append(
+            {
+                "source": source,
+                "scheduler_id": scheduler_id,
+                "state": state,
+                "partition": partition,
+                "job_name": job_name,
+                "user": user,
+                "cpus": cpus,
+                "nodes": nodes,
+                "time": elapsed,
+                "nodelist": nodelist,
+                "reason": reason,
+                "estimated_start": estimated,
+            }
+        )
+    return tuple(normalized)
+
+
+def _validate_accounting_records(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, object], ...]:
+    normalized: list[dict[str, object]] = []
+    for raw in records:
+        _require_keys(raw, _ACCOUNTING_KEYS, "accounting")
+        source = _clean_str(raw.get("source"), field="source", max_len=32)
+        if source != "sacct":
+            raise _ProjectionError("unexpected accounting source")
+        scheduler_id = _clean_str(
+            raw.get("scheduler_id"), field="scheduler_id", max_len=20
+        )
+        assert scheduler_id is not None
+        if not _SCHEDULER_ID_RE.match(scheduler_id):
+            raise _ProjectionError("invalid scheduler_id")
+        state = _clean_str(raw.get("state"), field="state", max_len=64)
+        assert state is not None
+        partition = _clean_identifier(
+            raw.get("partition"), field="partition", required=False
+        )
+        account = _clean_identifier(
+            raw.get("account"), field="account", required=False
+        )
+        user = _clean_str(raw.get("user"), field="user", max_len=64)
+        assert user is not None
+        if not _USER_RE.match(user):
+            raise _ProjectionError("invalid user")
+        elapsed = _clean_str(raw.get("elapsed"), field="elapsed", max_len=32)
+        assert elapsed is not None
+        if not _ELAPSED_RE.match(elapsed):
+            raise _ProjectionError("invalid elapsed")
+        exit_code = _clean_str(
+            raw.get("exit_code"), field="exit_code", max_len=16
+        )
+        assert exit_code is not None
+        if not _EXIT_CODE_RE.match(exit_code):
+            raise _ProjectionError("invalid exit code")
+        start = _clean_str(
+            raw.get("start"),
+            field="start",
+            max_len=64,
+            allow_none=True,
+            allow_empty=True,
+        )
+        end = _clean_str(
+            raw.get("end"),
+            field="end",
+            max_len=64,
+            allow_none=True,
+            allow_empty=True,
+        )
+        normalized.append(
+            {
+                "source": source,
+                "scheduler_id": scheduler_id,
+                "state": state,
+                "partition": partition,
+                "account": account,
+                "user": user,
+                "elapsed": elapsed,
+                "exit_code": exit_code,
+                "start": start or None,
+                "end": end or None,
+            }
+        )
+    return tuple(normalized)
+
+
+def _validate_association_records(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[dict[str, object], ...]:
+    normalized: list[dict[str, object]] = []
+    for raw in records:
+        _require_keys(raw, _ASSOCIATION_KEYS, "own_associations")
+        source = _clean_str(raw.get("source"), field="source", max_len=32)
+        if source != "sacctmgr":
+            raise _ProjectionError("unexpected association source")
+        user = _clean_str(raw.get("user"), field="user", max_len=64)
+        assert user is not None
+        if not _USER_RE.match(user):
+            raise _ProjectionError("invalid user")
+        account = _clean_identifier(raw.get("account"), field="account")
+        assert account is not None
+        partition = _clean_identifier(
+            raw.get("partition"), field="partition", required=False
+        )
+        qos = _clean_str(
+            raw.get("qos"),
+            field="qos",
+            max_len=256,
+            allow_none=True,
+            allow_empty=True,
+        )
+        if qos:
+            if not _QOS_RE.match(qos):
+                raise _ProjectionError("invalid qos")
+            qos = qos or None
+        default_qos = _clean_identifier(
+            raw.get("default_qos"), field="default_qos", required=False
+        )
+        max_nodes = _clean_int(
+            raw.get("max_nodes"),
+            field="max_nodes",
+            minimum=0,
+            allow_none=True,
+        )
+        max_unlimited = _clean_bool(
+            raw.get("max_nodes_unlimited"), field="max_nodes_unlimited"
+        )
+        if max_unlimited and max_nodes is not None:
+            raise _ProjectionError(
+                "unlimited max_nodes carries a numeric limit"
+            )
+        normalized.append(
+            {
+                "source": source,
+                "user": user,
+                "account": account,
+                "partition": partition,
+                "qos": qos or None,
+                "default_qos": default_qos,
+                "max_nodes": max_nodes,
+                "max_nodes_unlimited": max_unlimited,
+            }
+        )
+    return tuple(normalized)
+
+
+def _suggestion_for(state: str | None, reason: str | None) -> str:
+    """Deterministic operator hint that never recommends starting or cancelling."""
+    normalized_state = normalize_scheduler_state(state)
+    if reason is None or not str(reason).strip():
+        if normalized_state in _TERMINAL_SCHEDULER_STATES:
+            return (
+                "Job is in a terminal state; inspect accounting for final "
+                "status; do not resubmit automatically."
+            )
+        if normalized_state in ("RUNNING", "COMPLETING"):
+            return "Job is active in the queue; no action is required."
+        return "Reason is unknown; review the job state; do not resubmit automatically."
+    text = str(reason)
+    lowered = text.lower()
+    if "partition" in lowered:
+        return "Review the plan and partition limits; do not resubmit automatically."
+    if (
+        "assoc" in lowered
+        or "account" in lowered
+        or "qos" in lowered
+    ):
+        return (
+            "Contact the operator to review the account and QoS association; "
+            "do not resubmit automatically."
+        )
+    if lowered in {"resources", "priority", "beginTime".lower(), "dependency"}:
+        return "Wait for capacity or scheduling eligibility; do not resubmit automatically."
+    if normalized_state in _TERMINAL_SCHEDULER_STATES:
+        return (
+            "Job is in a terminal state; inspect accounting for final status; "
+            "do not resubmit automatically."
+        )
+    if normalized_state in ("RUNNING", "COMPLETING"):
+        return "Job is active in the queue; no action is required."
+    return "Reason is unknown; review the job state; do not resubmit automatically."
+
+
+# ---------------------------------------------------------------------------
+# Operation helpers
+# ---------------------------------------------------------------------------
+
+
+def _filters(
+    *,
+    partition: str | None = None,
+    queue: str | None = None,
+    managed_job_id: str | None = None,
+    scheduler_id: str | None = None,
+) -> dict[str, str | None]:
+    return {
+        "partition": partition,
+        "queue": queue,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+    }
+
+
+def _require_inspect_operation(
+    target_policy: TargetSlurmPolicy, operation: str
+) -> None:
+    policy = target_policy.inspect
+    if policy is None or operation not in policy.operations:
+        raise _denied("inspection is not permitted")
+
+
+def _partitions_zero_capacity(
+    summaries: Sequence[Mapping[str, object]],
+) -> bool:
+    if not summaries:
+        return True
+    total_nodes = 0
+    usable = 0
+    for row in summaries:
+        total_nodes += int(row["total_nodes"])  # type: ignore[arg-type]
+        usable += (
+            int(row["idle_nodes"])  # type: ignore[arg-type]
+            + int(row["mixed_nodes"])  # type: ignore[arg-type]
+            + int(row["allocated_nodes"])  # type: ignore[arg-type]
+        )
+    return total_nodes == 0 or usable == 0
+
+
+def _record_expected_partition(
+    record: JobRecord, target_policy: TargetSlurmPolicy
+) -> str | None:
+    if record.partition is not None:
+        return record.partition
+    if record.queue is not None:
+        profile = target_policy.queues.get(record.queue)
+        if profile is not None:
+            return profile.partition
+    return None
+
+
+def _accounting_time_matches(
+    record: JobRecord, row: Mapping[str, object]
+) -> bool:
+    created = getattr(record, "created_at", None)
+    terminal = getattr(record, "terminal_at", None)
+    start = _parse_slurm_time(row.get("start"))
+    end = _parse_slurm_time(row.get("end"))
+    created_value = (
+        float(created)
+        if isinstance(created, (int, float))
+        and not isinstance(created, bool)
+        else None
+    )
+    terminal_value = (
+        float(terminal)
+        if isinstance(terminal, (int, float))
+        and not isinstance(terminal, bool)
+        else None
+    )
+    if start is not None:
+        if (
+            created_value is not None
+            and start < created_value - _TIME_TOLERANCE_SECONDS
+        ):
+            return False
+        if (
+            terminal_value is not None
+            and start > terminal_value + _TIME_TOLERANCE_SECONDS
+        ):
+            return False
+    if end is not None:
+        if (
+            created_value is not None
+            and end < created_value - _TIME_TOLERANCE_SECONDS
+        ):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Pipeline helpers and defaults
+# ---------------------------------------------------------------------------
+
+
+_VALID_REMOTE_STATUSES = frozenset(
+    {
+        "ok",
+        "rejected",
+        "inconclusive",
+        "unsupported",
+        "timeout",
+        "truncated",
+        "unavailable",
+    }
+)
+
+
+def _positive_int(value: object, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return default
+    return value
+
+
+def _nonneg_int(value: object, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return default
+    return value
+
+
+def _pagination_settings(
+    snapshot: PolicySnapshot,
+) -> tuple[int, int, int, int]:
+    policy = getattr(snapshot, "pagination", None)
+    default = _positive_int(
+        getattr(policy, "default", _DEFAULT_PAGE_SIZE), _DEFAULT_PAGE_SIZE
+    )
+    maximum = _positive_int(
+        getattr(policy, "max", _MAX_PAGE_SIZE), _MAX_PAGE_SIZE
+    )
+    if default > maximum:
+        default = maximum
+    ttl = _positive_int(
+        getattr(policy, "cursor_ttl_seconds", _DEFAULT_CURSOR_TTL_SECONDS),
+        _DEFAULT_CURSOR_TTL_SECONDS,
+    )
+    max_offset = _nonneg_int(
+        getattr(policy, "cursor_max_offset", _DEFAULT_CURSOR_MAX_OFFSET),
+        _DEFAULT_CURSOR_MAX_OFFSET,
+    )
+    return default, maximum, ttl, max_offset
+
+
+def _max_stale_seconds(snapshot: PolicySnapshot) -> int:
+    defaults = getattr(snapshot, "draft_defaults", None)
+    return _nonneg_int(
+        getattr(
+            defaults,
+            "max_stale_display_seconds",
+            _DEFAULT_MAX_STALE_DISPLAY_SECONDS,
+        ),
+        _DEFAULT_MAX_STALE_DISPLAY_SECONDS,
+    )
+
+
+def _inspect_policy_values(
+    target_policy: TargetSlurmPolicy,
+) -> tuple[int, int, int]:
+    policy = target_policy.inspect
+    timeout = _DEFAULT_TIMEOUT_SECONDS
+    max_output = _DEFAULT_MAX_OUTPUT_BYTES
+    cache_seconds = _DEFAULT_CACHE_SECONDS
+    if policy is not None:
+        timeout = _positive_int(
+            getattr(policy, "timeout_seconds", timeout), timeout
+        )
+        timeout = max(1, min(_MAX_TIMEOUT_SECONDS, timeout))
+        max_output = _positive_int(
+            getattr(policy, "max_output_bytes", max_output), max_output
+        )
+        max_output = max(1, min(_MAX_OUTPUT_BYTES_LIMIT, max_output))
+        cache_seconds = _nonneg_int(
+            getattr(policy, "cache_seconds", cache_seconds), cache_seconds
+        )
+    return timeout, max_output, cache_seconds
+
+
+@dataclass(frozen=True)
+class _ProjectionResult:
+    rows: tuple[Mapping[str, object], ...]
+    zero_capacity: bool = False
+    node_shapes: tuple[Mapping[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    fetched_at: float
+    observed_at: str
+    rows: tuple[Mapping[str, object], ...]
+    zero_capacity: bool
+    node_shapes: tuple[Mapping[str, object], ...]
+
+
+@dataclass(frozen=True)
+class _ViewResult:
+    rows: tuple[Mapping[str, object], ...]
+    observed_at: str | None
+    stale: bool
+    unavailable: bool
+    zero_capacity: bool
+    node_shapes: tuple[Mapping[str, object], ...]
+    entry: _CacheEntry | None = None
+
+
+@dataclass
+class _PreparedOperation:
+    operation: str
+    target: str
+    principal: str
+    helper_kind: str
+    filters: dict[str, str | None]
+    timeout_s: int
+    max_output_bytes: int
+    cache_seconds: int
+    pool_id: str | None
+    cost: int
+    bucket: str
+    stale_allowed: bool
+    route_key: str
+    filter_digest: str
+    cache_key: tuple[str, str, str, str, str]
+    project: Callable[
+        [tuple[Mapping[str, object], ...], str], _ProjectionResult
+    ]
+
+
+def _default_request_factory(
+    *,
+    request_id: str,
+    op: str,
+    kind: str,
+    filters: Mapping[str, str | None],
+    timeout_s: int,
+    max_output_bytes: int,
+) -> "RemoteResult":
+    """Lazy default factory for the S3b-owned transport dataclasses."""
+    from .bundle import InspectFilters, InspectRequest
+
+    return InspectRequest(
+        request_id=request_id,
+        op="INSPECT",
+        kind=kind,
+        filters=InspectFilters(
+            partition=filters.get("partition"),
+            queue=filters.get("queue"),
+            managed_job_id=filters.get("managed_job_id"),
+            scheduler_id=filters.get("scheduler_id"),
+        ),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def _default_transport() -> object:
+    """Lazy default transport wiring (S3b owns ``bundle.py``)."""
+    from . import bundle
+
+    for name in ("TransportClient", "SlurmOpsTransport"):
+        candidate = getattr(bundle, name, None)
+        if candidate is not None:
+            return candidate()
+    raise RuntimeError("managed Slurm transport is not available")
+
+
+# ---------------------------------------------------------------------------
+# Inspection service
+# ---------------------------------------------------------------------------
+
+
+class SlurmInspectionService:
+    """Authorized, cached, paginated Slurm inspection and diagnostics.
+
+    The service takes an injected ``transport`` (async ``inspect(target,
+    request)``), an optional :class:`JobStore`, an optional S2
+    :class:`RateLimiter`, and an optional request factory.  Tests inject a
+    self-contained stub; production wiring injects the real transport and store
+    and the default factory lazily imports the bundle dataclasses.
+    """
+
+    def __init__(
+        self,
+        *,
+        transport: object | None = None,
+        job_store: JobStore | None = None,
+        rate_limiter: object | None = None,
+        request_factory: Callable[..., object] | None = None,
+        cursor_secret: bytes | str | None = None,
+        state_root: str | os.PathLike[str] | None = None,
+        cache_max_entries: int = _MAX_CACHE_ENTRIES,
+    ) -> None:
+        self._transport = transport
+        self._job_store = job_store
+        self._rate_limiter = rate_limiter
+        self._request_factory = request_factory
+        self._state_root = (
+            os.fspath(state_root) if state_root is not None else None
+        )
+        if cursor_secret is None:
+            self._cursor_secret = secrets.token_bytes(32)
+        elif isinstance(cursor_secret, str):
+            self._cursor_secret = cursor_secret.encode("utf-8")
+        else:
+            self._cursor_secret = bytes(cursor_secret)
+        self._cache_max_entries = _positive_int(
+            cache_max_entries, _MAX_CACHE_ENTRIES
+        )
+        self._cache: dict[tuple[str, str, str, str, str], _CacheEntry] = {}
+        self._sem_loop: asyncio.AbstractEventLoop | None = None
+        self._route_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
+        self._principal_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
+
+    # -- overridable request factory ---------------------------------------
+
+    def build_request(
+        self,
+        *,
+        request_id: str,
+        kind: str,
+        filters: Mapping[str, str | None],
+        timeout_s: int,
+        max_output_bytes: int,
+    ) -> object:
+        if self._request_factory is not None:
+            return self._request_factory(
+                request_id=request_id,
+                op="INSPECT",
+                kind=kind,
+                filters=dict(filters),
+                timeout_s=timeout_s,
+                max_output_bytes=max_output_bytes,
+            )
+        return _default_request_factory(
+            request_id=request_id,
+            op="INSPECT",
+            kind=kind,
+            filters=filters,
+            timeout_s=timeout_s,
+            max_output_bytes=max_output_bytes,
+        )
+
+    # -- cache / invalidation ----------------------------------------------
+
+    def invalidate(self, policy_revision: object | None = None) -> None:
+        """Drop cached results, optionally only those of another revision."""
+        if policy_revision is None:
+            self._cache.clear()
+            return
+        current = str(policy_revision)
+        for key in list(self._cache.keys()):
+            if key[4] != current:
+                self._cache.pop(key, None)
+
+    def _prune_revision(self, revision: object) -> None:
+        current = str(revision)
+        for key in list(self._cache.keys()):
+            if key[4] != current:
+                self._cache.pop(key, None)
+
+    def _store_cache(
+        self,
+        key: tuple[str, str, str, str, str],
+        entry: _CacheEntry,
+    ) -> None:
+        if (
+            key not in self._cache
+            and len(self._cache) >= self._cache_max_entries
+        ):
+            oldest_key = min(
+                self._cache, key=lambda item: self._cache[item].fetched_at
+            )
+            self._cache.pop(oldest_key, None)
+        self._cache[key] = entry
+
+    # -- dependency resolution ---------------------------------------------
+
+    def _resolve_transport(self) -> object | None:
+        if self._transport is not None:
+            return self._transport
+        try:
+            transport = _default_transport()
+        except Exception:
+            return None
+        self._transport = transport
+        return transport
+
+    def _state_root_path(self) -> str | None:
+        if self._state_root is not None:
+            return self._state_root
+        root = os.environ.get("COMPUTEMCP_STATE_DIR")
+        return root or None
+
+    def _resolve_store(self) -> JobStore | None:
+        if self._job_store is not None:
+            return self._job_store
+        root = self._state_root_path()
+        if not root:
+            return None
+        try:
+            self._job_store = JobStore(root)
+        except Exception:
+            return None
+        return self._job_store
+
+    def _resolve_rate_limiter(
+        self, snapshot: PolicySnapshot
+    ) -> object | None:
+        if self._rate_limiter is not None:
+            return self._rate_limiter
+        root = self._state_root_path()
+        if not root:
+            return None
+        try:
+            from .jobs import RateLimiter
+
+            self._rate_limiter = RateLimiter(root, snapshot)
+        except Exception:
+            return None
+        return self._rate_limiter
+
+    # -- cursors ------------------------------------------------------------
+
+    def _cursor_binding(
+        self, prepared: _PreparedOperation, snapshot: PolicySnapshot
+    ) -> str:
+        return _digest(
+            {
+                "v": 1,
+                "op": prepared.operation,
+                "target": prepared.target,
+                "principal": hashlib.sha256(
+                    prepared.principal.encode("utf-8")
+                ).hexdigest()[:32],
+                "filter": prepared.filter_digest,
+                "revision": str(snapshot.revision),
+            }
+        )
+
+    @staticmethod
+    def _b64_encode(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _b64_decode(text: str) -> bytes:
+        padding = "=" * (-len(text) % 4)
+        return base64.urlsafe_b64decode(text + padding)
+
+    def _encode_cursor(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        *,
+        offset: int,
+        when: float,
+        ttl: int,
+    ) -> str:
+        payload = {
+            "v": 1,
+            "b": self._cursor_binding(prepared, snapshot),
+            "o": offset,
+            "e": when + ttl,
+        }
+        raw = _canonical_json(payload)
+        signature = hmac.new(
+            self._cursor_secret, raw, hashlib.sha256
+        ).digest()
+        return self._b64_encode(raw) + "." + self._b64_encode(signature)
+
+    def _decode_cursor(
+        self,
+        cursor: object,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+        max_offset: int,
+    ) -> int:
+        invalid = _invalid("invalid cursor")
+        if (
+            not isinstance(cursor, str)
+            or not cursor
+            or len(cursor) > _MAX_CURSOR_BYTES
+            or cursor.count(".") != 1
+        ):
+            raise invalid
+        raw_part, sig_part = cursor.split(".", 1)
+        try:
+            raw = self._b64_decode(raw_part)
+            signature = self._b64_decode(sig_part)
+        except (binascii.Error, ValueError):
+            raise invalid
+        expected = hmac.new(
+            self._cursor_secret, raw, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(signature, expected):
+            raise invalid
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise invalid
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise invalid
+        if payload.get("b") != self._cursor_binding(prepared, snapshot):
+            raise invalid
+        offset = payload.get("o")
+        expires = payload.get("e")
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise invalid
+        if offset < 0 or offset > max_offset:
+            raise invalid
+        if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+            raise invalid
+        expires_f = float(expires)
+        if not math.isfinite(expires_f) or when >= expires_f:
+            raise invalid
+        return offset
+
+    # -- concurrency --------------------------------------------------------
+
+    def _semaphores(
+        self,
+        snapshot: PolicySnapshot,
+        prepared: _PreparedOperation,
+    ) -> tuple[asyncio.Semaphore, asyncio.Semaphore]:
+        loop = asyncio.get_running_loop()
+        if self._sem_loop is not loop:
+            self._sem_loop = loop
+            self._route_sems = {}
+            self._principal_sems = {}
+        defaults = getattr(snapshot, "draft_defaults", None)
+        route_limit = _positive_int(
+            getattr(
+                defaults,
+                "inspect_concurrency_per_route",
+                _DEFAULT_ROUTE_CONCURRENCY,
+            ),
+            _DEFAULT_ROUTE_CONCURRENCY,
+        )
+        principal_limit = _positive_int(
+            getattr(
+                defaults,
+                "inspect_concurrency_per_principal",
+                _DEFAULT_PRINCIPAL_CONCURRENCY,
+            ),
+            _DEFAULT_PRINCIPAL_CONCURRENCY,
+        )
+        route_key = prepared.route_key
+        route_entry = self._route_sems.get(route_key)
+        if route_entry is None or route_entry[0] != route_limit:
+            route_entry = (route_limit, asyncio.Semaphore(route_limit))
+            self._route_sems[route_key] = route_entry
+        principal_entry = self._principal_sems.get(prepared.principal)
+        if principal_entry is None or principal_entry[0] != principal_limit:
+            principal_entry = (
+                principal_limit,
+                asyncio.Semaphore(principal_limit),
+            )
+            self._principal_sems[prepared.principal] = principal_entry
+        return principal_entry[1], route_entry[1]
+
+    # -- transport ----------------------------------------------------------
+
+    async def _capability_allows(
+        self,
+        transport: object,
+        target: str,
+        kind: str,
+        timeout_s: int,
+    ) -> bool:
+        fn = getattr(transport, "capabilities", None)
+        if not callable(fn):
+            return True
+        try:
+            caps = fn(target)
+            if inspectlib.isawaitable(caps):
+                caps = await asyncio.wait_for(
+                    caps, timeout=max(1.0, min(float(timeout_s), 10.0))
+                )
+        except Exception:
+            return False
+        if caps is None:
+            return False
+        if isinstance(caps, Mapping):
+            ops = caps.get("operations")
+            inspect_ops = caps.get("inspect_operations")
+            raw_caps = caps.get("capabilities")
+        else:
+            ops = getattr(caps, "operations", None)
+            inspect_ops = getattr(caps, "inspect_operations", None)
+            raw_caps = getattr(caps, "capabilities", None)
+        for candidate in (ops, raw_caps):
+            if candidate is None:
+                continue
+            try:
+                values = set(candidate)
+            except TypeError:
+                continue
+            if "INSPECT" in values or "inspect" in values:
+                return True
+        if inspect_ops is not None:
+            try:
+                return kind in set(inspect_ops)
+            except TypeError:
+                return False
+        if ops is not None:
+            try:
+                return kind in set(ops)
+            except TypeError:
+                return False
+        if isinstance(caps, (list, tuple, set, frozenset)):
+            try:
+                values = set(caps)
+            except TypeError:
+                return False
+            return "INSPECT" in values or kind in values
+        return False
+
+    async def _invoke_transport(
+        self,
+        transport: object,
+        target: str,
+        request: object,
+        *,
+        timeout_s: int,
+        grace: float,
+    ) -> object | None:
+        fn = getattr(transport, "inspect", None)
+        if not callable(fn):
+            return None
+        try:
+            outcome = fn(target, request)
+            if inspectlib.isawaitable(outcome):
+                outcome = await asyncio.wait_for(
+                    outcome, timeout=float(timeout_s) + max(0.0, grace)
+                )
+            return outcome
+        except (asyncio.TimeoutError, TimeoutError):
+            return None
+        except Exception:
+            return None
+
+    def _consume_rate(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+    ) -> None:
+        if prepared.pool_id is None:
+            return
+        limiter = self._resolve_rate_limiter(snapshot)
+        if limiter is None:
+            raise PolicyError(
+                "rate_limit_unavailable",
+                "inspection rate limiting is unavailable",
+            )
+        try:
+            setter = getattr(limiter, "set_snapshot", None)
+            if callable(setter):
+                setter(snapshot)
+            decision = limiter.consume(
+                prepared.pool_id,
+                prepared.principal,
+                prepared.bucket,
+                prepared.cost,
+                now=when,
+            )
+        except PolicyError:
+            raise
+        except Exception:
+            raise PolicyError(
+                "rate_limit_unavailable",
+                "inspection rate limiting is unavailable",
+            )
+        allowed = bool(getattr(decision, "allowed", False))
+        if allowed:
+            return
+        retry = getattr(decision, "retry_after", None)
+        if isinstance(retry, bool) or not isinstance(retry, int):
+            raise PolicyError(
+                "rate_limit_unavailable",
+                "inspection rate limiting is unavailable",
+            )
+        raise PolicyError(
+            "rate_limited",
+            "inspection rate limit exceeded",
+            retry_after=max(1, min(60, retry)),
+        )
+
+    async def _fetch(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+    ) -> _CacheEntry | None:
+        transport = self._resolve_transport()
+        if transport is None:
+            return None
+        if not await self._capability_allows(
+            transport,
+            prepared.target,
+            prepared.helper_kind,
+            prepared.timeout_s,
+        ):
+            return None
+        self._consume_rate(prepared, snapshot, when)
+        try:
+            request = self.build_request(
+                request_id="insp-" + uuid.uuid4().hex,
+                kind=prepared.helper_kind,
+                filters=prepared.filters,
+                timeout_s=prepared.timeout_s,
+                max_output_bytes=prepared.max_output_bytes,
+            )
+        except Exception:
+            return None
+        defaults = getattr(snapshot, "draft_defaults", None)
+        grace_raw = getattr(
+            defaults,
+            "process_kill_grace_seconds",
+            _DEFAULT_KILL_GRACE_SECONDS,
+        )
+        grace = (
+            float(grace_raw)
+            if isinstance(grace_raw, (int, float))
+            and not isinstance(grace_raw, bool)
+            and math.isfinite(float(grace_raw))
+            else _DEFAULT_KILL_GRACE_SECONDS
+        )
+        principal_sem, route_sem = self._semaphores(snapshot, prepared)
+        async with principal_sem:
+            async with route_sem:
+                result = await self._invoke_transport(
+                    transport,
+                    prepared.target,
+                    request,
+                    timeout_s=prepared.timeout_s,
+                    grace=grace,
+                )
+        if result is None:
+            return None
+        status = _rget(result, "status", None)
+        if not isinstance(status, str) or status not in _VALID_REMOTE_STATUSES:
+            return None
+        if status != "ok":
+            return None
+        remote_cost = _rget(result, "remote_cost", None)
+        if remote_cost is not None and (
+            isinstance(remote_cost, bool)
+            or not isinstance(remote_cost, int)
+            or remote_cost < 0
+        ):
+            return None
+        parser_version = _rget(result, "parser_version", None)
+        if parser_version is not None and not isinstance(parser_version, str):
+            return None
+        try:
+            observed_at = _validate_observed_at(
+                _rget(result, "observed_at", None)
+            )
+            records = _records_within_bounds(
+                _rget(result, "records", None),
+                max_bytes=prepared.max_output_bytes,
+            )
+            projected = prepared.project(records, observed_at)
+            rows = _copy_rows(projected.rows)
+            node_shapes = _copy_rows(projected.node_shapes)
+        except _ProjectionError:
+            return None
+        if len(rows) > _MAX_RECORDS or len(node_shapes) > _MAX_RECORDS:
+            return None
+        return _CacheEntry(
+            fetched_at=when,
+            observed_at=observed_at,
+            rows=rows,
+            zero_capacity=bool(projected.zero_capacity),
+            node_shapes=node_shapes,
+        )
+
+    async def _execute(
+        self,
+        prepared: _PreparedOperation,
+        snapshot: PolicySnapshot,
+        when: float,
+    ) -> _ViewResult:
+        entry = self._cache.get(prepared.cache_key)
+        if entry is not None:
+            age = when - entry.fetched_at
+            if 0.0 <= age <= float(prepared.cache_seconds):
+                return _ViewResult(
+                    rows=entry.rows,
+                    observed_at=entry.observed_at,
+                    stale=False,
+                    unavailable=False,
+                    zero_capacity=entry.zero_capacity,
+                    node_shapes=entry.node_shapes,
+                    entry=entry,
+                )
+        fresh = await self._fetch(prepared, snapshot, when)
+        if fresh is not None:
+            self._store_cache(prepared.cache_key, fresh)
+            return _ViewResult(
+                rows=fresh.rows,
+                observed_at=fresh.observed_at,
+                stale=False,
+                unavailable=False,
+                zero_capacity=fresh.zero_capacity,
+                node_shapes=fresh.node_shapes,
+                entry=fresh,
+            )
+        if prepared.stale_allowed and entry is not None:
+            age = when - entry.fetched_at
+            max_stale = float(_max_stale_seconds(snapshot))
+            if 0.0 <= age <= max_stale:
+                return _ViewResult(
+                    rows=entry.rows,
+                    observed_at=entry.observed_at,
+                    stale=True,
+                    unavailable=False,
+                    zero_capacity=entry.zero_capacity,
+                    node_shapes=entry.node_shapes,
+                    entry=entry,
+                )
+        return _ViewResult(
+            rows=(),
+            observed_at=None,
+            stale=False,
+            unavailable=True,
+            zero_capacity=False,
+            node_shapes=(),
+            entry=None,
+        )
+
+    # -- preparation --------------------------------------------------------
+
+    def _build_prepared(
+        self,
+        *,
+        snapshot: PolicySnapshot,
+        principal: str,
+        target: str,
+        target_policy: TargetSlurmPolicy,
+        route_key: str,
+        operation: str,
+        helper_kind: str,
+        filters: Mapping[str, str | None],
+        cache_extra: tuple,
+        timeout_s: int,
+        max_output_bytes: int,
+        cache_seconds: int,
+        project: Callable[
+            [tuple[Mapping[str, object], ...], str], _ProjectionResult
+        ],
+    ) -> _PreparedOperation:
+        filter_digest = _digest(
+            {
+                "helper_kind": helper_kind,
+                "filters": dict(filters),
+                "extra": list(cache_extra),
+            }
+        )
+        cache_key = (
+            principal,
+            target,
+            operation,
+            filter_digest,
+            str(snapshot.revision),
+        )
+        return _PreparedOperation(
+            operation=operation,
+            target=target,
+            principal=principal,
+            helper_kind=helper_kind,
+            filters=dict(filters),
+            timeout_s=timeout_s,
+            max_output_bytes=max_output_bytes,
+            cache_seconds=cache_seconds,
+            pool_id=target_policy.resource_pool,
+            cost=int(REMOTE_COSTS.get(operation, 1)),
+            bucket=str(
+                RATE_BUCKET_BY_OPERATION.get(operation, "inspections")
+            ),
+            stale_allowed=operation in _STALE_ALLOWED_OPERATIONS,
+            route_key=route_key,
+            filter_digest=filter_digest,
+            cache_key=cache_key,
+            project=project,
+        )
+
+    def _prepare(
+        self,
+        snapshot: PolicySnapshot,
+        principal: str,
+        target: str,
+        operation: str,
+        *,
+        queue: object,
+        job_id: object,
+        partition: object,
+        when: float,
+    ) -> _PreparedOperation:
+        if not isinstance(snapshot, PolicySnapshot):
+            raise _invalid("snapshot must be a PolicySnapshot")
+        if not isinstance(principal, str) or not principal:
+            raise _invalid("principal must be a non-empty string")
+        if not isinstance(target, str) or not target:
+            raise _invalid("target must be a non-empty string")
+        if not isinstance(operation, str) or operation not in INSPECT_OPERATIONS:
+            raise _invalid("unknown inspection operation")
+        target_config = snapshot.config.targets.get(target)
+        if target_config is None:
+            raise _not_found()
+        client_config = snapshot.config.clients.get(principal)
+        if client_config is None or not client_config.may_access(target):
+            raise _denied("target access denied")
+        target_policy = _target_policy(snapshot, target)
+        client_policy = _client_policy(snapshot, principal)
+        route_key = getattr(target_config, "login", None) or target
+        context = {
+            "snapshot": snapshot,
+            "principal": principal,
+            "target": target,
+            "target_config": target_config,
+            "target_policy": target_policy,
+            "client_policy": client_policy,
+            "route_key": route_key,
+            "when": when,
+        }
+        if operation == "partitions":
+            if partition is not None:
+                raise _invalid("partition filter is not allowed for this operation")
+            if job_id is not None:
+                raise _invalid("job_id filter is not allowed for this operation")
+            return self._prepare_partitions(context, queue=queue)
+        if operation == "jobs":
+            if partition is not None:
+                raise _invalid("partition filter is not allowed for this operation")
+            if job_id is not None:
+                raise _invalid("job_id filter is not allowed for this operation")
+            return self._prepare_jobs(context, queue=queue)
+        if operation == "accounting":
+            if queue is not None or partition is not None:
+                raise _invalid(
+                    "queue/partition filters are not allowed for accounting"
+                )
+            return self._prepare_accounting(context, job_id=job_id)
+        if operation == "diagnose":
+            if queue is not None or partition is not None:
+                raise _invalid(
+                    "queue/partition filters are not allowed for diagnose"
+                )
+            return self._prepare_diagnose(context, job_id=job_id)
+        if operation == "discover_partitions":
+            if queue is not None or job_id is not None:
+                raise _invalid(
+                    "queue/job_id filters are not allowed for discovery"
+                )
+            return self._prepare_discover(context, partition=partition)
+        if operation == "own_associations":
+            if queue is not None or job_id is not None:
+                raise _invalid(
+                    "queue/job_id filters are not allowed for associations"
+                )
+            return self._prepare_own_associations(context, partition=partition)
+        raise _invalid("unknown inspection operation")
+
+    def _standard_queue_scope(
+        self,
+        target_config: TargetConfig,
+        target_policy: TargetSlurmPolicy,
+        client_policy: ClientSlurmPolicy,
+        target: str,
+        queue: object,
+    ) -> tuple[str | None, set[str] | None, str | None, dict[str, list[str]]]:
+        queue_name = _validate_filter_identifier(queue, field="queue", queue=True)
+        if target_policy.queues:
+            visible = _visible_queues(target_policy, client_policy, target)
+            visible_set = set(visible)
+            if queue_name is not None:
+                if (
+                    queue_name not in target_policy.queues
+                    or queue_name not in visible_set
+                ):
+                    raise _not_found()
+                profile = target_policy.queues[queue_name]
+                return (
+                    queue_name,
+                    {profile.partition},
+                    profile.partition,
+                    {profile.partition: [queue_name]},
+                )
+            if not visible_set:
+                raise _denied("queue access is not permitted")
+            queue_map: dict[str, list[str]] = {}
+            for alias in sorted(visible_set):
+                profile = target_policy.queues[alias]
+                queue_map.setdefault(profile.partition, []).append(alias)
+            selected = set(queue_map)
+            rpc_partition = (
+                next(iter(selected)) if len(selected) == 1 else None
+            )
+            return None, selected, rpc_partition, queue_map
+        if queue_name is not None:
+            raise _not_found()
+        legacy = _legacy_partition(target_config)
+        if legacy is not None:
+            return None, {legacy}, legacy, {legacy: []}
+        return None, None, None, {}
+
+    def _prepare_partitions(
+        self, context: dict[str, object], *, queue: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        _require_inspect_operation(target_policy, "partitions")
+        queue_name, selected, rpc_partition, queue_map = (
+            self._standard_queue_scope(
+                target_config, target_policy, client_policy, target, queue
+            )
+        )
+        filters = _filters(partition=rpc_partition, queue=queue_name)
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            node_rows = _validate_partition_records(records)
+            summaries, shapes = _aggregate_partitions(
+                node_rows,
+                allowed_partitions=selected,
+                queue_map=queue_map,
+            )
+            return _ProjectionResult(
+                tuple(summaries),
+                _partitions_zero_capacity(summaries),
+                shapes,
+            )
+
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="partitions",
+            helper_kind="partitions",
+            filters=filters,
+            cache_extra=(
+                sorted(selected) if selected is not None else None,
+                queue_name,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    def _prepare_jobs(
+        self, context: dict[str, object], *, queue: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        _require_inspect_operation(target_policy, "jobs")
+        queue_name, selected, rpc_partition, _queue_map = (
+            self._standard_queue_scope(
+                target_config, target_policy, client_policy, target, queue
+            )
+        )
+        store = self._resolve_store()
+        if store is None:
+            raise _LocalUnavailable()
+        try:
+            records = store.scan()
+        except Exception:
+            raise _LocalUnavailable()
+        if getattr(store, "last_scan_errors", None):
+            raise _LocalUnavailable()
+        operator = principal == OPERATOR_PRINCIPAL
+        visible_queues = set(
+            _visible_queues(target_policy, client_policy, target)
+        )
+        allowed_partitions = set(selected) if selected is not None else None
+        candidates: list[JobRecord] = []
+        for record in records:
+            if record.target != target:
+                continue
+            if not operator and record.owner_client_id != principal:
+                continue
+            if record.state == "terminal":
+                continue
+            sid = record.slurm_job_id
+            if not isinstance(sid, str) or not _SCHEDULER_ID_RE.match(sid):
+                continue
+            if (
+                target_policy.cluster_id
+                and record.cluster
+                and record.cluster != target_policy.cluster_id
+            ):
+                continue
+            if target_policy.queues and not operator:
+                if record.queue is not None:
+                    if record.queue not in visible_queues:
+                        continue
+                    if (
+                        queue_name is not None
+                        and record.queue != queue_name
+                    ):
+                        continue
+                elif record.partition is not None:
+                    if (
+                        allowed_partitions is not None
+                        and record.partition not in allowed_partitions
+                    ):
+                        continue
+                else:
+                    continue
+            elif target_policy.queues and operator:
+                if queue_name is not None:
+                    profile = target_policy.queues.get(queue_name)
+                    if (
+                        profile is not None
+                        and record.partition is not None
+                        and record.partition != profile.partition
+                    ):
+                        continue
+                    if (
+                        record.queue is not None
+                        and record.queue != queue_name
+                    ):
+                        continue
+            else:
+                if (
+                    allowed_partitions is not None
+                    and record.partition is not None
+                    and record.partition not in allowed_partitions
+                ):
+                    continue
+            candidates.append(record)
+        seen_sids: set[str] = set()
+        for record in candidates:
+            assert record.slurm_job_id is not None
+            if record.slurm_job_id in seen_sids:
+                raise _LocalUnavailable()
+            seen_sids.add(record.slurm_job_id)
+        candidates.sort(key=lambda item: (item.created_at, item.job_id))
+        filters = _filters(partition=rpc_partition, queue=queue_name)
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            remote_records: tuple[Mapping[str, object], ...],
+            observed_at: str,
+        ) -> _ProjectionResult:
+            parsed = _validate_job_records(remote_records)
+            by_sid: dict[str, dict[str, object]] = {}
+            for row in parsed:
+                sid = str(row["scheduler_id"])
+                previous = by_sid.get(sid)
+                if previous is not None and previous != row:
+                    raise _ProjectionError("conflicting duplicate job row")
+                by_sid[sid] = row
+            output: list[Mapping[str, object]] = []
+            for record in candidates:
+                assert record.slurm_job_id is not None
+                row = by_sid.get(record.slurm_job_id)
+                if row is None:
+                    continue
+                expected = _record_expected_partition(
+                    record, target_policy
+                )
+                if expected is not None and row["partition"] != expected:
+                    continue
+                state = (
+                    normalize_scheduler_state(row["state"])
+                    or str(row["state"])
+                )
+                output.append(
+                    {
+                        "managed_job_id": record.job_id,
+                        "scheduler_id": row["scheduler_id"],
+                        "state": state,
+                        "partition": row["partition"],
+                        "queue": record.queue,
+                        "job_name": row["job_name"],
+                        "cpus": row["cpus"],
+                        "nodes": row["nodes"],
+                        "time": row["time"],
+                        "nodelist": row["nodelist"],
+                        "reason": row["reason"],
+                        "estimated_start": row["estimated_start"],
+                    }
+                )
+            return _ProjectionResult(tuple(output))
+
+        candidate_fingerprint = tuple(
+            sorted(
+                (
+                    record.job_id,
+                    str(record.slurm_job_id),
+                    record.partition,
+                    record.queue,
+                    record.state,
+                )
+                for record in candidates
+            )
+        )
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="jobs",
+            helper_kind="jobs",
+            filters=filters,
+            cache_extra=(
+                sorted(selected) if selected is not None else None,
+                queue_name,
+                candidate_fingerprint,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    def _load_owned_record(
+        self,
+        store: JobStore,
+        principal: str,
+        target: str,
+        job_id: object,
+    ) -> JobRecord:
+        if not isinstance(job_id, str):
+            raise _invalid("job_id must be a string")
+        try:
+            validate_job_id(job_id)
+        except Exception:
+            raise _not_found()
+        try:
+            record = store.try_load_record(job_id)
+        except Exception:
+            record = None
+        if record is None:
+            raise _not_found()
+        if record.target != target:
+            raise _not_found()
+        if (
+            principal != OPERATOR_PRINCIPAL
+            and record.owner_client_id != principal
+        ):
+            raise _not_found()
+        return record
+
+    def _prepare_accounting(
+        self, context: dict[str, object], *, job_id: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        _require_inspect_operation(target_policy, "accounting")
+        if job_id is None:
+            raise _invalid("job_id is required")
+        store = self._resolve_store()
+        if store is None:
+            raise _LocalUnavailable()
+        record = self._load_owned_record(store, principal, target, job_id)
+        operator = principal == OPERATOR_PRINCIPAL
+        if not _record_visible(
+            target_policy, client_policy, target, record, operator=operator
+        ):
+            raise _not_found()
+        if (
+            target_policy.cluster_id
+            and record.cluster
+            and record.cluster != target_policy.cluster_id
+        ):
+            raise _LocalUnavailable()
+        scheduler_id = record.slurm_job_id
+        if not isinstance(scheduler_id, str) or not _SCHEDULER_ID_RE.match(
+            scheduler_id
+        ):
+            raise _LocalUnavailable()
+        expected_partition = _record_expected_partition(record, target_policy)
+        filters = _filters(
+            managed_job_id=record.job_id, scheduler_id=scheduler_id
+        )
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            parsed = _validate_accounting_records(records)
+            if not parsed:
+                return _ProjectionResult(())
+            bound: list[dict[str, object]] = []
+            for row in parsed:
+                if row["scheduler_id"] != scheduler_id:
+                    continue
+                if (
+                    expected_partition is not None
+                    and row["partition"] != expected_partition
+                ):
+                    continue
+                if not _accounting_time_matches(record, row):
+                    continue
+                bound.append(row)
+            if not bound:
+                raise _ProjectionError(
+                    "accounting row binding could not be verified"
+                )
+            if len(bound) > 1:
+                raise _ProjectionError(
+                    "ambiguous accounting rows for scheduler id"
+                )
+            row = bound[0]
+            output = {
+                "managed_job_id": record.job_id,
+                "scheduler_id": row["scheduler_id"],
+                "state": row["state"],
+                "partition": row["partition"],
+                "account": row["account"],
+                "elapsed": row["elapsed"],
+                "exit_code": row["exit_code"],
+                "start": row["start"],
+                "end": row["end"],
+            }
+            return _ProjectionResult((output,))
+
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="accounting",
+            helper_kind="accounting",
+            filters=filters,
+            cache_extra=(
+                record.job_id,
+                scheduler_id,
+                expected_partition,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    def _prepare_diagnose(
+        self, context: dict[str, object], *, job_id: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        _require_inspect_operation(target_policy, "diagnose")
+        if job_id is None:
+            raise _invalid("job_id is required")
+        store = self._resolve_store()
+        if store is None:
+            raise _LocalUnavailable()
+        record = self._load_owned_record(store, principal, target, job_id)
+        operator = principal == OPERATOR_PRINCIPAL
+        return self._prepare_diagnose_record(
+            snapshot,
+            principal,
+            target,
+            record,
+            operator_request=operator,
+        )
+
+    def _prepare_diagnose_record(
+        self,
+        snapshot: PolicySnapshot,
+        principal: str,
+        target: str,
+        record: JobRecord,
+        *,
+        operator_request: bool,
+    ) -> _PreparedOperation:
+        target_config = snapshot.config.targets.get(target)
+        if target_config is None:
+            raise _not_found()
+        client_config = snapshot.config.clients.get(principal)
+        if client_config is None or not client_config.may_access(target):
+            raise _denied("target access denied")
+        target_policy = _target_policy(snapshot, target)
+        client_policy = _client_policy(snapshot, principal)
+        _require_inspect_operation(target_policy, "diagnose")
+        if not _record_visible(
+            target_policy,
+            client_policy,
+            target,
+            record,
+            operator=operator_request or principal == OPERATOR_PRINCIPAL,
+        ):
+            raise _not_found()
+        if (
+            target_policy.cluster_id
+            and record.cluster
+            and record.cluster != target_policy.cluster_id
+        ):
+            raise _LocalUnavailable()
+        scheduler_id = record.slurm_job_id
+        if not isinstance(scheduler_id, str) or not _SCHEDULER_ID_RE.match(
+            scheduler_id
+        ):
+            raise _LocalUnavailable()
+        expected_partition = _record_expected_partition(record, target_policy)
+        filters = _filters(
+            managed_job_id=record.job_id, scheduler_id=scheduler_id
+        )
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+        route_key = getattr(target_config, "login", None) or target
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            parsed = _validate_job_records(records)
+            bound: list[dict[str, object]] = []
+            for row in parsed:
+                if row["scheduler_id"] != scheduler_id:
+                    continue
+                if (
+                    expected_partition is not None
+                    and row["partition"] != expected_partition
+                ):
+                    continue
+                bound.append(row)
+            if not bound:
+                if parsed:
+                    raise _ProjectionError(
+                        "diagnose row binding could not be verified"
+                    )
+                registry_state = (
+                    normalize_scheduler_state(record.scheduler_state)
+                    or record.state.upper()
+                )
+                mapping = {
+                    "job_id": record.job_id,
+                    "state": registry_state,
+                    "reason": record.terminal_reason,
+                    "estimated_start": None,
+                    "observed_at": observed_at,
+                    "suggestion": (
+                        "Job is not present in the active queue; review the "
+                        "registry and accounting status; do not resubmit "
+                        "automatically."
+                    ),
+                    "unavailable": False,
+                }
+                return _ProjectionResult((mapping,))
+            if len(bound) > 1:
+                raise _ProjectionError(
+                    "ambiguous diagnose rows for scheduler id"
+                )
+            row = bound[0]
+            state = (
+                normalize_scheduler_state(row["state"]) or str(row["state"])
+            )
+            mapping = {
+                "job_id": record.job_id,
+                "state": state,
+                "reason": row["reason"],
+                "estimated_start": row["estimated_start"],
+                "observed_at": observed_at,
+                "suggestion": _suggestion_for(state, row["reason"]),
+                "unavailable": False,
+            }
+            return _ProjectionResult((mapping,))
+
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="diagnose",
+            helper_kind="diagnose",
+            filters=filters,
+            cache_extra=(
+                record.job_id,
+                scheduler_id,
+                expected_partition,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    def _prepare_discover(
+        self, context: dict[str, object], *, partition: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        scope = _discovery_scope(target_policy, client_policy, target)
+        if scope is None:
+            raise _denied("discovery is not permitted")
+        all_visible, allowed_parts = scope
+        requested = _validate_filter_identifier(partition, field="partition")
+        if requested is not None and not all_visible:
+            if allowed_parts is None or requested not in allowed_parts:
+                raise _not_found()
+        allowed_filter: set[str] | None
+        if requested is not None:
+            allowed_filter = {requested}
+        elif all_visible:
+            allowed_filter = None
+        else:
+            allowed_filter = set(allowed_parts or ())
+        filters = _filters(partition=requested)
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            node_rows = _validate_partition_records(records)
+            summaries, shapes = _aggregate_partitions(
+                node_rows,
+                allowed_partitions=allowed_filter,
+                queue_map={},
+            )
+            return _ProjectionResult(
+                tuple(summaries),
+                _partitions_zero_capacity(summaries),
+                shapes,
+            )
+
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="discover_partitions",
+            helper_kind="discover_partitions",
+            filters=filters,
+            cache_extra=(
+                sorted(allowed_filter)
+                if allowed_filter is not None
+                else None,
+                requested,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    def _prepare_own_associations(
+        self, context: dict[str, object], *, partition: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        scope = _discovery_scope(target_policy, client_policy, target)
+        if scope is None:
+            raise _denied("discovery is not permitted")
+        discovery = target_policy.discovery
+        if discovery is None or "own-associations" not in discovery.fields:
+            raise _denied("discovery of associations is not permitted")
+        all_visible, allowed_parts = scope
+        requested = _validate_filter_identifier(partition, field="partition")
+        if requested is not None and not all_visible:
+            if allowed_parts is None or requested not in allowed_parts:
+                raise _not_found()
+        filters = _filters(partition=requested)
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            parsed = _validate_association_records(records)
+            output: list[dict[str, object]] = []
+            for row in parsed:
+                row_partition = row["partition"]
+                if requested is not None:
+                    if (
+                        row_partition is not None
+                        and row_partition != requested
+                    ):
+                        continue
+                if not all_visible and row_partition is not None:
+                    if (
+                        allowed_parts is None
+                        or row_partition not in allowed_parts
+                    ):
+                        continue
+                output.append(
+                    {
+                        "account": row["account"],
+                        "partition": row["partition"],
+                        "qos": row["qos"],
+                        "default_qos": row["default_qos"],
+                        "max_nodes": row["max_nodes"],
+                        "max_nodes_unlimited": row["max_nodes_unlimited"],
+                    }
+                )
+            output.sort(
+                key=lambda item: (
+                    str(item["account"]),
+                    str(item["partition"] or ""),
+                    str(item["qos"] or ""),
+                    str(item["default_qos"] or ""),
+                    -1
+                    if item["max_nodes"] is None
+                    else int(item["max_nodes"]),  # type: ignore[arg-type]
+                    bool(item["max_nodes_unlimited"]),
+                )
+            )
+            return _ProjectionResult(tuple(output))
+
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="own_associations",
+            helper_kind="own_associations",
+            filters=filters,
+            cache_extra=(
+                requested,
+                sorted(allowed_parts) if allowed_parts is not None else None,
+                all_visible,
+            ),
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+        )
+
+    # -- public API ---------------------------------------------------------
+
+    async def inspect(
+        self,
+        snapshot: PolicySnapshot,
+        principal: str,
+        target: str,
+        operation: str,
+        *,
+        queue: str | None = None,
+        job_id: str | None = None,
+        partition: str | None = None,
+        cursor: str | None = None,
+        now: float | None = None,
+    ) -> InspectionPage:
+        when = _coerce_now(now)
+        if not isinstance(snapshot, PolicySnapshot):
+            raise _invalid("snapshot must be a PolicySnapshot")
+        self._prune_revision(snapshot.revision)
+        try:
+            prepared = self._prepare(
+                snapshot,
+                principal,
+                target,
+                operation,
+                queue=queue,
+                job_id=job_id,
+                partition=partition,
+                when=when,
+            )
+        except _LocalUnavailable:
+            return InspectionPage(
+                operation=operation,
+                observed_at=None,
+                stale=False,
+                policy_revision=snapshot.revision,
+                rows=(),
+                next_cursor=None,
+                unavailable=True,
+                zero_capacity=False,
+            )
+        default_size, maximum, cursor_ttl, max_offset = (
+            _pagination_settings(snapshot)
+        )
+        offset = 0
+        if cursor is not None:
+            offset = self._decode_cursor(
+                cursor, prepared, snapshot, when, max_offset
+            )
+        view = await self._execute(prepared, snapshot, when)
+        if view.unavailable:
+            return InspectionPage(
+                operation=operation,
+                observed_at=None,
+                stale=False,
+                policy_revision=snapshot.revision,
+                rows=(),
+                next_cursor=None,
+                unavailable=True,
+                zero_capacity=False,
+            )
+        page_size = min(default_size, maximum)
+        end = offset + page_size
+        sliced = view.rows[offset:end]
+        next_cursor: str | None = None
+        if end < len(view.rows) and end <= max_offset:
+            next_cursor = self._encode_cursor(
+                prepared,
+                snapshot,
+                offset=end,
+                when=when,
+                ttl=cursor_ttl,
+            )
+        return InspectionPage(
+            operation=operation,
+            observed_at=view.observed_at,
+            stale=view.stale,
+            policy_revision=snapshot.revision,
+            rows=_copy_rows(sliced),
+            next_cursor=next_cursor,
+            unavailable=False,
+            zero_capacity=view.zero_capacity,
+        )
+
+    async def inventory(
+        self,
+        snapshot: PolicySnapshot,
+        principal: str,
+        target: str,
+        *,
+        partition: str | None = None,
+        now: float | None = None,
+    ) -> InventorySnapshot:
+        when = _coerce_now(now)
+        if not isinstance(snapshot, PolicySnapshot):
+            raise _invalid("snapshot must be a PolicySnapshot")
+        self._prune_revision(snapshot.revision)
+        try:
+            prepared = self._prepare(
+                snapshot,
+                principal,
+                target,
+                "discover_partitions",
+                queue=None,
+                job_id=None,
+                partition=partition,
+                when=when,
+            )
+        except _LocalUnavailable:
+            return InventorySnapshot(
+                observed_at=None,
+                stale=False,
+                partitions=(),
+                node_shapes=(),
+            )
+        view = await self._execute(prepared, snapshot, when)
+        if view.unavailable:
+            return InventorySnapshot(
+                observed_at=None,
+                stale=False,
+                partitions=(),
+                node_shapes=(),
+            )
+        return InventorySnapshot(
+            observed_at=view.observed_at,
+            stale=view.stale,
+            partitions=_copy_rows(view.rows),
+            node_shapes=_copy_rows(view.node_shapes),
+        )
+
+    def _unavailable_diagnosis(
+        self, record: JobRecord, *, stale: bool = False
+    ) -> dict[str, object]:
+        return {
+            "job_id": getattr(record, "job_id", None),
+            "state": None,
+            "reason": None,
+            "estimated_start": None,
+            "observed_at": None,
+            "suggestion": (
+                "Job diagnostics are unavailable; do not resubmit "
+                "automatically."
+            ),
+            "unavailable": True,
+            "stale": stale,
+        }
+
+    async def diagnose(
+        self,
+        snapshot: PolicySnapshot,
+        record: JobRecord,
+        *,
+        now: float | None = None,
+    ) -> dict[str, object]:
+        when = _coerce_now(now)
+        if not isinstance(snapshot, PolicySnapshot):
+            raise _invalid("snapshot must be a PolicySnapshot")
+        if not isinstance(record, JobRecord):
+            raise _invalid("record must be a JobRecord")
+        self._prune_revision(snapshot.revision)
+        store = self._resolve_store()
+        if store is None:
+            return self._unavailable_diagnosis(record)
+        try:
+            validate_job_id(record.job_id)
+        except Exception:
+            raise _not_found()
+        try:
+            authoritative = store.try_load_record(record.job_id)
+        except Exception:
+            authoritative = None
+        if authoritative is None:
+            raise _not_found()
+        if (
+            authoritative.job_id != record.job_id
+            or authoritative.owner_client_id != record.owner_client_id
+            or authoritative.target != record.target
+        ):
+            raise _not_found()
+        try:
+            prepared = self._prepare_diagnose_record(
+                snapshot,
+                authoritative.owner_client_id,
+                authoritative.target,
+                authoritative,
+                operator_request=False,
+            )
+        except _LocalUnavailable:
+            return self._unavailable_diagnosis(authoritative)
+        view = await self._execute(prepared, snapshot, when)
+        if view.unavailable or not view.rows:
+            return self._unavailable_diagnosis(authoritative)
+        mapping = dict(_copy_rows(view.rows[:1])[0])
+        mapping["stale"] = view.stale
+        return mapping
+
+
+# ---------------------------------------------------------------------------
+# Module-level convenience entry points
+# ---------------------------------------------------------------------------
+
+
+async def inspect_slurm(
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    operation: str,
+    *,
+    queue: str | None = None,
+    job_id: str | None = None,
+    partition: str | None = None,
+    cursor: str | None = None,
+    now: float | None = None,
+    service: SlurmInspectionService | None = None,
+) -> InspectionPage:
+    """Run one inspection operation through a default or injected service."""
+    svc = service if service is not None else SlurmInspectionService()
+    return await svc.inspect(
+        snapshot,
+        principal,
+        target,
+        operation,
+        queue=queue,
+        job_id=job_id,
+        partition=partition,
+        cursor=cursor,
+        now=now,
+    )
+
+
+async def diagnose_job(
+    snapshot: PolicySnapshot,
+    record: JobRecord,
+    *,
+    now: float | None = None,
+    principal: str | None = None,
+    service: SlurmInspectionService | None = None,
+) -> dict[str, object]:
+    """Diagnose an owned job through a default or injected service."""
+    if principal is not None:
+        if not isinstance(record, JobRecord):
+            raise _invalid("record must be a JobRecord")
+        if (
+            principal != OPERATOR_PRINCIPAL
+            and record.owner_client_id != principal
+        ):
+            raise _not_found()
+    svc = service if service is not None else SlurmInspectionService()
+    return await svc.diagnose(snapshot, record, now=now)
