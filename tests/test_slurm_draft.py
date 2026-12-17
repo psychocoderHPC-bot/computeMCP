@@ -1824,3 +1824,48 @@ async def test_e02_precondition_errors_and_result_serialization_deterministic(tm
     assert payload["authorization_guaranteed"] is False
     assert "job_id" not in payload
     assert env.helper.real_submissions == 0
+
+
+async def test_legacy_v1_draft_artifacts_and_selector_behavior_unchanged(tmp_path):
+    env = make_env(tmp_path)
+    assert env.snapshot.config_version == 1
+    draft = await create_default_draft(env)
+    assert "[targets.rosi-long.slurm.queues.gpu-long]" in draft.artifacts.toml_fragment
+    assert "config-version" not in draft.artifacts.toml_fragment
+    assert "allowed_queues" in draft.artifacts.acl_patch
+    assert "[clients.A.access." not in draft.artifacts.acl_patch
+    assert draft.artifacts.trust_status is None
+    assert "trust_status" not in draft.artifacts.to_dict()
+    assert "trust_status:" not in draft.artifacts.report
+    assert env.helper.real_submissions == 0
+    assert_no_job_records(env.store)
+
+    with pytest.raises(PolicyError) as create_env:
+        await env.service.create(
+            env.snapshot,
+            "A",
+            "rosi",
+            "gpu-long",
+            "rosi-long-env",
+            environment="development",
+            now=env.clock.now(),
+        )
+    assert create_env.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as queue_env:
+        await env.service.test_queue(
+            env.snapshot,
+            "A",
+            "rosi",
+            "long",
+            environment="development",
+            now=env.clock.now(),
+        )
+    assert queue_env.value.code == "invalid_request"
+    parsed = validate_sbatch_test_request(
+        {"queue": "long", "environment": "development"}
+    )
+    assert parsed["environment"] == "development"
+    assert "environment" not in validate_sbatch_test_request({"queue": "long"})
+    assert env.helper.test_only_requests == 0
+    assert env.helper.real_submissions == 0
+    assert_no_job_records(env.store)

@@ -1,0 +1,1437 @@
+# SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+#
+# SPDX-License-Identifier: ISC
+"""Config v2 draft, stub draft, test-only and installer acceptance tests (D2F).
+
+Named acceptance coverage for QE09, QE19 and QE20 draft/stub/test-only/installer
+portions.  Everything is offline: fake transport, recording helper, temporary
+config roots and synthetic fixture values only.  Every test fails if any path
+invokes JobManager/JobStore admission or submits a real job.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+
+from compute_mcp import jobs as jobs_module
+from compute_mcp import slurm_draft as draft_module
+from compute_mcp.config import load_config, parse_config
+from compute_mcp.jobs import JobStore, RateLimiter
+from compute_mcp.slurm_draft import (
+    InstallerError,
+    SlurmDraftService,
+    _render_generic_toml,
+    _sha256_text,
+    installer_apply,
+    installer_preview,
+    validate_sbatch_test_request,
+)
+from compute_mcp.slurm_policy import (
+    PlanInput,
+    PolicyError,
+    TestPolicy as SlurmTestPolicy,
+    build_policy_snapshot,
+    resolve_effective_plan,
+)
+from fakes.slurm_ops import FakeClock, RecordingSlurmHelper
+
+OBSERVED = "2023-11-14T22:13:20Z"
+PIN_A = "SHA256:" + "A" * 43
+PIN_B = "SHA256:" + "B" * 43
+PIN_C = "SHA256:" + "C" * 43
+PIN_D = "SHA256:" + "D" * 43
+IMAGE_DIGEST = "sha256:" + "0123456789abcdef" * 4
+CLEAN_IMAGE = "/scratch/operator/prepared/benchmark.sif"
+STORAGE_ROOT = "/scratch/operator/computemcp"
+HOME_BASE = "/scratch/operator/homes"
+CLIENT_KEY_PATH = "/home/operator/.ssh/computemcp"
+KNOWN_HOSTS_PATH = "/home/operator/.ssh/known_hosts_path"
+
+
+def base_v2_raw() -> dict:
+    return copy.deepcopy(
+        {
+            "config-version": 2,
+            "resource_pools": {
+                "rosi-site": {
+                    "max-active-jobs": 8,
+                    "max-total-nodes": 8,
+                    "max-total-gpus": 32,
+                    "max-total-cpus": 768,
+                    "max-total-memory": "8192000M",
+                    "max-submissions-per-minute": 10,
+                    "max-inspections-per-minute": 120,
+                    "max-tests-per-minute": 4,
+                }
+            },
+            "targets": {
+                "rosi": {
+                    "ssh_targets": ["rosi"],
+                    "user": "site-login",
+                    "container_user": "ubuntu",
+                    "client_key": CLIENT_KEY_PATH,
+                    "known_hosts": KNOWN_HOSTS_PATH,
+                    "route_host_key_sha256": PIN_D,
+                    "host_key_check": "on",
+                    "job_transport": "mux",
+                    "home_base": HOME_BASE,
+                    "root_mode": "fakeroot",
+                    "bundle": {
+                        "source": "computemcp-container",
+                        "provision-env": ["module load apptainer"],
+                    },
+                    "container": {
+                        "runtime": "apptainer",
+                        "storage-root": STORAGE_ROOT,
+                        "image": "docker://ubuntu:24.04",
+                        "gpus": ["nvidia"],
+                        "build-location": "login",
+                    },
+                    "allocation": {
+                        "single-node": "gpu-proportional",
+                        "multi-node": "full",
+                        "max-nodes": 2,
+                    },
+                    "slurm": {
+                        "resource-pool": "rosi-site",
+                        "default-queue": "q-v100",
+                        "inspect": {
+                            "operations": [
+                                "partitions",
+                                "jobs",
+                                "accounting",
+                                "diagnose",
+                            ],
+                            "fields": [
+                                "partition-limits",
+                                "node-shapes",
+                                "gpu-types",
+                                "own-associations",
+                            ],
+                        },
+                        "sbatch": {"ntasks-per-node": 1},
+                        "sbatch-map": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                            "exclusive": "exclusive",
+                        },
+                        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
+                        "srun-map": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
+                    },
+                    "environments": {
+                        "development": {
+                            "image": "docker://ubuntu:24.04",
+                            "gpus": ["nvidia"],
+                            "container_user": "developer",
+                            "build-location": "login",
+                        }
+                    },
+                    "queues": {
+                        "q-v100": {
+                            "partition": "gpu-v100-int",
+                            "account": "project123",
+                            "qos": "normal",
+                            "default-environment": "development",
+                            "default-time": "01:00:00",
+                            "max-time": "12:00:00",
+                            "max-nodes": 2,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 48,
+                            "max-mem-per-node": "300000M",
+                            "node": {
+                                "cpus": 48,
+                                "gpus": 4,
+                                "memory": "300000M",
+                            },
+                            "provision-env": {
+                                "login": ["module load apptainer"],
+                                "compute": [
+                                    "module load apptainer",
+                                    "module load openmpi/4.1",
+                                ],
+                            },
+                            "test": {
+                                "pairs": [
+                                    {"account": "project123", "qos": "normal"}
+                                ],
+                                "max-nodes": 1,
+                                "max-gpus-per-node": 2,
+                                "max-cpus-per-node": 24,
+                                "max-mem-per-node": "150000M",
+                                "max-time": "02:00:00",
+                                "max-attempts-per-draft": 5,
+                                "min-interval-seconds": 0,
+                            },
+                            "environments": {
+                                "development": {
+                                    "architecture": "x86_64",
+                                    "root_mode": "fakeroot",
+                                    "host_key_sha256": PIN_A,
+                                    "gpus-per-node": 1,
+                                    "walltime": "02:00:00",
+                                },
+                                "benchmark": {
+                                    "architecture": "x86_64",
+                                    "container_user": "runner",
+                                    "root_mode": "clean",
+                                    "clean-image": CLEAN_IMAGE,
+                                    "image-digest": IMAGE_DIGEST,
+                                    "host_key_sha256": PIN_B,
+                                    "gpus-per-node": 4,
+                                    "walltime": "06:00:00",
+                                },
+                            },
+                        },
+                        "q-h100": {
+                            "partition": "gpu-h100",
+                            "account": "project123",
+                            "qos": "normal",
+                            "default-environment": "development",
+                            "default-time": "00:30:00",
+                            "max-time": "04:00:00",
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 8,
+                            "max-cpus-per-node": 128,
+                            "max-mem-per-node": "1024000M",
+                            "node": {
+                                "cpus": 128,
+                                "gpus": 8,
+                                "memory": "1024000M",
+                            },
+                            "environments": {
+                                "development": {
+                                    "architecture": "x86_64",
+                                    "build-location": "compute",
+                                    "host_key_sha256": PIN_C,
+                                    "gpus-per-node": 2,
+                                    "walltime": "01:00:00",
+                                }
+                            },
+                        },
+                        "cpu-new": {},
+                        "next": {
+                            "partition": "gpu-next",
+                            "test": {
+                                "pairs": [
+                                    {"account": "project123", "qos": "normal"}
+                                ],
+                                "max-nodes": 1,
+                                "max-gpus-per-node": 1,
+                                "max-cpus-per-node": 16,
+                                "max-mem-per-node": "64000M",
+                                "max-time": "00:10:00",
+                                "max-attempts-per-draft": 5,
+                                "min-interval-seconds": 0,
+                            },
+                        },
+                    },
+                }
+            },
+            "clients": {
+                "alpaka": {
+                    "token": "tok-alpaka",
+                    "label": "Alpaka development",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 2,
+                            "queues": {
+                                "q-v100": {
+                                    "environments": [
+                                        "development",
+                                        "benchmark",
+                                    ],
+                                    "max-jobs": 2,
+                                    "test": True,
+                                },
+                                "q-h100": {
+                                    "environments": ["development"],
+                                    "max-jobs": 1,
+                                },
+                                "cpu-new": {},
+                                "next": {
+                                    "test": True,
+                                    "associations": True,
+                                },
+                            },
+                        }
+                    },
+                },
+                "restricted": {
+                    "token": "tok-restricted",
+                    "label": "Development only",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {
+                                "q-v100": {
+                                    "environments": ["development"],
+                                    "max-jobs": 1,
+                                }
+                            },
+                        }
+                    },
+                },
+                "cpuonly": {
+                    "token": "tok-cpuonly",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {"cpu-new": {}},
+                        }
+                    },
+                },
+                "stubtest": {
+                    "token": "tok-stubtest",
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {"cpu-new": {}, "next": {"test": True}},
+                        }
+                    },
+                },
+                "outsider": {"token": "tok-outsider", "access": {}},
+            },
+        }
+    )
+
+
+def node_record(partition, node="n1", *, cpus=48, memory_mib=300000, gpus=0):
+    return {
+        "partition": partition,
+        "node": node,
+        "state": "idle",
+        "state_flags": [],
+        "unavailable": False,
+        "cpus": cpus,
+        "memory_mib": memory_mib,
+        "gres": f"gpu:a100:{gpus}" if gpus else "",
+        "gpus": [{"type": "a100", "count": gpus}] if gpus else [],
+        "gpu_count": gpus,
+        "features": ["gpu"] if gpus else [],
+        "partition_state": "up",
+        "partition_unavailable": False,
+        "partition_time_limit_minutes": 60,
+        "partition_time_limit_unlimited": False,
+        "partition_node_count": 1,
+    }
+
+
+PARTITION_NODES = {
+    "gpu-v100-int": dict(cpus=48, memory_mib=300000, gpus=4),
+    "gpu-h100": dict(cpus=128, memory_mib=1024000, gpus=8),
+    "gpu-next": dict(cpus=48, memory_mib=300000, gpus=1),
+    "cpu-new": dict(cpus=48, memory_mib=300000, gpus=0),
+}
+
+
+def result(records=(), *, status="ok", code="ok"):
+    return SimpleNamespace(
+        status=status,
+        code=code,
+        records=tuple(records),
+        observed_at=OBSERVED,
+        parser_version="stub-v2",
+        remote_cost=1,
+    )
+
+
+def request_factory(*, request_id, op, kind, filters, timeout_s, max_output_bytes):
+    return SimpleNamespace(
+        request_id=request_id,
+        op=op,
+        kind=kind,
+        filters=SimpleNamespace(**filters),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+class StubTransport:
+    def __init__(self, *, handler=None, helper=None, capabilities=None):
+        self.handler = handler
+        self.helper = helper
+        self.capabilities_override = capabilities
+        self.inspect_calls = []
+        self.test_calls = []
+
+    async def inspect(self, target, request):
+        self.inspect_calls.append(SimpleNamespace(target=target, request=request))
+        if self.handler is not None:
+            outcome = self.handler(target, request)
+            if asyncio.iscoroutine(outcome):
+                outcome = await outcome
+            return outcome
+        return result([])
+
+    def capabilities(self, target):
+        if self.capabilities_override is not None:
+            return self.capabilities_override
+        return SimpleNamespace(
+            operations=frozenset({"INSPECT", "TEST_ONLY"}),
+            capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
+            inspect_operations=frozenset({"partitions"}),
+            available=True,
+        )
+
+    async def test_only(self, target, request):
+        self.test_calls.append((target, request))
+        constraints = request.constraints
+        payload = {
+            "protocol_version": 1,
+            "request_id": request.request_id,
+            "op": "TEST_ONLY",
+            "plan_digest": request.plan_digest,
+            "renderer_revision": request.renderer_revision,
+            "sbatch_argv": list(request.sbatch_argv),
+            "sbatch_script": "",
+            "constraints": {
+                "account": constraints.account,
+                "partition": constraints.partition,
+                "qos": constraints.qos,
+                "time_minutes": constraints.time_minutes,
+                "nodes": constraints.nodes,
+                "gpus_per_node": constraints.gpus_per_node,
+                "cpus_per_node": constraints.cpus_per_node,
+                "mem_mib_per_node": constraints.mem_mib_per_node,
+                "use_site_account": constraints.use_site_account,
+                "use_site_qos": constraints.use_site_qos,
+            },
+        }
+        response = self.helper.handle_json(payload)
+        return SimpleNamespace(
+            status=response.get("status"),
+            code=response.get("code", ""),
+            records=tuple(response.get("records") or ()),
+            observed_at=response.get("observed_at"),
+            parser_version=response.get("parser_version", ""),
+            remote_cost=response.get("remote_cost", 0),
+        )
+
+
+def helper_passed(helper: RecordingSlurmHelper):
+    helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "diagnostics": [],
+            }
+        ],
+    )
+
+
+@pytest.fixture(autouse=True)
+def forbid_job_manager(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("JobManager/JobStore admission must not be called")
+
+    monkeypatch.setattr(jobs_module.JobManager, "submit", boom)
+    monkeypatch.setattr(jobs_module.JobManager, "submit_managed", boom)
+    monkeypatch.setattr(jobs_module.JobStore, "reserve_intent", boom)
+    monkeypatch.setattr(jobs_module.JobStore, "authorize_dispatch", boom)
+
+
+def assert_no_job_records(store: JobStore) -> None:
+    if store.jobs_dir.exists():
+        assert not any(
+            p.name.startswith("job-") for p in store.jobs_dir.iterdir()
+        )
+
+
+def make_v2_env(tmp_path, *, raw=None, handler=None, capabilities=None):
+    raw = copy.deepcopy(raw if raw is not None else base_v2_raw())
+    cfg = parse_config(raw)
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    store = JobStore(tmp_path / "state")
+    limiter = RateLimiter(tmp_path / "state", snapshot)
+    clock = FakeClock()
+    helper = RecordingSlurmHelper(clock=clock)
+    helper_passed(helper)
+
+    def default_handler(target, request):
+        if handler is not None:
+            return handler(target, request)
+        partition = request.filters.partition
+        if request.kind == "discover_partitions":
+            if partition in PARTITION_NODES:
+                return result([node_record(partition, **PARTITION_NODES[partition])])
+            return result([])
+        if request.kind == "own_associations":
+            return result([])
+        return result([])
+
+    transport = StubTransport(
+        handler=default_handler, helper=helper, capabilities=capabilities
+    )
+    service = SlurmDraftService(
+        transport=transport,
+        job_store=store,
+        rate_limiter=limiter,
+        request_factory=request_factory,
+        state_root=tmp_path / "state",
+        clock=clock.now,
+    )
+    return SimpleNamespace(
+        raw=raw,
+        cfg=cfg,
+        snapshot=snapshot,
+        store=store,
+        limiter=limiter,
+        clock=clock,
+        helper=helper,
+        transport=transport,
+        service=service,
+    )
+
+
+def validate_merged_artifact(tmp_path, raw_base, fragment, acl_patch, new_target):
+    parsed_fragment = tomllib.loads(fragment)
+    assert "config-version" not in parsed_fragment
+    assert "clients" not in parsed_fragment
+    assert new_target in parsed_fragment["targets"]
+    parsed_acl = tomllib.loads(acl_patch)
+    assert "targets" not in parsed_acl
+    merged = copy.deepcopy(raw_base)
+    merged["targets"].update(copy.deepcopy(parsed_fragment["targets"]))
+    if "resource_pools" in parsed_fragment:
+        merged.setdefault("resource_pools", {}).update(
+            copy.deepcopy(parsed_fragment["resource_pools"])
+        )
+    for client_id, table in (parsed_acl.get("clients") or {}).items():
+        entry = merged["clients"].setdefault(
+            client_id, {"token": f"tok-synthetic-{client_id}", "access": {}}
+        )
+        entry.setdefault("access", {}).update(copy.deepcopy(table.get("access", {})))
+    if "drafts" in parsed_acl:
+        merged["drafts"] = parsed_acl["drafts"]
+    root = tmp_path / "merged-config"
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / "config.toml"
+    config_path.write_text(_render_generic_toml(merged), encoding="utf-8")
+    config_path.chmod(0o600)
+    return load_config(config_path)
+
+
+def replace_next_stub_test(snapshot, *, pairs):
+    config = snapshot.config
+    target = config.targets["rosi"]
+    policy = target.slurm_policy
+    stub = policy.queues["next"]
+    old_test = stub.test
+    new_test = SlurmTestPolicy(
+        partition=old_test.partition,
+        accounts=None,
+        qos=None,
+        pairs=pairs,
+        max_nodes=old_test.max_nodes,
+        max_gpus_per_node=old_test.max_gpus_per_node,
+        max_cpus_per_node=old_test.max_cpus_per_node,
+        max_mem_mib_per_node=old_test.max_mem_mib_per_node,
+        max_time_minutes=old_test.max_time_minutes,
+        max_attempts_per_draft=old_test.max_attempts_per_draft,
+        min_interval_seconds=old_test.min_interval_seconds,
+    )
+    new_stub = dataclasses.replace(stub, test=new_test)
+    new_policy = dataclasses.replace(
+        policy, queues=MappingProxyType({**policy.queues, "next": new_stub})
+    )
+    new_target = dataclasses.replace(target, slurm_policy=new_policy)
+    new_config = dataclasses.replace(
+        config,
+        targets={**config.targets, "rosi": new_target},
+        policy_snapshot=None,
+    )
+    return build_policy_snapshot(new_config)
+
+
+def raw_without_hooks() -> dict:
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["bundle"].pop("provision-env", None)
+    raw["targets"]["rosi"]["queues"]["q-v100"].pop("provision-env", None)
+    return raw
+
+
+def raw_with_next_runnable() -> dict:
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["queues"]["next"] = {
+        "partition": "gpu-next",
+        "account": "project123",
+        "qos": "normal",
+        "default-environment": "runtime",
+        "default-time": "00:10:00",
+        "max-time": "00:10:00",
+        "max-nodes": 1,
+        "max-gpus-per-node": 1,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "node": {"cpus": 16, "gpus": 1, "memory": "64000M"},
+        "test": {
+            "pairs": [{"account": "project123", "qos": "normal"}],
+            "max-nodes": 1,
+            "max-gpus-per-node": 1,
+            "max-cpus-per-node": 16,
+            "max-mem-per-node": "64000M",
+            "max-time": "00:10:00",
+            "max-attempts-per-draft": 5,
+            "min-interval-seconds": 0,
+        },
+        "environments": {
+            "runtime": {"gpus-per-node": 1, "walltime": "00:10:00"}
+        },
+    }
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# QE09
+# ---------------------------------------------------------------------------
+
+
+async def test_qe09_stub_draft_canonical_local_config_pending_trust_no_install_or_grant(tmp_path):
+    env = make_v2_env(tmp_path)
+    revision_before = env.snapshot.revision
+    draft = await env.service.create(
+        env.snapshot, "alpaka", "rosi", "next", "rosi-next", now=env.clock.now()
+    )
+    assert draft.status == "incomplete"
+    assert "stub_partition_not_runnable" in draft.unresolved
+    assert "provision_env_omitted" in draft.unresolved
+    artifacts = draft.artifacts
+    assert artifacts.trust_status == "pending"
+    assert artifacts.installer is None
+    assert "trust_status: pending" in artifacts.report
+    assert "pending trust" in artifacts.report.lower()
+
+    fragment = artifacts.toml_fragment
+    assert "config-version" not in fragment
+    parsed = tomllib.loads(fragment)
+    target = parsed["targets"]["rosi-next"]
+    assert "queues" in target
+    assert "slurm.queues" not in target.get("slurm", {})
+    queue = target["queues"]["next"]
+    assert queue["partition"] == "gpu-next"
+    assert queue["default-environment"] == "default"
+    assert "default" in queue["environments"]
+    assert "default" in target["environments"]
+    assert "image" in target["environments"]["default"]
+    assert target["slurm"]["inspect"]["fields"] == [
+        "gpu-types",
+        "node-shapes",
+        "own-associations",
+        "partition-limits",
+    ]
+    assert queue["test"]["pairs"] == [
+        {"account": "project123", "qos": "normal"}
+    ]
+    # Stub bounds come from the queue test policy / observed shape, never T.node.
+    assert queue["node"] == {"cpus": 16, "gpus": 1, "memory": "64000M"}
+    assert queue["max-cpus-per-node"] == 16
+    assert queue["max-gpus-per-node"] == 1
+    assert "host_key_sha256" not in queue["environments"]["default"]
+    assert "clients" not in parsed
+
+    acl = artifacts.acl_patch
+    parsed_acl = tomllib.loads(acl)
+    access = parsed_acl["clients"]["alpaka"]["access"]["rosi-next"]
+    assert access["max-jobs"] == 0
+    assert access["queues"]["next"] == {}
+    for legacy_key in (
+        "allowed_queues",
+        "queue_limits",
+        "slurm_discovery",
+        "slurm_tests",
+        "targets",
+        "job_limits",
+    ):
+        assert legacy_key not in acl
+    assert "shared-use" not in acl and "shared-create" not in acl
+
+    public_blob = "\n".join(
+        [
+            artifacts.toml_fragment,
+            artifacts.acl_patch,
+            artifacts.report,
+            artifacts.installer or "",
+        ]
+    )
+    for secret in (
+        PIN_A,
+        PIN_B,
+        PIN_C,
+        PIN_D,
+        CLEAN_IMAGE,
+        STORAGE_ROOT,
+        HOME_BASE,
+        CLIENT_KEY_PATH,
+        KNOWN_HOSTS_PATH,
+        "module load apptainer",
+        "module load openmpi/4.1",
+    ):
+        assert secret not in public_blob
+    assert not any(
+        line.lstrip().startswith("host_key_sha256 =")
+        for line in fragment.splitlines()
+    )
+
+    full = env.service.render_installer_artifacts(
+        draft, redact=False, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert full.trust_status == "pending"
+    assert full.redaction_markers == ()
+    assert full.installer is None
+    assert not any(
+        line.lstrip().startswith("host_key_sha256 =")
+        for line in full.toml_fragment.splitlines()
+    )
+    assert "module load apptainer" not in full.toml_fragment
+    assert "provision_env_omitted" in full.report
+
+    cfg = validate_merged_artifact(
+        tmp_path, env.raw, artifacts.toml_fragment, artifacts.acl_patch, "rosi-next"
+    )
+    assert "rosi-next" in cfg.targets
+    assert cfg.policy_snapshot.config_version == 2
+
+    validation = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+
+    # Test-only probe on the pending stub draft round-trips to the tested digest.
+    tested = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 20,
+    )
+    assert tested.status == "passed"
+    assert tested.submitted is False
+    assert tested.resources_allocated is False
+    assert tested.authorization_guaranteed is False
+    assert env.helper.test_only_requests == 1
+    assert env.helper.submission_requests == 0
+    assert env.helper.real_submissions == 0
+    validation2 = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now() + 20
+    )
+    assert validation2["tested_match"] is True
+    assert validation2["toml_round_trip"] is True
+    assert validation2["plan_digest"] == tested.plan_digest
+    # Discovery + test-only only: no submission, no job record, no config mutation.
+    assert env.snapshot.revision == revision_before
+    assert "rosi-next" not in env.snapshot.config.targets
+    assert all(
+        call.request.kind in ("discover_partitions", "own_associations")
+        for call in env.transport.inspect_calls
+    )
+    assert_no_job_records(env.store)
+    assert "alpaka" not in env.cfg.targets.get("rosi-next", {})
+
+
+# ---------------------------------------------------------------------------
+# QE19
+# ---------------------------------------------------------------------------
+
+
+async def test_qe19_empty_stubs_two_empty_entries_distinct_and_guesses_fail_closed(tmp_path):
+    env = make_v2_env(tmp_path)
+    calls_before = len(env.transport.inspect_calls)
+
+    # Client cpuonly has the empty queue entry; target cpu-new is an empty stub.
+    draft = await env.service.create(
+        env.snapshot, "cpuonly", "rosi", "cpu-new", "rosi-cpu", now=env.clock.now()
+    )
+    assert draft.status == "incomplete"
+    assert "stub_partition_not_runnable" in draft.unresolved
+    assert draft.artifacts.trust_status == "pending"
+    assert draft.artifacts.installer is None
+    assert "[clients.cpuonly.access.rosi-cpu]" in draft.artifacts.acl_patch
+    assert "max-jobs = 0" in draft.artifacts.acl_patch
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    target = parsed["targets"]["rosi-cpu"]
+    assert target["queues"]["cpu-new"]["partition"] == "cpu-new"
+    assert target["queues"]["cpu-new"]["node"]["gpus"] == 0
+    assert target["environments"]["default"]["gpus"] == []
+    assert target["queues"]["cpu-new"]["environments"]["default"]["gpus"] == []
+    assert "test" not in target["queues"]["cpu-new"]
+    validate_merged_artifact(
+        tmp_path, env.raw, draft.artifacts.toml_fragment, draft.artifacts.acl_patch, "rosi-cpu"
+    )
+
+    # Two empty entries are distinct: alpaka also has an empty entry and can
+    # draft independently; neither entry grants submission or test.
+    draft_alpaka = await env.service.create(
+        env.snapshot, "alpaka", "rosi", "cpu-new", "rosi-cpu-a", now=env.clock.now()
+    )
+    assert draft_alpaka.status == "incomplete"
+    assert draft_alpaka.artifacts.installer is None
+    assert "max-jobs = 0" in draft_alpaka.artifacts.acl_patch
+
+    # Without a matching client queue entry the stub is hidden (identical to
+    # an absent partition), and a target without access is denied without RPC.
+    calls_now = len(env.transport.inspect_calls)
+    with pytest.raises(PolicyError) as hidden:
+        await env.service.create(
+            env.snapshot, "restricted", "rosi", "cpu-new", "r-cpu", now=env.clock.now()
+        )
+    with pytest.raises(PolicyError) as absent:
+        await env.service.create(
+            env.snapshot, "restricted", "rosi", "cpu-missing", "r-missing", now=env.clock.now()
+        )
+    assert hidden.value.code == absent.value.code == "not_found"
+    assert hidden.value.safe_message == absent.value.safe_message
+    with pytest.raises(PolicyError) as no_target:
+        await env.service.create(
+            env.snapshot, "outsider", "rosi", "cpu-new", "o-cpu", now=env.clock.now()
+        )
+    assert no_target.value.code == "operation_denied"
+    assert len(env.transport.inspect_calls) == calls_now
+
+    # Guessed logical alias / physical partition / hidden default all fail closed.
+    for principal, selector in (
+        ("cpuonly", "gpu-next"),
+        ("restricted", "gpu-next"),
+        ("cpuonly", "gpu-v100-int"),
+        ("stubtest", "cpu-new-guess"),
+    ):
+        with pytest.raises(PolicyError) as denied:
+            await env.service.create(
+                env.snapshot, principal, "rosi", selector, f"guess-{principal}", now=env.clock.now()
+            )
+        assert denied.value.code in ("not_found", "operation_denied")
+    assert len(env.transport.inspect_calls) == calls_now
+
+    # Stub test attempts and environment selections fail closed before any RPC.
+    test_calls_before = env.helper.test_only_requests
+    with pytest.raises(PolicyError) as cpu_test:
+        await env.service.test_queue(
+            env.snapshot, "cpuonly", "rosi", "cpu-new", now=env.clock.now()
+        )
+    assert cpu_test.value.code in ("operation_denied", "invalid_request")
+    with pytest.raises(PolicyError) as stub_env:
+        await env.service.test_queue(
+            env.snapshot, "stubtest", "rosi", "next", environment="default", now=env.clock.now()
+        )
+    assert stub_env.value.code in ("plan_invalid", "invalid_request", "operation_denied")
+    with pytest.raises(PolicyError) as hidden_test:
+        await env.service.test_queue(
+            env.snapshot, "restricted", "rosi", "next", now=env.clock.now()
+        )
+    assert hidden_test.value.code == "not_found"
+    assert env.helper.test_only_requests == test_calls_before
+    with pytest.raises(PolicyError) as mixed:
+        validate_sbatch_test_request(
+            {
+                "draft_id": "draft-" + "a" * 24,
+                "revision": 1,
+                "queue": "next",
+            }
+        )
+    assert mixed.value.code == "invalid_request"
+    with pytest.raises(PolicyError) as wildcard:
+        validate_sbatch_test_request({"queue": "next", "environment": "*"})
+    assert wildcard.value.code == "invalid_request"
+    assert env.helper.real_submissions == 0
+    assert env.helper.submission_requests == 0
+    assert_no_job_records(env.store)
+
+
+# ---------------------------------------------------------------------------
+# QE20
+# ---------------------------------------------------------------------------
+
+
+async def test_qe20_stub_test_grant_only_authorized_test_probe_no_submission(tmp_path):
+    env = make_v2_env(tmp_path)
+    passed = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "next", now=env.clock.now()
+    )
+    assert passed.status == "passed"
+    assert passed.submitted is False
+    assert passed.resources_allocated is False
+    assert passed.authorization_guaranteed is False
+    assert env.helper.test_only_requests == 1
+    assert env.helper.submission_requests == 0
+    assert env.helper.real_submissions == 0
+    request = env.helper.requests[0]
+    assert request["op"] == "TEST_ONLY"
+    assert "--test-only" in request["sbatch_argv"]
+    assert "--parsable" not in request["sbatch_argv"]
+    assert request["constraints"] == {
+        "account": "project123",
+        "partition": "gpu-next",
+        "qos": "normal",
+        "time_minutes": 10,
+        "nodes": 1,
+        "gpus_per_node": 1,
+        "cpus_per_node": 16,
+        "mem_mib_per_node": 64000,
+        "use_site_account": False,
+        "use_site_qos": False,
+    }
+    target_cfg = env.snapshot.config.targets["rosi"]
+    assert len(env.transport.test_calls) == 1
+    _, test_request = env.transport.test_calls[0]
+    assert test_request.plan_digest == passed.plan_digest
+    assert_no_job_records(env.store)
+
+    # Invalid association pair on creation fails closed before any RPC.
+    calls_before = env.helper.test_only_requests
+    with pytest.raises(PolicyError) as invalid_pair:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "next",
+            "bad-next",
+            association={"account": "project999", "qos": "normal"},
+            now=env.clock.now(),
+        )
+    assert invalid_pair.value.code == "operation_denied"
+    assert env.helper.test_only_requests == calls_before
+
+    # Missing test policy pairs fail closed at probe time, no RPC.
+    empty_pairs_snap = replace_next_stub_test(env.snapshot, pairs=())
+    with pytest.raises(PolicyError) as missing_pair:
+        await env.service.test_queue(
+            empty_pairs_snap, "alpaka", "rosi", "next", now=env.clock.now() + 20
+        )
+    assert missing_pair.value.code in ("operation_denied", "invalid_request", "plan_invalid")
+    assert env.helper.test_only_requests == calls_before
+
+    # A narrowed association invalidates a prior draft and denies the probe.
+    draft = await env.service.create(
+        env.snapshot, "alpaka", "rosi", "next", "rosi-next", now=env.clock.now() + 40
+    )
+    passed_draft = await env.service.test_draft(
+        env.snapshot, "alpaka", "rosi", draft.draft_id, 1, now=env.clock.now() + 60
+    )
+    assert passed_draft.status == "passed"
+    narrowed_snap = replace_next_stub_test(
+        env.snapshot, pairs=(("project999", "normal"),)
+    )
+    calls_now = env.helper.test_only_requests
+    with pytest.raises(PolicyError) as revoked_pair:
+        await env.service.test_draft(
+            narrowed_snap,
+            "alpaka",
+            "rosi",
+            draft.draft_id,
+            1,
+            now=env.clock.now() + 80,
+        )
+    assert revoked_pair.value.code in ("operation_denied", "not_found")
+    assert env.helper.test_only_requests == calls_now
+    assert (
+        env.service.get(
+            "alpaka", draft.draft_id, 1, now=env.clock.now() + 80
+        ).tested_shapes
+        == ()
+    )
+
+    # Hidden association: restricted lacks the queue entry and is denied before RPC.
+    with pytest.raises(PolicyError) as hidden:
+        await env.service.test_draft(
+            env.snapshot, "restricted", "rosi", draft.draft_id, 1, now=env.clock.now() + 100
+        )
+    assert hidden.value.code == "not_found"
+    assert env.helper.test_only_requests == calls_now
+    assert env.helper.real_submissions == 0
+    assert env.helper.submission_requests == 0
+    assert_no_job_records(env.store)
+
+
+async def test_qe20_promotion_to_runnable_grants_no_submission_and_unsupported_site(tmp_path):
+    # Promote the stub queue to a full runnable queue without changing the
+    # client's test-only access entry: no submission rights may appear.
+    raw = raw_with_next_runnable()
+    env = make_v2_env(tmp_path / "runnable", raw=raw)
+    assert "next" in env.snapshot.config.targets["rosi"].slurm_policy.queues
+    assert (
+        "runtime"
+        in env.snapshot.config.targets["rosi"].slurm_policy.queues["next"].environments
+    )
+    access = env.snapshot.config.clients["alpaka"].slurm_policy.access["rosi"].queues["next"]
+    assert access.environments == frozenset()
+
+    calls_before = env.helper.test_only_requests
+    for mode in ("preview", "submit"):
+        with pytest.raises(PolicyError):
+            resolve_effective_plan(
+                env.snapshot,
+                PlanInput(
+                    principal="alpaka",
+                    target="rosi",
+                    kind="private",
+                    queue="next",
+                ),
+                mode=mode,
+            )
+    # Full-queue test selection also requires a granted environment; unchanged
+    # test-only stub access does not grant one.
+    with pytest.raises(PolicyError):
+        await env.service.test_queue(
+            env.snapshot, "alpaka", "rosi", "next", now=env.clock.now()
+        )
+    assert env.helper.test_only_requests == calls_before
+
+    draft = await env.service.create(
+        env.snapshot, "alpaka", "rosi", "next", "rosi-next-full", now=env.clock.now()
+    )
+    assert "stub_partition_not_runnable" in draft.unresolved or "discovery_only_source" in draft.unresolved
+    assert draft.artifacts.installer is None
+    assert draft.artifacts.trust_status == "pending"
+    assert "max-jobs = 0" in draft.artifacts.acl_patch
+    assert "environments" not in draft.artifacts.acl_patch.split("max-jobs = 0", 1)[1]
+    assert env.helper.real_submissions == 0
+    assert env.helper.submission_requests == 0
+    assert_no_job_records(env.store)
+
+    # Unsupported site capabilities fail closed before any RPC / never submit.
+    unsupported_env = make_v2_env(
+        tmp_path / "unsupported",
+        capabilities=SimpleNamespace(
+            operations=frozenset({"INSPECT", "TEST_ONLY"}),
+            capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
+            inspect_operations=frozenset({"partitions"}),
+            available=True,
+            environment_support=False,
+        ),
+    )
+    before = unsupported_env.helper.test_only_requests
+    result = await unsupported_env.service.test_queue(
+        unsupported_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=unsupported_env.clock.now(),
+    )
+    assert result.status == "unsupported"
+    assert result.submitted is False
+    assert result.resources_allocated is False
+    assert unsupported_env.helper.test_only_requests == before
+    assert unsupported_env.helper.real_submissions == 0
+    assert unsupported_env.helper.submission_requests == 0
+    assert_no_job_records(unsupported_env.store)
+
+
+# ---------------------------------------------------------------------------
+# v2 draft + installer artifacts (QE09 trust pending, separate ACL patch)
+# ---------------------------------------------------------------------------
+
+
+async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tmp_path):
+    raw = raw_without_hooks()
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert draft.status == "incomplete"  # public view redacts protected fields
+    assert draft.artifacts.trust_status == "pending"
+    assert draft.artifacts.installer is None
+    full = env.service.render_installer_artifacts(
+        draft, redact=False, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert full.trust_status == "pending"
+    assert full.installer is not None
+    assert full.redaction_markers == ()
+    assert "config-version" not in full.toml_fragment
+    assert "[clients." not in full.toml_fragment
+    assert "[clients.alpaka.access.rosi-v100]" in draft.artifacts.acl_patch
+    assert "environments = [\"default\"]" in draft.artifacts.acl_patch
+    parsed_full = tomllib.loads(full.toml_fragment)
+    queue = parsed_full["targets"]["rosi-v100"]["queues"]["q-v100"]
+    assert "host_key_sha256" not in queue["environments"]["default"]
+    assert "provision-env" not in queue
+    assert "provision-env" not in parsed_full["targets"]["rosi-v100"]["bundle"]
+    assert "default-environment" in queue
+
+    # Real v2 candidate config accepts fragment + separate ACL patch.
+    validate_merged_artifact(
+        tmp_path, raw, draft.artifacts.toml_fragment, draft.artifacts.acl_patch, "rosi-v100"
+    )
+
+    root_dir = tmp_path / "installer"
+    root_dir.mkdir()
+    config_path = root_dir / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    before_bytes = config_path.read_bytes()
+    before_clients = load_config(config_path).clients["alpaka"]
+    revision = str(load_config(config_path).policy_snapshot.revision)
+
+    preview = installer_preview(
+        config_path,
+        full.toml_fragment,
+        target_name="rosi-v100",
+        expected_revision=revision,
+        redacted=True,
+    )
+    assert preview.status == "ready"
+    assert preview.validated is True
+    assert preview.trust_status == "pending"
+    assert any("pending trust" in note for note in preview.notes)
+    assert any("ACL patch remains separate" in note for note in preview.notes)
+    assert config_path.read_bytes() == before_bytes
+    assert not (root_dir / "systems").exists()
+    diff = preview.diff
+    for secret in (
+        PIN_A,
+        PIN_B,
+        PIN_C,
+        PIN_D,
+        CLEAN_IMAGE,
+        STORAGE_ROOT,
+        HOME_BASE,
+        CLIENT_KEY_PATH,
+        KNOWN_HOSTS_PATH,
+    ):
+        assert secret not in diff
+    assert "SHA256:REDACTED" in diff or "REDACTED" in diff
+
+    # Entry-only version and ACL payloads are rejected in include fragments.
+    with pytest.raises(InstallerError) as version_fragment:
+        installer_preview(
+            config_path,
+            "config-version = 2\n" + full.toml_fragment,
+            target_name="rosi-v100",
+        )
+    assert version_fragment.value.code == "invalid_fragment"
+    with pytest.raises(InstallerError) as acl_fragment:
+        installer_preview(
+            config_path,
+            full.toml_fragment + "\n[clients.injected]\ntoken = \"x\"\naccess = {}\n",
+            target_name="rosi-v100",
+        )
+    assert acl_fragment.value.code == "acl_not_in_fragment"
+
+    # Redacted public artifact cannot be installed.
+    with pytest.raises(InstallerError) as redacted:
+        installer_preview(
+            config_path,
+            draft.artifacts.toml_fragment,
+            target_name="rosi-v100",
+        )
+    assert redacted.value.code == "unresolved_artifact"
+    assert config_path.read_bytes() == before_bytes
+
+    # Apply is explicit (confirmation digest + expected revision), idempotent,
+    # and never writes ACLs or reloads the gateway.
+    confirm = _sha256_text(full.toml_fragment)
+    with pytest.raises(InstallerError) as no_confirm:
+        installer_apply(
+            config_path,
+            full.toml_fragment,
+            target_name="rosi-v100",
+            expected_revision=revision,
+        )
+    assert no_confirm.value.code == "confirmation_required"
+    with pytest.raises(InstallerError) as no_revision:
+        installer_apply(
+            config_path,
+            full.toml_fragment,
+            target_name="rosi-v100",
+            expected_revision=None,
+            confirm_digest=confirm,
+        )
+    assert no_revision.value.code == "expected_revision_required"
+    applied = installer_apply(
+        config_path,
+        full.toml_fragment,
+        target_name="rosi-v100",
+        expected_revision=revision,
+        confirm_digest=confirm,
+    )
+    assert applied.status == "installed"
+    assert applied.trust_status == "pending"
+    destination = root_dir / "systems" / "rosi-v100.toml"
+    assert destination.is_file()
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    loaded = load_config(config_path)
+    assert "rosi-v100" in loaded.targets
+    assert loaded.clients["alpaka"].targets == before_clients.targets
+    assert loaded.clients["alpaka"].slurm_policy.access == before_clients.slurm_policy.access
+
+    after_bytes = config_path.read_bytes()
+    rerun = installer_apply(
+        config_path,
+        full.toml_fragment,
+        target_name="rosi-v100",
+        expected_revision=applied.config_revision_after,
+        confirm_digest=confirm,
+    )
+    assert rerun.status == "already_installed"
+    assert rerun.changed_files == ()
+    assert rerun.trust_status == "pending"
+    assert config_path.read_bytes() == after_bytes
+
+    # Symlink destination / conflicting destination rejection.
+    conflict_root = tmp_path / "conflict"
+    conflict_root.mkdir()
+    conflict_config = conflict_root / "config.toml"
+    conflict_config.write_text(_render_generic_toml(raw), encoding="utf-8")
+    conflict_config.chmod(0o600)
+    conflict_revision = str(load_config(conflict_config).policy_snapshot.revision)
+    systems = conflict_root / "systems"
+    systems.mkdir(mode=0o755)
+    existing = systems / "rosi-v100.toml"
+    existing.write_text(full.toml_fragment + "# other\n", encoding="utf-8")
+    existing.chmod(0o600)
+    with pytest.raises(InstallerError) as conflict:
+        installer_preview(
+            conflict_config, full.toml_fragment, target_name="rosi-v100"
+        )
+    assert conflict.value.code == "conflict"
+    existing.unlink()
+    external = conflict_root / "external.toml"
+    external.write_text("x", encoding="utf-8")
+    existing.symlink_to(external)
+    with pytest.raises(InstallerError) as symlink:
+        installer_preview(
+            conflict_config, full.toml_fragment, target_name="rosi-v100"
+        )
+    assert symlink.value.code == "symlink_rejected"
+    existing.unlink()
+
+    # A v2 fragment carrying an explicit queue-local pin reports enabled trust.
+    pinned = full.toml_fragment.replace(
+        "[targets.rosi-v100.queues.q-v100.environments.default]\n",
+        "[targets.rosi-v100.queues.q-v100.environments.default]\n"
+        f'host_key_sha256 = "{PIN_A}"\n',
+        1,
+    )
+    pinned_preview = installer_preview(
+        conflict_config,
+        pinned,
+        target_name="rosi-v100",
+        expected_revision=conflict_revision,
+    )
+    assert pinned_preview.status == "ready"
+    assert pinned_preview.trust_status == "enabled"
+
+    # Rollback: injected failure during root include rewrite leaves config and
+    # destination unchanged and reports rollback notes.
+    rollback_root = tmp_path / "rollback"
+    rollback_root.mkdir()
+    rollback_config = rollback_root / "config.toml"
+    rollback_config.write_text(_render_generic_toml(raw), encoding="utf-8")
+    rollback_config.chmod(0o600)
+    rollback_bytes = rollback_config.read_bytes()
+    rollback_revision = str(load_config(rollback_config).policy_snapshot.revision)
+    real_atomic = draft_module._atomic_write_text
+
+    def failing_atomic(path, text, *, mode=0o600):
+        if Path(path) == rollback_config:
+            raise OSError("injected write failure")
+        return real_atomic(path, text, mode=mode)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(draft_module, "_atomic_write_text", failing_atomic)
+    try:
+        with pytest.raises(InstallerError) as failed:
+            installer_apply(
+                rollback_config,
+                full.toml_fragment,
+                target_name="rosi-v100",
+                expected_revision=rollback_revision,
+                confirm_digest=confirm,
+            )
+    finally:
+        monkeypatch.undo()
+    assert failed.value.code == "apply_failed"
+    assert any("staged fragment removed" in n for n in failed.value.recovery_notes)
+    assert rollback_config.read_bytes() == rollback_bytes
+    assert not (rollback_root / "systems" / "rosi-v100.toml").exists()
+
+    # Optional staged installer script: preview by default, explicit apply.
+    script_root = tmp_path / "script"
+    script_root.mkdir()
+    script_config = script_root / "config.toml"
+    script_config.write_text(_render_generic_toml(raw), encoding="utf-8")
+    script_config.chmod(0o600)
+    script_before = script_config.read_bytes()
+    script = script_root / "configure-rosi-v100.sh"
+    script.write_text(full.installer, encoding="utf-8")
+    script.chmod(0o700)
+    sub_env = {
+        **os.environ,
+        "COMPUTEMCP_PYTHON": sys.executable,
+        "TMPDIR": str(tmp_path),
+    }
+    preview_run = subprocess.run(
+        ["sh", str(script), str(script_config)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert preview_run.returncode == 0, preview_run.stderr
+    payload = json.loads(preview_run.stdout)
+    assert payload["status"] == "ready"
+    assert payload["trust_status"] == "pending"
+    assert script_config.read_bytes() == script_before
+    assert not (script_root / "systems").exists()
+    refused = subprocess.run(
+        ["sh", str(script), str(script_config), "--apply"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert refused.returncode == 3
+    assert "COMPUTEMCP_INSTALL_CONFIRM" in refused.stderr
+    applied_run = subprocess.run(
+        ["sh", str(script), str(script_config), "--apply"],
+        env={**sub_env, "COMPUTEMCP_INSTALL_CONFIRM": confirm},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert applied_run.returncode == 0, applied_run.stderr
+    applied_payload = json.loads(applied_run.stdout)
+    assert applied_payload["status"] == "installed"
+    assert applied_payload["trust_status"] == "pending"
+    assert "rosi-v100" in load_config(script_config).targets
+
+
+async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(tmp_path):
+    env = make_v2_env(tmp_path)
+    passed = await env.service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert passed.status == "passed"
+    assert passed.submitted is False
+    assert env.helper.test_only_requests == 1
+    assert env.helper.submission_requests == 0
+    assert env.helper.real_submissions == 0
+    request = env.helper.requests[0]
+    assert request["op"] == "TEST_ONLY"
+    assert "--test-only" in request["sbatch_argv"]
+    assert "--parsable" not in request["sbatch_argv"]
+    assert request["constraints"]["partition"] == "gpu-v100-int"
+    assert request["constraints"]["account"] == "project123"
+    assert request["constraints"]["qos"] == "normal"
+    expected = resolve_effective_plan(
+        env.snapshot,
+        PlanInput(
+            principal="alpaka",
+            target="rosi",
+            kind="private",
+            queue="q-v100",
+            environment="development",
+        ),
+        mode="test",
+    )
+    assert passed.plan_digest == expected.plan_digest
+    assert_no_job_records(env.store)
+
+    # Hidden/unauthorized environment and queue fail closed before any RPC.
+    calls_before = env.helper.test_only_requests
+    with pytest.raises(PolicyError) as hidden_env:
+        await env.service.test_queue(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            environment="not-a-real-env",
+            now=env.clock.now(),
+        )
+    assert hidden_env.value.code == "not_found"
+    with pytest.raises(PolicyError) as ungranted_env:
+        await env.service.test_queue(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "q-v100",
+            environment="benchmark",
+            now=env.clock.now(),
+        )
+    assert ungranted_env.value.code in ("not_found", "operation_denied")
+    with pytest.raises(PolicyError) as no_test_grant:
+        await env.service.test_queue(
+            env.snapshot,
+            "restricted",
+            "rosi",
+            "q-v100",
+            environment="development",
+            now=env.clock.now(),
+        )
+    assert no_test_grant.value.code == "operation_denied"
+    assert env.helper.test_only_requests == calls_before
+
+    # Draft with an explicit granted environment selector and association.
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        environment="benchmark",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert "rosi-v100" in draft.artifacts.toml_fragment
+    assert draft.artifacts.trust_status == "pending"
+    validation = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now()
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+    tested = await env.service.test_draft(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        draft.draft_id,
+        1,
+        now=env.clock.now() + 20,
+    )
+    assert tested.status == "passed"
+    validation2 = await env.service.validate_offline(
+        draft, principal="alpaka", snapshot=env.snapshot, now=env.clock.now() + 20
+    )
+    assert validation2["tested_match"] is True
+    assert validation2["toml_round_trip"] is True
+    assert env.helper.real_submissions == 0
+    assert env.helper.submission_requests == 0
+    assert_no_job_records(env.store)
+
+

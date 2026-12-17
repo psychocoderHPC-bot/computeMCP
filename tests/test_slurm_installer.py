@@ -671,3 +671,49 @@ def test_d05_staged_installer_script_preview_and_apply_gating(tmp_path):
     assert rerun.returncode == 0, rerun.stderr
     assert json.loads(rerun.stdout)["status"] == "already_installed"
     assert leftovers(root) == []
+
+
+def test_legacy_installer_accepts_fragment_trust_absent_and_rejects_mixed_payloads(tmp_path):
+    root = tmp_path / "legacy"
+    root.mkdir()
+    config = write_config(root)
+    revision = current_revision(config)
+    preview = installer_preview(
+        config, FRAGMENT, target_name="rosi-long", expected_revision=revision
+    )
+    assert preview.status == "ready"
+    assert preview.validated is True
+    assert preview.trust_status is None
+    assert "trust_status" not in preview.to_dict()
+    result = installer_apply(
+        config,
+        FRAGMENT,
+        target_name="rosi-long",
+        expected_revision=revision,
+        confirm_digest=preview.fragment_digest,
+    )
+    assert result.status == "installed"
+    assert result.trust_status is None
+    assert "trust_status" not in result.to_dict()
+    assert "rosi-long" in load_config(config).targets
+
+    fresh = tmp_path / "reject"
+    fresh.mkdir()
+    config2 = write_config(fresh)
+    before = config2.read_bytes()
+    with pytest.raises(InstallerError) as acl_fragment:
+        installer_preview(
+            config2,
+            FRAGMENT + '\n[clients.injected]\ntoken = "t"\naccess = {}\n',
+            target_name="rosi-long",
+        )
+    assert acl_fragment.value.code == "acl_not_in_fragment"
+    with pytest.raises(InstallerError) as version_fragment:
+        installer_preview(
+            config2,
+            "config-version = 2\n" + FRAGMENT,
+            target_name="rosi-long",
+        )
+    assert version_fragment.value.code == "invalid_fragment"
+    assert config2.read_bytes() == before
+    assert not (fresh / "systems").exists()
