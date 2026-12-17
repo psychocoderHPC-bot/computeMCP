@@ -21,6 +21,7 @@ import base64
 import contextlib
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -57,13 +58,16 @@ from compute_mcp.ssh_backend import (
     HelperTimeout,
     HelperTruncated,
     HelperUnavailable,
+    MuxLimits,
+    RouteMuxTransport,
     build_helper_command,
     helper_environment,
     run_helper,
 )
-from compute_mcp.mux import Multiplexer
+from compute_mcp.mux import TYPED_OPERATIONS, Multiplexer
 from compute_mcp.tunnel import mux_helper_argv
 from fakes.slurm_ops import (
+    Barrier,
     DuplicateFrameError,
     HarnessTimeoutError,
     MuxTestHarness,
@@ -1967,3 +1971,471 @@ async def test_t03_transport_client_v2_mux_peer_returns_unsupported_no_frames():
     finally:
         await mux_a.close()
         await mux_b.close()
+
+
+# ---------------------------------------------------------------------------
+# Real bundled mux helper + RouteMuxTransport end-to-end (R4)
+# ---------------------------------------------------------------------------
+
+
+def _real_bundle_dir() -> Path:
+    return (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+    )
+
+
+def _make_lifecycle_tools(tmp_path: Path, *, barrier_root: Path | None = None):
+    """Create fake scheduler tools for the real typed helper lifecycle."""
+    tools_dir = tmp_path / "lifecycle-tools"
+    tools_dir.mkdir()
+    log_path = tmp_path / "lifecycle-tools.log"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    barrier_path = str(barrier_root) if barrier_root is not None else ""
+    tests_dir = str(Path(__file__).resolve().parent)
+    source = f"""#!{sys.executable}
+import base64
+import json
+import os
+import sys
+
+LOG = {str(log_path)!r}
+BARRIER_ROOT = {barrier_path!r}
+TESTS_DIR = {tests_dir!r}
+TOOL = os.path.basename(sys.argv[0])
+ARGV = sys.argv[1:]
+STDIN = sys.stdin.buffer.read()
+ENTRY = {{
+    "tool": TOOL,
+    "argv": list(ARGV),
+    "stdin": base64.b64encode(STDIN).decode("ascii"),
+    "env": dict(os.environ),
+    "cwd": os.getcwd(),
+}}
+with open(LOG, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(ENTRY, sort_keys=True) + "\\n")
+    handle.flush()
+if TOOL == "sinfo":
+    sys.stdout.write(
+        "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\\n"
+    )
+    sys.stdout.flush()
+    raise SystemExit(0)
+if TOOL == "sbatch":
+    if "--test-only" in ARGV:
+        if BARRIER_ROOT:
+            sys.path.insert(0, TESTS_DIR)
+            from fakes.slurm_ops import Barrier
+
+            Barrier("test_started", 2, root=BARRIER_ROOT, timeout=15).arrive()
+            Barrier("test_release", 2, root=BARRIER_ROOT, timeout=15).arrive()
+        sys.stdout.write("sbatch: Job validation passed (test-only)\\n")
+        sys.stdout.flush()
+        raise SystemExit(0)
+    sys.stdout.write("12345;testcluster\\n")
+    sys.stdout.flush()
+    raise SystemExit(0)
+if TOOL == "squeue":
+    sys.stdout.write(
+        "12345|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:01|(None)|gpu-node1|N/A\\n"
+    )
+    sys.stdout.flush()
+    raise SystemExit(0)
+if TOOL == "scancel":
+    raise SystemExit(0)
+raise SystemExit(2)
+"""
+    for tool in ("sinfo", "sbatch", "squeue", "scancel"):
+        path = tools_dir / tool
+        path.write_text(source, encoding="utf-8")
+        path.chmod(0o755)
+    return tools_dir, log_path
+
+
+def _read_tool_log(log_path: Path) -> list[dict]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+class _PtyRelay:
+    """Loopback relay echoing bytes for a live PTY-like mux stream."""
+
+    def __init__(self):
+        self._server = None
+        self.port = None
+        self._writers = set()
+
+    async def start(self):
+        self._server = await asyncio.start_server(
+            self._handle, "127.0.0.1", 0
+        )
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def _handle(self, reader, writer):
+        self._writers.add(writer)
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            self._writers.discard(writer)
+            writer.close()
+
+    async def stop(self):
+        if self._server is not None:
+            self._server.close()
+            for writer in list(self._writers):
+                writer.close()
+            await self._server.wait_closed()
+
+
+class _LocalMuxProcess:
+    def __init__(self, proc, on_close):
+        self._proc = proc
+        self._on_close = on_close
+        self._released = False
+        self.stdin = proc.stdin
+        self.stdout = proc.stdout
+        self.stderr = proc.stderr
+        self.exit_status = None
+
+    @property
+    def returncode(self):
+        return self._proc.returncode
+
+    def _release(self):
+        if not self._released:
+            self._released = True
+            self._on_close()
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self._proc.stdin.close()
+
+    async def wait_closed(self):
+        try:
+            await asyncio.wait_for(self._proc.wait(), 4.5)
+        except asyncio.TimeoutError:
+            self._proc.kill()
+            await self._proc.wait()
+        self.exit_status = self._proc.returncode
+        self._release()
+
+
+class _LocalMaxSessionsConnection:
+    """AsyncSSH-like connection with MaxSessions accounting and real helper."""
+
+    def __init__(self, *, max_sessions: int = 1, env=None):
+        self.max_sessions = int(max_sessions)
+        self.env = env
+        self._channels = {}
+        self.closed = False
+        self.commands: list[str] = []
+        self.processes: list[_LocalMuxProcess] = []
+        self.session_attempts = 0
+        self.sessions_opened = 0
+        self.active_sessions = 0
+        self.second_session = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    def _release_session(self) -> None:
+        self.active_sessions = max(0, self.active_sessions - 1)
+
+    async def create_process(self, command, **kwargs):
+        self.session_attempts += 1
+        if self.active_sessions >= self.max_sessions:
+            self.second_session = True
+            raise RuntimeError(
+                "MaxSessions=%d reached; refusing a second session"
+                % self.max_sessions
+            )
+        self.sessions_opened += 1
+        self.active_sessions += 1
+        self.commands.append(command)
+        argv = shlex.split(command)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self.env,
+        )
+        wrapper = _LocalMuxProcess(proc, self._release_session)
+        self.processes.append(wrapper)
+        return wrapper
+
+
+async def _read_stream_exact(stream, size, timeout=5.0):
+    received = bytearray()
+    while len(received) < size:
+        chunk = await asyncio.wait_for(
+            stream.read(size - len(received)), timeout
+        )
+        if not chunk:
+            break
+        received.extend(chunk)
+    return bytes(received)
+
+
+async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_pty(
+    tmp_path,
+):
+    bundle_dir = _real_bundle_dir()
+    mux_helper = bundle_dir / "computemcp-mux.py"
+    barrier_root = tmp_path / "barriers"
+    barrier_root.mkdir()
+    tools_dir, log_path = _make_lifecycle_tools(
+        tmp_path, barrier_root=barrier_root
+    )
+    env = dict(os.environ)
+    env.update(
+        {
+            "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools_dir),
+            "LANG": "fr_FR.UTF-8",
+            "LC_ALL": "fr_FR.UTF-8",
+            "SLURM_CONF": "/tmp/evil",
+            "SBATCH_OPTIONS": "--wrap=evil",
+            "PATH": "/tmp/evil:" + env.get("PATH", "/usr/bin:/bin"),
+        }
+    )
+    connection = _LocalMaxSessionsConnection(env=env, max_sessions=1)
+    transport = RouteMuxTransport(
+        connection,
+        (sys.executable, str(mux_helper)),
+        limits=MuxLimits(handshake_timeout=10.0),
+    )
+    relay = _PtyRelay()
+    slow_task = None
+    try:
+        assert await transport.start() == 3
+        mux = transport.mux
+        assert mux.negotiated_version == 3
+        assert mux.negotiated_capabilities == TYPED_OPERATIONS
+        target = _target(tmp_path, deploy_dir=str(bundle_dir))
+        client = SlurmOpsTransport(target, mux=transport)
+        caps = client.capabilities(target)
+        assert caps.available is True
+        assert caps.mux_protocol == 3
+        assert caps.operations == TYPED_OPERATIONS
+
+        await relay.start()
+        stream = await transport.open_stream(
+            "job-pty", f"127.0.0.1:{relay.port}", timeout=10.0
+        )
+
+        async def pty_roundtrip(data):
+            await stream.write(data)
+            return await _read_stream_exact(stream, len(data))
+
+        assert await pty_roundtrip(b"id\n") == b"id\n"
+
+        started = Barrier("test_started", 2, root=barrier_root, timeout=15)
+        release = Barrier("test_release", 2, root=barrier_root, timeout=15)
+        slow_task = asyncio.create_task(
+            client.test_only(target, _test_only("t02-real-test"))
+        )
+        await asyncio.wait_for(asyncio.to_thread(started.arrive), 10.0)
+
+        # A slow TEST_ONLY in sbatch must not starve INSPECT or the live PTY
+        # relay on the same single mux channel (MaxSessions=1).
+        inspect_result = await asyncio.wait_for(
+            client.inspect(target, _inspect("t02-real-inspect")), 8.0
+        )
+        assert inspect_result.status == "ok", inspect_result
+        assert inspect_result.records[0]["partition"] == "gpu-long"
+        assert await pty_roundtrip(b"still-live\n") == b"still-live\n"
+        assert not slow_task.done()
+
+        await asyncio.wait_for(asyncio.to_thread(release.arrive), 10.0)
+        test_result = await asyncio.wait_for(slow_task, 10.0)
+        slow_task = None
+        assert test_result.status == "ok", test_result
+        assert test_result.code == "test_passed"
+        assert test_result.records[0]["submitted"] is False
+        assert test_result.records[0]["test_only"] is True
+        entries = _read_tool_log(log_path)
+        sbatch_entries = [
+            entry for entry in entries if entry["tool"] == "sbatch"
+        ]
+        assert len(sbatch_entries) == 1
+        assert "--test-only" in sbatch_entries[0]["argv"]
+
+        assert await pty_roundtrip(b"mid\n") == b"mid\n"
+        submit_result = await client.lifecycle(
+            target, _submit("t02-real-submit")
+        )
+        assert submit_result.status == "ok", submit_result
+        assert submit_result.code == "submitted"
+        assert submit_result.records[0]["scheduler_id"] == "12345"
+        assert submit_result.records[0]["cluster"] == "testcluster"
+
+        observe_result = await client.lifecycle(
+            target, _observe("t02-real-observe")
+        )
+        assert observe_result.status == "ok", observe_result
+        assert observe_result.records[0]["state"] == "RUNNING"
+
+        cancel_result = await client.lifecycle(
+            target, _cancel("t02-real-cancel")
+        )
+        assert cancel_result.status == "ok", cancel_result
+        assert cancel_result.code == "cancel_requested"
+        assert cancel_result.records[0]["cancel_requested"] is True
+
+        assert await pty_roundtrip(b"final\n") == b"final\n"
+        entries = _read_tool_log(log_path)
+        tool_names = [entry["tool"] for entry in entries]
+        assert tool_names == ["sbatch", "sinfo", "sbatch", "squeue", "scancel"]
+        test_only_entries = [
+            entry
+            for entry in entries
+            if entry["tool"] == "sbatch" and "--test-only" in entry["argv"]
+        ]
+        submit_entries = [
+            entry
+            for entry in entries
+            if entry["tool"] == "sbatch" and "--test-only" not in entry["argv"]
+        ]
+        assert len(test_only_entries) == 1
+        assert len(submit_entries) == 1
+        assert base64.b64decode(test_only_entries[0]["stdin"]) == TRUSTED_SCRIPT
+        assert base64.b64decode(submit_entries[0]["stdin"]) == TRUSTED_SCRIPT
+        for entry in entries:
+            assert entry["env"] == {
+                "PATH": str(tools_dir),
+                "LANG": "C",
+                "LC_ALL": "C",
+            }
+            assert Path(entry["cwd"]).resolve() == bundle_dir.resolve()
+            assert not any(
+                key.startswith("SLURM_")
+                or key.startswith("SBATCH_")
+                or key in ("PYTHONPATH", "LD_PRELOAD")
+                for key in entry["env"]
+            )
+
+        # Single session, single invocation, no duplicate frames/streams.
+        assert connection.session_attempts == 1
+        assert connection.sessions_opened == 1
+        assert connection.second_session is False
+        assert len(connection.commands) == 1
+        assert "t02-real" not in connection.commands[0]
+        assert mux.stats.protocol_errors == 0
+        assert mux.stats.resets == 0
+
+        await stream.close()
+        assert await asyncio.wait_for(stream.read(16), 5.0) == b""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while mux.stats.open_streams and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert mux.stats.open_streams == 0
+
+        await transport.close()
+        assert transport.is_alive() is False
+        assert transport.mux is None
+        assert connection.processes[0].returncode is not None
+        log_count = len(_read_tool_log(log_path))
+        after_close = await client.inspect(target, _inspect("t02-real-after"))
+        assert after_close.status == "unavailable"
+        assert after_close.code == "operator_action_required"
+        assert len(_read_tool_log(log_path)) == log_count
+    finally:
+        if slow_task is not None and not slow_task.done():
+            slow_task.cancel()
+            with contextlib.suppress(
+                asyncio.CancelledError, Exception
+            ):
+                await slow_task
+        with contextlib.suppress(Exception):
+            await transport.close()
+        await relay.stop()
+
+
+async def test_t03_real_v2_mux_helper_negotiates_legacy_and_refuses_typed(
+    tmp_path,
+):
+    bundle_dir = _real_bundle_dir()
+    v2_dir = tmp_path / "v2-bundle"
+    v2_dir.mkdir()
+    v2_helper = v2_dir / "computemcp-mux.py"
+    text = (bundle_dir / "computemcp-mux.py").read_text(encoding="utf-8")
+    text = text.replace("PROTOCOL_VERSION = 3\n", "PROTOCOL_VERSION = 2\n", 1)
+    v2_helper.write_text(text, encoding="utf-8")
+    tools_dir, log_path = _make_lifecycle_tools(tmp_path)
+    env = dict(os.environ)
+    env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools_dir)
+    connection = _LocalMaxSessionsConnection(env=env, max_sessions=1)
+    transport = RouteMuxTransport(
+        connection,
+        (sys.executable, str(v2_helper)),
+        limits=MuxLimits(handshake_timeout=10.0),
+    )
+    relay = _PtyRelay()
+    try:
+        assert await transport.start() == 2
+        mux = transport.mux
+        assert mux.negotiated_version == 2
+        assert mux.negotiated_capabilities == frozenset()
+        target = _target(tmp_path, deploy_dir=str(bundle_dir))
+        client = SlurmOpsTransport(target, mux=transport)
+        caps = client.capabilities(target)
+        assert caps.available is False
+        assert caps.reason == "unsupported_protocol"
+        assert caps.operations == frozenset()
+        for call in (
+            client.inspect(target, _inspect("t03-real-inspect")),
+            client.test_only(target, _test_only("t03-real-test")),
+            client.lifecycle(target, _submit("t03-real-submit")),
+        ):
+            result = await call
+            assert result.status == "unsupported"
+            assert result.code == "unsupported_protocol"
+            assert result.remote_cost == 0
+        assert _read_tool_log(log_path) == []
+
+        await relay.start()
+        stream = await transport.open_stream(
+            "job-legacy", f"127.0.0.1:{relay.port}", timeout=10.0
+        )
+        await stream.write(b"legacy\n")
+        assert await _read_stream_exact(stream, 7) == b"legacy\n"
+        await stream.close()
+        assert await asyncio.wait_for(stream.read(16), 5.0) == b""
+        assert connection.session_attempts == 1
+        assert connection.sessions_opened == 1
+        assert connection.second_session is False
+        assert _read_tool_log(log_path) == []
+    finally:
+        with contextlib.suppress(Exception):
+            await transport.close()
+        await relay.stop()
+
+
+def test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest():
+    bundle_dir = _real_bundle_dir()
+    text = (bundle_dir / "computemcp-mux.py").read_text(encoding="utf-8")
+    ast.parse(text, filename="computemcp-mux.py", feature_version=(3, 8))
+    assert "PROTOCOL_VERSION = 3" in text
+    assert "MIN_PROTOCOL_VERSION = 2" in text
+    manifest = load_bundle_manifest("computemcp-slurm")
+    assert "computemcp-mux.py" in manifest.files
+    contents = load_bundle("computemcp-slurm")
+    assert dict(contents.files)["computemcp-mux.py"].decode("utf-8") == text

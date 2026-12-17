@@ -11,16 +11,29 @@ implementations, not just the gateway side against itself.
 """
 
 import asyncio
+import ast
+import base64
 import importlib.util
 import json
+import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
+import uuid
 
 import pytest
 
-from compute_mcp.mux import Multiplexer, OpenError, UnsupportedOperation
+from compute_mcp.mux import (
+    HEADER_STRUCT,
+    TYPED_OPERATIONS,
+    FrameType,
+    Multiplexer,
+    OpenError,
+    StreamReset,
+    UnsupportedOperation,
+)
 
 HELPER = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -30,12 +43,13 @@ HELPER = (
     / "computemcp-slurm"
     / "computemcp-mux.py"
 )
+TESTS_DIR = pathlib.Path(__file__).resolve().parent
 TIMEOUT = 10.0
 
 
-def load_helper_module():
+def load_helper_module(path=HELPER):
     spec = importlib.util.spec_from_file_location(
-        "computemcp_mux_helper", str(HELPER)
+        "computemcp_mux_helper", str(path)
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -85,23 +99,24 @@ class RelayServer:
             await self._server.wait_closed()
 
 
-async def spawn_helper():
+async def spawn_helper(helper_path=HELPER, *, env=None, **mux_kwargs):
     parent, child = socket.socketpair()
     child_fd = child.fileno()
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
-        str(HELPER),
+        str(helper_path),
         "--fd",
         str(child_fd),
         pass_fds=(child_fd,),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
+        env=env,
     )
     child.close()
     parent.setblocking(False)
     reader, writer = await asyncio.open_connection(sock=parent)
-    mux = Multiplexer(reader, writer, initiator=True)
+    mux = Multiplexer(reader, writer, initiator=True, **mux_kwargs)
     await mux.start()
     return proc, mux
 
@@ -113,6 +128,240 @@ async def stop_helper(proc, mux):
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
+
+
+class RawMuxPeer:
+    """Minimal raw frame peer for helper protocol-error checks."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+
+    async def send_frame(
+        self, frame_type, stream_id, payload=b"", *, version=3
+    ):
+        header = HEADER_STRUCT.pack(
+            version, int(frame_type), 0, stream_id, len(payload)
+        )
+        self.writer.write(header + payload)
+        await self.writer.drain()
+
+    async def send_version(self, *, version=3, min_version=2, capabilities=None):
+        body = {
+            "type": "VERSION",
+            "version": version,
+            "min_version": min_version,
+        }
+        if capabilities is not None:
+            body["capabilities"] = list(capabilities)
+        await self.send_frame(
+            FrameType.VERSION,
+            0,
+            json.dumps(body, separators=(",", ":")).encode(),
+            version=version,
+        )
+
+    async def recv_frame(self, timeout=TIMEOUT):
+        async def _inner():
+            header = await self.reader.readexactly(HEADER_STRUCT.size)
+            version, frame_type, flags, stream_id, length = (
+                HEADER_STRUCT.unpack(header)
+            )
+            payload = (
+                await self.reader.readexactly(length) if length else b""
+            )
+            return version, FrameType(frame_type), flags, stream_id, payload
+
+        return await asyncio.wait_for(_inner(), timeout)
+
+    async def recv_until(
+        self, frame_type, stream_id=None, timeout=TIMEOUT
+    ):
+        async def _inner():
+            while True:
+                version, kind, flags, sid, payload = await self.recv_frame(
+                    timeout
+                )
+                if kind is frame_type and (
+                    stream_id is None or sid == stream_id
+                ):
+                    return version, kind, flags, sid, payload
+
+        return await asyncio.wait_for(_inner(), timeout)
+
+    async def send_open(self, stream_id, *, kind=None, request_id=None, **extra):
+        body = {"type": "OPEN", "stream_id": stream_id}
+        if kind is not None:
+            body["kind"] = kind
+        if request_id is not None:
+            body["request_id"] = request_id
+        body.update(extra)
+        await self.send_frame(
+            FrameType.OPEN,
+            0,
+            json.dumps(body, separators=(",", ":")).encode(),
+        )
+
+    async def send_ping(self, version=3):
+        await self.send_frame(
+            FrameType.PING,
+            0,
+            b'{"type":"PING"}',
+            version=version,
+        )
+
+    async def send_credit(self, stream_id, credit=262144, version=3):
+        body = json.dumps(
+            {"type": "CREDIT", "stream_id": stream_id, "credit": credit},
+            separators=(",", ":"),
+        ).encode()
+        await self.send_frame(FrameType.CREDIT, 0, body, version=version)
+
+    def close(self):
+        self.writer.close()
+
+
+async def spawn_raw_helper(helper_path=HELPER, *, env=None):
+    parent, child = socket.socketpair()
+    child_fd = child.fileno()
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(helper_path),
+        "--fd",
+        str(child_fd),
+        pass_fds=(child_fd,),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    child.close()
+    parent.setblocking(False)
+    reader, writer = await asyncio.open_connection(sock=parent)
+    peer = RawMuxPeer(reader, writer)
+    version, frame_type, _flags, _sid, payload = await peer.recv_frame()
+    assert frame_type is FrameType.VERSION
+    assert version == 3
+    return proc, peer, json.loads(payload.decode("utf-8"))
+
+
+def make_v2_helper_copy(tmp_path):
+    text = HELPER.read_text(encoding="utf-8").replace(
+        "PROTOCOL_VERSION = 3\n", "PROTOCOL_VERSION = 2\n", 1
+    )
+    assert "PROTOCOL_VERSION = 2\n" in text
+    path = tmp_path / "computemcp-mux-v2.py"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def make_stub_bundle(tmp_path, name="bundle"):
+    """Copy the real mux helper next to a deterministic stub typed helper."""
+    root = tmp_path / name
+    root.mkdir()
+    calls = root / "calls"
+    calls.mkdir()
+    barriers = root / "barriers"
+    barriers.mkdir()
+    bundle = root / "deploy"
+    bundle.mkdir()
+    helper = bundle / "computemcp-mux.py"
+    shutil.copy2(HELPER, helper)
+    stub = bundle / "computemcp-slurm-ops.py"
+    stub.write_text(
+        f"""#!{sys.executable}
+import json
+import os
+import sys
+import time
+import uuid
+
+ROOT = {str(root)!r}
+CALLS = os.path.join(ROOT, "calls")
+BARRIERS = os.path.join(ROOT, "barriers")
+TESTS_DIR = {str(TESTS_DIR)!r}
+raw = sys.stdin.buffer.read()
+try:
+    request = json.loads(raw.decode("utf-8"))
+except Exception:
+    request = {{}}
+request_id = request.get("request_id") if isinstance(request, dict) else None
+op = request.get("op") if isinstance(request, dict) else None
+entry = {{
+    "argv": list(sys.argv),
+    "cwd": os.getcwd(),
+    "env": dict(os.environ),
+    "stdin": raw.decode("utf-8", "replace"),
+    "pid": os.getpid(),
+    "request_id": request_id,
+    "op": op,
+}}
+name = "%d-%s.json" % (os.getpid(), uuid.uuid4().hex)
+path = os.path.join(CALLS, name)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(entry, handle, sort_keys=True)
+    handle.flush()
+    os.fsync(handle.fileno())
+os.replace(tmp, path)
+if isinstance(request_id, str) and request_id.startswith("hang"):
+    time.sleep(30)
+if isinstance(request_id, str) and request_id.startswith("slow"):
+    sys.path.insert(0, TESTS_DIR)
+    from fakes.slurm_ops import Barrier
+
+    Barrier("started", 2, root=BARRIERS, timeout=15).arrive()
+    Barrier("release", 2, root=BARRIERS, timeout=15).arrive()
+if isinstance(request_id, str) and request_id.startswith("oversize"):
+    sys.stdout.buffer.write(b"x" * (300 * 1024))
+    sys.stdout.buffer.flush()
+    raise SystemExit(0)
+result = {{
+    "status": "ok",
+    "code": "stub_ok",
+    "records": [{{"op": op, "request_id": request_id}}],
+    "observed_at": None,
+    "parser_version": "stub-v1",
+    "remote_cost": 0,
+}}
+sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\\n")
+sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return bundle, helper, root
+
+
+def read_stub_calls(root):
+    calls = []
+    for path in sorted((root / "calls").glob("*.json")):
+        calls.append(json.loads(path.read_text(encoding="utf-8")))
+    return calls
+
+
+def stub_payload(op, request_id, **extra):
+    body = {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "op": op,
+    }
+    body.update(extra)
+    return json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+
+async def wait_pid_gone(pid, timeout=3.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return True
+        await asyncio.sleep(0.02)
+    return False
 
 
 def endpoint(relay):
@@ -301,7 +550,8 @@ def test_version_and_help_paths():
         timeout=30,
     )
     assert version.returncode == 0
-    assert "protocol 2" in version.stdout
+    assert "protocol 3" in version.stdout
+    assert "min 2" in version.stdout
 
     helped = subprocess.run(
         [sys.executable, str(HELPER), "--help"],
@@ -338,15 +588,16 @@ def test_old_python_check_errors_cleanly(monkeypatch, capsys):
     assert "99.0" in err
 
 
-async def test_v3_gateway_with_v2_helper_negotiates_legacy_only():
-    """The shipped protocol-2 mux helper negotiates down to 2 on a v3 gateway.
+async def test_v3_gateway_with_v2_helper_negotiates_legacy_only(tmp_path):
+    """An old protocol-2 mux helper negotiates down to 2 on a v3 gateway.
 
     Legacy relay streams keep working; typed v3 operations are refused locally
     with no frame written to the old helper, so the connection cannot wedge on
     an unknown OPEN kind.
     """
+    v2_helper = make_v2_helper_copy(tmp_path)
     relay = await RelayServer(b"V2:").start()
-    proc, mux = await spawn_helper()
+    proc, mux = await spawn_helper(v2_helper)
     try:
         assert mux.negotiated_version == 2
         assert mux.negotiated_capabilities == frozenset()
@@ -365,8 +616,12 @@ async def test_v3_gateway_with_v2_helper_negotiates_legacy_only():
         await relay.stop()
 
 
-async def test_v2_gateway_with_v2_helper_negotiates_and_relays():
-    """An old v2 gateway keeps the exact v2 wire behavior with the helper."""
+async def test_v2_gateway_with_v3_helper_negotiates_legacy_only():
+    """An old v2 gateway negotiates 2 with the v3 helper and keeps relay.
+
+    The helper must emit frames with the negotiated header version (2) after
+    the handshake; it never sends v3-only fields on this link.
+    """
     relay = await RelayServer(b"OLD:").start()
     parent, child = socket.socketpair()
     child_fd = child.fileno()
@@ -383,19 +638,504 @@ async def test_v2_gateway_with_v2_helper_negotiates_and_relays():
     child.close()
     parent.setblocking(False)
     reader, writer = await asyncio.open_connection(sock=parent)
+    written = []
     mux = Multiplexer(
-        reader, writer, initiator=True, version=2, min_version=2
+        reader,
+        writer,
+        initiator=True,
+        version=2,
+        min_version=2,
+        on_frame_written=lambda frame: written.append(frame),
     )
     try:
         assert await mux.start() == 2
         assert mux.negotiated_version == 2
         assert mux.negotiated_capabilities == frozenset()
+        assert mux.peer_capabilities == TYPED_OPERATIONS
         stream = await mux.open_stream(
             "legacy-v2-old", endpoint=endpoint(relay), timeout=TIMEOUT
         )
         assert await read_exactly(stream, 4) == b"OLD:"
         await stream.close()
         assert await asyncio.wait_for(stream.read(16), TIMEOUT) == b""
+        open_frames = [
+            frame for frame in written if frame.type is FrameType.OPEN
+        ]
+        assert len(open_frames) == 1
+        assert open_frames[0].version == 2
+        body = json.loads(open_frames[0].payload.decode("utf-8"))
+        assert "kind" not in body and "request_id" not in body
+        await mux.ping(TIMEOUT)
     finally:
         await stop_helper(proc, mux)
         await relay.stop()
+
+
+# ---------------------------------------------------------------------------
+# Protocol 3: typed operations on the existing single channel (R4)
+# ---------------------------------------------------------------------------
+
+
+async def test_v3_typed_operations_dispatch_to_fixed_sibling_helper_with_clean_env(
+    tmp_path,
+):
+    bundle, helper, root = make_stub_bundle(tmp_path, "typed-dispatch")
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    env = {
+        "PATH": "/tmp/evil:/usr/bin:/bin",
+        "LANG": "fr_FR.UTF-8",
+        "LC_ALL": "fr_FR.UTF-8",
+        "SLURM_CONF": "/tmp/evil",
+        "SBATCH_OPTIONS": "--wrap=evil",
+        "PYTHONPATH": str(evil),
+        "HOME": str(tmp_path),
+    }
+    proc, mux = await spawn_helper(helper, env=env)
+    try:
+        assert mux.negotiated_version == 3
+        assert mux.negotiated_capabilities == TYPED_OPERATIONS
+        expected_ops = ["INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"]
+        for op in expected_ops:
+            rid = "req-" + op.lower()
+            raw = await mux.typed_request(
+                op, rid, stub_payload(op, rid), timeout=TIMEOUT
+            )
+            result = json.loads(raw.decode("utf-8"))
+            assert result["status"] == "ok"
+            assert result["code"] == "stub_ok"
+            assert result["records"][0] == {"op": op, "request_id": rid}
+        calls = read_stub_calls(root)
+        assert len(calls) == len(expected_ops)
+        by_id = {call["request_id"]: call for call in calls}
+        assert set(by_id) == {"req-" + op.lower() for op in expected_ops}
+        fixed_script = str(bundle / "computemcp-slurm-ops.py")
+        for call in calls:
+            assert call["argv"] == [fixed_script]
+            assert pathlib.Path(call["cwd"]).resolve() == bundle.resolve()
+            assert call["env"] == {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "LANG": "C",
+                "LC_ALL": "C",
+            }
+            request = json.loads(call["stdin"])
+            assert request["op"] == call["op"]
+            assert request["request_id"] == call["request_id"]
+        assert mux.stats.protocol_errors == 0
+        await mux.ping(TIMEOUT)
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "typed-tools")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    env = dict(os.environ)
+    env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools)
+    env["SLURM_CONF"] = "/tmp/evil"
+    proc, mux = await spawn_helper(helper, env=env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-tools",
+            stub_payload("INSPECT", "req-tools"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(raw)["status"] == "ok"
+        calls = read_stub_calls(root)
+        assert len(calls) == 1
+        assert calls[0]["env"] == {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools),
+        }
+    finally:
+        await stop_helper(proc, mux)
+
+    bad_env = dict(os.environ)
+    bad_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = "relative/path"
+    proc, mux = await spawn_helper(helper, env=bad_env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-bad-tools",
+            stub_payload("INSPECT", "req-bad-tools"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "unavailable"
+        assert result["code"] == "operator_action_required"
+        assert len(read_stub_calls(root)) == 1
+        await mux.ping(TIMEOUT)
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_v3_raw_open_errors_are_isolated_and_keep_link(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "raw-open")
+    proc, peer, version_body = await spawn_raw_helper(helper)
+    try:
+        assert version_body["version"] == 3
+        assert version_body["min_version"] == 2
+        assert version_body["capabilities"] == sorted(TYPED_OPERATIONS)
+        await peer.send_version(
+            version=3, min_version=2, capabilities=["INSPECT"]
+        )
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+
+        await peer.send_open(3, kind="EXEC", request_id="r-exec")
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "unsupported_operation"
+
+        await peer.send_open(5, kind="TEST_ONLY", request_id="r-test")
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "unsupported_capability"
+
+        await peer.send_open(7, kind="INSPECT")
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "invalid_request"
+
+        await peer.send_open(
+            9,
+            kind="INSPECT",
+            request_id="r-endpoint",
+            endpoint="127.0.0.1:1",
+        )
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "invalid_request"
+
+        await peer.send_open(11, kind="INSPECT", request_id="r-ok")
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert json.loads(ok[4])["stream_id"] == 11
+        await peer.send_credit(11)
+        await peer.send_open(11, kind="INSPECT", request_id="r-dup")
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "stream already open"
+
+        request = stub_payload("INSPECT", "r-ok")
+        await peer.send_frame(FrameType.DATA, 11, request[:7], version=3)
+        await peer.send_frame(FrameType.DATA, 11, request[7:], version=3)
+        await peer.send_frame(FrameType.EOF, 11, version=3)
+        response = bytearray()
+        async def _collect():
+            while True:
+                _version, kind, _flags, sid, payload = await peer.recv_frame()
+                if sid != 11:
+                    continue
+                if kind is FrameType.DATA:
+                    response.extend(payload)
+                elif kind is FrameType.EOF:
+                    return
+        await asyncio.wait_for(_collect(), TIMEOUT)
+        result = json.loads(response.decode("utf-8"))
+        assert result["status"] == "ok"
+        assert result["records"][0] == {"op": "INSPECT", "request_id": "r-ok"}
+        assert len(read_stub_calls(root)) == 1
+
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
+async def test_v2_raw_peer_typed_open_rejected_and_legacy_relay_works():
+    relay = await RelayServer(b"V2L:").start()
+    proc, peer, _version_body = await spawn_raw_helper(HELPER)
+    try:
+        await peer.send_version(version=2, min_version=2)
+        body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 5,
+                "kind": "INSPECT",
+                "request_id": "downgrade",
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, body, version=2)
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert err[0] == 2
+        assert json.loads(err[4])["error"] == "unsupported_protocol"
+        await peer.send_ping(version=2)
+        pong = await peer.recv_until(FrameType.PONG)
+        assert pong[0] == 2
+
+        open_body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 7,
+                "job_id": "legacy-v2",
+                "endpoint": endpoint(relay),
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, open_body, version=2)
+        ok = await peer.recv_until(FrameType.OPEN_OK)
+        assert ok[0] == 2
+        await peer.recv_until(FrameType.CREDIT, 0)
+        await peer.send_credit(7, version=2)
+        banner = await peer.recv_until(FrameType.DATA, 7)
+        assert banner[0] == 2
+        assert banner[4].startswith(b"V2L:")
+        await peer.send_frame(FrameType.DATA, 7, b"echo", version=2)
+        echoed = await peer.recv_until(FrameType.DATA, 7)
+        assert echoed[4] == b"echo"
+        await peer.send_frame(FrameType.RESET, 7, b"{}", version=2)
+    finally:
+        peer.close()
+        try:
+            await asyncio.wait_for(proc.wait(), TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        await relay.stop()
+
+
+async def test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "bad-proto")
+    # Bad VERSION range fails the handshake without dispatching anything.
+    proc, peer, _body = await spawn_raw_helper(helper)
+    try:
+        await peer.send_version(version=4, min_version=4)
+        returncode = await asyncio.wait_for(proc.wait(), TIMEOUT)
+        assert returncode != 0
+    finally:
+        peer.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    assert read_stub_calls(root) == []
+
+    # Invalid VERSION capabilities is a fatal handshake error.
+    proc, peer, _body = await spawn_raw_helper(helper)
+    try:
+        await peer.send_frame(
+            FrameType.VERSION,
+            0,
+            b'{"type":"VERSION","version":3,"min_version":2,"capabilities":"bad"}',
+            version=3,
+        )
+        returncode = await asyncio.wait_for(proc.wait(), TIMEOUT)
+        assert returncode != 0
+    finally:
+        peer.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    # Unknown frame types after handshake are fatal, never dispatched.
+    proc, peer, _body = await spawn_raw_helper(helper)
+    try:
+        await peer.send_version(
+            version=3, min_version=2, capabilities=sorted(TYPED_OPERATIONS)
+        )
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+        await peer.send_frame(0x7F, 0, b"{}", version=3)
+        returncode = await asyncio.wait_for(proc.wait(), TIMEOUT)
+        assert returncode != 0
+    finally:
+        peer.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    assert read_stub_calls(root) == []
+
+
+async def test_typed_op_mismatch_and_oversize_request_fail_closed(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "guard")
+    proc, mux = await spawn_helper(helper)
+    try:
+        raw = await mux.typed_request(
+            "TEST_ONLY",
+            "req-mismatch",
+            stub_payload("SUBMIT", "req-mismatch"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "unsupported"
+        assert result["code"] == "unsupported_operation"
+        raw = await mux.typed_request(
+            "SUBMIT",
+            "req-mismatch-2",
+            stub_payload("TEST_ONLY", "req-mismatch-2"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "unsupported"
+        assert result["code"] == "unsupported_operation"
+        assert read_stub_calls(root) == []
+
+        with pytest.raises(StreamReset):
+            await mux.typed_request(
+                "INSPECT", "req-big", b"x" * 70000, timeout=TIMEOUT
+            )
+        await mux.ping(TIMEOUT)
+        good = await mux.typed_request(
+            "INSPECT",
+            "req-good",
+            stub_payload("INSPECT", "req-good"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(good)["status"] == "ok"
+        assert [c["request_id"] for c in read_stub_calls(root)] == ["req-good"]
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_typed_cancel_kills_only_target_child_and_other_streams_continue(
+    tmp_path,
+):
+    from fakes.slurm_ops import Barrier
+
+    bundle, helper, root = make_stub_bundle(tmp_path, "cancel")
+    barrier_root = root / "barriers"
+    proc, mux = await spawn_helper(helper)
+    try:
+        slow_task = asyncio.create_task(
+            mux.typed_request(
+                "TEST_ONLY",
+                "slow-1",
+                stub_payload("TEST_ONLY", "slow-1"),
+                timeout=10.0,
+            )
+        )
+        started = Barrier("started", 2, root=barrier_root, timeout=15)
+        await asyncio.wait_for(asyncio.to_thread(started.arrive), 10)
+        slow_calls = [
+            call
+            for call in read_stub_calls(root)
+            if call["request_id"] == "slow-1"
+        ]
+        assert len(slow_calls) == 1
+        slow_pid = slow_calls[0]["pid"]
+
+        fast = await mux.typed_request(
+            "OBSERVE",
+            "fast-1",
+            stub_payload("OBSERVE", "fast-1"),
+            timeout=5.0,
+        )
+        assert json.loads(fast)["status"] == "ok"
+        assert not slow_task.done()
+
+        slow_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow_task
+        assert await wait_pid_gone(slow_pid)
+        await mux.ping(TIMEOUT)
+
+        fast2 = await mux.typed_request(
+            "INSPECT",
+            "fast-2",
+            stub_payload("INSPECT", "fast-2"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(fast2)["status"] == "ok"
+        request_ids = [call["request_id"] for call in read_stub_calls(root)]
+        assert sorted(request_ids) == ["fast-1", "fast-2", "slow-1"]
+    finally:
+        await stop_helper(proc, mux)
+
+
+async def test_typed_timeout_and_response_oversize_fail_closed_isolated(tmp_path):
+    bundle, helper, root = make_stub_bundle(tmp_path, "oversize")
+    proc, mux = await spawn_helper(helper)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "oversize-1",
+            stub_payload("INSPECT", "oversize-1"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "truncated"
+        assert result["code"] == "output_truncated"
+        over_calls = read_stub_calls(root)
+        assert len(over_calls) == 1
+        assert await wait_pid_gone(over_calls[0]["pid"])
+        await mux.ping(TIMEOUT)
+        good = await mux.typed_request(
+            "INSPECT",
+            "after-oversize",
+            stub_payload("INSPECT", "after-oversize"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(good)["status"] == "ok"
+    finally:
+        await stop_helper(proc, mux)
+
+    # The helper's own wall-clock deadline is enforced in-process with a short
+    # bound; the child is killed and the link stays usable.
+    bundle2, helper2, root2 = make_stub_bundle(tmp_path, "timeout")
+    module = load_helper_module(helper2)
+    module.TYPED_DEFAULT_TIMEOUT = 0.2
+    module.TYPED_KILL_GRACE = 0.5
+    left, right = socket.socketpair()
+    left.setblocking(False)
+    right.setblocking(False)
+    helper_reader, helper_writer = await asyncio.open_connection(sock=left)
+    gw_reader, gw_writer = await asyncio.open_connection(sock=right)
+    helper_obj = module.Helper(helper_reader, helper_writer)
+    run_task = asyncio.create_task(helper_obj.run())
+    mux = Multiplexer(gw_reader, gw_writer, initiator=True)
+    await mux.start()
+    try:
+        raw = await mux.typed_request(
+            "OBSERVE",
+            "hang-1",
+            stub_payload("OBSERVE", "hang-1"),
+            timeout=5.0,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "timeout"
+        assert result["code"] == "timeout"
+        calls = read_stub_calls(root2)
+        assert len(calls) == 1 and calls[0]["request_id"] == "hang-1"
+        assert await wait_pid_gone(calls[0]["pid"])
+        await mux.ping(TIMEOUT)
+        good = await mux.typed_request(
+            "INSPECT",
+            "after-timeout",
+            stub_payload("INSPECT", "after-timeout"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(good)["status"] == "ok"
+    finally:
+        await mux.close()
+        try:
+            await asyncio.wait_for(run_task, 2.0)
+        except asyncio.TimeoutError:
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+        await helper_obj.close()
+
+
+def test_bundled_mux_helper_is_python38_v3_and_in_bundle():
+    ast.parse(
+        HELPER.read_text(encoding="utf-8"),
+        filename=HELPER.name,
+        feature_version=(3, 8),
+    )
+    module = load_helper_module()
+    assert module.PROTOCOL_VERSION == 3
+    assert module.MIN_PROTOCOL_VERSION == 2
+    assert module.TYPED_OPERATIONS == TYPED_OPERATIONS
+    from compute_mcp.bundle import load_bundle, load_bundle_manifest
+
+    contents = load_bundle("computemcp-slurm")
+    files = dict(contents.files)
+    assert files["computemcp-mux.py"].decode("utf-8") == HELPER.read_text(
+        encoding="utf-8"
+    )
+    assert "computemcp-mux.py" in load_bundle_manifest(
+        "computemcp-slurm"
+    ).files
