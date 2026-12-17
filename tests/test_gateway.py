@@ -5134,3 +5134,73 @@ async def test_e03_audit_records_success_rejection_timeout_malformed_rate_limit(
     finally:
         await env.gw.stop()
         await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# F2 legacy regression: v1/unprofiled routes keep old contracts
+# ---------------------------------------------------------------------------
+
+
+async def test_f2_legacy_preview_contract_and_environment_selector_rejected():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        status = await client.get(
+            "/v1/targets/hal", headers=auth("alpaka-token")
+        )
+        assert status.status == 200, await status.text()
+        body = await status.json()
+        # v2-only status fields stay absent on the legacy surface.
+        assert "usage" not in body
+        assert "effective_rights" not in body
+        assert body["slurm_capabilities"]["version"] == 1
+        assert body["slurm_capabilities"]["queue_environments"] is False
+        assert body["slurm_capabilities"]["config_versions"] == [1, 2]
+
+        caps = await client.get(
+            "/v1/targets/hal/slurm-capabilities",
+            headers=auth("alpaka-token"),
+        )
+        assert caps.status == 200
+        caps_body = await caps.json()
+        assert caps_body["version"] == 1
+        assert caps_body["queue_environments"] is False
+        assert caps_body["queue_profiles"] == {}
+
+        # Unknown legacy preview fields are still ignored.
+        preview = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"unknown_legacy_key": 1},
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        for key in (
+            "target",
+            "connected",
+            "planned",
+            "sbatch_args",
+            "srun_args",
+            "provision_env",
+            "root_mode",
+            "home",
+            "clean_home",
+            "shared_reuse",
+            "settings_conflict",
+            "quota_available",
+            "would_emit",
+        ):
+            assert key in preview_body, key
+        assert "environment" not in preview_body
+
+        # The new environment selector fails closed on a non-canonical target.
+        rejected = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"environment": "development"},
+        )
+        assert rejected.status == 400
+        assert (await rejected.json())["code"] == "invalid_request"
+    finally:
+        await client.close()
+        await gw.stop()
