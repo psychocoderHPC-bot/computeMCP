@@ -1,0 +1,1479 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Direct and single-channel typed Slurm transport tests (S3b).
+
+Acceptance coverage: T01 (fixed helper argv/clean env/stdin, no shell), T02
+(direct and MaxSessions=1 mux with live PTY, inspect/test/submit/observe/
+cancel/disconnect), T03 (old helper/v2 peers return unsupported with zero
+remote commands; TEST_ONLY never downgrades to submit), T04 (bundle/helper
+revision and fixed path), I04 (malformed/truncated/oversize/timeout fail
+closed, no cache, process cleanup) and D04 (TEST_ONLY is distinct and never
+touches JobManager).  E01 is covered at the transport boundary: separate
+clients never share cached results or data.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from compute_mcp import bundle as bundle_module
+from compute_mcp import jobs as jobs_module
+from compute_mcp.bundle import (
+    CapabilitySet,
+    InspectFilters,
+    InspectRequest,
+    LifecycleRequest,
+    RemoteResult,
+    SlurmOpsTransport,
+    TestConstraints,
+    TestOnlyRequest,
+    TransportClient,
+    load_bundle,
+    load_bundle_manifest,
+    slurm_ops_helper_argv,
+)
+from compute_mcp.config import (
+    BundleConfig,
+    ContainerConfig,
+    TargetConfig,
+    TransportConfig,
+)
+from compute_mcp.ssh_backend import (
+    HelperTimeout,
+    HelperTruncated,
+    HelperUnavailable,
+    build_helper_command,
+    helper_environment,
+    run_helper,
+)
+from compute_mcp.mux import Multiplexer
+from compute_mcp.tunnel import mux_helper_argv
+from fakes.slurm_ops import (
+    DuplicateFrameError,
+    HarnessTimeoutError,
+    MuxTestHarness,
+    SessionLimitExceeded,
+)
+
+PLAN_DIGEST = "sha256:" + "a" * 64
+RENDERER_REVISION = "computemcp-slurm-renderer-v1"
+TRUSTED_SCRIPT = b"#!/bin/bash\necho trusted-test-only-script\n"
+TEST_CONSTRAINTS = TestConstraints(
+    account="proj",
+    partition="gpu-long",
+    qos="normal",
+    time_minutes=10,
+    nodes=1,
+    gpus_per_node=1,
+    cpus_per_node=24,
+    mem_mib_per_node=64000,
+)
+TEST_ARGV = (
+    "--account=proj",
+    "--partition=gpu-long",
+    "--qos=normal",
+    "--time=00:10:00",
+    "--ntasks-per-node=1",
+    "--nodes=1",
+    "--gres=gpu:1",
+    "--cpus-per-task=24",
+    "--mem=64000M",
+    "--test-only",
+)
+SUBMIT_ARGV = (
+    "--account=proj",
+    "--partition=gpu-long",
+    "--qos=normal",
+    "--time=00:10:00",
+    "--ntasks-per-node=1",
+    "--nodes=1",
+    "--gres=gpu:1",
+    "--cpus-per-task=24",
+    "--mem=64000M",
+    "--job-name=computemcp-job-1",
+    "--comment=tok-abc123",
+    "--parsable",
+)
+
+
+def _target(tmp_path: Path, *, deploy_dir: str = "/scratch/agent/bundle") -> TargetConfig:
+    return TargetConfig(
+        name="rosi",
+        user="agent",
+        transport=TransportConfig(
+            kind="tunnel", ssh_targets=("rosi",), remote_port=2222
+        ),
+        client_key="/home/user/.ssh/key",
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+        container=ContainerConfig(
+            runtime="apptainer", storage_root="/scratch/agent/computemcp"
+        ),
+        bundle=BundleConfig(
+            source="computemcp-slurm", deploy_dir=deploy_dir
+        ),
+    )
+
+
+def _inspect(request_id: str = "req-inspect", kind: str = "partitions") -> InspectRequest:
+    return InspectRequest(
+        request_id=request_id,
+        op="INSPECT",
+        kind=kind,
+        filters=InspectFilters(partition="gpu-long"),
+        timeout_s=10,
+        max_output_bytes=262144,
+    )
+
+
+def _test_only(request_id: str = "req-test", **overrides) -> TestOnlyRequest:
+    values = dict(
+        request_id=request_id,
+        op="TEST_ONLY",
+        plan_digest=PLAN_DIGEST,
+        renderer_revision=RENDERER_REVISION,
+        sbatch_argv=TEST_ARGV,
+        sbatch_script=TRUSTED_SCRIPT,
+        constraints=TEST_CONSTRAINTS,
+    )
+    values.update(overrides)
+    return TestOnlyRequest(**values)
+
+
+def _submit(request_id: str = "req-submit", **overrides) -> LifecycleRequest:
+    values = dict(
+        request_id=request_id,
+        op="SUBMIT",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        scheduler_id=None,
+        correlation_token="tok-abc123",
+        rounded_walltime_minutes=10,
+        sbatch_argv=SUBMIT_ARGV,
+        sbatch_script=TRUSTED_SCRIPT,
+        renderer_revision=RENDERER_REVISION,
+        constraints=TEST_CONSTRAINTS,
+    )
+    values.update(overrides)
+    return LifecycleRequest(**values)
+
+
+def _observe(request_id: str = "req-observe") -> LifecycleRequest:
+    return LifecycleRequest(
+        request_id=request_id,
+        op="OBSERVE",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        scheduler_id="12345",
+    )
+
+
+def _cancel(request_id: str = "req-cancel") -> LifecycleRequest:
+    return LifecycleRequest(
+        request_id=request_id,
+        op="CANCEL",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        scheduler_id="12345",
+    )
+
+
+def _response(result: RemoteResult) -> bytes:
+    return json.dumps(result.to_dict(), sort_keys=True).encode("utf-8")
+
+
+def _ok_response(
+    *,
+    code: str = "ok",
+    records=(),
+    parser_version: str = "fake-1",
+    remote_cost: int = 1,
+) -> bytes:
+    return json.dumps(
+        {
+            "status": "ok",
+            "code": code,
+            "records": list(records),
+            "observed_at": "2023-11-14T22:13:20Z",
+            "parser_version": parser_version,
+            "remote_cost": remote_cost,
+        }
+    ).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Local process/fake connection helpers (no network, no real SSH)
+# ---------------------------------------------------------------------------
+
+
+class _LocalStdin:
+    def __init__(self, stream) -> None:
+        self._stream = stream
+
+    def write(self, data: bytes) -> None:
+        self._stream.write(data)
+
+    async def drain(self) -> None:
+        await self._stream.drain()
+
+    def write_eof(self) -> None:
+        write_eof = getattr(self._stream, "write_eof", None)
+        if callable(write_eof):
+            write_eof()
+        else:
+            self._stream.close()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    async def wait_closed(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._stream.wait_closed()
+
+
+class _LocalProcess:
+    def __init__(self, process) -> None:
+        self._process = process
+        self.stdin = _LocalStdin(process.stdin)
+        self.stdout = process.stdout
+        self.stderr = process.stderr
+        self.exit_status: int | None = None
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self._process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self._process.terminate()
+
+    def kill(self) -> None:
+        self.killed = True
+        if self._process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self._process.kill()
+
+    def close(self) -> None:
+        self.kill()
+
+    async def wait_closed(self) -> None:
+        if self._process.returncode is None:
+            await self._process.wait()
+        self.exit_status = self._process.returncode
+
+
+class _LocalHelperConnection:
+    """Run the fixed helper command locally with the exact env it requests."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+        self.argvs: list[tuple[str, ...]] = []
+        self.envs: list[dict[str, str]] = []
+        self.processes: list[_LocalProcess] = []
+        self.closed = False
+        self.channel_error: Exception | None = None
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def create_process(self, command, **kwargs):
+        self.commands.append(command)
+        if self.channel_error is not None:
+            raise self.channel_error
+        tokens = shlex.split(command)
+        if tokens[:2] != ["/usr/bin/env", "-i"]:
+            raise AssertionError(f"helper command is not env -i: {tokens}")
+        env: dict[str, str] = {}
+        index = 2
+        while index < len(tokens):
+            key, sep, value = tokens[index].partition("=")
+            if sep and re.match(r"^[A-Z_][A-Z0-9_]*$", key):
+                env[key] = value
+                index += 1
+                continue
+            break
+        argv = tuple(tokens[index:])
+        self.envs.append(env)
+        self.argvs.append(argv)
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        wrapped = _LocalProcess(process)
+        self.processes.append(wrapped)
+        return wrapped
+
+
+def _make_t01_tools(tmp_path: Path) -> tuple[Path, Path]:
+    """Create fixed fake scheduler tools with a shared deterministic log."""
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    log_path = tmp_path / "tools.log"
+    source = f"""#!{sys.executable}
+import base64, json, os, sys
+LOG = {str(log_path)!r}
+TOOL = os.path.basename(sys.argv[0])
+ARGV = sys.argv[1:]
+STDIN = sys.stdin.buffer.read()
+ENTRY = {{
+    "tool": TOOL,
+    "argv": ARGV,
+    "stdin": base64.b64encode(STDIN).decode("ascii"),
+    "env": dict(os.environ),
+    "cwd": os.getcwd(),
+}}
+with open(LOG, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(ENTRY, sort_keys=True) + "\\n")
+if TOOL == "sinfo":
+    sys.stdout.write(
+        "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\\n"
+    )
+    sys.stdout.flush()
+    raise SystemExit(0)
+if TOOL == "sbatch":
+    if "--test-only" in ARGV:
+        sys.stdout.write("sbatch: Job validation passed (test-only)\\n")
+        sys.stdout.flush()
+        raise SystemExit(0)
+    with open(LOG + ".real-submit", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(ARGV) + "\\n")
+    raise SystemExit(99)
+raise SystemExit(2)
+"""
+    for tool in ("sinfo", "sbatch", "scancel"):
+        path = tools_dir / tool
+        path.write_text(source, encoding="utf-8")
+        path.chmod(0o755)
+    return tools_dir, log_path
+
+
+def _read_tool_log(log_path: Path) -> list[dict]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+# ---------------------------------------------------------------------------
+# T01: fixed helper argv, clean env, typed stdin, no shell
+# ---------------------------------------------------------------------------
+
+
+async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_typed_stdin(
+    tmp_path,
+):
+    tools_dir, log_path = _make_t01_tools(tmp_path)
+    bundle_dir = (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+    )
+    target = _target(tmp_path, deploy_dir=str(bundle_dir))
+    connection = _LocalHelperConnection()
+    manifest = load_bundle_manifest("computemcp-slurm")
+    client = SlurmOpsTransport(
+        target,
+        connection=connection,
+        tools_dir=str(tools_dir),
+        timeout=20.0,
+    )
+    result = await client.inspect(target, _inspect("t01-inspect"))
+    assert result.status == "ok", result
+    assert result.code == "ok"
+    assert result.parser_version == "sinfo-delimited-v1"
+    assert result.records and result.records[0]["partition"] == "gpu-long"
+
+    helper_command = connection.commands[0]
+    tokens = shlex.split(helper_command)
+    assert tokens[:2] == ["/usr/bin/env", "-i"]
+    env_assignments = dict(
+        token.split("=", 1) for token in tokens[2:] if "=" in token and token.split("=", 1)[0].isupper()
+    )
+    assert set(env_assignments) == {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "COMPUTEMCP_SLURM_TOOLS_DIR",
+    }
+    assert env_assignments["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    assert env_assignments["LANG"] == "C"
+    assert env_assignments["LC_ALL"] == "C"
+    assert env_assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == str(tools_dir)
+    assert connection.argvs[0] == (
+        "python3",
+        str(bundle_dir / "computemcp-slurm-ops.py"),
+    )
+    # Request data is never interpolated into argv/environment/command text.
+    assert "t01-inspect" not in helper_command
+    assert "gpu-long" not in helper_command
+    assert "bash" not in helper_command
+    assert " -c " not in helper_command
+
+    records = _read_tool_log(log_path)
+    assert len(records) == 1
+    sinfo = records[0]
+    assert sinfo["tool"] == "sinfo"
+    assert sinfo["argv"] == [
+        "-h",
+        "-N",
+        "-o",
+        "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
+        "-p",
+        "gpu-long",
+    ]
+    assert sinfo["env"] == {
+        "PATH": str(tools_dir),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    assert Path(sinfo["cwd"]).resolve() == bundle_dir.resolve()
+    assert sinfo["stdin"] == ""
+
+    # TEST_ONLY uses the same fixed helper and never submits.
+    test_result = await client.test_only(target, _test_only("t01-test"))
+    assert test_result.status == "ok", test_result
+    assert test_result.code == "test_passed"
+    assert test_result.records and test_result.records[0]["submitted"] is False
+    assert test_result.records[0]["test_only"] is True
+    assert test_result.records[0]["plan_digest"] == PLAN_DIGEST
+    assert test_result.records[0]["renderer_revision"] == manifest.renderer_revision
+    assert not (Path(str(log_path) + ".real-submit")).exists()
+    records = _read_tool_log(log_path)
+    assert [entry["tool"] for entry in records] == ["sinfo", "sbatch"]
+    sbatch = records[1]
+    assert sbatch["argv"] == list(TEST_ARGV)
+    assert sbatch["env"] == {
+        "PATH": str(tools_dir),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
+    assert "--wrap" not in sbatch["argv"]
+    assert all("SLURM_" not in key and "SBATCH_" not in key for key in sbatch["env"])
+
+
+def test_t01_helper_environment_rejects_hostile_overrides():
+    env = helper_environment(tools_dir="/opt/slurm-tools")
+    assert env == {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
+    }
+    for hostile in (
+        {"LD_PRELOAD": "/tmp/x.so"},
+        {"SLURM_CONF": "/tmp/x"},
+        {"SBATCH_OPTIONS": "--wrap=evil"},
+        {"PATH": "/tmp/evil:/usr/bin"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=hostile)
+    with pytest.raises(HelperUnavailable):
+        helper_environment(tools_dir="relative/path")
+    command = build_helper_command(
+        ("python3", "/scratch/bundle/computemcp-slurm-ops.py"), env=env
+    )
+    assert "bash" not in command
+    assert "python3" in command and "computemcp-slurm-ops.py" in command
+
+
+# ---------------------------------------------------------------------------
+# T02: MaxSessions=1 mux with live PTY and the full typed lifecycle
+# ---------------------------------------------------------------------------
+
+
+async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness):
+    harness = mux_harness
+    helper = harness.helper
+    helper.set_result(
+        "INSPECT",
+        status="ok",
+        code="ok",
+        records=[{"partition": "gpu-long", "node": "gpu-node1"}],
+        observed_at="2023-11-14T22:13:20Z",
+        parser_version="sinfo-delimited-v1",
+        remote_cost=1,
+    )
+    helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "plan_digest": PLAN_DIGEST,
+                "renderer_revision": RENDERER_REVISION,
+                "diagnostics": [],
+            }
+        ],
+        observed_at="2023-11-14T22:13:20Z",
+        parser_version="sbatch-delimited-v1",
+        remote_cost=1,
+    )
+    helper.set_result(
+        "SUBMIT",
+        status="ok",
+        code="submitted",
+        records=[
+            {
+                "scheduler_id": "12345",
+                "cluster": "testcluster",
+                "managed_job_id": "job-1",
+                "plan_digest": PLAN_DIGEST,
+            }
+        ],
+        observed_at="2023-11-14T22:13:20Z",
+        parser_version="sbatch-delimited-v1",
+        remote_cost=1,
+    )
+    helper.set_result(
+        "OBSERVE",
+        status="ok",
+        code="ok",
+        records=[{"scheduler_id": "12345", "state": "RUNNING"}],
+        observed_at="2023-11-14T22:13:20Z",
+        parser_version="squeue-delimited-v1",
+        remote_cost=1,
+    )
+    helper.set_result(
+        "CANCEL",
+        status="ok",
+        code="cancel_requested",
+        records=[{"scheduler_id": "12345", "cancel_requested": True}],
+        observed_at="2023-11-14T22:13:20Z",
+        parser_version="scancel-v1",
+        remote_cost=1,
+    )
+    await harness.open_route("login")
+    mux = await harness.open_mux(route="login")
+    assert mux.negotiated_protocol == 3
+    client = SlurmOpsTransport("rosi", session=mux)
+    target = "rosi"
+
+    inspect_result = await client.inspect(target, _inspect("t02-inspect"))
+    assert inspect_result.status == "ok"
+    assert helper.real_submissions == 0
+
+    test_result = await client.test_only(target, _test_only("t02-test"))
+    assert test_result.status == "ok"
+    assert test_result.code == "test_passed"
+    assert helper.real_submissions == 0
+    assert helper.test_only_requests == 1
+    assert helper.test_only_without_flag == 0
+
+    submit_result = await client.lifecycle(target, _submit("t02-submit"))
+    assert submit_result.status == "ok"
+    assert submit_result.code == "submitted"
+    assert helper.real_submissions == 1
+    assert helper.submission_requests == 1
+    submit_request = [
+        req for req in helper.requests if req.get("op") == "SUBMIT"
+    ][-1]
+    assert set(submit_request) == {
+        "protocol_version",
+        "request_id",
+        "op",
+        "plan_digest",
+        "managed_job_id",
+        "scheduler_id",
+        "correlation_token",
+        "rounded_walltime_minutes",
+        "sbatch_argv",
+        "sbatch_script",
+    }
+    assert submit_request["protocol_version"] == 1
+    assert submit_request["sbatch_argv"] == list(SUBMIT_ARGV)
+    assert base64.b64decode(submit_request["sbatch_script"]) == TRUSTED_SCRIPT
+
+    observe_result = await client.lifecycle(target, _observe("t02-observe"))
+    assert observe_result.status == "ok"
+    assert observe_result.records[0]["state"] == "RUNNING"
+    cancel_result = await client.lifecycle(target, _cancel("t02-cancel"))
+    assert cancel_result.status == "ok"
+    assert cancel_result.code == "cancel_requested"
+
+    # A live PTY on a separate container route does not disturb the single
+    # login session; the login route still has exactly one session.
+    await harness.open_route("container")
+    pty = await harness.open_pty(route="container")
+    await pty.write("id\n")
+    assert await pty.read() == b"id\n"
+    assert harness.active_sessions == 2  # one per route, never two on login
+    assert harness.second_session_detected is False
+
+    await harness.disconnect("login")
+    assert mux.is_open is False
+    closed_result = await client.inspect(target, _inspect("t02-after-close"))
+    assert closed_result.status == "unavailable"
+    assert closed_result.code == "operator_action_required"
+    await pty.close()
+    await harness.disconnect("container")
+    await harness.close()
+
+    assert harness.sessions_opened == 2
+    assert harness.sessions_attempted == 2
+    assert harness.second_session_detected is False
+    assert harness.leaked_streams == 0
+    assert harness.leaked_processes == 0
+    assert harness.duplicate_frames == 0
+    harness.assert_clean()
+    assert helper.real_submissions == 1
+    assert helper.submission_requests == 1
+    assert [cmd.command for cmd in harness.commands] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+    ]
+    for command in harness.commands:
+        assert command.argv[0] == "computemcp-mux.py"
+        assert command.argv[1] == command.command
+        assert command.raw["transport"] == "mux"
+
+
+async def test_t02_direct_max_sessions_one_never_opens_second_session(mux_harness):
+    harness = mux_harness
+    helper = harness.helper
+    helper.set_result(
+        "INSPECT",
+        status="ok",
+        code="ok",
+        records=[{"partition": "gpu-long"}],
+        parser_version="sinfo-delimited-v1",
+        remote_cost=1,
+    )
+    helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[{"submitted": False, "test_only": True, "exit_status": 0}],
+        parser_version="sbatch-delimited-v1",
+        remote_cost=1,
+    )
+    await harness.open_route("login")
+    direct = await harness.open_direct(route="login")
+    client = TransportClient("rosi", session=direct)
+    inspect_result = await client.inspect("rosi", _inspect("t02-direct-inspect"))
+    assert inspect_result.status == "ok"
+    test_result = await client.test_only("rosi", _test_only("t02-direct-test"))
+    assert test_result.status == "ok"
+    assert helper.real_submissions == 0
+    # The direct channel holds the route's only session; a second session on
+    # the same connection is refused rather than opened.
+    with pytest.raises(SessionLimitExceeded):
+        await harness.open_pty(route="login")
+    assert harness.second_session_detected is True
+    # The container route is separate and still works.
+    await harness.open_route("container")
+    pty = await harness.open_pty(route="container")
+    await pty.write("echo ok\n")
+    assert await pty.read() == b"echo ok\n"
+    await direct.close()
+    await harness.disconnect("login")
+    assert inspect_result.status == "ok"
+    # Direct harness records the fixed helper path and clean env.
+    commands = [cmd for cmd in harness.commands if cmd.raw.get("transport") == "direct"]
+    assert [cmd.command for cmd in commands] == ["INSPECT", "TEST_ONLY"]
+    for command in commands:
+        assert command.argv[0] == str(helper.script_path)
+        assert command.argv[1] == command.command
+        assert command.env.get("LANG") == "C"
+        command.assert_clean_env()
+    await pty.close()
+    await harness.disconnect("container")
+    await harness.close()
+    harness.assert_clean(allow=("second_session",))
+    assert harness.leaked_streams == 0
+    assert helper.real_submissions == 0
+
+
+# ---------------------------------------------------------------------------
+# T03: old helper / v2 peers fail closed with no remote command
+# ---------------------------------------------------------------------------
+
+
+async def test_t03_v2_session_returns_unsupported_without_remote_commands(
+    mux_harness_factory,
+):
+    harness = mux_harness_factory("old-helper", protocol=2)
+    await harness.open_route("login")
+    mux = await harness.open_mux(route="login")
+    assert mux.negotiated_protocol == 2
+    assert mux.capabilities == frozenset()
+    client = SlurmOpsTransport("rosi", session=mux)
+    caps = client.capabilities("rosi")
+    assert caps.available is False
+    assert caps.operations == frozenset()
+    assert caps.reason == "unsupported_protocol"
+    assert await client.capabilities("rosi") == caps
+
+    for call in (
+        lambda: client.inspect("rosi", _inspect("t03-inspect")),
+        lambda: client.test_only("rosi", _test_only("t03-test")),
+        lambda: client.lifecycle("rosi", _submit("t03-submit")),
+    ):
+        result = await call()
+        assert result.status == "unsupported"
+        assert result.code in ("unsupported_protocol", "unsupported_capability")
+        assert result.remote_cost == 0
+    # No helper invocation and no recorded remote command for unsupported ops.
+    assert harness.helper.requests == []
+    assert harness.helper.real_submissions == 0
+    assert harness.helper.submission_requests == 0
+    assert harness.commands == []
+
+    # Legacy relay streams remain usable on the v2 peer.
+    stream = mux.open_stream(kind="legacy", request_id="legacy-1")
+    stream.send(b"relay-bytes")
+    assert stream.recv() == b"relay-bytes"
+    stream.close()
+    await harness.disconnect("login")
+    await harness.close()
+    harness.assert_clean()
+
+
+async def test_t03_direct_old_helper_capability_returns_unsupported_without_call(
+    mux_harness_factory,
+):
+    harness = mux_harness_factory("old-direct", protocol=2)
+    await harness.open_route("login")
+    direct = await harness.open_direct(route="login")
+    client = SlurmOpsTransport("rosi", session=direct)
+    caps = client.capabilities("rosi")
+    assert caps.operations == frozenset()
+    assert caps.reason == "unsupported_capability"
+    result = await client.test_only("rosi", _test_only("t03-old-direct"))
+    assert result.status == "unsupported"
+    assert result.code == "unsupported_capability"
+    assert harness.helper.requests == []
+    assert harness.helper.real_submissions == 0
+    assert harness.commands == []
+    await direct.close()
+    await harness.disconnect("login")
+    await harness.close()
+    harness.assert_clean()
+
+
+async def test_t03_test_only_missing_flag_or_mixed_op_never_downgrades_to_submit(
+    mux_harness,
+):
+    harness = mux_harness
+    await harness.open_route("login")
+    mux = await harness.open_mux(route="login")
+    client = SlurmOpsTransport("rosi", session=mux)
+    argv = tuple(arg for arg in TEST_ARGV if arg != "--test-only")
+    missing = await client.test_only(
+        "rosi",
+        _test_only(
+            "t03-noflag",
+            sbatch_argv=argv,
+        ),
+    )
+    assert missing.status == "rejected"
+    assert missing.code == "test_only_required"
+    mixed = await client.test_only(
+        "rosi", _test_only("t03-mixed", op="SUBMIT")
+    )
+    assert mixed.status == "unsupported"
+    assert mixed.code == "unsupported_operation"
+    # A LifecycleRequest claiming TEST_ONLY is rejected before any RPC.
+    lifecycle_mixed = await client.lifecycle(
+        "rosi",
+        LifecycleRequest(request_id="t03-lifecycle-mixed", op="TEST_ONLY"),
+    )
+    assert lifecycle_mixed.status == "unsupported"
+    assert lifecycle_mixed.code == "unsupported_operation"
+    assert harness.helper.requests == []
+    assert harness.helper.submission_requests == 0
+    assert harness.helper.real_submissions == 0
+    assert harness.commands == []
+    await harness.close()
+    harness.assert_clean()
+
+
+# ---------------------------------------------------------------------------
+# T04: client/bundle revision, manifest and fixed helper path
+# ---------------------------------------------------------------------------
+
+
+async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
+    manifest = load_bundle_manifest("computemcp-slurm")
+    contents = load_bundle("computemcp-slurm")
+    assert contents.manifest == manifest
+    assert manifest.helper == "computemcp-slurm-ops.py"
+    assert manifest.helper_protocol == 1
+    assert manifest.min_helper_protocol == 1
+    assert manifest.renderer_revision == RENDERER_REVISION
+    assert frozenset(manifest.operations) == frozenset(
+        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+    )
+    names = {name for name, _ in contents.files}
+    assert set(manifest.files) == names
+    for required in (
+        "computemcp-provision.sh",
+        "computemcp-container.sh",
+        "computemcp-job.sh",
+        "computemcp-relay.py",
+        "computemcp-mux.py",
+        "computemcp-slurm-ops.py",
+        "bundle-manifest.json",
+    ):
+        assert required in names
+    assert slurm_ops_helper_argv("/scratch/agent/bundle") == (
+        "python3",
+        "/scratch/agent/bundle/computemcp-slurm-ops.py",
+    )
+    with pytest.raises(bundle_module.BundleError):
+        slurm_ops_helper_argv("relative/dir")
+    with pytest.raises(bundle_module.BundleError):
+        slurm_ops_helper_argv("/scratch/bad\ndir")
+
+    target = _target(Path("/tmp"))
+    captured: list[tuple] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        captured.append((tuple(helper_argv), bytes(stdin), dict(env)))
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(code="ok", records=[{"partition": "gpu"}], remote_cost=1),
+            stderr=b"",
+        )
+
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    caps = client.capabilities(target)
+    assert isinstance(caps, CapabilitySet)
+    assert caps.helper_protocol == 1
+    assert caps.renderer_revision == RENDERER_REVISION
+    assert caps.parser_version == manifest.parser_version
+    assert caps.bundle_revision == manifest.bundle_revision
+    assert caps.bundle_digest == contents.digest
+    assert "INSPECT" in caps.operations
+    assert "TEST_ONLY" in caps.operations
+    assert await client.capabilities(target) == caps
+    result = await client.inspect(target, _inspect("t04-inspect"))
+    assert result.status == "ok"
+    assert len(captured) == 1
+    helper_argv, stdin_bytes, env = captured[0]
+    assert helper_argv == (
+        "python3",
+        "/scratch/agent/bundle/computemcp-slurm-ops.py",
+    )
+    assert set(env) == {"PATH", "LANG", "LC_ALL"}
+    payload = json.loads(stdin_bytes.decode("utf-8"))
+    assert payload["op"] == "INSPECT"
+    assert payload["protocol_version"] == 1
+    assert payload["request_id"] == "t04-inspect"
+
+
+def test_t04_manifest_validation_rejects_revision_and_file_mismatch():
+    manifest = load_bundle_manifest("computemcp-slurm")
+    raw = json.loads(
+        (
+            Path(bundle_module.__file__).resolve().parent
+            / "bundles"
+            / "computemcp-slurm"
+            / "bundle-manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    names, data = bundle_module._read_bundle_files("computemcp-slurm")
+    assert bundle_module._parse_manifest("computemcp-slurm", names, data).helper_protocol == 1
+    bad = dict(raw)
+    bad["helper_protocol"] = 2
+    bad_data = dict(data)
+    bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
+    with pytest.raises(bundle_module.BundleError):
+        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+    bad_files = dict(raw)
+    bad_files["files"] = [name for name in names if name != "computemcp-mux.py"]
+    bad_data["bundle-manifest.json"] = json.dumps(bad_files).encode("utf-8")
+    with pytest.raises(bundle_module.BundleError):
+        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+    bad_helper = dict(raw)
+    bad_helper["helper"] = "other.py"
+    bad_data["bundle-manifest.json"] = json.dumps(bad_helper).encode("utf-8")
+    with pytest.raises(bundle_module.BundleError):
+        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+
+
+# ---------------------------------------------------------------------------
+# I04: malformed/oversized/timeout fail closed, no cache, cleanup
+# ---------------------------------------------------------------------------
+
+
+async def test_i04_malformed_truncated_oversize_fail_closed_without_cache():
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    responses = [
+        b'{"status": "ok", ',
+        b"\x01\x02\x03not-json",
+        b'{"status":"ok","status":"ok","code":"","records":[],'
+        b'"observed_at":null,"parser_version":"p","remote_cost":0}',
+        json.dumps(
+            {
+                "status": "ok",
+                "code": "ok",
+                "records": [{"big": "x" * 300}],
+                "observed_at": None,
+                "parser_version": "p",
+                "remote_cost": 1,
+            }
+        ).encode("utf-8"),
+        _ok_response(code="ok", records=[{"partition": "fresh"}], remote_cost=1),
+    ]
+    calls: list[bytes] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        calls.append(bytes(stdin))
+        return SimpleNamespace(
+            exit_status=0, stdout=responses.pop(0), stderr=b""
+        )
+
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+        max_response_bytes=256,
+    )
+    malformed = await client.inspect(target, _inspect("i04-malformed"))
+    assert malformed.status == "inconclusive"
+    assert malformed.code == "malformed_response"
+    assert malformed.records == ()
+    assert malformed.remote_cost == 0
+
+    control = await client.inspect(target, _inspect("i04-control"))
+    assert control.status == "inconclusive"
+    assert control.code == "malformed_response"
+
+    duplicate = await client.inspect(target, _inspect("i04-duplicate"))
+    assert duplicate.status == "inconclusive"
+    assert duplicate.code == "malformed_response"
+
+    oversize = await client.inspect(target, _inspect("i04-oversize"))
+    assert oversize.status == "truncated"
+    assert oversize.code == "output_truncated"
+
+    fresh = await client.inspect(target, _inspect("i04-fresh"))
+    assert fresh.status == "ok"
+    assert fresh.records[0]["partition"] == "fresh"
+    # Every operation reached the helper: results are never cached.
+    assert len(calls) == 5
+    assert fresh is not malformed
+
+
+async def test_i04_timeout_cancel_and_oversize_process_cleanup():
+    # Timeout and cancellation terminate the helper process.
+    class _HangingReader:
+        async def read(self, _n=-1):
+            await asyncio.Event().wait()
+
+    class _FakeProcess:
+        def __init__(self) -> None:
+            self.stdin = None
+            self.stdout = _HangingReader()
+            self.stderr = _HangingReader()
+            self.exit_status = None
+            self.calls: list[str] = []
+            self._closed = asyncio.Event()
+
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+
+        def kill(self) -> None:
+            self.calls.append("kill")
+            self._closed.set()
+
+        def close(self) -> None:
+            self.calls.append("close")
+
+        async def wait_closed(self) -> None:
+            if not self._closed.is_set():
+                await self._closed.wait()
+
+    class _Conn:
+        def __init__(self, process_factory) -> None:
+            self.process_factory = process_factory
+            self.commands: list[str] = []
+            self.processes: list[_FakeProcess] = []
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def create_process(self, command, **kwargs):
+            self.commands.append(command)
+            process = self.process_factory()
+            self.processes.append(process)
+            return process
+
+    conn = _Conn(_FakeProcess)
+    with pytest.raises(HelperTimeout):
+        await run_helper(
+            conn,
+            ("python3", "/bundle/computemcp-slurm-ops.py"),
+            stdin=b"{}",
+            timeout=0.05,
+            kill_grace=0.05,
+        )
+    assert "terminate" in conn.processes[0].calls
+    assert "kill" in conn.processes[0].calls
+    assert conn.closed is False  # run_helper never discards/redials the route
+
+    # Cancellation also kills the child process.
+    conn2 = _Conn(_FakeProcess)
+    task = asyncio.create_task(
+        run_helper(
+            conn2,
+            ("python3", "/bundle/computemcp-slurm-ops.py"),
+            stdin=b"{}",
+            timeout=30.0,
+            kill_grace=0.05,
+        )
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "kill" in conn2.processes[0].calls
+
+    # Oversize combined output is truncated and the process is killed.
+    class _BigReader:
+        def __init__(self, chunks) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            return b""
+
+    class _BigProcess:
+        def __init__(self) -> None:
+            self.stdin = None
+            self.stdout = _BigReader([b"x" * 200])
+            self.stderr = _BigReader([b"e" * 200])
+            self.exit_status = 0
+            self.calls: list[str] = []
+
+        def terminate(self) -> None:
+            self.calls.append("terminate")
+
+        def kill(self) -> None:
+            self.calls.append("kill")
+
+        def close(self) -> None:
+            self.calls.append("close")
+
+        async def wait_closed(self) -> None:
+            return None
+
+    conn3 = _Conn(_BigProcess)
+    with pytest.raises(HelperTruncated):
+        await run_helper(
+            conn3,
+            ("python3", "/bundle/computemcp-slurm-ops.py"),
+            stdin=b"{}",
+            timeout=2.0,
+            max_output_bytes=64,
+            kill_grace=0.05,
+        )
+    assert "kill" in conn3.processes[0].calls
+
+    # A refused channel is unavailable and never redials/discards.
+    class _ChannelErr(Exception):
+        pass
+
+    class _RefusingConn:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def create_process(self, command, **kwargs):
+            self.commands.append(command)
+            raise _ChannelErr("channel refused")
+
+    refusing = _RefusingConn()
+    with pytest.raises(HelperUnavailable):
+        await run_helper(
+            refusing,
+            ("python3", "/bundle/computemcp-slurm-ops.py"),
+            timeout=1.0,
+        )
+    assert refusing.closed is False
+
+
+async def test_i04_transport_maps_timeout_and_no_cache_across_clients():
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+
+    async def timeout_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        raise HelperTimeout("deadline")
+
+    timeout_client = TransportClient(
+        target,
+        helper_runner=timeout_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    timed = await timeout_client.inspect(target, _inspect("i04-timeout"))
+    assert timed.status == "timeout"
+    assert timed.code == "timeout"
+
+    outputs = [
+        _ok_response(records=[{"client": "A"}], remote_cost=1),
+        _ok_response(records=[{"client": "B"}], remote_cost=1),
+    ]
+    counters = {"a": 0, "b": 0}
+    lock = asyncio.Lock()
+
+    def make_runner(key: str):
+        async def runner(
+            connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+        ):
+            async with lock:
+                counters[key] += 1
+                data = outputs.pop(0)
+            return SimpleNamespace(exit_status=0, stdout=data, stderr=b"")
+
+        return runner
+
+    client_a = TransportClient(
+        target,
+        helper_runner=make_runner("a"),
+        deploy_dir="/scratch/agent/bundle",
+    )
+    client_b = TransportClient(
+        target,
+        helper_runner=make_runner("b"),
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result_a = await client_a.inspect(target, _inspect("i04-a"))
+    result_b = await client_b.inspect(target, _inspect("i04-a"))
+    assert result_a.records[0]["client"] == "A"
+    assert result_b.records[0]["client"] == "B"
+    assert counters == {"a": 1, "b": 1}
+    # Same client, second call is a fresh remote operation.
+    outputs.append(_ok_response(records=[{"client": "A2"}], remote_cost=1))
+    result_a2 = await client_a.inspect(target, _inspect("i04-a2"))
+    assert result_a2.records[0]["client"] == "A2"
+    assert counters == {"a": 2, "b": 1}
+
+
+# ---------------------------------------------------------------------------
+# D04: TEST_ONLY is distinct from submit and never touches JobManager
+# ---------------------------------------------------------------------------
+
+
+async def test_d04_test_only_path_never_touches_job_manager_or_submits(
+    mux_harness, monkeypatch
+):
+    harness = mux_harness
+    helper = harness.helper
+    helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "plan_digest": PLAN_DIGEST,
+                "renderer_revision": RENDERER_REVISION,
+                "diagnostics": [],
+            }
+        ],
+        parser_version="sbatch-delimited-v1",
+        remote_cost=1,
+    )
+    called: list[str] = []
+
+    async def forbidden(self, *args, **kwargs):
+        called.append("submit")
+        raise AssertionError("TEST_ONLY path reached JobManager.submit")
+
+    def forbidden_sync(self, *args, **kwargs):
+        called.append("submit_managed")
+        raise AssertionError("TEST_ONLY path reached JobManager.submit_managed")
+
+    monkeypatch.setattr(
+        jobs_module.JobManager, "submit", forbidden, raising=False
+    )
+    monkeypatch.setattr(
+        jobs_module.JobManager, "submit_managed", forbidden_sync, raising=False
+    )
+    await harness.open_route("login")
+    mux = await harness.open_mux(route="login")
+    client = SlurmOpsTransport("rosi", session=mux)
+    result = await client.test_only("rosi", _test_only("d04-test"))
+    assert result.status == "ok"
+    assert result.code == "test_passed"
+    assert result.records[0]["submitted"] is False
+    assert result.records[0]["test_only"] is True
+    assert called == []
+    assert helper.requests and helper.requests[-1]["op"] == "TEST_ONLY"
+    assert helper.test_only_requests == 1
+    assert helper.submission_requests == 0
+    assert helper.real_submissions == 0
+    assert helper.test_only_without_flag == 0
+
+    # Managed test_plan also uses the dedicated TEST_ONLY op.
+    manifest = load_bundle_manifest("computemcp-slurm")
+    plan = SimpleNamespace(
+        plan_digest=PLAN_DIGEST,
+        partition="gpu-long",
+        walltime_minutes=10,
+        resources=SimpleNamespace(nodes=1),
+        node_shape=SimpleNamespace(
+            gpus=1, cpus=24, memory_mib=64000
+        ),
+        association=SimpleNamespace(account="proj", qos="normal"),
+        rendered=SimpleNamespace(
+            sbatch_argv=TEST_ARGV,
+            srun_argv=(),
+            sbatch_script=TRUSTED_SCRIPT,
+            renderer_revision=manifest.renderer_revision,
+            plan_digest=PLAN_DIGEST,
+            mode="test_only",
+        ),
+    )
+    managed = await client.test_plan(
+        "rosi", plan, request_id="d04-plan-test"
+    )
+    assert managed.status == "ok"
+    assert helper.submission_requests == 0
+    assert helper.real_submissions == 0
+    assert [req["op"] for req in helper.requests] == [
+        "TEST_ONLY",
+        "TEST_ONLY",
+    ]
+    await harness.close()
+    harness.assert_clean()
+
+
+# ---------------------------------------------------------------------------
+# E01 (transport boundary): no cross-principal cache or shared state
+# ---------------------------------------------------------------------------
+
+
+async def test_e01_transport_clients_do_not_share_results_or_submission_state(
+    mux_harness_factory,
+):
+    harness_a = mux_harness_factory("principal-a", protocol=3)
+    harness_b = mux_harness_factory("principal-b", protocol=3)
+    harness_a.helper.set_result(
+        "INSPECT",
+        status="ok",
+        code="ok",
+        records=[{"owner": "A"}],
+        parser_version="sinfo-delimited-v1",
+        remote_cost=1,
+    )
+    harness_b.helper.set_result(
+        "INSPECT",
+        status="ok",
+        code="ok",
+        records=[{"owner": "B"}],
+        parser_version="sinfo-delimited-v1",
+        remote_cost=1,
+    )
+    await harness_a.open_route("login")
+    await harness_b.open_route("login")
+    mux_a = await harness_a.open_mux(route="login")
+    mux_b = await harness_b.open_mux(route="login")
+    client_a = SlurmOpsTransport("rosi", session=mux_a)
+    client_b = SlurmOpsTransport("rosi", session=mux_b)
+    result_a = await client_a.inspect("rosi", _inspect("same-request-id"))
+    test_a = await client_a.test_only("rosi", _test_only("a-test"))
+    assert test_a.status == "ok"
+    result_b = await client_b.inspect("rosi", _inspect("same-request-id"))
+    assert result_a.records[0]["owner"] == "A"
+    assert result_b.records[0]["owner"] == "B"
+    assert result_a.records[0] is not result_b.records[0]
+    # A's test-only request is confined to A's helper; B's helper has no
+    # submissions and never observed A's command.
+    assert harness_a.helper.test_only_requests == 1
+    assert harness_a.helper.real_submissions == 0
+    assert harness_b.helper.test_only_requests == 0
+    assert harness_b.helper.real_submissions == 0
+    assert [req["op"] for req in harness_b.helper.requests] == ["INSPECT"]
+    await harness_a.close()
+    await harness_b.close()
+    harness_a.assert_clean()
+    harness_b.assert_clean()
+
+
+async def _socket_mux_pair(left_kwargs=None, right_kwargs=None):
+    left, right = socket.socketpair()
+    left.setblocking(False)
+    right.setblocking(False)
+    left_reader, left_writer = await asyncio.open_connection(sock=left)
+    right_reader, right_writer = await asyncio.open_connection(sock=right)
+    mux_a = Multiplexer(left_reader, left_writer, initiator=True, **(left_kwargs or {}))
+    mux_b = Multiplexer(right_reader, right_writer, initiator=False, **(right_kwargs or {}))
+    await asyncio.gather(mux_a.start(), mux_b.start())
+    return mux_a, mux_b
+
+
+async def test_t02_transport_client_uses_v3_mux_typed_streams_end_to_end():
+    mux_a, mux_b = await _socket_mux_pair()
+    seen: list[tuple[str, str, dict]] = []
+
+    async def serve():
+        try:
+            while True:
+                stream = await mux_b.accept()
+                request = b""
+                while True:
+                    chunk = await stream.read(65536)
+                    if not chunk:
+                        break
+                    request += chunk
+                payload = json.loads(request.decode("utf-8"))
+                seen.append((stream.kind, stream.request_id, payload))
+                if stream.kind == "INSPECT":
+                    body = _ok_response(
+                        code="ok",
+                        records=[{"partition": "gpu-long"}],
+                        parser_version="sinfo-delimited-v1",
+                        remote_cost=1,
+                    )
+                elif stream.kind == "TEST_ONLY":
+                    body = _ok_response(
+                        code="test_passed",
+                        records=[{"submitted": False, "test_only": True}],
+                        parser_version="sbatch-delimited-v1",
+                        remote_cost=1,
+                    )
+                else:
+                    body = _ok_response(
+                        code="cancel_requested",
+                        records=[{"scheduler_id": "12345", "cancel_requested": True}],
+                        parser_version="scancel-v1",
+                        remote_cost=1,
+                    )
+                await stream.write(body)
+                await stream.close()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    server = asyncio.create_task(serve())
+    try:
+        target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+        client = SlurmOpsTransport(target, mux=mux_a)
+        caps = client.capabilities(target)
+        assert caps.available is True
+        assert caps.mux_protocol == 3
+        assert "TEST_ONLY" in caps.operations
+        inspect_result = await client.inspect(target, _inspect("mux-inspect"))
+        assert inspect_result.status == "ok"
+        assert inspect_result.records[0]["partition"] == "gpu-long"
+        test_result = await client.test_only(target, _test_only("mux-test"))
+        assert test_result.status == "ok"
+        assert test_result.code == "test_passed"
+        cancel_result = await client.lifecycle(target, _cancel("mux-cancel"))
+        assert cancel_result.status == "ok"
+        await mux_a.ping(timeout=2.0)
+        assert [(kind, rid) for kind, rid, _ in seen] == [
+            ("INSPECT", "mux-inspect"),
+            ("TEST_ONLY", "mux-test"),
+            ("CANCEL", "mux-cancel"),
+        ]
+        assert all(payload["protocol_version"] == 1 for _, _, payload in seen)
+        assert [payload["op"] for _, _, payload in seen] == [
+            "INSPECT",
+            "TEST_ONLY",
+            "CANCEL",
+        ]
+        # No submit occurred on this path.
+        assert all(payload["op"] != "SUBMIT" for _, _, payload in seen)
+    finally:
+        await mux_a.close()
+        await mux_b.close()
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await server
+
+
+async def test_t03_transport_client_v2_mux_peer_returns_unsupported_no_frames():
+    mux_a, mux_b = await _socket_mux_pair(
+        left_kwargs={"version": 3, "min_version": 2},
+        right_kwargs={"version": 2, "min_version": 2},
+    )
+    sent_open = []
+    original_send = mux_a._enqueue_control
+
+    def recording_enqueue(frame_type, payload=b"", **kwargs):
+        from compute_mcp.mux import FrameType
+
+        if frame_type is FrameType.OPEN:
+            sent_open.append(payload)
+        return original_send(frame_type, payload, **kwargs)
+
+    mux_a._enqueue_control = recording_enqueue
+    try:
+        assert mux_a.negotiated_version == 2
+        target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+        client = SlurmOpsTransport(target, mux=mux_a)
+        caps = client.capabilities(target)
+        assert caps.available is False
+        assert caps.reason == "unsupported_protocol"
+        assert caps.operations == frozenset()
+        result = await client.test_only(target, _test_only("old-mux-test"))
+        assert result.status == "unsupported"
+        assert result.code == "unsupported_protocol"
+        assert sent_open == []
+    finally:
+        await mux_a.close()
+        await mux_b.close()

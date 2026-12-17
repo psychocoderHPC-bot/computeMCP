@@ -824,6 +824,21 @@ def mux_helper_argv(
     )
 
 
+def slurm_ops_helper_argv(
+    target: TargetConfig,
+    deploy_dir: str,
+    *,
+    python: str = "python3",
+) -> tuple[str, ...]:
+    """Return the fixed argv for the typed Slurm operations helper.
+
+    Mirrors :func:`mux_helper_argv`; the helper runs from the already deployed
+    bundle directory and receives typed JSON on stdin (never request data in
+    argv).
+    """
+    return bundle_module.slurm_ops_helper_argv(deploy_dir, python=python)
+
+
 @dataclass
 class JobRouteTunnel:
     """A route connection plus the per-job transport that rides on it.
@@ -843,6 +858,7 @@ class JobRouteTunnel:
     mux: RouteMuxTransport | None
     generation: int = 0
     provisioned_endpoint: tuple[str, int] | None = None
+    deploy_dir: str | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1230,6 +1246,7 @@ class TunnelManager:
                 prompter.clear()
         try:
             provisioned: tuple[str, int] | None = None
+            deploy_dir: str | None = None
             if provision and (target.provision_command or target.bundle):
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
@@ -1237,12 +1254,15 @@ class TunnelManager:
             mux_transport: RouteMuxTransport | None = None
             if direct_jobs:
                 if target.bundle is not None:
-                    await self._deploy_bundle(target, route, connection)
-            else:
-                if helper_argv is None:
-                    helper_argv = await self._bundle_helper_argv(
+                    deploy_dir = await self._deploy_bundle(
                         target, route, connection
                     )
+            else:
+                if helper_argv is None:
+                    deploy_dir = await self._deploy_bundle(
+                        target, route, connection
+                    )
+                    helper_argv = mux_helper_argv(target, deploy_dir)
                 mux_transport = RouteMuxTransport(
                     connection, helper_argv, limits=limits
                 )
@@ -1264,6 +1284,7 @@ class TunnelManager:
                 mux=None,
                 generation=int(generation),
                 provisioned_endpoint=provisioned,
+                deploy_dir=deploy_dir,
                 _allocate_port=lambda: allocate_loopback_port(
                     self.ssh, self._reserved
                 ),
@@ -1281,6 +1302,7 @@ class TunnelManager:
             mux=mux_transport,
             generation=int(generation),
             provisioned_endpoint=provisioned,
+            deploy_dir=deploy_dir,
         )
 
     async def _deploy_bundle(

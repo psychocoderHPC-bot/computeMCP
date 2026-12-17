@@ -18,6 +18,7 @@ from compute_mcp.tunnel import (
     allocate_loopback_port,
     mux_helper_argv,
     probe,
+    slurm_ops_helper_argv,
 )
 
 
@@ -1721,3 +1722,88 @@ async def test_job_route_stop_closes_transport_and_keeps_by_default_route():
     await tunnel.stop()
     assert closed == ["mux", "mux"]
     assert conn.is_closed() is True
+
+
+def test_slurm_ops_helper_argv_points_at_the_fixed_typed_helper():
+    target = make_target("t", ("route",))
+    argv = slurm_ops_helper_argv(target, "/home/agent/cfg")
+    assert argv == (
+        "python3",
+        "/home/agent/cfg/computemcp-slurm-ops.py",
+    )
+    assert "--registry" not in argv
+
+
+async def test_open_job_route_records_resolved_deploy_dir_for_typed_transport(
+    monkeypatch,
+):
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        job_transport="mux",
+        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+    )
+    conn = _FakeConn(("login", 22))
+    started = []
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs):
+            started.append(tuple(helper_argv))
+            self.connection = connection
+
+        async def start(self):
+            return 3
+
+        def is_alive(self):
+            return True
+
+        async def close(self):
+            pass
+
+    async def fake_deploy(connection, target_):
+        return "/data/home2/agent/cmcp"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.deploy_dir == "/data/home2/agent/cmcp"
+    assert started == [("python3", "/data/home2/agent/cmcp/computemcp-mux.py")]
+    assert slurm_ops_helper_argv(target, tunnel.deploy_dir) == (
+        "python3",
+        "/data/home2/agent/cmcp/computemcp-slurm-ops.py",
+    )
+
+
+async def test_open_job_route_direct_records_resolved_deploy_dir(monkeypatch):
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+    )
+    assert target.job_transport == "direct"
+    conn = _FakeConn(("login", 22))
+
+    async def fake_deploy(connection, target_):
+        return "/data/home2/agent/cmcp"
+
+    class NoMux:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("direct job transport must not start mux")
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", NoMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.deploy_dir == "/data/home2/agent/cmcp"
+    assert tunnel.is_direct
+    assert slurm_ops_helper_argv(target, tunnel.deploy_dir) == (
+        "python3",
+        "/data/home2/agent/cmcp/computemcp-slurm-ops.py",
+    )

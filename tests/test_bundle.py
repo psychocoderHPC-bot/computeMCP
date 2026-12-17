@@ -57,6 +57,7 @@ class _FakeSFTP:
         self.fail = fail
         self.mkdirs = []
         self.written: list[str] = []
+        self.modes: dict[str, int] = {}
 
     async def makedirs(self, path, exist_ok=False):
         if self.fail:
@@ -96,6 +97,7 @@ class _FakeSFTP:
     async def chmod(self, path, mode):
         if self.fail:
             raise OSError("sftp refused")
+        self.modes[path] = mode
 
     async def readdir(self, path):
         return [
@@ -537,6 +539,7 @@ _BUNDLE_FILES = (
     "computemcp-job.sh",
     "computemcp-relay.py",
     "computemcp-mux.py",
+    "computemcp-slurm-ops.py",
 )
 
 
@@ -601,3 +604,98 @@ def test_load_bundle_exposes_mux_helper():
     files = dict(contents.files)
     for helper in _BUNDLE_FILES:
         assert helper in files, sorted(files)
+
+
+@pytest.mark.asyncio
+async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_path):
+    """The shipped bundle carries the typed helper and matching manifest."""
+    from compute_mcp.bundle import (
+        load_bundle_manifest,
+        slurm_ops_helper_argv,
+    )
+
+    manifest = load_bundle_manifest("computemcp-slurm")
+    contents = load_bundle("computemcp-slurm")
+    files = dict(contents.files)
+    assert contents.manifest == manifest
+    assert manifest.helper == "computemcp-slurm-ops.py"
+    assert manifest.helper_protocol == 1
+    assert manifest.min_helper_protocol == 1
+    assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
+    assert frozenset(manifest.operations) == frozenset(
+        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+    )
+    assert set(manifest.files) == set(files)
+    for legacy in _BUNDLE_FILES:
+        assert legacy in files
+    assert "computemcp-slurm-ops.py" in files
+    assert "bundle-manifest.json" in files
+    # The manifest is part of the content digest (a stale marker re-deploys).
+    expected = bundle_module._digest(
+        [(name, files[name]) for name in sorted(files)]
+    )
+    assert contents.digest == expected
+    assert slurm_ops_helper_argv("/scratch/agent/bundle") == (
+        "python3",
+        "/scratch/agent/bundle/computemcp-slurm-ops.py",
+    )
+
+    target = _bundle_target(tmp_path)
+    store: dict[str, bytes] = {}
+    conn = _FakeConn(store)
+    deploy_dir = resolve_deploy_dir(target)
+
+    # Wrap the shared fake factory so the chmod modes can be inspected.
+    modes: dict[str, int] = {}
+    original_chmod = _FakeSFTP.chmod
+
+    async def recording_chmod(self, path, mode):
+        modes[path] = mode
+        await original_chmod(self, path, mode)
+
+    _FakeSFTP.chmod = recording_chmod
+    try:
+        await ensure_deployed(conn, target, sftp_factory=_sftp_factory(store))
+    finally:
+        _FakeSFTP.chmod = original_chmod
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-slurm-ops.py")
+    ] == 0o700
+    assert modes[
+        posixpath.join(deploy_dir, "bundle-manifest.json")
+    ] == 0o600
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-provision.sh")
+    ] == 0o700
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-relay.py")
+    ] == 0o600
+    assert store[posixpath.join(deploy_dir, "bundle-manifest.json")] == (
+        files["bundle-manifest.json"]
+    )
+    assert store[posixpath.join(deploy_dir, "computemcp-slurm-ops.py")] == (
+        files["computemcp-slurm-ops.py"]
+    )
+    assert posixpath.join(
+        deploy_dir, marker_name(contents.digest)
+    ) in store
+
+
+def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
+    from compute_mcp import bundle as bundle_module
+
+    real_read = bundle_module._read_bundle_files
+
+    def without_manifest(source):
+        names, data = real_read(source)
+        names = [name for name in names if name != "bundle-manifest.json"]
+        data = {
+            key: value
+            for key, value in data.items()
+            if key != "bundle-manifest.json"
+        }
+        return names, data
+
+    monkeypatch.setattr(bundle_module, "_read_bundle_files", without_manifest)
+    with pytest.raises(BundleError, match="bundle-manifest.json"):
+        load_bundle("computemcp-slurm")

@@ -20,7 +20,7 @@ import sys
 
 import pytest
 
-from compute_mcp.mux import Multiplexer, OpenError
+from compute_mcp.mux import Multiplexer, OpenError, UnsupportedOperation
 
 HELPER = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -336,3 +336,66 @@ def test_old_python_check_errors_cleanly(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "Python >=" in err
     assert "99.0" in err
+
+
+async def test_v3_gateway_with_v2_helper_negotiates_legacy_only():
+    """The shipped protocol-2 mux helper negotiates down to 2 on a v3 gateway.
+
+    Legacy relay streams keep working; typed v3 operations are refused locally
+    with no frame written to the old helper, so the connection cannot wedge on
+    an unknown OPEN kind.
+    """
+    relay = await RelayServer(b"V2:").start()
+    proc, mux = await spawn_helper()
+    try:
+        assert mux.negotiated_version == 2
+        assert mux.negotiated_capabilities == frozenset()
+        with pytest.raises(UnsupportedOperation) as excinfo:
+            await mux.open_typed_stream("INSPECT", "req-typed")
+        assert excinfo.value.code == "unsupported_protocol"
+        # The refusal happened before any OPEN frame; legacy relay still works.
+        stream = await mux.open_stream(
+            "legacy-v2", endpoint=endpoint(relay), timeout=TIMEOUT
+        )
+        assert await read_exactly(stream, 3) == b"V2:"
+        await stream.write(b"still-works")
+        assert await read_exactly(stream, 11) == b"still-works"
+    finally:
+        await stop_helper(proc, mux)
+        await relay.stop()
+
+
+async def test_v2_gateway_with_v2_helper_negotiates_and_relays():
+    """An old v2 gateway keeps the exact v2 wire behavior with the helper."""
+    relay = await RelayServer(b"OLD:").start()
+    parent, child = socket.socketpair()
+    child_fd = child.fileno()
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(HELPER),
+        "--fd",
+        str(child_fd),
+        pass_fds=(child_fd,),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    child.close()
+    parent.setblocking(False)
+    reader, writer = await asyncio.open_connection(sock=parent)
+    mux = Multiplexer(
+        reader, writer, initiator=True, version=2, min_version=2
+    )
+    try:
+        assert await mux.start() == 2
+        assert mux.negotiated_version == 2
+        assert mux.negotiated_capabilities == frozenset()
+        stream = await mux.open_stream(
+            "legacy-v2-old", endpoint=endpoint(relay), timeout=TIMEOUT
+        )
+        assert await read_exactly(stream, 4) == b"OLD:"
+        await stream.close()
+        assert await asyncio.wait_for(stream.read(16), TIMEOUT) == b""
+    finally:
+        await stop_helper(proc, mux)
+        await relay.stop()

@@ -20,9 +20,10 @@ import errno
 import logging
 import re
 import shlex
+import signal
 import socket
 from dataclasses import dataclass, field
-from typing import Awaitable, Protocol
+from typing import Awaitable, Mapping, Protocol
 
 import asyncssh
 
@@ -52,6 +53,22 @@ _SFTP_OPEN_PROHIBITED = asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
 
 class HostKeyError(SSHError):
     pass
+
+
+class HelperError(SSHError):
+    """A fixed helper invocation failed before a protocol response arrived."""
+
+
+class HelperUnavailable(HelperError):
+    """The route/channel/helper is absent or could not be started."""
+
+
+class HelperTimeout(HelperError):
+    """The helper exceeded the transport wall-clock deadline."""
+
+
+class HelperTruncated(HelperError):
+    """The helper's combined stdout+stderr exceeded the transport bound."""
 
 
 def is_channel_open_error(exc: BaseException) -> bool:
@@ -269,6 +286,298 @@ def _stderr_detail(tail: bytes | bytearray, limit: int = 500) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     detail = " | ".join(lines[-3:])
     return detail[-limit:]
+
+
+# -- fixed typed helper invocation -------------------------------------------
+#
+# Managed Slurm operations invoke ONE fixed helper path over the already-open
+# route connection.  No request data is ever placed in argv or the environment:
+# the request arrives as one JSON object on stdin and the response is bounded
+# stdout.  The remote command uses ``env -i`` so the helper process sees only
+# the fixed allowlist, not inherited loader hooks or SLURM_*/SBATCH_* state.
+HELPER_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+HELPER_ENV_ALLOWED = frozenset(
+    {"PATH", "LANG", "LC_ALL", "COMPUTEMCP_SLURM_TOOLS_DIR"}
+)
+HELPER_DEFAULT_MAX_OUTPUT = 256 * 1024
+HELPER_KILL_GRACE = 2.0
+
+
+@dataclass(frozen=True)
+class HelperResult:
+    exit_status: int | None
+    stdout: bytes
+    stderr: bytes
+
+
+def helper_environment(
+    *,
+    tools_dir: str | None = None,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the exact, clean environment for the fixed helper process.
+
+    Only ``PATH`` (fixed system directories), ``LANG``/``LC_ALL`` (``C``) and
+    the optional single trusted ``COMPUTEMCP_SLURM_TOOLS_DIR`` are accepted.
+    Any inherited/caller-supplied hostile key is rejected, never passed on.
+    """
+    env = {
+        "PATH": HELPER_SYSTEM_PATH,
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    if tools_dir is not None:
+        value = str(tools_dir)
+        if (
+            not value
+            or not value.startswith("/")
+            or ":" in value
+            or "\x00" in value
+            or "\n" in value
+            or "\r" in value
+        ):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+            )
+        env["COMPUTEMCP_SLURM_TOOLS_DIR"] = value
+    if extra:
+        for raw_key, raw_value in extra.items():
+            key = str(raw_key)
+            value = str(raw_value)
+            if key not in HELPER_ENV_ALLOWED:
+                raise HelperUnavailable(
+                    f"helper environment key {key!r} is not allowed"
+                )
+            if "\x00" in value or "\n" in value or "\r" in value:
+                raise HelperUnavailable(
+                    f"helper environment key {key!r} has an invalid value"
+                )
+            if key == "COMPUTEMCP_SLURM_TOOLS_DIR":
+                if not value.startswith("/") or ":" in value:
+                    raise HelperUnavailable(
+                        "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+                    )
+            if key == "PATH" and value != HELPER_SYSTEM_PATH:
+                raise HelperUnavailable(
+                    "helper PATH is fixed by the transport contract"
+                )
+            if key in ("LANG", "LC_ALL") and value != "C":
+                raise HelperUnavailable(
+                    f"helper {key} must be C"
+                )
+            env[key] = value
+    return env
+
+
+def build_helper_command(
+    helper_argv,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Build the fixed, shell-quoted argv line for one helper invocation."""
+    argv = validate_helper_argv(helper_argv)
+    for token in argv:
+        if "\x00" in token or "\n" in token or "\r" in token:
+            raise HelperUnavailable("helper argv contains a control character")
+    env_values = dict(env) if env is not None else helper_environment()
+    for key, value in env_values.items():
+        value = str(value)
+        if key not in HELPER_ENV_ALLOWED:
+            raise HelperUnavailable(
+                f"helper environment key {key!r} is not allowed"
+            )
+        if "\x00" in value or "\n" in value or "\r" in value:
+            raise HelperUnavailable(
+                f"helper environment key {key!r} has an invalid value"
+            )
+        if key == "PATH" and value != HELPER_SYSTEM_PATH:
+            raise HelperUnavailable("helper PATH is fixed by the transport contract")
+        if key in ("LANG", "LC_ALL") and value != "C":
+            raise HelperUnavailable(f"helper {key} must be C")
+        if key == "COMPUTEMCP_SLURM_TOOLS_DIR" and (
+            not value.startswith("/") or ":" in value
+        ):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+            )
+        env_values[key] = value
+    pieces = ["/usr/bin/env", "-i"]
+    pieces.extend(f"{key}={env_values[key]}" for key in sorted(env_values))
+    pieces.extend(argv)
+    return shlex.join(pieces)
+
+
+def _helper_process_call(process, name: str) -> None:
+    method = getattr(process, name, None)
+    if callable(method):
+        with contextlib.suppress(Exception):
+            method()
+
+
+async def _stop_helper_process(process, grace: float = HELPER_KILL_GRACE) -> None:
+    """Terminate then kill a helper process; best effort, never raises."""
+    send_signal = getattr(process, "send_signal", None)
+    if callable(send_signal):
+        with contextlib.suppress(Exception):
+            send_signal(signal.SIGTERM)
+    else:
+        _helper_process_call(process, "terminate")
+    wait_closed = getattr(process, "wait_closed", None)
+    if callable(wait_closed):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(wait_closed(), grace)
+    _helper_process_call(process, "kill")
+    if callable(wait_closed):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(wait_closed(), grace)
+    _helper_process_call(process, "close")
+
+
+async def run_helper(
+    connection,
+    helper_argv,
+    *,
+    stdin: bytes | str = b"",
+    timeout: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
+    kill_grace: float = HELPER_KILL_GRACE,
+) -> HelperResult:
+    """Run one fixed helper over *connection* and return bounded output.
+
+    The call opens exactly one session channel on the existing connection, does
+    not redial, does not log in again and does not build a command from request
+    fields.  Timeout, cancellation and oversize output kill the helper process
+    (its own signal handler tears down the scheduler child process group).
+    """
+    if max_output_bytes < 1:
+        raise ValueError("max_output_bytes must be positive")
+    if isinstance(stdin, str):
+        stdin_bytes = stdin.encode("utf-8")
+    else:
+        stdin_bytes = bytes(stdin or b"")
+    env_values = dict(env) if env is not None else helper_environment()
+    command = build_helper_command(helper_argv, env_values)
+    if connection is None:
+        raise HelperUnavailable("no live route connection for the helper")
+    is_closed = getattr(connection, "is_closed", None)
+    if callable(is_closed) and is_closed():
+        raise HelperUnavailable("route connection is closed")
+    try:
+        process = await connection.create_process(
+            command,
+            encoding=None,
+            request_pty=False,
+            stdin=asyncssh.PIPE,
+            stdout=asyncssh.PIPE,
+            stderr=asyncssh.PIPE,
+        )
+    except asyncssh.Error as exc:
+        if is_channel_open_error(exc):
+            raise HelperUnavailable(
+                _channel_open_message(
+                    "failed to open fixed helper session channel", exc
+                )
+            ) from exc
+        raise HelperUnavailable(f"fixed helper could not start: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - wrapped as an unavailable helper
+        raise HelperUnavailable(f"fixed helper could not start: {exc}") from exc
+
+    stdout = bytearray()
+    stderr = bytearray()
+    total = 0
+
+    class _OutputExceeded(Exception):
+        pass
+
+    async def _write_stdin() -> None:
+        writer = getattr(process, "stdin", None)
+        if writer is None:
+            return
+        try:
+            if stdin_bytes:
+                writer.write(stdin_bytes)
+                drain = getattr(writer, "drain", None)
+                if callable(drain):
+                    await drain()
+            write_eof = getattr(writer, "write_eof", None)
+            if callable(write_eof):
+                write_eof()
+            else:
+                close = getattr(writer, "close", None)
+                if callable(close):
+                    close()
+        except (OSError, BrokenPipeError, ConnectionError):
+            return
+
+    async def _read_into(reader, target: bytearray) -> None:
+        nonlocal total
+        if reader is None:
+            return
+        while True:
+            chunk = await reader.read(4096)
+            if not chunk:
+                return
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            remaining = max_output_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    target.extend(chunk[:remaining])
+                    total += remaining
+                raise _OutputExceeded()
+            target.extend(chunk)
+            total += len(chunk)
+
+    async def _collect() -> None:
+        tasks = [
+            asyncio.ensure_future(_read_into(getattr(process, "stdout", None), stdout)),
+            asyncio.ensure_future(_read_into(getattr(process, "stderr", None), stderr)),
+            asyncio.ensure_future(_write_stdin()),
+        ]
+        try:
+            await asyncio.gather(tasks[0], tasks[1])
+            # The response has arrived; make sure the input pump finished.
+            with contextlib.suppress(Exception):
+                await tasks[2]
+            wait_closed = getattr(process, "wait_closed", None)
+            if callable(wait_closed):
+                await wait_closed()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    try:
+        await asyncio.wait_for(_collect(), max(0.01, float(timeout)))
+    except asyncio.TimeoutError as exc:
+        await _stop_helper_process(process, kill_grace)
+        raise HelperTimeout(
+            f"fixed helper exceeded {timeout:g}s"
+        ) from exc
+    except asyncio.CancelledError:
+        await _stop_helper_process(process, kill_grace)
+        raise
+    except _OutputExceeded:
+        await _stop_helper_process(process, kill_grace)
+        raise HelperTruncated(
+            f"helper output exceeded {max_output_bytes} bytes"
+        ) from None
+    except HelperError:
+        await _stop_helper_process(process, kill_grace)
+        raise
+    except Exception as exc:  # noqa: BLE001 - channel/IO failures
+        await _stop_helper_process(process, kill_grace)
+        raise HelperUnavailable(f"fixed helper transport failed: {exc}") from exc
+    exit_status = getattr(process, "exit_status", None)
+    if isinstance(exit_status, bool) or not isinstance(exit_status, int):
+        exit_status = None
+    return HelperResult(
+        exit_status=exit_status,
+        stdout=bytes(stdout),
+        stderr=bytes(stderr),
+    )
 
 
 class RouteMuxTransport:
@@ -1305,6 +1614,33 @@ class SSHBackend:
                     )
                 ) from exc
             raise SSHError(f"{self._conn_slot(conn)}remote command failed: {exc}") from exc
+
+    async def run_helper(
+        self,
+        conn: asyncssh.SSHClientConnection,
+        helper_argv,
+        *,
+        stdin: bytes | str = b"",
+        timeout: float = 15.0,
+        env: Mapping[str, str] | None = None,
+        max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
+        kill_grace: float = HELPER_KILL_GRACE,
+    ) -> HelperResult:
+        """Invoke one fixed helper over the existing route connection.
+
+        Unlike :meth:`run`, a refused channel is reported as an unavailable
+        helper and never discards or redials the connection: managed work must
+        not fall back to a second login or a generic command string.
+        """
+        return await run_helper(
+            conn,
+            helper_argv,
+            stdin=stdin,
+            timeout=timeout,
+            env=env,
+            max_output_bytes=max_output_bytes,
+            kill_grace=kill_grace,
+        )
 
     async def create_session(
         self,

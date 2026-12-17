@@ -1271,3 +1271,164 @@ async def test_mux_handshake_failure_names_what_the_helper_printed():
     )
     assert "No such file or directory" in text
     assert connection.commands == ["python3 /home/u/cmcp/computemcp-mux.py"]
+
+
+# ---------------------------------------------------------------------------
+# Fixed typed helper invocation (S3b)
+# ---------------------------------------------------------------------------
+
+
+class _HelperWriter:
+    def __init__(self) -> None:
+        self.written = bytearray()
+        self.eof = False
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.written.extend(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def write_eof(self) -> None:
+        self.eof = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _HelperReader:
+    def __init__(self, chunks) -> None:
+        self._chunks = list(chunks)
+
+    async def read(self, _n=-1) -> bytes:
+        if self._chunks:
+            return self._chunks.pop(0)
+        return b""
+
+
+class _HelperProcess:
+    def __init__(self, stdout_chunks, stderr_chunks=(b"",), exit_status=0) -> None:
+        self.stdin = _HelperWriter()
+        self.stdout = _HelperReader(stdout_chunks)
+        self.stderr = _HelperReader(stderr_chunks)
+        self.exit_status = exit_status
+        self.calls: list[str] = []
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _RunHelperConn:
+    def __init__(self, process=None, error=None) -> None:
+        self.process = process
+        self.error = error
+        self.commands: list[str] = []
+        self.kwargs: list[dict] = []
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def create_process(self, command, **kwargs):
+        self.commands.append(command)
+        self.kwargs.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.process
+
+
+async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
+    from compute_mcp.ssh_backend import (
+        HELPER_SYSTEM_PATH,
+        HelperUnavailable,
+        helper_environment,
+        run_helper,
+    )
+
+    process = _HelperProcess(
+        [b'{"status":"ok"}'],
+        [b"diagnostic"],
+        exit_status=0,
+    )
+    conn = _RunHelperConn(process)
+    env = helper_environment(tools_dir="/opt/slurm-tools")
+    result = await run_helper(
+        conn,
+        ("python3", "/scratch/agent/bundle/computemcp-slurm-ops.py"),
+        stdin=b'{"op":"INSPECT","request_id":"r1"}',
+        timeout=5.0,
+        env=env,
+        max_output_bytes=1024,
+    )
+    assert result.exit_status == 0
+    assert result.stdout == b'{"status":"ok"}'
+    assert result.stderr == b"diagnostic"
+    assert len(conn.commands) == 1
+    command = conn.commands[0]
+    assert command.startswith("/usr/bin/env -i ")
+    assert f"PATH={HELPER_SYSTEM_PATH}" in command
+    assert "LANG=C" in command
+    assert "LC_ALL=C" in command
+    assert "COMPUTEMCP_SLURM_TOOLS_DIR=/opt/slurm-tools" in command
+    assert "python3" in command
+    assert "/scratch/agent/bundle/computemcp-slurm-ops.py" in command
+    # No request data or shell is present in the fixed command line.
+    assert "request_id" not in command
+    assert "INSPECT" not in command
+    assert "bash" not in command and " -c " not in command
+    assert conn.kwargs[0]["request_pty"] is False
+    assert conn.kwargs[0]["encoding"] is None
+    assert bytes(process.stdin.written) == b'{"op":"INSPECT","request_id":"r1"}'
+    assert process.stdin.eof is True
+
+    for hostile in (
+        {"LD_PRELOAD": "/tmp/evil.so"},
+        {"SBATCH_OPTIONS": "--wrap=evil"},
+        {"SLURM_CONF": "/tmp/slurm.conf"},
+        {"PATH": "/tmp/evil"},
+        {"LANG": "C.UTF-8"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=hostile)
+    with pytest.raises(HelperUnavailable):
+        helper_environment(tools_dir="relative")
+    with pytest.raises(HelperUnavailable):
+        helper_environment(tools_dir="/opt/a:/opt/b")
+
+
+async def test_t03_run_helper_channel_refusal_is_unavailable_without_redial():
+    from compute_mcp.ssh_backend import HelperUnavailable, run_helper
+
+    error = asyncssh.ChannelOpenError(
+        asyncssh.OPEN_CONNECT_FAILED, "channel refused"
+    )
+    conn = _RunHelperConn(error=error)
+    with pytest.raises(HelperUnavailable) as excinfo:
+        await run_helper(
+            conn,
+            ("python3", "/scratch/agent/bundle/computemcp-slurm-ops.py"),
+            stdin=b"{}",
+            timeout=1.0,
+        )
+    message = str(excinfo.value)
+    assert "session channel" in message
+    assert "MaxSessions" in message
+    # No redial/discard/close and no second attempt.
+    assert conn.closed is False
+    assert len(conn.commands) == 1

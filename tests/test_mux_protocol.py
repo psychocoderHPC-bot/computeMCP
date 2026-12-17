@@ -10,6 +10,7 @@ coalesced input and against deliberate protocol violations; a second
 """
 
 import asyncio
+import contextlib
 import json
 import random
 import socket
@@ -17,7 +18,9 @@ import socket
 import pytest
 
 from compute_mcp.mux import (
+    MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
+    TYPED_OPERATIONS,
     HEADER_SIZE,
     HEADER_STRUCT,
     ConnectionClosed,
@@ -25,8 +28,10 @@ from compute_mcp.mux import (
     FrameType,
     Multiplexer,
     ProtocolError,
+    ResponseTooLarge,
     StreamClosed,
     StreamReset,
+    UnsupportedOperation,
 )
 
 HANDSHAKE_TIMEOUT = 5.0
@@ -66,12 +71,19 @@ class RawPeer:
             await self.writer.drain()
 
     async def send_version(
-        self, version=PROTOCOL_VERSION, min_version=PROTOCOL_VERSION
+        self,
+        version=PROTOCOL_VERSION,
+        min_version=PROTOCOL_VERSION,
+        capabilities=None,
     ):
-        body = json.dumps(
-            {"type": "VERSION", "version": version, "min_version": min_version},
-            separators=(",", ":"),
-        ).encode()
+        fields = {
+            "type": "VERSION",
+            "version": version,
+            "min_version": min_version,
+        }
+        if capabilities is not None:
+            fields["capabilities"] = list(capabilities)
+        body = json.dumps(fields, separators=(",", ":")).encode()
         await self.send_frame(FrameType.VERSION, 0, body, version=version)
 
     async def recv_frame(self):
@@ -553,4 +565,320 @@ async def test_write_after_close_raises():
             await stream.write(b"too late")
     finally:
         task.cancel()
+        await close_all(mux_a, mux_b)
+
+
+# ---------------------------------------------------------------------------
+# Protocol 3: typed operations on the existing channel (S3b)
+# ---------------------------------------------------------------------------
+
+
+def test_mux_constants_negotiate_v3_with_v2_minimum():
+    assert PROTOCOL_VERSION == 3
+    assert MIN_PROTOCOL_VERSION == 2
+    assert TYPED_OPERATIONS == frozenset(
+        {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"}
+    )
+
+
+async def test_v3_negotiation_and_typed_stream_exchange():
+    mux_a, mux_b = await make_pair()
+    try:
+        assert mux_a.negotiated_version == 3
+        assert mux_b.negotiated_version == 3
+        assert mux_a.negotiated_capabilities == TYPED_OPERATIONS
+        assert mux_b.negotiated_capabilities == TYPED_OPERATIONS
+
+        async def server():
+            stream = await mux_b.accept()
+            assert stream.kind == "INSPECT"
+            assert stream.request_id == "req-1"
+            request = b""
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                request += chunk
+            assert json.loads(request.decode())["op"] == "INSPECT"
+            await stream.write(b'{"status":"ok","code":"ok"}')
+            await stream.close()
+
+        task = asyncio.ensure_future(server())
+        response = await asyncio.wait_for(
+            mux_a.typed_request(
+                "INSPECT", "req-1", b'{"op":"INSPECT"}', timeout=5.0
+            ),
+            HANDSHAKE_TIMEOUT,
+        )
+        assert json.loads(response.decode())["status"] == "ok"
+        await asyncio.wait_for(task, HANDSHAKE_TIMEOUT)
+        with pytest.raises(UnsupportedOperation) as excinfo:
+            await mux_a.open_typed_stream("EXEC", "req-2")
+        assert excinfo.value.code == "unsupported_operation"
+    finally:
+        await close_all(mux_a, mux_b)
+
+
+async def test_v2_peer_negotiates_legacy_relay_only_and_sends_no_v3_fields():
+    left, right = socket.socketpair()
+    left_reader, left_writer = await _socket_reader_writer(left)
+    right_reader, right_writer = await _socket_reader_writer(right)
+    written = []
+    mux_a = Multiplexer(
+        left_reader,
+        left_writer,
+        initiator=True,
+        version=3,
+        min_version=2,
+        on_frame_written=lambda frame: written.append(frame),
+    )
+    mux_b = Multiplexer(
+        right_reader,
+        right_writer,
+        initiator=False,
+        version=2,
+        min_version=2,
+    )
+    try:
+        await asyncio.gather(mux_a.start(), mux_b.start())
+        assert mux_a.negotiated_version == 2
+        assert mux_b.negotiated_version == 2
+        assert mux_a.negotiated_capabilities == frozenset()
+        assert mux_b.negotiated_capabilities == frozenset()
+        with pytest.raises(UnsupportedOperation) as excinfo:
+            await mux_a.open_typed_stream("INSPECT", "req-v2")
+        assert excinfo.value.code == "unsupported_protocol"
+        assert not [f for f in written if f.type is FrameType.OPEN]
+
+        async def server():
+            stream = await mux_b.accept()
+            data = await stream.read(64)
+            await stream.write(b"echo:" + data)
+            await stream.close()
+
+        task = asyncio.ensure_future(server())
+        stream = await mux_a.open_stream(
+            "legacy-job", endpoint="127.0.0.1:2222"
+        )
+        await stream.write(b"hello")
+        assert await asyncio.wait_for(stream.read(64), HANDSHAKE_TIMEOUT) == (
+            b"echo:hello"
+        )
+        await asyncio.wait_for(task, HANDSHAKE_TIMEOUT)
+        open_frames = [f for f in written if f.type is FrameType.OPEN]
+        assert len(open_frames) == 1
+        body = json.loads(open_frames[0].payload.decode("utf-8"))
+        assert "kind" not in body
+        assert "request_id" not in body
+        assert open_frames[0].version == 2  # negotiated header version
+    finally:
+        await close_all(mux_a, mux_b)
+
+
+async def test_v3_unknown_kind_and_missing_capability_return_open_err_and_keep_link():
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    mux = Multiplexer(
+        mux_reader,
+        mux_writer,
+        initiator=True,
+        capabilities={"INSPECT"},
+    )
+    peer = RawPeer(peer_reader, peer_writer)
+    try:
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_version(
+            version=3, min_version=2, capabilities=["INSPECT"]
+        )
+        version_frame = await peer.recv_frame()
+        assert version_frame.type is FrameType.VERSION
+        await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        assert mux.negotiated_capabilities == frozenset({"INSPECT"})
+
+        async def open_error(stream_id, kind, request_id):
+            body = json.dumps(
+                {
+                    "type": "OPEN",
+                    "stream_id": stream_id,
+                    "kind": kind,
+                    "request_id": request_id,
+                },
+                separators=(",", ":"),
+            ).encode()
+            await peer.send_frame(FrameType.OPEN, 0, body)
+            frame = await peer.recv_until(FrameType.OPEN_ERR, 0)
+            return json.loads(frame.payload.decode("utf-8"))
+
+        unknown = await open_error(7, "EXEC", "req-exec")
+        assert unknown["error"] == "unsupported_operation"
+        missing = await open_error(9, "TEST_ONLY", "req-test")
+        assert missing["error"] == "unsupported_capability"
+
+        # The connection is still alive and an allowed typed stream works.
+        await peer.send_frame(
+            FrameType.PING, 0, json.dumps({"type": "PING"}).encode()
+        )
+        await peer.recv_until(FrameType.PONG, 0)
+        allowed_body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 11,
+                "kind": "INSPECT",
+                "request_id": "req-ok",
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, allowed_body)
+        ok = await peer.recv_until(FrameType.OPEN_OK, 0)
+        stream = await asyncio.wait_for(mux.accept(), HANDSHAKE_TIMEOUT)
+        assert stream.stream_id == 11
+        assert stream.kind == "INSPECT"
+        assert stream.request_id == "req-ok"
+        assert json.loads(ok.payload.decode())["stream_id"] == 11
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_v2_peer_open_with_v3_kind_is_rejected_as_unsupported_protocol():
+    left, right = socket.socketpair()
+    mux_reader, mux_writer = await _socket_reader_writer(left)
+    peer_reader, peer_writer = await _socket_reader_writer(right)
+    mux = Multiplexer(mux_reader, mux_writer, initiator=True, version=3, min_version=2)
+    peer = RawPeer(peer_reader, peer_writer)
+    try:
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_version(version=2, min_version=2)
+        version_frame = await peer.recv_frame()
+        assert version_frame.type is FrameType.VERSION
+        await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        assert mux.negotiated_version == 2
+        body = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 5,
+                "kind": "INSPECT",
+                "request_id": "downgrade",
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, body, version=2)
+        err = await peer.recv_until(FrameType.OPEN_ERR, 0)
+        assert json.loads(err.payload.decode())["error"] == "unsupported_protocol"
+        await peer.send_frame(
+            FrameType.PING, 0, json.dumps({"type": "PING"}).encode(), version=2
+        )
+        await peer.recv_until(FrameType.PONG, 0)
+    finally:
+        peer.close()
+        await close_all(mux)
+
+
+async def test_typed_stream_timeout_cancel_oversize_and_fair_scheduling():
+    mux_a, mux_b = await make_pair()
+    try:
+        accepted = asyncio.Queue()
+        release_slow = asyncio.Event()
+
+        async def handler(stream):
+            await accepted.put(stream)
+            request = b""
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                request += chunk
+            if b"slow" in request:
+                await release_slow.wait()
+                await stream.write(b'{"slow":true}')
+                await stream.close()
+            elif b"oversize" in request:
+                await stream.write(b"x" * 200)
+                await stream.close()
+            elif b"hold" in request:
+                await release_slow.wait()
+            else:
+                await stream.write(b'{"fast":true}')
+                await stream.close()
+
+        async def serve():
+            while True:
+                stream = await mux_b.accept()
+                asyncio.ensure_future(handler(stream))
+
+        server = asyncio.ensure_future(serve())
+        try:
+            # One slow typed stream must not starve a concurrent fast stream.
+            slow_task = asyncio.ensure_future(
+                mux_a.typed_request(
+                    "INSPECT", "slow-1", b"slow", timeout=2.0
+                )
+            )
+            await asyncio.wait_for(accepted.get(), HANDSHAKE_TIMEOUT)
+            fast = await asyncio.wait_for(
+                mux_a.typed_request(
+                    "INSPECT", "fast-1", b"fast", timeout=1.0
+                ),
+                HANDSHAKE_TIMEOUT,
+            )
+            assert json.loads(fast.decode())["fast"] is True
+            fast_stream = await asyncio.wait_for(
+                accepted.get(), HANDSHAKE_TIMEOUT
+            )
+            assert fast_stream.request_id == "fast-1"
+            assert not slow_task.done()
+            release_slow.set()
+            slow = await asyncio.wait_for(slow_task, HANDSHAKE_TIMEOUT)
+            assert json.loads(slow.decode())["slow"] is True
+
+            # Timeout resets only the timed-out stream.
+            with pytest.raises(asyncio.TimeoutError):
+                await mux_a.typed_request(
+                    "INSPECT", "timeout-1", b"hold", timeout=0.05
+                )
+            await mux_a.ping(timeout=2.0)
+            timed_out_stream = await asyncio.wait_for(
+                accepted.get(), HANDSHAKE_TIMEOUT
+            )
+            with pytest.raises(StreamReset):
+                await asyncio.wait_for(timed_out_stream.read(1), HANDSHAKE_TIMEOUT)
+
+            # Caller cancellation resets its stream too.
+            cancel_task = asyncio.ensure_future(
+                mux_a.typed_request(
+                    "INSPECT", "cancel-1", b"hold", timeout=5.0
+                )
+            )
+            cancelled_stream = await asyncio.wait_for(
+                accepted.get(), HANDSHAKE_TIMEOUT
+            )
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_task
+            await mux_a.ping(timeout=2.0)
+            with pytest.raises(StreamReset):
+                await asyncio.wait_for(cancelled_stream.read(1), HANDSHAKE_TIMEOUT)
+
+            # Oversize response fails closed for that stream only.
+            with pytest.raises(ResponseTooLarge):
+                await mux_a.typed_request(
+                    "INSPECT",
+                    "oversize-1",
+                    b"oversize",
+                    timeout=1.0,
+                    max_response_bytes=32,
+                )
+            # Connection remains usable after all failures.
+            still_ok = await mux_a.typed_request(
+                "INSPECT", "fast-2", b"fast", timeout=1.0
+            )
+            assert json.loads(still_ok.decode())["fast"] is True
+            await mux_a.ping(timeout=2.0)
+        finally:
+            release_slow.set()
+            server.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await server
+    finally:
         await close_all(mux_a, mux_b)
