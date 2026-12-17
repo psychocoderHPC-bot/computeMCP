@@ -1,23 +1,27 @@
 # Acceptance matrix — computeMCP native Slurm extension
 
-Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework · Branch: `feat/policy-controlled-slurm-queues` (validated product SHA `67b92e30e05fbc29c812c8264416281f6a72a517`; base `038151ec481913c471556b248d0fe43c4937ab23`) · Validation date: 2026-12-17 (UTC). L3 (`543a8c5`) and R14 gap rework (`67b92e3`) were validated on staging branches and then integrated into the feature branch; any final staging commit after `67b92e3` adds only this matrix/prose notes, with no product or test changes.
+Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`; base `038151ec481913c471556b248d0fe43c4937ab23`; **43 commits, 115 files**) · Validation date: 2026-12-17 (UTC). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation notes, with no product or test changes.
 
-This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
+This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Phase-1 final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
+
+F2 adds config v2 queue-local environments (QE01-QE23), the docs/config-example/skill/docs-contract sweep (`5e1569c`), G1F interface defect fixes by R-F2A (`1b045bf`), the QE integration/e2e suite (`be23619`), the leading-dash enrollment-id fix by R-F2B (`2111c0d`), R-F2C review polish (`a385f1e`) and EOF cleanup (`f4fe633`). F2 independent review verdicts: R1a **APPROVE** with two LOW fail-closed observations; R1b **PASS** with three polish nits fixed by R-F2C (`a385f1e`). Final integrated validation at `f4fe633` re-ran the full suite, integration/e2e at `be23619`, docs-contract and range diff-checks with all passing.
 
 ## Environment and validation runs
 
-- **Final integrated validation (2026-12-17, feature branch `feat/policy-controlled-slurm-queues`, SHA `67b92e30e05fbc29c812c8264416281f6a72a517`, base `038151ec481913c471556b248d0fe43c4937ab23`):** `python -m pytest -q` → **1831 passed, 0 failed, 0 skipped, 0 xfailed** in 324.91 s (`artifacts/int-r14/full-suite.log`); `pytest -q tests/integration tests/e2e` → **87 passed, 0 failed** in 85.27 s (`artifacts/int-r14/integration-e2e.log`); `git diff --check 038151e..HEAD` exits 0; all five console scripts `--help` exit 0 with non-empty stdout (`artifacts/int-r14/help-sizes.txt`). Earlier product-SHA runs apply to their own SHA: remote `hal` clean-venv run at product SHA `543a8c5cb8314bccb7453d5d53ab815c07b86466` → **1826 passed, 0 failed** (233.7 s); clean-wheel build/install plus packaging tests at product SHA `543a8c5` → **3 passed** (`artifacts/l3/packaging-tests.log`). All 24 commits in `038151e..67b92e3` carry author/committer `René Widera <r.widera@hzdr.de>` and the bot co-author trailer.
+- **F2 final integrated validation (2026-12-17, PR #52 branch `feat/policy-controlled-slurm-queues`, final validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, base `038151e`):** `python -m pytest -q -rs` → **2127 passed, 0 failed, 0 skipped, 0 xfailed** in 402.76 s (`artifacts/f2/int-finalprep/full.log`). `pytest -q tests/integration tests/e2e` at `be23619` → **114 passed, 0 failed** (87 legacy + 27 new QE; QE01-QE23 all PASSED; `artifacts/f2/i1f/full-integration-e2e-run2.log`), with the R-F2B/R-F2C changes covered by the final full suite (`artifacts/f2/int-finalprep/focused.log`: **256 passed**). `pytest -q tests/test_docs_contract.py` → **16 passed** (R-F2D validation). `git diff --check 2b72754..HEAD` and `git diff --check 038151e..HEAD` both exit 0 (`artifacts/f2/int-finalprep/diff-check.log`). All **43/43** commits in `038151e..f4fe633` carry author/committer `René Widera <r.widera@hzdr.de>` and one last-line `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>` trailer. Remote `hal` validation of the F2 final SHA is recorded separately in PR #52 evidence (pending/separate); no count is claimed here.
+- **F2 rework validation (2026-12-17):** R-F2A (`1b045bf`) focused jobs/gateway/config/auth suite → **559 passed** (`artifacts/f2/rf2a/validation.log`); R-F2B (`2111c0d`) focused control/enrollment/slurm_cli_v2 suite → **343 passed** (`artifacts/f2/rf2b/pytest.log`); R-F2C (`a385f1e`) focused migration/QE suite → **52 passed** (`artifacts/f2/rf2c/pytest.log`). Full coverage of these changes is included in the final `f4fe633` full-suite run above.
+- **Phase-1 final integrated validation (2026-12-17, feature branch `feat/policy-controlled-slurm-queues`, SHA `67b92e30e05fbc29c812c8264416281f6a72a517`, base `038151ec481913c471556b248d0fe43c4937ab23`):** `python -m pytest -q` → **1831 passed, 0 failed, 0 skipped, 0 xfailed** in 324.91 s (`artifacts/int-r14/full-suite.log`); `pytest -q tests/integration tests/e2e` → **87 passed, 0 failed** in 85.27 s (`artifacts/int-r14/integration-e2e.log`); `git diff --check 038151e..HEAD` exits 0; all five console scripts `--help` exit 0 with non-empty stdout (`artifacts/int-r14/help-sizes.txt`). Earlier product-SHA runs apply to their own SHA: remote `hal` clean-venv run at product SHA `543a8c5cb8314bccb7453d5d53ab815c07b86466` → **1826 passed, 0 failed** (233.7 s); clean-wheel build/install plus packaging tests at product SHA `543a8c5` → **3 passed** (`artifacts/l3/packaging-tests.log`). All 24 commits in `038151e..67b92e3` carry author/committer `René Widera <r.widera@hzdr.de>` and the bot co-author trailer.
 - **R14 gap rework (2026-12-17, branch `impl/r14-l3-gaps`, base `146877a9d1fbcfdba62731a86d7295159b33e806` on product `543a8c5`):** removed the four trailing blank lines (GAP-2) so `git diff --check 038151e..HEAD` and working-tree `git diff --check` both exit 0. Added minimal argparse handling to `computeMCP-mcp` (GAP-3): `build_parser()` defines usage, a stdio/gateway description and the 31 tool names; `-h/--help` exits 0 with non-empty help, unknown arguments exit 2, and normal no-argument `main()` still runs `mcp.run("stdio")` with unchanged client/gateway behavior. Focused suite `tests/test_mcp_server.py tests/test_slurm_cli.py tests/test_slurm_helper.py tests/test_slurm_draft.py tests/test_fake_slurm.py tests/test_docs_contract.py` → **220 passed** (5 new R14 tests; log `artifacts/r14/focused-tests.log`). All five console scripts exit 0 with non-empty usage after editable install: `computeMCP-gateway` 2226 bytes stdout (asyncssh deprecation warning on stderr), `computeMCP-gatewayctl` 3620, `computeMCP-handshake` 1427, `computeMCP-slurm` 936, `computeMCP-mcp` 1026 (`artifacts/r14/help-*.txt`); `computeMCP-mcp --bogus` exits 2 with `unrecognized arguments: --bogus`. R14 ran the focused suite only; the integrated full suite at `67b92e3` is recorded in the final integrated-validation entry.
 - **L3 final validation (2026-12-17, SHA `543a8c5cb8314bccb7453d5d53ab815c07b86466`, branch `impl/l3-final-validation`):** fresh venv1 `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-l3a` (`python3 -m venv`, `pip install --upgrade pip setuptools wheel` → pip 26.3.1, setuptools 84.2.1, wheel 0.48.0; `pip install -e '.[test]' setuptools wheel`; pytest 9.2.0, pytest-asyncio 1.5.0; `pip check` clean) and fresh venv2 `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-l3b`. Serialized full suite run 1 `/tmp/.../venv-l3a/bin/python -m pytest -q -rs` → **1825 passed, 1 failed, 0 skipped, 0 xfailed** in 323.83 s (wall 326.98 s, `artifacts/l3/full-suite.log`); the single failure was the intermittent unchanged route test `tests/test_route_integration.py::test_dial_started_during_refresh_teardown_does_not_use_old_forward` (`assert login.state["max_channels"] == 1` → `2`), which passed 5/5 in isolation (`artifacts/l3/route-failure-rerun.log`) and 23/23 as a file (`artifacts/l3/route-file-rerun.log`). Full suite run 2 → **1826 passed, 0 failed, 0 skipped, 0 xfailed** in 316.04 s (wall 318.83 s, `artifacts/l3/full-suite-rerun.log`). Integration/e2e `pytest -q -rs tests/integration tests/e2e` → **87 passed, 0 failed, 0 skipped** in 84.94 s (wall 87.28 s, `artifacts/l3/integration-e2e.log`). Recorded gaps: `artifacts/l3/gaps.md` (GAP-1 intermittent route test; GAP-2 range diff-check EOF blank lines, resolved by R14; GAP-3 `computeMCP-mcp --help`, resolved by R14).
 - **L3 wheel build and clean-install smoke (T04):** `python -m pip wheel --no-deps . -w dist` built `computemcp_gateway-0.2.0-py3-none-any.whl` (475552 bytes, sha256 `e13fd683ddf1c61e2f2f3ed48aa76baf7626da91fffdaadbf5ce28afeea41918`); installed into fresh `venv-l3b` with third-party dependencies resolved from the container pip cache/package index (`pip check` clean). All five console entry points exist; `computeMCP-gateway --help`, `computeMCP-gatewayctl --help`, `computeMCP-handshake --help` and `computeMCP-slurm --help` exit 0 with usage; `computeMCP-slurm sinfo --help` exits 0, unknown flags exit 2, and `sbatch`/`srun`/`salloc` are rejected with rc=2 and managed alternatives. **GAP at L3:** `computeMCP-mcp --help` exits 0 with empty stdout/stderr because `main()` had no argument parser and ran `mcp.run("stdio")` (unchanged from baseline `038151e`); resolved by R14, which adds argparse help/unknown-arg handling and keeps the stdio path unchanged; the entry point exists and the installed module exposes all managed MCP tools (T04 smoke passed). Installed package data contains all `compute_mcp/bundles/computemcp-slurm/*` helpers plus `bundle-manifest.json` (manifest `bundle_revision=1`, `helper_protocol=1`, `renderer_revision=computemcp-slurm-renderer-v1`, operations incl. `ATTACH`/`DETACH`, all manifest files present, helper source contains `RENDERER_REVISION = "computemcp-slurm-renderer-v1"` and `PROTOCOL_VERSION = 1`). Packaging tests → **3 passed** (`tests/test_slurm_helper.py::test_built_wheel_ships_typed_helper_and_manifest`, `tests/test_slurm_cli.py::test_t04_wheel_entry_points_manifest_package_data_and_help`, `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`; `artifacts/l3/packaging-tests.log`).
-- **L3 docs/config/diff/attribution/scan (`543a8c5`):** `load_config(config.example.toml)` parsed cleanly; `tests/test_docs_contract.py` → **10 passed** (all documented TOML/JSON snippets parse, complete policy example loads with the real loader, CLI/MCP/skill names and internal links resolve, C05 worked include renders); explicit C05 probe rendered one/two/four GPUs → (24 CPUs, 64000 MiB), (48, 128000), (96, 256000) with the documented sbatch/srun flags (`artifacts/l3/config-c05-probe.txt`); all 328 test nodeids referenced by the 32-ID matrix exist in the 1826-test collection and passed in run 2. `git diff --check 038151e..HEAD` exited 2 with four `new blank line at EOF` findings (GAP-2: `computemcp-slurm-ops.py:3507`, `slurm_draft.py:5600`, `tests/fakes/slurm_ops.py:2420`, `tests/test_slurm_helper.py:2566`); working-tree `git diff --check` exited 0. R14 removed those four trailing blank lines; `git diff --check 038151e..HEAD` now exits 0. 23/23 commits in `038151e..543a8c5` have author and committer `René Widera <r.widera@hzdr.de>` and one last-line `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>` trailer. Secret/stray-artifact scan: no tracked build dirs, `.venv`, logs, tokens, keys or high-signal credentials (only documented `REPLACE_WITH_*` placeholders and synthetic test literals); worktree clean (`git status --porcelain` empty).
+- **L3 docs/config/diff/attribution/scan (`543a8c5`, phase-1):** `load_config(config.example.toml)` parsed cleanly; `tests/test_docs_contract.py` → **10 passed** (the F2 docs contract now has 16 tests; see the F2 final integrated validation bullet) (all documented TOML/JSON snippets parse, complete policy example loads with the real loader, CLI/MCP/skill names and internal links resolve, C05 worked include renders); explicit C05 probe rendered one/two/four GPUs → (24 CPUs, 64000 MiB), (48, 128000), (96, 256000) with the documented sbatch/srun flags (`artifacts/l3/config-c05-probe.txt`); all 328 test nodeids referenced by the 32-ID matrix exist in the 1826-test collection and passed in run 2. `git diff --check 038151e..HEAD` exited 2 with four `new blank line at EOF` findings (GAP-2: `computemcp-slurm-ops.py:3507`, `slurm_draft.py:5600`, `tests/fakes/slurm_ops.py:2420`, `tests/test_slurm_helper.py:2566`); working-tree `git diff --check` exited 0. R14 removed those four trailing blank lines; `git diff --check 038151e..HEAD` now exits 0. 23/23 commits in `038151e..543a8c5` have author and committer `René Widera <r.widera@hzdr.de>` and one last-line `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>` trailer. Secret/stray-artifact scan: no tracked build dirs, `.venv`, logs, tokens, keys or high-signal credentials (only documented `REPLACE_WITH_*` placeholders and synthetic test literals); worktree clean (`git status --porcelain` empty).
 - OS/Python: Linux x86_64, Python 3.12.3, pytest 9.2.0; R12 venv `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-r12` (`pip install -e ".[test]" setuptools wheel`).
 - Integration/e2e (R12 final run): `pytest -q tests/integration tests/e2e` → **87 passed, 0 failed** (`87.58 s`), log `artifacts/r12/integration-e2e.log`. Focused recovery/transport/e2e run → **47 passed** (`64.63 s`, `artifacts/r12/focused-tests.log`). R12 added 11 integration cases (nine binding mismatch/ambiguity fail-closed cases and two real bundled-helper `squeue`/`sacct` binding-recovery cases); the previous two DEF-1 failures now pass.
 - R11 unit evidence (referenced, not rerun in R12): focused gateway/helper/transport/recovery suite → **357 passed** (`61.40 s`, `artifacts/r11/focused-tests.log`); baseline suite → **335 passed** (`93.31 s`, `artifacts/r11/baseline-tests.log`); docs/bundle suite → **36 passed** (`2.23 s`, `artifacts/r11/docs-bundle-tests.log`).
 - R9 unit evidence: focused changed-area suite → **931 passed** (`artifacts/r9/focused-tests.log`); standalone helper/plan/transport/mux and gateway lifecycle coverage documented in `artifacts/r9/notes.md`.
 - I1 baseline unit evidence (referenced files, not rerun in R10/R12): `pytest -q` on 24 unit files → **1125 passed** (61 s, `artifacts/i1/pytest-unit-referenced.log`); `tests/test_gateway.py tests/test_gateway_production.py` → **177 passed** (`artifacts/i1/pytest-gateway-extra.log`); `tests/test_gateway_e2e.py tests/test_gateway_multijob.py` → **33 passed**; `tests/test_fake_slurm.py` → **10 passed**. No referenced unit test failed or was skipped.
 - Wheel smoke (T04): copied `src` + `pyproject.toml` to a temp dir, `pip wheel --no-deps --no-build-isolation`, installed into a fresh venv (dependencies resolved from the local pip cache/PyPI — environment prerequisite: populated pip cache or package index access), ran installed entry points and inspected installed bundle/manifest. PASSED (`test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`); R10 added explicit manifest `ATTACH`/`DETACH` operations and remote-cost assertions.
-- All tests are fake Slurm / loopback SSH only: FakeSlurm, RecordingSlurmHelper, MuxTestHarness (R10 CR2-capable subclass), StubSlurmTransport, plus the real bundled `computemcp-slurm-ops.py` with a stub login provision script and an in-process AsyncSSH container. R11/R12 recovery tests exercise the real helper's fixed `squeue`/`sacct` binding projections against FakeSlurm (`%i|%T|%P|%j|%u|%k` and `JobID,State,Partition,Account,User,JobName,Comment`). Ephemeral localhost ports only; per-test `tmp_path` state; no live cluster/credentials contacted. No test binds port 31000.
+- All tests are fake Slurm / loopback SSH only: FakeSlurm, RecordingSlurmHelper, MuxTestHarness (R10 CR2-capable subclass), StubSlurmTransport, plus the real bundled `computemcp-slurm-ops.py` with a stub login provision script and an in-process AsyncSSH container. R11/R12 recovery tests exercise the real helper's fixed `squeue`/`sacct` binding projections against FakeSlurm (`%i|%T|%P|%j|%u|%k` and `JobID,State,Partition,Account,User,JobName,Comment`). Ephemeral localhost ports only; per-test `tmp_path` state; no live cluster/credentials contacted. The I1/F2 integration/e2e tests do not bind port 31000; the serialized full-suite constraint for the fixed-port-31000 `tests/test_tunnel.py` tests is recorded in the limitations below and applies to F2 full-suite runs as well.
 
 ## Per-ID evidence and results (32 IDs)
 
@@ -281,7 +285,7 @@ R12 (`impl/r12-recovery-fixture`) aligned integration fixtures to that contract:
 - **GAP-1 (intermittent route test):** full-suite run 1 failed once in `tests/test_route_integration.py::test_dial_started_during_refresh_teardown_does_not_use_old_forward` (`assert login.state["max_channels"] == 1` → `2`). The test file is unchanged from baseline `038151e`, passed 5/5 in isolation and 23/23 as a file, and full-suite run 2 passed 1826/1826. Reported in `artifacts/l3/gaps.md`.
 - **GAP-2 (`git diff --check 038151e..HEAD`):** **RESOLVED by R14.** At L3 it exited 2 with four `new blank line at EOF` findings: `src/compute_mcp/bundles/computemcp-slurm/computemcp-slurm-ops.py:3507`, `src/compute_mcp/slurm_draft.py:5600`, `tests/fakes/slurm_ops.py:2420`, `tests/test_slurm_helper.py:2566`. R14 removed the trailing blank lines so each file ends with a single newline; `git diff --check 038151e..HEAD` and working-tree `git diff --check` both exit 0.
 - **GAP-3 (`computeMCP-mcp --help`):** **RESOLVED by R14.** At L3 it exited 0 with empty stdout/stderr because `src/compute_mcp/mcp_server.py:main()` had no argument parser and ran `mcp.run("stdio")` (unchanged from baseline `038151e`). R14 added a minimal `build_parser()`/`main(argv)` using argparse: `-h/--help` prints usage, the stdio/gateway description and all 31 tool names and exits 0; unknown arguments exit 2 with a clear argparse error; a normal no-argument invocation still runs `mcp.run("stdio")` with unchanged client environment handling and cleanup. Verified by `tests/test_mcp_server.py::test_mcp_cli_help_lists_tools_and_rejects_unknown_args`, `tests/test_mcp_server.py::test_mcp_help_lists_every_registered_tool`, `tests/test_mcp_server.py::test_mcp_main_runs_stdio_serving_when_no_help_requested`, `tests/test_slurm_cli.py::test_t04_console_scripts_help_non_empty` and `tests/test_slurm_cli.py::test_t04_mcp_help_entry_point_unknown_args_fail_clearly`.
-- **Scope boundary:** `plan.md` and `HANDOFF.md` define 32 acceptance IDs (the sections above). The implementation guide's extra IDs C06/C07, H01-H04, M01-M03 and R01-R03 (named presets, queue-local environment bindings, queue provisioning hooks) have no named tests in this branch; the F2 queue-environments follow-up (QE01-QE23, `computeMCP-queue-environments-follow-up.md`) is a separate phase.
+- **Scope boundary:** `plan.md` and `HANDOFF.md` define 32 acceptance IDs (the sections above). The implementation guide's extra IDs C06/C07, H01-H04, M01-M03 and R01-R03 (named presets, queue-local environment bindings, queue provisioning hooks) have no named tests in this branch; the F2 queue-environments follow-up (QE01-QE23, `computeMCP-queue-environments-follow-up.md`) is covered in the F2 section below.
 
 ## Site-dependent / unverified limitations
 
@@ -345,7 +349,49 @@ Additional focused unit evidence on the F2 branch: `tests/test_config_v2.py`,
 `test_slurm_draft_v2.py`, `test_slurm_migrate.py`, `test_auth.py`,
 `test_enrollment.py`, `test_setup.py`, `test_gateway_v2.py`,
 `test_slurm_cli_v2.py`, `test_bundle_v2.py` (328 passed in the I1F baseline
-collection).
+collection; later R-F2A/R-F2B/R-F2C additions and the final suite at
+`f4fe633` are recorded above).
+
+## F2 defects, rework and review closure
+
+- **DEF-F2-I1F-1 (pre-existing intermittent `gatewayctl approve` leading-dash
+  enrollment id) — CLOSED by R-F2B (`2111c0de1fd231339a3925a2a4eebf2a1dc36b19`).**
+  Enrollment request-id generation now re-rolls an id whose first character
+  is `-` (and collisions) while keeping the `new_token(9)` format/length;
+  `approve`/`deny` accept leading-dash ids positionally, via `--request-id`/
+  `--request-id=ID`, and after a literal `--`, rejecting conflicting
+  positional+flag sources. Regression tests cover generator re-roll/collision,
+  parser forms, CLI approve/deny paths with grant flags, legacy leading-dash
+  ids and unchanged error text (`tests/test_control.py`,
+  `tests/test_enrollment.py`, `tests/test_slurm_cli_v2.py`); focused suite
+  **343 passed** (`artifacts/f2/rf2b/pytest.log`). The previously intermittent
+  legacy e2e `test_e01`/`test_c02` failure no longer applies.
+- **G1F interface defects — fixed by R-F2A (`1b045bf4d27b53300d0e0b764b1a96a1701d9f9c`, focused suite 559 passed, `artifacts/f2/rf2a/validation.log`):**
+  1. **Multi-line compute provision hook:** `COMPUTEMCP_COMPUTE_PROVISION_ENV`
+     is in the managed multi-line settings allowlist, consistently across
+     `JobRecord`, `_settings_bytes`, `reserve_intent` and the D1F
+     bundle/helper allowlist, so newline-separated compute hooks are accepted
+     while non-allowlisted newline keys are still rejected before dispatch.
+  2. **Explicit v2 admin identity:** v2-only `[clients.<id>] admin = true`
+     (boolean, default false) authorizes admin/operator routes without setting
+     `allow_all`, without wildcard target access and without queue/environment/
+     quota grant widening. Implicit legacy admin bypasses require `allow_all`;
+     legacy v1 admin is unchanged; `/v1/clients` adds an additive `admin`
+     boolean.
+  3. **Queue/environment-scoped accept-new pin write-back + operator enrollment
+     API:** canonical v2 accept-new requires an explicit valid runnable queue
+     and local environment with authorization, writes only the single local
+     `[targets.T.queues.Q.environments.E]` table via
+     `pin_queue_environment_host_key`/atomic `apply_config`, leaves recipe,
+     target-table and sibling queue/environment tables untouched, and fails
+     closed on missing, ambiguous, unknown, stub, recipe-only, unauthorized or
+     non-accept-new contexts. `Gateway.enroll_environment_host_key(...)`
+     provides explicit operator enrollment; canonical job connections apply the
+     frozen deployment pin and fail closed until enrollment (no implicit
+     target pin); legacy v1 accept-new write-back is unchanged.
+- **R-F2C polish (`a385f1ea04ba53b9d305c4c74a236a613fdacbd5`, focused suite 52 passed, `artifacts/f2/rf2c/pytest.log`):** fixed three review nits — added `--access-queue-shared-use` to the v2 approval example in `docs/config-v2.md`, distinguished MCP queue-alias filters from physical-partition inventory wording in `mcp_server.py`, and accepted equivalent preset-rejection wording in the QE12 assertion.
+- **EOF cleanup (`f4fe633581d6138139d14ba7ea2216e62388a886`):** removed trailing blank lines at EOF in `src/compute_mcp/slurm_migrate.py` and `tests/test_slurm_draft_v2.py`; both range diff-checks exit 0.
+- **F2 review verdicts:** R1a **APPROVE** (two LOW fail-closed observations); R1b **PASS** (three polish nits fixed by R-F2C, `a385f1e`).
 
 ## F2 decisions recorded by I1F
 
@@ -371,9 +417,11 @@ collection).
 - **Pins:** local `Q.environments.<name>.host_key_sha256` owns deployment
   trust; target recipes cannot set pins and target pins are not inherited.
   Write-back edits only the single declaring queue-local env table
-  (`pin_queue_environment_host_key` / context-aware accept-new). No HTTP or
-  CLI route for queue-local pin enrollment exists yet; operator config/API
-  enrollment remains an operator step.
+  (`pin_queue_environment_host_key` / context-aware accept-new) and fails
+  closed on ambiguous or unauthorized context. Explicit operator enrollment is
+  available through `Gateway.enroll_environment_host_key(...)`/config; no HTTP
+  route or `gatewayctl` subcommand for queue-local pin enrollment exists yet,
+  so operator enrollment remains a config/API step.
 - **Multi-node accounting/rendering:** Example E table values are per node;
   gateway `resources` reports total `nodes * per-node` while rendered argv
   carries per-node flags. Multi-node full/exclusive requests clear inherited
@@ -385,7 +433,9 @@ collection).
 - **Drafts:** v2 include fragments omit `config-version` (entry-only), carry
   no clients/credentials/pins/hooks/protected paths, use a separate ACL patch,
   mark `trust_status: pending`, and stub drafts emit no installer artifact and
-  no grants.
+  no grants. Pending trust does not block a complete-fragment installer
+  apply, but a canonical environment without a pin fails closed at
+  connection/attach until operator pin enrollment.
 - **Migration safety:** candidate output is a single offline
   `gateway.v2.toml` (0700 dir / 0600 file); report-only default never writes;
   destination overwrite/symlink/unsafe path blocks; path relocation is
@@ -399,17 +449,35 @@ collection).
   permissions and login-node module hooks are exercised only against fake
   executors, loopback/fake transport helpers and temporary roots. Site
   validation remains an operator check.
-- Existing e2e test `test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_isolation`
-  can intermittently fail when the random `secrets.token_urlsafe` enrollment
-  request id begins with `-`; gatewayctl argparse then treats the positional
-  request id as an option (`the following arguments are required: request_id`).
-  This is a pre-existing CLI input-validation defect unrelated to F2; new
-  tests use deterministic ids. See `artifacts/f2/i1f/defects.md`.
-- S1F owns `config.example.toml`, `examples/**`, docs/skill/CHANGELOG updates
-  and `tests/test_docs_contract.py` v2 assertions; this branch's QE14
-  integration test asserts the packaged CLI/MCP/shim help surface, the
-  existing `config.example.toml` real-loader check and both legacy/QE matrix
-  mappings. Full v2 documentation contract completion is owned by S1F.
-- No live cluster, production secret, wheel/clean-venv install or operator
-  pin-enrollment route was exercised by I1F; validation is the serialized
-  `pytest -q tests/integration tests/e2e` command and focused QE files.
+- The pre-existing intermittent `gatewayctl approve` leading-dash enrollment-id
+  defect (`DEF-F2-I1F-1`, previously seen in `test_e01`/`test_c02`) is
+  **CLOSED by R-F2B (`2111c0d`)**; it is retained here for provenance. See
+  `artifacts/f2/i1f/defects.md` and the F2 defects section above.
+- **Operator pin-enrollment route/CLI absent:** `Gateway.enroll_environment_host_key`
+  and `config.pin_queue_environment_host_key` exist, but no HTTP route or
+  `gatewayctl` subcommand is exposed for queue-local pin enrollment; operator
+  enrollment is a config/API step. Pending-trust drafts do not block
+  complete-fragment installer apply, but a canonical environment without a pin
+  fails closed at connection/attach until operator pin enrollment; automatic
+  first-key exchange during managed connect is not wired.
+- **Intermittent unchanged route test (GAP-1):** the full-suite intermittent
+  failure of `tests/test_route_integration.py::test_dial_started_during_refresh_teardown_does_not_use_old_forward`
+  can recur (unchanged from baseline); it passed in the final `f4fe633` full
+  suite. Re-run the test in isolation if it recurs.
+- **Fixed port 31000 serialization:** `tests/test_tunnel.py` binds fixed TCP
+  port 31000; serialize full-suite runs (never concurrent pytest runs or an
+  occupied port 31000). The final `f4fe633` full suite was run serialized.
+- **No CI workflow:** the repository has no `.github` CI workflow; validation
+  is manual serialized commands (full suite, integration/e2e, docs-contract,
+  diff-checks), as recorded above.
+- S1F completed `config.example.toml`, `examples/**`, docs/skill/CHANGELOG
+  updates and `tests/test_docs_contract.py` v2 assertions at `5e1569c`
+  (`tests/test_docs_contract.py`: 16 passed); QE14 also asserts the packaged
+  CLI/MCP/shim help surface, the existing `config.example.toml` real-loader
+  check and both legacy/QE matrix mappings.
+- No live cluster or production secret was exercised; the operator
+  pin-enrollment HTTP/CLI route remains absent. F2 validation is the serialized
+  full suite at `f4fe633` and the serialized `pytest -q tests/integration
+  tests/e2e` run at `be23619` (phase-1 L3 wheel/clean-venv packaging evidence
+  and remote `hal` run at `543a8c5` are retained above; remote `hal` validation
+  of the F2 final SHA is recorded in PR #52 evidence, pending/separate).
