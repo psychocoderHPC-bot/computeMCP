@@ -53,8 +53,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import getpass
+import io
 import json
 import os
+import select
+import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -65,7 +69,24 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
 
-COMMANDS = ("sbatch", "squeue", "scancel", "srun", "sinfo", "slurmctl")
+COMMANDS = (
+    "sbatch",
+    "squeue",
+    "scancel",
+    "srun",
+    "sinfo",
+    "slurmctl",
+    "sacct",
+    "sacctmgr",
+    "scontrol",
+)
+
+# Set by ``main`` for every short-lived invocation: exact environment, cwd,
+# bounded stdin and process start time included in the command log.
+_INVOCATION = {}
+_CONFIG = {}
+_CLOCK_EPOCH = None
+_FORCED_EXIT_CODE = None
 
 DEFAULT_CLUSTER = "testcluster"
 DEFAULT_PARTITION = "normal"
@@ -125,7 +146,26 @@ SINFO_LABELS = {
     "%N": "NODELIST",
     "%c": "CPUS",
     "%m": "MEMORY",
+    "%G": "GRES",
+    "%f": "FEATURES",
+    "%C": "CPUS(A/I/O/T)",
+    "%z": "SOCKETS",
+    "%Y": "THREADS",
+    "%r": "REASON",
+    "%E": "REASON",
+    "%e": "FREE_MEM",
+    "%w": "TRES",
 }
+
+SQUEUE_LABELS.update(
+    {
+        "%k": "COMMENT",
+        "%l": "TIME_LIMIT",
+        "%S": "START_TIME",
+        "%V": "SUBMIT_TIME",
+        "%Z": "WORK_DIR",
+    }
+)
 
 # Long options of ``sbatch`` that consume the following argv element when the
 # ``--key=value`` spelling is not used.  Unknown ``--key`` is treated as a flag.
@@ -234,8 +274,121 @@ def _truthy(name):
     return _env(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _now_epoch():
+    return float(_CLOCK_EPOCH) if _CLOCK_EPOCH is not None else time.time()
+
+
 def _now():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now_epoch()))
+
+
+def _config_path(state_dir):
+    return _env("FAKE_SLURM_CONFIG", os.path.join(state_dir, "config.json"))
+
+
+def _load_config(state_dir):
+    path = _config_path(state_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _capture_stdin(limit=4194304):
+    """Best-effort bounded read of piped/regular stdin (never blocks)."""
+    try:
+        info = os.fstat(0)
+    except OSError:
+        return ""
+    if stat.S_ISREG(info.st_mode):
+        try:
+            data = os.read(0, limit)
+        except OSError:
+            return ""
+        return data.decode("utf-8", "replace")
+    if stat.S_ISFIFO(info.st_mode):
+        try:
+            ready, _, _ = select.select([0], [], [], 0)
+        except (OSError, ValueError):
+            return ""
+        if not ready:
+            return ""
+        chunks = []
+        total = 0
+        while total < limit:
+            try:
+                chunk = os.read(0, min(65536, limit - total))
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")
+    return ""
+
+
+def _behavior_lock_path(state_dir, key):
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in key)
+    return os.path.join(state_dir, "behavior-%s.lock" % safe)
+
+
+def _resolve_behavior(state_dir, command, test_only=False):
+    """Select the configured behavior entry for this invocation."""
+    behaviors = _CONFIG.get("behaviors")
+    if not isinstance(behaviors, dict):
+        return {}
+    keys = []
+    if command == "sbatch" and test_only:
+        keys.append("sbatch-test-only")
+    keys.append(command)
+    keys.append("*")
+    for key in keys:
+        entry = behaviors.get(key)
+        if entry is None:
+            continue
+        if isinstance(entry, list):
+            entry = {"responses": entry}
+        if not isinstance(entry, dict):
+            continue
+        responses = entry.get("responses")
+        if isinstance(responses, list) and responses:
+            index = 0
+            if len(responses) > 1:
+                index = _next_behavior_index(state_dir, key, len(responses))
+            selected = responses[min(index, len(responses) - 1)]
+            return dict(selected) if isinstance(selected, dict) else {}
+        return dict(entry)
+    return {}
+
+
+def _next_behavior_index(state_dir, key, length):
+    path = _behavior_lock_path(state_dir, key)
+    os.makedirs(state_dir, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return 0
+    try:
+        if fcntl is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = os.read(fd, 64) if os.fstat(fd).st_size else b""
+        try:
+            index = int(raw.decode("ascii").strip() or "0")
+        except ValueError:
+            index = 0
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(index + 1).encode("ascii"))
+        return min(index, max(0, length - 1))
+    finally:
+        with contextlib.suppress(OSError):
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def _state_dir():
@@ -266,13 +419,22 @@ def _append_log(state_dir, command, argv, **fields):
     """Append exactly one JSON line for this invocation (atomic O_APPEND)."""
     path = _log_path(state_dir)
     record = {
-        "ts": time.time(),
+        "ts": _now_epoch(),
         "time": _now(),
         "pid": os.getpid(),
         "command": command,
         "argv": list(argv),
+        "started_at": _INVOCATION.get("started_at", _now_epoch()),
+        "env": dict(_INVOCATION.get("env", {})),
+        "stdin": _INVOCATION.get("stdin", ""),
+        "cwd": _INVOCATION.get("cwd", ""),
     }
+    if "test_only" not in fields:
+        argv_list = [str(item) for item in argv]
+        record["test_only"] = "--test-only" in argv_list
     record.update(fields)
+    if _FORCED_EXIT_CODE is not None and "exit_code" in record:
+        record["exit_code"] = _FORCED_EXIT_CODE
     parent = os.path.dirname(os.path.abspath(path))
     with contextlib.suppress(OSError):
         os.makedirs(parent, exist_ok=True)
@@ -483,6 +645,16 @@ def _render_format(template, mapping):
     while i < len(template):
         char = template[i]
         if char == "%" and i + 1 < len(template):
+            if template[i + 1] == "{":
+                end = template.find("}", i + 2)
+                if end != -1:
+                    name = template[i + 2 : end]
+                    value = mapping.get(name)
+                    if value is None:
+                        value = mapping.get(name.upper(), "")
+                    out.append(str(value))
+                    i = end + 1
+                    continue
             token = "%" + template[i + 1]
             if token == "%%":
                 out.append("%")
@@ -493,6 +665,347 @@ def _render_format(template, mapping):
         out.append(char)
         i += 1
     return "".join(out)
+
+
+def _config_for(state_dir):
+    return _CONFIG if _CONFIG else _load_config(state_dir)
+
+
+def _state_parts(raw_state):
+    """Map configurable node state to (short, long, base)."""
+    text = str(raw_state or "idle").strip()
+    suffix = ""
+    while text and text[-1] in "*~#!%$@":
+        suffix = text[-1] + suffix
+        text = text[:-1]
+    key = text.lower()
+    mapping = {
+        "idle": ("idle", "idle"),
+        "mixed": ("mix", "mixed"),
+        "mix": ("mix", "mixed"),
+        "allocated": ("alloc", "allocated"),
+        "alloc": ("alloc", "allocated"),
+        "down": ("down", "down"),
+        "drained": ("drng", "draining"),
+        "draining": ("drng", "draining"),
+        "drain": ("drng", "draining"),
+        "drng": ("drng", "draining"),
+        "completing": ("comp", "completing"),
+        "comp": ("comp", "completing"),
+        "reserved": ("resv", "reserved"),
+        "unknown": ("unk", "unknown"),
+        "fail": ("fail", "failed"),
+        "failed": ("fail", "failed"),
+    }
+    short, long_state = mapping.get(key, (key[:4] or "unk", key or "unknown"))
+    if suffix:
+        short = short + suffix
+        long_state = long_state + suffix
+    return short, long_state, key
+
+
+def _format_timelimit(minutes):
+    if minutes is None:
+        return "infinite"
+    try:
+        total = int(minutes)
+    except (TypeError, ValueError):
+        return "infinite"
+    if total <= 0:
+        return "infinite"
+    days, rem = divmod(total, 24 * 60)
+    hours, rem = divmod(rem, 60)
+    if days:
+        return "%d-%02d:%02d:%02d" % (days, hours, rem, 0)
+    return "%02d:%02d:%02d" % (hours, rem, 0)
+
+
+def _partition_nodes(partition_cfg):
+    nodes = partition_cfg.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    return [dict(item) for item in nodes if isinstance(item, dict)]
+
+
+def _node_row(partition_name, partition_cfg, node):
+    cpus = node.get("cpus")
+    if cpus is None:
+        sockets = node.get("sockets")
+        cores = node.get("cores_per_socket")
+        threads = node.get("threads_per_core")
+        if sockets is not None and cores is not None and threads is not None:
+            cpus = int(sockets) * int(cores) * int(threads)
+        elif sockets is not None and cores is not None:
+            cpus = int(sockets) * int(cores)
+        else:
+            cpus = 1
+    cpus = int(cpus)
+    raw_state = node.get("state", "idle")
+    short_state, long_state, base_state = _state_parts(raw_state)
+    short_state = partition_cfg.get("state_short", short_state)
+    long_state = partition_cfg.get("state_long", long_state)
+    memory = node.get("memory_mib")
+    memory_text = "" if memory is None else str(int(memory))
+    gpus = int(node.get("gpus") or 0)
+    gpu_type = node.get("gpu_type") or partition_cfg.get("gpu_type")
+    gres = node.get("gres")
+    if gres is None:
+        if gpus > 0:
+            gres = (
+                "gpu:%s:%d" % (gpu_type, gpus)
+                if gpu_type
+                else "gpu:%d" % gpus
+            )
+        else:
+            gres = ""
+    node_features = list(node.get("features") or [])
+    part_features = list(partition_cfg.get("features") or [])
+    features = []
+    for item in node_features + part_features:
+        if item not in features:
+            features.append(item)
+    if node.get("alloc_cpus") is not None:
+        alloc_cpus = int(node["alloc_cpus"])
+    elif base_state in ("allocated", "alloc"):
+        alloc_cpus = cpus
+    elif base_state == "mixed":
+        alloc_cpus = max(0, cpus // 2)
+    else:
+        alloc_cpus = 0
+    idle_cpus = cpus - alloc_cpus if base_state in ("idle", "mixed", "allocated", "alloc") else 0
+    avail = partition_cfg.get("avail", "up")
+    row = {
+        "%P": partition_name,
+        "%a": avail,
+        "%l": partition_cfg.get("timelimit")
+        or _format_timelimit(partition_cfg.get("max_time_minutes")),
+        "%D": node.get("node_count", 1),
+        "%t": short_state,
+        "%T": long_state,
+        "%N": node.get("name", ""),
+        "%c": cpus,
+        "%m": memory_text,
+        "%G": gres,
+        "%f": ",".join(str(item) for item in features),
+        "%C": "%d/%d/%d/%d" % (alloc_cpus, max(0, idle_cpus), 0, cpus),
+        "%z": "" if node.get("sockets") is None else node.get("sockets"),
+        "%Y": (
+            ""
+            if node.get("threads_per_core") is None
+            else node.get("threads_per_core")
+        ),
+        "%r": node.get("reason") or "",
+        "%e": (
+            ""
+            if node.get("alloc_memory_mib") is None
+            else max(0, int(memory or 0) - int(node["alloc_memory_mib"]))
+        ),
+        "PARTITION": partition_name,
+        "AVAIL": avail,
+        "TIMELIMIT": partition_cfg.get("timelimit")
+        or _format_timelimit(partition_cfg.get("max_time_minutes")),
+        "NODES": node.get("node_count", 1),
+        "STATE": short_state,
+        "STATELONG": long_state,
+        "NODELIST": node.get("name", ""),
+        "CPUS": cpus,
+        "MEMORY": memory_text,
+        "GRES": gres,
+        "FEATURES": ",".join(str(item) for item in features),
+        "SOCKETS": "" if node.get("sockets") is None else node.get("sockets"),
+        "THREADS_PER_CORE": (
+            ""
+            if node.get("threads_per_core") is None
+            else node.get("threads_per_core")
+        ),
+        "REASON": node.get("reason") or "",
+        "CPUS(A/I/O/T)": "%d/%d/%d/%d" % (alloc_cpus, max(0, idle_cpus), 0, cpus),
+        "FREE_MEM": (
+            ""
+            if node.get("alloc_memory_mib") is None
+            else max(0, int(memory or 0) - int(node["alloc_memory_mib"]))
+        ),
+        "TRES": node.get("tres", ""),
+        "memory_semantics": partition_cfg.get("memory_semantics", "per-node"),
+        "MEMORY_SEMANTICS": partition_cfg.get("memory_semantics", "per-node"),
+    }
+    extra = node.get("extra")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            row[key] = value
+            row[str(key).upper()] = value
+    part_extra = partition_cfg.get("extra")
+    if isinstance(part_extra, dict):
+        for key, value in part_extra.items():
+            row.setdefault(key, value)
+            row.setdefault(str(key).upper(), value)
+    for key, value in node.items():
+        if key in ("name", "extra"):
+            continue
+        label = key.upper().replace("-", "_")
+        row.setdefault(label, value)
+    return row
+
+
+def _configured_sinfo_rows(state_dir):
+    config = _config_for(state_dir)
+    partitions = config.get("partitions")
+    rows = []
+    if isinstance(partitions, dict):
+        for part_name, part_cfg in partitions.items():
+            if not isinstance(part_cfg, dict):
+                continue
+            nodes = _partition_nodes(part_cfg)
+            if not nodes:
+                # A partition without explicit node entries still reports a
+                # bucket row only when the builder asked for one.
+                if part_cfg.get("emit_empty"):
+                    rows.append((str(part_name), _node_row(str(part_name), part_cfg, {})))
+                continue
+            for node in nodes:
+                rows.append((str(part_name), _node_row(str(part_name), part_cfg, node)))
+    explicit = config.get("sinfo_rows")
+    if isinstance(explicit, list):
+        token_aliases = {
+            "PARTITION": "%P",
+            "P": "%P",
+            "AVAIL": "%a",
+            "A": "%a",
+            "TIMELIMIT": "%l",
+            "L": "%l",
+            "NODES": "%D",
+            "D": "%D",
+            "STATE": "%t",
+            "STATELONG": "%T",
+            "T": "%T",
+            "NODELIST": "%N",
+            "N": "%N",
+            "CPUS": "%c",
+            "C": "%c",
+            "MEMORY": "%m",
+            "M": "%m",
+            "GRES": "%G",
+            "G": "%G",
+            "FEATURES": "%f",
+            "F": "%f",
+        }
+        for item in explicit:
+            if not isinstance(item, dict):
+                continue
+            partition = ""
+            for key in ("PARTITION", "partition", "P"):
+                if key in item:
+                    partition = str(item[key])
+                    break
+            mapping = {}
+            for key, value in item.items():
+                text_key = str(key)
+                upper = text_key.upper()
+                mapping[text_key] = value
+                mapping[upper] = value
+                mapping["%" + text_key] = value
+                if upper in token_aliases:
+                    mapping[token_aliases[upper]] = value
+                if len(text_key) == 1:
+                    mapping["%" + text_key] = value
+            if "STATE" in mapping and "%T" not in mapping:
+                mapping["%T"] = mapping["STATE"]
+            if "STATELONG" in mapping and "%t" not in mapping:
+                mapping["%t"] = mapping["STATELONG"]
+            if "PARTITION" in mapping and "%P" not in mapping:
+                mapping["%P"] = mapping["PARTITION"]
+            rows.append((partition, mapping))
+    return rows
+
+
+def _partition_info(state_dir):
+    config = _config_for(state_dir)
+    partitions = config.get("partitions")
+    return partitions if isinstance(partitions, dict) else {}
+
+
+def _association_rows(state_dir, user=None):
+    config = _config_for(state_dir)
+    rows = []
+    associations = config.get("associations")
+    if isinstance(associations, list):
+        for item in associations:
+            if not isinstance(item, dict):
+                continue
+            account = item.get("account", "")
+            qos = item.get("qos", "")
+            row_user = item.get("user", _user())
+            if user is not None and str(row_user) != str(user):
+                continue
+            rows.append(
+                {
+                    "Account": account,
+                    "User": row_user,
+                    "Partition": item.get("partition", ""),
+                    "QOS": "" if qos is None else qos,
+                    "DefaultQOS": item.get("default_qos", qos or ""),
+                    "DefaultAccount": (
+                        "Yes" if item.get("default", False) else "No"
+                    ),
+                    "Default": (
+                        "Yes" if item.get("default", False) else "No"
+                    ),
+                    "Cluster": item.get("cluster", _cluster()),
+                    "Parent": item.get("parent", "root"),
+                    "Shares": item.get("shares", "1"),
+                    "Priority": item.get("priority", ""),
+                    "_default": bool(item.get("default", False)),
+                }
+            )
+    return rows
+
+
+def _default_accounting_row(job):
+    stamp = job.get("submitted_at", _now())
+    return {
+        "JobID": str(job.get("id", "")),
+        "JobName": job.get("name", ""),
+        "State": job.get("state", "PENDING"),
+        "User": job.get("user", ""),
+        "UID": job.get("uid", ""),
+        "Account": job.get("account", ""),
+        "QOS": job.get("qos", ""),
+        "Partition": job.get("partition", ""),
+        "Cluster": job.get("cluster", _cluster()),
+        "Comment": job.get("comment") or "",
+        "Submit": stamp,
+        "Start": job.get("started_at") or "",
+        "End": job.get("completed_at") or "",
+        "Elapsed": "00:00:00",
+        "NodeList": job.get("node_list", "fake-node"),
+        "ExitCode": "0:0",
+        "Reason": job.get("reason", ""),
+        "AllocCPUS": (job.get("params") or {}).get("cpus-per-task", "1"),
+        "AllocGPUS": (job.get("params") or {}).get("gpus", "0"),
+        "ReqCPUS": (job.get("params") or {}).get("cpus-per-task", "1"),
+        "ReqMem": (job.get("params") or {}).get("mem", ""),
+        "WorkDir": job.get("workdir", ""),
+        "EstimatedStart": job.get("estimated_start", ""),
+        "_steps": job.get("steps", []),
+    }
+
+
+def _accounting_rows(state_dir):
+    config = _config_for(state_dir)
+    rows = []
+    explicit = config.get("accounting_rows")
+    if isinstance(explicit, list):
+        for item in explicit:
+            if isinstance(item, dict):
+                rows.append(dict(item))
+    with _snapshot(state_dir) as state:
+        jobs = sorted(
+            state.get("jobs", {}).values(), key=lambda job: job.get("id", 0)
+        )
+    if not explicit:
+        for job in jobs:
+            rows.append(_default_accounting_row(job))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -551,10 +1064,40 @@ def _barrier_wait():
 
 def _cmd_sbatch(state_dir, argv):
     args = argv[1:]
+    test_only = any(
+        arg == "--test-only" or arg.startswith("--test-only=") for arg in args
+    )
+    config = _config_for(state_dir)
+    forbid_real = bool(config.get("forbid_real_submission")) or _truthy(
+        "FAKE_SLURM_FORBID_REAL_SUBMISSION"
+    )
+    if forbid_real and not test_only:
+        os.makedirs(state_dir, exist_ok=True)
+        with open(
+            os.path.join(state_dir, "VIOLATION-real-submission"),
+            "a",
+            encoding="utf-8",
+        ) as fh:
+            fh.write(" ".join(str(item) for item in argv) + "\n")
+        _append_log(
+            state_dir,
+            "sbatch",
+            argv,
+            result="forbidden",
+            exit_code=99,
+            error="real submission forbidden during validation",
+            test_only=False,
+        )
+        sys.stderr.write(
+            "fake_slurm: real submission is forbidden during validation\n"
+        )
+        return 99
+
     delay = _float_env("FAKE_SLURM_SUBMIT_DELAY", 0.0)
-    if delay > 0:
-        time.sleep(delay)
-    _barrier_wait()
+    if not test_only:
+        if delay > 0:
+            time.sleep(delay)
+        _barrier_wait()
 
     options, positional = _parse_options(
         args, _SBATCH_VALUE_OPTS, _SBATCH_SHORT_VALUE
@@ -568,12 +1111,21 @@ def _cmd_sbatch(state_dir, argv):
     elif script_path is not None:
         script_body = _read_script(script_path)
     else:
-        _append_log(state_dir, "sbatch", argv, result="error", exit_code=1,
-                    error="no batch script or --wrap")
-        sys.stderr.write(
-            "sbatch: error: No job script or --wrap was specified\n"
-        )
-        return 1
+        script_body = _INVOCATION.get("stdin", "")
+        if not script_body:
+            _append_log(
+                state_dir,
+                "sbatch",
+                argv,
+                result="error",
+                exit_code=1,
+                error="no batch script or --wrap",
+                test_only=test_only,
+            )
+            sys.stderr.write(
+                "sbatch: error: No job script or --wrap was specified\n"
+            )
+            return 1
 
     comment = _last(options, "comment")
     params = {}
@@ -588,6 +1140,25 @@ def _cmd_sbatch(state_dir, argv):
     partition = str(_last(options, "partition", _partition()))
     user = str(_last(options, "user", _user()))
     name = _job_name(options, script_path, wrap)
+    if test_only:
+        _append_log(
+            state_dir,
+            "sbatch",
+            argv,
+            result="test-only",
+            exit_code=0,
+            test_only=True,
+            real_submission=False,
+            script_path=script_path,
+            script_body=script_body,
+            name=name,
+            partition=partition,
+            cluster=cluster,
+            comment=None if comment is None else str(comment),
+            params=params,
+        )
+        sys.stdout.write("sbatch: Job validation passed (test-only)\n")
+        return 0
     max_active = _int_env(
         "FAKE_SLURM_MAX_ACTIVE", _int_env("FAKE_SLURM_MAX_JOBS", 0)
     )
@@ -714,6 +1285,11 @@ def _job_row(job):
         "%M": "0:00",
         "%R": "(Resources)" if state not in ("RUNNING", "COMPLETING") else "fake-node",
         "%N": "fake-node" if state in ("RUNNING", "COMPLETING") else "",
+        "%k": job.get("comment") or "",
+        "%l": params.get("time", ""),
+        "%S": job.get("started_at") or "",
+        "%V": job.get("submitted_at") or "",
+        "%Z": job.get("workdir", ""),
     }
 
 
@@ -964,40 +1540,86 @@ def _cmd_sinfo(state_dir, argv):
         _last(options, "h", False)
     )
     partition = _last(options, "partition")
-    if partition:
-        partition_name = str(partition)
-    else:
-        try:
-            with _snapshot(state_dir) as state:
-                partition_name = str(state.get("cluster", _cluster()))
-        except (OSError, ValueError):
-            partition_name = _cluster()
     fmt = _last(options, "format")
-    values = {
-        "%P": partition_name,
-        "%a": "up",
-        "%l": "infinite",
-        "%D": "1",
-        "%t": "idle",
-        "%T": "idle",
-        "%N": "fake-node",
-        "%c": "64",
-        "%m": "128000",
-    }
+    configured = _configured_sinfo_rows(state_dir)
     lines = []
-    if fmt:
-        if not noheader:
-            lines.append(_render_format(str(fmt), SINFO_LABELS))
-        lines.append(_render_format(str(fmt), values))
+    if configured:
+        rows = configured
+        if partition:
+            rows = [
+                (part, row)
+                for part, row in rows
+                if str(row.get("%P", part)) == str(partition)
+                or str(part) == str(partition)
+            ]
+        if fmt:
+            if not noheader:
+                lines.append(_render_format(str(fmt), SINFO_LABELS))
+            for _part, row in rows:
+                lines.append(_render_format(str(fmt), row))
+        else:
+            if not noheader:
+                lines.append("PARTITION AVAIL TIMELIMIT NODES STATE NODELIST")
+            for _part, row in rows:
+                lines.append(
+                    "{P} {a} {l} {D} {t} {N}".format(
+                        P=row.get("%P", ""),
+                        a=row.get("%a", "up"),
+                        l=row.get("%l", "infinite"),
+                        D=row.get("%D", 1),
+                        t=row.get("%t", "idle"),
+                        N=row.get("%N", ""),
+                    )
+                )
+        partition_name = str(partition) if partition else "all"
     else:
-        if not noheader:
-            lines.append("PARTITION AVAIL TIMELIMIT NODES STATE NODELIST")
-        lines.append(
-            "{partition} up infinite 1 idle fake-node".format(
-                partition=partition_name
+        if partition:
+            partition_name = str(partition)
+        else:
+            try:
+                with _snapshot(state_dir) as state:
+                    partition_name = str(state.get("cluster", _cluster()))
+            except (OSError, ValueError):
+                partition_name = _cluster()
+        values = {
+            "%P": partition_name,
+            "%a": "up",
+            "%l": "infinite",
+            "%D": "1",
+            "%t": "idle",
+            "%T": "idle",
+            "%N": "fake-node",
+            "%c": "64",
+            "%m": "128000",
+            "%G": "",
+            "%f": "",
+            "%C": "0/64/0/64",
+            "PARTITION": partition_name,
+            "AVAIL": "up",
+            "TIMELIMIT": "infinite",
+            "NODES": "1",
+            "STATE": "idle",
+            "STATELONG": "idle",
+            "NODELIST": "fake-node",
+            "CPUS": "64",
+            "MEMORY": "128000",
+            "GRES": "",
+            "FEATURES": "",
+            "CPUS(A/I/O/T)": "0/64/0/64",
+        }
+        if fmt:
+            if not noheader:
+                lines.append(_render_format(str(fmt), SINFO_LABELS))
+            lines.append(_render_format(str(fmt), values))
+        else:
+            if not noheader:
+                lines.append("PARTITION AVAIL TIMELIMIT NODES STATE NODELIST")
+            lines.append(
+                "{partition} up infinite 1 idle fake-node".format(
+                    partition=partition_name
+                )
             )
-        )
-    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
     _append_log(
         state_dir,
         "sinfo",
@@ -1005,6 +1627,855 @@ def _cmd_sinfo(state_dir, argv):
         result="ok",
         exit_code=0,
         partition=partition_name,
+        rows=len(configured) if configured else 1,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# sacct (accounting history)
+# ---------------------------------------------------------------------------
+
+_SACCT_VALUE_OPTS = frozenset(
+    {
+        "format",
+        "output",
+        "jobs",
+        "job",
+        "user",
+        "uid",
+        "starttime",
+        "endtime",
+        "clusters",
+        "cluster",
+        "partition",
+        "account",
+        "qos",
+        "state",
+        "nodelist",
+        "delimiter",
+        "name",
+    }
+)
+_SACCT_SHORT_VALUE = {
+    "j": "jobs",
+    "u": "user",
+    "S": "starttime",
+    "E": "endtime",
+    "M": "clusters",
+    "o": "format",
+    "s": "state",
+    "A": "account",
+    "q": "qos",
+    "r": "partition",
+    "N": "nodelist",
+}
+
+
+def _csv_list(value):
+    if value is None:
+        return None
+    items = [
+        part.strip()
+        for part in str(value).split(",")
+        if part.strip()
+    ]
+    return set(items) if items else None
+
+
+def _sacct_field(row, name):
+    key = str(name).strip()
+    if key in row:
+        return row[key]
+    lowered = key.lower()
+    for candidate, value in row.items():
+        if str(candidate).lower() == lowered:
+            return value
+    aliases = {
+        "jobid": "JobID",
+        "jobname": "JobName",
+        "state": "State",
+        "user": "User",
+        "uid": "UID",
+        "account": "Account",
+        "qos": "QOS",
+        "partition": "Partition",
+        "cluster": "Cluster",
+        "comment": "Comment",
+        "submit": "Submit",
+        "start": "Start",
+        "end": "End",
+        "elapsed": "Elapsed",
+        "nodelist": "NodeList",
+        "exitcode": "ExitCode",
+        "reason": "Reason",
+        "alloccpus": "AllocCPUS",
+        "allocgpus": "AllocGPUS",
+        "reqcpus": "ReqCPUS",
+        "reqmem": "ReqMem",
+        "workdir": "WorkDir",
+        "estimatedstart": "EstimatedStart",
+    }
+    mapped = aliases.get(lowered)
+    if mapped and mapped in row:
+        return row[mapped]
+    return ""
+
+
+def _sacct_steps(rows, allocations_only):
+    output = []
+    for row in rows:
+        steps = row.get("_steps") or row.get("steps")
+        base_id = str(row.get("JobID", ""))
+        if not allocations_only:
+            output.append(row)
+            if isinstance(steps, list):
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    step_row = dict(row)
+                    step_row.update(step)
+                    step_id = str(step_row.get("JobID", ""))
+                    if step_id and not step_id.startswith(base_id + "."):
+                        step_id = base_id + "." + step_id
+                    elif not step_id:
+                        step_id = base_id + ".batch"
+                    step_row["JobID"] = step_id
+                    output.append(step_row)
+        elif "." not in base_id:
+            output.append(row)
+    return output
+
+
+def _sacct_json(rows):
+    jobs = []
+    for row in rows:
+        job_id = _sacct_field(row, "JobID")
+        state = str(_sacct_field(row, "State"))
+        reason = str(_sacct_field(row, "Reason"))
+        try:
+            numeric_id = int(str(job_id))
+        except (TypeError, ValueError):
+            numeric_id = str(job_id)
+        entry = {
+            "job_id": numeric_id,
+            "name": _sacct_field(row, "JobName"),
+            "user": _sacct_field(row, "User"),
+            "uid": _sacct_field(row, "UID"),
+            "account": _sacct_field(row, "Account"),
+            "partition": _sacct_field(row, "Partition"),
+            "cluster": _sacct_field(row, "Cluster") or _cluster(),
+            "comment": _sacct_field(row, "Comment"),
+            "state": {"current": state, "reason": reason},
+            "job_state": state,
+            "reason": reason,
+            "nodes": _sacct_field(row, "NodeList"),
+            "node_list": _sacct_field(row, "NodeList"),
+            "exit_code": _sacct_field(row, "ExitCode"),
+            "submit": _sacct_field(row, "Submit"),
+            "start": _sacct_field(row, "Start"),
+            "end": _sacct_field(row, "End"),
+            "elapsed": _sacct_field(row, "Elapsed"),
+            "alloc_cpus": _sacct_field(row, "AllocCPUS"),
+            "alloc_gpus": _sacct_field(row, "AllocGPUS"),
+            "req_cpus": _sacct_field(row, "ReqCPUS"),
+            "req_mem": _sacct_field(row, "ReqMem"),
+            "work_dir": _sacct_field(row, "WorkDir"),
+            "estimated_start": _sacct_field(row, "EstimatedStart"),
+        }
+        jobs.append(entry)
+    return {"jobs": jobs}
+
+
+def _cmd_sacct(state_dir, argv):
+    args = argv[1:]
+    options, _positional = _parse_options(
+        args, _SACCT_VALUE_OPTS, _SACCT_SHORT_VALUE
+    )
+    config = _config_for(state_dir)
+    accounting_mode = str(config.get("accounting_mode", "ok") or "ok")
+    mode = accounting_mode
+    if mode == "unavailable":
+        _append_log(
+            state_dir, "sacct", argv, result="unavailable", exit_code=1,
+            accounting_mode=mode,
+        )
+        sys.stderr.write("sacct: error: Slurm accounting storage is disabled\n")
+        return 1
+    if mode == "malformed":
+        sys.stdout.write('{"jobs": [{"job_id": ')
+        _append_log(
+            state_dir, "sacct", argv, result="malformed", exit_code=0,
+            accounting_mode=mode,
+        )
+        return 0
+    if mode == "truncated":
+        sys.stdout.write("123|RUN")
+        _append_log(
+            state_dir, "sacct", argv, result="truncated", exit_code=0,
+            accounting_mode=mode,
+        )
+        return 0
+
+    noheader = any(
+        _as_bool(_last(options, key, False))
+        for key in ("noheader", "n", "h")
+    )
+    parsable2 = any(
+        _as_bool(_last(options, key, False))
+        for key in ("parsable2", "P")
+    )
+    parsable = any(
+        _as_bool(_last(options, key, False))
+        for key in ("parsable", "p")
+    )
+    allocations_only = _as_bool(_last(options, "allocations", False)) or _as_bool(
+        _last(options, "X", False)
+    )
+    json_mode = _as_bool(_last(options, "json", False))
+    fmt = _last(options, "format") or _last(options, "output")
+    delimiter = _last(options, "delimiter")
+    if delimiter is None:
+        delimiter = "|" if (parsable or parsable2) else " "
+    else:
+        delimiter = str(delimiter)
+
+    jobs_filter = _csv_list(_last(options, "jobs") or _last(options, "job"))
+    user_filter = _last(options, "user")
+    uid_filter = _last(options, "uid")
+    clusters_filter = _csv_list(_last(options, "clusters") or _last(options, "cluster"))
+    partition_filter = _last(options, "partition")
+    account_filter = _last(options, "account")
+    qos_filter = _last(options, "qos")
+    state_filter = _csv_list(_last(options, "state"))
+    name_filter = _last(options, "name")
+
+    rows = _accounting_rows(state_dir)
+    rows = _sacct_steps(rows, allocations_only)
+    selected = []
+    for row in rows:
+        base_id = str(_sacct_field(row, "JobID")).split(".", 1)[0]
+        if jobs_filter is not None and (
+            str(_sacct_field(row, "JobID")) not in jobs_filter
+            and base_id not in jobs_filter
+        ):
+            continue
+        row_user = str(_sacct_field(row, "User"))
+        if user_filter is not None and row_user != str(user_filter):
+            continue
+        if uid_filter is not None and str(_sacct_field(row, "UID")) != str(uid_filter):
+            continue
+        if row.get("private") is True and user_filter is not None and row_user != str(user_filter):
+            continue
+        if clusters_filter is not None:
+            row_cluster = str(_sacct_field(row, "Cluster") or _cluster())
+            if row_cluster not in clusters_filter:
+                continue
+        if partition_filter is not None and str(_sacct_field(row, "Partition")) != str(partition_filter):
+            continue
+        if account_filter is not None and str(_sacct_field(row, "Account")) != str(account_filter):
+            continue
+        if qos_filter is not None and str(_sacct_field(row, "QOS")) != str(qos_filter):
+            continue
+        if state_filter is not None:
+            row_state = str(_sacct_field(row, "State")).split()[0].upper()
+            if row_state not in {item.upper() for item in state_filter}:
+                continue
+        if name_filter is not None and str(_sacct_field(row, "JobName")) != str(name_filter):
+            continue
+        selected.append(row)
+
+    if json_mode:
+        payload = json.dumps(_sacct_json(selected), sort_keys=True)
+        sys.stdout.write(payload + "\n")
+    else:
+        fields = (
+            [part.strip() for part in str(fmt).split(",") if part.strip()]
+            if fmt
+            else ["JobID", "State", "Comment"]
+        )
+        lines = []
+        if not noheader:
+            lines.append(delimiter.join(fields))
+        for row in selected:
+            values = [str(_sacct_field(row, field)) for field in fields]
+            line = delimiter.join(values)
+            if parsable and not parsable2:
+                line += delimiter
+            lines.append(line)
+        if lines:
+            sys.stdout.write("\n".join(lines) + "\n")
+    _append_log(
+        state_dir,
+        "sacct",
+        argv,
+        result="ok",
+        exit_code=0,
+        accounting_mode=mode,
+        rows=len(selected),
+        json=json_mode,
+        format=None if fmt is None else str(fmt),
+        jobs=sorted(jobs_filter) if jobs_filter else None,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# sacctmgr (read-only associations)
+# ---------------------------------------------------------------------------
+
+_SACCTMGR_VALUE_OPTS = frozenset(
+    {
+        "format",
+        "output",
+        "account",
+        "user",
+        "qos",
+        "partition",
+        "clusters",
+        "cluster",
+        "name",
+        "where",
+    }
+)
+_SACCTMGR_SHORT_VALUE = {
+    "o": "format",
+    "A": "account",
+    "u": "user",
+    "q": "qos",
+    "M": "clusters",
+}
+_SACCTMGR_READ_OBJECTS = {
+    "assoc",
+    "assocs",
+    "association",
+    "associations",
+    "account",
+    "accounts",
+    "user",
+    "users",
+    "qos",
+    "cluster",
+}
+_SACCTMGR_MUTATING = {
+    "add",
+    "create",
+    "delete",
+    "remove",
+    "modify",
+    "update",
+    "load",
+    "clear",
+    "rename",
+    "set",
+    "dump",
+}
+_SACCTMGR_DEFAULT_FIELDS = ["Account", "User", "Partition", "QOS", "DefaultQOS"]
+_SACCTMGR_ALIASES = {
+    "account": "Account",
+    "user": "User",
+    "partition": "Partition",
+    "qos": "QOS",
+    "defaultqos": "DefaultQOS",
+    "defaultaccount": "DefaultAccount",
+    "cluster": "Cluster",
+    "parent": "Parent",
+    "shares": "Shares",
+    "priority": "Priority",
+}
+
+
+def _sacctmgr_value(row, field):
+    key = str(field).strip()
+    if key in row:
+        return row[key]
+    mapped = _SACCTMGR_ALIASES.get(key.lower())
+    if mapped and mapped in row:
+        return row[mapped]
+    for candidate, value in row.items():
+        if str(candidate).lower() == key.lower():
+            return value
+    return ""
+
+
+def _cmd_sacctmgr(state_dir, argv):
+    args = argv[1:]
+    config = _config_for(state_dir)
+    mode = str(config.get("sacctmgr_mode", "ok") or "ok")
+    if mode == "unavailable":
+        _append_log(
+            state_dir, "sacctmgr", argv, result="unavailable", exit_code=1,
+            sacctmgr_mode=mode,
+        )
+        sys.stderr.write(
+            "sacctmgr: error: Slurm accounting storage is disabled\n"
+        )
+        return 1
+    if mode in ("malformed", "truncated"):
+        sys.stdout.write(
+            '{"associations": [' if mode == "malformed" else "Account|User"
+        )
+        _append_log(
+            state_dir, "sacctmgr", argv, result=mode, exit_code=0,
+            sacctmgr_mode=mode,
+        )
+        return 0
+    options, positional = _parse_options(
+        args, _SACCTMGR_VALUE_OPTS, _SACCTMGR_SHORT_VALUE
+    )
+    positional = [str(item) for item in positional]
+    if not positional:
+        sys.stderr.write("sacctmgr: error: no subcommand given\n")
+        _append_log(
+            state_dir, "sacctmgr", argv, result="rejected", exit_code=1,
+            error="no subcommand",
+        )
+        return 1
+    sub = positional[0].lower()
+    if sub in _SACCTMGR_MUTATING:
+        sys.stderr.write(
+            "sacctmgr: error: read-only fake rejects %s\n" % positional[0]
+        )
+        _append_log(
+            state_dir, "sacctmgr", argv, result="rejected", exit_code=1,
+            subcommand=sub, error="read-only fake",
+        )
+        return 1
+    if sub not in ("show", "list"):
+        sys.stderr.write(
+            "sacctmgr: error: unsupported subcommand %r\n" % positional[0]
+        )
+        _append_log(
+            state_dir, "sacctmgr", argv, result="rejected", exit_code=1,
+            subcommand=sub, error="unknown subcommand",
+        )
+        return 1
+    if len(positional) < 2:
+        sys.stderr.write("sacctmgr: error: show requires an object\n")
+        _append_log(
+            state_dir, "sacctmgr", argv, result="rejected", exit_code=1,
+            subcommand=sub, error="missing object",
+        )
+        return 1
+    obj = positional[1].lower()
+    if obj not in _SACCTMGR_READ_OBJECTS:
+        sys.stderr.write(
+            "sacctmgr: error: unsupported read-only object %r\n" % positional[1]
+        )
+        _append_log(
+            state_dir, "sacctmgr", argv, result="rejected", exit_code=1,
+            subcommand=sub, object=obj, error="unknown object",
+        )
+        return 1
+
+    # Parse optional simple `where field=value ...` pairs.
+    where_fields = {}
+    rest = positional[2:]
+    positional_format = None
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        lower_token = token.lower()
+        if lower_token == "where":
+            index += 1
+            continue
+        if lower_token.startswith("format="):
+            positional_format = token.split("=", 1)[1]
+            index += 1
+            continue
+        if "=" in token:
+            key, value = token.split("=", 1)
+            where_fields[key.lower()] = value
+        index += 1
+    for key in ("account", "user", "qos", "partition", "clusters", "cluster"):
+        value = _last(options, key)
+        if value is None:
+            value = where_fields.get(key)
+        if value is not None:
+            where_fields[key] = str(value)
+
+    rows = _association_rows(
+        state_dir,
+        user=where_fields.get("user"),
+    )
+    selected = []
+    for row in rows:
+        if "account" in where_fields and str(row.get("Account", "")) != where_fields["account"]:
+            continue
+        if "qos" in where_fields and str(row.get("QOS", "")) != where_fields["qos"]:
+            continue
+        if "partition" in where_fields and str(row.get("Partition", "")) != where_fields["partition"]:
+            continue
+        if "cluster" in where_fields and str(row.get("Cluster", "")) != where_fields["cluster"]:
+            continue
+        selected.append(row)
+
+    if obj in ("account", "accounts"):
+        seen = set()
+        unique = []
+        for row in selected:
+            account = str(row.get("Account", ""))
+            if account in seen:
+                continue
+            seen.add(account)
+            unique.append(row)
+        selected = unique
+
+    fmt = (
+        _last(options, "format")
+        or _last(options, "output")
+        or positional_format
+    )
+    fields = (
+        [part.strip() for part in str(fmt).split(",") if part.strip()]
+        if fmt
+        else list(_SACCTMGR_DEFAULT_FIELDS)
+    )
+    noheader = any(
+        _as_bool(_last(options, key, False)) for key in ("noheader", "n")
+    )
+    parsable = any(
+        _as_bool(_last(options, key, False))
+        for key in ("parsable", "p", "parsable2", "P")
+    )
+    delimiter = "|" if parsable else " "
+    lines = []
+    if not noheader:
+        lines.append(delimiter.join(fields))
+    for row in selected:
+        lines.append(
+            delimiter.join(
+                str(_sacctmgr_value(row, field)) for field in fields
+            )
+        )
+    if lines:
+        sys.stdout.write("\n".join(lines) + "\n")
+    _append_log(
+        state_dir,
+        "sacctmgr",
+        argv,
+        result="ok",
+        exit_code=0,
+        subcommand=sub,
+        object=obj,
+        rows=len(selected),
+        format=None if fmt is None else str(fmt),
+        filters=where_fields,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# scontrol (read-only partition/node/job show; no show config)
+# ---------------------------------------------------------------------------
+
+
+def _scontrol_bool(value):
+    return "YES" if value else "NO"
+
+
+def _scontrol_partition_lines(partition_name, part_cfg):
+    nodes = _partition_nodes(part_cfg)
+    node_names = [str(node.get("name", "")) for node in nodes]
+    total_cpus = 0
+    for node in nodes:
+        total_cpus += _node_row(partition_name, part_cfg, node)["CPUS"]
+    default_time = _format_timelimit(
+        part_cfg.get("default_time_minutes", part_cfg.get("max_time_minutes"))
+    )
+    max_time = _format_timelimit(part_cfg.get("max_time_minutes"))
+    features = part_cfg.get("features") or []
+    lines = [
+        "PartitionName=%s" % partition_name,
+        "   AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL",
+        "   AllocNodes=ALL Default=%s"
+        % _scontrol_bool(part_cfg.get("default", False)),
+        "   DefaultTime=%s MaxTime=%s" % (default_time, max_time),
+        "   Nodes=%s"
+        % ",".join(node_names)
+        if node_names
+        else "   Nodes=",
+        "   TotalCPUs=%d TotalNodes=%d" % (total_cpus, len(nodes)),
+        "   State=%s" % str(part_cfg.get("state", "UP")).upper(),
+        "   Features=%s" % ",".join(str(item) for item in features),
+        "   MemorySemantics=%s"
+        % part_cfg.get("memory_semantics", "per-node"),
+        "   MaxNodes=%s" % part_cfg.get("max_nodes", ""),
+    ]
+    extra = part_cfg.get("extra")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            lines.append("   %s=%s" % (key, value))
+    return lines
+
+
+def _scontrol_node_line(node, partitions):
+    partition_cfg = {"features": [], "gpu_type": None, "memory_semantics": "per-node"}
+    if partitions:
+        partition_cfg = dict(partitions[0][1])
+    row = _node_row(
+        str(partitions[0][0]) if partitions else "",
+        partition_cfg,
+        node,
+    )
+    cpus = int(row["CPUS"])
+    sockets = int(node.get("sockets") or 1)
+    threads = int(node.get("threads_per_core") or 1)
+    cores = node.get("cores_per_socket")
+    if cores is None:
+        cores = max(1, cpus // max(1, sockets * threads))
+    alloc_cpus = row["%C"].split("/")[0]
+    memory = node.get("memory_mib")
+    parts = [
+        "NodeName=%s" % node.get("name", ""),
+        "Arch=x86_64",
+        "CoresPerSocket=%d" % int(cores),
+        "CPUAlloc=%s" % alloc_cpus,
+        "CPUEfctv=%d" % cpus,
+        "CPUTot=%d" % cpus,
+        "CPUs=%d" % cpus,
+        "Sockets=%d" % sockets,
+        "ThreadsPerCore=%d" % threads,
+        "State=%s" % row["%T"].upper(),
+        "Partitions=%s"
+        % ",".join(str(item[0]) for item in partitions),
+    ]
+    if row["%G"]:
+        parts.append("Gres=%s" % row["%G"])
+    if memory is not None:
+        parts.append("RealMemory=%d" % int(memory))
+        if node.get("alloc_memory_mib") is not None:
+            parts.append("AllocMem=%d" % int(node["alloc_memory_mib"]))
+    if row["%f"]:
+        parts.append("Features=%s" % row["%f"])
+    if node.get("reason"):
+        parts.append("Reason=%s" % node["reason"])
+    if node.get("alloc_gpus") is not None:
+        parts.append("GresUsed=gpu:%s" % node["alloc_gpus"])
+    extra = node.get("extra")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            parts.append("%s=%s" % (key, value))
+    return " ".join(str(item) for item in parts)
+
+
+def _scontrol_job_lines(job):
+    params = job.get("params") or {}
+    user = job.get("user", "")
+    lines = [
+        "JobId=%s JobName=%s" % (job.get("id", ""), job.get("name", "")),
+        "   UserId=%s(%s) GroupId=%s(%s)"
+        % (user, job.get("uid", ""), user, job.get("uid", "")),
+        "   Partition=%s Account=%s QOS=%s"
+        % (
+            job.get("partition", ""),
+            job.get("account", ""),
+            job.get("qos", ""),
+        ),
+        "   JobState=%s Reason=%s"
+        % (
+            str(job.get("state", "PENDING")).upper(),
+            job.get("reason", "None"),
+        ),
+        "   Comment=%s" % (job.get("comment") or ""),
+        "   SubmitTime=%s" % (job.get("submitted_at") or ""),
+        "   StartTime=%s" % (job.get("started_at") or "Unknown"),
+        "   EligibleTime=%s" % (job.get("eligible_at") or "Unknown"),
+        "   NumNodes=%s NumCPUs=%s"
+        % (
+            params.get("nodes", "1"),
+            params.get("cpus-per-task", "1"),
+        ),
+        "   NodeList=%s" % (job.get("node_list") or ""),
+        "   WorkDir=%s" % (job.get("workdir") or ""),
+    ]
+    if job.get("estimated_start") not in (None, ""):
+        lines.append("   EstimatedStartTime=%s" % job["estimated_start"])
+    if job.get("estimated_start") is not None and job.get("reason"):
+        lines.append("   Reason=%s" % job["reason"])
+    return lines
+
+
+def _cmd_scontrol(state_dir, argv):
+    args = argv[1:]
+    options, positional = _parse_options(
+        args,
+        frozenset({"format", "partition", "nodes", "job"}),
+        {"p": "partition", "n": "nodes", "j": "job"},
+    )
+    positional = [str(item) for item in positional]
+    if not positional:
+        sys.stderr.write("scontrol: error: no subcommand given\n")
+        _append_log(
+            state_dir, "scontrol", argv, result="rejected", exit_code=1,
+            error="no subcommand",
+        )
+        return 1
+    sub = positional[0].lower()
+    if sub != "show":
+        sys.stderr.write(
+            "scontrol: error: unsupported read-only subcommand %r\n"
+            % positional[0]
+        )
+        _append_log(
+            state_dir, "scontrol", argv, result="rejected", exit_code=1,
+            subcommand=sub, error="unsupported subcommand",
+        )
+        return 1
+    if len(positional) < 2:
+        sys.stderr.write("scontrol: error: show requires an object\n")
+        _append_log(
+            state_dir, "scontrol", argv, result="rejected", exit_code=1,
+            subcommand="show", error="missing object",
+        )
+        return 1
+    obj_raw = positional[1].lower()
+    names = set(positional[2:])
+    if obj_raw == "config":
+        sys.stderr.write(
+            "scontrol: error: show config is disabled on this site\n"
+        )
+        _append_log(
+            state_dir, "scontrol", argv, result="denied", exit_code=1,
+            subcommand="show", object="config", denied="show config",
+        )
+        return 1
+    obj_map = {
+        "partition": "partition",
+        "partitions": "partition",
+        "node": "node",
+        "nodes": "node",
+        "job": "job",
+        "jobs": "job",
+    }
+    obj = obj_map.get(obj_raw)
+    if obj is None:
+        sys.stderr.write(
+            "scontrol: error: unsupported read-only object %r\n"
+            % positional[1]
+        )
+        _append_log(
+            state_dir, "scontrol", argv, result="rejected", exit_code=1,
+            subcommand="show", object=obj_raw, error="unsupported object",
+        )
+        return 1
+
+    output = []
+    if obj == "partition":
+        partitions = _partition_info(state_dir)
+        matched = []
+        for name, cfg in partitions.items():
+            if names and str(name) not in names and not any(
+                str(cfg.get("node_match", "")) == n for n in names
+            ):
+                continue
+            matched.append((str(name), cfg if isinstance(cfg, dict) else {}))
+        if names and not matched:
+            sys.stderr.write(
+                "scontrol: error: Partition %s not found\n"
+                % ",".join(sorted(names))
+            )
+            _append_log(
+                state_dir, "scontrol", argv, result="error", exit_code=1,
+                subcommand="show", object="partition", error="not found",
+            )
+            return 1
+        if not matched and not partitions:
+            matched = [
+                (
+                    _partition(),
+                    {"nodes": [], "max_time_minutes": None},
+                )
+            ]
+        for name, cfg in matched:
+            output.append(_scontrol_partition_lines(name, cfg))
+    elif obj == "node":
+        partitions = _partition_info(state_dir)
+        unique = {}
+        for part_name, part_cfg in partitions.items():
+            if not isinstance(part_cfg, dict):
+                continue
+            for node in _partition_nodes(part_cfg):
+                node_name = str(node.get("name", ""))
+                if names and node_name not in names:
+                    continue
+                unique.setdefault(node_name, []).append((str(part_name), part_cfg))
+        if names and not unique:
+            sys.stderr.write(
+                "scontrol: error: Node %s not found\n"
+                % ",".join(sorted(names))
+            )
+            _append_log(
+                state_dir, "scontrol", argv, result="error", exit_code=1,
+                subcommand="show", object="node", error="not found",
+            )
+            return 1
+        if not unique and not partitions:
+            node = {"name": "fake-node", "cpus": 64, "memory_mib": 128000, "state": "idle"}
+            if names and "fake-node" not in names:
+                sys.stderr.write(
+                    "scontrol: error: Node %s not found\n"
+                    % ",".join(sorted(names))
+                )
+                _append_log(
+                    state_dir, "scontrol", argv, result="error", exit_code=1,
+                    subcommand="show", object="node", error="not found",
+                )
+                return 1
+            unique["fake-node"] = [(_partition(), {"nodes": [node]})]
+        for node_name, entries in unique.items():
+            node = None
+            for part_name, part_cfg in entries:
+                nodes = _partition_nodes(part_cfg)
+                node = next(
+                    (item for item in nodes if str(item.get("name", "")) == node_name),
+                    None,
+                )
+                if node is not None:
+                    break
+            if node is None:
+                continue
+            output.append([_scontrol_node_line(node, entries)])
+    else:  # job
+        with _snapshot(state_dir) as state:
+            jobs = sorted(
+                state.get("jobs", {}).values(),
+                key=lambda item: item.get("id", 0),
+            )
+        matched = []
+        for job in jobs:
+            job_id = str(job.get("id", ""))
+            if names and job_id not in names and str(job.get("name", "")) not in names:
+                continue
+            matched.append(job)
+        if names and not matched:
+            sys.stderr.write(
+                "scontrol: error: Job %s not found\n"
+                % ",".join(sorted(names))
+            )
+            _append_log(
+                state_dir, "scontrol", argv, result="error", exit_code=1,
+                subcommand="show", object="job", error="not found",
+            )
+            return 1
+        for job in matched:
+            output.append(_scontrol_job_lines(job))
+
+    if _as_bool(_last(options, "oneline", False)) or _as_bool(_last(options, "o", False)) or _as_bool(_last(options, "details", False)):
+        for block in output:
+            sys.stdout.write(" ".join(part.strip() for part in block) + "\n")
+    else:
+        for block in output:
+            sys.stdout.write("\n".join(block) + "\n")
+    _append_log(
+        state_dir,
+        "scontrol",
+        argv,
+        result="ok",
+        exit_code=0,
+        subcommand="show",
+        object=obj,
+        names=sorted(names),
     )
     return 0
 
@@ -1230,10 +2701,172 @@ _HANDLERS = {
     "srun": _cmd_srun,
     "sinfo": _cmd_sinfo,
     "slurmctl": _cmd_slurmctl,
+    "sacct": _cmd_sacct,
+    "sacctmgr": _cmd_sacctmgr,
+    "scontrol": _cmd_scontrol,
 }
 
 
+def _execute_with_behavior(state_dir, command, full_argv, behavior, test_only):
+    global _FORCED_EXIT_CODE
+    mode = str(behavior.get("mode", "ok") or "ok").lower()
+    delay = behavior.get("delay")
+    if mode == "hang":
+        hang_delay = float(30.0 if delay is None else delay)
+        spawn = bool(behavior.get("spawn_child") or behavior.get("child"))
+        child_pid = None
+        if spawn:
+            try:
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import time; time.sleep(%f)" % max(0.1, hang_delay),
+                    ]
+                )
+                child_pid = child.pid
+            except OSError:
+                child_pid = None
+        _append_log(
+            state_dir,
+            command,
+            full_argv,
+            result="hang",
+            exit_code=124,
+            test_only=test_only,
+            behavior_mode=mode,
+            child_pid=child_pid,
+            hang_seconds=hang_delay,
+        )
+        if hang_delay > 0:
+            time.sleep(hang_delay)
+        return 124
+    if isinstance(delay, (int, float)) and delay > 0:
+        time.sleep(float(delay))
+    if mode in (
+        "raw",
+        "malformed",
+        "truncated",
+        "control",
+        "huge_stderr",
+        "unavailable",
+        "reject",
+        "error",
+    ):
+        stdout = behavior.get("stdout")
+        stderr = behavior.get("stderr")
+        override = behavior.get("exit_code")
+        if mode == "malformed":
+            out = stdout if stdout not in (None, "") else '{"jobs": [{"job_id": '
+            err = stderr if stderr not in (None, "") else ""
+        elif mode == "truncated":
+            out = stdout if stdout not in (None, "") else "123|RUN"
+            err = stderr if stderr not in (None, "") else ""
+        elif mode == "control":
+            out = (
+                stdout
+                if stdout not in (None, "")
+                else "\x00\x01\x1b[31mcontrol\x07\x1b[0m\n"
+            )
+            err = stderr if stderr not in (None, "") else ""
+        elif mode == "huge_stderr":
+            out = stdout if stdout not in (None, "") else ""
+            if stderr not in (None, ""):
+                err = stderr
+            else:
+                size = int(behavior.get("size", 1000000) or 1000000)
+                err = "E" * size
+        elif mode == "unavailable":
+            out = stdout if stdout not in (None, "") else ""
+            err = (
+                stderr
+                if stderr not in (None, "")
+                else "%s: unavailable\n" % command
+            )
+        elif mode in ("reject", "error"):
+            out = stdout if stdout not in (None, "") else ""
+            err = (
+                stderr
+                if stderr not in (None, "")
+                else "%s: rejected by fake scheduler\n" % command
+            )
+        else:
+            out = stdout if stdout not in (None, "") else ""
+            err = stderr if stderr not in (None, "") else ""
+        if mode in ("unavailable", "reject", "error"):
+            code = (
+                int(override)
+                if isinstance(override, int) and override > 0
+                else 1
+            )
+        else:
+            code = int(override) if isinstance(override, int) else 0
+        if out:
+            sys.stdout.write(str(out))
+        if err:
+            sys.stderr.write(str(err))
+        _append_log(
+            state_dir,
+            command,
+            full_argv,
+            result=mode,
+            exit_code=code,
+            test_only=test_only,
+            behavior_mode=mode,
+            error=None if mode == "raw" else mode,
+        )
+        return code
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    override_exit = behavior.get("exit_code")
+    if isinstance(override_exit, int) and override_exit != 0:
+        # A non-zero configured exit code in "ok" mode is a rejection: fail
+        # closed without mutating queue/accounting state.
+        out = behavior.get("stdout") or ""
+        err = behavior.get("stderr") or (
+            "%s: rejected by fake scheduler\n" % command
+        )
+        if out:
+            sys.stdout.write(str(out))
+        if err:
+            sys.stderr.write(str(err))
+        _append_log(
+            state_dir,
+            command,
+            full_argv,
+            result="rejected",
+            exit_code=int(override_exit),
+            test_only=test_only,
+            behavior_mode="reject",
+            error="configured-exit-code",
+        )
+        return int(override_exit)
+    _FORCED_EXIT_CODE = None
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(
+            err_buf
+        ):
+            code = _HANDLERS[command](state_dir, full_argv)
+    finally:
+        _FORCED_EXIT_CODE = None
+    out_text = out_buf.getvalue()
+    err_text = err_buf.getvalue()
+    if behavior.get("stdout") not in (None, ""):
+        out_text = str(behavior["stdout"])
+    if behavior.get("stderr") not in (None, ""):
+        err_text = str(behavior["stderr"])
+    if out_text:
+        sys.stdout.write(out_text)
+    if err_text:
+        sys.stderr.write(err_text)
+    if isinstance(override_exit, int) and override_exit != 0:
+        return override_exit
+    return code
+
+
 def main(argv=None):
+    global _CONFIG, _CLOCK_EPOCH, _INVOCATION
     argv = list(sys.argv if argv is None else argv)
     if not argv:
         sys.stderr.write("fake_slurm: missing argv\n")
@@ -1252,7 +2885,36 @@ def main(argv=None):
         )
         return 2
     state_dir = _state_dir()
-    return _HANDLERS[command](state_dir, [command] + rest)
+    _CONFIG = _load_config(state_dir)
+    clock_epoch = _CONFIG.get("clock_epoch")
+    if clock_epoch is None:
+        raw_clock = _env("FAKE_SLURM_CLOCK_EPOCH")
+        if raw_clock is not None:
+            try:
+                clock_epoch = float(raw_clock)
+            except ValueError:
+                clock_epoch = None
+    else:
+        try:
+            clock_epoch = float(clock_epoch)
+        except (TypeError, ValueError):
+            clock_epoch = None
+    _CLOCK_EPOCH = clock_epoch
+    _INVOCATION = {
+        "started_at": _now_epoch(),
+        "env": dict(os.environ),
+        "stdin": _capture_stdin(),
+        "cwd": os.getcwd(),
+    }
+    full_argv = [command] + rest
+    test_only = command == "sbatch" and any(
+        arg == "--test-only" or arg.startswith("--test-only=")
+        for arg in rest
+    )
+    behavior = _resolve_behavior(state_dir, command, test_only=test_only)
+    return _execute_with_behavior(
+        state_dir, command, full_argv, behavior, test_only
+    )
 
 
 if __name__ == "__main__":

@@ -11,13 +11,38 @@ agent identity with their bearer tokens, and one minimal target.
 
 from __future__ import annotations
 
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from compute_mcp.auth import Authenticator, hash_token
-from compute_mcp.config import ClientConfig, load_config, parse_config
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+# Re-export the shared fake Slurm/transport fixtures so every test module can
+# request them without local imports.  Existing per-module imports from
+# ``fakes.conftest`` continue to resolve to the same fixture objects.
+from fakes.conftest import (  # noqa: E402,F401
+    fake_clock,
+    fake_slurm,
+    fake_slurm_ctl,
+    fake_slurm_env,
+    fake_slurm_factory,
+    file_barrier,
+    mux_harness,
+    mux_harness_factory,
+    recording_helper,
+    recording_helper_factory,
+)
+
+from compute_mcp.auth import Authenticator, hash_token  # noqa: E402
+from compute_mcp.config import (  # noqa: E402
+    ClientConfig,
+    load_config,
+    parse_config,
+)
 
 # Plaintext tokens used by the shared identity fixtures.  They never reach a
 # real config file; ``ClientConfig`` stores only the hash.
