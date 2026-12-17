@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from compute_mcp import jobs
+from compute_mcp.bundle import SlurmOpsTransport
 from compute_mcp.config import load_config, parse_config
 from compute_mcp.gateway import Gateway
 
@@ -55,6 +56,52 @@ def _helper_ops(helper, op: str) -> int:
         for req in helper.requests
         if isinstance(req, dict) and req.get("op") == op
     )
+
+
+def _observe_binding_requests(helper, record) -> list[dict]:
+    return [
+        req
+        for req in helper.requests
+        if isinstance(req, dict)
+        and req.get("op") == "OBSERVE"
+        and req.get("managed_job_id") == record.job_id
+        and req.get("correlation_token") == record.correlation_token
+        and req.get("scheduler_id") is None
+    ]
+
+
+async def _crash_after_accept(tmp_path, *, request_id: str):
+    raw = H.managed_raw(tmp_path)
+    raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
+    raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
+    env = await H.open_managed(
+        tmp_path, raw=raw, mode="direct", state_name="state"
+    )
+    try:
+        async with H.running_client(env.gw) as client:
+            def hook(name, record):
+                if name == "after_submit_accept":
+                    raise Crash(name)
+
+            env.gw.jobs._phase_hook = hook
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=H.auth(H.A_TOKEN),
+                json={"queue": "short", "request_id": request_id},
+            )
+            assert resp.status >= 500, (resp.status, await resp.text())
+            env.gw.jobs._phase_hook = None
+    finally:
+        try:
+            await env.gw.stop()
+        finally:
+            await env.harness.close()
+    records = jobs.JobStore(env.state_root).scan()
+    assert len(records) == 1
+    crashed = records[0]
+    assert crashed.charged is True
+    assert crashed.slurm_job_id is None
+    return raw, crashed
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
@@ -157,10 +204,31 @@ async def test_q03_managed_crash_windows_before_persist_after_intent_after_accep
         assert crashed.slurm_job_id == "55555"
 
     # Fresh gateway on the same durable state root never auto-resubmits.
+    # Open the route only after setting the scheduler observation fixture so
+    # reconciliation sees the intended authoritative response.
     env2 = await H.open_managed(
-        tmp_path, raw=raw, mode=mode, state_name=state_name
+        tmp_path,
+        raw=raw,
+        mode=mode,
+        state_name=state_name,
+        open_route=False,
     )
     try:
+        if phase == "after_intent":
+            env2.helper.set_result(
+                "OBSERVE",
+                status="inconclusive",
+                code="binding_not_found",
+                records=[],
+            )
+        elif phase == "after_accept":
+            env2.helper.set_result(
+                "OBSERVE",
+                status="ok",
+                code="ok",
+                records=[H.managed_binding_row(crashed)],
+            )
+        await env2.gw.open_target("rosi")
         async with H.running_client(env2.gw) as client2:
             headers = H.auth(H.A_TOKEN)
             # Reconcile runs on the first request; helper2 starts with zero
@@ -192,7 +260,13 @@ async def test_q03_managed_crash_windows_before_persist_after_intent_after_accep
                 # Stable managed identity reconciliation: the scheduler id is
                 # recovered without a second submission.
                 assert recovered.slurm_job_id == "55555", recovered
-                assert recovered.state in (jobs.PENDING, jobs.SUBMISSION_UNKNOWN)
+                assert recovered.state == jobs.PENDING
+                assert recovered.uncertainty_code is None
+                assert replay["slurm_job_id"] == "55555"
+                binding_requests = _observe_binding_requests(
+                    env2.helper, crashed
+                )
+                assert len(binding_requests) == 1
                 assert _helper_ops(env2.helper, "SUBMIT") == 0
             elif phase == "before_ack":
                 assert recovered.slurm_job_id == "55555"
@@ -201,6 +275,218 @@ async def test_q03_managed_crash_windows_before_persist_after_intent_after_accep
     finally:
         await env2.gw.stop()
         await env2.harness.close()
+
+
+def _binding_mismatch_rows(crashed, case: str) -> list[dict]:
+    row = H.managed_binding_row(crashed)
+    if case == "mismatched_partition":
+        return [H.managed_binding_row(crashed, partition="gpu-long")]
+    if case == "wrong_comment":
+        return [H.managed_binding_row(crashed, comment="cmcp-wrong")]
+    if case == "missing_comment":
+        row.pop("comment")
+        return [row]
+    if case == "wrong_job_name":
+        return [
+            H.managed_binding_row(crashed, job_name="computemcp-job-deadbeef")
+        ]
+    if case == "missing_job_name":
+        row.pop("job_name")
+        row.pop("managed_job_id")
+        return [row]
+    if case == "invalid_user":
+        return [H.managed_binding_row(crashed, user="")]
+    if case == "conflicting_user":
+        return [
+            H.managed_binding_row(crashed, user="agent"),
+            H.managed_binding_row(crashed, user="other"),
+        ]
+    if case == "multiple_rows":
+        return [
+            H.managed_binding_row(crashed, scheduler_id="55555"),
+            H.managed_binding_row(
+                crashed, scheduler_id="55556", state="RUNNING"
+            ),
+        ]
+    if case == "conflicting_state":
+        return [
+            H.managed_binding_row(crashed, state="PENDING"),
+            H.managed_binding_row(crashed, state="RUNNING"),
+        ]
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "mismatched_partition",
+        "wrong_comment",
+        "missing_comment",
+        "wrong_job_name",
+        "missing_job_name",
+        "invalid_user",
+        "conflicting_user",
+        "multiple_rows",
+        "conflicting_state",
+    ],
+)
+async def test_q03_managed_recovery_mismatch_and_ambiguity_fail_closed(
+    tmp_path, case
+):
+    request_id = f"q03-neg-{case}"
+    raw, crashed = await _crash_after_accept(
+        tmp_path, request_id=request_id
+    )
+    env2 = await H.open_managed(
+        tmp_path,
+        raw=raw,
+        mode="direct",
+        state_name="state",
+        open_route=False,
+    )
+    try:
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=_binding_mismatch_rows(crashed, case),
+        )
+        await env2.gw.open_target("rosi")
+        held = env2.gw.job_store.load_record(crashed.job_id)
+        assert held.slurm_job_id is None
+        assert held.state == jobs.SUBMISSION_UNKNOWN
+        assert held.charged is True
+        assert held.uncertainty_code == "reconcile_no_scheduler_record"
+        assert _helper_ops(env2.helper, "SUBMIT") == 0
+        assert _helper_ops(env2.helper, "CANCEL") == 0
+        binding_requests = _observe_binding_requests(env2.helper, crashed)
+        assert len(binding_requests) == 1
+        async with H.running_client(env2.gw) as client2:
+            headers = H.auth(H.A_TOKEN)
+            resp = await client2.post(
+                "/v1/targets/rosi/sbatch",
+                headers=headers,
+                json={"queue": "short", "request_id": request_id},
+            )
+            assert resp.status == 200, await resp.text()
+            replay = await resp.json()
+            assert replay["job_id"] == crashed.job_id
+            assert replay.get("slurm_job_id") is None
+            assert _helper_ops(env2.helper, "SUBMIT") == 0
+            denied = await client2.post(
+                "/v1/targets/rosi/sbatch",
+                headers=headers,
+                json={
+                    "queue": "short",
+                    "request_id": f"q03-neg-other-{case}",
+                },
+            )
+            assert denied.status == 409
+            assert (await denied.json())["code"] == "pool_quota_exceeded"
+        after = env2.gw.job_store.load_record(crashed.job_id)
+        assert after.slurm_job_id is None
+        assert after.charged is True
+        assert _helper_ops(env2.helper, "SUBMIT") == 0
+        assert _helper_ops(env2.helper, "CANCEL") == 0
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+@pytest.mark.parametrize("observation_path", ["squeue", "sacct"])
+async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
+    tmp_path, fake_slurm_env, observation_path
+):
+    fake_slurm = fake_slurm_env
+    H.default_fake_slurm_partitions(fake_slurm)
+    tools_dir = H.make_clean_tools(tmp_path, fake_slurm)
+    bundle_dir = H.make_managed_bundle_with_stub(tmp_path)
+    raw = H.managed_raw(tmp_path)
+    raw["targets"]["rosi"]["bundle"]["deploy-dir"] = str(bundle_dir)
+    state_root = tmp_path / "state"
+
+    def make_transport():
+        return SlurmOpsTransport(
+            deploy_dir=str(bundle_dir),
+            tools_dir=str(tools_dir),
+            helper_runner=H.LocalHelperRunner(cwd=bundle_dir),
+        )
+
+    def make_gateway(transport):
+        gw = Gateway(
+            parse_config(raw),
+            state_root=state_root,
+            slurm_transport=transport,
+        )
+
+        async def opener(target, route, factor=None, generation=0):
+            return H.ManagedTunnel(mux=None, route=route)
+
+        gw.route_opener = opener
+        return gw
+
+    gw = make_gateway(make_transport())
+    await gw.open_target("rosi")
+    try:
+        async with H.running_client(gw) as client:
+            def hook(name, record):
+                if name == "after_submit_accept":
+                    raise Crash(name)
+
+            gw.jobs._phase_hook = hook
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=H.auth(H.A_TOKEN),
+                json={"queue": "short", "request_id": "r11-real-helper"},
+            )
+            assert resp.status >= 500, (resp.status, await resp.text())
+            gw.jobs._phase_hook = None
+    finally:
+        await gw.stop()
+
+    records = jobs.JobStore(state_root).scan()
+    assert len(records) == 1
+    crashed = records[0]
+    assert crashed.charged is True
+    assert crashed.slurm_job_id is None
+    fake_jobs = fake_slurm.read_state()["jobs"]
+    assert len(fake_jobs) == 1
+    scheduler_id, scheduler_job = next(iter(fake_jobs.items()))
+    assert scheduler_job["name"] == f"computemcp-{crashed.job_id}"
+    assert scheduler_job["comment"] == crashed.correlation_token
+    assert scheduler_job["partition"] == crashed.partition == "gpu-debug"
+
+    if observation_path == "sacct":
+        # Hide the job from squeue so the helper uses the fixed own-user
+        # sacct binding projection with JobName/Comment columns.
+        fake_slurm.set_command_behavior(
+            "squeue", mode="raw", stdout="", stderr="", exit_code=0
+        )
+
+    gw2 = make_gateway(make_transport())
+    try:
+        await gw2.open_target("rosi")
+        recovered = gw2.job_store.load_record(crashed.job_id)
+        assert recovered.slurm_job_id == scheduler_id
+        assert recovered.state == jobs.PENDING
+        assert recovered.charged is True
+        assert recovered.uncertainty_code is None
+        assert fake_slurm.real_submissions == 1
+    finally:
+        await gw2.stop()
+
+    squeue_records = fake_slurm.records("squeue")
+    assert any(
+        "%i|%T|%P|%j|%u|%k" in " ".join(rec.argv)
+        for rec in squeue_records
+    ), [rec.argv for rec in squeue_records]
+    if observation_path == "sacct":
+        sacct_records = fake_slurm.records("sacct")
+        assert any(
+            "JobID,State,Partition,Account,User,JobName,Comment"
+            in " ".join(rec.argv)
+            for rec in sacct_records
+        ), [rec.argv for rec in sacct_records]
 
 
 async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice(

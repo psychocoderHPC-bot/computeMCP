@@ -493,6 +493,46 @@ def assoc_row(
     }
 
 
+def managed_binding_row(
+    record,
+    *,
+    scheduler_id: str = "55555",
+    state: str = "PENDING",
+    partition: str | None = None,
+    job_name: str | None = None,
+    comment: str | None = None,
+    user: str | None = "agent",
+    managed_job_id: str | None = None,
+    source: str = "squeue",
+) -> dict:
+    """Build a canonical scheduler row proving a persisted managed binding.
+
+    The defaults mirror the R11 helper binding projection (``squeue %i|%T|%P|
+    %j|%u|%k``) and the persisted record's partition/job id/token.  Callers
+    mutate or pass overrides for negative fail-closed coverage.
+    """
+    return {
+        "source": source,
+        "scheduler_id": scheduler_id,
+        "state": state,
+        "partition": partition if partition is not None else record.partition,
+        "job_name": (
+            job_name
+            if job_name is not None
+            else f"computemcp-{record.job_id}"
+        ),
+        "comment": (
+            comment if comment is not None else record.correlation_token
+        ),
+        "user": user,
+        "managed_job_id": (
+            managed_job_id
+            if managed_job_id is not None
+            else record.job_id
+        ),
+    }
+
+
 def managed_helper_results(
     helper,
     *,
@@ -543,7 +583,12 @@ def managed_helper_results(
         status="ok",
         code="ok",
         records=[
-            {"scheduler_id": "55555", "state": "PENDING", "partition": "gpu"}
+            {
+                "source": "squeue",
+                "scheduler_id": "55555",
+                "state": "PENDING",
+                "partition": "gpu-debug",
+            }
         ],
     )
     helper.set_result(
