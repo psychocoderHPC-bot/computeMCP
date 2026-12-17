@@ -55,7 +55,7 @@ PlanMode = Literal["preview", "submit", "shared_create", "test"]
 RenderMode = Literal["submit", "test_only"]
 
 #: Renderer contract version sent to the trusted helper.
-RENDERER_REVISION = "computemcp-slurm-plan-v1"
+RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 #: Helper protocol revision advertised by policy capabilities.
 HELPER_PROTOCOL_VERSION = 1
 #: Fixed protocol flag added to a submission argv (removed for test-only).

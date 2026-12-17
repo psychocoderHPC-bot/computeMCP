@@ -15,6 +15,7 @@ clients never share cached results or data.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
@@ -811,6 +812,93 @@ async def test_t03_test_only_missing_flag_or_mixed_op_never_downgrades_to_submit
     assert harness.commands == []
     await harness.close()
     harness.assert_clean()
+
+
+# ---------------------------------------------------------------------------
+# Renderer revision alignment (policy / manifest / helper / transport)
+# ---------------------------------------------------------------------------
+
+
+async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_path: Path):
+    from compute_mcp import slurm_policy
+    from test_slurm_plan import plan_for, snapshot_for
+
+    manifest = load_bundle_manifest("computemcp-slurm")
+    helper_source = (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+        / "computemcp-slurm-ops.py"
+    ).read_text(encoding="utf-8")
+    helper_revision = None
+    for node in ast.parse(helper_source).body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "RENDERER_REVISION":
+                    helper_revision = ast.literal_eval(node.value)
+    assert (
+        helper_revision
+        == manifest.renderer_revision
+        == slurm_policy.RENDERER_REVISION
+        == "computemcp-slurm-renderer-v1"
+    )
+
+    _, snapshot = snapshot_for()
+    plan = plan_for(snapshot, queue="long", overrides={"gpus-per-node": 2})
+    rendered = slurm_policy.render_plan(plan, mode="test_only")
+    assert rendered.renderer_revision == manifest.renderer_revision
+
+    request = TestOnlyRequest(
+        request_id="r5-aligned-test-only",
+        op="TEST_ONLY",
+        plan_digest=rendered.plan_digest,
+        renderer_revision=rendered.renderer_revision,
+        sbatch_argv=rendered.sbatch_argv,
+        sbatch_script=rendered.sbatch_script,
+        constraints=TEST_CONSTRAINTS,
+    )
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        captured.append(json.loads(bytes(stdin).decode("utf-8")))
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(
+                code="test_passed",
+                records=[
+                    {
+                        "submitted": False,
+                        "test_only": True,
+                        "exit_status": 0,
+                        "plan_digest": rendered.plan_digest,
+                        "renderer_revision": rendered.renderer_revision,
+                        "diagnostics": [],
+                    }
+                ],
+                parser_version="sbatch-delimited-v1",
+            ),
+            stderr=b"",
+        )
+
+    client = TransportClient(
+        _target(tmp_path),
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result = await client.test_only(_target(tmp_path), request)
+    assert result.status == "ok", result
+    assert result.code == "test_passed"
+    assert len(captured) == 1
+    assert captured[0]["op"] == "TEST_ONLY"
+    assert captured[0]["renderer_revision"] == manifest.renderer_revision
 
 
 # ---------------------------------------------------------------------------
