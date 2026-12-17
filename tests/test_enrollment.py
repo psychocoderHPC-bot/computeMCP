@@ -533,3 +533,78 @@ def test_qe22_v2_pending_creates_no_authority_and_terminal_states_preserved():
     mgr.deny(other.request_id)
     assert other.status == DENIED and other.token is None
     assert mgr.consume(other) is None
+
+
+# -- enrollment id CLI-safety regressions ------------------------------------
+
+def test_generated_request_ids_never_start_with_dash():
+    mgr = EnrollmentManager(max_pending=250)
+    ids = [
+        mgr.create(f"client-{i}", (), None, None)[0].request_id
+        for i in range(200)
+    ]
+    assert all(not rid.startswith("-") for rid in ids)
+    assert all(len(rid) == 12 for rid in ids)
+    assert len(set(ids)) == len(ids)
+
+
+def test_request_id_generation_rerolls_leading_dash(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    generated = iter(["-bad-id-0000", "safe-id-0001"])
+
+    def fake_new_token(nbytes=32):
+        if nbytes == 9:
+            return next(generated)
+        return "poll-secret"
+
+    monkeypatch.setattr(enrollment_module, "new_token", fake_new_token)
+    mgr = EnrollmentManager()
+    pending, secret = mgr.create("ci", (), None, None)
+    assert pending.request_id == "safe-id-0001"
+    assert secret == "poll-secret"
+
+
+def test_request_id_generation_rerolls_collision(monkeypatch):
+    import compute_mcp.enrollment as enrollment_module
+
+    generated = iter(["dup-id-00001", "dup-id-00001", "fresh-id-001"])
+
+    def fake_new_token(nbytes=32):
+        if nbytes == 9:
+            return next(generated)
+        return f"poll-secret-{nbytes}"
+
+    monkeypatch.setattr(enrollment_module, "new_token", fake_new_token)
+    mgr = EnrollmentManager()
+    first, _ = mgr.create("ci", (), None, None)
+    second, _ = mgr.create("ci2", (), None, None)
+    assert first.request_id == "dup-id-00001"
+    assert second.request_id == "fresh-id-001"
+
+
+def test_legacy_request_id_starting_with_dash_is_readable_and_approvable():
+    from compute_mcp.enrollment import PendingEnrollment, hash_token
+
+    mgr = EnrollmentManager()
+    legacy = PendingEnrollment(
+        request_id="-legacy_req1",
+        client_id="ci",
+        targets=(),
+        label=None,
+        source=None,
+        created_at=time.time(),
+        expires_at=time.time() + 60,
+        secret_hash=hash_token("secret"),
+    )
+    mgr._requests[legacy.request_id] = legacy
+    assert mgr.get_by_id("-legacy_req1") is legacy
+    assert mgr.get("-legacy_req1", "secret") is legacy
+    mgr.approve("-legacy_req1")
+    assert legacy.status == APPROVED
+
+
+def test_unknown_request_id_with_leading_dash_error_unchanged():
+    mgr = EnrollmentManager()
+    with pytest.raises(EnrollmentError, match="unknown enrollment request"):
+        mgr.approve("-unknown_id")

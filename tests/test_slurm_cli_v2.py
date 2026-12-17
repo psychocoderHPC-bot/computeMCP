@@ -645,6 +645,7 @@ def test_qe14_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
         (
             "approve",
             (
+                "--request-id",
                 "--access-json",
                 "--access-target",
                 "--access-environment",
@@ -913,6 +914,27 @@ async def test_approve_v2_access_flags_build_normalized_payload(monkeypatch):
                 },
                 "resource_limits": {"pool": {"max-active-jobs": 2}},
             },
+        )
+    ]
+
+
+async def test_approve_v2_access_flags_with_leading_dash_request_id(
+    monkeypatch,
+):
+    rc, calls = await _run_control(
+        monkeypatch,
+        [
+            "approve", "-req_v2_id",
+            "--access-target", "rosi=max-jobs=2",
+        ],
+        {"request_id": "-req_v2_id", "client_id": "alpaka"},
+    )
+    assert rc == 0
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/-req_v2_id/approve",
+            {"access": {"rosi": {"max-jobs": 2}}},
         )
     ]
 

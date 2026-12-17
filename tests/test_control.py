@@ -1014,6 +1014,92 @@ async def test_control_approve_invalid_job_limit_exits(monkeypatch):
         )
 
 
+# -- approve/deny request ids beginning with '-' -----------------------------
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["approve", "-abc_def"],
+        ["approve", "--", "-abc_def"],
+        ["approve", "--request-id", "-abc_def"],
+        ["approve", "--request-id=-abc_def"],
+        ["approve", "-abc_def", "--job-limit", "frontier=2"],
+        ["approve", "--job-limit", "frontier=2", "-abc_def"],
+    ],
+)
+def test_parser_approve_accepts_leading_dash_request_id(argv):
+    args = build_parser().parse_args(["--config", "x.toml"] + argv)
+    assert args.command == "approve"
+    assert args.request_id == "-abc_def"
+
+
+async def test_control_approve_leading_dash_request_id_paths(monkeypatch):
+    for argv in (
+        ["approve", "-abc_def"],
+        ["approve", "--", "-abc_def"],
+        ["approve", "--request-id", "-abc_def"],
+        ["approve", "--request-id=-abc_def"],
+    ):
+        calls, _ = await _run_control(
+            monkeypatch,
+            argv,
+            {"request_id": "-abc_def", "client_id": "alpaka"},
+        )
+        assert calls == [
+            ("POST", "/v1/enroll-requests/-abc_def/approve", None)
+        ]
+
+
+async def test_control_approve_leading_dash_with_job_limit(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["approve", "-abc_def", "--job-limit", "frontier=2"],
+        {"request_id": "-abc_def", "client_id": "alpaka"},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/enroll-requests/-abc_def/approve",
+            {"job_limits": {"frontier": 2}},
+        )
+    ]
+
+
+async def test_control_deny_leading_dash_request_id(monkeypatch):
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["deny", "-abc_def"],
+        {"request_id": "-abc_def"},
+    )
+    assert calls == [("POST", "/v1/enroll-requests/-abc_def/deny", None)]
+
+
+def test_approve_help_documents_request_id_option():
+    help_text = _subparser_help("approve")
+    assert "--request-id" in help_text
+    assert "request id" in help_text
+
+
+def test_approve_missing_request_id_error_unchanged(capsys):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["--config", "x.toml", "approve"])
+    assert exc.value.code == 2
+    assert "the following arguments are required: request_id" in (
+        capsys.readouterr().err
+    )
+
+
+def test_approve_conflicting_request_id_sources_rejected(capsys):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args([
+            "--config", "x.toml", "approve", "req", "--request-id", "-abc",
+        ])
+    assert exc.value.code == 2
+    assert "both positionally and via --request-id" in (
+        capsys.readouterr().err
+    )
+
+
 def test_normalize_gateway_error_collapses_job_not_found():
     from compute_mcp.control import JOB_NOT_FOUND_TEXT, _normalize_gateway_error
 

@@ -509,8 +509,212 @@ def _parse_overrides(entries: list[str] | None) -> dict | None:
     return overrides
 
 
+def _option_value_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
+    """Map each option string of ``parser`` to whether it consumes a value."""
+    arity: dict[str, bool] = {}
+    for action in parser._actions:
+        consumes_value = action.nargs != 0
+        for option in action.option_strings:
+            arity[option] = consumes_value
+    return arity
+
+
+def _is_known_option(token: str, known: set[str]) -> bool:
+    if token in known:
+        return True
+    if token.startswith("--"):
+        name = token.split("=", 1)[0]
+        if name in known:
+            return True
+        # argparse accepts unambiguous long-option prefixes; keep those for
+        # argparse so typos/abbreviations still produce the usual errors.
+        if len(token) > 2 and any(
+            option.startswith(token) for option in known if option.startswith("--")
+        ):
+            return True
+    return False
+
+
+def _subparser_for(
+    parser: argparse.ArgumentParser, command: str
+) -> argparse.ArgumentParser | None:
+    subparsers = getattr(parser, "_subparsers", None)
+    if subparsers is None:
+        return None
+    for action in subparsers._group_actions:
+        choices = getattr(action, "choices", None)
+        if choices and command in choices:
+            return choices[command]
+    return None
+
+
+def _normalize_request_id_tail(
+    parser: argparse.ArgumentParser, tail: list[str]
+) -> list[str]:
+    """Rewrite a leading-dash positional request id to ``--request-id=ID``.
+
+    ``argparse`` treats a positional token beginning with ``-`` as an option,
+    so a URL-safe enrollment id that starts with ``-`` makes
+    ``approve <id>`` fail with ``request_id required``.  Known options and
+    option values are left untouched; other leading-dash tokens in the
+    request-id position are converted to the explicit equals form, which also
+    keeps later grant flags working.  A literal ``--`` delimiter is preserved.
+    """
+    option_arity = _option_value_arity(parser)
+    known = set(option_arity)
+    out: list[str] = []
+    seen_request_id = False
+    i = 0
+    while i < len(tail):
+        token = tail[i]
+        next_token = tail[i + 1] if i + 1 < len(tail) else None
+        if token == "--":
+            out.extend(tail[i:])
+            break
+        if token == "--request-id":
+            if next_token is not None:
+                is_option_like = (
+                    next_token != "-"
+                    and next_token.startswith("-")
+                    and _is_known_option(next_token, known)
+                )
+                if next_token == "--" or is_option_like:
+                    # Leave the missing value/delimiter for argparse.
+                    out.append(token)
+                    i += 1
+                    continue
+                if next_token != "-" and next_token.startswith("-"):
+                    out.append(f"--request-id={next_token}")
+                else:
+                    out.append(token)
+                    out.append(next_token)
+                seen_request_id = True
+                i += 2
+                continue
+            out.append(token)
+            i += 1
+            continue
+        if token.startswith("--") and "=" in token:
+            out.append(token)
+            if token.split("=", 1)[0] == "--request-id":
+                seen_request_id = True
+            i += 1
+            continue
+        if _is_known_option(token, known):
+            out.append(token)
+            if (
+                option_arity.get(token)
+                and next_token is not None
+            ):
+                next_is_option = (
+                    next_token != "-"
+                    and next_token.startswith("-")
+                    and _is_known_option(next_token, known)
+                )
+                if next_is_option:
+                    i += 1
+                else:
+                    out.append(next_token)
+                    i += 2
+                continue
+            i += 1
+            continue
+        if (
+            token.startswith("-")
+            and token != "-"
+            and not token.startswith("--")
+        ):
+            if not seen_request_id:
+                out.append(f"--request-id={token}")
+                seen_request_id = True
+            else:
+                out.append(token)
+            i += 1
+            continue
+        out.append(token)
+        if not token.startswith("--") and not seen_request_id:
+            seen_request_id = True
+        i += 1
+    return out
+
+
+def _normalize_control_argv(
+    parser: argparse.ArgumentParser, argv: list[str]
+) -> list[str]:
+    if getattr(parser, "_request_id_command", False):
+        return _normalize_request_id_tail(parser, argv)
+    if getattr(parser, "_subparsers", None) is None:
+        return argv
+    root_options = _option_value_arity(parser)
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            return argv
+        if token.startswith("-") and token != "-":
+            name = token.split("=", 1)[0]
+            if name not in root_options:
+                return argv
+            if "=" not in token and root_options[name]:
+                i += 2
+            else:
+                i += 1
+            continue
+        subparser = _subparser_for(parser, token)
+        if subparser is None or not getattr(
+            subparser, "_request_id_command", False
+        ):
+            return argv
+        return (
+            argv[: i + 1]
+            + _normalize_request_id_tail(subparser, argv[i + 1:])
+        )
+    return argv
+
+
+def _validate_request_id_namespace(
+    parser: argparse.ArgumentParser | None, args: argparse.Namespace
+) -> None:
+    positional = getattr(args, "request_id", None)
+    option = getattr(args, "request_id_option", None)
+    if positional is not None and option is not None and positional != option:
+        message = "request_id given both positionally and via --request-id"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
+    if positional is None and option is None:
+        message = "the following arguments are required: request_id"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
+    if positional is None:
+        args.request_id = option
+
+
+class _ControlArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that accepts leading-dash enrollment request ids."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        argv = list(args)
+        if getattr(self, "_request_id_command", False):
+            argv = _normalize_request_id_tail(self, argv)
+            return super().parse_known_args(argv, namespace)
+        if getattr(self, "_subparsers", None) is not None:
+            argv = _normalize_control_argv(self, argv)
+        ns, extras = super().parse_known_args(argv, namespace)
+        if getattr(self, "_subparsers", None) is not None:
+            command = getattr(ns, "command", None)
+            if command in ("approve", "deny"):
+                _validate_request_id_namespace(
+                    _subparser_for(self, command), ns
+                )
+        return ns, extras
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="computeMCP-gatewayctl")
+    parser = _ControlArgumentParser(prog="computeMCP-gatewayctl")
     parser.add_argument(
         "--config",
         default=str(default_config_path()),
@@ -540,7 +744,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("enrollments", help="list pending enrollment requests (admin)")
 
     p = sub.add_parser("approve", help="approve an enrollment request (admin)")
-    p.add_argument("request_id")
+    p._request_id_command = True
+    p.add_argument(
+        "request_id", nargs="?", default=None,
+        help="enrollment request id (positional form; ids beginning with '-' "
+        "are also accepted via --request-id=ID or '-- ID')",
+    )
+    p.add_argument(
+        "--request-id", dest="request_id_option", default=None, metavar="ID",
+        help="enrollment request id (alternative to the positional form; "
+        "use --request-id=ID when the id begins with '-')",
+    )
     p.add_argument(
         "--job-limit", dest="job_limit", action="append", default=None,
         metavar="TARGET=N",
@@ -621,7 +835,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="config v2 target-wide environment max-jobs (repeatable)",
     )
     p = sub.add_parser("deny", help="deny an enrollment request (admin)")
-    p.add_argument("request_id")
+    p._request_id_command = True
+    p.add_argument(
+        "request_id", nargs="?", default=None,
+        help="enrollment request id (positional form; ids beginning with '-' "
+        "are also accepted via --request-id=ID or '-- ID')",
+    )
+    p.add_argument(
+        "--request-id", dest="request_id_option", default=None, metavar="ID",
+        help="enrollment request id (alternative to the positional form; "
+        "use --request-id=ID when the id begins with '-')",
+    )
 
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")

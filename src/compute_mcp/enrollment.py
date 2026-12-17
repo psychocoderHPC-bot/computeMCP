@@ -420,6 +420,25 @@ class PendingEnrollment:
         }
 
 
+def _new_request_id(existing: Mapping[str, object] | None = None) -> str:
+    """Return a request id that cannot be mistaken for a CLI option.
+
+    ``secrets.token_urlsafe`` may produce a leading ``-``, which ``argparse``
+    would treat as an option on the operator ``approve <id>`` command.  Re-roll
+    on that single-character rejection (and on the unlikely queued-id
+    collision) so the generated format and length stay ``new_token(9)`` (12
+    URL-safe base64 characters) and the distribution stays uniform over safe
+    ids.  Existing/legacy ids remain readable because lookup is unchanged.
+    """
+    while True:
+        request_id = new_token(9)
+        if not request_id or request_id.startswith("-"):
+            continue
+        if existing is not None and request_id in existing:
+            continue
+        return request_id
+
+
 class EnrollmentManager:
     """In-memory, bounded, expiring queue of pending enrollment requests."""
 
@@ -458,7 +477,7 @@ class EnrollmentManager:
         now = time.time()
         secret = new_token()
         request = PendingEnrollment(
-            request_id=new_token(9),
+            request_id=_new_request_id(self._requests),
             client_id=client_id,
             targets=targets,
             label=label,
