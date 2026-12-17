@@ -34,16 +34,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from .config import (
     ALLOCATION_MODES,
     MAPPING_VOCABULARY,
+    MAX_POLICY_MINUTES,
     MULTI_NODE_MODES,
     ConfigError,
     SlurmConfig,
     SlurmStageConfig,
     TargetConfig,
+    parse_duration_minutes_exact,
+    parse_memory_mib_exact,
 )
 
 #: Option names that belong to the provisioning helper, not to resource
@@ -53,6 +57,17 @@ PROTOCOL_OPTIONS = ("parsable", "quiet", "wrap")
 
 #: ``--set`` keys accepted by :func:`compute_plan`.
 OVERRIDE_KEYS = ("nodes", "gpus-per-node", "cpus-per-node", "mem-per-node", "mode")
+
+#: Default keys merged by :func:`merge_plan_defaults`.  Walltime is resolved
+#: separately by the policy layer; a ``walltime`` entry in a defaults mapping
+#: is validated and origin-tracked but never forwarded as a ``--set`` override.
+MERGED_DEFAULT_KEYS = ("nodes", "gpus-per-node", "cpus-per-node", "mem-per-node")
+
+#: Per-node quantities owned by the complete node shape in a multi-node
+#: ``full``/``exclusive`` allocation.
+_PARTIAL_PER_NODE_KEYS = ("gpus-per-node", "cpus-per-node", "mem-per-node")
+_WALLTIME_DEFAULT_KEY = "walltime"
+_DEFAULT_LAYER_KEYS = MERGED_DEFAULT_KEYS + (_WALLTIME_DEFAULT_KEY,)
 
 #: Quantity override keys mapped to the calculated field they feed.  Used to
 #: reject an override that a manual sbatch option would otherwise swallow.
@@ -387,6 +402,238 @@ def _parse_overrides(target: TargetConfig, overrides: Mapping[str, Any] | None) 
                 )
             parsed[key] = value
     return parsed
+
+
+@dataclass(frozen=True)
+class MergedPlanInputs:
+    """Typed result of merging queue/environment defaults with request overrides.
+
+    ``overrides`` is the effective ``--set`` mapping to hand to
+    :func:`compute_plan` (normalized scalars only: later layers replace earlier
+    ones, no deep merge).  ``origins`` maps each surviving resource field to
+    the layer that supplied it (``queue``, ``environment`` or ``request``) and
+    ``cleared`` lists inherited partial per-node defaults that were dropped
+    because the effective request is a multi-node ``full``/``exclusive``
+    allocation.
+    """
+
+    overrides: Mapping[str, Any]
+    origins: Mapping[str, str]
+    cleared: tuple[str, ...]
+
+
+def _normalize_plan_value(key: str, value: Any, *, where: str) -> Any:
+    if key in ("nodes", "gpus-per-node", "cpus-per-node"):
+        return _positive_int(value, f"{where} {key}")
+    if key == "mem-per-node":
+        return parse_memory_mib_exact(value, where=f"{where} {key}")
+    if key == "mode":
+        if not isinstance(value, str) or value not in ALLOCATION_MODES:
+            raise ConfigError(
+                f"{where} mode must be one of {', '.join(ALLOCATION_MODES)}"
+            )
+        return value
+    if key == _WALLTIME_DEFAULT_KEY:
+        if isinstance(value, bool):
+            raise ConfigError(
+                f"{where} walltime must be a duration string or whole minutes"
+            )
+        if isinstance(value, int):
+            if value <= 0:
+                raise ConfigError(
+                    f"{where} walltime must be a positive whole number of minutes"
+                )
+            if value > MAX_POLICY_MINUTES:
+                raise ConfigError(f"{where} walltime is out of range")
+            return value
+        return parse_duration_minutes_exact(value, where=f"{where} walltime")
+    raise AssertionError(f"no normalizer for plan field {key!r}")
+
+
+def _normalize_plan_layer(
+    layer: Mapping[str, Any] | None,
+    *,
+    layer_name: str,
+    allowed_keys: tuple[str, ...],
+    skip_none: bool = True,
+) -> dict[str, Any]:
+    if layer is None:
+        return {}
+    if not isinstance(layer, Mapping):
+        raise ConfigError(f"{layer_name} must be a mapping")
+    normalized: dict[str, Any] = {}
+    for key, value in layer.items():
+        if not isinstance(key, str) or key not in allowed_keys:
+            raise ConfigError(
+                f"unknown {layer_name} key {key!r}; valid keys: "
+                f"{', '.join(allowed_keys)}"
+            )
+        if value is None and skip_none:
+            continue
+        normalized[key] = _normalize_plan_value(
+            key, value, where=layer_name
+        )
+    return normalized
+
+
+def _validate_default_layer(
+    normalized: Mapping[str, Any], *, layer_name: str
+) -> None:
+    nodes = normalized.get("nodes")
+    if nodes is None or nodes <= 1:
+        return
+    partial = [
+        key for key in _PARTIAL_PER_NODE_KEYS if key in normalized
+    ]
+    if partial:
+        raise ConfigError(
+            f"{layer_name} set nodes = {nodes} together with partial per-node "
+            f"defaults {', '.join(partial)}; multi-node full/exclusive "
+            "allocation uses the complete node shape"
+        )
+
+
+def validate_environment_defaults(
+    *,
+    queue_defaults: Mapping[str, Any] | None,
+    environment_defaults: Mapping[str, Any] | None,
+) -> None:
+    """Validate queue and local environment allocation defaults at load time.
+
+    Each layer is normalized with the integer count rules and exact whole-MiB
+    unit validation of the policy resolver.  A layer that itself requests multiple nodes
+    (``nodes > 1``) must not also carry partial per-node defaults: a
+    multi-node allocation is always ``full`` or ``exclusive`` and takes the
+    complete node shape, so such nested defaults are inconsistent.
+    """
+    queue_layer = _normalize_plan_layer(
+        queue_defaults,
+        layer_name="queue defaults",
+        allowed_keys=_DEFAULT_LAYER_KEYS,
+    )
+    environment_layer = _normalize_plan_layer(
+        environment_defaults,
+        layer_name="environment defaults",
+        allowed_keys=_DEFAULT_LAYER_KEYS,
+    )
+    _validate_default_layer(queue_layer, layer_name="queue defaults")
+    _validate_default_layer(
+        environment_layer, layer_name="environment defaults"
+    )
+
+
+def merge_plan_defaults(
+    *,
+    queue_defaults: Mapping[str, Any] | None = None,
+    environment_defaults: Mapping[str, Any] | None = None,
+    explicit_overrides: Mapping[str, Any] | None = None,
+    queue_mode: str | None = None,
+    max_nodes: int | None = None,
+) -> MergedPlanInputs:
+    """Merge queue defaults < local environment defaults < explicit overrides.
+
+    Values are typed and normalized (integer counts, memory converted to whole
+    MiB) and later layers replace earlier ones per field.  The effective node
+    count defaults to one.  When the effective request uses more than one node
+    with a ``full`` or ``exclusive`` policy (the configured multi-node policy,
+    default ``full``, or an explicit ``mode`` override), inherited per-node
+    defaults originating from the queue or environment layers are cleared and
+    reported in ``cleared``.  Partial per-node values supplied by the request
+    itself are deliberately left in ``overrides`` so :func:`compute_plan` and
+    the policy layer reject that contradictory request instead of silently
+    charging a smaller allocation.  ``max_nodes`` (when given) bounds the
+    effective node count.
+    """
+    queue_layer = _normalize_plan_layer(
+        queue_defaults,
+        layer_name="queue defaults",
+        allowed_keys=_DEFAULT_LAYER_KEYS,
+    )
+    environment_layer = _normalize_plan_layer(
+        environment_defaults,
+        layer_name="environment defaults",
+        allowed_keys=_DEFAULT_LAYER_KEYS,
+    )
+    request_layer = _normalize_plan_layer(
+        explicit_overrides,
+        layer_name="--set",
+        allowed_keys=OVERRIDE_KEYS,
+        skip_none=False,
+    )
+    _validate_default_layer(queue_layer, layer_name="queue defaults")
+    _validate_default_layer(
+        environment_layer, layer_name="environment defaults"
+    )
+
+    if max_nodes is not None:
+        if (
+            isinstance(max_nodes, bool)
+            or not isinstance(max_nodes, int)
+            or max_nodes <= 0
+        ):
+            raise ConfigError("max_nodes must be a positive integer")
+
+    values: dict[str, Any] = {}
+    origins: dict[str, str] = {}
+    walltime_origin: str | None = None
+    for origin_name, layer in (
+        ("queue", queue_layer),
+        ("environment", environment_layer),
+    ):
+        for key, value in layer.items():
+            if key == _WALLTIME_DEFAULT_KEY:
+                walltime_origin = origin_name
+                continue
+            values[key] = value
+            origins[key] = origin_name
+
+    mode: str | None = None
+    for key, value in request_layer.items():
+        if key == "mode":
+            mode = value
+            continue
+        values[key] = value
+        origins[key] = "request"
+
+    nodes = values.get("nodes", 1)
+    if max_nodes is not None and nodes > max_nodes:
+        raise ConfigError(
+            f"requested {nodes} nodes exceed max-nodes = {max_nodes}"
+        )
+
+    cleared: list[str] = []
+    if nodes > 1:
+        effective_mode = (
+            mode
+            if mode is not None
+            else (queue_mode if queue_mode is not None else "full")
+        )
+        if effective_mode not in MULTI_NODE_MODES:
+            raise ConfigError(
+                f"requested multi-node mode {effective_mode!r} is not allowed "
+                f"for multiple nodes; use one of {', '.join(MULTI_NODE_MODES)}"
+            )
+        for key in _PARTIAL_PER_NODE_KEYS:
+            if key in values and origins.get(key) in ("queue", "environment"):
+                cleared.append(key)
+                del values[key]
+                del origins[key]
+
+    ordered_overrides: dict[str, Any] = {}
+    ordered_origins: dict[str, str] = {}
+    for key in MERGED_DEFAULT_KEYS:
+        if key in values:
+            ordered_overrides[key] = values[key]
+            ordered_origins[key] = origins[key]
+    if mode is not None:
+        ordered_overrides["mode"] = mode
+    if walltime_origin is not None:
+        ordered_origins[_WALLTIME_DEFAULT_KEY] = walltime_origin
+    return MergedPlanInputs(
+        overrides=MappingProxyType(ordered_overrides),
+        origins=MappingProxyType(ordered_origins),
+        cleared=tuple(cleared),
+    )
 
 
 def compute_plan(

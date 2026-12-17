@@ -6,12 +6,15 @@ import json
 import pytest
 
 from compute_mcp.allocation import (
+    MERGED_DEFAULT_KEYS,
     PROTOCOL_OPTIONS,
     compute_plan,
+    merge_plan_defaults,
     parse_memory_mib,
     plan_summary,
     render_args,
     validate_conflicts,
+    validate_environment_defaults,
     validate_managed_stages,
 )
 from compute_mcp.config import (
@@ -1082,3 +1085,340 @@ def test_plan_summary_surfaces_account_per_stage():
     summary = plan_summary(target, plan)
     assert summary["account"] == {"sbatch": "proj", "srun": None}
     assert json.loads(json.dumps(summary))["account"]["sbatch"] == "proj"
+
+
+# ---------------------------------------------------------------------------
+# C04 / QE03: typed defaults merge, origins, explicit clearing and legacy parity
+# ---------------------------------------------------------------------------
+
+def test_c04_merge_plan_defaults_precedence_and_origins():
+    merged = merge_plan_defaults(
+        queue_defaults={
+            "gpus-per-node": 1,
+            "cpus-per-node": 12,
+            "mem-per-node": "100G",
+        },
+        environment_defaults={
+            "nodes": 1,
+            "gpus-per-node": 2,
+            "mem-per-node": "150G",
+        },
+        explicit_overrides={"gpus-per-node": 3},
+    )
+    assert MERGED_DEFAULT_KEYS == (
+        "nodes",
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+    )
+    # Later layers replace earlier scalars; memory normalizes to whole MiB.
+    assert dict(merged.overrides) == {
+        "nodes": 1,
+        "gpus-per-node": 3,
+        "cpus-per-node": 12,
+        "mem-per-node": 150 * 1024,
+    }
+    assert dict(merged.origins) == {
+        "nodes": "environment",
+        "gpus-per-node": "request",
+        "cpus-per-node": "queue",
+        "mem-per-node": "environment",
+    }
+    assert merged.cleared == ()
+
+
+def test_c04_merge_plan_defaults_skips_none_and_omits_absent_nodes():
+    merged = merge_plan_defaults(
+        queue_defaults={"nodes": None, "cpus-per-node": None},
+        environment_defaults={"nodes": None},
+        explicit_overrides=None,
+    )
+    assert merged.overrides == {}
+    assert merged.origins == {}
+    assert merged.cleared == ()
+    # Legacy compute_plan still resolves its normal defaults when nothing is set.
+    target = make_target(node=ROSI_NODE)
+    plan = compute_plan(target, dict(merged.overrides))
+    assert (plan.nodes, plan.gpus_per_node, plan.cpus_per_node) == (1, 1, 6)
+    assert plan.memory_per_node_mib == 94500
+
+
+def test_c04_merge_plan_defaults_normalizes_and_validates_typed_values():
+    merged = merge_plan_defaults(
+        environment_defaults={
+            "nodes": 1,
+            "gpus-per-node": 1,
+            "cpus-per-node": 4,
+            "mem-per-node": "2G",
+        }
+    )
+    assert merged.overrides["mem-per-node"] == 2048
+    assert merged.origins["mem-per-node"] == "environment"
+
+    for kwargs in (
+        {"queue_defaults": {"bogus": 1}},
+        {"environment_defaults": {"partition": "gpu"}},
+        {"explicit_overrides": {"wrap": "true"}},
+        {"queue_defaults": {"nodes": True}},
+        {"environment_defaults": {"nodes": 0}},
+        {"environment_defaults": {"gpus-per-node": -1}},
+        {"environment_defaults": {"mem-per-node": "garbage"}},
+        {"environment_defaults": {"mem-per-node": "0M"}},
+        {"environment_defaults": {"mem-per-node": 1.5}},
+        {"explicit_overrides": {"mode": "sometimes"}},
+        {"explicit_overrides": {"nodes": None}},
+        {"queue_defaults": ["nodes"]},
+    ):
+        with pytest.raises(ConfigError):
+            merge_plan_defaults(**kwargs)
+
+
+def test_c04_merge_plan_defaults_max_nodes_and_multi_mode_validation():
+    with pytest.raises(ConfigError, match="exceed max-nodes"):
+        merge_plan_defaults(
+            environment_defaults={"nodes": 2},
+            max_nodes=1,
+        )
+    with pytest.raises(ConfigError):
+        merge_plan_defaults(queue_defaults={"nodes": 2}, max_nodes=0)
+    with pytest.raises(ConfigError, match="multi-node mode"):
+        merge_plan_defaults(
+            environment_defaults={"nodes": 2},
+            queue_mode="gpu-proportional",
+        )
+    with pytest.raises(ConfigError, match="multi-node mode"):
+        merge_plan_defaults(
+            explicit_overrides={"nodes": 2, "mode": "cpu-proportional"},
+        )
+    # queue_mode is a multi-node policy only; it is ignored for one node.
+    single = merge_plan_defaults(
+        environment_defaults={"nodes": 1},
+        queue_mode="gpu-proportional",
+    )
+    assert single.overrides == {"nodes": 1}
+
+
+def test_c04_merge_plan_defaults_clears_inherited_partials_for_multi_full():
+    merged = merge_plan_defaults(
+        queue_defaults={
+            "gpus-per-node": 1,
+            "cpus-per-node": 12,
+            "mem-per-node": "75000M",
+        },
+        environment_defaults={"nodes": 1, "gpus-per-node": 1},
+        explicit_overrides={"nodes": 2},
+        queue_mode="full",
+        max_nodes=2,
+    )
+    assert dict(merged.overrides) == {"nodes": 2}
+    assert dict(merged.origins) == {"nodes": "request"}
+    assert merged.cleared == (
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+    )
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
+    )
+    plan = compute_plan(target, dict(merged.overrides))
+    assert plan.mode == "full"
+    assert (plan.nodes, plan.gpus_per_node, plan.cpus_per_node) == (2, 4, 24)
+    assert plan.memory_per_node_mib == 378000
+    assert plan.gpus_per_node * plan.nodes == 8
+    assert plan.memory_per_node_mib * plan.nodes == 756000
+
+
+def test_c04_merge_plan_defaults_clears_for_exclusive_and_explicit_mode():
+    base = {
+        "queue_defaults": {"cpus-per-node": 12},
+        "environment_defaults": {"nodes": 1, "gpus-per-node": 1},
+        "explicit_overrides": {"nodes": 2},
+    }
+    exclusive = merge_plan_defaults(
+        **base, queue_mode="exclusive", max_nodes=2
+    )
+    assert dict(exclusive.overrides) == {"nodes": 2}
+    assert exclusive.cleared == ("gpus-per-node", "cpus-per-node")
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="exclusive", max_nodes=2),
+    )
+    plan = compute_plan(target, dict(exclusive.overrides))
+    assert plan.mode == "exclusive"
+    assert plan.exclusive is True
+
+    explicit = merge_plan_defaults(
+        queue_defaults={"cpus-per-node": 12},
+        environment_defaults={"nodes": 1, "gpus-per-node": 1},
+        explicit_overrides={"nodes": 2, "mode": "exclusive"},
+        queue_mode="full",
+        max_nodes=2,
+    )
+    assert dict(explicit.overrides) == {"nodes": 2, "mode": "exclusive"}
+    assert explicit.cleared == ("gpus-per-node", "cpus-per-node")
+
+
+def test_c04_merge_plan_defaults_keeps_explicit_partial_overrides_for_rejection():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
+    )
+    for explicit, cleared in (
+        ({"nodes": 2, "gpus-per-node": 2}, ("cpus-per-node",)),
+        ({"nodes": 2, "cpus-per-node": 6}, ("gpus-per-node",)),
+        (
+            {"nodes": 2, "mem-per-node": "100G"},
+            ("gpus-per-node", "cpus-per-node"),
+        ),
+    ):
+        merged = merge_plan_defaults(
+            queue_defaults={"gpus-per-node": 1, "cpus-per-node": 12},
+            environment_defaults={"nodes": 1, "gpus-per-node": 1},
+            explicit_overrides=explicit,
+            queue_mode="full",
+            max_nodes=2,
+        )
+        assert merged.cleared == cleared
+        for key in explicit:
+            if key != "nodes":
+                assert merged.origins[key] == "request"
+                assert key in merged.overrides
+        with pytest.raises(ConfigError, match="conflicts with the multi-node"):
+            compute_plan(target, dict(merged.overrides))
+
+
+def test_c04_merge_plan_defaults_single_node_keeps_defaults_and_explicit_cpu():
+    merged = merge_plan_defaults(
+        queue_defaults={"cpus-per-node": 10},
+        environment_defaults={"nodes": 1, "gpus-per-node": 1},
+        explicit_overrides={"gpus-per-node": 2},
+        queue_mode="full",
+    )
+    assert merged.cleared == ()
+    assert dict(merged.overrides) == {
+        "nodes": 1,
+        "gpus-per-node": 2,
+        "cpus-per-node": 10,
+    }
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(single_node="gpu-proportional"),
+    )
+    plan = compute_plan(target, dict(merged.overrides))
+    # Explicitly configured CPU stays explicit; memory stays proportional.
+    assert plan.cpus_per_node == 10
+    assert plan.memory_per_node_mib == 189000
+
+
+def test_c04_merge_plan_defaults_env_nodes_multi_clears_queue_partials():
+    merged = merge_plan_defaults(
+        queue_defaults={"gpus-per-node": 1, "cpus-per-node": 12},
+        environment_defaults={"nodes": 2},
+        queue_mode="full",
+        max_nodes=2,
+    )
+    assert dict(merged.overrides) == {"nodes": 2}
+    assert dict(merged.origins) == {"nodes": "environment"}
+    assert merged.cleared == ("gpus-per-node", "cpus-per-node")
+
+
+def test_c04_validate_environment_defaults_accepts_and_rejects_matrix():
+    for queue_defaults, environment_defaults in (
+        (None, None),
+        ({"gpus-per-node": 1, "cpus-per-node": 12}, {"nodes": 1, "gpus-per-node": 2}),
+        ({}, {"nodes": 2}),
+        ({"nodes": 2}, {}),
+        ({"gpus-per-node": None}, {"mem-per-node": None}),
+    ):
+        validate_environment_defaults(
+            queue_defaults=queue_defaults,
+            environment_defaults=environment_defaults,
+        )
+
+    for queue_defaults, environment_defaults in (
+        ({}, {"nodes": 2, "gpus-per-node": 1}),
+        ({}, {"nodes": 2, "cpus-per-node": 4}),
+        ({}, {"nodes": 2, "mem-per-node": "1G"}),
+        ({"nodes": 2, "gpus-per-node": 1}, {}),
+        ({"nodes": 2, "mem-per-node": "1G"}, {}),
+    ):
+        with pytest.raises(ConfigError, match="partial per-node"):
+            validate_environment_defaults(
+                queue_defaults=queue_defaults,
+                environment_defaults=environment_defaults,
+            )
+
+    # The merge helper rejects the same inconsistent layer defaults.
+    with pytest.raises(ConfigError, match="partial per-node"):
+        merge_plan_defaults(
+            environment_defaults={"nodes": 2, "gpus-per-node": 1}
+        )
+    for bad in (
+        {"gpus-per-node": 0},
+        {"nodes": True},
+        {"mem-per-node": "nonsense"},
+        {"partition": "gpu"},
+    ):
+        with pytest.raises(ConfigError):
+            validate_environment_defaults(
+                queue_defaults={}, environment_defaults=bad
+            )
+
+
+def test_c04_merge_plan_defaults_walltime_origin_validation_only():
+    merged = merge_plan_defaults(
+        queue_defaults={"cpus-per-node": 12, "walltime": "01:00:00"},
+        environment_defaults={"nodes": 1, "walltime": "02:00:00"},
+    )
+    # Walltime is resolved by the policy layer; merge only validates/tracks it.
+    assert dict(merged.overrides) == {"nodes": 1, "cpus-per-node": 12}
+    assert dict(merged.origins) == {
+        "nodes": "environment",
+        "cpus-per-node": "queue",
+        "walltime": "environment",
+    }
+    with pytest.raises(ConfigError, match="unknown --set key"):
+        merge_plan_defaults(
+            explicit_overrides={"walltime": "00:30:00"}
+        )
+    for bad in ("UNLIMITED", "00:00:30", 0, True, -5):
+        with pytest.raises(ConfigError):
+            merge_plan_defaults(
+                environment_defaults={"walltime": bad}
+            )
+
+
+def test_c04_legacy_compute_plan_and_render_unchanged_by_merge_helpers():
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(
+            default_gpus=3,
+            default_cpus=9,
+            single_node="gpu-proportional",
+            multi_node="full",
+            max_nodes=2,
+        ),
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
+            srun=SlurmStageConfig(),
+        ),
+    )
+    # Legacy compute_plan still ignores default_gpus and computes the same plan
+    # and argv byte-for-byte; the merge helpers are strictly opt-in.
+    plan = compute_plan(target)
+    assert (plan.nodes, plan.gpus_per_node, plan.cpus_per_node) == (1, 1, 6)
+    assert plan.memory_per_node_mib == 94500
+    assert render_args(target, plan) == (
+        (
+            "--ntasks-per-node=1",
+            "--nodes=1",
+            "--gpus-per-node=1",
+            "--cpus-per-task=6",
+            "--mem=94500M",
+        ),
+        (),
+    )
+    multi = compute_plan(target, {"nodes": 2})
+    assert (multi.nodes, multi.gpus_per_node, multi.cpus_per_node) == (2, 4, 24)
+    assert multi.memory_per_node_mib == 378000
