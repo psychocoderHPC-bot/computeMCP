@@ -174,12 +174,18 @@ job_name_suffix() {
         printf -- '-%s' "$JOB_ID"
     fi
 }
+deployment_key_suffix() {
+    if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+        python3 -c 'import hashlib, sys
+print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COMPUTEMCP_DEPLOYMENT_ID"
+    fi
+}
 if [ -n "${COMPUTEMCP_CONTAINER_NAME:-}" ]; then
     NAME="$COMPUTEMCP_CONTAINER_NAME"
 elif [ -n "$REMOTE_UID" ]; then
-    NAME="computemcp-$REMOTE_UID-$SYSTEM$(job_name_suffix)"
+    NAME="computemcp-$REMOTE_UID-$SYSTEM$(deployment_key_suffix)$(job_name_suffix)"
 else
-    NAME="computemcp-$SYSTEM$(job_name_suffix)"
+    NAME="computemcp-$SYSTEM$(deployment_key_suffix)$(job_name_suffix)"
 fi
 if ! { [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] && [ "$NAME" != . ] && [ "$NAME" != .. ]; }; then
     echo "Invalid container name: $NAME" >&2
@@ -269,6 +275,187 @@ esac
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 CLEAN_HOME="${COMPUTEMCP_CLEAN_HOME:-}"
 
+# --- Queue-local environment deployment identity (config v2) ----------------
+# A complete v2 identity is present when any core key is set; partial,
+# malformed, mismatched or traversal-bearing identities fail closed before any
+# hook, build or scheduler action.  Legacy targets (no v2 key) keep the old
+# behavior unchanged.
+V2_ENV=0
+if [ -n "${COMPUTEMCP_ENVIRONMENT:-}${COMPUTEMCP_QUEUE:-}${COMPUTEMCP_DEPLOYMENT_ID:-}${COMPUTEMCP_RECIPE_BUILD_REVISION:-}${COMPUTEMCP_ENVIRONMENT_DIR:-}${COMPUTEMCP_IMAGE_DIR:-}" ]; then
+    V2_ENV=1
+fi
+ENVIRONMENT="${COMPUTEMCP_ENVIRONMENT:-}"
+QUEUE="${COMPUTEMCP_QUEUE:-}"
+DEPLOYMENT_ID="${COMPUTEMCP_DEPLOYMENT_ID:-}"
+RECIPE_BUILD_REVISION="${COMPUTEMCP_RECIPE_BUILD_REVISION:-}"
+ENVIRONMENT_DIR="${COMPUTEMCP_ENVIRONMENT_DIR:-}"
+IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:-}"
+WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}"
+IMAGE_DIGEST="${COMPUTEMCP_IMAGE_DIGEST:-}"
+ARCHITECTURE="${COMPUTEMCP_ARCHITECTURE:-}"
+COMPUTE_PROVISION_ENV="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
+if [ "$V2_ENV" = 1 ]; then
+    if [ -z "${COMPUTEMCP_HOME_BASE:-}" ]; then
+        COMPUTEMCP_HOME_BASE="$ENVIRONMENT_DIR/home"
+    fi
+    python3 - "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
+        "$RECIPE_BUILD_REVISION" "$STORAGE_ROOT" "$ENVIRONMENT_DIR" \
+        "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
+        "${COMPUTEMCP_SSH_USER:-ubuntu}" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
+        "$ARCHITECTURE" "$JOB_KIND" "$CLIENT_ID" "$COMPUTEMCP_HOME_BASE" \
+        "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" <<'PYLAYOUT'
+import re
+import sys
+
+
+def fail(message):
+    sys.stderr.write("invalid queue environment layout: %s\n" % message)
+    raise SystemExit(2)
+
+
+(
+    system,
+    queue,
+    environment,
+    deployment_id,
+    revision,
+    storage_root,
+    environment_dir,
+    image_dir,
+    sandbox_dir,
+    writable,
+    root_mode,
+    container_user,
+    clean_image,
+    image_digest,
+    architecture,
+    job_kind,
+    client_id,
+    home_base,
+    image,
+    build_location,
+    runtime,
+) = sys.argv[1:22]
+
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def component(value, what):
+    if value in (".", "..") or not COMPONENT.match(value):
+        fail("invalid %s" % what)
+    return value
+
+
+def safe_path(value, what):
+    if (
+        not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not PATH_RE.match(value)
+    ):
+        fail("invalid %s" % what)
+    if value == "/":
+        return value
+    if value.endswith("/") or "//" in value:
+        fail("invalid %s" % what)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        fail("invalid %s" % what)
+    return value
+
+
+component(system, "target")
+component(queue, "queue")
+component(environment, "environment")
+if deployment_id != "%s/queues/%s/environments/%s" % (
+    system,
+    queue,
+    environment,
+):
+    fail("deployment id does not match target/queue/environment")
+safe_path(storage_root, "storage root")
+safe_path(environment_dir, "environment dir")
+if environment_dir != "%s/%s" % (storage_root, deployment_id):
+    fail("environment dir does not match the deployment id")
+safe_path(image_dir, "image dir")
+prefix = "%s/images/" % environment_dir
+if not image_dir.startswith(prefix):
+    fail("image dir is outside the environment")
+generation = image_dir[len(prefix):]
+if "/" in generation or generation in (".", "..") or not COMPONENT.match(generation):
+    fail("invalid generation")
+safe_path(sandbox_dir, "sandbox dir")
+if sandbox_dir != "%s/sandbox" % image_dir:
+    fail("sandbox template path mismatch")
+safe_path(writable, "writable sandbox dir")
+if job_kind == "private":
+    component(client_id, "client id")
+    expected_writable = "%s/writable/%s/agents/%s/sandbox" % (
+        environment_dir,
+        generation,
+        client_id,
+    )
+elif job_kind == "shared":
+    expected_writable = "%s/writable/%s/shared/sandbox" % (
+        environment_dir,
+        generation,
+    )
+else:
+    fail("invalid job kind")
+if writable != expected_writable:
+    fail("writable sandbox path mismatch")
+if not REV_RE.match(revision):
+    fail("invalid recipe build revision")
+if root_mode not in ("fakeroot", "clean"):
+    fail("invalid root mode")
+if container_user == "root" or not USER_RE.match(container_user):
+    fail("invalid container_user")
+if architecture and not ARCH_RE.match(architecture):
+    fail("invalid architecture")
+if root_mode == "clean":
+    if not clean_image:
+        fail("clean root mode requires clean-image")
+    safe_path(clean_image, "clean image")
+    if not DIGEST_RE.match(image_digest):
+        fail("clean root mode requires a valid image-digest")
+elif clean_image or image_digest:
+    fail("clean-image/image-digest require root mode clean")
+elif not image:
+    fail("fakeroot root mode requires an image")
+safe_path(home_base, "home base")
+for forbidden in (image_dir, "%s/writable/%s" % (environment_dir, generation)):
+    if home_base == forbidden or home_base.startswith(forbidden + "/"):
+        fail("home base overlaps image or writable paths")
+if build_location not in ("login", "compute"):
+    fail("invalid build location")
+if runtime not in ("apptainer", "docker"):
+    fail("invalid container runtime")
+if root_mode == "clean" and runtime == "docker":
+    fail("clean root mode requires Apptainer")
+PYLAYOUT
+    if [ "$ROOT_MODE" = clean ]; then
+        BUILD_LOCATION=login
+    fi
+    export COMPUTEMCP_QUEUE="$QUEUE"
+    export COMPUTEMCP_ENVIRONMENT="$ENVIRONMENT"
+    export COMPUTEMCP_DEPLOYMENT_ID="$DEPLOYMENT_ID"
+    export COMPUTEMCP_RECIPE_BUILD_REVISION="$RECIPE_BUILD_REVISION"
+    export COMPUTEMCP_ENVIRONMENT_DIR="$ENVIRONMENT_DIR"
+    export COMPUTEMCP_IMAGE_DIR="$IMAGE_DIR"
+    export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
+    export COMPUTEMCP_WRITABLE_SANDBOX_DIR="$WRITABLE_SANDBOX"
+    export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
+    export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
+    export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
+    export COMPUTEMCP_HOME_BASE="$COMPUTEMCP_HOME_BASE"
+    export COMPUTEMCP_BUILD_LOCATION="$BUILD_LOCATION"
+fi
+
 resolve_home() {
     local BASE="$1" KIND="$2" CLIENT="$3" CLEAN="$4"
     python3 - "$BASE" "$KIND" "$CLIENT" "$CLEAN" <<'PY'
@@ -290,6 +477,8 @@ if kind == "shared" and clean:
 base = os.path.abspath(base)
 os.makedirs(base, exist_ok=True)
 base = os.path.realpath(base)
+if base != "/":
+    os.chmod(base, 0o700)
 if kind == "private":
     rel = ["agents", client]
 else:
@@ -315,15 +504,24 @@ for part in rel:
     except FileExistsError:
         if os.path.islink(current) or not os.path.isdir(current):
             raise SystemExit("home path component is not a directory: " + current)
+    os.chmod(current, 0o700)
 resolved = os.path.realpath(current)
 if os.path.commonpath([base, resolved]) != base:
     raise SystemExit("resolved home escapes the home base")
+os.chmod(resolved, 0o700)
 print(resolved)
 PY
 }
 
 select_home() {
     local EXPLICIT_BASE="${COMPUTEMCP_HOME_BASE:-}"
+    if [ "$V2_ENV" = 1 ]; then
+        local V2_BASE
+        V2_BASE="${EXPLICIT_BASE:-$ENVIRONMENT_DIR/home}"
+        V2_BASE="$(expand_home_prefix "$V2_BASE")"
+        HOST_HOME="$(resolve_home "$V2_BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
+        return 0
+    fi
     # Preserve the previous host-home behavior when neither the new home base
     # nor a private/clean-home selection was requested.  A direct target always
     # keeps its old default; a Slurm target honors an explicit host-home from an
@@ -365,6 +563,20 @@ export COMPUTEMCP_CLEAN_IMAGE="$CLEAN_IMAGE"
 export COMPUTEMCP_JOB_KIND="$JOB_KIND"
 export COMPUTEMCP_CLIENT_ID="$CLIENT_ID"
 export COMPUTEMCP_CLEAN_HOME="$CLEAN_HOME"
+export COMPUTEMCP_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
+if [ "$V2_ENV" = 1 ]; then
+    export COMPUTEMCP_QUEUE="$QUEUE"
+    export COMPUTEMCP_ENVIRONMENT="$ENVIRONMENT"
+    export COMPUTEMCP_DEPLOYMENT_ID="$DEPLOYMENT_ID"
+    export COMPUTEMCP_RECIPE_BUILD_REVISION="$RECIPE_BUILD_REVISION"
+    export COMPUTEMCP_ENVIRONMENT_DIR="$ENVIRONMENT_DIR"
+    export COMPUTEMCP_IMAGE_DIR="$IMAGE_DIR"
+    export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
+    export COMPUTEMCP_WRITABLE_SANDBOX_DIR="$WRITABLE_SANDBOX"
+    export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
+    export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
+    export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
+fi
 
 # Resolve the SSH public key to install in the container.
 resolve_ssh_key() {
@@ -459,7 +671,7 @@ if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit
         exit 2
     fi
     [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
-    if [ "$BUILD_LOCATION" = compute ]; then
+    if [ "$BUILD_LOCATION" = compute ] && [ "$V2_ENV" != 1 ]; then
         echo 'clean root mode uses a prepared image; build-location = compute is not supported.' >&2
         exit 2
     fi
@@ -916,6 +1128,19 @@ write_settings() {
         printf 'export COMPUTEMCP_CPU_BIND=%q\n' "$CPU_BIND"
         printf 'export COMPUTEMCP_SRUN_ARGS=%q\n' "${COMPUTEMCP_SRUN_ARGS:-}"
         printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
+        printf 'export COMPUTEMCP_HOME_BASE=%q\n' "${COMPUTEMCP_HOME_BASE:-}"
+        if [ "$V2_ENV" = 1 ]; then
+            printf 'export COMPUTEMCP_QUEUE=%q\n' "$QUEUE"
+            printf 'export COMPUTEMCP_ENVIRONMENT=%q\n' "$ENVIRONMENT"
+            printf 'export COMPUTEMCP_DEPLOYMENT_ID=%q\n' "$DEPLOYMENT_ID"
+            printf 'export COMPUTEMCP_RECIPE_BUILD_REVISION=%q\n' "$RECIPE_BUILD_REVISION"
+            printf 'export COMPUTEMCP_ENVIRONMENT_DIR=%q\n' "$ENVIRONMENT_DIR"
+            printf 'export COMPUTEMCP_IMAGE_DIR=%q\n' "$IMAGE_DIR"
+            printf 'export COMPUTEMCP_WRITABLE_SANDBOX_DIR=%q\n' "$WRITABLE_SANDBOX"
+            printf 'export COMPUTEMCP_IMAGE_DIGEST=%q\n' "$IMAGE_DIGEST"
+            printf 'export COMPUTEMCP_ARCHITECTURE=%q\n' "$ARCHITECTURE"
+            printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "$COMPUTE_PROVISION_ENV"
+        fi
     } > "$FILE.tmp"
     mv -- "$FILE.tmp" "$FILE"
     chmod 600 "$FILE"

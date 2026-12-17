@@ -69,6 +69,87 @@ fixed interface; there is no generic `EXEC` operation.
   `truncated`) without returning partial records.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v1`) and parser version consumed by the gateway.
+  The additive `"environment_support": true` manifest field and the helper's
+  matching `--capabilities` field advertise queue-local environment deployments;
+  `bundle_revision`, `helper_protocol` and `min_helper_protocol` stay `1` so
+  legacy helpers, gateways and v1 targets remain compatible.  A gateway that
+  requires environment support rejects a manifest/helper without the field
+  instead of falling back to legacy behavior.
+
+## Queue-local environment deployments (config v2)
+
+Canonical v2 Slurm environments use a per-deployment storage layout rooted at
+`D = <container.storage-root>/<target>/queues/<queue>/environments/<environment>`:
+
+```text
+D/images/<generation>/sandbox/                         protected build template
+D/images/<generation>/base.sif                         verified clean artifact
+D/images/<generation>/manifest.json                    immutable provenance
+D/writable/<generation>/agents/<client>/sandbox/       persistent private root
+D/writable/<generation>/shared/sandbox/                shared job root
+D/home/agents/<client>/                                default private home
+D/home/shared/                                         default shared home
+```
+
+With an explicit target `home_base`, `D/home` is replaced once by
+`<home_base>/<target>/queues/<queue>/environments/<environment>` (never a
+legacy dotted-environment suffix).  The helper adds `agents/<client>` or
+`shared` below it, mounts the resolved directory at `/home/<container_user>`
+(and keeps `/root` mapped to the same host home), and enforces `0700` on the
+home base/components.  The home path is keyed by client identity (not the
+container username) and does not include the generation, so private data
+persists across jobs and image rebuilds.  `COMPUTEMCP_CLEAN_HOME` selects a
+validated relative subdirectory below `agents/<client>/`; shared jobs reject
+it.  Traversal and symlink escapes are rejected at every path component.
+
+The gateway passes the frozen deployment identity and paths in the protected
+per-job settings (and helper environment): `COMPUTEMCP_QUEUE`,
+`COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
+`COMPUTEMCP_RECIPE_BUILD_REVISION`, `COMPUTEMCP_ENVIRONMENT_DIR`,
+`COMPUTEMCP_IMAGE_DIR`, `COMPUTEMCP_WRITABLE_SANDBOX_DIR`,
+`COMPUTEMCP_IMAGE_DIGEST`, optional `COMPUTEMCP_ARCHITECTURE` and
+`COMPUTEMCP_COMPUTE_PROVISION_ENV`, alongside the existing
+`COMPUTEMCP_SANDBOX_DIR` (template/build sandbox), `COMPUTEMCP_HOME_BASE`,
+`COMPUTEMCP_SSH_USER` (resolved `container_user`), `COMPUTEMCP_ROOT_MODE`,
+`COMPUTEMCP_CLEAN_HOME` and `COMPUTEMCP_CLEAN_IMAGE`.  Legacy targets without
+the v2 identity keys keep the original layout and behavior byte-for-byte.
+
+* **fakeroot** builds the protected template once under a generation lock,
+  verifies `<image-dir>/manifest.json` against the frozen identity, and
+  creates a persistent writable copy per client (private) or one shared copy.
+  Writable copies are never shared across clients.  Login configure and the
+  compute-node build/start use the same selected paths; the batch job holds an
+  exclusive non-blocking lock on its writable sandbox for the allocation
+  lifetime, so a concurrent writer is refused rather than corrupting a
+  sandbox.  Architecture checks compare the selected sandbox and requested
+  `COMPUTEMCP_ARCHITECTURE` with the node.
+* **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
+  matching `COMPUTEMCP_IMAGE_DIGEST` (`sha256:<64 hex>`).  It verifies the
+  source digest, materializes an immutable `0444` copy at
+  `<image-dir>/base.sif` with an immutable manifest under a lock, verifies the
+  prepared image supports the configured non-root account, and never builds a
+  writable sandbox.  A missing file, bad digest, tampered base/manifest or
+  missing digest fails closed with no warning fallback.  The instance starts
+  with `--fakeroot --writable-tmpfs` and disposable per-job `/run` and `/tmp`
+  binds, leaving the base unchanged.  Legacy clean targets without v2 keys
+  keep the previous record/warn behavior.
+* **Hooks and stages** stay separate: the login stage applies
+  `COMPUTEMCP_PROVISION_ENV` (the queue's `login` provision-env) while the
+  compute batch job applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` (the queue's
+  `compute` provision-env).  Environments cannot inject host hooks or command
+  lines.  `INSPECT`, `TEST_ONLY`, validation, previews and drafts never run
+  hooks, build images, acquire pins or submit.
+* **Deployment binding** is verified through the settings allowlist and the
+  immutable manifest: `SUBMIT` prepares only through the fixed bundle stage
+  and validates the manifest before `sbatch` (deferring for a compute-node
+  build); `ATTACH` requires the manifest to match the frozen deployment id,
+  generation, recipe revision, root mode, container account and image identity
+  and rejects missing/mismatched generations instead of falling back to the
+  current default.  `DETACH` remains able to clean up a relay even when the
+  manifest was removed.  Host-key pins live only in the declaring queue-local
+  environment table and are written through the gateway's queue-local pin API,
+  never into a target recipe; the run never generates a new container host key
+  inside a shared image.
 
 The gateway ships this bundle as package data and can deploy it for you: a
 `[targets.X.bundle]` block in the gateway config makes the gateway upload the

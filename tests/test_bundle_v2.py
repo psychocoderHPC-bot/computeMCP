@@ -1,0 +1,859 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Bundle v2 (queue-local environment deployment) unit tests.
+
+Covers the additive manifest capability, DeploymentLayout paths and explicit
+home_base resolution, settings-builder precedence/mismatch rejection, pin
+write-back to the local queue environment, and direct/mux frozen-settings
+reattach payloads.  All paths are synthetic/offline; no scheduler is called.
+"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import json
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from compute_mcp import bundle as bundle_module
+from compute_mcp.bundle import (
+    BundleError,
+    CapabilitySet,
+    DeploymentLayout,
+    deployment_manifest_payload,
+    environment_container_key,
+    environment_deployment_digest,
+    environment_deployment_identity,
+    environment_deployment_layout,
+    environment_host_key_pin,
+    environment_settings_for_plan,
+    load_bundle_manifest,
+    pin_environment_host_key,
+    resolved_home_base,
+    sanitize_environment_settings,
+    validate_path_component,
+)
+from compute_mcp.config import (
+    ConfigError,
+    container_login_user,
+    load_config,
+    parse_config,
+)
+from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+
+
+PIN_A = "SHA256:" + "A" * 43
+PIN_B = "SHA256:" + "B" * 43
+PIN_ROUTE = "SHA256:" + "D" * 43
+
+
+def _config_text(
+    tmp_path: Path,
+    *,
+    host_key_check: str = "on",
+    target_pin: bool = True,
+    local_dev_pin: bool = True,
+    clean: bool = True,
+    dev_user: str = "developer",
+    route_user: str = "site-login",
+    login_hook: str = "touch {tmp}/login-hook",
+    compute_hook: str = "touch {tmp}/compute-hook",
+    q2_hook: str = "touch {tmp}/q2-login",
+    home_base: str | None = None,
+    dev_image: str | None = None,
+    accept_new_env_pin: bool = False,
+) -> str:
+    tmp = tmp_path
+    clean_sif = tmp / "prepared" / "benchmark.sif"
+    clean_sif.parent.mkdir(parents=True, exist_ok=True)
+    clean_sif.write_bytes(b"immutable clean sif\n")
+    import hashlib
+
+    digest = "sha256:" + hashlib.sha256(clean_sif.read_bytes()).hexdigest()
+    home_line = (
+        f'home_base = "{home_base}"\n'
+        if home_base is not None
+        else 'home_base = "{}"\n'.format(tmp / "homes")
+    )
+    pin_line = f'host_key_sha256 = "{PIN_ROUTE}"\n' if target_pin else ""
+    dev_pin = (
+        f'host_key_sha256 = "{PIN_A}"\n'
+        if local_dev_pin and not accept_new_env_pin
+        else ""
+    )
+    dev_image_line = (
+        f'image = "{dev_image}"\n' if dev_image is not None else ""
+    )
+    bench_block = (
+        textwrap.dedent(
+            f"""\
+            [targets.site.queues.q1.environments.bench]
+            architecture = "x86_64"
+            container_user = "runner"
+            root_mode = "clean"
+            clean-image = "{clean_sif}"
+            image-digest = "{digest}"
+            {"host_key_sha256 = \"%s\"" % PIN_B}
+            nodes = 1
+            gpus-per-node = 4
+            walltime = "06:00:00"
+            """
+        )
+        if clean
+        else ""
+    )
+    bench_access = ', "bench"' if clean else ""
+    text = f'''config-version = 2
+
+[auth]
+token_file = "{tmp / "tokens.toml"}"
+
+[resource_pools.pool]
+max-active-jobs = 4
+max-total-nodes = 4
+max-total-gpus = 16
+max-total-cpus = 192
+max-total-memory = "1200000M"
+max-submissions-per-minute = 10
+max-inspections-per-minute = 30
+max-tests-per-minute = 4
+
+[targets.site]
+ssh_targets = ["site"]
+user = "{route_user}"
+container_user = "ubuntu"
+client_key = "{tmp / "client_key"}"
+route_host_key_sha256 = "{PIN_ROUTE}"
+host_key_check = "{host_key_check}"
+job_transport = "mux"
+{home_line}root_mode = "fakeroot"
+auto_connect = false
+{pin_line}
+[targets.site.bundle]
+source = "computemcp-container"
+provision-env = ["true"]
+
+[targets.site.container]
+runtime = "apptainer"
+storage-root = "{tmp / "storage"}"
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+build-location = "login"
+
+[targets.site.allocation]
+single-node = "gpu-proportional"
+multi-node = "full"
+max-nodes = 2
+
+[targets.site.slurm]
+resource-pool = "pool"
+default-queue = "q1"
+
+[targets.site.slurm.inspect]
+operations = ["partitions", "jobs"]
+fields = ["node-shapes"]
+
+[targets.site.slurm.sbatch]
+ntasks-per-node = 1
+
+[targets.site.slurm.sbatch-map]
+nodes = "nodes"
+gpus-per-node = "gres"
+cpus-per-node = "cpus-per-task"
+memory-per-node = "mem"
+exclusive = "exclusive"
+
+[targets.site.slurm.srun]
+ntasks-per-node = 1
+cpu-bind = "none"
+
+[targets.site.slurm.srun-map]
+nodes = "nodes"
+cpus-per-node = "cpus-per-task"
+
+[targets.site.environments.dev]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+container_user = "{dev_user}"
+build-location = "login"
+
+[targets.site.queues.q1]
+partition = "gpu-q1"
+account = "project123"
+qos = "normal"
+default-environment = "dev"
+default-time = "01:00:00"
+max-time = "12:00:00"
+max-nodes = 2
+max-gpus-per-node = 4
+max-cpus-per-node = 48
+max-mem-per-node = "300000M"
+
+[targets.site.queues.q1.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.site.queues.q1.provision-env]
+login = ["{login_hook.format(tmp=tmp)}"]
+compute = ["{compute_hook.format(tmp=tmp)}"]
+
+[targets.site.queues.q1.environments.dev]
+architecture = "x86_64"
+{dev_image_line}{dev_pin}nodes = 1
+gpus-per-node = 1
+walltime = "02:00:00"
+
+{bench_block}
+[targets.site.queues.q2]
+partition = "gpu-q2"
+account = "project123"
+qos = "normal"
+default-environment = "dev"
+default-time = "01:00:00"
+max-time = "04:00:00"
+max-nodes = 1
+max-gpus-per-node = 8
+max-cpus-per-node = 128
+max-mem-per-node = "1024000M"
+
+[targets.site.queues.q2.node]
+cpus = 128
+gpus = 8
+memory = "1024000M"
+
+[targets.site.queues.q2.provision-env]
+login = ["{q2_hook.format(tmp=tmp)}"]
+compute = ["true"]
+
+[targets.site.queues.q2.environments.dev]
+architecture = "x86_64"
+build-location = "compute"
+host_key_sha256 = "{PIN_A}"
+gpus-per-node = 2
+walltime = "01:00:00"
+
+[clients.alpaka]
+label = "Alpaka"
+
+[clients.alpaka.access.site]
+max-jobs = 2
+
+[clients.alpaka.access.site.queues.q1]
+environments = ["dev"{bench_access}]
+max-jobs = 2
+
+[clients.alpaka.access.site.queues.q2]
+environments = ["dev"]
+max-jobs = 1
+
+[clients.restricted]
+label = "Restricted"
+
+[clients.restricted.access.site]
+max-jobs = 1
+
+[clients.restricted.access.site.queues.q1]
+environments = ["dev"]
+max-jobs = 1
+'''
+    return text
+
+
+def _write_config(tmp_path: Path, **kwargs):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tokens.toml").write_text(
+        '[tokens]\nalpaka = "token-alpaka"\nrestricted = "token-restricted"\n',
+        encoding="utf-8",
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(_config_text(tmp_path, **kwargs), encoding="utf-8")
+    return path
+
+
+def _load(tmp_path: Path, **kwargs):
+    path = _write_config(tmp_path, **kwargs)
+    config = load_config(path, token_file=str(tmp_path / "tokens.toml"))
+    return path, config, config.targets["site"]
+
+
+def _plan(config, target_name="site", principal="alpaka", queue="q1", environment="dev"):
+    return resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal=principal,
+            target=target_name,
+            kind="private",
+            queue=queue,
+            environment=environment,
+        ),
+        mode="preview",
+    )
+
+
+def _validated_settings(settings, *, job_id="job-1", client="alpaka", kind="private"):
+    storage_root = settings["COMPUTEMCP_STORAGE_ROOT"]
+    base = {
+        "COMPUTEMCP_SYSTEM": settings["COMPUTEMCP_SYSTEM"],
+        "COMPUTEMCP_STORAGE_ROOT": storage_root,
+        "COMPUTEMCP_STATE_DIR": f"{storage_root}/{settings['COMPUTEMCP_SYSTEM']}/state/jobs/{job_id}",
+        "COMPUTEMCP_JOB_ID": job_id,
+        "COMPUTEMCP_JOB_KIND": kind,
+        "COMPUTEMCP_CLIENT_ID": client if kind == "private" else "",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_NODES": "1",
+        "COMPUTEMCP_CPUS_PER_NODE": "12",
+        "COMPUTEMCP_GPUS_PER_NODE": "1",
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB": "75000",
+        "COMPUTEMCP_SBATCH_ARGS": "",
+        "COMPUTEMCP_SRUN_ARGS": "",
+    }
+    base.update(settings)
+    path = f"{base['COMPUTEMCP_STATE_DIR']}/srun-{base['COMPUTEMCP_SYSTEM']}.settings"
+    parsed = bundle_module._validate_managed_binding_fields(
+        settings=base, settings_path=path, managed_job_id=job_id
+    )
+    return base, parsed
+
+
+# -- manifest / capability --------------------------------------------------
+
+
+def test_manifest_environment_support_additive_and_legacy_defaults(monkeypatch):
+    manifest = load_bundle_manifest("computemcp-slurm")
+    assert manifest.environment_support is True
+    # Legacy protocol/renderer compatibility stays byte-compatible.
+    assert manifest.bundle_revision == 1
+    assert manifest.helper_protocol == 1
+    assert manifest.min_helper_protocol == 1
+    assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
+
+    raw = json.loads(
+        (
+            Path(bundle_module.__file__).resolve().parent
+            / "bundles"
+            / "computemcp-slurm"
+            / "bundle-manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    names, data = bundle_module._read_bundle_files("computemcp-slurm")
+    old_raw = dict(raw)
+    old_raw.pop("environment_support")
+    old_data = dict(data)
+    old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
+    old = bundle_module._parse_manifest("computemcp-slurm", names, old_data)
+    assert old.environment_support is False
+    bad = dict(raw)
+    bad["environment_support"] = "yes"
+    bad_data = dict(data)
+    bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+
+    caps = CapabilitySet(
+        target="site",
+        operations=frozenset({"INSPECT"}),
+        environment_support=manifest.environment_support,
+    )
+    assert caps.environment_support is True
+    assert caps.to_dict()["environment_support"] is True
+    old_caps = CapabilitySet(target="site")
+    assert old_caps.environment_support is False
+    assert old_caps.to_dict()["environment_support"] is False
+
+
+# -- QE02 / paths -----------------------------------------------------------
+
+
+def test_qe02_layout_paths_home_base_components_and_client_isolation(tmp_path):
+    path, config, target = _load(tmp_path)
+    layout_q1 = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka", kind="private"
+    )
+    layout_q2 = environment_deployment_layout(
+        target, "q2", "dev", principal="alpaka", kind="private"
+    )
+    plan_q1 = _plan(config, queue="q1")
+    assert layout_q1.generation == plan_q1.recipe_build_revision.split(":", 1)[1]
+    storage = str(tmp_path / "storage")
+    assert layout_q1.environment_dir == (
+        f"{storage}/site/queues/q1/environments/dev"
+    )
+    assert layout_q1.image_dir == (
+        f"{layout_q1.environment_dir}/images/{layout_q1.generation}"
+    )
+    assert layout_q1.sandbox_template == f"{layout_q1.image_dir}/sandbox"
+    assert layout_q1.clean_image_target == f"{layout_q1.image_dir}/base.sif"
+    assert layout_q1.manifest_path == f"{layout_q1.image_dir}/manifest.json"
+    assert layout_q1.writable_root == (
+        f"{layout_q1.environment_dir}/writable/{layout_q1.generation}"
+    )
+    assert layout_q1.private_sandbox == (
+        f"{layout_q1.writable_root}/agents/alpaka/sandbox"
+    )
+    assert layout_q1.shared_sandbox == (
+        f"{layout_q1.writable_root}/shared/sandbox"
+    )
+    assert layout_q1.home_base == (
+        f"{tmp_path / 'homes'}/site/queues/q1/environments/dev"
+    )
+    assert layout_q1.private_home == (
+        f"{layout_q1.home_base}/agents/alpaka"
+    )
+    assert layout_q1.shared_home == f"{layout_q1.home_base}/shared"
+
+    # Same recipe name on a second queue is a separate deployment identity,
+    # image directory and runtime container key.
+    assert layout_q2.environment_dir != layout_q1.environment_dir
+    assert layout_q2.image_dir != layout_q1.image_dir
+    assert layout_q2.generation != layout_q1.generation
+    assert environment_container_key(
+        f"site/queues/q1/environments/dev"
+    ) != environment_container_key(f"site/queues/q2/environments/dev")
+
+    # Different clients never share writable roots or private homes.
+    layout_b = environment_deployment_layout(
+        target, "q1", "dev", principal="other", kind="private"
+    )
+    assert layout_b.private_sandbox != layout_q1.private_sandbox
+    assert layout_b.private_home != layout_q1.private_home
+    assert layout_b.shared_sandbox == layout_q1.shared_sandbox
+    shared = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka", kind="shared"
+    )
+    assert shared.private_sandbox is None
+    assert shared.private_home is None
+    assert shared.shared_sandbox.endswith("/shared/sandbox")
+
+    # Explicit home_base replaces D/home exactly once (no legacy dotted
+    # environment suffix); absent home_base falls back to D/home.
+    no_home = dataclasses.replace(target, home_base=None)
+    fallback = environment_deployment_layout(
+        no_home, "q1", "dev", principal="alpaka", kind="private"
+    )
+    assert fallback.home_base == f"{layout_q1.environment_dir}/home"
+    assert resolved_home_base(no_home, "q1", "dev") == fallback.home_base
+    explicit = dataclasses.replace(target, home_base="/scratch/explicit")
+    explicit_layout = environment_deployment_layout(
+        explicit, "q1", "dev", principal="alpaka", kind="private"
+    )
+    assert explicit_layout.home_base == (
+        "/scratch/explicit/site/queues/q1/environments/dev"
+    )
+
+    for bad in ("", ".", "..", "a/b", "../x", "bad\nname", "/abs"):
+        with pytest.raises((BundleError, ValueError)):
+            validate_path_component(bad, "component")
+    assert validate_path_component("gpu-v100.dev_1", "queue") == "gpu-v100.dev_1"
+    with pytest.raises((BundleError, ValueError)):
+        environment_deployment_layout(
+            target, "../q", "dev", principal="alpaka"
+        )
+    with pytest.raises((BundleError, ValueError)):
+        environment_deployment_layout(
+            target, "q1", "dev", principal="a/b"
+        )
+
+
+# -- QE07 pin rotation / generation / frozen reattach payload ---------------
+
+
+def test_qe07_same_recipe_pin_rotation_stale_generation_and_transport_payload(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    dev_plan = _plan(config, queue="q1")
+    settings_old = environment_settings_for_plan(target, dev_plan)
+    assert settings_old["COMPUTEMCP_ENVIRONMENT"] == "dev"
+    layout_old = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    identity_old = environment_deployment_identity(
+        target, "q1", "dev", principal="alpaka"
+    )
+    digest_old = environment_deployment_digest(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert identity_old["host_key_sha256"] == PIN_A
+    assert environment_host_key_pin(target, "q1", "dev") == PIN_A
+
+    # Rotating the pin (through the C1F queue-local write-back API) changes the
+    # deployment identity/digest but not the recipe build generation or paths.
+    # Use a fresh config with accept-new and no existing local pin so the API
+    # can commit the first pin to the declaring queue-local table only.
+    path2, config2, target2 = _load(
+        tmp_path / "pin",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    old_text = path2.read_text(encoding="utf-8")
+    updated = pin_environment_host_key(
+        config2, "site", "q1", "dev", PIN_B
+    )
+    new_text = path2.read_text(encoding="utf-8")
+    assert "host_key_sha256" in new_text
+    assert old_text != new_text
+    # The pin was written into the queue-local environment table, never the
+    # target recipe or target table.
+    parsed_text = new_text
+    dev_recipe = parsed_text.split("[targets.site.environments.dev]", 1)[1].split(
+        "[", 1
+    )[0]
+    assert "host_key_sha256" not in dev_recipe
+    target_section = parsed_text.split("[targets.site]", 1)[1].split("[", 1)[0]
+    assert "host_key_sha256" not in target_section
+    q1_dev = parsed_text.split("[targets.site.queues.q1.environments.dev]", 1)[1]
+    q1_dev = q1_dev.split("\n[", 1)[0]
+    assert f'host_key_sha256 = "{PIN_B}"' in q1_dev
+    assert updated.config_version == 2
+    old_plan2 = _plan(config2, queue="q1")
+    new_plan2 = resolve_effective_plan(
+        updated.policy_snapshot,
+        PlanInput(
+            principal="alpaka",
+            target="site",
+            kind="private",
+            queue="q1",
+            environment="dev",
+        ),
+        mode="preview",
+    )
+    old_digest2 = environment_deployment_digest(
+        target2, "q1", "dev", principal="alpaka"
+    )
+    new_digest2 = environment_deployment_digest(
+        updated.targets["site"], "q1", "dev", principal="alpaka"
+    )
+    assert old_digest2 != new_digest2
+    assert old_plan2.recipe_build_revision == new_plan2.recipe_build_revision
+    assert old_plan2.deployment_digest != new_plan2.deployment_digest
+    assert (
+        environment_deployment_layout(
+            target2, "q1", "dev", principal="alpaka"
+        ).generation
+        == environment_deployment_layout(
+            updated.targets["site"], "q1", "dev", principal="alpaka"
+        ).generation
+    )
+
+    # Stale generation: changing the recipe changes the build revision and
+    # generation, so old settings point at the old immutable paths while new
+    # settings point at the new generation.  Old settings remain valid against
+    # their original deployment manifest and fail closed against the new one.
+    path3, config3, target3 = _load(
+        tmp_path / "stale", dev_image="docker://ubuntu:24.04-v2"
+    )
+    new_plan3 = _plan(config3, queue="q1")
+    settings_new = environment_settings_for_plan(target3, new_plan3)
+    layout_new = environment_deployment_layout(
+        target3, "q1", "dev", principal="alpaka"
+    )
+    assert new_plan3.recipe_build_revision != dev_plan.recipe_build_revision
+    assert layout_new.generation != layout_old.generation
+    assert settings_new["COMPUTEMCP_IMAGE_DIR"] != settings_old["COMPUTEMCP_IMAGE_DIR"]
+    assert settings_new["COMPUTEMCP_WRITABLE_SANDBOX_DIR"] != (
+        settings_old["COMPUTEMCP_WRITABLE_SANDBOX_DIR"]
+    )
+    old_settings_valid, _ = _validated_settings(settings_old)
+    # Tampering the old settings to the new generation without updating its
+    # writable path/identity is rejected (no fallback across generations).
+    tampered = dict(old_settings_valid)
+    tampered["COMPUTEMCP_IMAGE_DIR"] = settings_new["COMPUTEMCP_IMAGE_DIR"]
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=tampered,
+            settings_path=f"{tampered['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-1",
+        )
+    # Manifest provenance differs per generation and matches the frozen
+    # builder contract.
+    manifest_old = deployment_manifest_payload(
+        layout_old,
+        recipe_build_revision=dev_plan.recipe_build_revision,
+        root_mode="fakeroot",
+        container_user="developer",
+        runtime="apptainer",
+        image="docker://ubuntu:24.04",
+        gpus=["nvidia"],
+        build_location="login",
+        architecture="x86_64",
+    )
+    manifest_new = deployment_manifest_payload(
+        layout_new,
+        recipe_build_revision=new_plan3.recipe_build_revision,
+        root_mode="fakeroot",
+        container_user="developer",
+        runtime="apptainer",
+        image="docker://ubuntu:24.04-v2",
+        gpus=["nvidia"],
+        build_location="login",
+        architecture="x86_64",
+    )
+    assert manifest_old["generation"] != manifest_new["generation"]
+    assert manifest_old["recipe_build_revision"] != manifest_new["recipe_build_revision"]
+    assert manifest_new["image"] == "docker://ubuntu:24.04-v2"
+
+    # Direct and mux reconnect payloads carry the frozen original settings
+    # unchanged; the transport never re-resolves a running job's deployment.
+    import asyncio
+    from types import SimpleNamespace
+
+    from compute_mcp.bundle import LifecycleRequest, SlurmOpsTransport
+
+    raw_settings = dict(old_settings_valid)
+    state_dir = raw_settings["COMPUTEMCP_STATE_DIR"]
+    settings_path = f"{state_dir}/srun-site.settings"
+    plan_digest = "sha256:" + "a" * 64
+    original_payload = {
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": raw_settings["COMPUTEMCP_DEPLOYMENT_ID"],
+        "COMPUTEMCP_IMAGE_DIR": raw_settings["COMPUTEMCP_IMAGE_DIR"],
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": raw_settings[
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR"
+        ],
+    }
+
+    class _DirectSession:
+        negotiated_protocol = 3
+        capabilities = frozenset({"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL", "ATTACH", "DETACH"})
+
+        def __init__(self):
+            self.requests = []
+
+        async def request(self, op, payload, *, request_id, timeout=None):
+            self.requests.append((op, dict(payload), request_id))
+            return {
+                "status": "ok",
+                "code": "attached",
+                "records": [{"managed_job_id": "job-1", "scheduler_id": "9001"}],
+                "observed_at": "2026-01-01T00:00:00Z",
+                "parser_version": "stub",
+                "remote_cost": 1,
+            }
+
+    class _Mux:
+        is_alive = lambda self: True
+
+        def __init__(self):
+            self.negotiated_version = 3
+            self.negotiated_capabilities = frozenset(
+                {"INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL", "ATTACH", "DETACH"}
+            )
+            self.calls = []
+
+        async def typed_request(self, op, request_id, payload, **kwargs):
+            self.calls.append((op, request_id, payload))
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "code": "attached",
+                    "records": [{"managed_job_id": "job-1", "scheduler_id": "9001"}],
+                    "observed_at": "2026-01-01T00:00:00Z",
+                    "parser_version": "stub",
+                    "remote_cost": 1,
+                }
+            ).encode("utf-8")
+
+    async def _attach_both():
+        session = _DirectSession()
+        direct = SlurmOpsTransport("site", session=session)
+        direct_result = await direct.attach_job(
+            target,
+            request_id="req-direct",
+            managed_job_id="job-1",
+            scheduler_id="9001",
+            plan_digest=plan_digest,
+            settings=raw_settings,
+            settings_path=settings_path,
+            correlation_token="tok-1",
+        )
+        mux = _Mux()
+        mux_client = SlurmOpsTransport("site", mux=mux)
+        mux_result = await mux_client.attach_job(
+            target,
+            request_id="req-mux",
+            managed_job_id="job-1",
+            scheduler_id="9001",
+            plan_digest=plan_digest,
+            settings=raw_settings,
+            settings_path=settings_path,
+            correlation_token="tok-1",
+        )
+        return session, direct_result, mux, mux_result
+
+    session, direct_result, mux, mux_result = asyncio.run(_attach_both())
+    assert direct_result.status == "ok"
+    assert mux_result.status == "ok"
+    assert session.requests[0][0] == "ATTACH"
+    assert json.loads(mux.calls[0][2].decode("utf-8"))["op"] == "ATTACH"
+    for payload in (
+        session.requests[0][1],
+        json.loads(mux.calls[0][2].decode("utf-8")),
+    ):
+        assert payload["settings"]["COMPUTEMCP_DEPLOYMENT_ID"] == (
+            original_payload["COMPUTEMCP_DEPLOYMENT_ID"]
+        )
+        assert payload["settings"]["COMPUTEMCP_IMAGE_DIR"] == (
+            original_payload["COMPUTEMCP_IMAGE_DIR"]
+        )
+        assert payload["settings"]["COMPUTEMCP_WRITABLE_SANDBOX_DIR"] == (
+            original_payload["COMPUTEMCP_WRITABLE_SANDBOX_DIR"]
+        )
+        assert payload["settings"] == raw_settings
+        assert payload["settings_path"] == settings_path
+
+
+# -- QE08 settings builder / preview sanitizer ------------------------------
+
+
+def test_qe08_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(target, plan)
+    # The full hook line includes touch; builder preserves the configured line.
+    assert "login-hook" in settings["COMPUTEMCP_PROVISION_ENV"]
+    assert "compute-hook" in settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"]
+    assert settings["COMPUTEMCP_PROVISION_ENV"] != settings[
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV"
+    ]
+    # Pure builder: no layout dirs, hooks, pin or build side effects.
+    assert not (tmp_path / "storage").exists()
+    assert not (tmp_path / "homes").exists()
+    assert not (tmp_path / "login-hook").exists()
+    assert not (tmp_path / "compute-hook").exists()
+    # Distinct queue environments have distinct paths/hooks.
+    plan_q2 = _plan(config, queue="q2")
+    settings_q2 = environment_settings_for_plan(target, plan_q2)
+    assert settings_q2["COMPUTEMCP_ENVIRONMENT_DIR"] != settings[
+        "COMPUTEMCP_ENVIRONMENT_DIR"
+    ]
+    assert "q2-login" in settings_q2["COMPUTEMCP_PROVISION_ENV"]
+    assert settings_q2["COMPUTEMCP_BUILD_LOCATION"] == "compute"
+    assert settings_q2["COMPUTEMCP_PROVISION_ENV"] != settings[
+        "COMPUTEMCP_PROVISION_ENV"
+    ]
+
+    sanitized = sanitize_environment_settings(settings)
+    for key in (
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+    ):
+        assert sanitized[key] == "", key
+    assert sanitized["COMPUTEMCP_ENVIRONMENT"] == "dev"
+    assert sanitized["COMPUTEMCP_DEPLOYMENT_ID"] == settings[
+        "COMPUTEMCP_DEPLOYMENT_ID"
+    ]
+    assert sanitized["COMPUTEMCP_SSH_USER"] == "developer"
+    assert sanitized["COMPUTEMCP_ROOT_MODE"] == "fakeroot"
+
+    # Bundle transport validation accepts the v2 settings and rejects unknown
+    # keys, partial identities, cross-client writable roots and bad modes.
+    base, _ = _validated_settings(settings)
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings={**base, "COMPUTEMCP_UNKNOWN": "x"},
+            settings_path=f"{base['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-1",
+        )
+    partial = dict(base)
+    partial.pop("COMPUTEMCP_QUEUE")
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=partial,
+            settings_path=f"{base['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-1",
+        )
+    cross = dict(base)
+    cross["COMPUTEMCP_WRITABLE_SANDBOX_DIR"] = base[
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR"
+    ].replace("/agents/alpaka/", "/agents/other/")
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=cross,
+            settings_path=f"{cross['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-1",
+        )
+
+
+# -- QE16 account precedence / reload mismatch ------------------------------
+
+
+def test_qe16_two_container_accounts_route_unchanged_and_mismatch_rejected(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    assert target.user == "site-login"
+    dev_plan = _plan(config, queue="q1", environment="dev")
+    clean_plan = _plan(config, queue="q1", environment="bench")
+    dev_settings = environment_settings_for_plan(target, dev_plan)
+    clean_settings = environment_settings_for_plan(target, clean_plan)
+    assert dev_settings["COMPUTEMCP_SSH_USER"] == "developer"
+    assert clean_settings["COMPUTEMCP_SSH_USER"] == "runner"
+    assert dev_settings["COMPUTEMCP_ROOT_MODE"] == "fakeroot"
+    assert clean_settings["COMPUTEMCP_ROOT_MODE"] == "clean"
+    # The route login account never changes and is not carried in the container
+    # deployment settings.
+    assert target.user == "site-login"
+    assert "site-login" not in "\\n".join(dev_settings.values())
+    assert container_login_user(target) == "ubuntu"
+    # Different accounts get separate deployment directories even on one route.
+    assert dev_settings["COMPUTEMCP_ENVIRONMENT_DIR"] != clean_settings[
+        "COMPUTEMCP_ENVIRONMENT_DIR"
+    ]
+    assert dev_settings["COMPUTEMCP_HOME_BASE"] != clean_settings[
+        "COMPUTEMCP_HOME_BASE"
+    ]
+    _validated_settings(dev_settings)
+    _validated_settings(clean_settings, job_id="job-2")
+
+    # A plan whose root_mode/user/clean artifact disagrees with the configured
+    # environment is rejected instead of being downgraded/switched.
+    base_plan = dev_plan
+    bad_user = dataclasses.replace(base_plan, container_user="runner")
+    with pytest.raises((BundleError, ValueError)):
+        environment_settings_for_plan(target, bad_user)
+    bad_root = dataclasses.replace(clean_plan, root_mode="fakeroot")
+    with pytest.raises((BundleError, ValueError)):
+        environment_settings_for_plan(target, bad_root)
+    bad_digest = dataclasses.replace(
+        clean_plan, image_digest="sha256:" + "0" * 64
+    )
+    with pytest.raises((BundleError, ValueError)):
+        environment_settings_for_plan(target, bad_digest)
+    # Invalid/root accounts are rejected by config and layout/settings paths.
+    with pytest.raises(ConfigError):
+        container_login_user(target, type("E", (), {"container_user": "root"})())
+    with pytest.raises(ConfigError):
+        container_login_user(target, type("E", (), {"container_user": "Bad User"})())
+    # A fakeroot deployment settings with clean artifacts is rejected; a clean
+    # deployment settings without digest is rejected.
+    forged = dict(_validated_settings(dev_settings)[0])
+    forged["COMPUTEMCP_CLEAN_IMAGE"] = "/scratch/clean.sif"
+    forged["COMPUTEMCP_IMAGE_DIGEST"] = "sha256:" + "f" * 64
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=forged,
+            settings_path=f"{forged['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-1",
+        )
+    forged_clean = dict(_validated_settings(clean_settings, job_id="job-2")[0])
+    forged_clean["COMPUTEMCP_IMAGE_DIGEST"] = ""
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=forged_clean,
+            settings_path=f"{forged_clean['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="job-2",
+        )

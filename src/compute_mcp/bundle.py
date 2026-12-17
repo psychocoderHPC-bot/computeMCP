@@ -30,6 +30,7 @@ import re
 import shlex
 import stat as stat_module
 import subprocess
+import types
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -120,6 +121,965 @@ class BundleError(Exception):
     """A bundle could not be loaded or deployed."""
 
 
+class DeploymentLayoutError(BundleError, ValueError):
+    """A queue-local environment deployment layout or setting is invalid."""
+
+
+# ---------------------------------------------------------------------------
+# Queue-local environment deployment layout (config v2)
+# ---------------------------------------------------------------------------
+
+#: Additive manifest flag advertising queue-local environment support.
+ENVIRONMENT_SUPPORT_KEY = "environment_support"
+#: Additive helper/settings keys carrying the frozen deployment identity.
+ENVIRONMENT_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_QUEUE",
+        "COMPUTEMCP_ENVIRONMENT",
+        "COMPUTEMCP_DEPLOYMENT_ID",
+        "COMPUTEMCP_RECIPE_BUILD_REVISION",
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_IMAGE_DIGEST",
+        "COMPUTEMCP_ARCHITECTURE",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+    }
+)
+#: Legacy helper settings allowlist, kept byte-compatible with the helper.
+_LEGACY_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_SYSTEM",
+        "COMPUTEMCP_STORAGE_ROOT",
+        "COMPUTEMCP_STATE_DIR",
+        "COMPUTEMCP_JOB_ID",
+        "COMPUTEMCP_CONTAINER_NAME",
+        "COMPUTEMCP_BUNDLE_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOST_HOME",
+        "COMPUTEMCP_CONTAINER_RUNTIME",
+        "COMPUTEMCP_ROOT_MODE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_JOB_KIND",
+        "COMPUTEMCP_CLIENT_ID",
+        "COMPUTEMCP_CLEAN_HOME",
+        "COMPUTEMCP_IMAGE",
+        "COMPUTEMCP_GPU_VENDORS",
+        "COMPUTEMCP_BUILD_LOCATION",
+        "COMPUTEMCP_CPUS_PER_NODE",
+        "COMPUTEMCP_GPUS_PER_NODE",
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB",
+        "COMPUTEMCP_CONTAINER_PORT",
+        "COMPUTEMCP_SSH_WAIT_SECONDS",
+        "COMPUTEMCP_SSH_USER",
+        "COMPUTEMCP_SSH_PUBLIC_KEY",
+        "COMPUTEMCP_CPU_BIND",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CORRELATION_TOKEN",
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_NODES",
+        "COMPUTEMCP_EXCLUSIVE",
+        "COMPUTEMCP_MODE",
+        "COMPUTEMCP_CONTAINER_CPUS",
+        "COMPUTEMCP_CONTAINER_MEMORY_MIB",
+        "COMPUTEMCP_SANDBOX",
+        "COMPUTEMCP_WAIT_SECONDS",
+    }
+)
+MANAGED_SETTINGS_ALLOWED_KEYS = _LEGACY_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS
+_V2_IDENTITY_KEYS = (
+    "COMPUTEMCP_QUEUE",
+    "COMPUTEMCP_ENVIRONMENT",
+    "COMPUTEMCP_DEPLOYMENT_ID",
+    "COMPUTEMCP_RECIPE_BUILD_REVISION",
+    "COMPUTEMCP_ENVIRONMENT_DIR",
+    "COMPUTEMCP_IMAGE_DIR",
+)
+_V2_OPTIONAL_KEYS = (
+    "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+    "COMPUTEMCP_IMAGE_DIGEST",
+    "COMPUTEMCP_ARCHITECTURE",
+    "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+)
+_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_ROOT_MODES = ("fakeroot", "clean")
+
+
+@dataclass(frozen=True)
+class DeploymentLayout:
+    """Validated cluster-side paths for one queue-local environment deployment."""
+
+    target: str
+    queue: str
+    environment: str
+    storage_root: str
+    environment_dir: str
+    generation: str
+    image_dir: str
+    sandbox_template: str
+    clean_image_target: str
+    manifest_path: str
+    writable_root: str
+    private_sandbox: str | None
+    shared_sandbox: str
+    home_base: str
+    private_home: str | None
+    shared_home: str
+
+
+def validate_path_component(value: str, what: str) -> str:
+    """Validate one literal path component (target/queue/environment/client/gen)."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or not _COMPONENT_RE.match(value)
+    ):
+        raise DeploymentLayoutError(f"invalid {what} path component {value!r}")
+    return value
+
+
+def _validate_safe_absolute_path(value: object, what: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not _MANAGED_PATH_RE.match(value)
+    ):
+        raise DeploymentLayoutError(f"{what} must be an absolute safe path")
+    if value == "/":
+        return value
+    if value.endswith("/") or "//" in value:
+        raise DeploymentLayoutError(f"{what} must be an absolute safe path")
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        raise DeploymentLayoutError(f"{what} must not contain traversal components")
+    return value
+
+
+def _join_safe(base: str, *parts: str) -> str:
+    base = _validate_safe_absolute_path(base, "base path")
+    return "/".join([base.rstrip("/")] + list(parts))
+
+
+def _recipe_field(recipe: object, name: str, fallback: object) -> object:
+    """Read a recipe field from a QueueEnvironment, Mapping or None."""
+    aliases = {
+        "build_location": ("build_location", "build-location"),
+        "clean_image": ("clean_image", "clean-image"),
+        "image_digest": ("image_digest", "image-digest"),
+        "container_user": ("container_user", "container-user"),
+        "root_mode": ("root_mode", "root-mode"),
+    }.get(name, (name,))
+    if recipe is None:
+        return fallback
+    if isinstance(recipe, Mapping):
+        for key in aliases:
+            if key in recipe:
+                value = recipe[key]
+                return fallback if value is None and name not in (
+                    "image", "clean_image", "image_digest", "architecture"
+                ) else value
+        return fallback
+    if any(hasattr(recipe, key) for key in aliases):
+        for key in aliases:
+            if hasattr(recipe, key):
+                value = getattr(recipe, key)
+                return value
+    return fallback
+
+
+def _profile_for(target: TargetConfig, queue: str):
+    policy = getattr(target, "slurm_policy", None)
+    queues = getattr(policy, "queues", None) if policy is not None else None
+    if not isinstance(queues, Mapping):
+        return None, None
+    profile = queues.get(queue)
+    if profile is None or not hasattr(profile, "environments"):
+        return None, profile
+    return profile, profile
+
+
+def _effective_recipe_values(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+) -> dict[str, object]:
+    container = target.container
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if recipe is None and profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    source = recipe if recipe is not None else profile_env
+    defaults: dict[str, object] = {
+        "image": container.image if container is not None else None,
+        "gpus": tuple(container.gpus) if container is not None else (),
+        "sandbox": bool(container.sandbox) if container is not None else False,
+        "build_location": (
+            container.build_location if container is not None else "login"
+        ),
+        "architecture": None,
+        "clean_image": None,
+        "image_digest": None,
+        "container_user": None,
+        "root_mode": None,
+        "host_key_sha256": None,
+    }
+    values: dict[str, object] = {}
+    for key, default in defaults.items():
+        value = _recipe_field(source, key, default)
+        values[key] = value
+    gpus = values["gpus"]
+    if gpus is None:
+        gpus = ()
+    if isinstance(gpus, str):
+        gpus = tuple(g for g in gpus.split(",") if g)
+    else:
+        gpus = tuple(gpus)
+    values["gpus"] = gpus
+    values["sandbox"] = bool(values["sandbox"])
+    build_location = values["build_location"]
+    if not isinstance(build_location, str):
+        raise DeploymentLayoutError("environment build_location must be a string")
+    build_location = build_location.strip().lower()
+    if build_location == "compute-node":
+        build_location = "compute"
+    if build_location not in ("login", "compute"):
+        raise DeploymentLayoutError(
+            f"invalid environment build_location {build_location!r}"
+        )
+    values["build_location"] = build_location
+    root_mode = values["root_mode"]
+    if root_mode is None:
+        root_mode = target.root_mode
+    if root_mode not in _ROOT_MODES:
+        raise DeploymentLayoutError(f"invalid root_mode {root_mode!r}")
+    values["root_mode"] = root_mode
+    user_candidate = values["container_user"]
+    if user_candidate is None:
+        user_candidate = target.container_user
+    if user_candidate is None:
+        user_candidate = os.environ.get("COMPUTEMCP_SSH_USER") or "ubuntu"
+    if (
+        not isinstance(user_candidate, str)
+        or not _CONTAINER_USER_RE.match(user_candidate)
+        or user_candidate == "root"
+    ):
+        raise DeploymentLayoutError(
+            "effective container_user must match '^[a-z_][a-z0-9_-]*$' "
+            "and must not be 'root'"
+        )
+    values["container_user"] = user_candidate
+    if values["clean_image"] is not None:
+        values["clean_image"] = _validate_safe_absolute_path(
+            values["clean_image"], "clean-image"
+        )
+    if values["image_digest"] is not None:
+        if not isinstance(values["image_digest"], str) or not _IMAGE_DIGEST_RE.match(
+            values["image_digest"]
+        ):
+            raise DeploymentLayoutError("image-digest is not a valid sha256 digest")
+    if values["architecture"] is not None:
+        if not isinstance(values["architecture"], str) or not _ARCHITECTURE_RE.match(
+            values["architecture"]
+        ):
+            raise DeploymentLayoutError("invalid environment architecture")
+    if root_mode == "clean":
+        if values["clean_image"] is None or values["image_digest"] is None:
+            raise DeploymentLayoutError(
+                "clean root_mode requires clean-image and image-digest"
+            )
+    elif values["clean_image"] is not None or values["image_digest"] is not None:
+        raise DeploymentLayoutError(
+            "clean-image/image-digest require root_mode 'clean'"
+        )
+    if values["host_key_sha256"] is None and profile is not None and profile_env is not None:
+        values["host_key_sha256"] = getattr(profile_env, "host_key_sha256", None)
+    host_pin = values["host_key_sha256"]
+    if host_pin is not None and (
+        not isinstance(host_pin, str)
+        or not host_pin.startswith("SHA256:")
+        or len(host_pin) < 12
+    ):
+        raise DeploymentLayoutError("host_key_sha256 is not a valid fingerprint")
+    return values
+
+
+def _recipe_revision(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+    values: Mapping[str, object],
+) -> str:
+    profile, _ = _profile_for(target, queue)
+    if recipe is None and profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+        if profile_env is not None:
+            try:
+                from .slurm_policy import recipe_build_revision_for
+
+                return recipe_build_revision_for(
+                    target,
+                    profile,
+                    environment,
+                    root_mode=str(values["root_mode"]),
+                    container_user=str(values["container_user"]),
+                )
+            except Exception:  # noqa: BLE001 - fall back to local digest
+                pass
+    runtime = target.container.runtime if target.container is not None else None
+    payload = {
+        "target": target.name,
+        "queue": queue,
+        "environment": environment,
+        "image": values["image"],
+        "gpus": list(values["gpus"]),
+        "sandbox": values["sandbox"],
+        "build_location": values["build_location"],
+        "architecture": values["architecture"],
+        "clean_image": values["clean_image"],
+        "image_digest": values["image_digest"],
+        "root_mode": values["root_mode"],
+        "container_user": values["container_user"],
+        "runtime": runtime,
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _generation_from_revision(recipe_build_revision: str) -> str:
+    if not isinstance(recipe_build_revision, str) or not _RECIPE_REVISION_RE.match(
+        recipe_build_revision
+    ):
+        raise DeploymentLayoutError(
+            "recipe_build_revision must look like 'sha256:<hex>'"
+        )
+    return recipe_build_revision.split(":", 1)[1]
+
+
+def generation_from_recipe_revision(recipe_build_revision: str | None) -> str:
+    """Return the safe image/writable generation component for a build revision."""
+    if recipe_build_revision is None:
+        raise DeploymentLayoutError("recipe build revision is required")
+    return _generation_from_revision(recipe_build_revision)
+
+
+def resolved_home_base(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    layout: DeploymentLayout | None = None,
+) -> str:
+    """Resolve the environment home base once (no legacy dotted suffix)."""
+    if layout is not None:
+        return _validate_safe_absolute_path(layout.home_base, "home base")
+    validate_path_component(target.name, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if target.home_base is not None:
+        base = _validate_safe_absolute_path(target.home_base, "home_base")
+        return _join_safe(
+            base, target.name, "queues", queue, "environments", environment
+        )
+    storage_root = (
+        target.container.storage_root if target.container is not None else None
+    )
+    if storage_root is None:
+        raise DeploymentLayoutError(
+            "environment home_base requires a container storage-root or "
+            "target home_base"
+        )
+    root = _validate_safe_absolute_path(storage_root, "container storage-root")
+    return _join_safe(
+        root,
+        target.name,
+        "queues",
+        queue,
+        "environments",
+        environment,
+        "home",
+    )
+
+
+def environment_deployment_layout(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    *,
+    recipe: Mapping[str, object] | object | None = None,
+    principal: str | None = None,
+    kind: str = "private",
+    generation: str | None = None,
+) -> DeploymentLayout:
+    """Compute the validated deployment layout for one queue environment."""
+    validate_path_component(target.name, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if kind not in ("private", "shared"):
+        raise DeploymentLayoutError(f"invalid job kind {kind!r}")
+    if principal is not None:
+        validate_path_component(principal, "client")
+    if kind == "shared" and principal is not None:
+        # A shared job ignores a client identity, but it is still validated.
+        principal = principal
+    storage_root = (
+        target.container.storage_root if target.container is not None else None
+    )
+    if storage_root is None:
+        raise DeploymentLayoutError(
+            "queue-local environment deployment requires container.storage-root"
+        )
+    storage_root = _validate_safe_absolute_path(
+        storage_root, "container storage-root"
+    )
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    revision = _recipe_revision(target, queue, environment, recipe, values)
+    if generation is None:
+        generation = _generation_from_revision(revision)
+    else:
+        if isinstance(generation, str) and generation.startswith("sha256:"):
+            generation = _generation_from_revision(generation)
+        generation = validate_path_component(generation, "generation")
+    environment_dir = _join_safe(
+        storage_root,
+        target.name,
+        "queues",
+        queue,
+        "environments",
+        environment,
+    )
+    image_dir = _join_safe(environment_dir, "images", generation)
+    sandbox_template = _join_safe(image_dir, "sandbox")
+    clean_image_target = _join_safe(image_dir, "base.sif")
+    manifest_path = _join_safe(image_dir, "manifest.json")
+    writable_root = _join_safe(environment_dir, "writable", generation)
+    shared_sandbox = _join_safe(writable_root, "shared", "sandbox")
+    private_sandbox = (
+        _join_safe(writable_root, "agents", principal, "sandbox")
+        if kind == "private" and principal is not None
+        else None
+    )
+    home_base = resolved_home_base(target, queue, environment)
+    shared_home = _join_safe(home_base, "shared")
+    private_home = (
+        _join_safe(home_base, "agents", principal)
+        if kind == "private" and principal is not None
+        else None
+    )
+    return DeploymentLayout(
+        target=target.name,
+        queue=queue,
+        environment=environment,
+        storage_root=storage_root,
+        environment_dir=environment_dir,
+        generation=generation,
+        image_dir=image_dir,
+        sandbox_template=sandbox_template,
+        clean_image_target=clean_image_target,
+        manifest_path=manifest_path,
+        writable_root=writable_root,
+        private_sandbox=private_sandbox,
+        shared_sandbox=shared_sandbox,
+        home_base=home_base,
+        private_home=private_home,
+        shared_home=shared_home,
+    )
+
+
+def environment_container_key(deployment_id: str) -> str:
+    """Deterministic 12-hex runtime container discriminator for a deployment."""
+    if not isinstance(deployment_id, str) or not deployment_id:
+        raise DeploymentLayoutError("deployment_id must be a non-empty string")
+    return hashlib.sha256(deployment_id.encode("utf-8")).hexdigest()[:12]
+
+
+def deployment_id_text(target: str, queue: str, environment: str) -> str:
+    validate_path_component(target, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    return f"{target}/queues/{queue}/environments/{environment}"
+
+
+def environment_deployment_identity(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    *,
+    recipe: Mapping[str, object] | object | None = None,
+    principal: str | None = None,
+    kind: str = "private",
+    generation: str | None = None,
+) -> Mapping[str, object]:
+    """Frozen deployment identity including paths, generation and local pin."""
+    layout = environment_deployment_layout(
+        target,
+        queue,
+        environment,
+        recipe=recipe,
+        principal=principal,
+        kind=kind,
+        generation=generation,
+    )
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    profile, _ = _profile_for(target, queue)
+    revision = _recipe_revision(target, queue, environment, recipe, values)
+    deployment_id = deployment_id_text(target.name, queue, environment)
+    runtime = target.container.runtime if target.container is not None else None
+    partition = getattr(profile, "partition", None) if profile is not None else None
+    writable_sandbox = (
+        layout.private_sandbox
+        if kind == "private" and layout.private_sandbox is not None
+        else layout.shared_sandbox
+    )
+    identity = {
+        "target": target.name,
+        "queue": queue,
+        "environment": environment,
+        "partition": partition,
+        "deployment_id": deployment_id,
+        "generation": layout.generation,
+        "architecture": values["architecture"],
+        "image": values["image"],
+        "gpus": list(values["gpus"]),
+        "sandbox": values["sandbox"],
+        "build_location": values["build_location"],
+        "container_user": values["container_user"],
+        "root_mode": values["root_mode"],
+        "clean_image": values["clean_image"],
+        "image_digest": values["image_digest"],
+        "host_key_sha256": values["host_key_sha256"],
+        "runtime": runtime,
+        "storage_root": layout.storage_root,
+        "recipe_build_revision": revision,
+        "environment_dir": layout.environment_dir,
+        "image_dir": layout.image_dir,
+        "sandbox_template": layout.sandbox_template,
+        "clean_image_target": layout.clean_image_target,
+        "manifest_path": layout.manifest_path,
+        "writable_root": layout.writable_root,
+        "writable_sandbox": writable_sandbox,
+        "home_base": layout.home_base,
+        "private_home": layout.private_home,
+        "shared_home": layout.shared_home,
+        "container_key": environment_container_key(deployment_id),
+    }
+    return types.MappingProxyType(identity)
+
+
+def environment_deployment_digest(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    **kwargs: Any,
+) -> str:
+    identity = environment_deployment_identity(
+        target, queue, environment, **kwargs
+    )
+    canonical = json.dumps(
+        dict(identity),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def deployment_manifest_payload(
+    layout: DeploymentLayout,
+    *,
+    recipe_build_revision: str,
+    root_mode: str,
+    container_user: str,
+    runtime: str | None = None,
+    image: str | None = None,
+    gpus: Any = (),
+    build_location: str | None = None,
+    architecture: str | None = None,
+    clean_image: str | None = None,
+    image_digest: str | None = None,
+) -> dict[str, object]:
+    """Deterministic provenance payload written to ``<image-dir>/manifest.json``."""
+    validate_path_component(layout.target, "target")
+    if not _RECIPE_REVISION_RE.match(recipe_build_revision):
+        raise DeploymentLayoutError("invalid recipe_build_revision")
+    if root_mode not in _ROOT_MODES:
+        raise DeploymentLayoutError("invalid root_mode")
+    if (
+        not isinstance(container_user, str)
+        or not _CONTAINER_USER_RE.match(container_user)
+        or container_user == "root"
+    ):
+        raise DeploymentLayoutError("invalid container_user")
+    if isinstance(gpus, str):
+        gpus_list = [g for g in gpus.split(",") if g]
+    else:
+        gpus_list = list(gpus or ())
+    deployment_id = deployment_id_text(
+        layout.target, layout.queue, layout.environment
+    )
+    return {
+        "format_version": 1,
+        "target": layout.target,
+        "queue": layout.queue,
+        "environment": layout.environment,
+        "deployment_id": deployment_id,
+        "generation": layout.generation,
+        "recipe_build_revision": recipe_build_revision,
+        "root_mode": root_mode,
+        "container_user": container_user,
+        "runtime": runtime or "",
+        "image": (image or "") if root_mode == "fakeroot" else "",
+        "gpus": gpus_list,
+        "build_location": (
+            (build_location or "login") if root_mode == "fakeroot" else "login"
+        ),
+        "architecture": architecture or "",
+        "clean_image": (clean_image or "") if root_mode == "clean" else "",
+        "image_digest": (image_digest or "") if root_mode == "clean" else "",
+    }
+
+
+def environment_host_key_pin(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+) -> str | None:
+    """Return only the declaring queue-local environment host pin (never recipes)."""
+    profile, _ = _profile_for(target, queue)
+    if profile is None:
+        return None
+    env_obj = getattr(profile, "environments", {}).get(environment)
+    if env_obj is None:
+        return None
+    pin = getattr(env_obj, "host_key_sha256", None)
+    if pin is None:
+        return None
+    if not isinstance(pin, str) or not pin.startswith("SHA256:") or len(pin) < 12:
+        raise DeploymentLayoutError("invalid queue-local host key pin")
+    return pin
+
+
+def pin_environment_host_key(
+    config,
+    target_name: str,
+    queue: str,
+    environment: str,
+    fingerprint: str,
+):
+    """Commit a first host pin to the queue-local environment table only."""
+    from .config import pin_queue_environment_host_key
+
+    return pin_queue_environment_host_key(
+        config, target_name, queue, environment, fingerprint
+    )
+
+
+def sanitize_environment_settings(
+    settings: Mapping[str, str], *, keep_hooks: bool = False
+) -> dict[str, str]:
+    """Remove protected v2 paths and operator hooks from preview settings."""
+    result = {str(key): str(value) for key, value in settings.items()}
+    protected = (
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+    )
+    for key in protected:
+        if key in result:
+            result[key] = ""
+    if not keep_hooks:
+        for key in ("COMPUTEMCP_PROVISION_ENV", "COMPUTEMCP_COMPUTE_PROVISION_ENV"):
+            if key in result:
+                result[key] = ""
+    return result
+
+
+def environment_settings_for_plan(
+    target: TargetConfig,
+    plan: object,
+    *,
+    principal: str | None = None,
+    kind: str | None = None,
+    generation: str | None = None,
+) -> dict[str, str]:
+    """Build the v2 environment portion of provision env / managed settings.
+
+    Pure: performs no filesystem, hook, build or pin operation.  Returns an
+    empty dict for legacy plans without a queue-local environment.  Raises
+    :class:`DeploymentLayoutError` when the resolved plan conflicts with the
+    configured environment (never downgrades clean mode or switches account).
+    """
+    environment = getattr(plan, "environment", None)
+    queue = getattr(plan, "queue", None)
+    if not environment or not queue:
+        return {}
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if principal is None:
+        principal = getattr(plan, "principal", None)
+    if kind is None:
+        kind = getattr(plan, "kind", None)
+    if kind not in ("private", "shared"):
+        kind = "shared" if getattr(plan, "shared", False) else "private"
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    recipe = profile_env
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    deployment_id = deployment_id_text(target.name, queue, environment)
+    plan_deployment = getattr(plan, "deployment_id", None)
+    if plan_deployment is not None and plan_deployment != deployment_id:
+        raise DeploymentLayoutError(
+            "resolved plan deployment_id does not match the environment"
+        )
+    plan_root = getattr(plan, "root_mode", None)
+    if plan_root is not None and plan_root != values["root_mode"]:
+        raise DeploymentLayoutError(
+            "resolved root_mode conflicts with the configured environment"
+        )
+    eff_root = plan_root or values["root_mode"]
+    plan_user = getattr(plan, "container_user", None)
+    if plan_user is not None and plan_user != values["container_user"]:
+        raise DeploymentLayoutError(
+            "resolved container_user conflicts with the configured environment"
+        )
+    eff_user = plan_user or values["container_user"]
+    plan_clean = getattr(plan, "clean_image", None)
+    plan_digest = getattr(plan, "image_digest", None)
+    if plan_clean is not None and plan_clean != values["clean_image"]:
+        raise DeploymentLayoutError(
+            "resolved clean_image conflicts with the configured environment"
+        )
+    if plan_digest is not None and plan_digest != values["image_digest"]:
+        raise DeploymentLayoutError(
+            "resolved image_digest conflicts with the configured environment"
+        )
+    if eff_root == "clean":
+        clean_image = plan_clean or values["clean_image"]
+        image_digest = plan_digest or values["image_digest"]
+        if not clean_image or not image_digest:
+            raise DeploymentLayoutError(
+                "clean root_mode requires clean-image and image-digest"
+            )
+        _validate_safe_absolute_path(clean_image, "clean-image")
+        if not _IMAGE_DIGEST_RE.match(image_digest):
+            raise DeploymentLayoutError("invalid image-digest")
+    else:
+        if plan_clean or plan_digest or values["clean_image"] or values["image_digest"]:
+            raise DeploymentLayoutError(
+                "clean-image/image-digest require root_mode 'clean'"
+            )
+        clean_image = ""
+        image_digest = ""
+    revision = getattr(plan, "recipe_build_revision", None)
+    expected_revision = _recipe_revision(
+        target, queue, environment, recipe, values
+    )
+    if revision is None:
+        revision = expected_revision
+    elif revision != expected_revision:
+        raise DeploymentLayoutError(
+            "resolved recipe_build_revision does not match the environment"
+        )
+    if generation is None:
+        generation = _generation_from_revision(revision)
+    layout = environment_deployment_layout(
+        target,
+        queue,
+        environment,
+        recipe=recipe,
+        principal=principal,
+        kind=kind,
+        generation=generation,
+    )
+    plan_home = getattr(plan, "home_base", None)
+    if plan_home is not None and plan_home != layout.home_base:
+        raise DeploymentLayoutError(
+            "resolved home_base conflicts with the environment layout"
+        )
+    writable_sandbox = (
+        layout.private_sandbox if kind == "private" else layout.shared_sandbox
+    )
+    if not writable_sandbox:
+        raise DeploymentLayoutError(
+            "private environment settings require a client identity"
+        )
+    runtime = target.container.runtime if target.container is not None else ""
+    image = str(values["image"]) if eff_root == "fakeroot" and values["image"] else ""
+    build_location = (
+        str(values["build_location"]) if eff_root == "fakeroot" else "login"
+    )
+    if profile is not None and hasattr(profile, "provision_env"):
+        login_hooks = tuple(getattr(profile.provision_env, "login", ()) or ())
+        compute_hooks = tuple(getattr(profile.provision_env, "compute", ()) or ())
+    else:
+        bundle_cfg = getattr(target, "bundle", None)
+        hooks = tuple(getattr(bundle_cfg, "provision_env", ()) or ()) if bundle_cfg else ()
+        login_hooks = hooks
+        compute_hooks = ()
+    settings = {
+        "COMPUTEMCP_SYSTEM": target.name,
+        "COMPUTEMCP_STORAGE_ROOT": layout.storage_root,
+        "COMPUTEMCP_CONTAINER_RUNTIME": runtime or "",
+        "COMPUTEMCP_IMAGE": image,
+        "COMPUTEMCP_GPU_VENDORS": ",".join(str(v) for v in values["gpus"]),
+        "COMPUTEMCP_BUILD_LOCATION": build_location,
+        "COMPUTEMCP_QUEUE": queue,
+        "COMPUTEMCP_ENVIRONMENT": environment,
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": str(revision),
+        "COMPUTEMCP_ENVIRONMENT_DIR": layout.environment_dir,
+        "COMPUTEMCP_IMAGE_DIR": layout.image_dir,
+        "COMPUTEMCP_SANDBOX_DIR": layout.sandbox_template,
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": writable_sandbox,
+        "COMPUTEMCP_HOME_BASE": layout.home_base,
+        "COMPUTEMCP_SSH_USER": eff_user,
+        "COMPUTEMCP_ROOT_MODE": eff_root,
+        "COMPUTEMCP_CLEAN_IMAGE": clean_image,
+        "COMPUTEMCP_IMAGE_DIGEST": image_digest,
+        "COMPUTEMCP_ARCHITECTURE": str(values["architecture"] or ""),
+        "COMPUTEMCP_PROVISION_ENV": "\n".join(login_hooks),
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV": "\n".join(compute_hooks),
+    }
+    return settings
+
+
+def _is_v2_settings(settings: Mapping[str, str]) -> bool:
+    return any(key in settings for key in _V2_IDENTITY_KEYS)
+
+
+def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
+    """Validate the complete v2 deployment identity carried by settings."""
+    for key in _V2_IDENTITY_KEYS:
+        if key not in settings or not settings.get(key):
+            raise _RequestRejected("invalid_settings")
+    system = settings.get("COMPUTEMCP_SYSTEM", "")
+    queue = settings.get("COMPUTEMCP_QUEUE", "")
+    environment = settings.get("COMPUTEMCP_ENVIRONMENT", "")
+    try:
+        target_c = validate_path_component(system, "target")
+        queue_c = validate_path_component(queue, "queue")
+        env_c = validate_path_component(environment, "environment")
+    except DeploymentLayoutError:
+        raise _RequestRejected("invalid_settings") from None
+    deployment_id = deployment_id_text(target_c, queue_c, env_c)
+    if settings.get("COMPUTEMCP_DEPLOYMENT_ID") != deployment_id:
+        raise _RequestRejected("invalid_settings")
+    storage_root = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_STORAGE_ROOT"), "invalid_settings"
+    )
+    environment_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_ENVIRONMENT_DIR"), "invalid_settings"
+    )
+    if environment_dir != f"{storage_root}/{deployment_id}":
+        raise _RequestRejected("invalid_settings")
+    image_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_IMAGE_DIR"), "invalid_settings"
+    )
+    prefix = f"{environment_dir}/images/"
+    if not image_dir.startswith(prefix):
+        raise _RequestRejected("invalid_settings")
+    generation = image_dir[len(prefix) :]
+    try:
+        validate_path_component(generation, "generation")
+    except DeploymentLayoutError:
+        raise _RequestRejected("invalid_settings") from None
+    if "/" in generation:
+        raise _RequestRejected("invalid_settings")
+    sandbox_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_SANDBOX_DIR"), "invalid_settings"
+    )
+    if sandbox_dir != f"{image_dir}/sandbox":
+        raise _RequestRejected("invalid_settings")
+    writable = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR"), "invalid_settings"
+    )
+    kind = settings.get("COMPUTEMCP_JOB_KIND", "")
+    if kind == "private":
+        client_id = settings.get("COMPUTEMCP_CLIENT_ID", "")
+        try:
+            validate_path_component(client_id, "client")
+        except DeploymentLayoutError:
+            raise _RequestRejected("invalid_settings") from None
+        expected_writable = (
+            f"{environment_dir}/writable/{generation}/agents/{client_id}/sandbox"
+        )
+    elif kind == "shared":
+        expected_writable = (
+            f"{environment_dir}/writable/{generation}/shared/sandbox"
+        )
+    else:
+        raise _RequestRejected("invalid_settings")
+    if writable != expected_writable:
+        raise _RequestRejected("invalid_settings")
+    if not _RECIPE_REVISION_RE.match(
+        settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
+    ):
+        raise _RequestRejected("invalid_settings")
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    if root_mode not in _ROOT_MODES:
+        raise _RequestRejected("invalid_settings")
+    container_user = settings.get("COMPUTEMCP_SSH_USER")
+    if (
+        not isinstance(container_user, str)
+        or not _CONTAINER_USER_RE.match(container_user)
+        or container_user == "root"
+    ):
+        raise _RequestRejected("invalid_settings")
+    architecture = settings.get("COMPUTEMCP_ARCHITECTURE", "")
+    if architecture and not _ARCHITECTURE_RE.match(architecture):
+        raise _RequestRejected("invalid_settings")
+    clean_image = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
+    image_digest = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    if root_mode == "clean":
+        if not clean_image or not image_digest:
+            raise _RequestRejected("invalid_settings")
+        try:
+            _validate_managed_path_bundle(clean_image, "invalid_settings")
+        except _RequestRejected:
+            raise _RequestRejected("invalid_settings") from None
+        if not _IMAGE_DIGEST_RE.match(image_digest):
+            raise _RequestRejected("invalid_settings")
+    else:
+        if clean_image or image_digest:
+            raise _RequestRejected("invalid_settings")
+        if not settings.get("COMPUTEMCP_IMAGE"):
+            raise _RequestRejected("invalid_settings")
+    home_base = settings.get("COMPUTEMCP_HOME_BASE", "")
+    if not home_base:
+        raise _RequestRejected("invalid_settings")
+    home_base = _validate_managed_path_bundle(home_base, "invalid_settings")
+    for forbidden_prefix in (
+        f"{image_dir}",
+        f"{environment_dir}/writable/{generation}",
+    ):
+        if home_base == forbidden_prefix or home_base.startswith(forbidden_prefix + "/"):
+            raise _RequestRejected("invalid_settings")
+    build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+    if build_location not in ("login", "compute"):
+        raise _RequestRejected("invalid_settings")
+
+
 def _bundle_dir(source: str) -> str:
     """Map a source name (canonical or legacy alias) to its shipped directory."""
     return _BUNDLE_DIRS.get(source, source)
@@ -142,6 +1102,7 @@ class BundleManifest:
     legacy_actions: tuple[str, ...] = ()
     fixed_tools: tuple[str, ...] = ()
     remote_costs: Mapping[str, int] = field(default_factory=dict)
+    environment_support: bool = False
 
 
 def _read_bundle_files(source: str) -> tuple[list[str], dict[str, bytes]]:
@@ -323,6 +1284,12 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
                 f"bundle {source!r} manifest remote_costs is invalid"
             )
         remote_costs[key] = value
+    environment_support = raw.get(ENVIRONMENT_SUPPORT_KEY, False)
+    if type(environment_support) is not bool:
+        raise BundleError(
+            f"bundle {source!r} manifest field {ENVIRONMENT_SUPPORT_KEY!r} "
+            "must be a boolean"
+        )
     return BundleManifest(
         bundle=bundle,
         bundle_revision=revision,
@@ -337,6 +1304,7 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
         legacy_actions=legacy_actions,
         fixed_tools=fixed_tools,
         remote_costs=remote_costs,
+        environment_support=environment_support,
     )
 
 
@@ -805,6 +1773,7 @@ class CapabilitySet:
     protocol: int = HELPER_PROTOCOL_VERSION
     mux_protocol: int | None = None
     helper: str = SLURM_OPS_HELPER
+    environment_support: bool = False
 
     @property
     def inspect_operations(self) -> frozenset[str]:
@@ -834,6 +1803,7 @@ class CapabilitySet:
             "protocol": self.protocol,
             "mux_protocol": self.mux_protocol,
             "helper": self.helper,
+            "environment_support": self.environment_support,
         }
 
     def __await__(self):
@@ -1128,6 +2098,7 @@ _MANAGED_SETTINGS_MULTILINE = frozenset(
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_SRUN_ARGS",
         "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
     }
 )
 _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
@@ -1154,7 +2125,11 @@ def _managed_settings_dict_bundle(value: object) -> dict[str, str]:
     result: dict[str, str] = {}
     total = 0
     for key, item in value.items():
-        if not isinstance(key, str) or not _MANAGED_SETTINGS_KEY_RE.match(key):
+        if (
+            not isinstance(key, str)
+            or not _MANAGED_SETTINGS_KEY_RE.match(key)
+            or key not in MANAGED_SETTINGS_ALLOWED_KEYS
+        ):
             raise _RequestRejected("invalid_settings")
         if not isinstance(item, str):
             raise _RequestRejected("invalid_settings")
@@ -1203,6 +2178,8 @@ def _validate_managed_binding_fields(
         _validate_managed_path_bundle(storage_root, "invalid_settings")
         if state_dir != f"{storage_root}/{system}/state/jobs/{managed_job_id}":
             raise _RequestRejected("settings_path_mismatch")
+    if _is_v2_settings(parsed):
+        _validate_v2_settings_dict(parsed)
     return parsed, path
 
 
@@ -1788,6 +2765,7 @@ class TransportClient:
             bundle_revision=manifest.bundle_revision,
             bundle_digest=digest,
             helper=manifest.helper,
+            environment_support=manifest.environment_support,
         )
         session = self._resolve_session(target)
         if session is not None:

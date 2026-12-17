@@ -58,6 +58,7 @@
     "shell",
     "status"
   ],
+  "environment_support": true,
   "files": [
     "computemcp-container.sh",
     "computemcp-job.sh",

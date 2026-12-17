@@ -84,13 +84,19 @@ if ! { [[ "$JOB_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
     exit 2
 fi
 # Keep this derivation identical to computemcp-provision.sh.
+deployment_key_suffix() {
+    if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+        python3 -c 'import hashlib, sys
+print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COMPUTEMCP_DEPLOYMENT_ID"
+    fi
+}
 if [ -n "${COMPUTEMCP_CONTAINER_NAME:-}" ]; then
     NAME="$COMPUTEMCP_CONTAINER_NAME"
 elif [ -n "$REMOTE_UID" ]; then
-    NAME="computemcp-$REMOTE_UID-$SYSTEM"
+    NAME="computemcp-$REMOTE_UID-$SYSTEM$(deployment_key_suffix)"
     [ "$JOB_ID" = default ] || NAME="$NAME-$JOB_ID"
 else
-    NAME="computemcp-$SYSTEM"
+    NAME="computemcp-$SYSTEM$(deployment_key_suffix)"
     [ "$JOB_ID" = default ] || NAME="$NAME-$JOB_ID"
 fi
 if ! { [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] && [ "$NAME" != . ] && [ "$NAME" != .. ]; }; then
@@ -158,6 +164,33 @@ if ! { [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] && [ "$SSH_USER" != root ]; }; t
 fi
 DOCKER_IMAGE="${NAME,,}:latest"
 DOCKER_RESTART="unless-stopped"
+BUILD_LOCATION="${COMPUTEMCP_BUILD_LOCATION:-login}"
+case "$BUILD_LOCATION" in
+    login|compute) ;;
+    compute-node) BUILD_LOCATION=compute ;;
+    *)
+        echo "Invalid COMPUTEMCP_BUILD_LOCATION: $BUILD_LOCATION (expected login or compute)." >&2
+        exit 2
+        ;;
+esac
+
+# --- Queue-local environment deployment identity (config v2) ----------------
+V2_ENV=0
+if [ -n "${COMPUTEMCP_ENVIRONMENT:-}${COMPUTEMCP_QUEUE:-}${COMPUTEMCP_DEPLOYMENT_ID:-}${COMPUTEMCP_RECIPE_BUILD_REVISION:-}${COMPUTEMCP_ENVIRONMENT_DIR:-}${COMPUTEMCP_IMAGE_DIR:-}" ]; then
+    V2_ENV=1
+fi
+ENVIRONMENT="${COMPUTEMCP_ENVIRONMENT:-}"
+QUEUE="${COMPUTEMCP_QUEUE:-}"
+DEPLOYMENT_ID="${COMPUTEMCP_DEPLOYMENT_ID:-}"
+RECIPE_BUILD_REVISION="${COMPUTEMCP_RECIPE_BUILD_REVISION:-}"
+ENVIRONMENT_DIR="${COMPUTEMCP_ENVIRONMENT_DIR:-}"
+IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:-}"
+WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}"
+IMAGE_DIGEST="${COMPUTEMCP_IMAGE_DIGEST:-}"
+ARCHITECTURE="${COMPUTEMCP_ARCHITECTURE:-}"
+JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
+CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
+LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
 # Legacy/manual fallbacks used only when the gateway DID NOT provide the
 # corresponding COMPUTEMCP_* variable.  They never override gateway values.
@@ -178,6 +211,153 @@ case "$RUNTIME" in
     "") echo 'COMPUTEMCP_CONTAINER_RUNTIME must be apptainer or docker.' >&2; exit 2 ;;
     *) echo "Unsupported container runtime: $RUNTIME" >&2; exit 2 ;;
 esac
+if [ "$V2_ENV" = 1 ]; then
+    python3 - "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
+        "$RECIPE_BUILD_REVISION" "$STORAGE_ROOT" "$ENVIRONMENT_DIR" \
+        "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
+        "$SSH_USER" "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$ARCHITECTURE" \
+        "$JOB_KIND" "$CLIENT_ID" "$HOST_HOME" "$IMAGE" "$BUILD_LOCATION" \
+        "$RUNTIME" <<'PYLAYOUT'
+import re
+import sys
+
+
+def fail(message):
+    sys.stderr.write("invalid queue environment layout: %s\n" % message)
+    raise SystemExit(2)
+
+
+(
+    system,
+    queue,
+    environment,
+    deployment_id,
+    revision,
+    storage_root,
+    environment_dir,
+    image_dir,
+    sandbox_dir,
+    writable,
+    root_mode,
+    container_user,
+    clean_image,
+    image_digest,
+    architecture,
+    job_kind,
+    client_id,
+    host_home,
+    image,
+    build_location,
+    runtime,
+) = sys.argv[1:22]
+
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def component(value, what):
+    if value in (".", "..") or not COMPONENT.match(value):
+        fail("invalid %s" % what)
+    return value
+
+
+def safe_path(value, what):
+    if (
+        not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not PATH_RE.match(value)
+    ):
+        fail("invalid %s" % what)
+    if value == "/":
+        return value
+    if value.endswith("/") or "//" in value:
+        fail("invalid %s" % what)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        fail("invalid %s" % what)
+    return value
+
+
+component(system, "target")
+component(queue, "queue")
+component(environment, "environment")
+if deployment_id != "%s/queues/%s/environments/%s" % (
+    system,
+    queue,
+    environment,
+):
+    fail("deployment id does not match target/queue/environment")
+safe_path(storage_root, "storage root")
+safe_path(environment_dir, "environment dir")
+if environment_dir != "%s/%s" % (storage_root, deployment_id):
+    fail("environment dir does not match the deployment id")
+safe_path(image_dir, "image dir")
+prefix = "%s/images/" % environment_dir
+if not image_dir.startswith(prefix):
+    fail("image dir is outside the environment")
+generation = image_dir[len(prefix):]
+if "/" in generation or generation in (".", "..") or not COMPONENT.match(generation):
+    fail("invalid generation")
+safe_path(sandbox_dir, "sandbox dir")
+if sandbox_dir != "%s/sandbox" % image_dir:
+    fail("sandbox template path mismatch")
+safe_path(writable, "writable sandbox dir")
+if job_kind == "private":
+    component(client_id, "client id")
+    expected_writable = "%s/writable/%s/agents/%s/sandbox" % (
+        environment_dir,
+        generation,
+        client_id,
+    )
+elif job_kind == "shared":
+    expected_writable = "%s/writable/%s/shared/sandbox" % (
+        environment_dir,
+        generation,
+    )
+else:
+    fail("invalid job kind")
+if writable != expected_writable:
+    fail("writable sandbox path mismatch")
+if not REV_RE.match(revision):
+    fail("invalid recipe build revision")
+if root_mode not in ("fakeroot", "clean"):
+    fail("invalid root mode")
+if container_user == "root" or not USER_RE.match(container_user):
+    fail("invalid container_user")
+if architecture and not ARCH_RE.match(architecture):
+    fail("invalid architecture")
+if root_mode == "clean":
+    if not clean_image:
+        fail("clean root mode requires clean-image")
+    safe_path(clean_image, "clean image")
+    if not DIGEST_RE.match(image_digest):
+        fail("clean root mode requires a valid image-digest")
+elif clean_image or image_digest:
+    fail("clean-image/image-digest require root mode clean")
+elif not image:
+    fail("fakeroot root mode requires an image")
+safe_path(host_home, "home")
+# container.sh receives the already-resolved per-client/shared host home.
+# Reject any overlap with the image or writable sandbox tree.
+for forbidden in (image_dir, "%s/writable/%s" % (environment_dir, generation)):
+    if host_home == forbidden or host_home.startswith(forbidden + "/"):
+        fail("home overlaps image or writable paths")
+if build_location not in ("login", "compute"):
+    fail("invalid build location")
+if runtime not in ("apptainer", "docker"):
+    fail("invalid container runtime")
+if root_mode == "clean" and runtime == "docker":
+    fail("clean root mode requires Apptainer")
+PYLAYOUT
+    if [ "$ROOT_MODE" = clean ]; then
+        BUILD_LOCATION=login
+    fi
+fi
 # Apptainer prerequisite probe.  A legacy Singularity (major < 1) or an install
 # whose --fakeroot cannot work fails later with an opaque error, so fail up front
 # with an actionable message.  An unknown version output is only a warning: a
@@ -421,13 +601,9 @@ elf_machine_to_arch() {
     esac
 }
 
-# Canonicalize this node's architecture.  Honors COMPUTEMCP_NODE_ARCH when it
-# is a recognized token; otherwise falls back to ``uname -m``.
-node_arch() {
-    local RAW="${COMPUTEMCP_NODE_ARCH:-}"
-    if [ -z "$RAW" ]; then
-        RAW="$(uname -m 2>/dev/null || true)"
-    fi
+# Canonicalize an architecture token (uname -m or ELF/recipe spelling).
+canonical_arch() {
+    local RAW="$1"
     case "${RAW,,}" in
         x86_64|amd64) printf 'x86_64' ;;
         aarch64|arm64) printf 'aarch64' ;;
@@ -438,6 +614,33 @@ node_arch() {
         riscv64|riscv) printf 'riscv' ;;
         *) printf '' ;;
     esac
+}
+
+# Canonicalize this node's architecture.  Honors COMPUTEMCP_NODE_ARCH when it
+# is a recognized token; otherwise falls back to ``uname -m``.
+node_arch() {
+    local RAW="${COMPUTEMCP_NODE_ARCH:-}"
+    if [ -z "$RAW" ]; then
+        RAW="$(uname -m 2>/dev/null || true)"
+    fi
+    canonical_arch "$RAW"
+}
+
+# Reject a requested environment architecture that differs from this node.
+check_requested_arch() {
+    [ -n "$ARCHITECTURE" ] || return 0
+    local REQUESTED NODE
+    REQUESTED="$(canonical_arch "$ARCHITECTURE")"
+    NODE="$(node_arch)"
+    if [ -z "$REQUESTED" ]; then
+        echo "Unknown requested environment architecture: $ARCHITECTURE" >&2
+        exit 1
+    fi
+    if [ -n "$NODE" ] && [ "$REQUESTED" != "$NODE" ]; then
+        echo "Requested environment architecture '$ARCHITECTURE' does not match this node '$NODE'." >&2
+        exit 1
+    fi
+    return 0
 }
 
 # Print the sandbox architecture token, or return non-zero when the binary is
@@ -467,9 +670,11 @@ sandbox_arch() {
 # cannot classify (missing/non-ELF binary, unknown e_machine, unknown node
 # arch) only warns: blocking a working setup is worse than the opaque error.
 check_sandbox_arch() {
-    local TARGET="$SANDBOX/bin/sh"
+    local SANDBOX_PATH="${1:-$SANDBOX}"
+    check_requested_arch
+    local TARGET="$SANDBOX_PATH/bin/sh"
     if [ ! -e "$TARGET" ]; then
-        TARGET="$SANDBOX/usr/bin/sh"
+        TARGET="$SANDBOX_PATH/usr/bin/sh"
     fi
     local SANDBOX_ARCH NODE_ARCH
     if ! SANDBOX_ARCH="$(sandbox_arch "$TARGET")"; then
@@ -925,6 +1130,10 @@ record_clean_digest() {
 }
 
 clean_configure() {
+    if [ "$V2_ENV" = 1 ]; then
+        v2_clean_configure
+        return 0
+    fi
     command -v apptainer >/dev/null
     [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
     record_clean_digest
@@ -934,6 +1143,14 @@ clean_configure() {
 
 apptainer_start() {
     command -v apptainer >/dev/null
+    if [ "$V2_ENV" = 1 ]; then
+        if [ "$ROOT_MODE" = clean ]; then
+            v2_clean_start
+        else
+            v2_fakeroot_start
+        fi
+        return 0
+    fi
     if [ "$ROOT_MODE" = clean ]; then
         clean_start
         return
@@ -1358,6 +1575,544 @@ docker_ensure_started() {
 }
 
 # ---------------------------------------------------------------------------
+# Queue-local environment deployment helpers (config v2)
+# ---------------------------------------------------------------------------
+ensure_safe_dir() {
+    local PATH_VALUE="$1" MODE="${2:-700}"
+    python3 - "$PATH_VALUE" "$MODE" <<'PYSAFE'
+import os
+import sys
+
+path, mode = sys.argv[1], int(sys.argv[2], 8)
+if (
+    not path
+    or len(path) > 1024
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+    or not path.startswith("/")
+    or path.endswith("/")
+    or "//" in path
+    or not __import__("re").match(r"^/[A-Za-z0-9._/@+=-]*$", path)
+):
+    raise SystemExit("invalid path: %s" % path)
+parts = path.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    raise SystemExit("invalid path: %s" % path)
+current = "/"
+for part in parts:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit("refusing symlink in path: %s" % current)
+    try:
+        os.mkdir(current, mode)
+    except FileExistsError:
+        if os.path.islink(current) or not os.path.isdir(current):
+            raise SystemExit("path component is not a directory: %s" % current)
+os.chmod(path, mode)
+PYSAFE
+}
+
+file_sha256_hex() {
+    local FILE="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$FILE" | awk '{print $1}'
+    else
+        python3 - "$FILE" <<'PYHASH'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    while True:
+        chunk = handle.read(65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+print(digest.hexdigest())
+PYHASH
+    fi
+}
+
+v2_verify_source_regular() {
+    python3 - "$1" "$2" <<'PYSRC'
+import os
+import stat
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+try:
+    st = os.lstat(path)
+except OSError:
+    raise SystemExit("%s missing/unreadable: %s" % (label, path))
+if os.path.islink(path) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    raise SystemExit("%s must be a regular non-symlink file: %s" % (label, path))
+if not os.access(path, os.R_OK):
+    raise SystemExit("%s is not readable: %s" % (label, path))
+PYSRC
+}
+
+v2_write_manifest() {
+    local DEST="$1"
+    python3 - "$DEST" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
+        "$IMAGE_DIR" "$RECIPE_BUILD_REVISION" "$ROOT_MODE" "$SSH_USER" \
+        "$RUNTIME" "$IMAGE" "$GPU_VENDORS" "$BUILD_LOCATION" "$ARCHITECTURE" \
+        "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYMANIFEST'
+import json
+import os
+import sys
+
+(
+    dest,
+    target,
+    queue,
+    environment,
+    deployment_id,
+    image_dir,
+    revision,
+    root_mode,
+    container_user,
+    runtime,
+    image,
+    gpu_vendors,
+    build_location,
+    architecture,
+    clean_image,
+    image_digest,
+) = sys.argv[1:17]
+generation = image_dir.rsplit("/", 1)[-1]
+payload = {
+    "format_version": 1,
+    "target": target,
+    "queue": queue,
+    "environment": environment,
+    "deployment_id": deployment_id,
+    "generation": generation,
+    "recipe_build_revision": revision,
+    "root_mode": root_mode,
+    "container_user": container_user,
+    "runtime": runtime,
+    "image": image if root_mode == "fakeroot" else "",
+    "gpus": [value for value in gpu_vendors.split(",") if value],
+    "build_location": (
+        build_location if root_mode == "fakeroot" else "login"
+    ),
+    "architecture": architecture,
+    "clean_image": clean_image if root_mode == "clean" else "",
+    "image_digest": image_digest if root_mode == "clean" else "",
+}
+if os.path.lexists(dest):
+    raise SystemExit("refusing to overwrite existing deployment manifest: %s" % dest)
+tmp = "%s.tmp.%d" % (dest, os.getpid())
+data = (
+    json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    + "\n"
+).encode("utf-8")
+fd = os.open(
+    tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+)
+try:
+    os.write(fd, data)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.chmod(tmp, 0o444)
+os.replace(tmp, dest)
+PYMANIFEST
+}
+
+v2_verify_manifest() {
+    python3 - "$IMAGE_DIR/manifest.json" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" \
+        "$DEPLOYMENT_ID" "$IMAGE_DIR" "$RECIPE_BUILD_REVISION" "$ROOT_MODE" \
+        "$SSH_USER" "$RUNTIME" "$IMAGE" "$GPU_VENDORS" "$BUILD_LOCATION" \
+        "$ARCHITECTURE" "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYVERIFY'
+import json
+import os
+import stat
+import sys
+
+(
+    path,
+    target,
+    queue,
+    environment,
+    deployment_id,
+    image_dir,
+    revision,
+    root_mode,
+    container_user,
+    runtime,
+    image,
+    gpu_vendors,
+    build_location,
+    architecture,
+    clean_image,
+    image_digest,
+) = sys.argv[1:17]
+if os.path.islink(path):
+    raise SystemExit("deployment manifest is a symlink: %s" % path)
+try:
+    st = os.lstat(path)
+except OSError:
+    raise SystemExit("deployment manifest missing: %s" % path)
+if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 65536:
+    raise SystemExit("deployment manifest invalid: %s" % path)
+try:
+    with open(path, "rb") as handle:
+        raw = handle.read(65537)
+    manifest = json.loads(raw.decode("utf-8"))
+except Exception:
+    raise SystemExit("deployment manifest unreadable: %s" % path)
+if not isinstance(manifest, dict):
+    raise SystemExit("deployment manifest is not an object")
+expected = {
+    "format_version": 1,
+    "target": target,
+    "queue": queue,
+    "environment": environment,
+    "deployment_id": deployment_id,
+    "generation": image_dir.rsplit("/", 1)[-1],
+    "recipe_build_revision": revision,
+    "root_mode": root_mode,
+    "container_user": container_user,
+    "runtime": runtime,
+    "image": image if root_mode == "fakeroot" else "",
+    "gpus": [value for value in gpu_vendors.split(",") if value],
+    "build_location": (
+        build_location if root_mode == "fakeroot" else "login"
+    ),
+    "architecture": architecture,
+    "clean_image": clean_image if root_mode == "clean" else "",
+    "image_digest": image_digest if root_mode == "clean" else "",
+}
+for key, value in expected.items():
+    if manifest.get(key) != value:
+        raise SystemExit("deployment manifest mismatch for %s" % key)
+PYVERIFY
+}
+
+v2_lock_generation() {
+    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
+    exec 5>"$IMAGE_DIR/.generation.lock"
+    if ! flock -w "$LOCK_WAIT_SECONDS" 5; then
+        echo "Deployment generation $IMAGE_DIR is busy; retry later." >&2
+        exit 75
+    fi
+}
+
+v2_lock_writable() {
+    if [ "${COMPUTEMCP_WRITABLE_LOCK_HELD:-}" = 1 ]; then
+        return 0
+    fi
+    local PARENT="${WRITABLE_SANDBOX%/*}"
+    ensure_safe_dir "$PARENT" 700 || exit 2
+    exec 6>"$WRITABLE_SANDBOX.lock"
+    if ! flock -w "$LOCK_WAIT_SECONDS" 6; then
+        echo "Writable sandbox $WRITABLE_SANDBOX is busy; retry later." >&2
+        exit 75
+    fi
+}
+
+v2_lock_writable_start() {
+    local PARENT="${WRITABLE_SANDBOX%/*}"
+    ensure_safe_dir "$PARENT" 700 || exit 2
+    exec 6>"$WRITABLE_SANDBOX.lock"
+    if ! flock -n 6; then
+        echo "Writable sandbox $WRITABLE_SANDBOX is already in use." >&2
+        exit 75
+    fi
+}
+
+v2_ensure_manifest() {
+    if [ -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+    else
+        v2_write_manifest "$IMAGE_DIR/manifest.json"
+    fi
+}
+
+v2_fakeroot_prepare() {
+    local MODE="$1"
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
+    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    v2_lock_generation
+    local TEMPLATE="$SANDBOX"
+    if [ ! -e "$TEMPLATE" ] && [ ! -L "$TEMPLATE" ]; then
+        if [ "$MODE" != build ]; then
+            echo "Missing sandbox template; use build first." >&2
+            exit 1
+        fi
+        check_requested_arch
+        local TMP="$IMAGE_DIR/.sandbox.tmp.$$"
+        rm -rf -- "$TMP"
+        if ! SANDBOX="$TMP" apptainer_build; then
+            rm -rf -- "$TMP"
+            exit 1
+        fi
+        if ! SANDBOX="$TMP" apptainer_configure; then
+            rm -rf -- "$TMP"
+            exit 1
+        fi
+        chmod 700 "$TMP"
+        mv -- "$TMP" "$TEMPLATE"
+        v2_write_manifest "$IMAGE_DIR/manifest.json"
+    else
+        [ -d "$TEMPLATE" ] && [ ! -L "$TEMPLATE" ] || {
+            echo "Refusing symlink/invalid sandbox template: $TEMPLATE" >&2
+            exit 1
+        }
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+    fi
+    v2_lock_writable
+    local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
+    ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2
+    if [ -e "$WRITABLE_SANDBOX" ] || [ -L "$WRITABLE_SANDBOX" ]; then
+        [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || {
+            echo "Refusing symlink/invalid writable sandbox: $WRITABLE_SANDBOX" >&2
+            exit 1
+        }
+    else
+        local TMPW="${WRITABLE_SANDBOX}.tmp.$$"
+        rm -rf -- "$TMPW"
+        cp -a -- "$TEMPLATE" "$TMPW"
+        chmod 700 "$TMPW"
+        mv -- "$TMPW" "$WRITABLE_SANDBOX"
+    fi
+    chmod 700 "$WRITABLE_SANDBOX"
+    SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
+    chmod 700 "$HOST_HOME"
+}
+
+v2_clean_verify_account() {
+    local BASE="$1" BIN UID_OUT
+    if [ -n "$ARCHITECTURE" ]; then
+        local REQUESTED NODE
+        REQUESTED="$(canonical_arch "$ARCHITECTURE")"
+        NODE="$(node_arch)"
+        if [ -n "$NODE" ] && [ "$REQUESTED" != "$NODE" ]; then
+            echo "Architecture mismatch on this node; deferring clean account verification to the matching compute node." >&2
+            return 0
+        fi
+    fi
+    BIN="$(command -v apptainer || true)"
+    [ -n "$BIN" ] || { echo 'apptainer not found.' >&2; exit 1; }
+    if ! UID_OUT="$(run_bounded "$BIN" exec --fakeroot --containall "$BASE" /bin/sh -c 'exec id -u "$1"' sh "$SSH_USER" 2>/dev/null)"; then
+        echo "Prepared clean image does not support container account '$SSH_USER'." >&2
+        exit 1
+    fi
+    UID_OUT="$(printf '%s\n' "$UID_OUT" | sed -n '$p' | tr -d '[:space:]')"
+    if ! [[ "$UID_OUT" =~ ^[0-9]+$ ]] || [ "$UID_OUT" = 0 ]; then
+        echo "Prepared clean image account '$SSH_USER' is not a non-root account." >&2
+        exit 1
+    fi
+}
+
+v2_clean_configure() {
+    command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
+    [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+        echo "A canonical clean deployment requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>)." >&2
+        exit 1
+    }
+    v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
+    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
+    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    v2_lock_generation
+    local EXPECTED SOURCE_DIGEST BASE BASE_DIGEST TMP
+    EXPECTED="${IMAGE_DIGEST#sha256:}"
+    SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"
+    if [ "$SOURCE_DIGEST" != "$EXPECTED" ]; then
+        echo "Clean image digest mismatch for $CLEAN_IMAGE: expected $EXPECTED, got $SOURCE_DIGEST. Refusing to use a different base than the pinned digest." >&2
+        exit 1
+    fi
+    BASE="$IMAGE_DIR/base.sif"
+    if [ -e "$BASE" ] || [ -L "$BASE" ]; then
+        [ -f "$BASE" ] && [ ! -L "$BASE" ] || {
+            echo "Materialized clean base is not a regular file: $BASE" >&2
+            exit 1
+        }
+        BASE_DIGEST="$(file_sha256_hex "$BASE")"
+        if [ "$BASE_DIGEST" != "$EXPECTED" ]; then
+            echo "Materialized clean base digest mismatch for $BASE: expected $EXPECTED, got $BASE_DIGEST." >&2
+            exit 1
+        fi
+        [ -e "$IMAGE_DIR/manifest.json" ] || {
+            echo "Deployment manifest missing for existing clean base $BASE." >&2
+            exit 1
+        }
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+    else
+        [ ! -e "$IMAGE_DIR/manifest.json" ] || {
+            echo "Deployment manifest exists without base.sif in $IMAGE_DIR." >&2
+            exit 1
+        }
+        TMP="$IMAGE_DIR/.base.sif.tmp.$$"
+        rm -f -- "$TMP"
+        cp -- "$CLEAN_IMAGE" "$TMP"
+        chmod 444 "$TMP"
+        mv -- "$TMP" "$BASE"
+        chmod 444 "$BASE"
+        v2_write_manifest "$IMAGE_DIR/manifest.json"
+    fi
+    v2_clean_verify_account "$BASE"
+    install_authorized_key
+    printf '%s\n' "$EXPECTED" > "$STATE/image.digest.tmp.$$"
+    mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
+    echo "Configured clean base $BASE; digest $EXPECTED recorded." >&2
+}
+
+v2_clean_start() {
+    command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    local BASE="$IMAGE_DIR/base.sif"
+    [ -f "$BASE" ] && [ ! -L "$BASE" ] || {
+        echo "Missing materialized clean base: $BASE" >&2
+        exit 1
+    }
+    [ -e "$IMAGE_DIR/manifest.json" ] || {
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    }
+    v2_verify_manifest || {
+        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to start." >&2
+        exit 1
+    }
+    check_requested_arch
+    local EXPECTED ACTUAL
+    EXPECTED="${IMAGE_DIGEST#sha256:}"
+    ACTUAL="$(file_sha256_hex "$BASE")"
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+        echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
+        exit 1
+    fi
+    v2_clean_verify_account "$BASE"
+    test -s "$HOST_HOME/.ssh/authorized_keys" || {
+        echo "Missing authorized_keys; run configure first." >&2
+        exit 1
+    }
+    if instance_exists; then
+        echo "STOP: $NAME is already running on this node." >&2
+        exit 1
+    fi
+    select_container_port
+    setup_gpu_args
+    check_port_free
+    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
+        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
+    fi
+    local RUNTIME_DIR="$STATE/runtime"
+    mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
+    publish_runtime_port "$RUNTIME_DIR"
+    local RESOLV_BIND=()
+    if [ -r /etc/resolv.conf ]; then
+        RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
+    fi
+    cd /
+    APPTAINERENV_COMPUTEMCP_CONTAINER_PORT="$CONTAINER_PORT" \
+    APPTAINERENV_COMPUTEMCP_RUNTIME_DIR=/computemcp-runtime \
+    apptainer instance start --fakeroot --containall \
+        --no-mount "home,cwd,hostfs,bind-paths" --writable-tmpfs \
+        --bind "$HOST_HOME:/root" \
+        --bind "$HOST_HOME:/home/$SSH_USER" \
+        --bind "$RUNTIME_DIR:/computemcp-runtime" \
+        --bind "$RUNTIME_DIR/run:/run" \
+        --bind "$RUNTIME_DIR/tmp:/tmp" \
+        ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$BASE" "$NAME"
+    wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
+        echo 'Apptainer SSH endpoint did not become ready.' >&2
+        exit 1
+    }
+    printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
+    printf '%s\n' "$ACTUAL" > "$STATE/image.digest.tmp.$$"
+    mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
+    echo "Clean container ready on $(hostname -s), port $CONTAINER_PORT." >&2
+}
+
+v2_fakeroot_start() {
+    command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || {
+        echo "Missing sandbox template; use build first." >&2
+        exit 1
+    }
+    [ -e "$IMAGE_DIR/manifest.json" ] || {
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    }
+    v2_verify_manifest || {
+        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to start." >&2
+        exit 1
+    }
+    [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || {
+        echo "Missing writable sandbox; configure first." >&2
+        exit 1
+    }
+    test -x "$WRITABLE_SANDBOX/usr/local/bin/computemcp-$SSH_USER-shell" || {
+        echo "Run configure once before starting this existing sandbox." >&2
+        exit 1
+    }
+    test -s "$HOST_HOME/.ssh/authorized_keys" || {
+        echo "Missing authorized_keys; run configure first." >&2
+        exit 1
+    }
+    if [ "${COMPUTEMCP_WRITABLE_LOCK_HELD:-}" != 1 ]; then
+        v2_lock_writable_start
+    fi
+    if instance_exists; then
+        echo "STOP: $NAME is already running on this node." >&2
+        exit 1
+    fi
+    check_requested_arch
+    select_container_port
+    setup_gpu_args
+    check_port_free
+    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
+        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
+    fi
+    check_sandbox_arch "$WRITABLE_SANDBOX"
+    local RUNTIME_DIR="$STATE/runtime"
+    mkdir -p "$RUNTIME_DIR/run"
+    publish_runtime_port "$RUNTIME_DIR"
+    local COMMON=(--fakeroot --writable --containall --no-mount "home,cwd,hostfs,bind-paths")
+    local RESOLV_BIND=()
+    if [ -r /etc/resolv.conf ]; then
+        RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
+    fi
+    exec 5>&- 6>&- 7>&-
+    cd /
+    apptainer instance start "${COMMON[@]}" \
+        --bind "$HOST_HOME:/root" \
+        --bind "$HOST_HOME:/home/$SSH_USER" \
+        --bind "$RUNTIME_DIR:/computemcp-runtime" \
+        --bind "$RUNTIME_DIR/run:/run" \
+        ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME"
+    wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
+        echo 'Apptainer SSH endpoint did not become ready.' >&2
+        exit 1
+    }
+    printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
+    echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
+}
+
+v2_ensure_docker_manifest() {
+    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
+    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
+    v2_ensure_manifest
+}
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 case "$RUNTIME" in
@@ -1367,6 +2122,8 @@ case "$RUNTIME" in
                 if [ "$ROOT_MODE" = clean ]; then
                     echo 'clean root mode uses a prepared immutable image; no build.' >&2
                     clean_configure
+                elif [ "$V2_ENV" = 1 ]; then
+                    v2_fakeroot_prepare build
                 else
                     apptainer_build
                     apptainer_configure
@@ -1375,6 +2132,8 @@ case "$RUNTIME" in
             configure)
                 if [ "$ROOT_MODE" = clean ]; then
                     clean_configure
+                elif [ "$V2_ENV" = 1 ]; then
+                    v2_fakeroot_prepare configure
                 else
                     apptainer_configure
                 fi
@@ -1382,6 +2141,8 @@ case "$RUNTIME" in
             update)
                 if [ "$ROOT_MODE" = clean ]; then
                     clean_configure
+                elif [ "$V2_ENV" = 1 ]; then
+                    v2_fakeroot_prepare configure
                 else
                     apptainer_configure
                 fi
@@ -1408,11 +2169,13 @@ case "$RUNTIME" in
                 docker_exists && { docker_check_owner; echo "STOP: $NAME already exists; use update." >&2; exit 1; }
                 docker_build_image
                 docker_create_container
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Created $NAME. Run start to launch it." >&2
                 ;;
             configure)
                 if docker_exists; then docker_check_owner; fi
                 install_authorized_key
+                if [ "$V2_ENV" = 1 ]; then v2_ensure_docker_manifest; fi
                 echo "Configured SSH public key in $HOST_HOME." >&2
                 ;;
             update)

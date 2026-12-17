@@ -180,6 +180,16 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_CONTAINER_MEMORY_MIB",
         "COMPUTEMCP_SANDBOX",
         "COMPUTEMCP_WAIT_SECONDS",
+        "COMPUTEMCP_QUEUE",
+        "COMPUTEMCP_ENVIRONMENT",
+        "COMPUTEMCP_DEPLOYMENT_ID",
+        "COMPUTEMCP_RECIPE_BUILD_REVISION",
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_IMAGE_DIGEST",
+        "COMPUTEMCP_ARCHITECTURE",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -198,6 +208,7 @@ MANAGED_SETTINGS_MULTILINE = frozenset(
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_SRUN_ARGS",
         "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
     }
 )
 _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
@@ -277,6 +288,19 @@ _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
 _SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_V2_IDENTITY_KEYS = (
+    "COMPUTEMCP_QUEUE",
+    "COMPUTEMCP_ENVIRONMENT",
+    "COMPUTEMCP_DEPLOYMENT_ID",
+    "COMPUTEMCP_RECIPE_BUILD_REVISION",
+    "COMPUTEMCP_ENVIRONMENT_DIR",
+    "COMPUTEMCP_IMAGE_DIR",
+)
 
 
 class RequestRejected(Exception):
@@ -2229,6 +2253,231 @@ def _validate_lifecycle_timeout(request):
     return timeout_s
 
 
+def _is_v2_settings(settings):
+    for key in _V2_IDENTITY_KEYS:
+        if key in settings:
+            return True
+    return False
+
+
+def _v2_safe_path(value, code="invalid_settings"):
+    return _validate_managed_path(value, code)
+
+
+def _validate_v2_settings(settings):
+    """Validate the complete queue-local environment deployment identity."""
+    for key in _V2_IDENTITY_KEYS:
+        if not isinstance(settings.get(key), str) or not settings.get(key):
+            raise RequestRejected("invalid_settings")
+    system = settings.get("COMPUTEMCP_SYSTEM", "")
+    queue = settings.get("COMPUTEMCP_QUEUE", "")
+    environment = settings.get("COMPUTEMCP_ENVIRONMENT", "")
+    for value in (system, queue, environment):
+        if value in (".", "..") or not _COMPONENT_RE.match(value):
+            raise RequestRejected("invalid_settings")
+    deployment_id = "%s/queues/%s/environments/%s" % (
+        system,
+        queue,
+        environment,
+    )
+    if settings.get("COMPUTEMCP_DEPLOYMENT_ID") != deployment_id:
+        raise RequestRejected("invalid_settings")
+    storage_root = _v2_safe_path(settings.get("COMPUTEMCP_STORAGE_ROOT"))
+    environment_dir = _v2_safe_path(
+        settings.get("COMPUTEMCP_ENVIRONMENT_DIR")
+    )
+    if environment_dir != "%s/%s" % (storage_root, deployment_id):
+        raise RequestRejected("invalid_settings")
+    image_dir = _v2_safe_path(settings.get("COMPUTEMCP_IMAGE_DIR"))
+    prefix = "%s/images/" % environment_dir
+    if not image_dir.startswith(prefix):
+        raise RequestRejected("invalid_settings")
+    generation = image_dir[len(prefix):]
+    if (
+        not generation
+        or "/" in generation
+        or generation in (".", "..")
+        or not _COMPONENT_RE.match(generation)
+    ):
+        raise RequestRejected("invalid_settings")
+    sandbox_dir = _v2_safe_path(settings.get("COMPUTEMCP_SANDBOX_DIR"))
+    if sandbox_dir != "%s/sandbox" % image_dir:
+        raise RequestRejected("invalid_settings")
+    writable = _v2_safe_path(
+        settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
+    )
+    kind = settings.get("COMPUTEMCP_JOB_KIND", "")
+    if kind == "private":
+        client_id = settings.get("COMPUTEMCP_CLIENT_ID", "")
+        if (
+            not client_id
+            or client_id in (".", "..")
+            or not _COMPONENT_RE.match(client_id)
+        ):
+            raise RequestRejected("invalid_settings")
+        expected_writable = (
+            "%s/writable/%s/agents/%s/sandbox"
+            % (environment_dir, generation, client_id)
+        )
+    elif kind == "shared":
+        expected_writable = "%s/writable/%s/shared/sandbox" % (
+            environment_dir,
+            generation,
+        )
+    else:
+        raise RequestRejected("invalid_settings")
+    if writable != expected_writable:
+        raise RequestRejected("invalid_settings")
+    revision = settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
+    if not _RECIPE_REVISION_RE.match(revision):
+        raise RequestRejected("invalid_settings")
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    if root_mode not in ("fakeroot", "clean"):
+        raise RequestRejected("invalid_settings")
+    container_user = settings.get("COMPUTEMCP_SSH_USER", "")
+    if (
+        not _CONTAINER_USER_RE.match(container_user)
+        or container_user == "root"
+    ):
+        raise RequestRejected("invalid_settings")
+    architecture = settings.get("COMPUTEMCP_ARCHITECTURE", "")
+    if architecture and not _ARCHITECTURE_RE.match(architecture):
+        raise RequestRejected("invalid_settings")
+    clean_image = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
+    image_digest = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    if root_mode == "clean":
+        if not clean_image or not image_digest:
+            raise RequestRejected("invalid_settings")
+        _v2_safe_path(clean_image)
+        if not _IMAGE_DIGEST_RE.match(image_digest):
+            raise RequestRejected("invalid_settings")
+    else:
+        if clean_image or image_digest:
+            raise RequestRejected("invalid_settings")
+        if not settings.get("COMPUTEMCP_IMAGE"):
+            raise RequestRejected("invalid_settings")
+    home_base = settings.get("COMPUTEMCP_HOME_BASE", "")
+    if not home_base:
+        raise RequestRejected("invalid_settings")
+    home_base = _v2_safe_path(home_base)
+    for forbidden in (
+        image_dir,
+        "%s/writable/%s" % (environment_dir, generation),
+    ):
+        if home_base == forbidden or home_base.startswith(forbidden + "/"):
+            raise RequestRejected("invalid_settings")
+    build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+    if build_location not in ("login", "compute"):
+        raise RequestRejected("invalid_settings")
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_environment_manifest(settings, *, require_exists):
+    """Bind frozen settings to the on-disk immutable deployment manifest.
+
+    Returns ``None`` when valid (or when a legacy manifest is absent and not
+    required) or a stable failure code.  Never builds, hooks or mutates.
+    """
+    if not _is_v2_settings(settings):
+        return None
+    image_dir = settings.get("COMPUTEMCP_IMAGE_DIR", "")
+    manifest_path = "%s/manifest.json" % image_dir
+    try:
+        st = os.lstat(manifest_path)
+    except OSError:
+        if require_exists:
+            return "manifest_missing"
+        return None
+    if (
+        os.path.islink(manifest_path)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_size <= 0
+        or st.st_size > MAX_SETTINGS_BYTES
+    ):
+        return "deployment_mismatch"
+    try:
+        with open(manifest_path, "rb") as handle:
+            raw = handle.read(MAX_SETTINGS_BYTES + 1)
+        if len(raw) > MAX_SETTINGS_BYTES or b"\x00" in raw:
+            return "deployment_mismatch"
+        manifest = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+        )
+    except Exception:
+        return "deployment_mismatch"
+    if not isinstance(manifest, dict):
+        return "deployment_mismatch"
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    expected = {
+        "format_version": 1,
+        "target": settings.get("COMPUTEMCP_SYSTEM"),
+        "queue": settings.get("COMPUTEMCP_QUEUE"),
+        "environment": settings.get("COMPUTEMCP_ENVIRONMENT"),
+        "deployment_id": settings.get("COMPUTEMCP_DEPLOYMENT_ID"),
+        "generation": image_dir.rsplit("/", 1)[-1],
+        "recipe_build_revision": settings.get(
+            "COMPUTEMCP_RECIPE_BUILD_REVISION"
+        ),
+        "root_mode": root_mode,
+        "container_user": settings.get("COMPUTEMCP_SSH_USER"),
+        "gpus": [
+            value
+            for value in settings.get("COMPUTEMCP_GPU_VENDORS", "").split(",")
+            if value
+        ],
+    }
+    runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME", "")
+    expected["runtime"] = runtime
+    if root_mode == "clean":
+        expected["clean_image"] = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
+        expected["image_digest"] = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    else:
+        expected["image"] = settings.get("COMPUTEMCP_IMAGE", "")
+        expected["architecture"] = settings.get(
+            "COMPUTEMCP_ARCHITECTURE", ""
+        )
+        expected["build_location"] = settings.get(
+            "COMPUTEMCP_BUILD_LOCATION", "login"
+        )
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            return "deployment_mismatch"
+    if root_mode == "clean":
+        base = "%s/base.sif" % image_dir
+        try:
+            bst = os.lstat(base)
+        except OSError:
+            return "deployment_mismatch"
+        if os.path.islink(base) or not stat.S_ISREG(bst.st_mode):
+            return "deployment_mismatch"
+        expected_hex = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+        if expected_hex.startswith("sha256:"):
+            expected_hex = expected_hex[len("sha256:"):]
+        try:
+            actual = _file_sha256(base)
+        except OSError:
+            return "deployment_mismatch"
+        if actual != expected_hex:
+            return "deployment_mismatch"
+    elif runtime != "docker":
+        sandbox_dir = settings.get("COMPUTEMCP_SANDBOX_DIR", "")
+        if os.path.islink(sandbox_dir) or not os.path.isdir(sandbox_dir):
+            return "deployment_mismatch"
+    return None
+
+
 def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tuple):
     if not isinstance(raw, dict) or not raw:
         raise RequestRejected("invalid_settings")
@@ -2299,6 +2548,8 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tupl
         _rounded, correlation_token = round_tuple
         if correlation_token is not None and token and token != correlation_token:
             raise RequestRejected("correlation_mismatch")
+    if _is_v2_settings(result):
+        _validate_v2_settings(result)
     return result
 
 
@@ -2770,6 +3021,22 @@ def _handle_submit(obj, fields):
             "prepare_failed",
             cost=1,
         )
+    if _is_v2_settings(settings):
+        build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+        root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+        require_manifest = not (
+            root_mode != "clean" and build_location == "compute"
+        )
+        manifest_error = _verify_environment_manifest(
+            settings, require_exists=require_manifest
+        )
+        if manifest_error is not None:
+            return make_result(
+                "rejected",
+                manifest_error,
+                parser_version="computemcp-provision-prepare-v1",
+                remote_cost=1,
+            )
     try:
         settings_digest = _verify_settings_file(
             settings_path, fields["managed_job_id"]
@@ -2880,6 +3147,17 @@ def _handle_attach(obj, fields):
         settings_path=settings_path,
         round_tuple=(None, fields["correlation_token"]),
     )
+    if _is_v2_settings(settings):
+        manifest_error = _verify_environment_manifest(
+            settings, require_exists=True
+        )
+        if manifest_error is not None:
+            return make_result(
+                "unavailable",
+                manifest_error,
+                parser_version=PROVISION_ATTACH_PARSER,
+                remote_cost=1,
+            )
     try:
         _verify_settings_file(settings_path, fields["managed_job_id"])
     except RequestRejected as exc:
@@ -3419,6 +3697,7 @@ def capabilities_payload():
         "default_max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
         "max_output_bytes_limit": MAX_OUTPUT_BYTES_LIMIT,
         "tools_dir_env": TOOLS_DIR_ENV,
+        "environment_support": True,
     }
 
 
