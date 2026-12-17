@@ -328,7 +328,7 @@ async def test_c01_legacy_job_limits_roots_shared_and_response_contracts_unchang
 async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["clients"] = {"admin": {"token": H.ADMIN_TOKEN, "targets": ["*"]}}
     raw["server"] = {"allow_enrollment": True}
     config_path = H.write_config(tmp_path / "config.toml", raw)
@@ -444,7 +444,7 @@ async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
 async def test_c02_duplicate_keys_unresolved_refs_invalid_reload_rejected_atomically(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = H.write_config(tmp_path / "config.toml", raw)
     env = await H.open_managed(
         tmp_path,
@@ -513,7 +513,7 @@ async def test_c02_duplicate_keys_unresolved_refs_invalid_reload_rejected_atomic
 async def test_c03_invalid_defaults_grants_names_units_site_pairs_fail_closed_no_rpc_old_config_active(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = H.write_config(tmp_path / "config.toml", raw)
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -591,7 +591,7 @@ async def test_c03_invalid_defaults_grants_names_units_site_pairs_fail_closed_no
 async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mcp(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     # CPU replacement queue (complete node/allocation/stages replacement).
     raw["clients"]["A"]["allowed_queues"] = {"rosi": ["cpu"]}
     raw["clients"]["B"]["allowed_queues"] = {"rosi": ["cpu"]}
@@ -684,7 +684,7 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
 
             # Alternate GPU stage map (gpus-per-node instead of gres) through
             # a source-like config; check no cross leak into srun.
-            alt_raw = H.managed_raw()
+            alt_raw = H.managed_raw(tmp_path)
             alt_raw["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
             alt_raw["targets"]["rosi"]["slurm"]["default-queue"] = "long"
             alt_raw["targets"]["rosi"]["slurm"]["queues"]["long"]["stages"] = {

@@ -1,16 +1,17 @@
 # Acceptance matrix — computeMCP native Slurm extension
 
-Run: `cm-slurm-20261217` · Worker: I1 · Branch: `impl/i1-acceptance` · Commit base: `4f2a2b7a00810bbf77df02679c1e699431160ecc` (S5b docs not included).
+Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment · Branch: `impl/r10-i1-alignment` · Base: `993b4eb3e6ce4184e6692b932eceda1ac191cfb7` (R9 managed lifecycle; includes I1 suite `5980e70`).
 
-This matrix records actual results from this branch. Product defects are listed in `artifacts/i1/defects.md` (DEF-1, DEF-2, DEF-3); failing tests are retained as evidence and were not weakened or skipped.
+This matrix records actual results from this branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), and R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle. DEF-1 (`Q03` crash after scheduler accept before ACK) remains pending for R11; its two failing proof tests are retained, not weakened or skipped. Historical defect details are in `artifacts/i1/defects.md`.
 
 ## Environment and validation runs
 
-- OS/Python: Linux x86_64, Python 3.12.3, pytest 9.2.0; venv `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-i1` (`pip install -e ".[test]" setuptools wheel`).
-- Integration/e2e: `pytest -q tests/integration tests/e2e` → **4 failed, 64 passed** (80 s), log `artifacts/i1/final-integration-e2e.log`. The only failures are the DEF-1/DEF-2/DEF-3 proof tests below; all pre-existing legacy e2e tests and all other new integration/e2e tests pass.
-- Unit evidence (referenced files): `pytest -q` on 24 unit files → **1125 passed** (61 s, `artifacts/i1/pytest-unit-referenced.log`); `tests/test_gateway.py tests/test_gateway_production.py` → **177 passed** (`artifacts/i1/pytest-gateway-extra.log`); `tests/test_gateway_e2e.py tests/test_gateway_multijob.py` → **33 passed**; `tests/test_fake_slurm.py` → **10 passed**. No referenced unit test failed or was skipped.
-- Wheel smoke (T04): copied `src` + `pyproject.toml` to a temp dir, `pip wheel --no-deps --no-build-isolation`, installed into a fresh venv (dependencies resolved from the local pip cache/PyPI — environment prerequisite: populated pip cache or package index access), ran installed entry points and inspected installed bundle/manifest. PASSED (`test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`).
-- All tests are fake Slurm/SSH only (FakeSlurm, RecordingSlurmHelper, MuxTestHarness, StubSlurmTransport); ephemeral localhost ports only; per-test `tmp_path` state; no live cluster/credentials contacted. No test binds port 31000.
+- OS/Python: Linux x86_64, Python 3.12.3, pytest 9.2.0; R10 venv `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-r10` (`pip install -e ".[test]" setuptools wheel`).
+- Integration/e2e (R10 current run): `pytest -q tests/integration tests/e2e` → **2 failed, 74 passed** (`81.67 s`), log `artifacts/r10/integration-e2e.log`. The only failures are the two DEF-1 `after_accept` Q03 cases (direct/mux); all pre-existing legacy e2e tests and all other integration/e2e tests pass.
+- R9 unit evidence: focused changed-area suite → **931 passed** (`artifacts/r9/focused-tests.log`); standalone helper/plan/transport/mux and gateway lifecycle coverage documented in `artifacts/r9/notes.md`.
+- I1 baseline unit evidence (referenced files, not rerun in R10): `pytest -q` on 24 unit files → **1125 passed** (61 s, `artifacts/i1/pytest-unit-referenced.log`); `tests/test_gateway.py tests/test_gateway_production.py` → **177 passed** (`artifacts/i1/pytest-gateway-extra.log`); `tests/test_gateway_e2e.py tests/test_gateway_multijob.py` → **33 passed**; `tests/test_fake_slurm.py` → **10 passed**. No referenced unit test failed or was skipped.
+- Wheel smoke (T04): copied `src` + `pyproject.toml` to a temp dir, `pip wheel --no-deps --no-build-isolation`, installed into a fresh venv (dependencies resolved from the local pip cache/PyPI — environment prerequisite: populated pip cache or package index access), ran installed entry points and inspected installed bundle/manifest. PASSED (`test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`); R10 added explicit manifest `ATTACH`/`DETACH` operations and remote-cost assertions.
+- All tests are fake Slurm / loopback SSH only: FakeSlurm, RecordingSlurmHelper, MuxTestHarness (R10 CR2-capable subclass), StubSlurmTransport, plus R10's real bundled `computemcp-slurm-ops.py` with a stub login provision script and an in-process AsyncSSH container. Ephemeral localhost ports only; per-test `tmp_path` state; no live cluster/credentials contacted. No test binds port 31000.
 
 ## Per-ID evidence and results (32 IDs)
 
@@ -48,7 +49,7 @@ This matrix records actual results from this branch. Product defects are listed 
 - **Unit evidence:** `tests/test_slurm_plan.py::test_c05_worked_example_from_include_renders_1_2_4_gpus`; `tests/test_config.py::test_c05_worked_example_loads_through_include_and_renders_1_2_4_gpus`; `tests/test_config.py::test_config_example_loads_through_real_loader`
 - **Integration/e2e evidence:** `tests/integration/test_legacy_regression.py::test_c05_worked_example_include_preview_cli_mcp_renders_1_2_4_gpus`
 - **Result on this branch:** **PASSED**
-- **Note:** S5b docs/config-example/skill updates are not in this branch; C05 uses the guide worked-example fixture and E02 verifies real parser/help/MCP tool registrations. Refresh docs-evidence after S5b/L3.
+- **Note:** C05 uses the guide worked-example fixture; R9 updated `docs/slurm-managed-queues.md` and `docs/troubleshooting.md`, and E02 verifies the real parser/help/MCP tool registrations. Confirm final docs/skill scope on the integrated branch.
 
 ### P01
 
@@ -61,14 +62,14 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Try shared create, connect/refresh, no-ID exec, PTY, file access and reused job after revocation; no implicit allocation or cross-queue access; allowed operator cleanup survives.
 - **Unit evidence:** `tests/test_quota_config.py::test_p02_reduced_grants_take_effect_and_revoked_principal_is_denied`; `tests/test_auth.py::test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache`; `tests/test_jobs_hardening.py::test_p02_shared_job_is_charged_once_to_creator_and_obeys_pool_limits`; `tests/test_jobs_hardening.py::test_p02_shared_and_private_share_queue_limit_without_bypass`; `tests/test_jobs_hardening.py::test_p02_revoked_shared_grant_blocks_new_but_operator_cleanup_works`; `tests/test_jobs_hardening.py::test_p02_profiled_target_rejects_raw_parameters_in_job_request`; `tests/test_gateway_multijob.py::test_shared_reuse_and_conflict`; `tests/test_gateway_multijob.py::test_job_commands_require_live_route_without_opening`; `tests/test_gateway_multijob.py::test_two_clients_visibility_and_auth`; `tests/e2e/test_fixture_gaps.py::test_non_slurm_open_starts_nothing_and_sbatch_is_actionable`; `tests/e2e/test_fixture_gaps.py::test_job_id_authorization_foreign_equals_unknown`
-- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revocation_no_cross_queue`; `tests/integration/test_principal_isolation.py::test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_jobs`
+- **Integration/e2e evidence:** `tests/integration/test_policy_http_enforcement.py::test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revocation_no_cross_queue`; `tests/integration/test_principal_isolation.py::test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_jobs`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_submit_attach_exec_pty_files_detach_cancel (foreign job/exec/files/detach 404, no implicit allocation)`
 - **Result on this branch:** **PASSED**
 
 ### P03
 
 - **Pass condition:** Two principals sharing one login; hidden alias, draft, job and cached inventory; no foreign record or metadata via lists, errors, pagination, status or logs.
 - **Unit evidence:** `tests/test_slurm_policy.py::test_p03_hidden_queue_indistinguishable_from_unknown_and_not_in_capabilities`; `tests/test_slurm_policy.py::test_p03_default_and_grant_denials_do_not_name_hidden_queues`; `tests/test_slurm_policy.py::test_p03_plan_summary_is_sanitized_and_secret_free`; `tests/test_slurm_policy.py::test_p03_unauthorized_target_and_unknown_target_do_not_leak`; `tests/test_slurm_inspect.py::test_p03_hidden_queue_and_partition_identical_to_absent`; `tests/test_slurm_inspect.py::test_p03_jobs_accounting_diagnose_and_cursor_isolation`; `tests/test_slurm_cli.py::test_p03_foreign_and_unknown_responses_identical_no_leakage_across_cli_mcp_shim`; `tests/test_jobs_hardening.py::test_p03_foreign_request_id_is_owner_scoped_and_hidden_alias_denied`; `tests/test_gateway.py::test_session_isolation_between_clients`; `tests/test_gateway.py::test_discovery_hides_unauthorized_targets`; `tests/test_gateway_multijob.py::test_two_clients_visibility_and_auth`; `tests/e2e/test_fixture_gaps.py::test_job_id_authorization_foreign_equals_unknown`
-- **Integration/e2e evidence:** `tests/integration/test_principal_isolation.py::test_p03_two_principals_shared_login_lists_errors_pagination_status_logs_cache_isolated`
+- **Integration/e2e evidence:** `tests/integration/test_principal_isolation.py::test_p03_two_principals_shared_login_lists_errors_pagination_status_logs_cache_isolated`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_submit_attach_exec_pty_files_detach_cancel (foreign private job/exec/files/detach indistinguishable 404)`
 - **Result on this branch:** **PASSED**
 
 ### P04
@@ -103,16 +104,17 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Kill process before persistence, after durable intent, after scheduler acceptance and before acknowledgment; no uncharged submit or automatic duplicate; ambiguous state retains cost.
 - **Unit evidence:** `tests/test_jobs_recovery.py::test_q03_crash_before_persistence_is_safe_to_retry`; `tests/test_jobs_recovery.py::test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_authorize_before_submit_never_redispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_scheduler_accept_before_ack_recovers_by_identity`; `tests/e2e/test_crash_matrix.py::test_submission_window_recovers_without_resubmit`; `tests/e2e/test_crash_matrix.py::test_ready_window_restores_endpoints_without_resubmit`
-- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack (direct/mux; before_persist, after_intent, before_ack pass; after_accept fails DEF-1)`
-- **Result on this branch:** **FAILED (DEF-1: after_accept crash does not reconcile scheduler id by managed identity; charge held/no duplicate pass)**
-- **Defect:** DEF-1 (`artifacts/i1/defects.md`). before_persist/after_intent/before_ack pass for direct and mux; after_accept fails recovery assertion while retaining charge and avoiding duplicates.
+- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack (direct/mux; before_persist, after_intent, before_ack pass; after_accept fails DEF-1)`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_incomplete_binding_and_missing_settings_fail_closed`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_real_helper_insecure_settings_rejected_without_sbatch`
+- **Result on this branch:** **FAILED (DEF-1 only: after_accept crash does not reconcile scheduler id by managed identity; charge held/no duplicate pass)**
+- **Defect:** DEF-1 (`artifacts/i1/defects.md`, pending R11). R9 fixed DEF-2/DEF-3 and R10 aligned fixtures/hooks; before_persist/after_intent/before_ack pass for direct and mux; the two after_accept cases retain charge and avoid duplicates, and incomplete binding/settings fail closed (409/422) with zero legacy attach or duplicate submit.
 
 ### Q04
 
 - **Pass condition:** Pending, running, suspended, requeued, cancelled, detached, accounting delay, terminal repeated twice; full charge through uncertainty, one release only on authoritative evidence.
 - **Unit evidence:** `tests/test_jobs_recovery.py::test_q04_suspended_requeued_detached_delayed_and_terminal_charge_once`; `tests/test_jobs_hardening.py::test_counted_state_holds_the_slot_until_a_definitive_release`; `tests/test_jobs_hardening.py::test_cancelling_holds_the_slot_until_terminal_is_confirmed`; `tests/test_jobs_hardening.py::test_route_loss_restart_and_unknown_reply_never_release`
-- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice`
+- **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_submit_attach_exec_pty_files_detach_cancel`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_restart_reattaches_via_persisted_binding`
 - **Result on this branch:** **PASSED**
+- **R9/R10 note:** typed `ATTACH`/`DETACH`, attach-on-poll readiness and explicit detach keep the full charge without `scancel`; terminal observation releases once.
 
 ### Q05
 
@@ -167,9 +169,9 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Reject first GPU representation; accept second under approved pair; exact final TOML round-trip and tested digest; bounded attempts, zero submissions.
 - **Unit evidence:** `tests/test_slurm_draft.py::test_d02_gpu_representation_rejected_then_second_revision_passes_round_trip`; `tests/test_slurm_draft.py::test_d02_attempt_budget_shared_across_revisions_zero_submissions`; `tests/test_slurm_transport.py::test_renderer_revision_alignment_and_rendered_test_only_validates`
-- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissions`
-- **Result on this branch:** **PASSED on F1 RecordingSlurmHelper; real-helper path BLOCKED by DEF-2**
-- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissions`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_test_only_constraints_effective_plan`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_submit_protocol_flags_effective_argv`
+- **Result on this branch:** **PASSED (fake helper + real bundled helper TEST_ONLY/SUBMIT)**
+- **R9/R10 note:** DEF-2/DEF-3 fixed by R9; R10 aligned per-test `container.storage-root` and bundle fixtures so the real-helper path passes with zero submissions on TEST_ONLY.
 
 ### D03
 
@@ -182,9 +184,9 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Test a configured queue and a draft via gatewayctl and MCP; try mixed payload; only dedicated TEST_ONLY path; tests never enter JobManager.submit or create jobs.
 - **Unit evidence:** `tests/test_slurm_draft.py::test_d04_dedicated_test_only_for_configured_queue_and_draft`; `tests/test_slurm_draft.py::test_d04_test_plan_path_and_mixed_payload_rejection`; `tests/test_slurm_draft.py::test_d04_rate_limiter_min_interval_and_queue_attempt_bounds`; `tests/test_slurm_transport.py::test_d04_test_only_path_never_touches_job_manager_or_submits`; `tests/test_slurm_cli.py::test_d04_configured_and_draft_tests_only_dedicated_route_no_job_manager`; `tests/test_mcp_server.py::test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload`; `tests/test_control.py::test_control_target_sbatch_test_selector_body_and_exit_codes`; `tests/test_control.py::test_control_target_sbatch_test_rejects_mixed_payload_before_gateway`
-- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixed_rejected_no_job (direct/mux)`
-- **Result on this branch:** **PASSED on F1 RecordingSlurmHelper; real-helper path BLOCKED by DEF-2/DEF-3**
-- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+- **Integration/e2e evidence:** `tests/integration/test_draft_testonly_http.py::test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixed_rejected_no_job (direct/mux)`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_test_only_constraints_effective_plan`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_submit_protocol_flags_effective_argv`
+- **Result on this branch:** **PASSED (fake helper + real bundled helper TEST_ONLY)**
+- **R9/R10 note:** R9 fixed DEF-2/DEF-3; TEST_ONLY remains zero-submit and never requires managed settings/prepare, and never enters JobManager/JobStore admission.
 
 ### D05
 
@@ -197,16 +199,17 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Fake executables record exact argv, stdin and environment across tests and inspection; no shell interpolation, arbitrary scripts, hostile env, injected flags, host bash or raw command.
 - **Unit evidence:** `tests/test_slurm_transport.py::test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_typed_stdin`; `tests/test_slurm_transport.py::test_t01_helper_environment_rejects_hostile_overrides`; `tests/test_ssh_backend.py::test_t01_run_helper_fixed_argv_clean_env_and_bounded_io`; `tests/test_slurm_helper.py::test_test_only_invokes_fixed_sbatch_records_exact_argv_stdin_env`; `tests/test_slurm_helper.py::test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env`; `tests/test_slurm_helper.py::test_submit_runs_fixed_parsable_sbatch_and_returns_binding`; `tests/test_slurm_helper.py::test_helper_rejects_arbitrary_argv_without_executing`
-- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell_hostile_env (inspect clean-env path: PASSED)`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_test_only_constraints_effective_plan (FAILED: DEF-2)`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_submit_protocol_flags_effective_argv (FAILED: DEF-3)`
-- **Result on this branch:** **FAILED (DEF-2 real TEST_ONLY constraint_mismatch; DEF-3 real SUBMIT missing --comment; clean-env inspect path passed)**
-- **Defect:** DEF-2/DEF-3 (`artifacts/i1/defects.md`). Fake-helper tests pass; real bundled-helper TEST_ONLY/SUBMIT paths fail and are proven by the failing T01 tests.
+- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell_hostile_env`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_test_only_constraints_effective_plan`; `tests/integration/test_transport_direct_mux.py::test_t01_real_helper_submit_protocol_flags_effective_argv`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_real_helper_submit_prepare_settings_attach_files_detach_cancel`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_real_helper_insecure_settings_rejected_without_sbatch`
+- **Result on this branch:** **PASSED**
+- **R9/R10 note:** real bundled helper validates `--comment=<correlation_token>`, `--job-name=computemcp-<job_id>` and `--parsable`, runs `prepare` before `sbatch`, writes the protected settings file (0600/header), rejects insecure settings without invoking `sbatch`, and keeps TEST_ONLY zero-submit with clean fixed argv/env; DEF-2/DEF-3 fixed by R9, fixtures aligned by R10.
 
 ### T02
 
 - **Pass condition:** Direct and MaxSessions=1 mux with live PTY, inspect, test, submit, observe, cancel and disconnect; no second session, deadlock, starvation, leaked stream or duplicate command.
 - **Unit evidence:** `tests/test_slurm_transport.py::test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty`; `tests/test_slurm_transport.py::test_t02_direct_max_sessions_one_never_opens_second_session`; `tests/test_slurm_transport.py::test_t02_transport_client_uses_v3_mux_typed_streams_end_to_end`; `tests/test_slurm_transport.py::test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_pty`; `tests/test_mux_protocol.py::test_v3_negotiation_and_typed_stream_exchange`; `tests/test_mux_protocol.py::test_fair_round_robin_across_streams`; `tests/test_mux_protocol.py::test_typed_stream_timeout_cancel_oversize_and_fair_scheduling`; `tests/test_mux_helper.py::test_v3_typed_operations_dispatch_to_fixed_sibling_helper_with_clean_env`; `tests/test_mux_helper.py::test_typed_cancel_kills_only_target_child_and_other_streams_continue`; `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
-- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_pty (direct/mux)`; `tests/e2e/test_managed_lifecycle_e2e.py::test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_disconnect (direct/mux)`
+- **Integration/e2e evidence:** `tests/integration/test_transport_direct_mux.py::test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_pty (direct/mux; observe RUNNING -> typed ATTACH -> ready -> cancel -> DETACH)`; `tests/e2e/test_managed_lifecycle_e2e.py::test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_disconnect (direct/mux)`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_submit_attach_exec_pty_files_detach_cancel (direct/mux)`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_restart_reattaches_via_persisted_binding (direct/mux)`
 - **Result on this branch:** **PASSED**
+- **R9/R10 note:** direct+mux managed submit/attach/exec/PTY/files/detach/cancel and restart/reattach via the persisted binding are covered with one submission, no second session, no leaked resources, and no duplicate frames.
 
 ### T03
 
@@ -219,8 +222,9 @@ This matrix records actual results from this branch. Product defects are listed 
 
 - **Pass condition:** Install built wheel in a clean environment and inspect packaged helpers, entry points and help; matching bundle revision and all declared interfaces present.
 - **Unit evidence:** `tests/test_bundle.py::test_t04_bundle_ships_typed_helper_manifest_revision_and_modes`; `tests/test_bundle.py::test_t04_load_bundle_rejects_missing_or_mismatched_manifest`; `tests/test_slurm_transport.py::test_t04_bundle_manifest_revision_and_fixed_helper_path`; `tests/test_slurm_transport.py::test_t04_manifest_validation_rejects_revision_and_file_mismatch`; `tests/test_slurm_transport.py::test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest`; `tests/test_slurm_cli.py::test_t04_wheel_entry_points_manifest_package_data_and_help`; `tests/test_slurm_helper.py::test_bundle_manifest_matches_helper_capabilities_and_files`; `tests/test_slurm_helper.py::test_bundle_loader_includes_helper_and_manifest_with_legacy_files`; `tests/test_slurm_helper.py::test_built_wheel_ships_typed_helper_and_manifest`; `tests/test_bundle.py::test_package_data_ships_mux_helper_in_built_wheel`
-- **Integration/e2e evidence:** `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`
+- **Integration/e2e evidence:** `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_manifest_and_capabilities_expose_attach_detach`
 - **Result on this branch:** **PASSED**
+- **R9/R10 note:** bundle manifest revision 1 declares `ATTACH`/`DETACH` (remote cost 1 each); installed wheel and gateway capabilities expose both.
 
 ### E01
 
@@ -235,7 +239,7 @@ This matrix records actual results from this branch. Product defects are listed 
 - **Unit evidence:** `tests/test_slurm_draft.py::test_e02_precondition_errors_and_result_serialization_deterministic`; `tests/test_slurm_cli.py::test_e02_cli_http_mcp_same_request_and_diagnostic_error`; `tests/test_slurm_cli.py::test_e02_all_documented_commands_parse_with_help`; `tests/test_control.py::test_parser_accepts_slurm_interface_commands`; `tests/test_control.py::test_parser_help_documents_new_commands_and_flags`; `tests/test_control.py::test_control_slurm_inspect_posts_closed_operation_bodies`; `tests/test_control.py::test_control_target_draft_posts_closed_body`; `tests/test_control.py::test_control_target_sbatch_queue_walltime_body_and_offline_dry_run`; `tests/test_control.py::test_control_target_sbatch_test_selector_body_and_exit_codes`; `tests/test_control.py::test_control_job_diagnose_posts_diagnose_and_renders`; `tests/test_mcp_server.py::test_slurm_tools_registered_with_closed_schemas`; `tests/test_mcp_server.py::test_job_start_forwards_queue_walltime_and_preserves_legacy_body`; `tests/test_mcp_server.py::test_job_preview_forwards_closed_body_and_rejects_unknown_kind`; `tests/test_mcp_server.py::test_slurm_tool_forwards_closed_operations_and_rejects_mismatches`; `tests/test_mcp_server.py::test_target_draft_tool_forwards_body_and_rejects_raw_overrides`; `tests/test_mcp_server.py::test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload`; `tests/test_mcp_server.py::test_job_diagnose_tool_route_and_structured_error_mapping`; `tests/test_mcp_server.py::test_status_passthrough_includes_slurm_capabilities`
 - **Integration/e2e evidence:** `tests/e2e/test_parity_e2e.py::test_e02_cli_http_mcp_same_fixture_plan_costs_denial_redaction_documented_commands`
 - **Result on this branch:** **PASSED**
-- **Note:** S5b docs/config-example/skill updates are not in this branch; C05 uses the guide worked-example fixture and E02 verifies real parser/help/MCP tool registrations. Refresh docs-evidence after S5b/L3.
+- **Note:** C05 uses the guide worked-example fixture; R9 updated `docs/slurm-managed-queues.md` and `docs/troubleshooting.md`, and E02 verifies the real parser/help/MCP tool registrations. Confirm final docs/skill scope on the integrated branch.
 
 ### E03
 
@@ -244,13 +248,25 @@ This matrix records actual results from this branch. Product defects are listed 
 - **Integration/e2e evidence:** `tests/integration/test_audit_redaction.py::test_e03_audit_success_rejection_timeout_malformed_rate_limit_no_secrets_scripts_raw_output_foreign_ids`
 - **Result on this branch:** **PASSED**
 
+## R9 CR2 / R10 alignment coverage
+
+R9 (`993b4eb`) implemented the CR2 managed lifecycle: canonical bound SUBMIT rendering (`--comment`, `--job-name`, `--parsable`, protected settings path), schema-v2 frozen binding/settings persisted before dispatch, helper protocol 1 `prepare` before `sbatch` plus typed `ATTACH`/`DETACH`, mux v3 operation caps, gateway attach-on-poll/restart reattach via persisted binding, `POST /v1/jobs/{job_id}/detach`, and fail-closed missing/incomplete bindings/settings.
+
+R10 aligned the I1 acceptance suite to that contract:
+
+- `managed_raw()` now carries a valid `container` block with an absolute shell-safe per-test `tmp_path` `storage-root`; every I1 caller and `open_managed` pass per-test state paths; `reserve_intent` spies forward `settings_factory` without bypassing fail-closed admission.
+- An R9-capable fake helper/harness adds typed `ATTACH`/`DETACH` recording while preserving TEST_ONLY validation, clean-env/zero-real-submission invariants and MaxSessions accounting.
+- New `tests/integration/test_managed_lifecycle_cr2.py` covers direct+mux managed submit/attach/exec/PTY/files/detach/cancel (loopback AsyncSSH container), restart/reattach via persisted binding (generation increment, no resubmit, legacy provisioner never called), incomplete binding and missing/invalid `storage-root` fail closed (409/422, no legacy attach, no duplicate submit, charge retained), manifest/capability `ATTACH`/`DETACH`, real bundled helper submit/prepare/settings 0600/attach/files/detach/cancel, and insecure-settings rejection without `sbatch`.
+- Existing T01/T02/e2e T02 and T04 wheel-smoke assertions were strengthened for CR2 protocol flags, settings/binding, attach/detach and manifest operations; pre-existing legacy e2e files were left untouched.
+
 ## Site-dependent / unverified limitations
 
 - Real Slurm scheduler/version behavior: exact `sinfo`/`squeue`/`sacct`/`sacctmgr` formats, private accounting, site plugins for `sbatch --test-only`, association/billing visibility, and scheduler-side account/QoS enforcement were not exercised; only fixed fake outputs/harness were used.
-- Real SSH MaxSessions=1 server behavior: managed direct/mux lifecycle uses F1 `MuxTestHarness` with in-process session accounting; pre-existing legacy e2e tests use in-process AsyncSSH loopback, but the managed typed path was not run against a real sshd.
+- Real login-node provisioning: R9/R10 exercise the shipped helper with a stub `computemcp-provision.sh` and fixed fake Slurm tools; real `prepare`/`attach`/`detach` hooks, container runtime (`apptainer`/`docker`), protected settings permissions, `--export=NONE`, and runtime endpoint probes on site hardware remain operator checks.
+- Real SSH MaxSessions=1/sshd behavior for managed typed direct/mux: R10 uses F1 `MuxTestHarness` for transport accounting and an in-process AsyncSSH loopback container for exec/PTY/SFTP; the managed typed path was not run against a real sshd.
 - Site isolation prerequisites (untrusted container cannot authenticate to Slurm, reach sockets, modify trusted helpers/credentials) and operator-only production bundle deployment/auto-deploy remain site checks.
 - Interactive/MFA route opening and real remote-home expansion were not tested; `open_target` used the route-opener test seam.
-- S5b documentation/skill/config.example/link/doc-contract updates are pending and not part of this branch (base `4f2a2b7`).
+- Final documentation/skill/config-example/doc-contract sweep and operator checklist review remain on the integrated branch; R9 updated the managed-queue and troubleshooting docs.
 - The F2 queue-environments follow-up (QE01-QE23) is out of scope for this branch.
 - Clean-wheel T04 install depends on the container pip cache/package index for third-party dependencies (asyncssh, aiohttp, mcp, tomlkit); wheel contents/entry points/package data/manifest were independently verified.
 - Existing fixed-port-31000 `tests/test_tunnel.py` tests were not rerun as part of the I1 suite (avoided concurrent-port collision); all other referenced unit suites passed.

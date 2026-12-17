@@ -155,6 +155,17 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     assert manifest["bundle_revision"] == 1
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
+    assert manifest["operations"] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    ]
+    assert manifest["remote_costs"]["ATTACH"] == 1
+    assert manifest["remote_costs"]["DETACH"] == 1
     for filename in manifest["files"]:
         assert (bundle_dir / filename).is_file(), filename
     for legacy in manifest["legacy_actions"]:

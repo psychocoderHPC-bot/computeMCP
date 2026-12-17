@@ -22,7 +22,7 @@ import i1_helpers as H
 async def test_e02_cli_http_mcp_same_fixture_plan_costs_denial_redaction_documented_commands(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:

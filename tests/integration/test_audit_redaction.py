@@ -28,7 +28,7 @@ async def test_e03_audit_success_rejection_timeout_malformed_rate_limit_no_secre
     tmp_path, monkeypatch, fake_clock, caplog
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 20
     for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():

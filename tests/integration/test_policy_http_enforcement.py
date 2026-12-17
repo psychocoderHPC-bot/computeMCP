@@ -23,7 +23,7 @@ import i1_helpers as H
 async def test_p01_exact_bound_and_one_over_http_preview_sbatch_cli_mcp_costs_zero_rpc(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["clients"]["A"]["allowed_queues"]["rosi"].append("full")
     raw["targets"]["rosi"]["slurm"]["queues"]["full"] = {
         "partition": "gpu",
@@ -159,7 +159,7 @@ async def test_p01_exact_bound_and_one_over_http_preview_sbatch_cli_mcp_costs_ze
 async def test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revocation_no_cross_queue(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -274,7 +274,7 @@ async def test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revoc
 async def test_p04_direct_http_bypass_raw_nested_conflicting_unknown_zero_launcher_calls(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = H.write_config(tmp_path / "config.toml", raw)
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -398,7 +398,7 @@ async def test_p04_direct_http_bypass_raw_nested_conflicting_unknown_zero_launch
 async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_export_stale_rejected(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -514,7 +514,7 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
             assert (await resp.json())["code"] == "stale_policy"
 
             # Cached inspection is invalidated when access is revoked.
-            await env.gw.apply_config(parse_config(H.managed_raw()))
+            await env.gw.apply_config(parse_config(H.managed_raw(tmp_path)))
             resp = await client.post(
                 "/v1/targets/rosi/slurm",
                 headers=headers_a,
@@ -522,7 +522,7 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
             )
             assert resp.status == 200, await resp.text()
             calls = len(env.helper.requests)
-            revoked = H.managed_raw()
+            revoked = H.managed_raw(tmp_path)
             revoked["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
             await env.gw.apply_config(parse_config(revoked))
             resp = await client.post(
@@ -535,7 +535,7 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
 
             # Replay after default change returns the original job (never
             # relabeled or resubmitted).
-            await env.gw.apply_config(parse_config(H.managed_raw()))
+            await env.gw.apply_config(parse_config(H.managed_raw(tmp_path)))
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=headers_a,
@@ -543,7 +543,7 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
             )
             assert resp.status == 200, await resp.text()
             original = await resp.json()
-            changed_default = H.managed_raw()
+            changed_default = H.managed_raw(tmp_path)
             changed_default["targets"]["rosi"]["slurm"]["default-queue"] = "long"
             await env.gw.apply_config(parse_config(changed_default))
             before = env.helper.submission_requests

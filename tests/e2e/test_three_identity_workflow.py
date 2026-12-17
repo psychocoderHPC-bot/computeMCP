@@ -23,7 +23,7 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
     tmp_path, monkeypatch, fake_clock
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["clients"] = {"admin": {"token": H.ADMIN_TOKEN, "targets": ["*"]}}
     raw["server"] = {"allow_enrollment": True}
     config_path = tmp_path / "config.toml"

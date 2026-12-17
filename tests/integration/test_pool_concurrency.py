@@ -88,11 +88,17 @@ async def _race_worker_async(
     original = store.reserve_intent
     fired = {"done": False}
 
-    def hooked(snapshot, request, plan, *, now=None):
+    def hooked(snapshot, request, plan, *, now=None, settings_factory=None):
         if not fired["done"]:
             fired["done"] = True
             barrier.arrive()
-        return original(snapshot, request, plan, now=now)
+        return original(
+            snapshot,
+            request,
+            plan,
+            now=now,
+            settings_factory=settings_factory,
+        )
 
     store.reserve_intent = hooked
     runner = web.AppRunner(gw.create_app())
@@ -190,7 +196,7 @@ def _run_race(tmp_path, raw, combatants, *, alias=True):
 async def test_q01_two_processes_aliases_barrier_one_charge_one_submit_repeat_principals_http(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 10
     results, state_root, lines = _run_race(
@@ -233,7 +239,7 @@ async def test_q01_two_processes_aliases_barrier_one_charge_one_submit_repeat_pr
 async def test_q02_request_id_race_changed_intent_default_change_gateway_restart_http(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     # Cross-process race on the same request_id: exactly one job/submit.
     results, state_root, lines = _run_race(
@@ -335,7 +341,7 @@ async def test_q06_repeated_drafts_denied_multiple_credentials_restart_rate_wind
     tmp_path, monkeypatch, fake_clock
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 1
     for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():

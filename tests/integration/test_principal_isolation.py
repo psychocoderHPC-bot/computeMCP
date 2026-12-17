@@ -38,7 +38,7 @@ async def _json(resp):
 async def test_p03_two_principals_shared_login_lists_errors_pagination_status_logs_cache_isolated(
     tmp_path, caplog
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["clients"]["D"] = {
         "token": "tok-d",
         "targets": ["rosi"],
@@ -249,7 +249,7 @@ async def test_p03_two_principals_shared_login_lists_errors_pagination_status_lo
 async def test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_jobs(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:

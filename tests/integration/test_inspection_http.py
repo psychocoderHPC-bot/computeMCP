@@ -149,7 +149,7 @@ async def test_i01_partitions_mixed_states_duplicates_shared_nodes_unavailable_p
                 records=[],
                 observed_at=None,
             )
-            modified = H.managed_raw()
+            modified = H.managed_raw(tmp_path)
             modified["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 31
             await env.gw.apply_config(H.parse_config(modified))
             resp = await client.post(
@@ -278,7 +278,7 @@ async def test_i02_heterogeneous_gpus_cpu_smt_missing_memory_projects_unavailabl
 
             # Multiple approved projects and unavailable sacctmgr never invent
             # a billing choice.
-            raw = H.managed_raw()
+            raw = H.managed_raw(tmp_path)
             raw["targets"]["rosi"]["slurm"]["tests"]["gpu-long"]["pairs"] = [
                 {"account": "proj-a", "qos": "normal"},
                 {"account": "proj-b", "qos": "normal"},
@@ -365,7 +365,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
     tmp_path, monkeypatch, fake_clock
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     env = await H.open_managed(tmp_path, raw=raw)
     try:
         async with H.running_client(env.gw) as client:
@@ -812,7 +812,7 @@ async def test_i04_stale_cache_malformed_delimited_json_control_huge_stderr_time
             revision_bump = 40
             for name, result in modes:
                 revision_bump += 1
-                bumped = H.managed_raw()
+                bumped = H.managed_raw(tmp_path)
                 bumped["resource_pools"]["rosi-pool"][
                     "max-inspections-per-minute"
                 ] = revision_bump

@@ -174,7 +174,7 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
     tmp_path, monkeypatch, fake_clock
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["targets"]["rosi"].pop("bundle", None)
     raw["targets"]["rosi"].pop("client_key", None)
     config_path = tmp_path / "config.toml"
@@ -352,7 +352,7 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
     tmp_path, monkeypatch, fake_clock
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -565,7 +565,7 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
 async def test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixed_rejected_no_job(
     tmp_path, monkeypatch, mode
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
         test_policy["min-interval-seconds"] = 0
     config_path = tmp_path / "config.toml"
@@ -811,7 +811,7 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
 
     # --- Part B: complete draft installer preview/apply/rerun/conflict ----
     def complete_raw():
-        raw = H.managed_raw()
+        raw = H.managed_raw(tmp_path)
         raw["targets"]["rosi"].pop("bundle", None)
         raw["targets"]["rosi"].pop("client_key", None)
         for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():

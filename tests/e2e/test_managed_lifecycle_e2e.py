@@ -45,7 +45,34 @@ async def test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_discon
             )
             assert resp.status == 200, await resp.text()
             job = await resp.json()
+            job_id = job["job_id"]
+            record = env.gw.job_store.load_record(job_id)
+            assert record.has_managed_binding is True
+            assert record.settings_path.endswith(
+                f"/rosi/state/jobs/{job_id}/srun-rosi.settings"
+            )
+            assert (
+                f"--job-name=computemcp-{job_id}"
+                in record.rendered_sbatch_argv
+            )
+            # Observe RUNNING so the typed poll attaches and publishes
+            # readiness through the same direct/mux session.
+            env.helper.set_result(
+                "OBSERVE",
+                status="ok",
+                code="ok",
+                records=[
+                    {
+                        "scheduler_id": "55555",
+                        "state": "RUNNING",
+                        "partition": "gpu-debug",
+                    }
+                ],
+            )
             await env.gw.poll_jobs_once()
+            ready = env.gw.job_store.load_record(job_id)
+            assert ready.state == "ready"
+            assert ready.charged is True
             # Live PTY traffic on the separate container route.
             await env.harness.open_route("container")
             pty = await env.harness.open_pty(route="container")
@@ -58,6 +85,11 @@ async def test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_discon
                 f"/v1/jobs/{job['job_id']}/cancel", headers=headers
             )
             assert resp.status == 200 and (await resp.json())["state"] == "stopping"
+            ops = [cmd.command for cmd in env.harness.commands]
+            assert ops[:3] == ["INSPECT", "TEST_ONLY", "SUBMIT"]
+            assert "OBSERVE" in ops
+            assert "ATTACH" in ops
+            assert ops[-2:] == ["CANCEL", "DETACH"]
             await env.harness.disconnect("rosi")
             resp = await client.post(
                 "/v1/targets/rosi/slurm",

@@ -22,7 +22,7 @@ import i1_helpers as H
 async def test_d05_operator_preview_apply_through_cli_and_real_loader_config_unchanged_and_idempotent(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["targets"]["rosi"].pop("bundle", None)
     raw["targets"]["rosi"].pop("client_key", None)
     for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():

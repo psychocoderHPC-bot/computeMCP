@@ -71,7 +71,7 @@ async def test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     cfg = parse_config(raw)
     gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
 
@@ -143,24 +143,25 @@ async def test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell
 async def test_t01_real_helper_submit_protocol_flags_effective_argv(
     tmp_path, fake_slurm_env
 ):
-    """T01 real bundled helper SUBMIT must carry required protocol flags.
+    """T01 real bundled helper SUBMIT carries CR2 protocol flags and binding.
 
-    EXPECTED DEFECT: SlurmOpsTransport.submit_plan forwards plan.rendered
-    (which only adds --parsable) and never appends --comment=<correlation_token>
-    or --job-name; the bundled helper requires the matching --comment and
-    rejects every real managed submission with constraint_mismatch.
+    The shipped helper enforces the canonical --comment/--job-name/--parsable
+    argv and a prepare-created protected settings file before invoking sbatch.
     """
 
     fake_slurm = fake_slurm_env
     H.default_fake_slurm_partitions(fake_slurm)
     tools_dir = H.make_clean_tools(tmp_path, fake_slurm)
-    runner = H.LocalHelperRunner(cwd=H.BUNDLE_DIR)
+    bundle_dir = H.make_managed_bundle_with_stub(tmp_path)
+    runner = H.LocalHelperRunner(cwd=bundle_dir)
     transport = SlurmOpsTransport(
-        deploy_dir=str(H.BUNDLE_DIR),
+        deploy_dir=str(bundle_dir),
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    cfg = parse_config(H.managed_raw())
+    raw = H.managed_raw(tmp_path)
+    raw["targets"]["rosi"]["bundle"]["deploy-dir"] = str(bundle_dir)
+    cfg = parse_config(raw)
     gw = Gateway(cfg, state_root=tmp_path / "state-sub", slurm_transport=transport)
 
     async def opener(target, route, factor=None, generation=0):
@@ -186,20 +187,39 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
                     f"correlation_token={detail.get('correlation_token')}"
                 )
             job = await resp.json()
+            job_id = job["job_id"]
             assert job["state"] == "pending"
             assert job["slurm_job_id"]
             assert fake_slurm.real_submissions == 1
+            record = gw.job_store.load_record(job_id)
+            assert record.has_managed_binding is True
+            assert record.settings_path == (
+                f"{tmp_path}/rosi/state/jobs/{job_id}/srun-rosi.settings"
+            )
+            settings_file = Path(record.settings_path)
+            assert settings_file.is_file()
+            assert settings_file.stat().st_mode & 0o077 == 0
             real_sbatch = [
                 r for r in fake_slurm.records("sbatch")
                 if not r.test_only
             ][-1]
             assert real_sbatch.has_flag("--parsable")
-            assert any(a.startswith("--comment=") for a in real_sbatch.argv)
+            assert f"--comment={record.correlation_token}" in real_sbatch.argv
+            assert (
+                f"--job-name=computemcp-{job_id}" in real_sbatch.argv
+            )
             assert any(a.startswith("--account=proj") for a in real_sbatch.argv)
             assert any(a.startswith("--gres=gpu:") for a in real_sbatch.argv)
             assert "--test-only" not in real_sbatch.argv
             assert "--wrap" not in real_sbatch.argv
             _assert_fake_record_clean(real_sbatch)
+            scheduler_key = record.slurm_job_id.split(";")[0]
+            scheduler_job = fake_slurm.read_state()["jobs"][scheduler_key]
+            assert scheduler_job["comment"] == record.correlation_token
+            assert scheduler_job["name"] == f"computemcp-{job_id}"
+            assert H.provision_actions(tmp_path / "provision.log") == [
+                "prepare"
+            ]
             # Observe through the typed helper never uses a shell.
             await gw.poll_jobs_once()
             for rec in fake_slurm.records("squeue"):
@@ -223,11 +243,10 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
 async def test_t01_real_helper_test_only_constraints_effective_plan(
     tmp_path, fake_slurm_env
 ):
-    """T01 real bundled helper TEST_ONLY must accept the rendered plan.
+    """T01 real bundled helper TEST_ONLY accepts effective proportional argv.
 
-    EXPECTED DEFECT: SlurmOpsTransport._constraints_from_plan sends the base
-    node shape instead of the effective proportional resources, so the bundled
-    helper rejects the perfectly valid rendered argv with constraint_mismatch.
+    R9 fixed the helper constraint check; the dedicated TEST_ONLY path passes
+    with zero real submissions and records exactly one --test-only sbatch.
     """
 
     fake_slurm = fake_slurm_env
@@ -239,7 +258,7 @@ async def test_t01_real_helper_test_only_constraints_effective_plan(
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    cfg = parse_config(H.managed_raw())
+    cfg = parse_config(H.managed_raw(tmp_path))
     gw = Gateway(cfg, state_root=tmp_path / "state-to", slurm_transport=transport)
 
     async def opener(target, route, factor=None, generation=0):
@@ -315,10 +334,59 @@ async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_p
             )
             assert resp.status == 200, await resp.text()
             job = await resp.json()
+            job_id = job["job_id"]
+            assert job["state"] == "pending"
             assert env.helper.real_submissions == 1
             assert env.helper.submission_requests == 1
-            # Observe state through the same typed session.
+            # CR2: the persisted binding carries canonical protocol flags and
+            # frozen per-job settings under the target storage root.
+            record = env.gw.job_store.load_record(job_id)
+            assert record.has_managed_binding is True
+            assert record.settings["COMPUTEMCP_JOB_ID"] == job_id
+            assert record.settings["COMPUTEMCP_STORAGE_ROOT"] == str(
+                tmp_path / "storage"
+            )
+            assert record.settings_path == (
+                f"{tmp_path}/storage/rosi/state/jobs/{job_id}"
+                "/srun-rosi.settings"
+            )
+            assert "--parsable" in record.rendered_sbatch_argv
+            assert (
+                "--comment=" + record.correlation_token
+                in record.rendered_sbatch_argv
+            )
+            assert (
+                "--job-name=computemcp-" + job_id
+                in record.rendered_sbatch_argv
+            )
+            assert "--test-only" not in record.rendered_sbatch_argv
+            # Observe RUNNING, attach through the same typed session, and
+            # publish readiness (node/endpoints/generation).
+            env.helper.set_result(
+                "OBSERVE",
+                status="ok",
+                code="ok",
+                records=[
+                    {
+                        "scheduler_id": "55555",
+                        "state": "RUNNING",
+                        "partition": "gpu-debug",
+                    }
+                ],
+            )
             await env.gw.poll_jobs_once()
+            ready = env.gw.job_store.load_record(job_id)
+            assert ready.state == "ready"
+            assert ready.charged is True
+            assert ready.node == "n1"
+            assert ready.relay_endpoint == "127.0.0.1:4100"
+            assert ready.container_endpoint == "127.0.0.1:4101"
+            attach_req = [
+                r for r in env.helper.requests if r.get("op") == "ATTACH"
+            ][-1]
+            assert attach_req["managed_job_id"] == job_id
+            assert attach_req["scheduler_id"] == "55555"
+            assert attach_req["settings_path"] == record.settings_path
             # A live PTY on the separate container route must not open a
             # second session on the MaxSessions=1 login route.
             await env.harness.open_route("container")
@@ -363,9 +431,16 @@ async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_p
             ops = [cmd.command for cmd in env.harness.commands]
             assert ops[:3] == ["INSPECT", "TEST_ONLY", "SUBMIT"]
             assert "OBSERVE" in ops
-            assert ops[-1] == "CANCEL"
+            assert "ATTACH" in ops
+            assert ops[-2:] == ["CANCEL", "DETACH"]
             assert set(ops) == {
-                "INSPECT", "TEST_ONLY", "SUBMIT", "OBSERVE", "CANCEL"
+                "INSPECT",
+                "TEST_ONLY",
+                "SUBMIT",
+                "OBSERVE",
+                "ATTACH",
+                "CANCEL",
+                "DETACH",
             }
             request_ids = [cmd.argv[2] for cmd in env.harness.commands]
             assert len(set(request_ids)) == len(request_ids)
@@ -456,7 +531,7 @@ async def test_t03_v2_gateway_v3_helper_bad_version_unknown_frame_timeout_cancel
     session = await harness.open_mux(route="rosi", protocol=2)
     H.managed_helper_results(harness.helper)
     transport = SlurmOpsTransport(session_provider=lambda target: session)
-    cfg = parse_config(H.managed_raw())
+    cfg = parse_config(H.managed_raw(tmp_path))
     gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
 
     async def opener(target, route, factor=None, generation=0):

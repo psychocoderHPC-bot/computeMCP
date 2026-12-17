@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ for _dir in (_TESTS_DIR, _INTEGRATION_DIR):
     if str(_dir) not in sys.path:
         sys.path.insert(0, str(_dir))
 
+import fakes.slurm_ops as _fake_ops  # noqa: E402
 from fakes.slurm_ops import (  # noqa: E402
     Barrier,
     FakeClock,
@@ -73,7 +75,11 @@ def auth(token: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def managed_raw() -> dict:
+def managed_raw(storage_root: str | Path | None = None) -> dict:
+    if storage_root is None:
+        root = "/scratch/agent/rosi"
+    else:
+        root = str(storage_root)
     return {
         "clients": {
             "A": {
@@ -127,6 +133,13 @@ def managed_raw() -> dict:
                 "bundle": {
                     "source": "computemcp-slurm",
                     "deploy-dir": "/scratch/agent/bundle",
+                },
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": root,
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "host-home": f"{root}/home",
                 },
                 "slurm": {
                     "resource-pool": "rosi-pool",
@@ -539,6 +552,253 @@ def managed_helper_results(
         code="cancel_requested",
         records=[{"scheduler_id": "55555", "cancel_requested": True}],
     )
+    helper.set_result(
+        "ATTACH",
+        status="ok",
+        code="ok",
+        records=[
+            {
+                "managed_job_id": "job-x",
+                "scheduler_id": "55555",
+                "node": "n1",
+                "relay_endpoint": "127.0.0.1:4100",
+                "container_endpoint": "127.0.0.1:4101",
+            }
+        ],
+    )
+    helper.set_result(
+        "DETACH",
+        status="ok",
+        code="detached",
+        records=[{"managed_job_id": "job-x", "detached": True}],
+    )
+
+
+# ---------------------------------------------------------------------------
+# CR2-capable fake helper/harness (ADD ATTACH/DETACH without editing fakes)
+# ---------------------------------------------------------------------------
+
+_R9_CAPABILITIES = (
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH",
+)
+
+
+class R9RecordingSlurmHelper(RecordingSlurmHelper):
+    """Recording helper that also accepts CR2 ``ATTACH``/``DETACH`` ops."""
+
+    def __init__(
+        self,
+        *,
+        protocol: int = 3,
+        capabilities=_R9_CAPABILITIES,
+        **kwargs,
+    ) -> None:
+        super().__init__(
+            protocol=protocol,
+            capabilities=tuple(capabilities),
+            **kwargs,
+        )
+
+    def _evaluate_in_process(self, request):
+        op = request.get("op")
+        if op not in ("ATTACH", "DETACH"):
+            return super()._evaluate_in_process(request)
+        request_id = request.get("request_id")
+        with self._lock:
+            results = dict(self._results)
+        result = results.get(str(op), {})
+        if not isinstance(result, dict):
+            result = {}
+        response = {
+            "protocol": 1,
+            "request_id": request_id,
+            "op": op,
+            "status": "ok",
+            "code": "",
+            "records": [],
+            "observed_at": self.clock.iso(),
+            "parser_version": "fake-1",
+            "remote_cost": 0,
+        }
+        supported = self.protocol >= 3 and op in self.capabilities
+        if not supported:
+            response["status"] = "unsupported"
+            response["code"] = "unsupported_capability"
+        else:
+            response["status"] = str(result.get("status", "ok"))
+            response["code"] = str(result.get("code", ""))
+            response["records"] = list(result.get("records", []))
+            for key in ("observed_at", "parser_version", "remote_cost"):
+                if key in result:
+                    response[key] = result[key]
+        raw = json.dumps(response, sort_keys=True).encode("utf-8")
+        return raw, response, [], False
+
+
+async def _r9_lifecycle_request(
+    session,
+    op_name: str,
+    payload: Mapping[str, Any] | None,
+    *,
+    request_id: str | None,
+    timeout: float | None,
+):
+    session._require_open()
+    session._check_fault(op_name)
+    req = dict(payload or {})
+    req["op"] = op_name
+    req_id = request_id or req.get("request_id") or session._next_request_id()
+    req["request_id"] = req_id
+    stdin = json.dumps(req, sort_keys=True)
+    if session._request_unsupported(op_name):
+        response = session._unsupported_response(
+            op_name, req_id, session._unsupported_code()
+        )
+    else:
+        if req_id in session._typed_request_ids:
+            session.harness._violation(
+                "duplicate_frame",
+                session=session.session_id,
+                detail=f"duplicate request_id {req_id}",
+            )
+            session.harness.duplicate_frames_detected = True
+            raise _fake_ops.DuplicateFrameError(
+                f"duplicate request_id {req_id}"
+            )
+        session._typed_request_ids.add(req_id)
+        raw = session.harness.helper.handle(req, cwd=session.harness.root)
+        response = json.loads(raw.decode("utf-8"))
+    if session.transport == "direct":
+        argv = (str(session.harness.helper.script_path), op_name, req_id)
+    else:
+        argv = ("computemcp-mux.py", op_name, req_id)
+    session._record_command(
+        op_name,
+        argv,
+        stdin=stdin,
+        stdout=json.dumps(response, sort_keys=True),
+        exit_code=0,
+        extra={"status": response.get("status")},
+    )
+    return response
+
+
+class R9MuxSession(_fake_ops.MuxSession):
+    async def request(
+        self,
+        op: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        op_name = str(op).upper()
+        if op_name in ("ATTACH", "DETACH"):
+            return await _r9_lifecycle_request(
+                self,
+                op_name,
+                payload,
+                request_id=request_id,
+                timeout=timeout,
+            )
+        return await super().request(
+            op, payload, request_id=request_id, timeout=timeout
+        )
+
+
+class R9DirectSession(_fake_ops.DirectSession):
+    async def request(
+        self,
+        op: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        op_name = str(op).upper()
+        if op_name in ("ATTACH", "DETACH"):
+            return await _r9_lifecycle_request(
+                self,
+                op_name,
+                payload,
+                request_id=request_id,
+                timeout=timeout,
+            )
+        return await super().request(
+            op, payload, request_id=request_id, timeout=timeout
+        )
+
+
+class R9MuxTestHarness(MuxTestHarness):
+    """MuxTestHarness with a CR2-capable helper and direct/mux sessions."""
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = 1,
+        protocol: int = 3,
+        timeout: float = 5.0,
+        root: str | Path | None = None,
+        clock: FakeClock | None = None,
+    ) -> None:
+        auto_root = root is None
+        if auto_root:
+            root = tempfile.mkdtemp(prefix="cm-r9-mux-harness-")
+        root_path = Path(root)
+        helper = R9RecordingSlurmHelper(
+            protocol=protocol,
+            root=root_path / "helper",
+            clock=clock,
+        )
+        super().__init__(
+            max_sessions=max_sessions,
+            protocol=protocol,
+            timeout=timeout,
+            helper=helper,
+            root=root_path,
+            clock=clock,
+        )
+        self._owns_root = auto_root
+
+    async def open_mux(self, *, protocol=None, route="default"):
+        if route not in self._routes or not self._routes[route].is_open:
+            await self.open_route(route)
+        route_obj = self._require_route(route)
+        client_protocol = self.protocol if protocol is None else int(protocol)
+        if client_protocol < self.MIN_PROTOCOL or self.protocol < self.MIN_PROTOCOL:
+            self._violation(
+                "bad_version", client=client_protocol, server=self.protocol
+            )
+            raise _fake_ops.UnsupportedProtocolError(
+                f"mux protocol negotiation failed: client={client_protocol} "
+                f"server={self.protocol} minimum={self.MIN_PROTOCOL}"
+            )
+        negotiated = min(client_protocol, self.protocol)
+        session = self._allocate_session(route_obj, "mux")
+        mux = R9MuxSession(
+            self,
+            route_obj,
+            session.session_id,
+            negotiated_protocol=negotiated,
+        )
+        route_obj.sessions.append(mux)
+        self.negotiated_protocol = negotiated
+        return mux
+
+    async def open_direct(self, *, route="default"):
+        if route not in self._routes or not self._routes[route].is_open:
+            await self.open_route(route)
+        route_obj = self._require_route(route)
+        session = self._allocate_session(route_obj, "direct")
+        direct = R9DirectSession(self, route_obj, session.session_id)
+        route_obj.sessions.append(direct)
+        return direct
 
 
 # ---------------------------------------------------------------------------
@@ -585,8 +845,9 @@ async def open_managed(
     provisioner=None,
     route_name: str | None = None,
     configure_default_helper: bool = True,
+    tunnel_mux: bool | None = None,
 ):
-    harness = MuxTestHarness(
+    harness = R9MuxTestHarness(
         max_sessions=max_sessions,
         protocol=3,
         timeout=5.0,
@@ -607,7 +868,11 @@ async def open_managed(
             write_config(config_path, raw)
         cfg = load_config(config_path)
     else:
-        cfg = parse_config(copy.deepcopy(raw if raw is not None else managed_raw()))
+        cfg = parse_config(
+            copy.deepcopy(
+                raw if raw is not None else managed_raw(tmp_path / "storage")
+            )
+        )
     if transport is None:
         transport = SlurmOpsTransport(session_provider=lambda target: session)
     state_root = tmp_path / state_name
@@ -618,9 +883,11 @@ async def open_managed(
         provisioner=provisioner,
     )
 
+    tunnel_uses_mux = (mode == "mux") if tunnel_mux is None else bool(tunnel_mux)
+
     async def opener(target, route_, factor=None, generation=0):
         return ManagedTunnel(
-            mux=session if mode == "mux" else None,
+            mux=session if tunnel_uses_mux else None,
             route=route_,
             deploy_dir="/scratch/agent/bundle",
         )
@@ -792,6 +1059,8 @@ class StubSlurmTransport:
                 "SUBMIT",
                 "OBSERVE",
                 "CANCEL",
+                "ATTACH",
+                "DETACH",
             ],
             "inspect_kinds": [
                 "partitions",
@@ -855,6 +1124,9 @@ class StubSlurmTransport:
         correlation_token: str,
         request_id: str,
         rendered=None,
+        settings=None,
+        settings_path=None,
+        timeout_s=None,
         timeout=None,
     ):
         self.submissions += 1
@@ -864,6 +1136,8 @@ class StubSlurmTransport:
                 "managed_job_id": managed_job_id,
                 "request_id": request_id,
                 "plan_digest": getattr(plan, "plan_digest", None),
+                "settings": dict(settings) if settings else None,
+                "settings_path": settings_path,
             }
         )
         return RemoteResult(
@@ -926,6 +1200,80 @@ class StubSlurmTransport:
                     "scheduler_id": scheduler_id or self.scheduler_id,
                     "cancel_requested": True,
                 },
+            ),
+            observed_at="2023-11-14T22:13:20Z",
+            parser_version="stub-1",
+            remote_cost=1,
+        )
+
+    async def attach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        scheduler_id: str | None,
+        plan_digest: str | None = None,
+        settings=None,
+        settings_path=None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ):
+        self._append(
+            {
+                "op": "ATTACH",
+                "target": getattr(target, "name", str(target)),
+                "managed_job_id": managed_job_id,
+                "scheduler_id": scheduler_id,
+                "settings_path": settings_path,
+            }
+        )
+        return RemoteResult(
+            status="ok",
+            code="ok",
+            records=(
+                {
+                    "managed_job_id": managed_job_id,
+                    "scheduler_id": scheduler_id,
+                    "node": "n1",
+                    "relay_endpoint": "127.0.0.1:4100",
+                    "container_endpoint": "127.0.0.1:4101",
+                },
+            ),
+            observed_at="2023-11-14T22:13:20Z",
+            parser_version="stub-1",
+            remote_cost=1,
+        )
+
+    async def detach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        plan_digest: str | None = None,
+        scheduler_id: str | None = None,
+        settings=None,
+        settings_path=None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ):
+        self._append(
+            {
+                "op": "DETACH",
+                "target": getattr(target, "name", str(target)),
+                "managed_job_id": managed_job_id,
+                "scheduler_id": scheduler_id,
+                "settings_path": settings_path,
+            }
+        )
+        return RemoteResult(
+            status="ok",
+            code="detached",
+            records=(
+                {"managed_job_id": managed_job_id, "detached": True},
             ),
             observed_at="2023-11-14T22:13:20Z",
             parser_version="stub-1",
@@ -1010,6 +1358,75 @@ runpy.run_path({str(fake_module)!r}, run_name="__main__")
         path.write_text(script, encoding="utf-8")
         path.chmod(0o755)
     return tools_dir
+
+
+def make_managed_bundle_with_stub(
+    tmp_path: Path,
+    container_port: int = 43210,
+    *,
+    insecure_settings: bool = False,
+) -> Path:
+    """Copy the shipped bundle and replace its login provision script.
+
+    The stub exercises the CR2 helper protocol (prepare writes a protected
+    per-job settings file; attach publishes ready/container.port and a relay
+    ENDPOINT; detach is a no-op) without running a real container runtime.
+    """
+    dest = tmp_path / "managed-bundle"
+    shutil.copytree(BUNDLE_DIR, dest)
+    log = str(tmp_path / "provision.log")
+    stub = dest / "computemcp-provision.sh"
+    stub.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+ACTION="${1:-}"; JOB_ID="${2:-}"
+LOG=__LOG__
+{
+  printf 'ACTION %s\n' "$ACTION"
+  printf 'JOB_ID %s\n' "$JOB_ID"
+  printf -- '--\n'
+} >> "$LOG"
+if [ "$ACTION" = prepare ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"; SYSTEM="${COMPUTEMCP_SYSTEM:?}"
+  mkdir -p "$STATE"; chmod 700 "$STATE"
+  SETTINGS="$STATE/srun-$SYSTEM.settings"
+  {
+    printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_STATE_DIR=%q\n' "$STATE"
+  } > "$SETTINGS.tmp"
+  chmod __SETTINGS_MODE__ "$SETTINGS.tmp"
+  mv -- "$SETTINGS.tmp" "$SETTINGS"
+elif [ "$ACTION" = attach ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  printf '127.0.0.1\n' > "$STATE/ready"
+  printf '%s\n' __PORT__ > "$STATE/container.port"
+  printf 'ENDPOINT 127.0.0.1:43210\n'
+elif [ "$ACTION" = detach ]; then
+  :
+else
+  exit 2
+fi
+exit 0
+""".replace("__LOG__", repr(log)).replace(
+            "__PORT__", str(int(container_port))
+        ).replace(
+            "__SETTINGS_MODE__", "644" if insecure_settings else "600"
+        ),
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return dest
+
+
+def provision_actions(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [
+        line.split(" ", 1)[1]
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("ACTION ")
+    ]
 
 
 class LocalHelperRunner:

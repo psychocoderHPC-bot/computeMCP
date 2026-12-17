@@ -64,7 +64,7 @@ def _helper_ops(helper, op: str) -> int:
 async def test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack(
     tmp_path, mode, phase
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     state_name = "state"
@@ -81,11 +81,19 @@ async def test_q03_managed_crash_windows_before_persist_after_intent_after_accep
                 original = store.reserve_intent
                 raised = {"done": False}
 
-                def failing_reserve(snapshot, request, plan, *, now=None):
+                def failing_reserve(
+                    snapshot, request, plan, *, now=None, settings_factory=None
+                ):
                     if not raised["done"]:
                         raised["done"] = True
                         raise Crash("before persistence")
-                    return original(snapshot, request, plan, now=now)
+                    return original(
+                        snapshot,
+                        request,
+                        plan,
+                        now=now,
+                        settings_factory=settings_factory,
+                    )
 
                 store.reserve_intent = failing_reserve
                 resp = await client.post(
@@ -198,7 +206,7 @@ async def test_q03_managed_crash_windows_before_persist_after_intent_after_accep
 async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice(
     tmp_path,
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     env = await H.open_managed(tmp_path, raw=raw)
@@ -301,7 +309,7 @@ async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_t
 async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering_caps(
     tmp_path, monkeypatch
 ):
-    raw = H.managed_raw()
+    raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 2
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     config_path = tmp_path / "config.toml"
