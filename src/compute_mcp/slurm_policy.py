@@ -22,7 +22,7 @@ import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from typing import Any, Literal, Mapping, NewType
 
 from . import allocation as allocation_module
@@ -197,12 +197,6 @@ _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
 _DEFAULT_ORIGINS = frozenset(
     {"container", "recipe", "target", "local", "queue", "request"}
-)
-_MERGED_DEFAULT_KEYS = (
-    "nodes",
-    "gpus-per-node",
-    "cpus-per-node",
-    "mem-per-node",
 )
 
 
@@ -2708,87 +2702,12 @@ def _environment_allocation_defaults(
     return defaults
 
 
-def _fallback_validate_environment_defaults(
-    queue_defaults: Mapping[str, object],
-    environment_defaults: Mapping[str, object],
-) -> None:
-    for label, values in (
-        ("queue", queue_defaults),
-        ("environment", environment_defaults),
-    ):
-        nodes = values.get("nodes")
-        if (
-            isinstance(nodes, int)
-            and not isinstance(nodes, bool)
-            and nodes > 1
-        ):
-            partial = [
-                key
-                for key in ("gpus-per-node", "cpus-per-node", "mem-per-node")
-                if values.get(key) is not None
-            ]
-            if partial:
-                raise ConfigError(
-                    f"{label} defaults combine a multi-node allocation with "
-                    f"partial per-node defaults: {', '.join(partial)}"
-                )
-
-
 def _validate_environment_defaults_for(
     profile: QueueProfile, environment: QueueEnvironment
 ) -> None:
-    queue_defaults = _queue_allocation_defaults(profile)
-    env_defaults = _environment_allocation_defaults(environment)
-    helper = getattr(allocation_module, "validate_environment_defaults", None)
-    if helper is not None:
-        helper(
-            queue_defaults=queue_defaults,
-            environment_defaults=env_defaults,
-        )
-    else:
-        _fallback_validate_environment_defaults(queue_defaults, env_defaults)
-
-
-def _fallback_merge_plan_defaults(
-    *,
-    queue_defaults: Mapping[str, object] | None,
-    environment_defaults: Mapping[str, object] | None,
-    explicit_overrides: Mapping[str, object] | None,
-    queue_mode: str | None = None,
-) -> SimpleNamespace:
-    merged: dict[str, object] = {}
-    origins: dict[str, str] = {}
-    for source, values in (
-        ("queue", queue_defaults or {}),
-        ("environment", environment_defaults or {}),
-    ):
-        for key in _MERGED_DEFAULT_KEYS:
-            if key in values and values[key] is not None:
-                merged[key] = values[key]
-                origins[key] = source
-    for key, value in (explicit_overrides or {}).items():
-        if value is None:
-            continue
-        merged[key] = value
-        origins[key] = "request"
-    cleared: list[str] = []
-    nodes = merged.get("nodes", 1)
-    mode = merged.get("mode", queue_mode)
-    if (
-        isinstance(nodes, int)
-        and not isinstance(nodes, bool)
-        and nodes > 1
-        and mode in ("full", "exclusive")
-    ):
-        for key in ("gpus-per-node", "cpus-per-node", "mem-per-node"):
-            if key in merged and origins.get(key) in ("queue", "environment"):
-                del merged[key]
-                del origins[key]
-                cleared.append(key)
-    return SimpleNamespace(
-        overrides=merged,
-        origins=origins,
-        cleared=tuple(cleared),
+    allocation_module.validate_environment_defaults(
+        queue_defaults=_queue_allocation_defaults(profile),
+        environment_defaults=_environment_allocation_defaults(environment),
     )
 
 
@@ -2811,22 +2730,13 @@ def _merge_plan_defaults_for(
         if isinstance(explicit_mode, str)
         else configured_mode
     )
-    helper = getattr(allocation_module, "merge_plan_defaults", None)
-    if helper is not None:
-        result = helper(
-            queue_defaults=queue_defaults,
-            environment_defaults=env_defaults,
-            explicit_overrides=explicit,
-            queue_mode=queue_mode,
-            max_nodes=_effective_max_nodes(profile),
-        )
-    else:
-        result = _fallback_merge_plan_defaults(
-            queue_defaults=queue_defaults,
-            environment_defaults=env_defaults,
-            explicit_overrides=explicit,
-            queue_mode=queue_mode,
-        )
+    result = allocation_module.merge_plan_defaults(
+        queue_defaults=queue_defaults,
+        environment_defaults=env_defaults,
+        explicit_overrides=explicit,
+        queue_mode=queue_mode,
+        max_nodes=_effective_max_nodes(profile),
+    )
     if not isinstance(result.overrides, Mapping) or not isinstance(
         result.origins, Mapping
     ):
@@ -3415,6 +3325,11 @@ def _validate_canonical_environment_config(
             f"target {target.name!r}: queue {profile.name!r} environment "
             f"{environment.name!r} is not a valid plan: {exc.safe_message}"
         ) from exc
+    except ConfigError as exc:
+        raise ConfigError(
+            f"target {target.name!r}: queue {profile.name!r} environment "
+            f"{environment.name!r} is not a valid plan: {exc}"
+        ) from exc
 
 
 def _validate_v2_target_policy(target: TargetConfig, policy: TargetSlurmPolicy) -> None:
@@ -3649,7 +3564,10 @@ def _environment_resolved_defaults(
     profile: QueueProfile,
     environment: QueueEnvironment,
 ) -> dict[str, object]:
-    merged = _merge_plan_defaults_for(profile, environment, {})
+    try:
+        merged = _merge_plan_defaults_for(profile, environment, {})
+    except ConfigError as exc:
+        raise PlanInvalid(str(exc)) from exc
     walltime = (
         environment.walltime_minutes
         if environment.walltime_minutes is not None
@@ -4409,11 +4327,10 @@ def _canonical_environment_fields(
         requested_root_mode=request_root_mode,
         error_cls=PlanInvalid,
     )
-    merged = _merge_plan_defaults_for(
-        profile, environment, explicit_overrides
-    )
     if "mode" in explicit_overrides:
-        nodes_requested = merged.overrides.get("nodes", 1)
+        nodes_requested = explicit_overrides.get(
+            "nodes", environment.nodes or 1
+        )
         if isinstance(nodes_requested, bool) or not isinstance(
             nodes_requested, int
         ) or nodes_requested < 1:
@@ -4427,6 +4344,12 @@ def _canonical_environment_fields(
             raise _invalid_request(
                 "mode changes are not permitted on named queues"
             )
+    try:
+        merged = _merge_plan_defaults_for(
+            profile, environment, explicit_overrides
+        )
+    except ConfigError as exc:
+        raise PlanInvalid(str(exc)) from exc
     walltime = (
         requested_minutes
         if requested_minutes is not None

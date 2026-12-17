@@ -854,6 +854,37 @@ def test_qe03_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
         with pytest.raises(PolicyError):
             _plan(snapshot, queue="gpu-v100", **bad)
 
+    # The max-nodes check in the A1F merge helper is translated at the
+    # resolver boundary instead of leaking a raw ConfigError.
+    with pytest.raises(PlanInvalid) as excinfo:
+        _plan(snapshot, queue="gpu-v100", overrides={"nodes": 3})
+    assert excinfo.value.code == "plan_invalid"
+    assert "max-nodes" in excinfo.value.safe_message
+
+    # The same fail-closed translation applies when a queue max-nodes cap is
+    # lower than the configured allocation cap.
+    low_caps_policy = _complete_policy(
+        v100_profile=dataclasses.replace(
+            _complete_policy().queues["gpu-v100"], max_nodes=1
+        )
+    )
+    _c_low, snap_low, _ = _fixture(policy=low_caps_policy)
+    with pytest.raises(PlanInvalid) as excinfo:
+        _plan(snap_low, queue="gpu-v100", overrides={"nodes": 2})
+    assert excinfo.value.code == "plan_invalid"
+    assert "max-nodes" in excinfo.value.safe_message
+
+    # Named-queue mode changes keep invalid_request semantics even when the
+    # merge helper would reject the multi-node mode first.
+    for bad_mode in ("gpu-proportional", "exclusive"):
+        with pytest.raises(PolicyError) as excinfo:
+            _plan(
+                snapshot,
+                queue="gpu-v100",
+                overrides={"nodes": 2, "mode": bad_mode},
+            )
+        assert excinfo.value.code == "invalid_request"
+
     # Inconsistent environment defaults are rejected at validation time.
     policy = _complete_policy()
     v100 = policy.queues["gpu-v100"]
@@ -875,8 +906,9 @@ def test_qe03_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
     _c_bad, snap_bad, target_bad = _fixture(policy=policy)
     with pytest.raises(ConfigError):
         validate_target_policy(target_bad)
-    with pytest.raises(PolicyError):
+    with pytest.raises(PlanInvalid) as excinfo:
         _plan(snap_bad, queue="gpu-v100", environment="development")
+    assert excinfo.value.code == "plan_invalid"
 
     # CPU-only queue: gpus = [] clears inherited vendor integration and the
     # plan/renderer emits no GPU request.
