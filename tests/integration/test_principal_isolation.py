@@ -39,6 +39,7 @@ async def test_p03_two_principals_shared_login_lists_errors_pagination_status_lo
     tmp_path, caplog
 ):
     raw = H.managed_raw(tmp_path)
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     raw["clients"]["D"] = {
         "token": "tok-d",
         "targets": ["rosi"],
@@ -250,6 +251,7 @@ async def test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_j
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:

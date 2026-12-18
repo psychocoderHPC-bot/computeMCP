@@ -2656,6 +2656,19 @@ def deployment_identity_for(
     return MappingProxyType(identity)
 
 
+def deployment_identity_digest(identity: Mapping[str, object]) -> str:
+    """Canonical digest of a frozen deployment identity mapping.
+
+    Shared by the gateway/operator pending-trust binding and ``jobs`` so the
+    durable ``deployment_binding_digest`` is computed byte-for-byte the same
+    way on both sides.  Keys are sorted, separators are compact, and
+    non-finite values are rejected by the canonical JSON encoder.
+    """
+    if not isinstance(identity, Mapping):
+        raise PlanInvalid("deployment identity must be a mapping")
+    return _digest(dict(identity))
+
+
 def deployment_digest_for(
     target_config: TargetConfig,
     profile: QueueProfile | StubQueue,

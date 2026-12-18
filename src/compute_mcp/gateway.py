@@ -1407,13 +1407,24 @@ class BundleStageProvisioner:
         self, job: "jobcore.JobRecord | str"
     ) -> "jobcore.JobRecord":
         if isinstance(job, jobcore.JobRecord):
+            if job.target != self.target.name:
+                raise jobcore.JobError(
+                    f"job record target {job.target!r} does not match "
+                    f"provisioner route {self.target.name!r}"
+                )
             return job
         store = self.gateway.job_store
-        if store is not None:
-            record = self._find_by_slurm_id(store, str(job))
-            if record is not None:
-                return record
-        raise jobcore.JobError(f"no job record for Slurm id {job!r}")
+        if store is None:
+            raise jobcore.JobError(f"no job record for Slurm id {job!r}")
+        try:
+            record = store.resolve_job_reference(
+                str(job), target=self.target.name
+            )
+        except jobcore.JobNotFound:
+            raise jobcore.JobError(
+                f"no job record for Slurm id {job!r}"
+            ) from None
+        return record
 
     def _record_for_token(
         self, token: str
@@ -1437,10 +1448,13 @@ class BundleStageProvisioner:
     def _find_by_slurm_id(
         store: "jobcore.JobStore", slurm_id: str
     ) -> "jobcore.JobRecord | None":
-        for record in store.scan():
-            if record.slurm_job_id == slurm_id:
-                return record
-        return None
+        # Legacy compatibility helper: only used within a target-scoped
+        # provisioner via ``resolve_job_reference``; a global first-match scan
+        # is never safe because numeric scheduler ids are not unique across
+        # targets or terminal history.
+        raise jobcore.JobError(
+            "unscoped numeric scheduler lookup is refused; resolve by record"
+        )
 
 
 def _stage_digest(parsed: Mapping[str, str]) -> str | None:
@@ -1496,8 +1510,12 @@ class _GatewayScheduler:
     ``jobs.JobManager`` takes one scheduler object; the gateway may resolve a
     different provisioner per target (or have one injected after construction
     by a test).  This binding looks the provisioner up lazily, so injection
-    order never matters.
+    order never matters.  Managed jobs are resolved by the exact durable
+    record identity (never by a global numeric scan); a legacy numeric string
+    is accepted only target-scoped and refuses ambiguity.
     """
+
+    accepts_record_identity = True
 
     def __init__(self, gateway: "Gateway") -> None:
         self._gateway = gateway
@@ -1509,8 +1527,9 @@ class _GatewayScheduler:
         ):
             return await self._gateway._managed_submit_dispatch(record)
         provisioner = self._gateway._provisioner_for_target(record.target)
+        before_digest = record.base_digest
         try:
-            return await _maybe_await(provisioner.submit(record))
+            result = await _maybe_await(provisioner.submit(record))
         except jobcore.SchedulerRejected:
             # A definite refusal: the scheduler never queued the job, so a
             # token lookup could only match an unrelated allocation.
@@ -1527,6 +1546,12 @@ class _GatewayScheduler:
             if recovered is not None:
                 return recovered
             raise
+        # Legacy stage provisioners discover the clean base digest during
+        # submit and mutate the in-memory record.  Persist it under the record
+        # guard before JobManager's CAS acknowledgement reloads the record.
+        if record.base_digest != before_digest:
+            self._gateway._persist_legacy_digest(record, before_digest)
+        return result
 
     async def _recover_by_token(
         self, provisioner: Any, token: str
@@ -1545,24 +1570,47 @@ class _GatewayScheduler:
         value = str(found).strip()
         return value or None
 
-    async def query(self, slurm_job_id: str) -> str | None:
-        record = self._gateway._find_record_by_slurm_id(slurm_job_id)
-        if record is None:
-            return None
-        if self._gateway._record_is_managed(record):
-            return await self._gateway._managed_observe_dispatch(record)
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        return await _maybe_await(provisioner.observe(slurm_job_id))
+    def _resolve_record(
+        self, job: "jobcore.JobRecord | str"
+    ) -> "jobcore.JobRecord | None":
+        return self._gateway._resolve_scheduler_record(job)
 
-    async def cancel(self, slurm_job_id: str) -> None:
-        record = self._gateway._find_record_by_slurm_id(slurm_job_id)
-        if record is None:
+    async def query(
+        self, record: "jobcore.JobRecord | str"
+    ) -> "jobcore.SchedulerObservation | str | None":
+        resolved = self._resolve_record(record)
+        if resolved is None:
+            return None
+        if self._gateway._record_is_managed(resolved):
+            return await self._gateway._managed_observe_dispatch(resolved)
+        targets = getattr(
+            getattr(self._gateway, "config", None), "targets", {}
+        ) or {}
+        if targets and resolved.target not in targets:
+            return jobcore.SchedulerObservation(
+                state=None, status="unavailable", code="target_mismatch"
+            )
+        provisioner = self._gateway._provisioner_for_target(resolved.target)
+        before_digest = resolved.base_digest
+        result = await _maybe_await(provisioner.observe(resolved))
+        if resolved.base_digest != before_digest:
+            self._gateway._persist_legacy_digest(resolved, before_digest)
+        return result
+
+    async def cancel(self, record: "jobcore.JobRecord | str") -> None:
+        resolved = self._resolve_record(record)
+        if resolved is None:
             return
-        if self._gateway._record_is_managed(record):
-            await self._gateway._managed_cancel_dispatch(record)
+        if self._gateway._record_is_managed(resolved):
+            await self._gateway._managed_cancel_dispatch(resolved)
             return
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        await _maybe_await(provisioner.cancel(slurm_job_id))
+        targets = getattr(
+            getattr(self._gateway, "config", None), "targets", {}
+        ) or {}
+        if targets and resolved.target not in targets:
+            raise jobcore.JobError("cancel target is not configured")
+        provisioner = self._gateway._provisioner_for_target(resolved.target)
+        await _maybe_await(provisioner.cancel(resolved))
 
     async def find_by_token(self, token: str) -> str | None:
         token = (token or "").strip()
@@ -1621,6 +1669,7 @@ def _public_job(
     record: "jobcore.JobRecord", *, include_owner: bool = False
 ) -> dict[str, Any]:
     """The caller-facing view of a job; relay ports stay gateway-internal."""
+    readiness = jobcore.job_readiness(record)
     data = {
         "job_id": record.job_id,
         "target": record.target,
@@ -1641,6 +1690,15 @@ def _public_job(
         "updated_at": record.updated_at,
         "ready_at": record.ready_at,
         "terminal_at": record.terminal_at,
+        "scheduler_running": readiness.scheduler_running,
+        "endpoint_published": readiness.endpoint_published,
+        "authenticated_ready": readiness.authenticated_ready,
+        "readiness": {
+            "scheduler_running": readiness.scheduler_running,
+            "endpoint_published": readiness.endpoint_published,
+            "authenticated_ready": readiness.authenticated_ready,
+            "state": readiness.state,
+        },
     }
     if (
         getattr(record, "plan_digest", None) is not None
@@ -2321,16 +2379,29 @@ class Gateway:
         )
         return values == wanted
 
-    def _quota_remaining(self, snapshot, principal: str, plan) -> dict[str, Any]:
+    def _quota_remaining(
+        self, snapshot, principal: str, plan, *, records: Any = None
+    ) -> dict[str, Any]:
         client_cfg = snapshot.config.clients.get(principal)
-        records: list[Any]
-        if self.job_store is not None:
-            try:
-                records = list(self.job_store.scan())
-            except Exception:  # noqa: BLE001 - fail closed as unavailable
-                return {"unavailable": True}
+        if records is None:
+            records_list: list[Any]
+            if self.job_store is not None:
+                try:
+                    store_snapshot = self.job_store.snapshot()
+                except Exception:  # noqa: BLE001 - fail closed as unavailable
+                    return {"unavailable": True, "code": "state_corrupt"}
+                if not store_snapshot.complete:
+                    return {"unavailable": True, "code": "state_corrupt"}
+                records_list = list(store_snapshot.records)
+            else:
+                records_list = []
+        elif isinstance(records, jobcore.JobStoreSnapshot):
+            if not records.complete:
+                return {"unavailable": True, "code": "state_corrupt"}
+            records_list = list(records.records)
         else:
-            records = []
+            records_list = list(records)
+        records = records_list
         active = [
             record
             for record in records
@@ -3311,96 +3382,121 @@ class Gateway:
             return False
         return str(getattr(outcome, "status", "")) == "ok"
 
-    @staticmethod
-    def _managed_binding_row_valid(
-        record: "jobcore.JobRecord", row: Mapping[str, Any]
-    ) -> tuple[str, str, str | None] | None:
-        """Validate one helper binding-recovery row against the persisted job.
+    async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
+        """Whether the helper advertises the verified binding wire contract."""
+        helper = await self._transport_capability_dict(target_cfg)
+        declared = helper.get("managed_binding_v1")
+        # Real transports always materialize this additive manifest capability
+        # as a bool (False for an old helper manifest).  Lightweight in-process
+        # transport doubles that predate the field omit the key; treat only an
+        # explicit False as unsupported so old deployed helpers fail closed.
+        if declared is None:
+            return True
+        return bool(declared)
 
-        Returns ``(scheduler_id, state, user)`` only when the row proves the
-        persisted managed binding: canonical job name (or managed job id),
-        correlation-token comment, physical partition and user ownership.
-        Any missing or conflicting field fails closed.
-        """
-        sid_raw = row.get("scheduler_id")
-        if sid_raw is None or isinstance(sid_raw, bool):
-            return None
-        sid = str(sid_raw).strip()
-        if not re.match(r"^[0-9]{1,20}$", sid):
-            return None
-        state_raw = row.get("state")
-        if not isinstance(state_raw, str) or not state_raw.strip():
-            return None
-        state = state_raw.strip().upper()
-        partition = row.get("partition")
-        if not isinstance(partition, str) or partition != record.partition:
-            return None
-        expected_name = "computemcp-" + record.job_id
-        name_ok = False
-        job_name = row.get("job_name")
-        if job_name is not None:
-            if not isinstance(job_name, str) or job_name != expected_name:
-                return None
-            name_ok = True
-        managed_hint = row.get("managed_job_id")
-        if managed_hint is not None:
-            if not isinstance(managed_hint, str) or managed_hint != record.job_id:
-                return None
-            name_ok = True
-        if not name_ok:
-            return None
-        token = record.correlation_token
-        token_ok = False
-        comment = row.get("comment")
-        if comment is not None:
-            if not isinstance(comment, str) or comment != token:
-                return None
-            token_ok = True
-        corr = row.get("correlation_token")
-        if corr is not None:
-            if not isinstance(corr, str) or corr != token:
-                return None
-            token_ok = True
-        if not token_ok:
-            return None
-        user = row.get("user")
-        if user is not None:
-            if not isinstance(user, str) or not re.match(
-                r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$", user
-            ):
-                return None
-        return sid, state, user
+    def _managed_expectation(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig | None = None,
+    ) -> jobcore.ManagedBindingExpectation:
+        if target_cfg is None:
+            target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.ManagedBindingError(
+                "target_mismatch", "record target is not configured"
+            )
+        policy = getattr(target_cfg, "slurm_policy", None)
+        route_cluster = (
+            getattr(policy, "cluster_id", None) if policy is not None else None
+        )
+        # The route's policy cluster is bound separately from TargetConfig;
+        # expose it to the shared expectation so a frozen record cluster that
+        # disagrees with the route fails closed (and crash recovery learns the
+        # route cluster when the record has none yet).
+        scope = type(
+            "_BindingTargetScope",
+            (),
+            {
+                "name": target_cfg.name,
+                "cluster_id": route_cluster,
+                "user": getattr(target_cfg, "user", None),
+            },
+        )()
+        return jobcore.managed_binding_expectation(
+            record, target_config=scope
+        )
 
     def _verify_binding_evidence(
         self,
         record: "jobcore.JobRecord",
         records: Any,
-    ) -> str | None:
-        if not records:
+        *,
+        target_cfg: TargetConfig | None = None,
+    ) -> jobcore.ManagedBindingEvidence | None:
+        """Verify helper rows with the shared jobs.py binding verifier."""
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError:
             return None
-        found: dict[str, str] = {}
-        users: set[str] = set()
-        user_missing = False
-        for row in records:
-            if not isinstance(row, Mapping):
-                return None
-            checked = self._managed_binding_row_valid(record, row)
-            if checked is None:
-                return None
-            sid, state, user = checked
-            if user is None:
-                user_missing = True
-            else:
-                users.add(user)
-            if sid in found and found[sid] != state:
-                # Conflicting scheduler evidence for one id: never guess.
-                return None
-            found[sid] = state
-        if len(found) != 1 or len(users) > 1:
-            return None
-        if users and user_missing:
-            return None
-        return next(iter(found))
+        return jobcore.verify_managed_binding_records(
+            expectation, list(records or ())
+        )
+
+    def _verify_managed_observe_rows(
+        self,
+        record: "jobcore.JobRecord",
+        expectation: jobcore.ManagedBindingExpectation,
+        records: Any,
+        *,
+        require_terminal_accounting: bool = True,
+    ) -> tuple[jobcore.ManagedBindingEvidence | None, str | None]:
+        """Shared verifier plus terminal accounting-evidence bounds.
+
+        Returns ``(evidence, None)`` or ``(None, failure_code)``.  For a
+        sacct-sourced definitive terminal row the submit/order/interval
+        accounting evidence must also match the durable record (stale or
+        recycled accounting stays unknown and retains the charge).
+        """
+        row_list = list(records or ())
+        evidence = jobcore.verify_managed_binding_records(
+            expectation, row_list
+        )
+        if evidence is None:
+            return None, ("binding_mismatch" if row_list else "binding_not_found")
+        if (
+            require_terminal_accounting
+            and evidence.source == "sacct"
+            and jobcore.scheduler_state_is_terminal(evidence.normalized_state)
+        ):
+            matching = [
+                row
+                for row in row_list
+                if isinstance(row, Mapping)
+                and jobcore.verify_managed_binding_row(expectation, row)
+                == evidence
+            ]
+            if len(matching) != 1 or not jobcore.accounting_evidence_matches(
+                record,
+                evidence,
+                matching[0],
+                expected=expectation,
+            ):
+                return None, "accounting_unavailable"
+        return evidence, None
+
+    @staticmethod
+    def _lifecycle_binding_fields(
+        expectation: jobcore.ManagedBindingExpectation,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "managed_job_id": expectation.managed_job_id,
+            "correlation_token": expectation.correlation_token,
+            "partition": expectation.partition,
+            "site_user": expectation.site_user,
+        }
+        if expectation.cluster is not None:
+            fields["cluster"] = expectation.cluster
+        return fields
 
     async def _managed_recover_binding(
         self, record: "jobcore.JobRecord"
@@ -3432,8 +3528,15 @@ class Gateway:
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None or not self._is_multijob(target_cfg):
             return None
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError:
+            return None
+        if not await self._managed_binding_capability(target_cfg):
+            return None
         transport = self._slurm_transport()
         request_id = "observe-binding-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):
@@ -3441,11 +3544,10 @@ class Gateway:
                     outcome = observe(
                         target_cfg,
                         request_id=request_id,
-                        managed_job_id=record.job_id,
                         scheduler_id=None,
                         plan_digest=record.plan_digest,
-                        correlation_token=token,
                         timeout=25.0,
+                        **fields,
                     )
                 except TypeError:
                     return None
@@ -3461,9 +3563,8 @@ class Gateway:
                         request_id=request_id,
                         op="OBSERVE",
                         plan_digest=record.plan_digest,
-                        managed_job_id=record.job_id,
                         scheduler_id=None,
-                        correlation_token=token,
+                        **fields,
                     ),
                     timeout=25.0,
                 )
@@ -3473,18 +3574,46 @@ class Gateway:
             return None
         if str(getattr(outcome, "status", "")) != "ok":
             return None
-        return self._verify_binding_evidence(
-            record, getattr(outcome, "records", ()) or ()
+        if not record.slurm_job_id:
+            # Recovery binds a previously unknown scheduler id; accounting
+            # bounds still apply to a terminal sacct row.
+            pass
+        evidence, _failure = self._verify_managed_observe_rows(
+            record,
+            expectation,
+            getattr(outcome, "records", ()) or (),
         )
+        return evidence.scheduler_id if evidence is not None else None
 
     async def _managed_observe_dispatch(
         self, record: "jobcore.JobRecord"
-    ) -> str | None:
-        transport = self._slurm_transport()
+    ) -> jobcore.SchedulerObservation:
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
-            return None
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="target_mismatch"
+            )
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError as exc:
+            return jobcore.SchedulerObservation(
+                status="inconclusive", code=exc.code or "binding_mismatch"
+            )
+        if (
+            expectation.scheduler_id is None
+            or not isinstance(record.slurm_job_id, str)
+            or not record.slurm_job_id
+        ):
+            return jobcore.SchedulerObservation(
+                status="inconclusive", code="invalid_scheduler_id"
+            )
+        if not await self._managed_binding_capability(target_cfg):
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="unsupported_capability"
+            )
+        transport = self._slurm_transport()
         request_id = "observe-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):
@@ -3492,23 +3621,20 @@ class Gateway:
                     outcome = observe(
                         target_cfg,
                         request_id=request_id,
-                        managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
                         plan_digest=record.plan_digest,
-                        correlation_token=record.correlation_token,
+                        **fields,
                     )
                 except TypeError:
-                    outcome = observe(
-                        target_cfg,
-                        request_id=request_id,
-                        managed_job_id=record.job_id,
-                        scheduler_id=record.slurm_job_id,
-                        plan_digest=record.plan_digest,
+                    return jobcore.SchedulerObservation(
+                        status="unavailable", code="unsupported_capability"
                     )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
-                    return None
+                    return jobcore.SchedulerObservation(
+                        status="unavailable", code="transport_unavailable"
+                    )
                 from .bundle import LifecycleRequest
 
                 outcome = lifecycle(
@@ -3517,45 +3643,84 @@ class Gateway:
                         request_id=request_id,
                         op="OBSERVE",
                         plan_digest=record.plan_digest,
-                        managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
-                        correlation_token=record.correlation_token,
+                        **fields,
                     ),
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
         except Exception:  # noqa: BLE001 - fail closed, keep charge
-            return None
-        if str(getattr(outcome, "status", "")) != "ok":
-            return None
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="scheduler_unavailable"
+            )
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status != "ok":
+            return jobcore.SchedulerObservation(
+                state=None,
+                status=status or "unavailable",
+                code=code or status or "unavailable",
+            )
         records = getattr(outcome, "records", ()) or ()
-        for row in records:
-            if not isinstance(row, Mapping):
-                continue
-            sid = row.get("scheduler_id")
-            if sid is not None and str(sid) != str(record.slurm_job_id):
-                continue
-            state = row.get("state")
-            if isinstance(state, str) and state.strip():
-                return state.strip()
-        return None
+        evidence, failure_code = self._verify_managed_observe_rows(
+            record, expectation, records
+        )
+        if evidence is None:
+            status = (
+                "unavailable"
+                if failure_code == "accounting_unavailable"
+                else "inconclusive"
+            )
+            return jobcore.SchedulerObservation(
+                state=None,
+                status=status,
+                code=failure_code or "binding_mismatch",
+            )
+        state = evidence.normalized_state
+        if not state:
+            return jobcore.SchedulerObservation(
+                state=None, status="inconclusive", code="invalid_state"
+            )
+        return jobcore.SchedulerObservation(state=state, status="ok")
 
     async def _managed_cancel_dispatch(self, record: "jobcore.JobRecord") -> None:
         transport = self._slurm_transport()
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
             raise jobcore.JobError("cancel target is not configured")
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError as exc:
+            raise jobcore.JobError(
+                f"cancel refused: {exc.code or 'binding_mismatch'}"
+            ) from exc
+        if (
+            expectation.scheduler_id is None
+            or not isinstance(record.slurm_job_id, str)
+            or not record.slurm_job_id
+        ):
+            raise jobcore.JobError("cancel refused: invalid_scheduler_id")
+        if not await self._managed_binding_capability(target_cfg):
+            raise jobcore.JobError(
+                "cancel unavailable: unsupported_capability"
+            )
         request_id = "cancel-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
         try:
             cancel = getattr(transport, "cancel_job", None)
             if callable(cancel):
-                outcome = cancel(
-                    target_cfg,
-                    request_id=request_id,
-                    managed_job_id=record.job_id,
-                    scheduler_id=record.slurm_job_id,
-                    plan_digest=record.plan_digest,
-                )
+                try:
+                    outcome = cancel(
+                        target_cfg,
+                        request_id=request_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        **fields,
+                    )
+                except TypeError:
+                    raise jobcore.JobError(
+                        "cancel unavailable: unsupported_capability"
+                    ) from None
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -3568,8 +3733,8 @@ class Gateway:
                         request_id=request_id,
                         op="CANCEL",
                         plan_digest=record.plan_digest,
-                        managed_job_id=record.job_id,
                         scheduler_id=record.slurm_job_id,
+                        **fields,
                     ),
                 )
             if inspect.isawaitable(outcome):
@@ -3648,16 +3813,94 @@ class Gateway:
     def _provisioner_available(self) -> bool:
         return self.provisioner is not None or self.provisioner_factory is not None
 
+    def _resolve_scheduler_record(
+        self, job: "jobcore.JobRecord | str"
+    ) -> "jobcore.JobRecord | None":
+        """Resolve a scheduler query/cancel argument without numeric guessing.
+
+        A ``JobRecord`` is returned as-is (its route/cluster identity is then
+        validated by the managed binding expectation).  A managed job id
+        resolves through the durable store; a legacy numeric scheduler id is
+        strictly target-scoped (the sole configured target or the calling
+        provisioner's route) and refuses ambiguity across targets or terminal
+        history.
+        """
+        if isinstance(job, jobcore.JobRecord):
+            return job
+        if not isinstance(job, str) or not job.strip():
+            raise jobcore.InvalidJobId(job)
+        store = self.job_store
+        if store is None:
+            return None
+        text = job.strip()
+        scope: str | None = None
+        cluster_scope: str | None = None
+        targets = getattr(getattr(self, "config", None), "targets", {}) or {}
+        if len(targets) == 1:
+            scope, target_cfg = next(iter(targets.items()))
+            cluster_scope = getattr(target_cfg, "cluster_id", None)
+        if re.match(r"^job-[0-9a-f]{32}$", text):
+            try:
+                return store.resolve_job_reference(
+                    text, target=scope, cluster=cluster_scope
+                )
+            except jobcore.JobNotFound:
+                return None
+        if not re.match(r"^[0-9]{1,20}$", text):
+            raise jobcore.AmbiguousJobMatch(job, scope)
+        if scope is not None and hasattr(store, "find_by_scheduler_id"):
+            return store.find_by_scheduler_id(
+                text, target=scope, cluster=cluster_scope
+            )
+        snapshot = (
+            store.snapshot()
+            if hasattr(store, "snapshot")
+            else None
+        )
+        if snapshot is not None:
+            snapshot.require_complete()
+            records = list(snapshot.records)
+        else:
+            records = list(store.scan())
+        matches = [
+            record
+            for record in records
+            if record.slurm_job_id == text
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise jobcore.AmbiguousJobMatch(text, None)
+        return matches[0]
+
     def _find_record_by_slurm_id(
         self, slurm_job_id: str
     ) -> "jobcore.JobRecord | None":
-        if self.job_store is None:
-            return None
-        wanted = str(slurm_job_id)
-        for record in self.job_store.scan():
-            if record.slurm_job_id == wanted:
-                return record
-        return None
+        # Legacy name kept for callers/tests: unique target-scoped lookup only,
+        # never a first-match global scan.
+        return self._resolve_scheduler_record(str(slurm_job_id))
+
+    def _persist_legacy_digest(
+        self, record: "jobcore.JobRecord", before_digest: str | None
+    ) -> None:
+        """Persist a legacy provisioner-discovered base digest before CAS."""
+        store = self.job_store
+        if store is None or record.base_digest == before_digest:
+            return
+        digest = record.base_digest
+
+        def mutate(current: "jobcore.JobRecord"):
+            if current.job_id != record.job_id:
+                return None
+            if current.base_digest == digest:
+                return None
+            current.base_digest = digest
+            return current
+
+        with contextlib.suppress(Exception):
+            store.mutate_record(
+                record.job_id, expected_revision=None, mutate=mutate
+            )
 
     def _managed_records_for_token(
         self, token: str
@@ -3687,12 +3930,19 @@ class Gateway:
             )
         ]
 
-    def _active_shared_records(self, name: str) -> list["jobcore.JobRecord"]:
-        if self.job_store is None:
-            return []
+    def _active_shared_records(
+        self,
+        name: str,
+        *,
+        records: Any = None,
+    ) -> list["jobcore.JobRecord"]:
+        if records is None:
+            if self.job_store is None:
+                return []
+            records = self.job_store.scan()
         active = [
             record
-            for record in self.job_store.scan()
+            for record in records
             if record.target == name
             and record.kind == "shared"
             and record.state != jobcore.TERMINAL
@@ -3700,8 +3950,13 @@ class Gateway:
         active.sort(key=lambda record: record.created_at)
         return active
 
-    def _active_shared_record(self, name: str) -> "jobcore.JobRecord | None":
-        active = self._active_shared_records(name)
+    def _active_shared_record(
+        self,
+        name: str,
+        *,
+        records: Any = None,
+    ) -> "jobcore.JobRecord | None":
+        active = self._active_shared_records(name, records=records)
         if not active:
             return None
         return active[-1]
@@ -3840,6 +4095,132 @@ class Gateway:
             return None
         return getattr(tunnel, "mux", None)
 
+    @staticmethod
+    def _frozen_identity_mismatch(
+        record: "jobcore.JobRecord", identity: Mapping[str, Any]
+    ) -> bool:
+        """True when frozen identity, record fields and protected settings disagree."""
+        settings = record.settings if isinstance(record.settings, Mapping) else {}
+        if not settings:
+            return True
+        user = identity.get("container_user")
+        root_mode = identity.get("root_mode")
+        checks: list[tuple[Any, Any]] = [
+            (identity.get("target"), record.target),
+            (identity.get("queue"), record.queue),
+            (identity.get("environment"), record.environment),
+            (identity.get("partition"), record.partition),
+            (identity.get("deployment_id"), record.deployment_id),
+            (
+                identity.get("recipe_build_revision"),
+                record.recipe_build_revision,
+            ),
+            (settings.get("COMPUTEMCP_SYSTEM"), record.target),
+            (settings.get("COMPUTEMCP_QUEUE"), record.queue),
+            (settings.get("COMPUTEMCP_ENVIRONMENT"), record.environment),
+            (
+                settings.get("COMPUTEMCP_DEPLOYMENT_ID"),
+                identity.get("deployment_id"),
+            ),
+            (
+                settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION"),
+                identity.get("recipe_build_revision"),
+            ),
+            (settings.get("COMPUTEMCP_SSH_USER"), user),
+            (settings.get("COMPUTEMCP_ROOT_MODE"), root_mode),
+            (settings.get("COMPUTEMCP_HOME_BASE"), identity.get("home_base")),
+            (settings.get("COMPUTEMCP_STORAGE_ROOT"), identity.get("storage_root")),
+            (
+                settings.get("COMPUTEMCP_CONTAINER_RUNTIME"),
+                identity.get("runtime"),
+            ),
+            (
+                settings.get("COMPUTEMCP_ARCHITECTURE"),
+                identity.get("architecture"),
+            ),
+            (
+                ",".join(str(item) for item in (identity.get("gpus") or ())),
+                ",".join(
+                    str(item)
+                    for item in str(
+                        settings.get("COMPUTEMCP_GPU_VENDORS", "")
+                    ).split(",")
+                    if item
+                ),
+            ),
+            (
+                settings.get("COMPUTEMCP_CLEAN_IMAGE") or None,
+                identity.get("clean_image"),
+            ),
+            (
+                settings.get("COMPUTEMCP_IMAGE_DIGEST") or None,
+                identity.get("image_digest"),
+            ),
+            (settings.get("COMPUTEMCP_JOB_ID"), record.job_id),
+        ]
+        for actual, expected in checks:
+            if expected is None and actual in (None, ""):
+                continue
+            if actual != expected:
+                return True
+        if record.root_mode is not None and root_mode != record.root_mode:
+            return True
+        if root_mode == "fakeroot":
+            build_location = settings.get("COMPUTEMCP_BUILD_LOCATION")
+            if build_location != identity.get("build_location"):
+                return True
+            stored_image = settings.get("COMPUTEMCP_IMAGE") or None
+            expected_image = identity.get("image")
+            if expected_image is None:
+                if stored_image not in (None, ""):
+                    return True
+            elif stored_image != expected_image:
+                return True
+        return False
+
+    async def _job_dial_target(self, record: "jobcore.JobRecord") -> TargetConfig:
+        """Build the per-job container dial target from the frozen identity.
+
+        The route target is never mutated: ``user`` (the login account),
+        ``route_host_key_sha256`` and every route field stay untouched.  Only
+        the container account and container host-key pin come from this job's
+        verified frozen deployment identity.  A pending-trust job (no frozen
+        pin yet) fails closed with ``pending_trust``; it never falls back to a
+        target-level current pin/``host_key_check='off'`` or another job's
+        credentials.
+        """
+        base = self._target(record.target)
+        if not self._is_canonical_v2_target(record.target):
+            return base
+        if not self._managed_record_complete(record):
+            raise JobNotReady(record.job_id, "incomplete_binding")
+        identity = record.deployment_identity
+        if not isinstance(identity, Mapping) or not identity:
+            raise JobNotReady(record.job_id, "incomplete_binding")
+        if self._frozen_identity_mismatch(record, identity):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        container_user = identity.get("container_user")
+        if (
+            not isinstance(container_user, str)
+            or not re.match(r"^[a-z_][a-z0-9_-]*$", container_user)
+            or container_user == "root"
+        ):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        pin = identity.get("host_key_sha256")
+        if pin is None or pin == "":
+            raise JobNotReady(record.job_id, "pending_trust")
+        if not isinstance(pin, str) or not re.match(
+            r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", pin
+        ):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        return dataclasses.replace(
+            base,
+            container_user=container_user,
+            host_key_sha256=pin,
+            host_key_check="on",
+            known_hosts=None,
+        )
+
     async def _job_connection(self, record: "jobcore.JobRecord"):
         """Return the connection for exactly this job/generation.
 
@@ -3850,7 +4231,6 @@ class Gateway:
         transport the same route connection carries one direct-tcpip forward per
         active job and the backend dials its local loopback endpoint.
         """
-        target = self._target(record.target)
         if record.state != jobcore.READY:
             # Only a job with a published, verified endpoint has a container to
             # dial; a queued or stopping job must not fall through to a stale
@@ -3862,6 +4242,9 @@ class Gateway:
             # Fail closed: never dial a managed endpoint whose frozen
             # settings/binding is missing or incomplete.
             raise JobNotReady(record.job_id, "incomplete_binding")
+        target = self._target(record.target)
+        if self._is_canonical_v2_target(record.target):
+            target = await self._job_dial_target(record)
         tunnel = await self._job_route_tunnel(record.target)
         mux = getattr(tunnel, "mux", None) if tunnel is not None else None
         if mux is not None:
@@ -3882,22 +4265,7 @@ class Gateway:
         else:
             host, port = self._job_endpoint(record, over_mux=False)
             transport = None
-        if self._is_canonical_v2_target(record.target):
-            # Queue-local pins live only in the frozen deployment identity for a
-            # job; never inherit a legacy target-level container pin here.
-            identity = getattr(record, "deployment_identity", None)
-            pin = (
-                identity.get("host_key_sha256")
-                if isinstance(identity, Mapping)
-                else None
-            )
-            target = dataclasses.replace(
-                target,
-                host_key_sha256=(
-                    pin if isinstance(pin, str) and pin else None
-                ),
-            )
-        return await self.backend.job_connection(
+        conn = await self.backend.job_connection(
             target,
             record.job_id,
             host,
@@ -3905,6 +4273,14 @@ class Gateway:
             generation=record.generation,
             transport=transport,
         )
+        if self._record_is_managed(record):
+            # A successful verified dial is the authenticated-ready phase; the
+            # CAS rejects marking a stopped/terminal/stale-generation record.
+            with contextlib.suppress(Exception):
+                await self._ensure_jobs().mark_authenticated(
+                    record.job_id, generation=record.generation
+                )
+        return conn
 
     async def _reattach_ready_jobs(self, name: str) -> None:
         """Recover active jobs after their route connection was re-established.
@@ -3998,9 +4374,14 @@ class Gateway:
         return record
 
     async def _job_connection_provider(self, name: str, job_id: str):
-        """SessionManager job provider: (target, job-scoped connection)."""
+        """SessionManager job provider: (job dial target, job connection)."""
         record = self._job_record(name, job_id)
-        return self._target(name), await self._job_connection(record)
+        target = (
+            await self._job_dial_target(record)
+            if self._is_canonical_v2_target(record.target)
+            else self._target(name)
+        )
+        return target, await self._job_connection(record)
 
     async def _session_job_authorizer(self, target: str, job_id: str) -> bool:
         client = self._session_client.get()
@@ -4410,13 +4791,17 @@ class Gateway:
         updated: "jobcore.JobRecord | None" = None
         try:
             updated = await manager.poll(job_id)
-            if updated.state == jobcore.STARTING:
+            # Re-read the durable record before any attach RPC: a concurrent
+            # stop/terminal transition may have won after the scheduler reply
+            # was applied (or during a CAS conflict).  Attach and readiness
+            # publication must never act on a stale STARTING snapshot.
+            current = manager.store.try_load_record(job_id) or updated
+            if current.state == jobcore.STARTING:
+                updated = current
                 payload = None
                 if self._record_is_managed(updated):
                     # Plan-bound typed attach only; never the legacy stage.
                     payload = await self._managed_attach_dispatch(updated)
-                    if payload is None:
-                        return updated
                 elif self._provisioner_available():
                     try:
                         payload = await _maybe_await(
@@ -4426,7 +4811,7 @@ class Gateway:
                         )
                     except Exception as exc:  # noqa: BLE001 - keep polling others
                         log.debug("job %s: attach failed: %s", job_id, exc)
-                        return updated
+                        payload = None
                 if payload:
                     try:
                         updated = await manager.mark_ready(
@@ -4441,6 +4826,11 @@ class Gateway:
                         log.debug(
                             "job %s: readiness was not applied: %s", job_id, exc
                         )
+                        updated = manager.store.try_load_record(job_id) or updated
+                else:
+                    updated = manager.store.try_load_record(job_id) or updated
+            else:
+                updated = current
             if updated.state == jobcore.TERMINAL:
                 await self._cleanup_job_resources(job_id, reason="job terminal")
             return updated
@@ -5101,9 +5491,28 @@ class Gateway:
                 target=target,
                 client_id=plan.principal,
             )
+        store_snapshot: jobcore.JobStoreSnapshot | None = None
+        state_unavailable = False
+        if self.job_store is not None:
+            try:
+                store_snapshot = self.job_store.snapshot()
+            except Exception:  # noqa: BLE001 - fail closed on unreadable state
+                store_snapshot = None
+            state_unavailable = (
+                store_snapshot is None or not store_snapshot.complete
+            )
+        record_list: list[Any] = (
+            list(store_snapshot.records)
+            if store_snapshot is not None and store_snapshot.complete
+            else []
+        )
         shared_reuse: Any = False
         conflict = False
-        active_shared = self._active_shared_records(name)
+        active_shared = (
+            []
+            if state_unavailable
+            else self._active_shared_records(name, records=record_list)
+        )
         if active_shared and self._shared_use_allowed_for_principal(
             plan.principal, name
         ):
@@ -5111,21 +5520,35 @@ class Gateway:
             matches = self._shared_record_matches_plan(active, plan)
             shared_reuse = active.job_id if matches else False
             conflict = not matches
-        remaining = self._quota_remaining(
-            self._policy_snapshot(), plan.principal, plan
-        )
-        quota_available = self._quota_fits(plan, remaining)
+        if state_unavailable:
+            remaining: dict[str, Any] = {
+                "unavailable": True,
+                "code": "state_corrupt",
+            }
+            quota_available = False
+        else:
+            remaining = self._quota_remaining(
+                self._policy_snapshot(),
+                plan.principal,
+                plan,
+                records=record_list,
+            )
+            quota_available = self._quota_fits(plan, remaining)
         usage: dict[str, Any] | None = None
         if plan.environment is not None:
-            records: list[Any] = []
-            if self.job_store is not None:
-                try:
-                    records = list(self.job_store.scan())
-                except Exception:  # noqa: BLE001 - fail closed on unreadable state
-                    records = []
-            usage = jobcore.usage_report(
-                self._policy_snapshot(), records, plan.principal, name
-            )
+            if state_unavailable:
+                usage = jobcore.unavailable_usage_report()
+            elif store_snapshot is not None:
+                usage = jobcore.usage_report(
+                    self._policy_snapshot(),
+                    store_snapshot,
+                    plan.principal,
+                    name,
+                )
+            else:
+                usage = jobcore.usage_report(
+                    self._policy_snapshot(), [], plan.principal, name
+                )
         rendered = plan.rendered
         script = rendered.sbatch_script or b""
         allocation_args = summary.get("args") or {}
@@ -5923,6 +6346,143 @@ class Gateway:
                 name, queue, environment, fingerprint.strip()
             )
 
+    async def adopt_pending_job_host_key(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        job_id: str,
+        fingerprint: str,
+        *,
+        client: Client | None = None,
+    ) -> "jobcore.JobRecord":
+        """Operator-only one-time host-key binding for a pending-trust job.
+
+        A job admitted while the queue-local environment had no pin froze
+        ``host_key_sha256: null`` in its deployment identity and can therefore
+        never dial.  This explicit operator/admin path binds one verified
+        fingerprint to *that exact* pending deployment/generation, commits the
+        pin to the selected queue-local environment table, and invalidates the
+        job's cached connection/sessions/files without cancelling the
+        allocation or touching any other job or the route pin.  It is never
+        exposed on an agent HTTP route.
+
+        The call is idempotent only when the config pin, frozen identity pin
+        and one-time adoption marker all already carry the same fingerprint;
+        stale/conflicting generations, terminal/stopping jobs and jobs without
+        a scheduler id are refused without changing configuration.
+        """
+        if not self._is_canonical_v2_target(name):
+            raise HostKeyError(
+                f"target {name!r} is not a config v2 canonical queue target"
+            )
+        if client is not None and not (
+            getattr(client, "is_admin", False)
+            or client.client_id == jobcore.OPERATOR_PRINCIPAL
+        ):
+            raise HostKeyError(
+                f"target {name!r}: pending host-key binding requires an "
+                "operator/admin client"
+            )
+        if not isinstance(fingerprint, str):
+            raise jobcore.ManagedBindingError(
+                "invalid_fingerprint", "fingerprint is required"
+            )
+        normalized = fingerprint.strip()
+        if not re.match(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", normalized):
+            raise jobcore.ManagedBindingError(
+                "invalid_fingerprint",
+                "fingerprint must look like 'SHA256:...'",
+            )
+        async with self._lock(name):
+            target = self._target(name)
+            _profile, _env_obj = self._environment_host_trust_context(
+                name, queue, environment, None
+            )
+            if not (
+                target.host_key_check == "accept-new"
+                and not (target.host_key_sha256 or target.known_hosts)
+            ):
+                raise HostKeyError(
+                    f"target {name!r}: pending host-key binding requires "
+                    "host_key_check = 'accept-new' with no target pin or "
+                    "known_hosts"
+                )
+            snapshot = self._policy_snapshot()
+            policy = snapshot.targets.get(name)
+            profile = policy.queues.get(queue) if policy is not None else None
+            env_obj = (
+                profile.environments.get(environment)
+                if isinstance(profile, QueueProfile)
+                else None
+            )
+            if profile is None or env_obj is None:
+                raise HostKeyError(
+                    f"target {name!r}: unknown queue/local environment"
+                )
+            config_pin = getattr(env_obj, "host_key_sha256", None)
+            if config_pin is not None:
+                config_pin = str(config_pin).strip()
+                if config_pin != normalized:
+                    raise jobcore.ManagedBindingError(
+                        "binding_conflict",
+                        "configured environment pin differs from fingerprint",
+                    )
+            expected_identity = deployment_identity_for(
+                target, profile, environment
+            )
+            manager = self._ensure_jobs()
+            record = manager.store.load_record(job_id)
+            if (
+                record.target != name
+                or record.queue != queue
+                or record.environment != environment
+            ):
+                raise jobcore.ManagedBindingError(
+                    "binding_mismatch",
+                    "job deployment does not match the selected environment",
+                )
+            # Validate the exact frozen deployment identity (excluding only the
+            # pin) and active/pending state before touching configuration.
+            jobcore.bind_pending_host_key(
+                record,
+                fingerprint=normalized,
+                expected_identity=expected_identity,
+            )
+            if config_pin is None:
+                await self._commit_environment_host_pin_locked(
+                    name, queue, environment, normalized
+                )
+            try:
+                updated = await manager.bind_pending_host_key(
+                    job_id,
+                    fingerprint=normalized,
+                    expected_identity=expected_identity,
+                )
+            except jobcore.ManagedBindingError:
+                raise
+            # Drop only this job's cached connection/forwards/sessions/files;
+            # never touch another job, the route pin, or the scheduler.
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(
+                    job_id, reason="host key bound"
+                )
+            with contextlib.suppress(Exception):
+                await self.files.close_job(job_id)
+            log.info(
+                "target %s: bound verified SSH host key to pending job %s "
+                "(queue %s environment %s)",
+                name,
+                job_id,
+                queue,
+                environment,
+            )
+            return updated
+
     async def _accept_new_host_key(
         self,
         name: str,
@@ -6192,6 +6752,16 @@ class Gateway:
     def public_status(self, name: str, *, client: Client | None = None) -> dict:
         status = self.runtimes[name].public(self.sessions.count_for_target(name))
         target = self.config.targets.get(name)
+        store_snapshot: jobcore.JobStoreSnapshot | None = None
+        state_unavailable = False
+        if self.job_store is not None:
+            try:
+                store_snapshot = self.job_store.snapshot()
+            except Exception:  # noqa: BLE001 - fail closed on unreadable state
+                store_snapshot = None
+            state_unavailable = (
+                store_snapshot is None or not store_snapshot.complete
+            )
         if target is not None:
             status["environment_of"] = target.environment_of
             status["container_limits"] = (
@@ -6209,7 +6779,17 @@ class Gateway:
             ]
             if self._is_multijob(target):
                 status["job_transport"] = target.job_transport
-                shared = self._active_shared_record(name)
+                if state_unavailable:
+                    shared = None
+                else:
+                    shared = self._active_shared_record(
+                        name,
+                        records=(
+                            list(store_snapshot.records)
+                            if store_snapshot is not None
+                            else None
+                        ),
+                    )
                 if (
                     shared is not None
                     and client is not None
@@ -6219,15 +6799,16 @@ class Gateway:
                 status["shared_job_id"] = shared.job_id if shared else None
             if self._is_v2_config() and client is not None:
                 snapshot = self._policy_snapshot()
-                records: list[Any] = []
-                if self.job_store is not None:
-                    try:
-                        records = list(self.job_store.scan())
-                    except Exception:  # noqa: BLE001 - fail closed as empty
-                        records = []
-                status["usage"] = jobcore.usage_report(
-                    snapshot, records, client.client_id, name
-                )
+                if state_unavailable:
+                    status["usage"] = jobcore.unavailable_usage_report()
+                elif store_snapshot is not None:
+                    status["usage"] = jobcore.usage_report(
+                        snapshot, store_snapshot, client.client_id, name
+                    )
+                else:
+                    status["usage"] = jobcore.usage_report(
+                        snapshot, [], client.client_id, name
+                    )
                 try:
                     rights = effective_access_summary(
                         snapshot, client.client_id

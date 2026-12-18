@@ -23,16 +23,22 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import qe_helpers as Q
+import compute_mcp.ssh_backend as ssh_backend
 from compute_mcp import bundle as bundle_module
+from compute_mcp import jobs as jobcore
+from compute_mcp.auth import Client
 from compute_mcp.bundle import (
     environment_deployment_layout,
     environment_settings_for_plan,
 )
 from compute_mcp.config import ConfigError, load_config
+from compute_mcp.gateway import JobNotReady
+from compute_mcp.ssh_backend import HostKeyError
 
 H = Q.H
 B = Q.bundle_fixture_support()
@@ -74,6 +80,178 @@ def _fixture_with_q1_test(tmp_path: Path, **kwargs):
     tokens = tmp_path / "tokens.toml"
     config = load_config(path, token_file=str(tokens))
     return path, config, config.targets["site"], tokens
+
+
+class _BindingQETransport(Q.QETransport):
+    """QETransport that returns complete helper binding rows for observe."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.observe_state = "RUNNING"
+
+    def capabilities(self, target=None) -> dict[str, object]:
+        caps = super().capabilities(target)
+        caps["managed_binding_v1"] = True
+        return caps
+
+    async def observe_job(self, target, **kwargs):
+        self.observe_calls.append(dict(kwargs))
+        scheduler_id = kwargs.get("scheduler_id")
+        if scheduler_id is None:
+            return SimpleNamespace(
+                status="ok",
+                code="ok",
+                records=(),
+                observed_at=Q.OBSERVED_AT,
+                parser_version="fake-v2",
+                remote_cost=0,
+            )
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=(
+                {
+                    "source": "squeue",
+                    "scheduler_id": str(scheduler_id),
+                    "state": self.observe_state,
+                    "partition": kwargs.get("partition"),
+                    "job_name": "computemcp-" + str(kwargs.get("managed_job_id")),
+                    "comment": kwargs.get("correlation_token"),
+                    "user": kwargs.get("site_user"),
+                    "managed_job_id": kwargs.get("managed_job_id"),
+                },
+            ),
+            observed_at=Q.OBSERVED_AT,
+            parser_version="fake-v2",
+            remote_cost=0,
+        )
+
+
+class _FakeSSHConn:
+    def is_closed(self):
+        return False
+
+    def close(self):
+        return None
+
+    async def wait_closed(self):
+        return None
+
+
+class _BlockingMuxStream:
+    def __init__(self):
+        self._released = asyncio.Event()
+        self.reset_reasons: list[str] = []
+
+    async def read(self, n: int = -1) -> bytes:
+        await self._released.wait()
+        return b""
+
+    async def write(self, data: bytes) -> None:
+        return None
+
+    async def close(self) -> None:
+        self._released.set()
+
+    async def reset(self, reason: str = "reset") -> None:
+        self.reset_reasons.append(reason)
+        self._released.set()
+
+
+class _FakeMux:
+    def __init__(self):
+        self.opened: list[tuple[str, str]] = []
+        self.streams: list[_BlockingMuxStream] = []
+
+    async def open_stream(self, job_id: str, endpoint: str):
+        self.opened.append((job_id, endpoint))
+        stream = _BlockingMuxStream()
+        self.streams.append(stream)
+        return stream
+
+
+def _capture_final_ssh_connector(monkeypatch):
+    calls: list[dict] = []
+
+    async def fake_connect(
+        host,
+        *,
+        port,
+        name,
+        username=None,
+        client_factory=None,
+        **kwargs,
+    ):
+        pin = None
+        accept_any = None
+        if client_factory is not None:
+            client = client_factory()
+            pin = getattr(client, "_pin", None)
+            accept_any = getattr(client, "_accept_any", None)
+        calls.append(
+            {
+                "host": host,
+                "port": port,
+                "name": name,
+                "username": username,
+                "pin": pin,
+                "accept_any": accept_any,
+                "sock": kwargs.get("sock"),
+                "known_hosts": kwargs.get("known_hosts"),
+            }
+        )
+        return _FakeSSHConn()
+
+    monkeypatch.setattr(ssh_backend, "connect_ssh", fake_connect)
+    return calls
+
+
+def _norm_pin(pin: str) -> str:
+    raw = pin[len("SHA256:") :] if pin.startswith("SHA256:") else pin
+    return ssh_backend._b64_normalize(raw)
+
+
+def _admin_client(gw, target: str = "site") -> Client:
+    return Client(
+        client_id="operator",
+        allow_all=False,
+        targets=frozenset({target}),
+        admin=True,
+    )
+
+
+def _install_backend_spies(gw):
+    calls: list[dict] = []
+    disconnected: list[str] = []
+
+    async def fake_job_connection(
+        target,
+        job_id,
+        host,
+        port,
+        *,
+        generation=0,
+        transport=None,
+        prompter=None,
+    ):
+        calls.append(
+            {
+                "target": target,
+                "job_id": job_id,
+                "host": host,
+                "port": port,
+                "generation": generation,
+                "transport": transport,
+            }
+        )
+        return _FakeSSHConn()
+
+    async def fake_disconnect_job(job_id, *, generation=None):
+        disconnected.append(job_id)
+
+    gw.backend.job_connection = fake_job_connection
+    gw.backend.disconnect_job = fake_disconnect_job
+    return calls, disconnected
 
 
 def _shell_env_from_settings(settings: dict, tools, tmp_path: Path) -> dict:
@@ -752,6 +930,7 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
                 },
             )
             assert bench_sub.status == 200, await bench_sub.text()
+            bench_record = await bench_sub.json()
             bench_settings = env.transport.submit_settings[-1]
             assert bench_settings["COMPUTEMCP_SSH_USER"] == "runner"
             assert bench_settings["COMPUTEMCP_ROOT_MODE"] == "clean"
@@ -792,6 +971,23 @@ async def test_qe16_container_account_precedence_two_accounts_route_unchanged_fa
                 == "newdev"
             )
             assert env.gw.config.targets["site"].user == "site-login"
+            for job_data, account in (
+                (dev_record, "developer"),
+                (bench_record, "runner"),
+            ):
+                stored_job = env.gw.job_store.load_record(job_data["job_id"])
+                dial = await env.gw._job_dial_target(stored_job)
+                assert dial.container_user == account
+                assert dial.host_key_sha256 == (
+                    stored_job.deployment_identity["host_key_sha256"]
+                )
+                assert dial.host_key_check == "on"
+                assert dial.known_hosts is None
+                assert dial.user == "site-login"
+                assert (
+                    dial.route_host_key_sha256
+                    == cfg.targets["site"].route_host_key_sha256
+                )
             Q.assert_no_secrets(json.dumps(await new_preview.json()))
     finally:
         await env.gw.stop()
@@ -1562,3 +1758,390 @@ async def test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurren
             ),
             managed_job_id="clean-1",
         )
+
+
+
+# ---------------------------------------------------------------------------
+# R3 remediation: finding 02 + 07
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["direct", "mux"])
+async def test_remediation_02_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect(
+    tmp_path, monkeypatch, mode
+):
+    path, cfg, _target, tokens = _fixture(tmp_path / "cfg")
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    calls = _capture_final_ssh_connector(monkeypatch)
+    route_pin = cfg.targets["site"].route_host_key_sha256
+    try:
+        if mode == "mux":
+            env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+        async with Q.running_client(env.gw) as client:
+            async def submit(environment, request_id):
+                resp = await client.post(
+                    "/v1/targets/site/sbatch",
+                    headers=Q.auth("token-alpaka"),
+                    json={
+                        "queue": "q1",
+                        "environment": environment,
+                        "request_id": request_id,
+                    },
+                )
+                assert resp.status == 200, await resp.text()
+                job_id = (await resp.json())["job_id"]
+                await env.gw.poll_jobs_once()
+                record = env.gw.job_store.load_record(job_id)
+                assert record.state == jobcore.READY
+                return record
+
+            dev = await submit("dev", "dial-dev")
+            bench = await submit("bench", "dial-bench")
+
+            async def dial(record, *, username, pin):
+                await env.gw._job_connection(record)
+                captured = calls[-1]
+                assert captured["username"] == username
+                assert captured["pin"] == _norm_pin(pin)
+                assert captured["accept_any"] is False
+                assert captured["name"] == "site"
+                # Route login identity is never replaced by the job account.
+                assert env.gw.config.targets["site"].user == "site-login"
+                assert (
+                    env.gw.config.targets["site"].route_host_key_sha256
+                    == route_pin
+                )
+                assert record.deployment_identity["container_user"] == username
+                assert record.deployment_identity["host_key_sha256"] == pin
+                await env.gw.backend.disconnect_job(record.job_id)
+
+            await dial(dev, username="developer", pin=B.PIN_A)
+            # Cache eviction + reconnect of the same job keeps its frozen
+            # account and pin.
+            await dial(dev, username="developer", pin=B.PIN_A)
+            await dial(bench, username="runner", pin=B.PIN_B)
+
+            # Reload changes the current dev account; the old job keeps its
+            # frozen identity and a newly submitted job uses the new one.
+            old_identity = dict(dev.deployment_identity)
+            reload_text = (
+                path.read_text(encoding="utf-8")
+                .replace('container_user = "developer"', 'container_user = "newdev"')
+                .replace("max-jobs = 2", "max-jobs = 3")
+            )
+            path.write_text(reload_text, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            old_after_reload = env.gw.job_store.load_record(dev.job_id)
+            assert old_after_reload.deployment_identity == old_identity
+            await dial(old_after_reload, username="developer", pin=B.PIN_A)
+            new_dev = await submit("dev", "dial-new-dev")
+            assert new_dev.job_id != dev.job_id
+            assert new_dev.deployment_identity["container_user"] == "newdev"
+            assert new_dev.recipe_build_revision != dev.recipe_build_revision
+            await dial(new_dev, username="newdev", pin=B.PIN_A)
+
+            # Restart over the same state root: the old job still resolves to
+            # its original frozen account/pin without resubmission.
+            env2 = await Q.open_qe_gateway(
+                tmp_path / "cfg",
+                config_path=path,
+                tokens_path=tokens,
+                target="site",
+                transport=_BindingQETransport(),
+            )
+            try:
+                env2.transport.observe_calls.clear()
+                if mode == "mux":
+                    env2.gw.runtimes["site"].tunnel.mux = _FakeMux()
+                restarted = env2.gw.job_store.load_record(dev.job_id)
+                await env2.gw._job_connection(restarted)
+                captured = calls[-1]
+                assert captured["username"] == "developer"
+                assert captured["pin"] == _norm_pin(B.PIN_A)
+                assert env2.transport.submits == []
+                assert env2.transport.observe_calls == []
+                await env2.gw.backend.disconnect_job(dev.job_id)
+            finally:
+                await env2.gw.stop()
+    finally:
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("mode", ["direct", "mux"])
+async def test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart(
+    tmp_path, mode
+):
+    path, cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    backend_calls, disconnected = _install_backend_spies(env.gw)
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "pending-trust",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.deployment_identity["host_key_sha256"] is None
+            # Scheduler-running and endpoint-published are distinct from
+            # authenticated-ready; access is refused pending the pin.
+            readiness = jobcore.job_readiness(record)
+            assert readiness.scheduler_running is True
+            assert readiness.endpoint_published is True
+            assert readiness.authenticated_ready is False
+            with pytest.raises(JobNotReady) as excinfo:
+                await env.gw._job_connection(record)
+            assert excinfo.value.state == "pending_trust"
+            assert backend_calls == []
+
+            before_config = path.read_text(encoding="utf-8")
+            agent = env.gw.auth.authenticate_bearer("Bearer token-alpaka")
+            with pytest.raises(HostKeyError):
+                await env.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=agent,
+                )
+            assert path.read_text(encoding="utf-8") == before_config
+            assert env.gw.job_store.load_record(
+                job_id
+            ).deployment_identity["host_key_sha256"] is None
+
+            if mode == "mux":
+                env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+            updated = await env.gw.adopt_pending_job_host_key(
+                "site",
+                "q1",
+                "dev",
+                job_id,
+                fingerprint,
+                client=_admin_client(env.gw),
+            )
+            assert updated.deployment_identity["host_key_sha256"] == fingerprint
+            assert updated.deployment_binding_digest.startswith("sha256:")
+            assert updated.host_key_adopted_fingerprint == fingerprint
+            assert updated.revision > record.revision
+            assert updated.auth_verified is False
+            assert updated.settings["COMPUTEMCP_SSH_USER"] == "developer"
+            assert path.read_text(encoding="utf-8").count(fingerprint) == 1
+            assert cfg.targets["site"].host_key_sha256 is None
+            assert disconnected == [job_id]
+            assert transport.submits and len(transport.submits) == 1
+            assert transport.cancel_calls == []
+
+            # Same job connects without resubmission using the bound pin/account.
+            await env.gw._job_connection(updated)
+            call = backend_calls[-1]
+            assert call["target"].container_user == "developer"
+            assert call["target"].host_key_sha256 == fingerprint
+            assert call["target"].host_key_check == "on"
+            assert call["target"].known_hosts is None
+            assert call["target"].user == "site-login"
+            assert call["target"].route_host_key_sha256 == (
+                cfg.targets["site"].route_host_key_sha256
+            )
+            after_dial = env.gw.job_store.load_record(job_id)
+            assert after_dial.auth_verified is True
+            assert jobcore.job_readiness(after_dial).authenticated_ready is True
+            assert len(transport.submits) == 1
+            await env.gw.backend.disconnect_job(job_id)
+
+            # Restart over the same durable state keeps the bound identity;
+            # retry is idempotent for the same fingerprint and conflicts on a
+            # different one.
+            env2 = await Q.open_qe_gateway(
+                tmp_path / "cfg",
+                config_path=path,
+                tokens_path=tokens,
+                target="site",
+                transport=_BindingQETransport(),
+            )
+            backend_calls2, _ = _install_backend_spies(env2.gw)
+            try:
+                if mode == "mux":
+                    env2.gw.runtimes["site"].tunnel.mux = _FakeMux()
+                persisted = env2.gw.job_store.load_record(job_id)
+                assert persisted.deployment_identity["host_key_sha256"] == fingerprint
+                await env2.gw._job_connection(persisted)
+                assert backend_calls2[-1]["target"].container_user == "developer"
+                assert backend_calls2[-1]["target"].host_key_sha256 == fingerprint
+                assert env2.transport.submits == []
+                retried = await env2.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=_admin_client(env2.gw),
+                )
+                assert retried.deployment_identity["host_key_sha256"] == fingerprint
+                assert path.read_text(encoding="utf-8").count(fingerprint) == 1
+                with pytest.raises(jobcore.ManagedBindingError) as exc:
+                    await env2.gw.adopt_pending_job_host_key(
+                        "site",
+                        "q1",
+                        "dev",
+                        job_id,
+                        "SHA256:" + "F" * 43,
+                        client=_admin_client(env2.gw),
+                    )
+                assert exc.value.code == "binding_conflict"
+                await env2.gw.backend.disconnect_job(job_id)
+            finally:
+                await env2.gw.stop()
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_07_pending_pin_binding_exact_generation_stale_conflict_rejected(
+    tmp_path,
+):
+    path, cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "stale-pending",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            before = path.read_text(encoding="utf-8")
+
+            # Changed config generation (different container_user) is stale
+            # evidence: refuse without committing the pin.
+            stale_text = before.replace(
+                'container_user = "developer"', 'container_user = "newdev"'
+            )
+            path.write_text(stale_text, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            with pytest.raises(jobcore.ManagedBindingError) as exc:
+                await env.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=_admin_client(env.gw),
+                )
+            assert exc.value.code == "stale_generation"
+            assert fingerprint not in path.read_text(encoding="utf-8")
+            assert env.gw.job_store.load_record(
+                job_id
+            ).deployment_identity["host_key_sha256"] is None
+
+            # A conflicting configured environment pin is refused as well.
+            conflict_dir = tmp_path / "conflict"
+            cpath, ccfg, _ctarget, ctokens = _fixture(
+                conflict_dir,
+                host_key_check="accept-new",
+                target_pin=False,
+                local_dev_pin=False,
+                accept_new_env_pin=True,
+            )
+            env2 = await Q.open_qe_gateway(
+                conflict_dir,
+                config_path=cpath,
+                tokens_path=ctokens,
+                target="site",
+                transport=_BindingQETransport(),
+            )
+            try:
+                async with Q.running_client(env2.gw) as client2:
+                    resp2 = await client2.post(
+                        "/v1/targets/site/sbatch",
+                        headers=Q.auth("token-alpaka"),
+                        json={
+                            "queue": "q1",
+                            "environment": "dev",
+                            "request_id": "conflict-pending",
+                        },
+                    )
+                    assert resp2.status == 200, await resp2.text()
+                    job2 = (await resp2.json())["job_id"]
+                    await env2.gw.poll_jobs_once()
+                    assert env2.gw.job_store.load_record(job2).state == jobcore.READY
+                    # Rewrite the same config with a different configured pin.
+                    B._write_config(
+                        conflict_dir,
+                        host_key_check="accept-new",
+                        target_pin=False,
+                        local_dev_pin=True,
+                    )
+                    await env2.gw.apply_config(
+                        load_config(cpath, token_file=str(ctokens))
+                    )
+                    with pytest.raises(jobcore.ManagedBindingError) as exc2:
+                        await env2.gw.adopt_pending_job_host_key(
+                            "site",
+                            "q1",
+                            "dev",
+                            job2,
+                            fingerprint,
+                            client=_admin_client(env2.gw),
+                        )
+                    assert exc2.value.code == "binding_conflict"
+                    assert fingerprint not in cpath.read_text(encoding="utf-8")
+                    assert env2.gw.job_store.load_record(
+                        job2
+                    ).deployment_identity["host_key_sha256"] is None
+            finally:
+                await env2.gw.stop()
+    finally:
+        await env.gw.stop()

@@ -50,6 +50,28 @@ class LegacyProvisioner:
         return None
 
 
+def _managed_raw(tmp_path, *, real_helper: bool = False) -> dict:
+    raw = H.managed_raw(tmp_path)
+    # The fake scheduler cluster is "testcluster"; align the route cluster id
+    # so the gateway's frozen target/cluster binding validation matches.
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    if real_helper:
+        import getpass
+
+        raw["targets"]["rosi"]["user"] = getpass.getuser()
+    return raw
+
+
+def _observe_ok(record, state: str, *, scheduler_id=None) -> dict:
+    row = H.managed_binding_row(
+        record,
+        scheduler_id=scheduler_id or record.slurm_job_id or "55555",
+        state=state,
+        partition=record.partition,
+    )
+    return {"status": "ok", "code": "ok", "records": [row]}
+
+
 def _helper_ops(helper, op: str) -> int:
     return sum(
         1
@@ -71,7 +93,7 @@ def _observe_binding_requests(helper, record) -> list[dict]:
 
 
 async def _crash_after_accept(tmp_path, *, request_id: str):
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     env = await H.open_managed(
@@ -111,7 +133,7 @@ async def _crash_after_accept(tmp_path, *, request_id: str):
 async def test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack(
     tmp_path, mode, phase
 ):
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     state_name = "state"
@@ -401,7 +423,7 @@ async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
     H.default_fake_slurm_partitions(fake_slurm)
     tools_dir = H.make_clean_tools(tmp_path, fake_slurm)
     bundle_dir = H.make_managed_bundle_with_stub(tmp_path)
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path, real_helper=True)
     raw["targets"]["rosi"]["bundle"]["deploy-dir"] = str(bundle_dir)
     state_root = tmp_path / "state"
 
@@ -492,7 +514,7 @@ async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
 async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice(
     tmp_path,
 ):
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     env = await H.open_managed(tmp_path, raw=raw)
@@ -518,17 +540,10 @@ async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_t
 
             # PENDING / RUNNING / SUSPENDED / REQUEUED keep the full charge.
             for state in ("PENDING", "RUNNING", "SUSPENDED", "REQUEUED"):
+                current = env.gw.job_store.load_record(job_id)
                 env.helper.set_result(
                     "OBSERVE",
-                    status="ok",
-                    code="ok",
-                    records=[
-                        {
-                            "scheduler_id": "55555",
-                            "state": state,
-                            "partition": "gpu-debug",
-                        }
-                    ],
+                    **_observe_ok(current, state, scheduler_id="55555"),
                 )
                 await env.gw.poll_jobs_once()
                 record = env.gw.job_store.load_record(job_id)
@@ -562,17 +577,10 @@ async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_t
             denied = await block_new_submit("q04-block-stop")
             assert denied.status == 409
             # Authoritative terminal releases once.
+            current = env.gw.job_store.load_record(job_id)
             env.helper.set_result(
                 "OBSERVE",
-                status="ok",
-                code="ok",
-                records=[
-                    {
-                        "scheduler_id": "55555",
-                        "state": "CANCELLED",
-                        "partition": "gpu-debug",
-                    }
-                ],
+                **_observe_ok(current, "CANCELLED", scheduler_id="55555"),
             )
             await env.gw.poll_jobs_once()
             terminal = env.gw.job_store.load_record(job_id)
@@ -595,7 +603,7 @@ async def test_q04_pending_running_suspended_requeued_cancelled_detached_delay_t
 async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering_caps(
     tmp_path, monkeypatch
 ):
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 2
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 20
     config_path = tmp_path / "config.toml"
@@ -640,17 +648,10 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
             assert (await resp.json())["code"] == "state_corrupt"
             assert _helper_ops(env.helper, "SUBMIT") == 1
             # Healthy job drains through normal reconciliation.
+            healthy_record = store.load_record(healthy["job_id"])
             env.helper.set_result(
                 "OBSERVE",
-                status="ok",
-                code="ok",
-                records=[
-                    {
-                        "scheduler_id": "6001",
-                        "state": "COMPLETED",
-                        "partition": "gpu-debug",
-                    }
-                ],
+                **_observe_ok(healthy_record, "COMPLETED", scheduler_id="6001"),
             )
             await env.gw.poll_jobs_once()
             drained = store.load_record(healthy["job_id"])
@@ -752,17 +753,10 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
             # reload starts from a clean pool.
             legacy_dir.joinpath("job.json").unlink()
             legacy_dir.rmdir()
+            disk_record = store.load_record(disk_job["job_id"])
             env.helper.set_result(
                 "OBSERVE",
-                status="ok",
-                code="ok",
-                records=[
-                    {
-                        "scheduler_id": "6002",
-                        "state": "COMPLETED",
-                        "partition": "gpu-debug",
-                    }
-                ],
+                **_observe_ok(disk_record, "COMPLETED", scheduler_id="6002"),
             )
             await env.gw.poll_jobs_once()
             assert store.load_record(disk_job["job_id"]).state == jobs.TERMINAL
@@ -787,6 +781,7 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
                 json={"queue": "short", "request_id": "q05-low-1"},
             )
             assert resp.status == 200, await resp.text()
+            low_1 = (await resp.json())["job_id"]
             env.helper.set_result(
                 "SUBMIT",
                 status="ok",
@@ -805,6 +800,7 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
                 json={"queue": "short", "request_id": "q05-low-2"},
             )
             assert resp.status == 200, await resp.text()
+            low_2 = (await resp.json())["job_id"]
             changed = copy.deepcopy(raw)
             changed["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
             H.write_config(config_path, changed)
@@ -825,17 +821,10 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
             assert len(active) == 2
             assert all(r.charged for r in active)
             # Drain one: still over the lowered cap (one active + new).
+            low_1_record = store.load_record(low_1)
             env.helper.set_result(
                 "OBSERVE",
-                status="ok",
-                code="ok",
-                records=[
-                    {
-                        "scheduler_id": "6010",
-                        "state": "COMPLETED",
-                        "partition": "gpu-debug",
-                    }
-                ],
+                **_observe_ok(low_1_record, "COMPLETED", scheduler_id="6010"),
             )
             await env.gw.poll_jobs_once()
             resp = await client.post(
@@ -845,17 +834,10 @@ async def test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering
             )
             assert resp.status == 409
             # Drain the second: new work fits the lowered cap.
+            low_2_record = store.load_record(low_2)
             env.helper.set_result(
                 "OBSERVE",
-                status="ok",
-                code="ok",
-                records=[
-                    {
-                        "scheduler_id": "6011",
-                        "state": "COMPLETED",
-                        "partition": "gpu-debug",
-                    }
-                ],
+                **_observe_ok(low_2_record, "COMPLETED", scheduler_id="6011"),
             )
             await env.gw.poll_jobs_once()
             env.helper.set_result(

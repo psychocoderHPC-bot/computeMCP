@@ -823,3 +823,198 @@ async def test_qe21_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero(
             assert restarted.transport.submits == []
     finally:
         await restarted.gw.stop()
+
+
+async def test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    raw = Q.v2_raw()
+    raw["clients"]["alpaka"]["access"]["rosi"]["max-jobs"] = 2
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["gpu-v100"][
+        "max-jobs"
+    ] = 2
+    written = Q.write_v2_config(tmp_path / "corrupt", raw)
+    env = await Q.open_qe_gateway(
+        tmp_path / "corrupt",
+        config_path=written.config_path,
+        tokens_path=written.tokens_path,
+        transport=Q.QETransport(),
+    )
+    try:
+        store = env.gw.job_store
+        async with Q.running_client(env.gw) as client:
+            headers = Q.auth("token-alpaka")
+
+            async def assert_unavailable():
+                preview = await client.post(
+                    "/v1/targets/rosi/preview",
+                    headers=headers,
+                    json={
+                        "queue": "gpu-v100",
+                        "environment": "development",
+                    },
+                )
+                assert preview.status == 200, await preview.text()
+                body = await preview.json()
+                assert body["quota_available"] is False
+                assert body["quota_remaining"] == {
+                    "unavailable": True,
+                    "code": "state_corrupt",
+                }
+                assert body["usage"] == {
+                    "unavailable": True,
+                    "code": "state_corrupt",
+                }
+                assert "job_slots" not in body["quota_remaining"]
+                status = await client.get(
+                    "/v1/targets/rosi", headers=headers
+                )
+                assert status.status == 200, await status.text()
+                status_body = await status.json()
+                assert status_body["usage"] == {
+                    "unavailable": True,
+                    "code": "state_corrupt",
+                }
+                assert "target" not in status_body["usage"]
+                denied = await _submit(
+                    client,
+                    "token-alpaka",
+                    queue="gpu-v100",
+                    environment="development",
+                    request_id="corrupt-admission",
+                )
+                assert denied.status == 503, await denied.text()
+                assert (await denied.json())["code"] == "state_corrupt"
+
+            # Missing job.json inside a validly named job directory.
+            missing_id = jobcore.new_job_id()
+            missing_dir = store.jobs_dir / missing_id
+            missing_dir.mkdir()
+            try:
+                await assert_unavailable()
+            finally:
+                missing_dir.rmdir()
+
+            # Malformed JSON.
+            malformed_id = jobcore.new_job_id()
+            malformed_dir = store.jobs_dir / malformed_id
+            malformed_dir.mkdir()
+            (malformed_dir / "job.json").write_text("{not json", encoding="utf-8")
+            try:
+                await assert_unavailable()
+            finally:
+                (malformed_dir / "job.json").unlink()
+                malformed_dir.rmdir()
+
+            # Unreadable record (sanitized operator diagnostic; no path text).
+            unreadable_id = jobcore.new_job_id()
+            unreadable_dir = store.jobs_dir / unreadable_id
+            unreadable_dir.mkdir()
+            (unreadable_dir / "job.json").write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "schema_version": 2,
+                        "job_id": unreadable_id,
+                        "request_id": "unreadable",
+                        "owner_client_id": "alpaka",
+                        "target": "rosi",
+                        "kind": "private",
+                        "state": "pending",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            real_reader = jobcore._read_job_payload
+
+            def selective_reader(path):
+                if Path(path).parent.name == unreadable_id:
+                    raise PermissionError("sensitive /private/path")
+                return real_reader(path)
+
+            monkeypatch.setattr(jobcore, "_read_job_payload", selective_reader)
+            try:
+                await assert_unavailable()
+                store_snapshot = store.snapshot()
+                assert not store_snapshot.complete
+                assert all("/" not in str(err) for err in store_snapshot.errors)
+            finally:
+                monkeypatch.setattr(jobcore, "_read_job_payload", real_reader)
+                (unreadable_dir / "job.json").unlink()
+                unreadable_dir.rmdir()
+
+            # Clean store: preview reports real counters again, then a
+            # concurrent terminal transition yields one coherent snapshot
+            # through gateway preview (never partial/unavailable).
+            client_obj = env.gw.auth.authenticate_bearer("Bearer token-alpaka")
+            for index, terminal_before_read in enumerate((False, True)):
+                admitted_race = await _submit(
+                    client,
+                    "token-alpaka",
+                    queue="gpu-v100",
+                    environment="development",
+                    request_id=f"race-{index}",
+                )
+                assert admitted_race.status == 200, await admitted_race.text()
+                race_job = await admitted_race.json()
+                entered = threading.Event()
+                release = threading.Event()
+
+                def blocking_reader(path, *, _before=terminal_before_read):
+                    if _before:
+                        entered.set()
+                        release.wait(10)
+                        return real_reader(path)
+                    payload = real_reader(path)
+                    entered.set()
+                    release.wait(10)
+                    return payload
+
+                monkeypatch.setattr(jobcore, "_read_job_payload", blocking_reader)
+                results: list[dict] = []
+                errors: list[BaseException] = []
+
+                def run_preview():
+                    try:
+                        results.append(
+                            env.gw._preview_managed_target(
+                                "rosi",
+                                overrides=None,
+                                root_mode=None,
+                                clean_home=None,
+                                client=client_obj,
+                                queue="gpu-v100",
+                                walltime=None,
+                                kind="private",
+                                environment="development",
+                            )
+                        )
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+
+                thread = threading.Thread(target=run_preview)
+                thread.start()
+                assert entered.wait(10)
+                # Transition while the reader is blocked: either the snapshot
+                # observed the terminal record (before read) or the coherent
+                # pre-transition record (after read), never partial data.
+                store.record_terminal(race_job["job_id"], "operator_cleanup")
+                release.set()
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+                assert errors == []
+                body = results[0]
+                assert "unavailable" not in body["usage"]
+                used = body["usage"]["target"]["used"]
+                assert used == (0 if terminal_before_read else 1)
+                assert body["quota_available"] is True
+                monkeypatch.setattr(jobcore, "_read_job_payload", real_reader)
+            status_after = await client.get("/v1/targets/rosi", headers=headers)
+            assert status_after.status == 200
+            usage_after = (await status_after.json())["usage"]
+            assert usage_after["target"]["used"] == 0
+            assert "unavailable" not in usage_after
+    finally:
+        await env.gw.stop()

@@ -1102,11 +1102,33 @@ if TOOL == "sbatch":
     raise SystemExit(0)
 if TOOL == "squeue":
     current = state.get("squeue_state", "RUNNING")
+    binding = "%i|%T|%P|%j|%u|%k" in " ".join(ARGV)
     if current != "NONE":
-        sys.stdout.write(
-            "9001|%s|gpu-debug|computemcp-job-1|%s|24|1|0:01|None|127.0.0.1|2026-01-01T00:00:00\\n"
-            % (current, USER)
-        )
+        if binding:
+            job_name = state.get("job_name")
+            comment = state.get("comment")
+            partition = state.get("partition", "gpu-debug")
+            if not job_name or not comment:
+                try:
+                    lines = open(REAL, encoding="utf-8").read().splitlines()
+                    sub = json.loads(lines[-1])["argv"] if lines else []
+                except Exception:
+                    sub = []
+                for arg in sub:
+                    if arg.startswith("--job-name="):
+                        job_name = arg.split("=", 1)[1]
+                    elif arg.startswith("--comment="):
+                        comment = arg.split("=", 1)[1]
+            if job_name and comment:
+                sys.stdout.write(
+                    "9001|%s|%s|%s|%s|%s\\n"
+                    % (current, partition, job_name, USER, comment)
+                )
+        else:
+            sys.stdout.write(
+                "9001|%s|gpu-debug|computemcp-job-1|%s|24|1|0:01|None|127.0.0.1|2026-01-01T00:00:00\\n"
+                % (current, USER)
+            )
     sys.stdout.flush()
     raise SystemExit(0)
 if TOOL == "scancel":
@@ -1205,9 +1227,10 @@ async def _managed_gateway_env(
     target = data["targets"]["rosi"]
     target["transport"] = "tunnel"
     target["ssh_targets"] = ["rosi"]
-    target["user"] = "agent"
+    target["user"] = __import__("pwd").getpwuid(os.getuid()).pw_name
     target["client_key"] = str(client_key_path)
     target["host_key_sha256"] = container_pin
+    target["cluster_id"] = "testcluster"
     target["host_key_algorithms"] = ["ssh-ed25519"]
     target["container"] = {
         "runtime": "apptainer",
@@ -1343,6 +1366,7 @@ async def test_r9_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
             "PATH": str(h.tools_dir),
             "LANG": "C",
             "LC_ALL": "C",
+            "TZ": "UTC",
         }
 
         resp = await h.client.post(
@@ -1390,6 +1414,7 @@ async def test_r9_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
             "PATH": str(h.tools_dir),
             "LANG": "C",
             "LC_ALL": "C",
+            "TZ": "UTC",
         }
         assert sbatch_entry["stdin"] == real[0]["stdin"]
         assert [e["ACTION"] for e in _provision_entries(h.provision_log)] == [

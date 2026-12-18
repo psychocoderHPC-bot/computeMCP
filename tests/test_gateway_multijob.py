@@ -1096,7 +1096,7 @@ def managed_raw() -> dict:
                 "ssh_targets": ["rosi"],
                 "user": "agent",
                 "client_key": "/tmp/does-not-exist-key",
-                "cluster_id": "rosi-cluster",
+                "cluster_id": "testcluster",
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -2071,6 +2071,10 @@ async def test_r8_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
                     "scheduler_id": "55555",
                     "state": "RUNNING",
                     "partition": "gpu-debug",
+                    "job_name": f"computemcp-{record.job_id}",
+                    "comment": record.correlation_token,
+                    "user": "agent",
+                    "managed_job_id": record.job_id,
                 }
             ],
         )
@@ -2110,7 +2114,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
             records=[
                 {
                     "scheduler_id": "55555",
-                    "cluster": "rosi-cluster",
+                    "cluster": "testcluster",
                     "managed_job_id": "job-x",
                 }
             ],

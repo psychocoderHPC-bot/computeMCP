@@ -28,6 +28,16 @@ from fakes.slurm_ops import (
 import i1_helpers as H
 
 
+def _managed_raw(tmp_path, *, real_helper: bool = False) -> dict:
+    raw = H.managed_raw(tmp_path)
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    if real_helper:
+        import getpass
+
+        raw["targets"]["rosi"]["user"] = getpass.getuser()
+    return raw
+
+
 def _assert_fake_record_clean(record):
     record.assert_no_host_shell()
     record.assert_no_injected_flags()
@@ -71,7 +81,7 @@ async def test_t01_fake_executables_exact_argv_stdin_env_direct_and_mux_no_shell
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path)
     cfg = parse_config(raw)
     gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
 
@@ -159,7 +169,7 @@ async def test_t01_real_helper_submit_protocol_flags_effective_argv(
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    raw = H.managed_raw(tmp_path)
+    raw = _managed_raw(tmp_path, real_helper=True)
     raw["targets"]["rosi"]["bundle"]["deploy-dir"] = str(bundle_dir)
     cfg = parse_config(raw)
     gw = Gateway(cfg, state_root=tmp_path / "state-sub", slurm_transport=transport)
@@ -258,7 +268,7 @@ async def test_t01_real_helper_test_only_constraints_effective_plan(
         tools_dir=str(tools_dir),
         helper_runner=runner,
     )
-    cfg = parse_config(H.managed_raw(tmp_path))
+    cfg = parse_config(_managed_raw(tmp_path))
     gw = Gateway(cfg, state_root=tmp_path / "state-to", slurm_transport=transport)
 
     async def opener(target, route, factor=None, generation=0):
@@ -308,7 +318,9 @@ async def test_t01_real_helper_test_only_constraints_effective_plan(
 async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_pty(
     tmp_path, mode
 ):
-    env = await H.open_managed(tmp_path, mode=mode, max_sessions=1)
+    env = await H.open_managed(
+        tmp_path, raw=_managed_raw(tmp_path / "storage"), mode=mode, max_sessions=1
+    )
     try:
         async with H.running_client(env.gw) as client:
             base = H.server_url(client)
@@ -367,11 +379,12 @@ async def test_t02_gateway_direct_and_max_sessions_one_mux_full_lifecycle_with_p
                 status="ok",
                 code="ok",
                 records=[
-                    {
-                        "scheduler_id": "55555",
-                        "state": "RUNNING",
-                        "partition": "gpu-debug",
-                    }
+                    H.managed_binding_row(
+                        record,
+                        scheduler_id="55555",
+                        state="RUNNING",
+                        partition=record.partition,
+                    )
                 ],
             )
             await env.gw.poll_jobs_once()
@@ -531,7 +544,7 @@ async def test_t03_v2_gateway_v3_helper_bad_version_unknown_frame_timeout_cancel
     session = await harness.open_mux(route="rosi", protocol=2)
     H.managed_helper_results(harness.helper)
     transport = SlurmOpsTransport(session_provider=lambda target: session)
-    cfg = parse_config(H.managed_raw(tmp_path))
+    cfg = parse_config(_managed_raw(tmp_path))
     gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
 
     async def opener(target, route, factor=None, generation=0):
