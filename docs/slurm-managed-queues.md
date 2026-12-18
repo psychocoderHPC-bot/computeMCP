@@ -1,15 +1,20 @@
 # Managed Slurm queues, inspection and validation
 
-This page documents the policy-controlled native Slurm extension: named public
-queue profiles, aggregate resource pools, scoped inspection, offline target
-drafts, scheduler `sbatch --test-only` validation, operator CLI and MCP parity,
-and the read-only `computeMCP-slurm` shim. Config v2 adds queue-local
-environments, nested queue limits and locked target presets; see
-[config-v2.md](config-v2.md). It is an additive layer over the
-existing multi-job Slurm targets; legacy configurations keep their old
-behavior. Full key-by-key configuration reference is in
-[configuration.md](configuration.md); operator procedures are in
-[operations.md](operations.md).
+This page documents the policy-controlled native Slurm extension: queues,
+queue-local environments, aggregate resource pools, scoped inspection, offline
+target drafts, scheduler `sbatch --test-only` validation, locked preset aliases,
+operator CLI and MCP parity, and the read-only `computeMCP-slurm` shim.
+
+Config v2 (`config-version = 2` in the entry file) is required for every
+managed Slurm policy feature: queues, queue-local environments,
+presets, queue limits, resource pools, inspection and accounting. A versionless
+configuration accepts only the base legacy non-policy target/client features;
+a policy key on v1 fails load with a `config-version = 2` hint. There is no
+migration tool: write a config v2 file fresh. The full v2 schema is in
+[config-v2.md](config-v2.md), the synthetic fixture is
+[examples/config-v2.example.toml](../examples/config-v2.example.toml), and the
+key-by-key reference is in [configuration.md](configuration.md). Operator
+procedures are in [operations.md](operations.md).
 
 All examples are synthetic. Do not copy placeholder paths, tokens or
 fingerprints into production. No test in this repository contacts a real
@@ -17,32 +22,24 @@ scheduler: **site-dependent checks are fake-tested only** and must be verified
 by the site operator before any grant or queue is enabled. See
 [Site checklist and unsupported cases](#site-checklist-and-unsupported-cases).
 
-This page's queue-profile, discovery, test and client-grant tables describe the
-legacy v1 policy schema. Config v2 (`config-version = 2` in the entry file)
-replaces those placements with queue-local environments, access trees,
-discovery stubs and explicit deployment identity. The complete v2 reference is
-[config-v2.md](config-v2.md), the synthetic fixture is
-[examples/config-v2.example.toml](../examples/config-v2.example.toml), and
-[section 14](#14-config-v2-delta-queue-local-environments) summarizes the delta
-while the legacy sections remain valid for existing deployments and rollback.
+## 1. Modes and clean-start schema
 
-## 1. Modes and legacy preservation
-
-The gateway distinguishes five operating modes from the operator configuration:
+The gateway distinguishes these operating modes from the operator configuration:
 
 | Mode | Configuration shape | Behavior |
 |---|---|---|
-| legacy target | No new Slurm policy fields and not pooled | Existing parsing, plan rendering, quotas, shared get-or-create, payloads and status text are unchanged. Without an explicit `allocation.max-nodes` or queue-profile bound, legacy allocation stays at one node; the provisioning helper enforces the same ceiling through `COMPUTEMCP_MAX_NODES`. |
-| profiled target | Has `slurm.queues` with at least one named queue | Requires `slurm.resource-pool`, explicit `slurm.default-queue`, and explicit client `allowed_queues`. Missing or empty grants deny access to named queues. Named queues never fall back to the base partition. |
-| policy-enabled target | Has any new Slurm policy table or key (`inspect`, `discovery`, `tests`, `queues`, `resource-pool`, `default-queue`, `shared-queue`, `shared-create`, `cluster_id`) | Closed schemas, strict option validation and audit apply. Inspection, discovery, test or `cluster_id` policy alone keeps the legacy submit and shared path and creates no queue or submission right; managed submission/shared admission requires queues, a resource pool or managed shared policy. |
-| pooled target | References a `resource_pools` entry, including a target explicitly enrolled by the operator | The target joins the pool's durable aggregate admission, resource accounting and rate limits. Membership is an operator declaration. |
-| unprofiled discovery/test source | Has `discovery` and/or `tests` and/or `inspect` but no `queues` | Discovery, draft and test grants are independent. No queue or submission grant is created. Test policies require a `resource-pool`; discovery, test and pooled targets require `cluster_id`. |
+| base legacy target | Versionless config with no policy keys | Existing parsing, plan rendering, quotas, shared get-or-create, payloads and status text are unchanged. Without an explicit `allocation.max-nodes`, allocation stays at one node; the provisioning helper enforces the same ceiling through `COMPUTEMCP_MAX_NODES`. |
+| config v2 target | `config-version = 2` entry file | Closed schema with canonical queues, queue-local environments, nested queue limits, locked presets, resource pools, scoped inspection, accounting and client access trees. Base legacy non-policy target keys still define route, bundle, container, node, allocation and stage defaults. |
+| canonical queue | Full `T.queues.<alias>` table | Owns partition, account/QoS or explicit site defaults, nested `.limits`, node shape, stages, hooks, optional test policy and queue-local environments. Requires a resource pool and (for a full queue) an explicit default queue. |
+| stub queue | Empty or subset `{partition, test}` queue table | Registers discovery-only hardware; never runnable, cannot be default/shared, grants nobody access. A client needs its own empty queue entry to see and draft it. |
+| pooled target | References a `[resource_pools.<pool>]` entry | The target joins durable aggregate admission, resource accounting and rate limits. Membership is an operator declaration. |
+| native host target | Non-Slurm base legacy or v2 target with `native_access = true` | Containerless explicit opt-in with unsandboxed host privileges and a connect warning; rejected on Slurm targets and with container/bundle/provision_command. |
 
-Config v2 is a separate opt-in schema selected only by `config-version = 2` in
-the entry file. It rejects legacy `slurm.queues`, `slurm.discovery`,
-`slurm.tests`, `slurm.shared-create` and legacy client grant keys in v2 files
-with migration hints; it never mixes with v1 includes or falls back to an old
-parser. See [config-v2.md](config-v2.md).
+Config v2 is selected only by `config-version = 2` in the entry file. It never
+mixes schema fields or include graphs and never falls back to an old parser.
+A versionless config carrying any v1 policy table or key fails closed with a
+`config-version = 2` hint instead of silently ignoring the key; there is no
+migration command and users write config v2 fresh.
 
 A client is authenticated by its bearer token; its principal is never a request
 parameter. A target identifies a route and runtime. A queue is a policy alias.
@@ -50,32 +47,29 @@ A partition, account and QoS are literal scheduler identifiers, never option
 fragments, lists, ranges or patterns. Queue aliases use the target-name grammar
 `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`; quote dotted TOML components.
 
-Strict closed-schema validation is global once any new policy table or key
-appears in the merged configuration (including `[resource_pools]`, `[drafts]`
-or `[pagination]`). Unknown keys, duplicate table leaves, duplicate option
-aliases, inconsistent alias spellings and invalid references fail the load or
-reload atomically. Configurations with no new policy keys keep the historical
-permissive legacy parser. Managed-stage validation (prohibited stage options
-such as `export` or `reservation`, exact whole-minute stage times) applies only
-to targets that themselves enable policy or canonical queue stages, not to
-unrelated legacy targets in a mixed configuration. `proxy_jump` is accepted in
-strict target schemas for tunnel transport only. Target-level `idle_stop` is
-inherited by environment targets only; the declaring target keeps its default
-container out of the idle watcher. Containerless host access requires explicit
+Closed-schema validation applies in config v2: unknown keys, duplicate table
+leaves, duplicate option aliases, inconsistent alias spellings and invalid
+references fail the load or reload atomically. Base legacy non-policy configs
+keep the historical permissive parser. Managed-stage validation (prohibited
+stage options such as `export` or `reservation`, exact whole-minute stage
+times) applies to config v2 targets with canonical queue stages. `proxy_jump`
+is accepted for tunnel transport only. Target-level `idle_stop` is inherited by
+environment targets only; the declaring target keeps its default container out
+of the idle watcher. Containerless host access requires explicit
 `native_access = true` and is rejected for Slurm targets.
 
 ## 2. Permissions matrix
 
 | Operation | Necessary authority in addition to authenticated target access |
 |---|---|
-| Visible managed inventory (`partitions`, `jobs`) | `slurm.inspect.operations` entry and the corresponding `inspect` operation enabled; standard views also honor the client's queue grants. No host command access. |
-| Discovery outside runnable queues (`discover_partitions`) | `slurm.discovery` configured on the target, a client `slurm_discovery` grant, and intersection with site visibility. |
-| Own billing associations (`own_associations`) | Discovery access plus the `"own-associations"` entry in `slurm.discovery.fields` and the client discovery grant. |
-| Offline draft generation | Discovery grant for the physical partition and a permitted template; explicit `association` must fit the partition's test policy if one is configured. No submission grant is created. |
-| Scheduler TEST_ONLY validation | Current source access, discovery access, matching client `slurm_tests` grant, a configured `slurm.tests.<partition>` policy, an open route, and a validated immutable plan or draft revision. |
-| Private preview/start | Target access and a granted queue alias for named profiles, plus applicable target, queue, pool and resource limits. Start also needs an open route and an atomic reservation. Discovery or test grants are not required. Config v2 locked preset aliases require an explicit alias grant and physical budget anchor; fixed pairs do not need a direct queue entry, while open pairs intersect direct authorization. |
+| Visible managed inventory (`partitions`, `jobs`) | `slurm.inspect.operations` entry and the corresponding `inspect` operation enabled; standard views also honor the client's access queue entries. No host command access. |
+| Discovery outside runnable queues (`discover_partitions`) | `T.slurm.inspect.fields` configured on the target and a client stub or queue access entry for the physical queue/partition; intersection with site visibility. |
+| Own billing associations (`own_associations`) | Discovery access plus the `"own-associations"` entry in `T.slurm.inspect.fields` and `associations = true` on the client queue access entry. |
+| Offline draft generation | Client queue access entry for the physical partition and a permitted template; explicit `association` must fit the queue's `Q.test` policy if one is configured. No submission grant is created. |
+| Scheduler TEST_ONLY validation | Current source access, discovery access through a client queue entry, `test = true` on that entry, a configured `Q.test` policy, an open route, and a validated immutable plan or draft revision. |
+| Private preview/start | Target access and a granted queue alias with a named environment, plus applicable target, queue, environment, pool and resource limits. Start also needs an open route and an atomic reservation. Discovery or test grants are not required. Config v2 locked preset aliases require an explicit alias grant and physical budget anchor; fixed pairs do not need a direct queue entry, while open pairs intersect direct authorization. |
 | Preset alias preview/start | Private preview and private submit only: explicit `[clients.<id>.presets.<alias>]` grant and physical anchor. Alias grants never confer shared, test, inspection, draft, provisioning, login or admin rights. Job-scoped exec/files/sessions require an explicit matching stored `job_id`. |
-| Shared start/use | On profiled targets: fixed `shared-queue`, queue grant for that queue, explicit client `shared_create = true`, and positive private `job_limits`. On policy-enabled unprofiled targets: explicit client `shared_create` (or target `shared-create` default). No overrides, root/home changes or queue switching. |
+| Shared start/use | Pinned `T.slurm.shared-queue` with its default environment, `shared-use = true` and named environment grant on that queue for attach/use; creation additionally needs `shared-create = true` and positive target/queue allowances. No overrides, root/home changes or queue switching. |
 | Status, wait, diagnose, accounting | Current access to the owned record. Scheduler queries additionally require the enabled inspection operation. Another client's private job is never exposed. |
 | Stop | Existing authorized private owner or operator, with exact managed-record and verified scheduler binding to the live job. Ambiguous/recycled/mismatched evidence refuses cancellation (zero `scancel` calls) and retains quota; a documented residual verify-to-cancel race remains because Slurm has no atomic verify+scancel. After revocation, operator cleanup and reconciliation remain available. |
 | Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. |
@@ -96,220 +90,206 @@ needs `shared-use` plus the named environment grant, and creation also needs
 `[clients.<id>.presets.<alias>]` with `max-jobs` only and require the physical
 access anchor even for alias-only clients; the anchor grants no runnable queue.
 
-Administrator identity requires explicit `admin = true` in both v1 and v2.
-Wildcard `targets = ["*"]` grants target access only and never makes a client
-an administrator. Enrollment, approval and generated clients cannot set or
-elevate `admin`; existing v1 operators must add `admin = true`, migration
-preserves an explicit flag, and bootstrap emits it explicitly. `admin = true`
-authorizes admin routes only and never widens the access tree or alias rights.
-See [config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
+Administrator identity requires explicit `admin = true` in both base legacy v1
+and config v2. Wildcard `targets = ["*"]` grants target access only and never
+makes a client an administrator. Enrollment, approval and generated clients
+cannot set or elevate `admin`; existing v1 operators that relied on wildcard
+administration must add `admin = true`, and bootstrap emits it explicitly.
+`admin = true` authorizes admin routes only and never widens the access tree or
+alias rights. See
+[config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
 
-## 3. Configuration
+## 3. Configuration (config v2)
 
-### 3.1 Target Slurm policy keys
+### 3.1 Schema selection and clean start
 
-Under `[targets.<name>.slurm]` the legacy v1 keys are (config v2 moves the
-queue table to `T.queues`, discovery fields to `T.slurm.inspect.fields` and
-queue tests to `Q.test`; see [config-v2.md](config-v2.md)):
+Put `config-version = 2` in the entry file only (never in an included
+fragment). Policy configuration requires config v2; the removed v1 policy
+schema is not accepted and there is no migration tool. Author v2 fresh.
+Target and queue names use `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`; partition,
+account, QoS, pool, environment and cluster names are literal identifiers
+(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`). Base legacy non-policy keys (route,
+transport, container, bundle, node, allocation, stage options, `targets`,
+`job_limits`, explicit `admin` and explicit `native_access`) remain available
+without `config-version`.
 
-| Key | Type | Meaning |
-|---|---|---|
-| `resource-pool` | literal name | Pool required by named queues, test policies and pooled accounting. |
-| `default-queue` | queue alias | Required when `queues` exists and must name a configured queue. The client must be granted this queue, or submit an explicit permitted queue. |
-| `shared-queue` | queue alias | Fixed queue for shared jobs on profiled targets. Omitted disables agent shared access on a profiled target. |
-| `shared-create` | bool | Default shared-creation policy for policy-enabled unprofiled targets. Default `false`. Profiled targets require the explicit client grant instead. |
-| `inspect` | table | Scoped read-only inspection policy. |
-| `discovery` | table | Discovery partitions and fields. |
-| `tests` | table of partition policies | Physical partition TEST_ONLY policies. |
-| `queues` | table of queue profiles | Named public queue profiles. |
-| `cluster-id` / `cluster_id` | literal name | Stable operator-assigned cluster identifier. Accepted at the target root or here, not both. Required for discovery, test and pooled targets. |
+### 3.2 Queue policy and nested limits
 
-Targets sharing one `cluster_id` must reference the same `resource-pool`.
-Inspection alone does not require `cluster_id` at load time; discovery, tests
-and pool membership do.
+A full runnable `[targets.<name>.queues.<alias>]` table selects one physical
+partition and one account/QoS pair or explicit site defaults. Required keys are
+`partition`, either `account` or `use-site-account = true`, either `qos` or
+`use-site-qos = true`, `default-time`, and nested `.limits.nodes`/`.limits.time`.
+A queue-local `node` or `allocation` table is a complete replacement and may
+not exceed the target/base node capacities or `allocation.max-nodes` safety
+ceiling. Queue-local `stages` tables are complete `sbatch`/`srun` pairs and
+must not repeat `partition`, `account`, `qos` or `time`. Base stages inherited
+by a queue have those reserved options and `account` stripped. Queue caps may
+not exceed the effective node shape.
 
-### 3.2 Queue profiles
+`max-mem-per-node`/`limits.mem-per-node` accept exact whole-MiB quantities
+(`64000M`, `64G`, or an integer MiB). Durations are bounded, exact whole
+minutes (`00:30:00`, `MM:SS` or minutes); `UNLIMITED`, `INFINITE`, `INF`,
+fractional minutes and lossy conversions are rejected. Counts are bounded
+integers; booleans are rejected. `limits.gpus-per-node = 0` is valid for
+CPU-only queues.
 
-Each `[targets.<name>.slurm.queues.<alias>]` table defines one operator-approved
-combination of partition, account, QoS, node shape, allocation mode, stages and
-hard bounds. A queue selects exactly one partition and one association. Several
-queues may map to the same physical partition; they remain separate policy
-aliases and share the configured cluster capacity through the pool.
-
-Required keys in every queue profile:
-
-- `partition`: physical scheduler partition name.
-- `account` or `use-site-account = true` (mutually exclusive; a site-default
-  boolean present must be true).
-- `qos` or `use-site-qos = true` (mutually exclusive; a site-default boolean
-  present must be true).
-- `max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`.
-- `max-time`, `default-time`. `default-time` must not exceed `max-time`.
-
-`max-mem-per-node` accepts exact whole-MiB quantities (`64000M`, `64G`, or an
-integer MiB). Durations are bounded, exact whole minutes (`00:30:00`, `MM:SS`
-or minutes); `UNLIMITED`, `INFINITE`, `INF`, fractional minutes and lossy
-conversions are rejected. Counts are bounded integers; booleans are rejected.
-`max-gpus-per-node = 0` is valid for a CPU-only queue.
-
-Inheritance and replacement:
-
-- Base `[targets.<name>.node]` must provide `cpus` and `memory` before named
-  queues can be defined; omit `gpus` on a CPU-only base node (the base node
-  treats an omitted value as 0, while the legacy key rejects an explicit 0). A
-  queue without a queue-local `node`, `allocation` or `stages` table inherits
-  the base values.
-- A queue-local `node` table is a complete replacement and requires `cpus`,
-  `gpus` and `memory`. It may not exceed the base node capacities.
-- A queue-local `allocation` table is a complete replacement and its
-  `max-nodes` must not exceed the base `allocation.max-nodes` safety ceiling.
-- A queue-local `stages` table is a complete replacement and requires both
-  `sbatch` and `srun` (and optional `sbatch-map`/`srun-map`). Queue-local stages
-  must not set `partition`, `account`, `qos` or `time`; set the profile fields
-  instead. Inherited base stages have those reserved options and `account`
-  stripped.
-- Queue caps may not exceed the effective node shape. A queue narrows policy
-  and never silently relaxes a target cap. `mode` overrides are rejected on
-  named queues unless equal to the configured mode.
-- Legacy v1 queue profiles use the complete five-key flat caps shown here.
-  Config v2 runnable queues write caps under `.limits` instead (mandatory
-  `nodes`/`time`, optional per-node caps derived from the resolved node when
-  omitted, explicit equal values pinning the ceiling), keep `default-time` on
-  the queue table, and accept the complete legacy flat form only with no
-  `limits` table. Partial and mixed forms are rejected. The effective planning
-  node ceiling is `min(limits.nodes, allocation.max-nodes)`; see
-  [config-v2.md](config-v2.md#26-queue-limits-and-node-ceilings). Migration and
-  config writers emit nested limits only while installed flat files remain
-  loadable.
-- Full and exclusive allocations charge the complete node shape; partial
-  per-node GPU/CPU/memory overrides are rejected instead of being charged as a
-  smaller request.
-
-Worked queue profile example (synthetic, merge into a target):
+Nested queue limits are the canonical v2 form:
 
 ```toml
 [targets.rosi.slurm]
 resource-pool = "rosi-site"
-default-queue = "short"
-shared-queue = "short"
+default-queue = "gpu-v100"
+shared-queue = "gpu-v100"
 
-[targets.rosi.slurm.queues.short]
-partition = "gpu-debug"
-account = "proj"
-qos = "debug"
-max-nodes = 1
-max-gpus-per-node = 1
-max-cpus-per-node = 24
-max-mem-per-node = "64000M"
-max-time = "00:30:00"
-default-time = "00:10:00"
-
-[targets.rosi.slurm.queues.long]
-partition = "gpu"
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
 account = "proj"
 qos = "normal"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "08:00:00"
+default-environment = "development"
 default-time = "01:00:00"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved queue node.
+# gpus-per-node = 4
+# cpus-per-node = 48
+# mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
 ```
+
+Rules:
+
+- `limits.nodes` and `limits.time` are mandatory; `default-time` stays on the
+  queue table and must not exceed `limits.time`. Environment walltimes stay
+  within the cap.
+- Optional `gpus-per-node`, `cpus-per-node` and `mem-per-node` derive from the
+  resolved queue node on every reload when omitted (hardware tracking). An
+  explicit equal value is a pin and holds even after a hardware upgrade; a
+  hardware downgrade below a pin fails load.
+- The effective planning node ceiling is
+  `min(limits.nodes, allocation.max-nodes)`. A request above a cap fails
+  `plan_invalid`; validation never clamps or silently lowers defaults.
+- A complete five-key flat cap form (`max-nodes`, `max-time`,
+  `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`) is accepted
+  only when no `.limits` table is present. Partial flat forms and mixed
+  flat/nested caps are rejected, including across merged include files. Config
+  writers emit nested `limits` only. Deploy the gateway before installing
+  nested-limit configs because older strict parsers reject `limits`.
+- Authorized managed previews add a top-level `queue_limits` summary from the
+  frozen policy: `max_nodes`, `effective_max_nodes`, `max_gpus_per_node`,
+  `max_cpus_per_node`, `max_mem_per_node_mib` and `max_time_minutes`. Stubs,
+  base legacy and test probes omit it.
+- Full and exclusive allocations charge the complete node shape; partial
+  per-node GPU/CPU/memory overrides are rejected instead of being charged as a
+  smaller request.
 
 Explicit site defaults use the boolean form and never fabricate a name:
 
 ```toml
-[targets.rosi.slurm.queues.site-default]
-partition = "gpu"
+[targets.rosi.queues.site-default]
+partition = "gpu-v100-int"
 use-site-account = true
 use-site-qos = true
-max-nodes = 1
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "04:00:00"
+default-environment = "development"
 default-time = "00:30:00"
+
+[targets.rosi.queues.site-default.limits]
+nodes = 1
+time = "04:00:00"
 ```
 
-A CPU-only queue using complete replacement tables:
+A CPU-only queue with complete replacement tables:
 
 ```toml
-[targets.rosi.slurm.queues.cpu]
+[targets.rosi.queues.cpu]
 partition = "cpu"
 account = "proj"
 qos = "normal"
-max-nodes = 1
-max-gpus-per-node = 0
-max-cpus-per-node = 64
-max-mem-per-node = "128000M"
-max-time = "02:00:00"
+default-environment = "development"
 default-time = "00:20:00"
 
-[targets.rosi.slurm.queues.cpu.node]
+[targets.rosi.queues.cpu.limits]
+nodes = 1
+time = "02:00:00"
+gpus-per-node = 0
+
+[targets.rosi.queues.cpu.node]
 cpus = 64
 gpus = 0
 memory = "128000M"
 
-[targets.rosi.slurm.queues.cpu.allocation]
+[targets.rosi.queues.cpu.allocation]
 single-node = "cpu-proportional"
 multi-node = "full"
 max-nodes = 1
 
-[targets.rosi.slurm.queues.cpu.stages.sbatch]
+[targets.rosi.queues.cpu.stages.sbatch]
 ntasks-per-node = 1
 
-[targets.rosi.slurm.queues.cpu.stages.sbatch-map]
+[targets.rosi.queues.cpu.stages.sbatch-map]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 memory-per-node = "mem"
 
-[targets.rosi.slurm.queues.cpu.stages.srun]
+[targets.rosi.queues.cpu.stages.srun]
 ntasks-per-node = 1
 
-[targets.rosi.slurm.queues.cpu.stages.srun-map]
+[targets.rosi.queues.cpu.stages.srun-map]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 ```
 
-Defining a queue grants nobody access. Explicit client grants are required.
-A GPU request on the CPU queue fails and never falls through to another queue.
-Separate targets are used for incompatible runtimes or hardware
+Defining a queue grants nobody access. Explicit client access entries are
+required. A GPU request on a CPU queue fails and never falls through to another
+queue. Separate targets are used for incompatible runtimes or hardware
 architectures.
 
-### 3.3 Inspection, discovery and test policies
+### 3.3 Inspection, discovery fields and per-queue test policy
 
 Inspection policy accepts any non-empty subset of the four standard
-operations. Discovery operations use the discovery table, not this list.
+operations. Discovery fields and accounting lookback live in the same
+`T.slurm.inspect` table; there is no separate discovery table or target-wide
+tests table.
 
 ```toml
 [targets.rosi.slurm.inspect]
 operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
 timeout-seconds = 10
 max-output-bytes = 262144
 cache-seconds = 30
+accounting-lookback-seconds = 86400
 ```
 
-Discovery policy partitions may be an explicit non-empty list, or the reserved
-sole element `["@all-visible"]` for explicit all-visible discovery. Fields are
-a non-empty subset of `partition-limits`, `node-shapes`, `gpu-types` and
-`own-associations`; `own-associations` gates the `own_associations` operation.
-`@all-visible` is never valid for tests or submissions and is never inferred
-from an empty list.
+`fields` is a non-empty subset of `partition-limits`, `node-shapes`,
+`gpu-types` and `own-associations`; `own-associations` gates the
+`own_associations` operation and also requires a client `associations = true`
+queue grant. Inspect operations are bounded by timeout/output/cache settings;
+`cache-seconds = 0` disables caching. `accounting-lookback-seconds` is an
+integer 1..2592000 (default 86400, `now-1days`) forwarded to OBSERVE only when
+widened.
+
+Test policy is keyed by queue and stored under `Q.test`. Supply either `pairs`
+or both `accounts` and `qos`, never a mixed form; a cartesian product is not
+inferred unless explicitly intended by listing `accounts` and `qos` together.
+All five bounds (`max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`,
+`max-mem-per-node`, `max-time`) are required; `max-attempts-per-draft` defaults
+to 5 and `min-interval-seconds` defaults to 15 (0 allowed).
 
 ```toml
-[targets.rosi.slurm.discovery]
-partitions = ["gpu-debug", "gpu-long"]
-fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-```
+[targets.rosi.queues.gpu-debug]
+partition = "gpu-debug"
+account = "proj"
+qos = "debug"
+default-environment = "development"
+default-time = "00:10:00"
 
-Each test policy is keyed by physical partition. Supply either `pairs` or both
-`accounts` and `qos`, never a mixed form. A cartesian product is not inferred
-unless that is explicitly intended by listing `accounts` and `qos` together.
-All five bounds are required. `max-attempts-per-draft` defaults to 5 and
-`min-interval-seconds` defaults to 15 (0 allowed).
-
-```toml
-[targets.rosi.slurm.tests.gpu-debug]
+[targets.rosi.queues.gpu-debug.test]
 pairs = [{ account = "proj", qos = "debug" }]
 max-nodes = 1
 max-gpus-per-node = 1
@@ -318,32 +298,20 @@ max-mem-per-node = "64000M"
 max-time = "00:30:00"
 max-attempts-per-draft = 5
 min-interval-seconds = 15
-
-[targets.rosi.slurm.tests.gpu-long]
-accounts = ["proj-a", "proj-b"]
-qos = ["normal"]
-max-nodes = 1
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "01:00:00"
-max-attempts-per-draft = 5
-min-interval-seconds = 15
 ```
 
 A test grant never confers submission rights. Account and QoS choices must be
 approved combinations; split rules if not every combination is valid. A test
-request against a queue profile with an explicit site-default account or QoS is
-allowed only when the profile explicitly authorized that site default, the
-client has the physical partition test grant, the test policy exists, any
-concrete dimension matches the approved pairs/list, and the bounds pass.
-Inferred legacy omissions stay denied.
+request against a queue with an explicit site-default account or QoS is allowed
+only when the queue explicitly authorized that site default, the client has
+`test = true` on that queue, the test policy exists, any concrete dimension
+matches the approved pairs/list, and the bounds pass.
 
 ### 3.4 Resource pools
 
-Every new named queue and every test-enabled target requires a pool. All eight
-root maxima are required. `max-total-gpus` may be 0 for CPU-only pools. Rate
-limits are positive count maxima per rolling 60-second window per pool.
+Every canonical Slurm target references a `[resource_pools.<name>]` table. All
+eight root maxima are required. `max-total-gpus` may be 0 for CPU-only pools.
+Rate limits are positive count maxima per rolling 60-second window per pool.
 
 ```toml
 [resource_pools.rosi-site]
@@ -370,68 +338,94 @@ or above-pool values are rejected.
 
 Pool membership is operator-declared. Every target using the same physical
 capacity must join the pool, including generated aliases and relevant legacy
-targets. Inconsistent references on targets sharing a `cluster_id` or
-inconsistent target/pool membership are configuration errors. An unmanaged
-parallel gateway is outside local enforcement: use one durable authority,
-disjoint budgets or native scheduler limits. Do not claim a site-wide bound if
-coverage is incomplete.
+targets. Inconsistent target/pool membership or references on targets sharing
+a `cluster_id` are configuration errors. An unmanaged parallel gateway is
+outside local enforcement: use one durable authority, disjoint budgets or
+native scheduler limits. Do not claim a site-wide bound if coverage is
+incomplete.
 
-### 3.5 Client grants
+### 3.5 Client access trees, shared use and presets
 
-Client tables add these keys. Target names must exist and be in the client's
-`targets` ACL unless the client has `"*"`. Queue and pool names must exist.
+Config v2 client policy uses target access trees plus client-level resource
+limits and preset grants. Target names, queue aliases, environments and pools
+must exist. There are no wildcard queue grants and no implicit default
+environment.
 
 ```toml
 [clients.alpaka]
 token = "REPLACE_WITH_PROJECT_TOKEN"
-targets = ["rosi"]
-job_limits = { rosi = 2 }
-allowed_queues = { rosi = ["short", "long"] }
-queue_limits = { rosi = { short = 1, long = 1 } }
-slurm_discovery = { rosi = ["gpu-debug", "gpu-long"] }
-slurm_tests = { rosi = ["gpu-debug", "gpu-long"] }
-shared_create = { rosi = false }
-resource_limits = { rosi-site = { max-active-jobs = 2, max-total-nodes = 2, max-total-gpus = 8 } }
+label = "Alpaka development"
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+shared-create = false
+
+[clients.alpaka.access.rosi.environment-limits]
+development = 1
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development", "benchmark"]
+max-jobs = 2
+test = false
+associations = false
+shared-use = false
+
+[clients.alpaka.resource_limits.rosi-site]
+max-active-jobs = 2
+max-total-nodes = 2
+max-total-gpus = 8
 ```
 
-- `allowed_queues`: target to queue alias list. Missing or empty denies every
-  named queue; named queues never fall back to the base partition. Enrollment,
-  approval and token rotation preserve these grants without widening them.
-- `queue_limits`: target to queue to non-negative integer private-job limit.
-  `0` disables private submissions on that queue. Shared and private work share
-  the queue limit and pool checks.
-- `slurm_discovery`: target to physical partition list. `["@all-visible"]` is
-  allowed only as the sole element for discovery. Target and client lists
-  intersect; `@all-visible` at both levels yields all site-visible partitions.
-- `slurm_tests`: target to physical partition list. `@all-visible` is rejected
-  for tests.
-- `shared_create`: target to boolean. Profiled targets require an explicit
-  `true` grant plus a granted `shared-queue` and positive `job_limits`.
-  Policy-enabled unprofiled targets use this grant or the target
-  `shared-create` default. A client with `job_limits = 0` cannot create agent
-  shared work on a profiled target.
-- `resource_limits`: pool to narrowing table using the same five dimension
-  keys as pool partition tables. Values may not exceed the pool maximum.
+- `access.<target>`: `max-jobs` (default 1, `0` disables private starts),
+  `shared-create` (default `false`), `queues.<alias>` and optional
+  `environment-limits.<name>` (target-wide private cap across queues; grants no
+  access). Missing target/queue entries hide them; rights are additive only
+  within explicit queues; no fallback to a base partition.
+- `access.<target>.queues.<alias>`: `environments` (missing or empty means no
+  runnable environment), `max-jobs` (omitted inherits target cap; effective
+  `min(queue, target)`), and the boolean `test`, `associations` and `shared-use`
+  flags (default `false`). Test requires `Q.test`, associations require
+  `own-associations` in `T.slurm.inspect.fields`, and shared-use requires a
+  runnable queue with a named environment grant.
+- Shared jobs pin the fixed `shared-queue` and its default environment. Attach
+  or use requires `shared-use = true` plus the named environment grant;
+  creation additionally requires `shared-create = true` and positive target and
+  queue allowances. Overrides, root/home changes and different environments are
+  rejected.
+- `resource_limits.<pool>` narrows pool maxima using the five resource
+  dimensions; omitted dimensions inherit and values may not exceed the pool
+  maximum.
+- Locked presets are root `[presets.<alias>]` definitions and explicit
+  `[clients.<id>.presets.<alias>]` grants with `max-jobs` only. A preset fixes
+  target, queue, environment and optional lock paths and may inherit from one
+  parent; grants never imply direct queues, admin, shared, test or inspection
+  rights. A granted alias is passed in the existing `target` selector for
+  private preview/submit; there is no `--preset` flag or MCP parameter. See
+  [config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use) for
+  the lock registry, error surfaces and denied operations.
 
-Operator approval sets the same grants with repeated flags:
+Operator approval sets base legacy job limits with repeated `--job-limit
+TARGET=N` flags. Config v2 approval uses the access tree instead: `--access-json
+JSON` (alias `--access`), `--access-target`, `--access-environment`,
+`--access-queue-max-jobs`, `--access-queue-test`, `--access-queue-associations`,
+`--access-queue-shared-use`, `--access-environment-limit` and optional
+`--resource-limit`. Legacy and access flags cannot be mixed.
 
 ```sh
-computeMCP-gatewayctl approve <request-id> \
-  --job-limit rosi=2 \
-  --allowed-queue rosi=short --allowed-queue rosi=long \
-  --queue-limit rosi=short=1 --queue-limit rosi=long=1 \
-  --slurm-discovery rosi=gpu-debug --slurm-discovery rosi=gpu-long \
-  --slurm-test rosi=gpu-debug --slurm-test rosi=gpu-long \
-  --shared-create rosi=true \
-  --resource-limit rosi-site:max-active-jobs=2 \
-  --resource-limit rosi-site:max-total-gpus=8
+computeMCP-gatewayctl approve REQ \
+  --access-target rosi=max-jobs=2,shared-create=true \
+  --access-environment rosi:gpu-v100:development \
+  --access-queue-max-jobs rosi:gpu-v100=2 \
+  --access-queue-test rosi:gpu-v100=true \
+  --access-queue-shared-use rosi:gpu-v100=true \
+  --access-environment-limit rosi:development=1
 ```
 
 ### 3.6 Draft and pagination defaults
 
-These optional top-level tables override the frozen defaults shown. Omitting a
-table keeps the defaults. All values are positive integers except where zero is
-explicitly allowed.
+These optional top-level config v2 tables override the frozen defaults shown.
+Omitting a table keeps the defaults. All values are positive integers except
+where zero is explicitly allowed.
 
 ```toml
 [drafts]
@@ -459,12 +453,14 @@ cursor-max-offset = 10000
 and `cursor-max-offset` accept zero. `pagination.max` must be greater than or
 equal to `pagination.default`.
 
-### 3.7 Complete policy example
+### 3.7 Complete config v2 example
 
-The following single-file configuration loads with the real strict loader. It
-is synthetic and uses direct transport to keep the example self-contained.
+The following single-file configuration loads with the real config v2 loader.
+It is synthetic and uses direct transport to keep the example self-contained.
 
 ```toml
+config-version = 2
+
 [server]
 listen = "127.0.0.1"
 port = 2222
@@ -515,42 +511,69 @@ cursor-max-offset = 10000
 
 [clients.alpaka]
 token = "synthetic-alpaka-token"
-targets = ["rosi"]
 label = "synthetic example client"
-job_limits = { rosi = 2 }
-allowed_queues = { rosi = ["short", "long"] }
-queue_limits = { rosi = { short = 1, long = 1 } }
-slurm_discovery = { rosi = ["gpu-debug", "gpu-long"] }
-slurm_tests = { rosi = ["gpu-debug", "gpu-long"] }
-shared_create = { rosi = true }
-resource_limits = { rosi-site = { max-active-jobs = 2, max-total-nodes = 2, max-total-gpus = 8 } }
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+shared-create = false
+
+[clients.alpaka.access.rosi.environment-limits]
+development = 1
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development", "benchmark"]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-debug]
+environments = ["development"]
+max-jobs = 1
+test = true
+
+[clients.alpaka.access.rosi.queues.cpu-new]
+
+[clients.alpaka.resource_limits.rosi-site]
+max-active-jobs = 2
+max-total-nodes = 2
+max-total-gpus = 8
 
 [clients.restricted]
 token = "synthetic-restricted-token"
-targets = ["rosi"]
-job_limits = { rosi = 1 }
-allowed_queues = { rosi = ["short"] }
+label = "synthetic restricted client"
+
+[clients.restricted.access.rosi]
+max-jobs = 1
+
+[clients.restricted.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 1
 
 [targets.rosi]
 transport = "direct"
 remote_host = "127.0.0.1"
 remote_port = 2222
 user = "agent"
+container_user = "ubuntu"
 client_key = "/home/operator/.ssh/computemcp_container"
 host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 host_key_algorithms = ["ssh-ed25519"]
 sharing = "exclusive"
-cluster_id = "rosi-cluster"
+root_mode = "fakeroot"
+home_base = "/scratch/operator/rosi/home"
 
 [targets.rosi.container]
 runtime = "apptainer"
 storage-root = "/scratch/operator/rosi"
 image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
 
 [targets.rosi.node]
 cpus = 96
 gpus = 4
-memory = "256000M"
+memory = "320000M"
 
 [targets.rosi.allocation]
 single-node = "gpu-proportional"
@@ -559,8 +582,8 @@ max-nodes = 2
 
 [targets.rosi.slurm]
 resource-pool = "rosi-site"
-default-queue = "short"
-shared-queue = "short"
+default-queue = "gpu-v100"
+shared-queue = "gpu-v100"
 
 [targets.rosi.slurm.sbatch]
 partition = "gpu"
@@ -585,52 +608,82 @@ cpus-per-node = "cpus-per-task"
 
 [targets.rosi.slurm.inspect]
 operations = ["partitions", "jobs", "accounting", "diagnose"]
+fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
 timeout-seconds = 10
 max-output-bytes = 262144
 cache-seconds = 30
+accounting-lookback-seconds = 86400
 
-[targets.rosi.slurm.discovery]
-partitions = ["gpu-debug", "gpu-long"]
-fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "proj"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
 
-[targets.rosi.slurm.tests.gpu-debug]
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+architecture = "x86_64"
+container_user = "runner"
+root_mode = "clean"
+clean-image = "/scratch/operator/prepared/benchmark.sif"
+image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
+gpus-per-node = 4
+walltime = "06:00:00"
+
+[targets.rosi.queues.gpu-debug]
+partition = "gpu-debug"
+account = "proj"
+qos = "debug"
+default-environment = "development"
+default-time = "00:10:00"
+
+[targets.rosi.queues.gpu-debug.limits]
+nodes = 1
+time = "00:30:00"
+
+[targets.rosi.queues.gpu-debug.node]
+cpus = 24
+gpus = 1
+memory = "64000M"
+
+[targets.rosi.queues.gpu-debug.environments.development]
+architecture = "x86_64"
+root_mode = "fakeroot"
+host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
+gpus-per-node = 1
+walltime = "00:20:00"
+
+[targets.rosi.queues.gpu-debug.test]
 pairs = [{ account = "proj", qos = "debug" }]
 max-nodes = 1
 max-gpus-per-node = 1
 max-cpus-per-node = 24
 max-mem-per-node = "64000M"
 max-time = "00:30:00"
+max-attempts-per-draft = 5
+min-interval-seconds = 15
 
-[targets.rosi.slurm.tests.gpu-long]
-accounts = ["proj-a", "proj-b"]
-qos = ["normal"]
-max-nodes = 1
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "01:00:00"
-
-[targets.rosi.slurm.queues.short]
-partition = "gpu-debug"
-account = "proj"
-qos = "debug"
-max-nodes = 1
-max-gpus-per-node = 1
-max-cpus-per-node = 24
-max-mem-per-node = "64000M"
-max-time = "00:30:00"
-default-time = "00:10:00"
-
-[targets.rosi.slurm.queues.long]
-partition = "gpu"
-account = "proj"
-qos = "normal"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "08:00:00"
-default-time = "01:00:00"
+[targets.rosi.queues.cpu-new]
 ```
 
 ## 4. Inspection operations
@@ -759,7 +812,7 @@ grant; it does not grant submission rights.
 computeMCP-gatewayctl slurm-inspect rosi partitions
 computeMCP-gatewayctl slurm-inspect rosi discover_partitions --partition gpu-long
 
-# Offline draft for a physical partition that has no submission profile yet.
+# Offline draft for a physical partition that has no runnable queue yet.
 computeMCP-gatewayctl target-draft rosi --partition gpu-long --name rosi-long
 computeMCP-gatewayctl target-draft rosi --partition gpu-long --name rosi-long \
   --set gpus-per-node=2 --walltime 00:10:00 --account proj-a --qos normal
@@ -925,9 +978,10 @@ Preview returns sanitized effective queue, partition, association, node shape,
 charged resources, walltime, rendered `sbatch`/`srun` arguments, quota
 remaining and plan digest. It does not open a route, allocate capacity, create
 a job, or change configuration. Omitting `queue` and `walltime` preserves the
-legacy preview/submission payload for legacy targets; on profiled targets an
-omitted queue resolves only to the granted default queue. If the default is not
-granted, the request fails; there is no fallback to the base partition.
+base legacy preview/submission payload for legacy targets; on config v2
+targets an omitted queue resolves only to the granted default queue. If the
+default is not granted, the request fails; there is no fallback to the base
+partition.
 
 Preview and status derive availability and usage from one validated
 `JobStore.snapshot()`. If any record is missing/malformed/unreadable or the
@@ -1128,6 +1182,8 @@ The command writes `rosi-long.toml`, `acl-patch.toml`, `report.txt`, an
 optional `queue-profile-alternative.toml`, and `configure-rosi-long.sh` (when
 the artifact is complete and non-redacted) with mode 0600/0700, refusing
 symlinks and overwrites. Artifact names are validated against path traversal.
+New outputs are staged uniquely and published with no-replace semantics;
+existing files are never overwritten without an explicit operator action.
 
 Installer preview and apply are local, offline commands. Preview is read-only:
 it stages and validates the merged include graph in a temporary directory using
@@ -1161,9 +1217,9 @@ preset definition/grant tables and comments in an existing configuration are
 preserved byte-safely or rejected for unsupported edits. After apply, the
 operator reviews and applies the separate ACL patch and runs
 `computeMCP-gatewayctl reload` or `systemctl --user reload compute-mcp-gateway`
-explicitly. A generated standalone target does not turn a restricted profile
-into an unrestricted legacy submission path; add its pool/profile and explicit
-grants before enabling agents.
+explicitly. A generated standalone target does not turn a restricted target
+into an unrestricted legacy submission path; add its config v2 pool,
+queue/environment and explicit access grants before enabling agents.
 
 ## 6. Worked GPU example (C05)
 
@@ -1257,10 +1313,10 @@ srun:   --ntasks-per-node=1 --cpu-bind=none --nodes=1 --cpus-per-task=48
 
 The `srun` line describes the provisioning step, not an agent command. CPU and
 memory values are synthetic Slurm units, not socket counts or GPU VRAM. A
-four-GPU test does not prove a different memory request. In the new schema add
-`resource-pool`, a named queue profile with explicit default/grant and a
-verified host-key pin before enabling managed queues for this target. Do not
-copy this example into production; the all-A fingerprint is fictitious.
+four-GPU test does not prove a different memory request. For managed queues,
+author a config v2 file with a resource pool, canonical queue and queue-local
+environment, client access entries and a verified host-key pin. Do not copy
+this example into production; the all-A fingerprint is fictitious.
 
 ## 7. CLI, MCP, HTTP and shim reference
 
@@ -1273,13 +1329,12 @@ New commands and flags:
 | `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, and v2 `--environment` | Calls `POST /v1/targets/{target}/slurm` with a closed operation body. Prints a local table or JSON; structured errors go to stderr. |
 | `target-draft SOURCE` | `--partition P` (required), `--name N` (required), `--set K=V` (repeatable), `--walltime`, `--account`, `--qos`, `--use-site-account`, `--use-site-qos`, `--previous DRAFT_ID`, and v2 `--environment` | Calls `POST /v1/targets/{source}/drafts`. Association sides are mutually exclusive. Prints artifacts or JSON. |
 | `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
-| `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; legacy `--preset` warns on legacy v1 targets and is rejected on canonical v2 targets and aliases | `--dry-run` still calls only `/preview` and is strictly offline. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
+| `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag | `--dry-run` still calls only `/preview` and is strictly offline. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
 | `job-diagnose JOB_ID` | v2 `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision` and `--confirm-digest` | Explicit local apply with lock, backups and rollback. |
-| `approve REQUEST_ID` | existing `--job-limit`; new `--allowed-queue TARGET=QUEUE`, `--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`, `--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, `--resource-limit POOL:KEY=VALUE`; config v2 `--access-json JSON`/`--access` and `--access-*` tree flags (cannot mix legacy grant flags) | Approves enrollment and forwards only operator-supplied grants; v2 writes an access tree. |
-| `config-migrate-environments` | v2 `--config PATH`, `--output NEW_DIRECTORY`, `--json` | Local offline v1->v2 report/candidate generator; report-only by default, never overwrites, no gateway/network/reload. Translates flat queue caps to nested limits, blocks preset conversion (`unsupported_preset_conversion`) without creating aliases or grants, preserves explicit v1 `admin = true`, and exits nonzero when blocked. See [config-v2.md](config-v2.md#8-migration-from-legacy-v1). |
+| `approve REQUEST_ID` | `--job-limit TARGET=N` for base legacy non-policy clients; config v2 `--access-json JSON`/`--access` and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` (cannot mix legacy and access flags) | Approves enrollment and forwards only operator-supplied grants; base legacy writes `job_limits`, config v2 writes an access tree. |
 | `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; records operator, reason and evidence. |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"]}`) on
@@ -1298,7 +1353,7 @@ output and error contract.
 | `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
 | `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); never creates a job. |
 | `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
-| `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queue profiles, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). |
+| `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queues, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). |
 
 No MCP tool installs configuration, applies an ACL, exports unredacted
 artifacts, reloads the gateway, releases jobs or accepts raw scheduler argv.
@@ -1471,13 +1526,13 @@ overrides into one immutable plan, verifies final rendered flags against the
 plan, and uses the same resolver and renderer across preview, submission,
 shared creation, draft validation and configured queue tests.
 
-Managed profiles and policy-enabled targets reject raw or nested
-`parameters`, `sbatch_script`, `wrap`, arbitrary scheduler options, scheduler
-environment overrides and conflicting option aliases. Legacy unprofiled
-targets preserve historical accepted payloads and behavior for compatibility;
-that residual legacy exposure is why managed enforcement and aggregate limits
-require profiles/pools. Never expose a legacy fourth path as an alternative to
-a denied managed request.
+Config v2 targets reject raw or nested `parameters`, `sbatch_script`, `wrap`,
+arbitrary scheduler options, scheduler environment overrides and conflicting
+option aliases. Base legacy non-policy targets preserve historical accepted
+payloads and behavior for compatibility; that residual legacy exposure is why
+managed enforcement and aggregate limits require config v2 queues and resource
+pools. Never expose a legacy fourth path as an alternative to a denied managed
+request.
 
 ### 9.2 Transport and helper boundary
 
@@ -1576,7 +1631,7 @@ Before enabling a site, verify that:
   `MaxSessions=1` constraints without opening a second login or session.
 - Slurm remains authoritative for actual account and scheduling rights.
 - A PATH shim alone is not enforcement. If isolation cannot be guaranteed,
-  keep managed Slurm profiles, tests and inspection disabled and require
+  keep managed Slurm queues, tests and inspection disabled and require
   site-side enforcement. Fail closed rather than falling back to a legacy
   live-submit path.
 
@@ -1625,7 +1680,7 @@ Before enabling a site, verify that:
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default 900 s, other operations 15 s; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Accounting prerequisites | `AccountingStoreFlags=job_comment` required so `sacct` exposes `Comment`; operator canary must confirm fixed `TZ=UTC` matches zone-less local `sacct` timestamps; lookback setting `targets.<name>.slurm.inspect.accounting-lookback-seconds` |
 | Legacy private job default | 1 private job per authorized target unless `job_limits` overrides |
-| Shared job on profiled target | Consumes no private slot; counts once in pool; requires granted fixed shared queue and explicit creation grant |
+| Shared job in config v2 | Consumes no private slot; counts once in pool; requires pinned shared queue default environment, shared-use with named environment grant, and explicit shared-create plus positive allowances for creation |
 | Config v2 target `access.max-jobs` | 1 when omitted; non-negative integer; `0` disables private starts |
 | Config v2 queue `max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
 | Config v2 `environment-limits` | Optional non-negative target-wide private cap across queues; grants no access |
@@ -1634,55 +1689,53 @@ Before enabling a site, verify that:
 | Config v2 admin and native access | `admin = true` explicit in v1 and v2, never implied by wildcard; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
 | Config v2 draft/test/deployment | Draft defaults, attempts and intervals unchanged; clean SIF digest `sha256:` + 64 hex; new canonical job records use schema 3 (schema 4 for locked preset jobs) while legacy schema 1/2 stay readable and schema 4 fails closed on old readers; state/draft dirs 0700 and files 0600 |
 
-## 11. Migration and compatibility
+## 11. Compatibility and clean start
 
-Existing configurations, CLI calls, API payloads and persisted job fixtures
-with no new policy fields keep their legacy behavior, default rendering, quotas
-and shared behavior. The new schema is additive. There is no environment
-variable expansion feature in the loader; validation happens once after all
-includes are merged. Include relative resolution, duplicate-leaf rejection,
-cycle detection and write-back to the declaring file are unchanged.
+Base legacy non-policy configurations, CLI calls, API payloads and persisted
+job fixtures keep their legacy behavior, default rendering, quotas and shared
+behavior. There is no environment variable expansion feature in the loader;
+validation happens once after all includes are merged. Include relative
+resolution, duplicate-leaf rejection, cycle detection and write-back to the
+declaring file are unchanged.
 
-Upgrade sequence:
+Managed Slurm policy uses a clean start: config v2 is required for queues,
+queue-local environments, presets, queue limits, resource pools, inspection
+and accounting. A versionless config may use only base legacy non-policy
+target/client keys; any v1 policy key fails load with a `config-version = 2`
+hint. There is no migration command or tool: write a config v2 file fresh
+(hand-authored or from the setup wizard). A versionless file is never silently
+upgraded or partially interpreted.
+
+Rollout sequence:
 
 1. Back up the TOML configuration, token files, gateway state root, deployed
    bundle and a record of active jobs and their bindings. Do not put tokens or
    real credentials into examples or shared artifacts.
-2. Upgrade the gateway first in legacy mode, then the compatible bundle helper,
-   CLI and MCP bridge. Verify old workloads, dry-run and rollback in staging.
+2. Upgrade the gateway first, then the compatible bundle helper, CLI and MCP
+   bridge. Verify base legacy workloads, dry-run and rollback in staging.
 3. Reconcile or drain unpriced/legacy active jobs before adding pool membership
    to a target that has active records. An active schema-v1 record on a pool
    member blocks new managed admissions until reconciled or drained and is
    never relabeled by today's default.
-4. Add resource pools and new target policy in one validated reload. Enable
-   discovery first, then scheduler testing on a known small shape, then
-   submission under separate explicit approval. Never infer grants from a
-   generated draft or from wildcard legacy target access.
-5. On profiled targets, grant each queue deliberately and ensure the default
-   queue is granted. Enrollment approval, approval CLI flags and token rotation
-   preserve existing grants without widening them. Token rotation does not
-   alter grants.
-6. Existing v1 administrators must add explicit `admin = true`; wildcard
-   `targets = ["*"]` grants target access only. Bootstrap emits explicit
-   `admin = true` for its operator and `admin = false` for other clients.
+4. Author config v2 fresh: declare resource pools, command queues with nested
+   limits and queue-local environments, inspection fields, per-queue test
+   policies and client access trees. Validate with the real loader in one
+   staged reload. Enable discovery first, then scheduler testing on a known
+   small shape, then submission under separate explicit approval. Never infer
+   grants from a generated draft or from wildcard legacy target access.
+5. Grant each queue and environment deliberately in the client access tree.
+   Enrollment approval, config v2 approval flags and token rotation preserve
+   existing grants without widening them. Token rotation does not alter grants.
+6. Existing legacy v1 administrators must add explicit `admin = true`;
+   wildcard `targets = ["*"]` grants target access only. Bootstrap emits
+   explicit `admin = true` for its operator and `admin = false` for other
+   clients.
 7. Deploy the gateway before installing v2 configs with locked presets or
    nested queue limits, because older strict parsers reject the new tables
    rather than ignoring locks or ceilings. Drain schema-4 preset jobs before any
-   downgrade. Keep legacy targets at one node unless `allocation.max-nodes` or a
-   queue profile explicitly raises the ceiling.
-
-Config v2 migration uses the offline
-`computeMCP-gatewayctl config-migrate-environments --config PATH [--output
-NEW_DIRECTORY] [--json]` report/candidate generator: report-only by default,
-never overwrites, validates the candidate with the real loader, translates
-complete flat queue caps into nested limits while preserving explicit pins,
-preserves explicit `admin = true`, compares effective
-plans/argv/grants/costs/paths/trust, blocks
-wildcards/implicit base/multi-preset identities/unresolved aliases/visibility
-mismatches/unpriced history and preset conversion
-(`unsupported_preset_conversion`), and leaves the legacy config active until
-operator review. It never translates, copies or auto-creates locked presets,
-aliases or grants. See [config-v2.md](config-v2.md#8-migration-from-legacy-v1).
+   downgrade. Keep base legacy targets at one node unless `allocation.max-nodes`
+   explicitly raises the ceiling; config v2 queues use
+   `min(limits.nodes, allocation.max-nodes)`.
 
 Compatibility and rejected changes:
 
@@ -1697,7 +1750,7 @@ Compatibility and rejected changes:
   renderer fields on managed lifecycle requests. An old helper fails closed on
   these requests (unknown field or unsupported) and never receives a legacy
   target-default stage; the gateway never falls back to the legacy shell attach
-  for a profiled/pooled managed record. Version-1 records remain unchanged;
+  for a config v2 managed record. Version-1 records remain unchanged;
   version-2 records without a complete binding fail closed on attach and
   submission. Managed known-ID observe/cancel requires the deployed manifest
   capability `managed_binding_v1` and binding fields (`partition`, `cluster`,
@@ -1708,8 +1761,8 @@ Compatibility and rejected changes:
   `comment`, `cluster`) and reject a response whose `parser_version` differs
   from the deployed/expected `parser_versions`; old deployed manifests with an
   older parser/capability fail closed on managed paths rather than guessing.
-  The shipped helper parser contract is now v4 (`0x1F` squeue delimiter,
-  isolated ordinary rows, partition lists, node-state suffixes and depth-aware
+  The shipped helper parser contract is v4 (`0x1F` squeue delimiter, isolated
+  ordinary rows, partition lists, node-state suffixes and depth-aware
   GRES/features) with `parser_versions` `sinfo-delimited-v2`,
   `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`,
   `squeue-binding-v3`, `sacct-binding-v3` and `sbatch-delimited-v1`; a
@@ -1725,30 +1778,28 @@ Compatibility and rejected changes:
   relabeled; schema 4 records fail closed on older readers. Existing public job
   response fields and legacy unknown-job text are preserved; additive fields
   (including readiness booleans and `multi_node_scope`) are allowed.
-- Legacy behavior preserved in mixed configurations: target-level `idle_stop`
+- Base legacy behavior preserved alongside config v2: target-level `idle_stop`
   applies to environment targets only and not the declaring target's default
-  container; read-only `inspect`/`discovery`/`tests`/`cluster_id` policy keeps
-  legacy submit/shared paths and shared visibility; managed-stage option rules
-  apply only to targets with policy or canonical queue stages; `proxy_jump` is
-  accepted for tunnel transport in strict schemas; containerless non-Slurm
-  targets require explicit `native_access = true`; legacy multi-node requires
-  explicit `allocation.max-nodes` or a queue profile (helper ceiling via
-  `COMPUTEMCP_MAX_NODES`, legacy default 1).
-- Rejected configuration changes include: unknown fields and duplicate aliases;
-  missing default queue, missing/empty queue grants, missing pool or cluster id;
-  non-literal or ranged/list/pattern partition, account or QoS names; nonpositive
-  limits (except zero GPU capacity and zero job quotas); unlimited or lossy
-  times/memory; impossible defaults or caps above node shape; partial
-  node/allocation/stage replacements; queue-local reserved stage options;
-  mixed test `pairs` with `accounts`/`qos`; `@all-visible` in tests; agent mode
-  changes on named queues; shared overrides or queue switching; raw or nested
-  parameters on managed paths; partial or mixed flat/nested v2 queue limits;
-  preset leaf/registry violations, locks that cannot be compared or rendered
-  exactly, contradictory fixed-alias direct grants, open aliases without a
-  directly authorized pair, missing preset anchors, invalid `max-jobs`;
-  `native_access` with container/bundle/provision_command or on Slurm targets;
-  administrator flags submitted through enrollment or approval. Failures raise
-  `ConfigError` or a stable `PolicyError` before any scheduler RPC.
+  container; managed-stage option rules apply only to config v2 targets with
+  canonical queue stages; `proxy_jump` is accepted for tunnel transport;
+  containerless non-Slurm targets require explicit `native_access = true`;
+  legacy multi-node requires explicit `allocation.max-nodes` (helper ceiling
+  via `COMPUTEMCP_MAX_NODES`, legacy default 1).
+- Rejected configuration changes include: unknown fields and duplicate aliases
+  in config v2; missing resource pool or default queue; missing/empty
+  environments or invalid queue access; non-literal or ranged/list/pattern
+  partition, account or QoS names; nonpositive limits (except zero GPU capacity
+  and zero job quotas); unlimited or lossy times/memory; impossible defaults or
+  caps above node shape; partial node/allocation/stage replacements; queue-local
+  reserved stage options; mixed test `pairs` with `accounts`/`qos`; shared
+  overrides or queue switching; raw or nested parameters on managed paths;
+  partial or mixed flat/nested queue limits; preset leaf/registry violations,
+  locks that cannot be compared or rendered exactly, contradictory fixed-alias
+  direct grants, open aliases without a directly authorized pair, missing
+  preset anchors, invalid `max-jobs`; `native_access` with
+  container/bundle/provision_command or on Slurm targets; administrator flags
+  submitted through enrollment or approval. Failures raise `ConfigError` or a
+  stable `PolicyError` before any scheduler RPC.
 - Deferred and not part of this schema: arbitrary batch payloads, interactive
   allocations (`salloc`), containerized multi-node steps, broad configuration
   inspection, time budgets and exceptional approval, Slurmtainer backends, and
@@ -1765,16 +1816,16 @@ Roll back by freezing new dispatch and probes while keeping observation,
 reconciliation and cancellation active:
 
 0. Deploy the gateway before installing configs that use locked presets or
-   nested queue limits, and drain or migrate schema-4 preset jobs before
+   nested queue limits, and drain or finish schema-4 preset jobs before
    downgrading because older strict parsers reject new root, target and client
    tables and older job readers reject schema 4 records. Flat v2 queue files
    need no rewrite for rollback if the current gateway stays in place.
-1. Remove the new queue profiles, discovery/test grants and pool membership or
-   restore the pre-migration configuration backup on a validated reload. Keep
-   the new gateway running in disabled/legacy mode if downgrade cannot interpret
-   surviving version-2 job records.
+1. Remove the new queues, access grants and pool membership or restore the
+   previous configuration backup on a validated reload. Keep the new gateway
+   running in disabled/legacy mode if downgrade cannot interpret surviving
+   version-2 job records.
 2. Drain or reconcile every new-format intent. Export active state and record
-   migrations before restoring compatible binaries/configuration. Never restore
+   transitions before restoring compatible binaries/configuration. Never restore
    a stale quota snapshot over live jobs.
 3. Restore the previous gateway, bundle helper, CLI and bridge only while
    legacy operations and any surviving records are compatible. If downgrade
@@ -1791,7 +1842,7 @@ when survivors are compatible, keep observation/cleanup available, and never
 delete job state, legacy deployment directories, client homes or referenced old
 image generations, or restore a stale quota snapshot over live allocations
 (including one derived from an incomplete store scan, where unavailable is not
-zero). Preserve the old format until the migration candidate is reviewed. A
+zero). Keep the previous configuration active until the cutover is validated. A
 one-time `adopt_pending_job_host_key` call commits a config pin and record
 binding; revert only by reviewed config restore/reload and never by mutating a
 terminal/non-pending record or deleting job state. Do not restore a shared host
@@ -1908,8 +1959,9 @@ Operator-only site checklist, separate from automated tests:
   submission and status state that the allocation reserves N nodes while the
   container and relay launch on the first allocated node only, with per-node
   container steps and system MPI deferred. Confirm legacy targets require an
-  explicit `allocation.max-nodes` or queue profile for multi-node and the
-  provisioning helper enforces the same ceiling from `COMPUTEMCP_MAX_NODES`.
+  explicit `allocation.max-nodes` or config v2 queue bound for multi-node
+  and the provisioning helper enforces the same ceiling from
+  `COMPUTEMCP_MAX_NODES`.
 - Verify native host access only on intentionally exposed non-Slurm targets:
   explicit `native_access = true` is required, conflicts with container/bundle/
   provision_command and all Slurm fields are rejected, the endpoint dial uses
@@ -2008,37 +2060,37 @@ Failure modes and unsupported cases:
   not hidden feature flags.
 
 
-## 14. Config v2 delta: queue-local environments
+## 14. Config v2 summary and unsupported cases
 
-Config v2 is opt-in with `config-version = 2` in the entry file only. An absent
-version keeps every legacy behavior in this document. The v2 schema and full
-examples are in [config-v2.md](config-v2.md) and
-[examples/config-v2.example.toml](../examples/config-v2.example.toml); the
-summary below is a map for readers of the legacy sections.
+Config v2 is required for managed Slurm policy and is selected only by
+`config-version = 2` in the entry file. A versionless config keeps the base
+legacy non-policy behavior described in this document; any v1 policy key fails
+load with a `config-version = 2` hint, and there is no migration tool. The full
+schema and examples are in [config-v2.md](config-v2.md) and
+[examples/config-v2.example.toml](../examples/config-v2.example.toml).
 
-| Area | Legacy v1 in this document | Config v2 |
-|---|---|---|
-| Queue collection | `[targets.<name>.slurm.queues.<alias>]` | `[targets.<name>.queues.<alias>]`; `T.slurm.queues` rejected with migration hint |
-| Runnable software selection | target environments/dotted addressing | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only |
-| Recipe precedence | n/a | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors |
-| Allocation defaults | target/queue defaults and typed overrides | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults |
-| Queue limits | legacy five-key flat caps on `T.slurm.queues.<alias>` | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; complete legacy flat form accepted only without `limits`; partial/mixed rejected; migration/writers emit nested only |
-| Locked target presets | absent in v1; legacy `--preset` compatibility forwarding only | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization; alias selectors private preview/submit only; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change |
-| Discovery fields | `T.slurm.discovery` | `T.slurm.inspect.fields`; no separate physical discovery list |
-| Test policy | `T.slurm.tests.<partition>` | `Q.test` per queue/stub |
-| Client policy | `targets`, `job_limits`, `allowed_queues`, `queue_limits`, `slurm_discovery`, `slurm_tests`, `shared_create`; explicit `admin = true` required in v1 too, wildcard is target access only | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` admin-route identity with no grant widening; `presets.<alias>` grants; enrollment never elevates admin or aliases |
-| Stubs | discovery/test grants without queues | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights |
-| Environment selection | n/a | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback |
-| Shared | fixed `shared-queue`, queue grant, `shared_create`, positive job limit | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation; no overrides/root/home/env switching |
-| Deployment paths | `<storage-root>/<target>/state/...` | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,identity,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`) |
-| Container account/root | target `container_user`/`root_mode` defaults | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init |
-| Host trust | target/container pins; accept-new writes declaration | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed |
-| Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns | same non-Slurm legacy runtime schema; managed Slurm always requires container/image and rejects `native_access`; wizard keeps container defaults and opts in explicitly when declined |
-| Packages/selectors | `--preset` compatibility flag | canonical v2 and preset aliases reject legacy preset markers before dispatch; granted alias works in existing `target` selector for private preview/submit; no MCP `preset` argument or native command; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views; legacy targets reject it |
-| Freeze/persistence | schema 1/2 records | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; old records stay readable |
-| Migration/rollback | additive reload and rollback above | offline `config-migrate-environments` report/candidate; report-only default, unique staging + no-replace publish, ownership-only cleanup preserving caller dir modes, never overwrites, translates flat queue caps to nested limits preserving pins, preserves explicit admin, blocks preset conversion (`unsupported_preset_conversion`) without creating aliases/grants, compares plans/ACL/cost/path/trust; old config active until approval; deploy gateway before preset/nested configs; rollback never deletes legacy dirs/old generations/schema-4 records or restores quota over stale jobs or incomplete-scan zero usage |
+| Area | Config v2 |
+|---|---|
+| Queue collection | `[targets.<name>.queues.<alias>]`; removed v1 policy tables are rejected. |
+| Runnable software selection | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only. |
+| Recipe precedence | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors. |
+| Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
+| Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; complete five-key flat form accepted only without `limits`; partial/mixed rejected; config writers emit nested only. |
+| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization; alias selectors private preview/submit only; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
+| Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub. |
+| Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` admin-route identity with no grant widening; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or legacy grant lists. |
+| Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
+| Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
+| Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation; no overrides/root/home/env switching. |
+| Deployment paths | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,identity,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`). |
+| Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init. |
+| Host trust | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed. |
+| Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm always requires container/image and rejects `native_access`; wizard keeps container defaults and opts in explicitly when declined. |
+| Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views; legacy targets reject it. |
+| Freeze/persistence | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; old records stay readable. |
+| Rollback | stop new admissions/probes, reconcile/drain schema-3/v2 intents, restore compatible config/clients only when survivors are compatible, keep observation/cleanup available; deploy gateway before preset/nested configs; never delete legacy dirs/old generations/schema-4 records or restore quota over stale jobs or incomplete-scan zero usage. |
 
-V2 CLI/MCP/HTTP additions:
+CLI/MCP/HTTP additions:
 
 - `computeMCP-gatewayctl target-sbatch TARGET --queue Q --environment E
   --set gpus-per-node=2 --dry-run`; `target-shared TARGET --environment E`;
@@ -2053,9 +2105,8 @@ V2 CLI/MCP/HTTP additions:
   TARGET:QUEUE=N --access-queue-test TARGET:QUEUE=BOOL
   --access-queue-associations TARGET:QUEUE=BOOL --access-queue-shared-use
   TARGET:QUEUE=BOOL --access-environment-limit TARGET:ENV=N` or
-  `--access-json JSON`/`--access JSON`; legacy grant flags cannot be mixed.
-- `config-migrate-environments --config PATH [--output NEW_DIRECTORY]
-  [--json]` is local/offline and never contacts the gateway.
+  `--access-json JSON`/`--access JSON`; base legacy `--job-limit` cannot be
+  mixed with access flags.
 - MCP tools keep their names and closed schemas; optional `environment` is
   accepted on `computeMCP_job_start`, `computeMCP_job_preview`,
   `computeMCP_slurm`, `computeMCP_target_draft`, `computeMCP_job_test` and
@@ -2076,20 +2127,20 @@ V2 CLI/MCP/HTTP additions:
   `queue_limits`/preset additive fields appear consistently across HTTP, MCP
   and CLI.
 
-Unsupported or deferred in v2 at this revision: v1 named presets/bindings
-(locked presets are config v2 only and use a closed first-release leaf registry
-with single-parent inheritance, no multiple inheritance, no null/unlock, no
-list merging and no automatic alias creation; raw legacy input and preset
-conversion are blocked/reported, never cloned), per-queue SSH credentials,
-fourth selector, plugin systems, system MPI, separate provisioning allocations,
-automatic deployment, automatic migration of wildcards/implicit base/multi-preset identities/homes/deployment directories, automatic home
-chown/copy/delete, HTTP/CLI/MCP endpoint for queue-local pin enrollment or
-pending-trust job adoption (`adopt_pending_job_host_key` is an operator-only
-API action by design), automatic first-key exchange during managed job attach,
-clean or fakeroot downgrade, relaxed host-key checking, native access on Slurm
-targets, fakeroot provisioning on sites without protected identity storage/
-read-only bind, and any raw scheduler/host shell input. Multi-node admission
-charges all requested nodes while container/relay launch remain first-node only.
-Site-dependent checks remain fake-tested only; the site checklist in
+Unsupported or deferred in config v2: locked presets use a closed
+first-release leaf registry with single-parent inheritance, no multiple
+inheritance, no null/unlock, no list merging and no automatic alias creation;
+raw preset input is rejected, never converted or cloned. Also unavailable:
+per-queue SSH credentials, fourth selector, plugin systems, system MPI,
+separate provisioning allocations, automatic deployment, automatic conversion
+from legacy non-policy configs, automatic home chown/copy/delete, HTTP/CLI/MCP
+endpoint for queue-local pin enrollment or pending-trust job adoption
+(`adopt_pending_job_host_key` is an operator-only API action by design),
+automatic first-key exchange during managed job attach, clean or fakeroot
+downgrade, relaxed host-key checking, native access on Slurm targets, fakeroot
+provisioning on sites without protected identity storage/read-only bind, and
+any raw scheduler/host shell input. Multi-node admission charges all requested
+nodes while container/relay launch remain first-node only. Site-dependent checks
+remain fake-tested only; the site checklist in
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations) supplements the
-legacy checklist above.
+checklist above.

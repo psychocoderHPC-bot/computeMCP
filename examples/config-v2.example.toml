@@ -6,7 +6,9 @@
 # example over an existing file and never put real credentials in it.
 #
 # Entry-file rule: config-version = 2 appears only in the entry file, never in
-# an included fragment. An absent config-version keeps the legacy v1 parser.
+# an included fragment. Without config-version only base legacy non-policy
+# target/client settings are accepted; policy keys fail load with a
+# config-version = 2 hint. There is no migration tool: author config v2 fresh.
 # See docs/config-v2.md and docs/configuration.md for the full schema.
 #
 # Optional fixture notes (all synthetic):
@@ -137,8 +139,8 @@ default-queue = "gpu-v100"
 # cluster_id = "example-cluster"  # stable cluster id; root or slurm table
 # shared-queue = "gpu-v100"  # fixed shared queue; omit to disable shared access
 
-# Inspect fields live in T.slurm.inspect.fields in config v2 (there is no
-# separate slurm.discovery list). associations grants gate own-associations.
+# Inspect fields live in T.slurm.inspect.fields in config v2. associations
+# grants gate own-associations.
 [targets.rosi.slurm.inspect]
 operations = ["partitions", "jobs", "accounting", "diagnose"]
 fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
@@ -310,7 +312,7 @@ walltime = "01:00:00"
 [targets.rosi.queues.cpu-new]
 
 # Hardware unknown: inspect and optionally validate a bounded draft, never
-# submit. Per-queue test policy replaces the legacy target-wide tests table.
+# submit. Test policy is configured per queue under Q.test.
 [targets.rosi.queues.next]
 partition = "gpu-next"
 
@@ -567,8 +569,3 @@ max-jobs = 1
 # closed (pending_trust), mismatched frozen identity fails closed
 # (identity_mismatch). Each job dials its frozen container_user and pin for
 # direct and mux paths, never a current target default.
-#
-# Migration example (offline, report-only by default; never overwrites):
-#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml
-#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml \
-#     --output /tmp/computemcp-v2-candidate

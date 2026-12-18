@@ -82,13 +82,17 @@ For a Slurm target the wizard also asks **Job transport** (default `direct`;
 choose `mux` when the login node allows one channel per connection, such as
 Frontier) and the Slurm allocation questions.
 
-The wizard defaults to a short basic path and offers an optional advanced
-section for queues/limits, environments, presets, admin/client access and
-resource pools; Enter-through defaults keep the basic path short. Every
+The wizard defaults to a short basic path and offers grouped advanced prompts
+for config v2 queues/limits, environments, presets, admin/client access and
+resource pools; Enter-through defaults keep the basic path short. For scripts,
+supply deterministic ordered answers through `COMPUTEMCP_SETUP_ANSWERS=/path`
+(a JSON/TOML answers file) with `--bootstrap --non-interactive`; the same
+validators run, including prompt-time checks for ports, memory, durations,
+literal names, image references and `default-time <= limits.time`. Every
 optional key left unset is written as a commented `# key = default` line with a
-short documentation hint. Declining the container for a non-Slurm target
-renders `native_access = true` with an unsandboxed host-access warning. The
-generated operator client has explicit `admin = true`.
+short documentation hint and no duplicate active key. Declining the container
+for a non-Slurm target renders `native_access = true` with an unsandboxed
+host-access warning. The generated operator client has explicit `admin = true`.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml`, then exits.
@@ -338,52 +342,48 @@ workflow, quotas, and reconciliation, and
 
 ## Managed Slurm queues, inspection and validation
 
-The legacy v1 managed Slurm schema lets a policy-enabled target define named
-queue profiles, a resource pool, scoped inspection, discovery and scheduler
-TEST_ONLY grants. Existing configs and targets without these new keys keep
-their legacy behavior. The full v1 reference, permissions matrix, JSON/TOML
-examples, C05 worked GPU example, migration, rollback and site checklist are in
-[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md). New deployments
-should evaluate config v2 below, which keeps the same safety invariants and
-replaces presets/bindings and target-wide grant lists with queue-local
-environments and access trees.
+Managed Slurm policy is a clean start on config v2: `config-version = 2` in the
+entry file is required for queues, queue-local environments, presets, queue
+limits, resource pools, inspection and accounting. A versionless config accepts
+only base legacy non-policy target/client settings; any v1 policy table or key
+fails load with a `config-version = 2` hint. There is no migration tool: write
+a config v2 file fresh. The full schema, permissions matrix, JSON/TOML
+examples, C05 worked GPU example, rollback and site checklist are in
+[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) and
+[docs/config-v2.md](docs/config-v2.md).
+
+A minimal config v2 shape (synthetic excerpt):
 
 ```toml
-# Synthetic excerpt: queue profile, pool and client grants (merge into a target).
+config-version = 2
+
 [targets.rosi.slurm]
 resource-pool = "rosi-site"
-default-queue = "short"
-shared-queue = "short"
+default-queue = "gpu-v100"
 
-[targets.rosi.slurm.queues.long]
-partition = "gpu"
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
 account = "proj"
 qos = "normal"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 96
-max-mem-per-node = "256000M"
-max-time = "08:00:00"
+default-environment = "development"
 default-time = "01:00:00"
 
-[resource_pools.rosi-site]
-max-active-jobs = 8
-max-total-nodes = 8
-max-total-gpus = 32
-max-total-cpus = 768
-max-total-memory = "2048000M"
-max-submissions-per-minute = 10
-max-inspections-per-minute = 30
-max-tests-per-minute = 4
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
 
 [clients.alpaka]
-# keep the token/targets keys from the real client table
-allowed_queues = { rosi = ["short", "long"] }
-queue_limits = { rosi = { short = 1, long = 1 } }
-slurm_discovery = { rosi = ["gpu-debug", "gpu-long"] }
-slurm_tests = { rosi = ["gpu-debug", "gpu-long"] }
-shared_create = { rosi = false }
-resource_limits = { rosi-site = { max-active-jobs = 2, max-total-gpus = 8 } }
+[clients.alpaka.access.rosi]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 2
 ```
 
 Operator CLI examples:
@@ -393,9 +393,9 @@ computeMCP-gatewayctl slurm-inspect rosi partitions
 computeMCP-gatewayctl slurm-inspect rosi discover_partitions --partition gpu-long
 computeMCP-gatewayctl target-draft rosi --partition gpu-long --name rosi-long
 computeMCP-gatewayctl target-sbatch-test rosi --draft-id draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1
-computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 --dry-run
-computeMCP-gatewayctl target-sbatch rosi --queue short --walltime 00:10:00 --request-id bench-17
-computeMCP-gatewayctl job-diagnose job-example
+computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 --environment development --dry-run
+computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 --environment development --request-id bench-17
+computeMCP-gatewayctl job-diagnose job-example --environment development
 computeMCP-gatewayctl --config /etc/computemcp/config.toml draft-export \
   draft-aaaaaaaaaaaaaaaaaaaaaaaa --revision 1 --owner alpaka --output-dir ./artifacts
 computeMCP-gatewayctl --config /etc/computemcp/config.toml installer-preview \
@@ -469,24 +469,20 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   (defaults 30 s / 120 s). An administrator can release a proven-unsent or
   confirmed-absent job without a scheduler id through the audited
   `job-release` API/CLI with reason, confirmation and scheduler evidence.
-  Migration `--output` stages a unique `0600` file
-  and publishes by no-replace hardlink, cleaning up only its own artifacts and
-  preserving an existing caller directory's mode.
 - Inspect `status` and sanitized `diagnostics`, not just HTTP success; new
   managed failure codes (`binding_mismatch`, `binding_not_found`,
   `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
   `permission_denied`, `unsupported_capability`, `cluster_mismatch`,
   `state_corrupt`) retain quota and never fall back to a less restricted path.
-- Existing legacy configs are additive and unchanged, with two safety fixes:
-  legacy targets without an explicit `allocation.max-nodes` keep a single-node
-  ceiling of 1 (the helper enforces `COMPUTEMCP_MAX_NODES`), and a target with
-  only read-only policy keys keeps the legacy submit/shared path and existing
-  shared-job visibility unless named queues, pools or managed shared admission
-  are configured. New policy tables switch the merged configuration to strict
-  closed-schema validation; `proxy_jump` is accepted for tunnel transport and
-  managed-stage rules apply per target. Old helpers and version-2 mux peers
-  keep legacy relay; typed operations are explicitly unsupported. There is no
-  environment expansion.
+- Base legacy non-policy configs are unchanged, with safety fixes: legacy
+  targets without an explicit `allocation.max-nodes` keep a single-node ceiling
+  of 1 (the helper enforces `COMPUTEMCP_MAX_NODES`), `proxy_jump` is accepted
+  for tunnel transport, and managed-stage rules apply per config v2 target.
+  Config v2 uses strict closed-schema validation; a versionless config
+  carrying a policy key fails load with a `config-version = 2` hint. There is
+  no migration tool. Old helpers and version-2 mux peers keep legacy relay;
+  typed operations are explicitly unsupported. There is no environment
+  expansion.
 - Rollback freezes new starts and probes, keeps observation/reconciliation/
   cancellation active, drains new-format intents and restores compatible
   binaries/config only when surviving records are compatible. Never delete job
@@ -497,15 +493,17 @@ computeMCP-slurm --target rosi sacct --job-id job-example
 
 ## Config v2: queue-local environments
 
-Config v2 is opt-in (`config-version = 2` in the entry file only); configs
-without it keep the legacy v1 parser unchanged. A target defines queues once,
-each queue owns physical policy/limits/stages/test policy, and each queue-local
-environment owns its recipe, preferred resources, deployment identity and
-optional host pin. Changing only job size uses a typed override instead of a
-new environment. The complete synthetic fixture is
+Config v2 (`config-version = 2` in the entry file only) is the clean-start
+schema required for all managed Slurm policy; versionless configs accept only
+base legacy non-policy target/client settings, and policy keys on v1 fail with
+a `config-version = 2` hint. There is no migration tool: write config v2 fresh.
+A target defines queues once, each queue owns physical policy/limits/stages/test
+policy, and each queue-local environment owns its recipe, preferred resources,
+deployment identity and optional host pin. Changing only job size uses a typed
+override instead of a new environment. The complete synthetic fixture is
 [examples/config-v2.example.toml](examples/config-v2.example.toml); the full
-reference, deployment paths, migration, rollback, limits, security boundaries
-and site checklist are in [docs/config-v2.md](docs/config-v2.md).
+reference, deployment paths, rollback, limits, security boundaries and site
+checklist are in [docs/config-v2.md](docs/config-v2.md).
 
 ```toml
 config-version = 2
@@ -566,7 +564,7 @@ max-jobs = 2
   `.queues.<alias>` (`environments`, `max-jobs` inheriting the target cap,
   `shared-use` false, `test`, `associations`). Missing/empty environments mean
   no runnable environment; `0` disables new private starts; no wildcards or
-  hidden-name disclosure. `admin = true` (strict boolean in both legacy v1
+  hidden-name disclosure. `admin = true` (strict boolean in both base legacy v1
   and config v2) is an explicit admin-route identity; wildcard targets never
   imply admin, bootstrap creates the operator with `admin = true`, enrollment
   cannot elevate admin, existing v1 operators must add `admin = true`, and
@@ -574,11 +572,12 @@ max-jobs = 2
 - Queue limits are `[targets.<T>.queues.<Q>.limits]`: mandatory `nodes` and
   `time`, optional per-node `gpus-per-node`/`cpus-per-node`/`mem-per-node`
   derived independently from node shape when omitted. Omission tracks hardware
-  on reload; an explicit equal value is a pin. The complete old five-key flat
-  form stays readable for compatibility, while mixed/partial forms are rejected.
-  Migration and setup write nested limits preserving explicit pins; preview
-  adds `queue_limits` from the frozen profile. Deploy the gateway before
-  installing nested-limit configs because older gateways reject `limits`.
+  on reload; an explicit equal value is a pin. The complete five-key flat form
+  stays readable for compatibility, while mixed/partial forms are rejected.
+  Setup and other config writers write nested limits preserving explicit pins;
+  preview adds `queue_limits` from the frozen profile. Deploy the gateway
+  before installing nested-limit configs because older gateways reject
+  `limits`.
 - Locked presets are config v2 root `[presets.<alias>]` definitions (closed
   lock leaves `target`, `queue`, `environment`, allocation counts/mode,
   `slurm.sbatch.time`; optional single-parent `inherits`) and explicit
@@ -586,21 +585,20 @@ max-jobs = 2
   target anchor. Grants never imply direct queues, admin, shared, test,
   inspection or draft rights, and definitions reject `limits`, hardware,
   hooks, paths and secrets. Pass a granted alias as the existing `target`
-  selector for private preview/submit over HTTP/MCP/CLI; there is no new
-  `preset` parameter or command and legacy `--preset` stays rejected on
-  canonical targets. Equal supplied values are accepted, conflicts return
+  selector for private preview/submit over HTTP/MCP/CLI; there is no `preset`
+  parameter, flag or command, and raw preset markers are rejected before
+  dispatch. Equal supplied values are accepted, conflicts return
   `preset_locked` (422, canonical path/reason), alias slot exhaustion
   `preset_quota_exceeded` (409) and queue-cap failures `plan_invalid` (422).
   Alias selectors are denied on shared/test/inspection/draft/connect/open/
   refresh/stop/admin/enrollment surfaces; alias preview adds selector,
   physical_target, locks, digests and budgets, and discovery lists only
   granted aliases. Alias jobs use schema-4 records with stored identity;
-  deploy the gateway before config, migration blocks preset tables
-  (`unsupported_preset_conversion`), drafts deny aliases and installer
+  deploy the gateway before preset tables; drafts deny aliases and installer
   fragments reject preset tables. No helper/mux protocol change is required.
 - Non-Slurm v2 targets support the same explicit `native_access = true`
-  opt-in as v1 (strict bool default false; bare target load error; conflicts
-  with container/bundle/provision_command and every Slurm target rejected;
+  opt-in as base legacy v1 (strict bool default false; bare target load error;
+  conflicts with container/bundle/provision_command and every Slurm target rejected;
   non-root unsandboxed host account with warning). Managed Slurm rejects
   native access.
 - Deployment paths are
@@ -672,31 +670,28 @@ max-jobs = 2
   a proven-unsent or confirmed-absent record without a scheduler id through the
   audited `computeMCP-gatewayctl job-release` command / release HTTP route with
   reason, confirmation and scheduler evidence.
-- The setup wizard keeps a short basic path and optional advanced section for
-  queues/limits, environments, presets, admin/client access and pools; all
-  unset optional keys are written as commented `# key = default` lines with
-  short docs hints (no implicit admin/native/preset grant).
+- The setup wizard keeps a short basic path and grouped advanced prompts for
+  queues/limits, environments, presets, admin/client access and pools;
+  deterministic JSON/TOML answers files work through
+  `COMPUTEMCP_SETUP_ANSWERS` for non-interactive runs, and prompt-time
+  validators cover ports, memory, durations, literal names, image references
+  and `default-time <= limits.time`. All unset optional keys are written as
+  commented `# key = default` lines with short docs hints (no implicit
+  admin/native/preset grant).
 - CLI/MCP/API additions: `--environment` on `target-sbatch`, `target-shared`,
   `target-sbatch-test`, `target-draft`, `slurm-inspect` and `job-diagnose`;
   MCP optional `environment` on six tools; shim `--environment` on
   `sinfo`/`squeue`/`sacct`; approve access-tree flags (`--access-target`,
   `--access-environment`, `--access-queue-*`, `--access-environment-limit`,
-  `--access-json`) that cannot mix with legacy grant flags. Capabilities add
-  `capability_version=2`, `queue_environments`, `config_versions` and
-  `environment_support`; old helpers without it fail closed with `unsupported`.
-- Migration: `computeMCP-gatewayctl config-migrate-environments --config PATH
-  [--output NEW_DIRECTORY] [--json]` is offline and report-only by default,
-  never overwrites, validates with the real loader and blocks wildcards,
-  implicit base/multi-preset identities, unresolved aliases, visibility
-  mismatches, unsafe paths, preset tables (`unsupported_preset_conversion`)
-  and unpriced history; it translates runnable flat queue caps to nested limits
-  preserving explicit pins. `--output` stages a unique
-  `0600` temp file in the target directory and publishes with a no-replace
-  hardlink; cleanup removes only artifacts this invocation created and still
-  owns (dev/ino match), the existing caller directory's mode is unchanged, and
-  a new directory is `0700` with candidate `0600`. Keep the old format active
-  until review. Canonical v2 targets reject `--preset` before dispatch; legacy
-  targets warn and forward it; MCP closed schemas reject `preset`.
+  `--access-json`) that cannot mix with base legacy `--job-limit`.
+  Capabilities add `capability_version=2`, `queue_environments`,
+  `config_versions` and `environment_support`; old helpers without it fail
+  closed with `unsupported`.
+- Clean start: there is no migration command or tool; users write config v2
+  fresh. A versionless config with a policy key fails load naming
+  `config-version = 2`. Keep the previous config active until cutover.
+  Canonical targets reject raw preset markers before dispatch; MCP closed
+  schemas reject `preset`.
 - Rollback and security: freeze new admissions/probes, reconcile/drain active
   jobs, then restore compatible config/clients; never restore stale quota (or
   incomplete-scan zero usage) over live allocations, delete state/deployment
@@ -806,14 +801,14 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
 - [docs/config-v2.md](docs/config-v2.md) - config v2 queue-local environments,
   access trees, stubs, nested queue limits, locked presets, deployment
   identity/clean/fakeroot/homes, host trust, native opt-in, CLI/MCP/HTTP/shim
-  delta, offline migration, legacy compatibility, rollback, security
-  boundaries, limits and site checklist.
+  delta, clean start and config v2 authoring, legacy compatibility, rollback,
+  security boundaries, limits and site checklist.
 - [examples/config-v2.example.toml](examples/config-v2.example.toml) - complete
   synthetic config v2 fixture.
 - [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) - managed Slurm
-  legacy v1 queue profiles, resource pools, permissions, inspection, drafts,
-  scheduler validation, CLI/MCP/HTTP/shim reference, C05 worked example,
-  migration, rollback and site limitations.
+  queues, resource pools, permissions, inspection, drafts, scheduler
+  validation, CLI/MCP/HTTP/shim reference, C05 worked example, clean start,
+  rollback and site limitations.
 - [docs/troubleshooting.md](docs/troubleshooting.md) - how to read
   `last_error` and a symptom-to-fix table.
 - [docs/architecture.md](docs/architecture.md) - component diagram, the

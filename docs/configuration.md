@@ -3,16 +3,21 @@
 This is the detailed configuration reference for the computeMCP gateway. The
 gateway is configured in TOML; this file documents every key the loader
 accepts, with exact key names, types, defaults, constraints, and error
-behavior. Examples are realistic but simplified; for a fully commented legacy
-template start from [config.example.toml](../config.example.toml).
+behavior. Examples are realistic but simplified; for a fully commented base template
+start from [config.example.toml](../config.example.toml).
 
-Two schemas are supported. Without `config-version`, the legacy v1 schema
-documented here is unchanged. Adding `config-version = 2` to the entry file
-only selects the queue-local environment schema documented in
+Two configuration layers are supported. Without `config-version`, the base
+legacy non-policy schema documented here applies: target/client route, runtime,
+container, bundle, node, allocation, stage, explicit `admin`, explicit
+`native_access` and `job_limits` keys. Adding `config-version = 2` to the entry
+file only selects the queue-local environment schema documented in
 [config-v2.md](config-v2.md) and
-[examples/config-v2.example.toml](../examples/config-v2.example.toml); mixing
-v1 and v2 fields or include files is rejected atomically. The v1 managed
-Slurm sections below are preserved for existing deployments and rollback.
+[examples/config-v2.example.toml](../examples/config-v2.example.toml); config
+v2 is required for all managed Slurm policy (queues, queue-local environments,
+presets, queue limits, resource pools, inspection and accounting). A
+versionless config carrying a v1 policy key fails load with a
+`config-version = 2` hint. There is no migration tool; author config v2 fresh.
+Mixing schema fields or include files is rejected atomically.
 
 Key conventions used throughout:
 
@@ -156,7 +161,7 @@ Which token file is used follows this order:
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `listen` | optional | string | Address the gateway HTTP server binds to. The gateway is only reachable where this address is reachable; keep it loopback unless placed behind a trusted path. | any address string, e.g. `127.0.0.1` or `::1` | `"127.0.0.1"` |
-| `port` | optional | integer | TCP port the gateway HTTP server listens on. Port range 1–65535, no further range check. | `2222` | `2222` |
+| `port` | optional | integer | TCP port the gateway HTTP server listens on. Port range 1..65535, no further range check. | `2222` | `2222` |
 | `request_timeout` | optional | number (seconds) | Loaded into the server configuration; currently no runtime consumer reads it. Retained for forward compatibility. | `30.0` | `30.0` |
 | `exec_timeout` | optional | number (seconds) | Default timeout applied to `computeMCP_exec` requests whose body does not carry an explicit `timeout`. | `900.0` | `900.0` |
 | `max_body_bytes` | optional | integer | Maximum HTTP request body size accepted by the server. | `268435456` (256 MiB) | `268435456` |
@@ -209,7 +214,7 @@ is the table name and must match the target name grammar:
 | `token` | optional (one of `token_hash` / `token` / tokens-file entry is mandatory per client) | string | Plaintext token. Hashed via `sha256:` at load time. Takes precedence over an external tokens-file entry for the same client id, and sets a danger in the config file: prefer `token_hash` for long-lived deployments. | e.g. `pTc-…` (random string) | not set |
 | `token_hash` | optional (same condition) | string | Precomputed token hash. Must start with `sha256:`. Highest precedence in the token resolution chain. | `sha256:<64 hex chars>` | not set |
 | `targets` | optional | array of strings | ACL: target names this client may access. `"*"` means all targets and grants target access only; it never implies `admin`. Every listed name except `"*"` must exist in `[targets]` or loading fails. | `["myTargetHost", "secondTarget"]`, `["*"]` | `()` (no targets) |
-| `admin` | optional | bool | Explicit gateway administrator identity in both legacy v1 and config v2. Authorizes administrator routes only; never grants target, queue or environment access and never widens limits. `targets = ["*"]` does not imply `admin`. | `true` / `false` | `false` |
+| `admin` | optional | bool | Explicit gateway administrator identity in both base legacy v1 and config v2. Authorizes administrator routes only; never grants target, queue or environment access and never widens limits. `targets = ["*"]` does not imply `admin`. | `true` / `false` | `false` |
 | `label` | optional | string | Free-form human-readable label for this client (shown in list output). | e.g. `"opencode for issue 42"` | not set |
 | `job_limits` | optional | table (target name to integer) | Per-target private Slurm job limit. An omitted target defaults to **one** private job. `0` disables private submissions on that target. The target must exist and be in the client's `targets` ACL unless the client has `"*"`. Values must be non-negative integers; booleans, floats, and strings are rejected. The shared job and exec/PTY/file operations consume no slot. | `{ myTargetHost = 2, secondTarget = 0 }` | `{}` (every authorized target defaults to 1) |
 
@@ -244,13 +249,12 @@ configured target restriction still applies to target operations. Bootstrap
 writes `admin = true` for the generated operator client; enrollment and
 approval never accept or set `admin`, so an approved client cannot elevate
 itself. Existing legacy v1 operators that relied on wildcard administration
-must add `admin = true`; `config-migrate-environments` preserves an explicit
-v1 `admin = true` into the v2 candidate. `computeMCP-gatewayctl` admin
-subcommands require an admin token.
+must add `admin = true`; an explicit `admin = true` stays valid in both base
+legacy v1 and config v2. `computeMCP-gatewayctl` admin subcommands require an
+admin token.
 
-**Config v2 clients** replace `targets`, `job_limits`, `allowed_queues`,
-`queue_limits`, `slurm_discovery`, `slurm_tests` and `shared_create` with a
-required `access` tree keyed by target (`max-jobs`, `shared-create`, `queues`,
+**Config v2 clients** replace `targets` and `job_limits` with a required
+`access` tree keyed by target (`max-jobs`, `shared-create`, `queues`,
 `environment-limits`), where each queue entry carries `environments`,
 `max-jobs`, `test`, `associations` and `shared-use`. `resource_limits.<pool>`
 stays on the client. The optional strict boolean `admin = true` applies in
@@ -314,7 +318,7 @@ allowed).
 | `interactive_auth` | optional | bool | Whether the target requires interactive authentication (e.g. a second factor via `--2fa`). Targets with `interactive_auth` skip auto-connect, and a disconnected one refuses `exec`/session/file requests without dialing; connect it with `target-connect --2fa`. | `true` / `false` | `false` |
 | `auto_connect` | optional | bool | Connect the target at gateway start rather than lazily on first use. Interaction rule: targets with `interactive_auth` are never auto-connected. | `true` / `false` | `false` |
 | `idle_stop` | optional | number (seconds) | Inherited by `[targets.<name>.environments.<env>]` containers only. The declaring target's default container is not idle-stopped; an environment container is stopped after this idle time (`0` never stops it). Ignored on Slurm targets. | e.g. `86400`, `0` | `0` |
-| `native_access` | optional | bool | Explicit opt-in to containerless native host access for non-Slurm v1/v2 targets. Strict boolean, default `false`. A target with no `container`, `bundle` or `provision_command` fails config load unless `native_access = true`. Enabling it rejects any simultaneous `container`, `bundle` or `provision_command` and rejects every Slurm target (`slurm`, `node`, `allocation` or queue policy). Exec/PTY/SFTP then run with the full unsandboxed privileges of the non-root `container_user` on the host; configure key-only auth and host-key pinning accordingly. | `true` / `false` | `false` |
+| `native_access` | optional | bool | Explicit opt-in to containerless native host access for non-Slurm base legacy and config v2 targets. Strict boolean, default `false`. A target with no `container`, `bundle` or `provision_command` fails config load unless `native_access = true`. Enabling it rejects any simultaneous `container`, `bundle` or `provision_command` and rejects every Slurm target (`slurm`, `node`, `allocation` or config v2 queue policy). Exec/PTY/SFTP then run with the full unsandboxed privileges of the non-root `container_user` on the host; configure key-only auth and host-key pinning accordingly. | `true` / `false` | `false` |
 | `provision_command` | optional (conditionally mandatory - requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route (login) host** over the authenticated route connection, after the tunnel is opened and before the container is dialed; its first `host:port` token on stdout becomes the forwarded endpoint. Not run through a shell; each element is `shlex`-quoted. Use it for a custom provisioner instead of `[bundle]`. | e.g. `["/home/USER/.config/computeMCP-gateway/myTargetHost-provision.sh"]` | `()` (no provisioner) |
 | `provision_timeout` | optional | number (seconds) | Remote process-group deadline for `provision_command` (requires GNU `timeout` and Bash on the route host). | `900.0` | `900.0` |
 | `close_command` | optional (conditionally mandatory - requires `transport = "tunnel"`) | array of strings (argv) | Trusted, positional-free argv executed **on the remote route host** over the live route connection when the target is stopped (explicit stop, gateway shutdown, or before a refresh). A failure aborts refresh; explicit stop and shutdown log it and continue gateway-side teardown. | e.g. `["scancel", "--signal=KILL"]` | `()` (no stop hook) |
@@ -496,7 +500,7 @@ default allocation. A single-node allocation uses `single-node` (defaulting to
 | `default-cpus` | optional | positive integer | Default CPU count for a CPU-only system (i.e. `node.gpus` unset). Used by `cpu-proportional` as the full-node baseline when `node.cpus` is unset. | e.g. `32` | not set (no default; pass-through) |
 | `single-node` | optional | string | Allocation policy applied when one node is allocated. | one of `gpu-proportional` (scale a partial GPU/CPU request to one GPU or CPU per node), `cpu-proportional` (request CPUs only), `full` (request all node resources), `exclusive` (all node resources plus `--exclusive`) | one of the four listed values | not set → `gpu-proportional` |
 | `multi-node` | optional | string | Allocation policy applied when several nodes are allocated. Deliberately restricted. | one of `full` (all resources per node), `exclusive` (all resources per node plus `--exclusive`) | one of the two listed values | not set → `full` |
-| `max-nodes` | optional | positive integer | Hard upper bound on the number of nodes a single allocation may request (absolute ceiling 100000). Without it, legacy targets keep the single-node ceiling of 1; multi-node requires an explicit `max-nodes` or a queue profile bound. | e.g. `4` | not set: legacy single-node ceiling of 1 |
+| `max-nodes` | optional | positive integer | Hard upper bound on the number of nodes a single allocation may request (absolute ceiling 100000). Without it, legacy targets keep the single-node ceiling of 1; multi-node requires an explicit `max-nodes` or a config v2 queue bound. | e.g. `4` | not set: legacy single-node ceiling of 1 |
 
 Unknown keys under `[targets.<name>.allocation]` are a load error.
 
@@ -531,20 +535,37 @@ rendered).
 
 The setup wizard (`computeMCP-gateway --bootstrap` and
 `computeMCP-gatewayctl --add-target`) keeps a short basic path (server/operator,
-target connection, container or native/Slurm choice) with an optional advanced
-section for queues/limits, environments, presets, admin/client access and
-resource pools; Enter-through defaults keep the basic path short. Declining the
-container on a non-Slurm target renders explicit `native_access = true` with a
-warning. Every unset optional key in v1/v2 entry, target and client blocks is
-written as a commented `# key = default` line with a short documentation hint,
+target connection, container or native/Slurm choice) with grouped advanced
+prompts for config v2 queues/limits, environments, presets, admin/client access
+and resource pools; Enter-through defaults keep the basic path short. When
+bootstrapping or adding to a config v2 entry the wizard asks the canonical
+queue/queue-local-environment questions; base legacy bootstrap asks only
+base non-policy target questions. Declining the container on a non-Slurm target
+renders explicit `native_access = true` with an unsandboxed host-access
+warning. Every unset optional key in entry, target and client blocks is written
+as a commented `# key = default` line with a short documentation hint,
 including nested `[limits]` per-node keys, `[drafts]`/`[pagination]`, preset
 definitions/grants and native access; no active admin, native or preset grant
-is emitted unless explicitly supplied. For Slurm targets this includes the
-`node`, `allocation`, `slurm.sbatch`, `slurm.sbatch-map`, `slurm.srun`, and
-`slurm.srun-map` tables. The commented sbatch map lists the default
-representations: `gpus-per-node = "gres"`, `nodes = "nodes"`,
-`cpus-per-node = "cpus-per-task"`, `memory-per-node = "mem"`, and
-`exclusive = "exclusive"`.
+is emitted unless explicitly supplied and no active key is duplicated as a
+comment. For Slurm targets this includes the `node`, `allocation`,
+`slurm.sbatch`, `slurm.sbatch-map`, `slurm.srun`, and `slurm.srun-map` tables.
+The commented sbatch map lists the default representations:
+`gpus-per-node = "gres"`, `nodes = "nodes"`, `cpus-per-node = "cpus-per-task"`,
+`memory-per-node = "mem"`, and `exclusive = "exclusive"`.
+
+Deterministic non-interactive setup uses an ordered answers file or sequence.
+A JSON file may be a bare array or an object with an `answers` array; a TOML
+file carries `answers = [...]`; values are coerced to prompt strings with
+booleans mapped to `y`/`n`. Point `COMPUTEMCP_SETUP_ANSWERS` at the file while
+running `--bootstrap --non-interactive` (or pass the answers through the setup
+API). The same defaults, choices and validators run as in interactive mode:
+prompt-time validation covers ports 1..65535, memory quantities, durations,
+literal names for partitions/accounts/QoS/pools, GPU vendors, config v2 image
+references and `default-time <= limits.time`. Interactive mode re-prompts;
+answers mode fails closed with the answer index and question name on an
+invalid or exhausted answer. Without a terminal or answers source,
+`--non-interactive` aborts with an error naming
+`COMPUTEMCP_SETUP_ANSWERS`.
 
 ### `account` (reserved first-class key, per stage)
 
@@ -681,12 +702,11 @@ Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
 
-`proxy_jump` is accepted in strict v1 and v2 target schemas for tunnel
-transport only; direct transport with `proxy_jump` is rejected. Managed-stage
-restrictions (for example no `export`/`reservation` and whole-minute `time`)
-apply to policy-enabled targets and canonical v2 queues. A legacy target in a
-mixed strict configuration keeps its legacy stage syntax unless that target is
-itself policy-enabled.
+`proxy_jump` is accepted for tunnel transport only; direct transport with
+`proxy_jump` is rejected. Managed-stage restrictions (for example no
+`export`/`reservation` and whole-minute `time`) apply to config v2 targets with
+canonical queues. Base legacy non-policy targets keep their legacy stage
+syntax.
 
 ## 12. `[targets.<name>.container]`
 
@@ -863,10 +883,10 @@ a specific config value or blocks the whole request.
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
 | `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Generate `sha256:` hashes for all clients, write them to OUT (or the default token path), print the plaintext tokens once, and exit without binding. |
-| `--bootstrap` | optional | false | Run the interactive setup wizard (short basic path plus optional advanced queues/limits/environments/presets/admin/clients/pools section), write the config with every unset optional key commented and a short docs hint, optionally add a target, and exit. |
+| `--bootstrap` | optional | false | Run the setup wizard (short basic path plus grouped advanced queues/limits/environments/presets/admin/clients/pools prompts where the schema supports them), write the config with every unset optional key commented with a short docs hint, optionally add a target, and exit. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
 | `--force` | optional | false | `--bootstrap`: overwrite an existing configuration. |
-| `--non-interactive` | optional | false | `--bootstrap`: fail instead of prompting. |
+| `--non-interactive` | optional | false | `--bootstrap`: run deterministically from `COMPUTEMCP_SETUP_ANSWERS=/path/to/answers.{json,toml}`. Without a terminal or answers source, fail with a clear error instead of prompting. |
 | `--log-level LEVEL` | optional | `INFO` | Logging level. |
 | `--version` | optional | - | Print version and exit. |
 
@@ -931,27 +951,21 @@ different environment, overrides, root/home changes or downgrade are rejected),
 `--root-mode {fakeroot,clean}` and `--clean-home PATH`. A shared job always
 mounts the shared home, so `--clean-home` changes the recorded request, not the
 shared-home mount. `target-shared` requires an already open route
-(`target-open` first) and never opens a connection. Legacy `--preset` is
-accepted with a deprecation warning on legacy targets and rejected before any
-HTTP call on canonical v2 targets.
+(`target-open` first) and never opens a connection.
 
 `target-sbatch` also accepts `--queue QUEUE`, `--environment ENVIRONMENT` and
-`--walltime HH:MM:SS` for managed profiles/queue-local environments,
+`--walltime HH:MM:SS` for config v2 queues and queue-local environments,
 `--root-mode {fakeroot,clean}`, `--clean-home PATH`, and `--request-id ID` (an
 idempotency key; reusing it with different settings is rejected). It requires
 an already open route (`target-open` first) and never opens a connection.
-Omitting `--queue`, `--environment` and `--walltime` keeps the legacy payload;
-`--dry-run` calls only the preview route. A config v2 locked-preset alias is
-passed as the existing `target` positional argument on private preview/submit
-(no new CLI flag); aliases are denied on shared, test, inspection, draft,
-connect/open/refresh/stop and admin commands. Legacy `--preset` prints a
-deprecation warning and is forwarded on legacy targets; canonical v2 targets
-and aliases reject it before dispatch. Other v2-aware selectors:
-`target-sbatch-test --environment`, `target-draft --environment`,
-`slurm-inspect --environment`, `job-diagnose --environment`, and
-`config-migrate-environments --config PATH [--output NEW_DIRECTORY] [--json]`
-(offline report/candidate generator; see
-[config-v2.md](config-v2.md#8-migration-from-legacy-v1)).
+Omitting `--queue`, `--environment` and `--walltime` keeps the base legacy
+payload; `--dry-run` calls only the preview route. A config v2 locked-preset
+alias is passed as the existing `target` positional argument on private
+preview/submit (there is no `--preset` flag); aliases are denied on shared,
+test, inspection, draft, connect/open/refresh/stop and admin commands. Other
+v2-aware selectors: `target-sbatch-test --environment`,
+`target-draft --environment`, `slurm-inspect --environment` and
+`job-diagnose --environment`.
 
 `job-release` is an admin/operator-only command for a proven-unsent or
 confirmed-absent stuck job without a scheduler id:
@@ -962,24 +976,23 @@ scheduler id, runs a fresh binding check and records the operator/reason/evidenc
 in the terminal payload and audit log. The HTTP route is
 `POST /v1/jobs/{job_id}/release`.
 
-`approve` accepts repeatable `--job-limit TARGET=N` entries plus additive
-managed-grant flags: `--allowed-queue TARGET=QUEUE`,
-`--queue-limit TARGET=QUEUE=N`, `--slurm-discovery TARGET=PARTITION`,
-`--slurm-test TARGET=PARTITION`, `--shared-create TARGET=BOOL`, and
-`--resource-limit POOL:KEY=VALUE`. Config v2 grants use the access tree instead:
-`--access-json JSON` (alias `--access`),
-`--access-target TARGET=max-jobs=N,shared-create=BOOL`,
+`approve` accepts repeatable `--job-limit TARGET=N` entries for base legacy
+non-policy clients, or config v2 access flags: `--access-json JSON` (alias
+`--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`,
 `--access-environment TARGET:QUEUE:ENV`,
 `--access-queue-max-jobs TARGET:QUEUE=N`,
 `--access-queue-test TARGET:QUEUE=BOOL`,
 `--access-queue-associations TARGET:QUEUE=BOOL`,
 `--access-queue-shared-use TARGET:QUEUE=BOOL`, and
-`--access-environment-limit TARGET:ENV=N`. Legacy grant flags cannot be mixed
-with access flags. The gateway writes the maps into `[clients.<id>]` (v1
-grants) or `[clients.<id>.access.*]` (v2), reloads the config, and returns the
-applied grants in the approval response. A job limit of `0` disables private
-submissions at that scope for the approved client. Grants are never widened by
-token rotation or reload.
+`--access-environment-limit TARGET:ENV=N`, plus optional
+`--resource-limit POOL:KEY=VALUE` with config v2 access flags. Mixing
+`--job-limit` with access flags or supplying `--resource-limit` alone is
+rejected; the removed v1 policy grant flags are not accepted. The gateway
+writes `job_limits` into `[clients.<id>]` (base legacy) or the access tree into
+`[clients.<id>.access.*]` / `resource_limits` (config v2), reloads the config,
+and returns the applied grants in the approval response. A job limit of `0`
+disables private submissions at that scope for the approved client. Grants are
+never widened by token rotation or reload.
 
 The interactive gateway console offers `open`, `shared`, `sbatch`,
 `jobs [target]`, `job <job-id>`, and `job-cancel <job-id>` for the same
@@ -1056,6 +1069,7 @@ binary fallback.
 | `COMPUTEMCP_TOKEN` | operator (per project) or generated by handshake / MCP | `computeMCP-gatewayctl`, `computeMCP-mcp` | Bearer token. For `gatewayctl`: `--token` flag wins, then `operator.token` file, then env, then the plaintext in tokens file (by the `--client` id). For `mcp`: required; its absence is a hard error. |
 | `COMPUTEMCP_SSH_USER` | operator (exported on the gateway host) | gateway dial path | Alternate login account inside the container when `container_user` is not set in the target (system/global resolution). For canonical config v2 managed jobs, the frozen deployment-identity `container_user` and pin drive the per-job dial and never fall back to this global default. Emits into the provisioner contract (see below) only when a container or bundle block is present. |
 | `COMPUTEMCP_STATE_DIR` | operator (exported on the gateway host) | gateway job registry | Durable job state root. Resolution order: `--state-dir`, this variable, then `<config-dir>/state`. There is no temporary fallback; without one of the three the gateway fails at startup with `no durable job state root`. Job records live under `<state_root>/jobs/<job_id>/`. The root is local to the gateway; the cluster keeps its job state under `<storage-root>/<target>/state/jobs/<job_id>/`. |
+| `COMPUTEMCP_SETUP_ANSWERS` | operator | setup wizard | Path to an ordered JSON or TOML answers file for deterministic non-interactive `--bootstrap --non-interactive` runs (bare JSON array or object with `answers` array; booleans become `y`/`n`). |
 
 Note on `COMPUTEMCP_SSH_USER`: it is both an operator-side env variable (read
 by the gateway when resolving `container_user`) **and** a value emitted by the
@@ -1188,60 +1202,53 @@ there is always exactly one source of truth for the gateway's static
 behavior (the config file) and exactly one source for per-run decisions
 (`--set` / env / CLI).
 
-## 20. Managed Slurm policy tables (legacy v1)
+## 20. Managed Slurm policy (config v2 only)
 
-These keys are the legacy v1 managed Slurm schema. Existing configurations with
-no new policy keys keep legacy parsing and behavior; new deployments use config
-v2 (`config-version = 2`), where queues move to `T.queues`, discovery fields to
-`T.slurm.inspect.fields`, tests to `Q.test`, and client grants to access trees
-(see [config-v2.md](config-v2.md)). Once any new policy table or key appears in the
-merged configuration (including `[resource_pools]`, `[drafts]` or
-`[pagination]`), closed-schema validation applies to the whole configuration:
-unknown keys and duplicate aliases are rejected. There is no environment
-variable expansion; validation runs once after includes are merged.
+Managed Slurm policy is accepted only in a config v2 file (`config-version = 2`
+in the entry file): queues, queue-local environments, presets, queue limits,
+resource pools, inspection, discovery fields and accounting.
+There is no v1 policy schema and no migration tool. A versionless config
+carrying any v1 policy key fails load with a `config-version = 2` hint; write a
+config v2 file fresh. The complete schema, validation rules, examples and
+threat model are in [config-v2.md](config-v2.md) and
+[slurm-managed-queues.md](slurm-managed-queues.md).
 
-The complete schema, validation rules, examples and threat model are in
-[slurm-managed-queues.md](slurm-managed-queues.md). Summary:
-
-| Table / key | Required / optional | Notes |
-|---|---|---|
-| `[targets.<name>.slurm]` `resource-pool`, `default-queue`, `shared-queue`, `shared-create` (bool, default false), `cluster-id`/`cluster_id` | optional | Named queues require a pool and explicit default queue. Discovery, test and pooled targets require `cluster_id` (accepted at target root or here, not both). Shared queue omitted disables agent shared access on profiled targets. |
-| `[targets.<name>.slurm.queues.<alias>]` | optional table | At least one queue when present. Keys: `partition`, `account` or `use-site-account = true`, `qos` or `use-site-qos = true`, optional complete replacement `node`/`allocation`/`stages`, and required `max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`, `max-time`, `default-time`. Queue-local stages require both `sbatch` and `srun`, and forbid `partition`/`account`/`qos`/`time` options. |
-| `[targets.<name>.slurm.inspect]` | optional | `operations` required non-empty subset of `partitions`, `jobs`, `accounting`, `diagnose`; `timeout-seconds` default 10, `max-output-bytes` default 262144, `cache-seconds` default 30 (0 allowed), `accounting-lookback-seconds` default 86400 (range 1..2592000; forwarded only to OBSERVE). |
-| `[targets.<name>.slurm.discovery]` | optional | `partitions` required (non-empty literal list or sole `["@all-visible"]`); `fields` required non-empty subset of `partition-limits`, `node-shapes`, `gpu-types`, `own-associations`. |
-| `[targets.<name>.slurm.tests.<partition>]` | optional | Key is a physical partition. Either `pairs = [{account, qos}]` or both `accounts` and `qos` (never mixed). Required bounds `max-nodes`, `max-gpus-per-node`, `max-cpus-per-node`, `max-mem-per-node`, `max-time`; optional `max-attempts-per-draft` default 5 and `min-interval-seconds` default 15. |
-| `[resource_pools.<name>]` | optional | All eight maxima required: `max-active-jobs`, `max-total-nodes`, `max-total-gpus`, `max-total-cpus`, `max-total-memory`, `max-submissions-per-minute`, `max-inspections-per-minute`, `max-tests-per-minute`. `max-total-gpus` may be 0. Optional `.partitions.<partition>` narrows the five resource dimensions; omitted inherits, zero denies. |
+| Config v2 area | Location |
+|---|---|
+| Physical cluster budgets | `[resource_pools.<name>]` plus optional `.partitions.<partition>`; requires all eight maxima. |
+| Target scheduler defaults and inspection | `[targets.<name>.slurm]` `resource-pool`, `default-queue`, optional `shared-queue`, stage defaults and `inspect` (with `fields` for discovery fields and `accounting-lookback-seconds`). |
+| Queues and queue-local environments | `[targets.<name>.queues.<alias>]` with partition, account/QoS or site defaults, `default-time`, nested `[.limits]` (`nodes` and `time` mandatory; optional derived/pinned `gpus-per-node`, `cpus-per-node`, `mem-per-node`), optional `.node`, `.allocation`, `.stages`, `.provision-env`, `.test` and `.environments.<env>`. |
+| Reusable recipes | `[targets.<name>.environments.<name>]` (image/gpus/sandbox/build/architecture/container_user/root mode/image digest/build-revision only). |
+| Locked presets | `[presets.<alias>]` definitions and `[clients.<id>.presets.<alias>]` grants with `max-jobs`. |
+| Client grants and limits | `[clients.<id>.access.<target>]` and `.queues.<alias>` trees with optional `environment-limits`; `resource_limits.<pool>` stays on the client. |
 
 Queue aliases and target names use `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`.
 Partition, account, QoS, pool and cluster names are literal identifiers
 (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`), never ranges, lists, patterns or
 option fragments. Memory must convert exactly to whole MiB; time must convert
-exactly to whole minutes and be bounded.
+exactly to whole minutes and be bounded. Explicit administrator `admin = true`
+is valid in both base legacy v1 and config v2 and authorizes admin routes only.
+Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400)
+and requires the site `AccountingStoreFlags=job_comment` privilege plus a
+`TZ=UTC`/zone-less `sacct` operator canary before enabling binding recovery.
 
-Additional legacy-v1 behavior notes: a target with only read-only policy keys
-(`inspect`, `discovery`, `tests`, `cluster_id`) keeps the legacy submit/shared
-path and existing shared-job visibility until named queues, resource pools or
-managed shared admission are configured. The legacy queue schema keeps its
-flat caps; nested `limits` is a config v2 schema. Administrator identity is the
-explicit `admin = true` boolean in both schemas. Tiered accounting recovery uses
-`accounting-lookback-seconds` (default 86400) and requires the site
-`AccountingStoreFlags=job_comment` privilege plus a `TZ=UTC`/zone-less `sacct`
-operator canary before enabling binding recovery.
+## 21. Client access trees (config v2 only)
 
-## 21. Client Slurm grants (legacy v1)
-
-These client keys belong to the legacy v1 schema. Config v2 replaces them with
-`clients.<id>.access.<target>` trees and optional `environment-limits`; see
+Config v2 replaces base legacy `targets` and `job_limits` and the removed v1
+policy grant keys with a required `access` tree keyed by target plus optional
+`environment-limits`, `resource_limits`, `presets` and `admin = true`; see
 [config-v2.md](config-v2.md#3-client-access-trees-limits-and-shared-use).
-
-| Client key | Type | Meaning |
-|---|---|---|
-| `allowed_queues` | table: target -> array of queue aliases | Named queue grant. Missing or empty denies named queues; no fallback to the base partition. Every alias must exist on that target. |
-| `queue_limits` | table: target -> table of queue -> non-negative integer | Per-client, per-queue job limit; `0` disables that queue for the client. Shared and private work both count against it. |
-| `slurm_discovery` | table: target -> array of physical partitions | Discovery grant. `["@all-visible"]` is allowed only as the sole element; target and client lists intersect. |
-| `slurm_tests` | table: target -> array of physical partitions | TEST_ONLY grant. `@all-visible` is rejected. Never confers submission rights. |
-| `shared_create` | table: target -> bool | Explicit shared-creation grant. Profiled targets require `true` plus granted fixed `shared-queue` and positive `job_limits`. |
-| `resource_limits` | table: pool -> dimension table | Narrows pool maxima for this client with `max-active-jobs`, `max-total-nodes`, `max-total-gpus`, `max-total-cpus`, `max-total-memory`. Omitted dimensions inherit; zero denies; values may not exceed the pool maximum. |
+Every v2 client requires `access` (it may be empty). Target
+`access.<target>` accepts `max-jobs` (default 1), `shared-create` (default
+`false`), `queues.<alias>` and `environment-limits.<name>`. Queue
+`access.<target>.queues.<alias>` accepts `environments`, `max-jobs` (inherits
+the target cap), `test`, `associations` and `shared-use` (all boolean flags
+default `false`). Missing entries hide targets/queues, empty queue entries
+grant only filtered inventory, and no wildcard or implicit default environment
+exists. `resource_limits.<pool>` narrows pool maxima with the five resource
+dimensions; omitted dimensions inherit and values may not exceed the pool
+maximum. `admin = true` is never implied by access entries or wildcard target
+access.
 
 ## 22. Draft and pagination defaults
 
@@ -1256,15 +1263,15 @@ Optional top-level `[pagination]` keys: `default` (100), `max` (500),
 be at least `pagination.default`. See the frozen defaults table in
 [slurm-managed-queues.md](slurm-managed-queues.md#10-limits-and-defaults).
 
-## 23. Managed Slurm CLI, MCP and shim (legacy v1 unless noted)
+## 23. Managed Slurm CLI, MCP and shim (config v2 selectors where noted)
 
 New `computeMCP-gatewayctl` commands:
 
 | Command | Key flags |
 |---|---|
-| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
-| `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`. |
-| `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
+| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
+| `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
+| `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
 | `job-diagnose JOB_ID` | Owned managed job projection. |
 | `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
@@ -1280,7 +1287,7 @@ New HTTP routes (relative to `/v1`): `GET /targets/{target}/slurm-capabilities`,
 `POST /targets/{target}/slurm`, `POST /targets/{source}/drafts`,
 `POST /targets/{target}/sbatch-test`, `POST /jobs/{job_id}/diagnose`,
 `POST /jobs/{job_id}/release`; existing `/preview`, `/sbatch`, `/shared` and
-`/cancel` accept the additive options and keep legacy payloads. New routes
+`/cancel` accept the additive options and keep base legacy payloads. New routes
 return structured JSON errors and a `Retry-After` header on 429. Full request,
 response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
@@ -1315,13 +1322,15 @@ documented in [slurm-managed-queues.md](slurm-managed-queues.md#531-managed-job-
 
 ## 24. Config v2 (queue-local environments)
 
-Config v2 is selected only by `config-version = 2` in the entry file. It moves
-the queue collection to `[targets.<name>.queues.<alias>]`, adds runnable
+Config v2 is selected only by `config-version = 2` in the entry file and is
+required for all managed Slurm policy. It places queues under
+`[targets.<name>.queues.<alias>]`, adds runnable
 `[targets.<name>.queues.<alias>.environments.<env>]` tables, keeps
-`T.environments.<name>` as reusable recipes, moves discovery fields to
-`T.slurm.inspect.fields` and queue tests to `Q.test`, consolidates client
+`T.environments.<name>` as reusable recipes, places discovery fields in
+`T.slurm.inspect.fields` and queue tests in `Q.test`, consolidates client
 policy under `clients.<id>.access.<target>` with optional `environment-limits`,
-and accepts the explicit `admin = true` boolean shared with legacy v1. Recipe
+and accepts the explicit `admin = true` boolean shared with base legacy v1.
+Recipe
 precedence is `T.container` then same-named recipe then local environment, with
 scalars/arrays replacing and no deep merge, inheritance chains, host pin or
 privileged-key inheritance. Allocation precedence is queue defaults, local
@@ -1333,11 +1342,11 @@ optional and derived independently from the resolved node shape when omitted.
 Omission tracks the hardware on reload; an explicit equal value is an
 intentional pin. The complete old five-key flat form plus mandatory
 `default-time` remains readable for compatibility, but mixing flat and nested
-spellings or dropping a flat cap is rejected; legacy v1 is unchanged. Migration
-and setup render nested limits preserving explicit pins, and authorized preview
-carries additive `queue_limits` sourced from the frozen profile. Deploy the new
-gateway before installing nested-limit configs because older strict parsers
-reject `limits`.
+spellings or dropping a flat cap is rejected; base legacy non-policy parsing is
+unchanged. Setup and other config writers render nested limits preserving
+explicit pins, and authorized preview carries additive `queue_limits` sourced
+from the frozen profile. Deploy the new gateway before installing nested-limit
+configs because older strict parsers reject `limits`.
 
 V2 also supports operator-defined locked presets: root `[presets.<alias>]`
 definitions with a closed lock registry (`target`, `queue`, `environment`,
@@ -1350,8 +1359,8 @@ and preset definitions reject `limits`, hardware fields, provisioning hooks,
 paths and secrets. Grants are explicit (missing means deny) and never imply
 direct queues, admin, shared, test or inspection rights. The alias is used in
 the existing `target` selector for private preview/submit over HTTP/MCP/CLI;
-no new `preset` parameter/tool/flag exists, and canonical targets reject legacy
-`--preset` markers. A single explicitly supplied equal value is accepted after
+no `preset` parameter/tool/flag exists, and raw preset markers are rejected
+before dispatch. A single explicitly supplied equal value is accepted after
 native normalization; different values or unsupported precision fail with
 `preset_locked` (HTTP 422, canonical path/reason), alias grant exhaustion with
 `preset_quota_exceeded` (HTTP 409), and queue cap failures remain `plan_invalid`
@@ -1361,13 +1370,12 @@ Preview adds `selector`, `physical_target`, `preset`, `preset_locks`,
 binding/lock digests and budgets/`preset_slots`; discovery lists only granted
 aliases. Alias jobs are durable schema-4 records with stored selector/binding
 identity, and job-scoped alias operations require an explicit matching job id.
-Deploy the new gateway before installing preset tables; migration blocks preset
-tables (`unsupported_preset_conversion`) without copying or inventing aliases,
-writers preserve or explicitly reject them, drafts deny alias selectors, and
-installer fragments reject preset tables. No helper, mux or bundle protocol
-change is required. Non-Slurm v2 targets may opt into `native_access = true`
-with the same rules as v1 (strict boolean default false; conflicts, bare-target
-load error and Slurm rejection); managed Slurm targets reject native access.
+Deploy the new gateway before installing preset tables; writers preserve or
+explicitly reject them, drafts deny alias selectors, and installer fragments
+reject preset tables. No helper, mux or bundle protocol change is required.
+Non-Slurm v2 targets may opt into `native_access = true` with the same rules as
+base legacy v1 (strict boolean default false; conflicts, bare-target load error
+and Slurm rejection); managed Slurm targets reject native access.
 
 The full v2 key reference, deployment paths, clean/fakeroot and home contract,
 build manifest v2 and `build-revision` (optional recipe/local scalar token,
@@ -1387,15 +1395,16 @@ require configured route-cluster match with `cluster_mismatch` refusal),
 frozen per-job dial identity/readiness (`scheduler_running`, `endpoint_published`,
 `authenticated_ready`) and serialized revision-CAS transitions, CLI/MCP/HTTP/
 shim delta including additive `multi_node_scope` and unavailable
-`state_corrupt` reporting, migration staging/no-replace/ownership cleanup,
-rollback, security boundaries, limits, site checklist and unsupported/deferred
-items are in [config-v2.md](config-v2.md). Complete synthetic fixture:
+`state_corrupt` reporting, writer no-replace/ownership cleanup, rollback,
+security boundaries, limits, site checklist and unsupported/deferred items are
+in [config-v2.md](config-v2.md). Complete synthetic fixture:
 [examples/config-v2.example.toml](../examples/config-v2.example.toml).
-Legacy v1 tables above remain valid when `config-version` is absent.
+Base legacy non-policy keys remain valid when `config-version` is absent; any
+v1 policy key fails with a `config-version = 2` hint.
 
 ## Cross-references
 
-- Example configuration (legacy v1): [config.example.toml](../config.example.toml)
+- Base legacy non-policy example configuration: [config.example.toml](../config.example.toml)
 - Config v2 example: [examples/config-v2.example.toml](../examples/config-v2.example.toml)
 - Config v2 reference: [config-v2.md](config-v2.md)
 - Overview and quick start: [README.md](../README.md)

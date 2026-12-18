@@ -34,8 +34,11 @@ the same key-only sshd hardening.
 These are **fragments** of `~/.config/computeMCP-gateway/config.toml`.
 Copy the `[targets.X]` / nested-table block into your own config file.
 The config v2 example is a complete synthetic entry file (`config-version = 2`)
-rather than a fragment; see [docs/config-v2.md](../docs/config-v2.md). Never
-install an example over an existing file or use real credentials.
+rather than a fragment; see [docs/config-v2.md](../docs/config-v2.md). The
+base legacy examples use only non-policy target/client features; policy keys
+require `config-version = 2`, and there is no migration tool, so write config
+v2 fresh. Never install an example over an existing file or use real
+credentials.
 
 Each example is TOML-valid and parseable by `python3 -c
 "import tomllib; tomllib.load(open(...))"`. The file is valid TOML **on its
@@ -102,13 +105,12 @@ ssh <remote-host> chmod +x ~/.config/computeMCP-gateway/ensure-container.sh
 The complete synthetic fixture is [`config-v2.example.toml`](./config-v2.example.toml).
 It uses placeholder pins/images/paths and requires a tokens file; load it with
 synthetic tokens in tests or replace every value for a real site after reviewing
-[docs/config-v2.md](../docs/config-v2.md), migration and the site checklist.
+[docs/config-v2.md](../docs/config-v2.md) and the site checklist.
 The fixture demonstrates explicit module-system initialization in login/compute
 hooks, a recipe `build-revision` overridden locally for the development
 environment, nested queue `[limits]` tables, commented optional keys with
 short docs hints, and comments for the protected fakeroot host-identity
-boundary, pending-trust operator adoption, readiness fields and migration
-staging rules. All shipped TOML examples set explicit target provisioning
+boundary, pending-trust operator adoption and readiness fields. All shipped TOML examples set explicit target provisioning
 (container/bundle or manual provision command); a non-Slurm native host needs
 the explicit `native_access = true` opt-in and runs unsandboxed as the
 non-root `container_user`. Site-dependent checks are fake-tested only.

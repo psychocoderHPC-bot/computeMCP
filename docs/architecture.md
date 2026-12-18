@@ -52,8 +52,8 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 - **Tokens are the whole credential surface.** Hash-only on the gateway
   (`sha256:`), compared in constant time, and minted only by
   `--generate-tokens` or an approved enrollment. Gateway administration is a
-  separate explicit `admin = true` strict boolean in both legacy v1 and config
-  v2; wildcard target access grants targets only and never implies admin,
+  separate explicit `admin = true` strict boolean in both base legacy v1 and
+  config v2; wildcard target access grants targets only and never implies admin,
   bootstrap creates the operator with `admin = true`, and enrollment/approval
   cannot set or elevate admin. Admin authorizes admin routes only and never
   widens target/queue/environment access or limits.
@@ -75,18 +75,18 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   intersection for open aliases) and never derives admin/shared/test rights or
   falls back to the physical target. Queue `limits` remain ceilings derived
   from node shape (omission tracks hardware, explicit equal value pins;
-  complete old flat form readable, mixed/partial rejected; preview carries
+  complete five-key flat form readable, mixed/partial rejected; preview carries
   frozen `queue_limits`), and preset definitions reject `limits`. Schema-4 job
   records store selector/binding provenance, and old readers reject them fail
   closed. No helper/mux/bundle protocol change is required.
-- **Legacy compatibility stays explicit.** Legacy targets keep a single-node
-  ceiling of 1 unless `allocation.max-nodes` or a queue profile permits more;
+- **Legacy compatibility stays explicit.** Base legacy targets keep a
+  single-node ceiling of 1 unless `allocation.max-nodes` permits more;
   `COMPUTEMCP_MAX_NODES` and the helper enforce the same bound. `proxy_jump` is
-  accepted in the strict tunnel target schema, managed-stage restrictions apply
-  per policy-enabled target, target-level `idle_stop` stops environment
-  containers only, and a target with only read-only policy keys keeps the
-  legacy submit/shared path and existing shared-job visibility until managed
-  queues, pools or shared admission are configured.
+  accepted for tunnel transport, managed-stage restrictions apply per config v2
+  target, and target-level `idle_stop` stops environment containers only.
+  Managed Slurm policy requires config v2; a versionless config carrying a
+  policy key fails load with a `config-version = 2` hint, and there is no
+  migration tool.
 - **Second factors are ephemeral.** A `--2fa` prompt value is used once per
   request, never persisted or logged, and never replayed on a re-prompt;
   interactive targets fail closed on route loss rather than reusing a rotated
@@ -97,14 +97,14 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `provision_command`, `close_command`, and `connect_command` run on the remote
   machine over the authenticated route connection and come only from the
   gateway configuration.
-- **Managed Slurm policy is resolved by the gateway, not by clients.** Named
-  queue profiles, resource pools and client grants are operator TOML. The
-  gateway authorizes the authenticated principal, resolves one immutable plan,
-  verifies rendered flags against it, and persists a durable charge before any
-  scheduler call. Raw scripts, raw scheduler options, account/QoS/partition
-  authority and arbitrary parameters are rejected on profiled and
-  policy-enabled targets. Legacy unprofiled targets keep their previous
-  payloads for compatibility; see
+- **Managed Slurm policy is resolved by the gateway, not by clients.** Config
+  v2 queues, queue-local environments, presets, resource pools and client
+  access trees are operator TOML. The gateway authorizes the authenticated
+  principal, resolves one immutable plan, verifies rendered flags against it,
+  and persists a durable charge before any scheduler call. Raw scripts, raw
+  scheduler options, account/QoS/partition authority and arbitrary parameters
+  are rejected on config v2 targets. Base legacy unprofiled targets keep their
+  previous payloads for compatibility; see
   [slurm-managed-queues.md](slurm-managed-queues.md#9-security-and-threat-model).
 - **New remote scheduler work goes through fixed typed helpers.** Inspection,
   `--test-only` validation and managed lifecycle calls use the fixed
@@ -366,8 +366,11 @@ the bundle content digest.
 
 ## Managed Slurm policy, inspection and validation
 
-Beyond the legacy single-profile target, a policy-enabled target can describe
-named queue profiles, a resource pool and scoped discovery and test policies.
+Config v2 is the clean-start schema for managed Slurm policy: a config v2
+target describes canonical queues, queue-local environments, locked presets, a
+resource pool, nested queue limits and scoped inspection and test policies. A
+versionless config accepts only base legacy non-policy settings; policy keys
+fail load with a `config-version = 2` hint, and there is no migration tool.
 `slurm_policy.py` builds a frozen policy snapshot with a canonical revision,
 resolves one effective plan from client, target, queue, walltime and typed
 overrides, and renders and verifies the submit or test-only argv. `jobs.py`
@@ -380,7 +383,7 @@ dedicated TEST_ONLY path without touching the job manager, and renders
 redacted agent artifacts plus a separate operator export and installer path.
 `control.py`, `mcp_server.py` and `slurm_cli.py` share the same closed request
 builders and HTTP contract. Operator configuration, permissions, workflow,
-threat model, migration, rollback and site limitations are documented in
+threat model, rollback and site limitations are documented in
 [slurm-managed-queues.md](slurm-managed-queues.md).
 
 ## Config v2: queue-local environments and deployment identity
@@ -389,8 +392,8 @@ Config v2 (`config-version = 2` in the entry file only) builds on the same
 policy snapshot, resolver, renderer, durable admission and helper transport. The
 snapshot records `config_version=2`; targets hold canonical `T.queues` entries
 (full `QueueProfile` or discovery `StubQueue`) and optional `T.environments`
-recipes; clients hold `ClientSlurmPolicy.access` trees instead of legacy grant
-maps. `slurm_policy.py` resolves a tuple `(client, target, queue, environment,
+recipes; clients hold `ClientSlurmPolicy.access` trees. `slurm_policy.py`
+resolves a tuple `(client, target, queue, environment,
 overrides)` into one immutable plan with recipe/allocation precedence, clears
 inherited partial per-node defaults for multi-node full/exclusive plans,
 computes recipe build revision and deployment identity, and returns sanitized
@@ -416,29 +419,27 @@ fail-closed if unsafe), login/compute hook separation with explicit module
 initialization preflight, `clean`/`fakeroot` mode invariants, and multi-node
 first-node container/relay wording (`multi_node_scope`) before charging several
 nodes. Drafts and installers consume the same layout helpers without running
-hooks/builds/pins; `slurm_migrate.py` is an offline report/candidate generator
-with unique staging/no-replace publication and ownership-only cleanup that
-validates with the real loader and compares effective plans, argv, grants,
-costs, paths and trust before activation.
-See [config-v2.md](config-v2.md) for the schema, trust, migration, rollback,
-limits and site checklist.
+hooks/builds/pins. Config writers use no-replace publication and ownership-only
+cleanup where applicable and validate with the real loader before activation.
+See [config-v2.md](config-v2.md) for the schema, trust, rollback, limits and
+site checklist.
 
 ## Shared and private jobs
 
-A target has at most one active shared job. On a legacy unprofiled target any
-authorized client may start it with `target-shared`, concurrent calls converge
-on the same `job_id`, the shared job consumes no client quota, and it always
-uses the shared home. On a profiled target the shared job uses the fixed
-`shared-queue` profile and pinned operator plan, requires the queue grant,
-explicit client `shared_create = true` and positive private `job_limits`, and
-rejects overrides, queue switching, root mode changes and home changes.
-Policy-enabled unprofiled targets use an explicit `shared_create` grant (or
-the target `shared-create` default). Shared usage is counted once against the
-resource pool and partition and charged to the creating principal or operator
-bucket; it does not consume a private slot. Only an operator may stop or
-replace it. A request whose settings differ from the active shared job returns
-the existing `job_id` with a settings conflict; the gateway never replaces the
-job as a side effect.
+A target has at most one active shared job. On a base legacy non-policy target
+any authorized client may start it with `target-shared`, concurrent calls
+converge on the same `job_id`, the shared job consumes no client quota, and it
+always uses the shared home. On a config v2 target the shared job uses the
+pinned `shared-queue` and its default environment with a pinned operator plan,
+requires `shared-use = true` plus the named environment grant for use/attach,
+and creation additionally needs `shared-create = true` and positive target and
+queue allowances; overrides, queue/environment switching, root mode changes and
+home changes are rejected. Shared usage is counted once against the resource
+pool and partition and charged to the creating principal or operator bucket; it
+does not consume a private slot. Only an operator may stop or replace it. A
+request whose settings differ from the active shared job returns the existing
+`job_id` with a settings conflict; the gateway never replaces the job as a side
+effect.
 
 A private job belongs to the authenticated client that submitted it. It
 consumes one quota slot from the moment the gateway reserves the slot, before
@@ -621,8 +622,8 @@ version 3, parser v4 row/partition/node-state/GRES projections, scoped
 inspection, drafts and installer artifacts, CLI/MCP/shim parity and
 documentation contracts. Config v2 suites cover queue-local
 recipe/allocation resolution, access trees/stubs, deployment
-layout/manifest/account/root/home isolation, offline migration reports,
-schema-3/schema-4 replay and recovery, job-release and unsent-intent
+layout/manifest/account/root/home isolation, queue-limit preview and writer
+behavior, schema-3/schema-4 replay and recovery, job-release and unsent-intent
 semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity. All

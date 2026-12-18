@@ -292,9 +292,10 @@ the route never submits a job and never starts a container.
 #    and reconciles surviving jobs. Auto-connect does the same at startup.
 computeMCP-gatewayctl target-open frontier --2fa
 
-# 2. Use the target-wide shared job. On a legacy unprofiled target any
-#    authorized client may start it; a profiled target requires the fixed
-#    granted shared-queue, explicit shared_create grant and positive job_limits.
+# 2. Use the target-wide shared job. On a base legacy non-policy target any
+#    authorized client may start it; a config v2 target requires the pinned
+#    shared-queue default environment, shared-use plus named environment grant,
+#    and shared-create plus positive target/queue allowances for creation.
 computeMCP-gatewayctl target-shared frontier
 
 # 3. Submit one private job owned by the calling client. This returns as soon
@@ -511,11 +512,12 @@ job that terminated during the outage is replaced only by an explicit new
 
 ## Managed Slurm queues, inspection and validation
 
-Policy-controlled queue profiles, resource pools, scoped inspection, offline
-drafts, `sbatch --test-only` validation, the read-only `computeMCP-slurm` shim
-and their CLI/MCP/HTTP parity are described in full in
-[slurm-managed-queues.md](slurm-managed-queues.md). Legacy targets and
-configurations without new policy fields keep their previous behavior.
+Policy-controlled queues, queue-local environments, resource pools, scoped
+inspection, offline drafts, `sbatch --test-only` validation, locked preset
+aliases, the read-only `computeMCP-slurm` shim and their CLI/MCP/HTTP parity are
+described in full in [slurm-managed-queues.md](slurm-managed-queues.md). Config
+v2 is required for managed Slurm policy; base legacy non-policy configurations
+keep their previous behavior.
 
 Typical operator sequence (synthetic target `rosi`):
 
@@ -572,29 +574,27 @@ scheduler testing, submission and configuration installation. A discovery
 grant does not grant submission. A test grant does not grant submission. A test
 pass is not a job and returns no job id. A draft never writes live
 configuration, and the installer never edits ACLs or reloads the gateway
-automatically. New target profiles, pools and grants are enabled with an
+automatically. New config v2 queues, pools and grants are enabled with an
 explicit validated `reload` after backup. The permissions matrix is in
 [slurm-managed-queues.md](slurm-managed-queues.md#2-permissions-matrix).
 
 ### Config v2: queue-local environments and access trees
 
-Config v2 is opt-in with `config-version = 2` in the entry file only. Queue
-profiles move to `T.queues`, environments become queue-local
-`Q.environments.<name>` tables, discovery fields move to
-`T.slurm.inspect.fields`, tests move to `Q.test`, and client grants are
-replaced by `clients.<id>.access.<target>` trees. Complete schema, deployment
-paths, trust, migration, rollback, limits and site checklist:
+Config v2 (`config-version = 2` in the entry file only) is required for all
+managed Slurm policy. Queues live in `T.queues`, environments are queue-local
+`Q.environments.<name>` tables, discovery fields live in
+`T.slurm.inspect.fields`, tests live in `Q.test`, and client grants use
+`clients.<id>.access.<target>` trees. A versionless config accepts only base
+legacy non-policy settings; v1 policy keys fail load with a
+`config-version = 2` hint. There is no migration tool: author config v2 fresh
+and validate it with the real loader before reload. Complete schema, deployment
+paths, trust, rollback, limits and site checklist:
 [config-v2.md](config-v2.md); synthetic fixture:
 [examples/config-v2.example.toml](../examples/config-v2.example.toml).
 
 Configured operator flow with the synthetic `rosi` fixture:
 
 ```bash
-# Offline migration report first (no gateway, network, reload or writes).
-computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml
-computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml \
-  --output /tmp/computemcp-v2-candidate --json
-
 # Read-only inspection, narrowed to one permitted queue-local environment.
 computeMCP-gatewayctl slurm-inspect rosi partitions --environment development
 computeMCP-gatewayctl slurm-inspect rosi jobs --queue gpu-v100 --environment development
@@ -624,9 +624,10 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   also needs `shared-create = true` and positive target/queue allowances.
   Different environments, overrides, root modes or homes are rejected. Never
   create shared work implicitly through connect/refresh/exec/PTY/files.
-- Canonical v2 targets reject legacy `--preset` before any HTTP call (exit 2).
-  Legacy targets accept `--preset` with a deprecation warning and forward it.
-  MCP closed schemas reject `preset` locally on every target.
+- There is no `--preset` flag: a granted locked-preset alias uses the existing
+  `target` selector for private preview/submit, and raw preset markers are
+  rejected before any HTTP call (exit 2). MCP closed schemas reject `preset`
+  locally on every target.
 - `clients`/`client`/`status` show sanitized `effective_rights` and `usage`
   blocks (permitted environments, allowed maxima, remaining private slots,
   not-runnable reasons) when returned by the gateway. No hidden names, pins,
@@ -638,18 +639,18 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   Legacy grant flags cannot be mixed. Approval writes an `access` payload to
   the v2 gateway, which reloads and returns applied rights.
 - Administrator routes require an explicit admin identity. `admin = true` is a
-  strict boolean in both legacy v1 and config v2 and authorizes
+  strict boolean in both base legacy v1 and config v2 and authorizes
   reload/enrollment/client/session/operator views and `job-release`; it never
   grants target/queue/environment access or widens limits, and target
   restrictions still apply. Wildcard `targets = ["*"]` grants target access
   only and never implies admin. Bootstrap writes `admin = true` for the
   operator client; enrollment and approval cannot set or elevate `admin`.
-  Existing v1 operators must add `admin = true`; `config-migrate-environments`
-  preserves explicit `admin = true`. Other clients receive `403`.
-- Existing legacy policy `--allowed-queue`/`--slurm-test`/`--queue-limit`
-  flags and `slurm.discovery`/`slurm.tests` tables are v1-only; migration maps
-  them to access trees, `inspect.fields` and `Q.test`, blocking unsafe or
-  widened conversions.
+  Existing legacy v1 operators that relied on wildcard administration must add
+  `admin = true`; an explicit flag stays valid in both schemas. Other clients
+  receive `403`.
+- The removed v1 policy grant flags and tables are not accepted. Config v2
+  grants use the access tree flags above, `T.slurm.inspect.fields` for
+  discovery/association visibility and `Q.test` for scheduler tests.
 - Operator pin enrollment for a canonical queue-local environment uses the
   gateway API (`Gateway.enroll_environment_host_key`) or an edited reviewed
   local environment table plus reload; no CLI/HTTP route is exposed at this
@@ -696,18 +697,14 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   minimal non-interactive Bash: initialize the module system explicitly in the
   trusted login/compute hook (for example `source /etc/profile.d/modules.sh`)
   before `module load`; never inherit the full login environment.
-- Preview/status unreadable-state reporting and migration: preview/status use
-  one validated job-store snapshot and report
-  `quota_available: false` plus
+- Preview/status unreadable-state reporting: preview/status use one validated
+  job-store snapshot and report `quota_available: false` plus
   `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
   numeric/zero capacity when incomplete; admission stays blocked. Non-JSON
   `status` renders `usage (<target>):` with `unavailable: true code=<code>` for
   an unavailable usage report, and non-JSON preview renders
   `quota_remaining: unavailable code=<code>; admission blocked (fail closed until state is reconciled)`;
-  the JSON payload shape is unchanged. Migration
-  `--output` stages a unique `0600` temp file and publishes with a no-replace
-  hardlink, cleans up only artifacts it created and still owns, and preserves
-  an existing caller directory's mode (new dir `0700`, file `0600`).
+  the JSON payload shape is unchanged.
 
 ### Locked presets (config v2)
 
@@ -764,11 +761,10 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   identity, so the owner keeps access after grant revocation and sibling jobs
   are denied. Deploy the new gateway before installing preset tables; older
   strict parsers reject new root/client preset tables and old readers reject
-  schema-4 records fail closed. Migration blocks preset tables
-  (`unsupported_preset_conversion`) without copying or inventing aliases;
-  config writers, pin/append paths and installer preserve preset tables or
-  fail explicitly; drafts deny alias selectors and target fragments with
-  preset tables. Setup can render optional preset definitions/client grants.
+  schema-4 records fail closed. Config writers, pin/append paths and installer
+  preserve preset tables or fail explicitly; drafts deny alias selectors and
+  target fragments with preset tables. Setup can render optional preset
+  definitions/client grants.
   No helper, mux or bundle protocol change is required.
 
 ### Queue limits (config v2)
@@ -785,13 +781,13 @@ the target safety ceiling remains enforced.
   reload, while an explicit value equal to today's hardware is an intentional
   pin. A 4 to 8 GPU hardware upgrade allows 8 when omitted but keeps 4 when
   pinned; a downgrade below a pin fails reload. Explicit pins are preserved by
-  migration, setup and drafts; raw presence metadata is not exposed in preview
-  and not included in semantic plan digests.
-- Compatibility: the complete old five-key flat form plus mandatory
-  `default-time` remains readable in v2; partial legacy forms, or any mix of
-  flat caps and a `limits` table (including across merged includes), are
-  rejected. Legacy v1 parsing and generation are unchanged. Do not rewrite
-  installed v2 files merely for syntax.
+  setup and drafts; raw presence metadata is not exposed in preview and not
+  included in semantic plan digests.
+- Compatibility: the complete five-key flat form plus mandatory `default-time`
+  remains readable in v2; partial flat forms, or any mix of flat caps and a
+  `limits` table (including across merged includes), are rejected. Base legacy
+  non-policy parsing and generation are unchanged. Do not rewrite installed v2
+  files merely for syntax.
 - Errors and preview: over-cap load is a `ConfigError` naming the path,
   environment and dimension/cap context; over-cap requests fail as
   `plan_invalid` (HTTP 422) and are never clamped. Authorized v2 previews add
@@ -800,28 +796,28 @@ the target safety ceiling remains enforced.
   `max_time_minutes`, sourced from the frozen plan profile; requested totals
   remain under `resources`. Discovery stubs and test policies get no
   manufactured limits.
-- Writers and rollout: setup, drafts and migration write nested `limits`
-  preserving explicit pins; migration translates runnable flat caps and never
-  emits both spellings. Deploy the new gateway before installing nested-limit
-  configs because older gateways reject `limits`; installed flat v2 configs
-  stay loadable. Tightening limits can invalidate a preset definition or grant
-  on reload; reject that reload atomically and update the preset/grant rather
-  than clamping or repricing existing jobs.
+- Writers and rollout: setup and drafts write nested `limits` preserving
+  explicit pins and never emit both spellings. New config and artifact outputs
+  are staged uniquely with no-replace publication; installer apply backs up an
+  explicit target before replacement. Deploy the new gateway before installing
+  nested-limit configs because older gateways reject `limits`; installed flat
+  v2 configs stay loadable. Tightening limits can invalidate a preset
+  definition or grant on reload; reject that reload atomically and update the
+  preset/grant rather than clamping or repricing existing jobs.
 
 ### Managed quotas and admission
 
-Legacy per-client `job_limits` still defaults to one private job per authorized
-target and is unchanged for legacy targets. A legacy target with only read-only
-policy keys (`inspect`, `discovery`, `tests`, `cluster_id`) keeps the legacy
-submit/shared path and existing shared-job visibility until named queues, pools
-or managed shared admission are configured. Managed profiles add explicit
-`allowed_queues`, `queue_limits`, per-pool and per-client `resource_limits`,
-and aggregate pool maxima. Config v2 replaces those client keys with access
-trees: target `max-jobs` defaults to 1; omitted queue `max-jobs` inherits the
-target cap; effective queue cap is `min(queue, target)`; `0` disables new
-private starts; `environment-limits` is an optional target-wide cap across
-queues that grants no access; preset grants add a `(client, alias)` private
-slot without adding a new target budget. Displayed `max-jobs` counts private
+Base legacy per-client `job_limits` still defaults to one private job per
+authorized target and is unchanged for base legacy non-policy targets. Config
+v2 requires a client access tree and is required for every managed Slurm
+policy feature; a versionless config carrying a policy key fails with a
+`config-version = 2` hint and there is no migration tool. Config v2 target
+`max-jobs` defaults to 1; omitted queue `max-jobs` inherits the target cap;
+effective queue cap is `min(queue, target)`; `0` disables new private starts;
+`environment-limits` is an optional target-wide cap across queues that grants
+no access; preset grants add a `(client, alias)` private slot without adding a
+new target budget; per-pool and per-client `resource_limits` and aggregate pool
+maxima remain explicit. Displayed `max-jobs` counts private
 pending, running, cancelling and uncertain jobs, not attaches/previews/tests;
 shared work is counted once physically in the pool and is separate from
 displayed private caps. Lowering a cap blocks new work only. Canonical
@@ -847,7 +843,7 @@ after grant revocation; never use release on a record with a scheduler id.
 ### Rollback and site limitations
 
 Rollback freezes new dispatch and probes while keeping observation,
-reconciliation and cancellation available: restore the pre-migration config
+reconciliation and cancellation available: restore the previous configuration
 (or remove the new policy/grants and pool membership) on a validated reload,
 drain or reconcile new-format intents, and restore compatible binaries only
 when surviving records are compatible. Never delete the state root or restore
@@ -863,12 +859,12 @@ surviving schema-3 and schema-4 canonical records. A pending-trust adoption
 commits both a config pin and record binding; revert only by reviewed config
 restore/reload, never by mutating terminal records or deleting job state, and
 never restore a shared host key into a writable layer (disable fakeroot if
-protected identity storage is unavailable). Keep the old format active until
-the offline migration candidate is reviewed and cut over explicitly. Deploy
-the new gateway before installing nested `limits` or preset tables; old strict
-parsers reject those keys and old readers reject schema-4 records fail closed,
-so drain/migrate affected records before downgrade and never rewrite schema 4
-or redirect an alias job to a direct target. Parser v4 requires a bundle
+protected identity storage is unavailable). Keep the previous configuration
+active until the cutover is validated explicitly. Deploy the new gateway before
+installing nested `limits` or preset tables; old strict parsers reject those
+keys and old readers reject schema-4 records fail closed, so drain or finish
+affected records before downgrade and never rewrite schema 4 or redirect an
+alias job to a direct target. Parser v4 requires a bundle
 redeploy and old v3 helper output fails closed. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).
 
@@ -917,12 +913,11 @@ plaintext token in the tokens file).
 | `target-refresh <target>` | Re-apply retained/`--set` settings over an existing live connection, recreating the allocation. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect` |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
-| `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment); legacy `--preset` warns and is rejected on canonical v2 targets; no `--2fa` |
-| `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides and `--walltime`; `--root-mode`/`--clean-home`; `--dry-run` stays offline; legacy `--preset` warns and is rejected on canonical v2 targets; no `--2fa` |
+| `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment); no `--preset` flag; no `--2fa` |
+| `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides and `--walltime`; `--root-mode`/`--clean-home`; `--dry-run` stays offline; a granted preset alias uses the target selector; no `--2fa` |
 | `slurm-inspect <target> <operation>` | Read-only managed inspection (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`) with `--queue`, `--job-id`, `--partition`, `--cursor`, and v2 `--environment` |
 | `target-draft <source>` | Generate an offline immutable draft target with `--partition`, `--name`, optional `--set`, `--walltime`, association flags, `--previous`, and v2 `--environment` |
 | `target-sbatch-test <target>` | Dedicated scheduler TEST_ONLY validation with either `--draft-id`+`--revision` or `--queue`+v2 `--environment`+optional `--walltime`/`--set`; exit 0 only for `passed` |
-| `config-migrate-environments` | Local offline v1->v2 report/candidate generator `--config PATH [--output NEW_DIRECTORY] [--json]`; report-only by default, unique staging + no-replace publication, never overwrites, no gateway/network/reload; nonzero exit when blocked |
 | `job-list [--target T]` | List the caller's private jobs plus each shared job |
 | `job-status <job_id>` | Show one job, its scheduler state, effective settings, readiness booleans (`scheduler_running`/`endpoint_published`/`authenticated_ready`) when returned, and `multi_node_scope` for multi-node jobs |
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; the job stays intact |
@@ -933,11 +928,11 @@ plaintext token in the tokens file).
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs `--expected-revision` and `--confirm-digest` |
 | `reload` | Re-read the full config + token graph (admin) |
 | `enrollments` | List pending enrollment requests (admin) |
-| `approve <request-id>` | Approve an enrollment (admin), optionally with legacy `--job-limit`, `--allowed-queue`, `--queue-limit`, `--slurm-discovery`, `--slurm-test`, `--shared-create` grants, `--resource-limit`, or config v2 `--access-json`/`--access` and `--access-*` tree flags; legacy and access flags cannot be mixed |
+| `approve <request-id>` | Approve an enrollment (admin), optionally with `--job-limit` for base legacy non-policy clients or config v2 `--access-json`/`--access` and `--access-*` tree flags plus optional `--resource-limit`; legacy and access flags cannot be mixed |
 | `deny <request-id>` | Deny an enrollment (admin) |
 
 `client*` and the all-clients `sessions` view require an admin token. Both
-legacy v1 and config v2 use the explicit strict boolean
+base legacy v1 and config v2 use the explicit strict boolean
 `[clients.<id>] admin = true`, which authorizes admin routes only and never
 widens target/queue/environment access or limits; `targets = ["*"]` grants
 target access only and never implies admin. Bootstrap creates the operator
@@ -1275,8 +1270,8 @@ shield:
 - Managed Slurm policy is gateway authority. Clients cannot select account, QoS,
   partition, scripts, scheduler ids or raw options; queue aliases, typed
   overrides, walltime and closed inspection operations are the only selectors.
-  Raw `parameters` and scheduler options are rejected on profiled and
-  policy-enabled targets; legacy unprofiled payloads are preserved only for
+  Raw `parameters` and scheduler options are rejected on config v2 targets;
+  base legacy unprofiled payloads are preserved only for
   compatibility.
 - Discovery, scheduler testing, submission and configuration installation are
   separate grants and operations. A discovery or test grant confers no

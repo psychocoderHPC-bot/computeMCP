@@ -8,17 +8,20 @@
 # The gateway TOML is the single source of truth for targets.  Values here are
 # never accepted from MCP clients.
 #
-# Two configuration schemas are supported:
-#   * Legacy / v1 (default): omit config-version. Existing keys and behavior
-#     below, including the commented legacy managed Slurm policy tables, stay
-#     valid and are parsed by the previous loader.
-#   * Config v2 (opt-in): add `config-version = 2` as the first bare key in the
-#     entry file only (never in an include fragment). Config v2 replaces
-#     legacy queue profiles/presets/bindings with queue-local environments and
-#     consolidates client policy in an access tree. Mixing v1/v2 fields or
-#     include files is rejected atomically. See examples/config-v2.example.toml
-#     and docs/config-v2.md for the complete synthetic v2 fixture. Never put
-#     real tokens, keys, pins or site paths into examples.
+# Two configuration layers are supported:
+#   * Base legacy non-policy schema (default): omit config-version. Existing
+#     target/client/runtime keys below (route, container, bundle, node,
+#     allocation, stage options, native_access, admin, job_limits) keep their
+#     historical behavior.
+#   * Config v2: add `config-version = 2` as the first bare key in the entry
+#     file only (never in an include fragment). Config v2 is required for all
+#     managed Slurm policy: queues, queue-local environments, presets, queue
+#     limits, resource pools, inspection and accounting. A versionless config
+#     carrying a policy key fails load with a config-version = 2 hint. There is
+#     no migration tool; author config v2 fresh. Mixing schema fields or include
+#     files is rejected atomically. See examples/config-v2.example.toml and
+#     docs/config-v2.md for the complete synthetic v2 fixture. Never put real
+#     tokens, keys, pins or site paths into examples.
 #
 # Replace every "/home/USER" placeholder with your real home directory.  A
 # literal "USER" path parses fine but makes every exec/session fail with
@@ -626,264 +629,28 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # cpus-per-node = "cpus-per-task"
 
 # ---------------------------------------------------------------------------
-# Managed Slurm queues, inspection, discovery, drafts and tests (optional,
-# legacy / v1 schema).  Everything below is commented out.  For new
-# deployments use config-version = 2 and the queue-local environment schema
-# documented in docs/config-v2.md and shown in examples/config-v2.example.toml;
-# this v1 block is preserved for existing configurations and rollback.
+# Managed Slurm policy (config v2 only).
 #
-# Enabling any v1 policy table or key switches the whole configuration to
-# strict closed-schema validation: unknown fields, duplicate option aliases
-# and duplicate table leaves are rejected. Legacy configurations without any
-# of these keys keep their previous behavior and parsing. Existing targets and
-# clients are unchanged. In v2, T.slurm.queues, T.slurm.discovery,
-# T.slurm.tests and T.slurm.shared-create are rejected with migration hints.
+# Queues, queue-local environments, presets, queue limits, resource pools,
+# scoped inspection, discovery fields, per-queue test policy, drafts and
+# accounting are accepted only when the entry file carries `config-version = 2`.
+# A versionless configuration accepts only the base legacy non-policy target
+# and client keys shown above; any v1 policy table or key fails load with a
+# config-version = 2 hint. There is no migration tool: write a v2 config fresh.
+# The commented v2 examples below are optional snippets to copy into such a
+# file. See docs/config-v2.md and docs/slurm-managed-queues.md.
 #
-# Named queues require an explicit resource pool and an explicit default queue;
-# discovery, test policies and pooled targets require a stable cluster_id
-# (accepted at the target root or under [targets.X.slurm]).
 # Site-dependent scheduler formats and behavior are fake-tested only; read
 # docs/slurm-managed-queues.md and verify the site checklist before enabling.
-#
-# [targets.myTargetHost-managed]
-# ssh_targets = ["myTargetHost-slurm"]
-# user = "agent"
-# client_key = "/home/USER/.ssh/computemcp_container"
-# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
-# host_key_algorithms = ["ssh-ed25519"]
-# sharing = "exclusive"
-# auto_connect = false
-# provision_timeout = 960.0
-# root_mode = "clean"
-# home_base = "/scratch/USER/computemcp/home"
-# cluster_id = "example-cluster"          # or cluster-id; required for pooled/discovery/test
-#
-# [targets.myTargetHost-managed.bundle]
-# source = "computemcp-container"
-#
-# [targets.myTargetHost-managed.node]
-# cpus = 96
-# gpus = 4
-# memory = "256000M"
-#
-# [targets.myTargetHost-managed.allocation]
-# single-node = "gpu-proportional"
-# multi-node = "full"
-# max-nodes = 2
-#
-#  Base stages are inherited by queues after partition, account, QoS and time
-#  are stripped from the base stage copy.  A queue may instead provide complete
-#  replacement stages under [targets.X.slurm.queues.<alias>.stages].
-# [targets.myTargetHost-managed.slurm]
-# resource-pool = "example-site"
-# default-queue = "short"
-# shared-queue = "short"                  # omit to disable agent shared access
-# shared-create = false                   # default for policy-enabled unprofiled targets
-#
-# [targets.myTargetHost-managed.slurm.sbatch]
-# partition = "gpu"
-# account = "proj"
-# qos = "normal"
-# time = "01:00:00"
-# ntasks-per-node = 1
-#
-# [targets.myTargetHost-managed.slurm.sbatch-map]
-# nodes = "nodes"
-# gpus-per-node = "gres"
-# cpus-per-node = "cpus-per-task"
-# memory-per-node = "mem"
-#
-# [targets.myTargetHost-managed.slurm.srun]
-# ntasks-per-node = 1
-# cpu-bind = "none"
-#
-# [targets.myTargetHost-managed.slurm.srun-map]
-# nodes = "nodes"
-# cpus-per-node = "cpus-per-task"
-#
-#  Queue profiles.  Each one selects one physical partition and an approved
-#  account/QoS combination.  Use account/qos for named values, or
-#  use-site-account = true / use-site-qos = true for an explicit scheduler
-#  default (mutually exclusive with the named value on that side).  Caps and
-#  time bounds are required; default-time must not exceed max-time.
-# [targets.myTargetHost-managed.slurm.queues.short]
-# partition = "gpu-debug"
-# account = "proj"
-# qos = "debug"
-# max-nodes = 1
-# max-gpus-per-node = 1
-# max-cpus-per-node = 24
-# max-mem-per-node = "64000M"
-# max-time = "00:30:00"
-# default-time = "00:10:00"
-#
-# [targets.myTargetHost-managed.slurm.queues.long]
-# partition = "gpu"
-# use-site-account = true
-# qos = "normal"
-# max-nodes = 2
-# max-gpus-per-node = 4
-# max-cpus-per-node = 96
-# max-mem-per-node = "256000M"
-# max-time = "08:00:00"
-# default-time = "01:00:00"
-#
-#  Optional CPU-only queue using complete replacement tables.  A queue-local
-#  node or allocation table is a complete replacement; queue-local stages must
-#  contain both sbatch and srun and must not repeat partition/account/qos/time.
-#  [targets.myTargetHost-managed.slurm.queues.cpu]
-#  partition = "cpu"
-#  account = "proj"
-#  use-site-qos = true                    # explicit site default QoS
-#  max-nodes = 1
-#  max-gpus-per-node = 0
-#  max-cpus-per-node = 64
-#  max-mem-per-node = "128000M"
-#  max-time = "02:00:00"
-#  default-time = "00:20:00"
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.node]
-#  cpus = 64
-#  gpus = 0
-#  memory = "128000M"
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.allocation]
-#  single-node = "cpu-proportional"
-#  multi-node = "full"
-#  max-nodes = 1
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.stages.sbatch]
-#  ntasks-per-node = 1
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.stages.sbatch-map]
-#  nodes = "nodes"
-#  cpus-per-node = "cpus-per-task"
-#  memory-per-node = "mem"
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.stages.srun]
-#  ntasks-per-node = 1
-#
-#  [targets.myTargetHost-managed.slurm.queues.cpu.stages.srun-map]
-#  nodes = "nodes"
-#  cpus-per-node = "cpus-per-task"
-#
-#  Read-only inspection policy.  operations accepts any non-empty subset of
-#  partitions, jobs, accounting, diagnose.  Defaults: timeout-seconds = 10,
-#  max-output-bytes = 262144, cache-seconds = 30 (0 disables caching).
-# [targets.myTargetHost-managed.slurm.inspect]
-# operations = ["partitions", "jobs", "accounting", "diagnose"]
-# timeout-seconds = 10
-# max-output-bytes = 262144
-# cache-seconds = 30
-#
-#  Discovery policy.  partitions is required; ["@all-visible"] is the sole
-#  element for explicit all-visible discovery.  fields accepts partition-limits,
-#  node-shapes, gpu-types, own-associations (own-associations gates
-#  own_associations via sacctmgr or a site adapter).
-# [targets.myTargetHost-managed.slurm.discovery]
-# partitions = ["gpu-debug", "gpu-long"]
-# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-#
-#  Scheduler TEST_ONLY policies keyed by physical partition.  Use either
-#  pairs = [{ account = "...", qos = "..." }] or accounts + qos, never both.
-#  A test grant never confers submission rights.
-# [targets.myTargetHost-managed.slurm.tests.gpu-debug]
-# pairs = [{ account = "proj", qos = "debug" }]
-# max-nodes = 1
-# max-gpus-per-node = 1
-# max-cpus-per-node = 24
-# max-mem-per-node = "64000M"
-# max-time = "00:30:00"
-# max-attempts-per-draft = 5
-# min-interval-seconds = 15
-#
-# [targets.myTargetHost-managed.slurm.tests.gpu-long]
-# accounts = ["proj-a", "proj-b"]
-# qos = ["normal"]
-# max-nodes = 1
-# max-gpus-per-node = 4
-# max-cpus-per-node = 96
-# max-mem-per-node = "256000M"
-# max-time = "01:00:00"
-# max-attempts-per-draft = 5
-# min-interval-seconds = 15
-#
-# [targets.myTargetHost-managed.container]
-# runtime = "apptainer"
-# storage-root = "/scratch/USER/computemcp"
-# image = "docker://ubuntu:24.04"
-# gpus = ["nvidia"]
-# host-home = "/scratch/USER/computemcp/home"
-# sandbox = true
-# build-location = "compute"
-#
-#  Resource pool shared by every target using the same physical capacity.
-#  All eight maxima are required; max-total-gpus may be 0 for CPU-only pools.
-# [resource_pools.example-site]
-# max-active-jobs = 8
-# max-total-nodes = 8
-# max-total-gpus = 32
-# max-total-cpus = 768
-# max-total-memory = "2048000M"
-# max-submissions-per-minute = 10
-# max-inspections-per-minute = 30
-# max-tests-per-minute = 4
-#
-#  Optional partition narrowing.  Omitted dimensions inherit the pool value;
-#  0 denies consumption of that dimension (memory accepts "0").
-# [resource_pools.example-site.partitions.gpu]
-# max-active-jobs = 3
-# max-total-nodes = 4
-# max-total-gpus = 16
-# max-total-cpus = 384
-# max-total-memory = "1024000M"
-#
-#  Client grants.  Missing or empty allowed_queues denies named queues; never
-#  falls back to the base partition.  The default queue must be granted.
-#  queue_limits values are non-negative integers (0 denies that queue).
-# [clients.managed-example]
-# token = "REPLACE_WITH_MANAGED_EXAMPLE_TOKEN"
-# token_hash = "sha256:REPLACE_WITH_64_HEX"   # alternative to inline token
-# targets = ["myTargetHost-managed"]
-# label = "managed queue example"
-# job_limits = { myTargetHost-managed = 2 }
-# allowed_queues = { myTargetHost-managed = ["short", "long"] }
-# queue_limits = { myTargetHost-managed = { short = 1, long = 1 } }
-# slurm_discovery = { myTargetHost-managed = ["gpu-debug", "gpu-long"] }
-# slurm_tests = { myTargetHost-managed = ["gpu-debug", "gpu-long"] }
-# shared_create = { myTargetHost-managed = true }
-# resource_limits = { example-site = { max-active-jobs = 2, max-total-nodes = 2, max-total-gpus = 8 } }
-#
-#  Optional global defaults for drafts and inspection pagination.  Omit the
-#  tables to use these defaults.
-# [drafts]
-# lifetime-minutes = 30
-# max-live-per-principal-per-source = 8
-# max-live-total-per-principal = 16
-# max-revisions = 8
-# attempt-budget = 5
-# min-interval-seconds = 15
-# test-only-concurrency-per-route = 1
-# process-kill-grace-seconds = 2
-# max-stale-display-seconds = 300
-# response-max-bytes = 1048576
-# inspect-concurrency-per-route = 4
-# inspect-concurrency-per-principal = 2
-#
-# [pagination]
-# default = 100
-# max = 500
-# cursor-ttl-seconds = 600
-# cursor-max-offset = 10000
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # Config v2: queue-local environments, access trees and deployment identity.
 #
 # Uncomment a v2 block only in a copy that has `config-version = 2` in its
-# entry file, and remove the conflicting legacy v1 forms above. Complete
-# synthetic fixture: examples/config-v2.example.toml. Full schema, examples,
-# migration, rollback, security boundaries, limits and site checklist:
-# docs/config-v2.md.
+# entry file. Complete synthetic fixture: examples/config-v2.example.toml.
+# Full schema, examples, rollback, security boundaries, limits and site
+# checklist: docs/config-v2.md.
 #
 # Ownership: target T owns login/route/bundle/runtime/storage-root, common
 # settings and optional reusable recipes; queue Q owns physical partition,
@@ -894,10 +661,11 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # ---------------------------------------------------------------------------
 # config-version = 2
 #
-# Entry-file rule: config-version = 2 is valid only in the entry file. An
-# absent version keeps the legacy v1 parser. Unsupported or mixed v1/v2
-# includes are rejected atomically; an old loader must never ignore v2 access
-# controls, so use a minimum-version preflight and never fall back.
+# Entry-file rule: config-version = 2 is valid only in the entry file. Without
+# config-version only base legacy non-policy settings are accepted; policy keys
+# fail load with a config-version = 2 hint. Unsupported versions or mixed
+# include graphs are rejected atomically; an old loader must never ignore v2
+# access controls, so use a minimum-version preflight and never fall back.
 #
 # [targets.myTargetHost-v2]
 # ssh_targets = ["myTargetHost-v2"]
@@ -943,8 +711,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # cache-seconds = 30
 # accounting-lookback-seconds = 86400    # sacct binding-recovery lookback
 #
-# Discovery fields live in T.slurm.inspect.fields (no v2 slurm.discovery list).
-# Test policy lives under each queue as Q.test (no v2 slurm.tests table):
+# Discovery fields live in T.slurm.inspect.fields. Test policy lives under
+# each queue as Q.test:
 #
 # Reusable recipe T.environments.<name>: optional target-wide recipe defaults.
 # Precedence is T.container -> same-named recipe -> local Q.environments.<name>;
@@ -1069,9 +837,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # max-attempts-per-draft = 5
 # min-interval-seconds = 15
 #
-# Client access tree. All grants and limits for a target live together; old
-# target lists, allowed_queues, queue_limits, slurm_discovery, slurm_tests and
-# shared_create are rejected in v2 with migration hints. Every v2 client
+# Client access tree. All grants and limits for a target live together; the
+# legacy per-target client grant keys are rejected in v2. Every v2 client
 # requires an access table (empty is allowed). Omitted target max-jobs defaults
 # to 1; omitted queue max-jobs inherits the target cap; effective queue cap is
 # min(queue, target); 0 disables new private starts; missing/empty environments
@@ -1199,28 +966,19 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   nodes; container/relay launch on the first allocated node only (per-node
 #   steps/system MPI deferred).
 #
-# Migration (`config-migrate-environments`) is operator-only, offline and
-# report-only by default; --output writes a validated candidate only into a new
-# or empty directory and never overwrites (unique 0600 staging temp file,
-# no-replace hardlink publication, cleanup only of artifacts this invocation
-# created and still owns by dev/ino match; existing caller directory modes are
-# preserved, new dir 0700 and candidate file 0600). It preserves legacy effective plans,
-# ACLs, costs, paths (reported as path_changes) and pins, blocks wildcards,
-# implicit base/multi-preset identities, unresolved aliases, visibility
-# mismatches and unpriced/unmapped historical charges, and never copies tokens
-# or secrets. Keep the old config active until review and cutover:
-#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml
-#   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml \
-#     --output /tmp/computemcp-v2-candidate --json
-#
-# Legacy compatibility and rollback:
-# - Absent config-version keeps old parsing (unprofiled/Docker/legacy dotted
-#   environments/shared behavior). Legacy targets accept --preset with a
-#   deprecation warning; canonical v2 targets reject presets before dispatch
-#   (never ignore and submit). Legacy targets reject --environment. Old request
-#   IDs replay only on identical intent; schema 1/2 records stay readable and
-#   canonical replay against pre-schema-3 records fails closed.
-# - v2 requires a compatible gateway/helper (`environment_support`,
+# Clean start and legacy compatibility:
+# - Config v2 is required for managed Slurm policy, queues, queue-local
+#   environments, presets, queue limits, resource pools, inspection and
+#   accounting. There is no migration tool or conversion command: write a v2
+#   config fresh. A versionless config keeps only base legacy non-policy
+#   target/client behavior (unprofiled/Docker/dotted environments/shared
+#   behavior); policy keys on v1 fail with a config-version = 2 hint.
+# - There is no preset CLI flag or MCP parameter; config v2 preset aliases use
+#   the existing target selector for private preview/submit, and rejected
+#   preset fields fail before dispatch. Legacy targets reject --environment.
+#   Old request IDs replay only on identical intent; schema 1/2 records stay
+#   readable and canonical replay against pre-schema-3 records fails closed.
+# - Config v2 requires a compatible gateway/helper (`environment_support`,
 #   `managed_binding_v1`, `build_manifest_v2`); an old helper returns explicit
 #   unsupported/binding failure with no numeric cancel fallback. Helper
 #   capabilities also include stdout_stderr_separated and test_only_estimate;
@@ -1231,7 +989,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   new admissions/probes, reconciling/draining active jobs, then restoring
 #   compatible config/clients; never restore a stale quota snapshot over live
 #   allocations, never delete job state/deployment directories, and keep the
-#   original config until candidate review. Security boundary: no agent
+#   original config until cutover review. Security boundary: no agent
 #   config-write, no secrets/hooks/pins in drafts, no privileged local keys or
 #   scheduler injection, hidden/absent names indistinguishable. Site-dependent
 #   checks are fake-tested only; complete the site checklist before enabling.

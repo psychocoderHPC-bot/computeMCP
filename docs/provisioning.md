@@ -224,7 +224,7 @@ cluster. Their full semantics are documented in
   for the same target tree with no Slurm blocks).
 
 The `[targets.X.container]` block is described in
-[section 2.7](#27-targetsxcontainer-block) below. Managed queue profiles,
+[section 2.7](#27-targetsxcontainer-block) below. Managed queues,
 resource pools, inspection and typed helper transport are described in
 [slurm-managed-queues.md](slurm-managed-queues.md). Config v2 queue-local
 environments, deployment paths, clean/fakeroot root modes and isolation are
@@ -798,21 +798,26 @@ D/home/shared/                                         default shared home
   required by the operation, canonical actions fail closed with `unsupported` /
   `unsupported_capability` and no numeric/legacy fallback.
 - Queue limits and locked presets are operator config only and require no
-  helper/mux/bundle protocol change. Setup, drafts and migration write nested
-  `[targets.T.queues.Q.limits]` tables preserving explicit pins; the complete
-  old flat cap form stays readable, while mixed/partial forms are rejected.
-  Preset definitions and client grants live only in the v2 entry/root include
-  layer and `[clients.<id>]`; setup can render them optionally, migration
-  blocks them (`unsupported_preset_conversion`) without copying or inventing
-  aliases, config writers/pin/append paths preserve them or fail explicitly,
-  drafts deny alias selectors, and installer fragments reject preset tables
-  while preserving root/client tables and comments. Deploy the new gateway
-  before installing nested limits or preset tables because older strict
-  parsers reject the new keys; old readers reject schema-4 preset job records
-  fail closed. The setup wizard keeps a short basic path and an optional
-  advanced section and writes every unset optional key as a commented
-  `# key = default` line with a short docs hint (including nested limits,
-  presets, native access, drafts/pagination and client grants).
+  helper/mux/bundle protocol change. Config v2 is required for all managed
+  Slurm policy; there is no migration tool, so write config v2 fresh. Setup
+  and drafts write nested `[targets.T.queues.Q.limits]` tables preserving
+  explicit pins; the complete five-key flat form stays readable, while
+  mixed/partial forms are rejected. Preset definitions and client grants live
+  only in the v2 entry/root include layer and `[clients.<id>]`; setup can
+  render them optionally, config writers/pin/append paths preserve them or fail
+  explicitly, drafts deny alias selectors, and installer fragments reject
+  preset tables while preserving root/client tables and comments. Deploy the
+  new gateway before installing nested limits or preset tables because older
+  strict parsers reject the new keys; old readers reject schema-4 preset job
+  records fail closed. The setup wizard keeps a short basic path and grouped
+  advanced queue/environment/preset/client/pool prompts, supports deterministic
+  JSON/TOML answers files through `COMPUTEMCP_SETUP_ANSWERS` for
+  non-interactive runs, validates prompts (ports, memory, durations, literal
+  names, image references and `default-time <= limits.time`), and writes every
+  unset optional key as a commented `# key = default` line with a short docs
+  hint (including nested limits, presets, native access, drafts/pagination and
+  client access trees); no active admin, native or preset grant is emitted
+  unless explicitly supplied.
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
   (default 86400, range 1..2592000) forwarded only to OBSERVE. Sites enabling
   recovery must set `AccountingStoreFlags=job_comment` so `sacct` retains the

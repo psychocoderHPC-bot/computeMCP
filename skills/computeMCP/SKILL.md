@@ -1,6 +1,6 @@
 ---
 name: computeMCP
-description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queue profiles, config v2 queue-local environments, nested queue limits, locked presets and access trees, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
+description: Use the Terok `compute` MCP to work on remote development/compute containers and native host targets. Covers discovering available systems, running commands, persistent parallel PTY sessions, durable shared and private Slurm jobs, managed queues, config v2 queue-local environments, nested queue limits, locked presets and access trees, scoped Slurm inspection and diagnostics, offline target drafts, scheduler TEST_ONLY validation, and transferring files. Trigger on remote compute, remote build/test/debug, run on another machine, GPU job, Slurm job list/wait/stop, managed queue or partition, slurm inspection, draft target, sbatch test-only, schedule validation, multiple jobs, parallel remote sessions, copy files to/from a remote system, offline install without internet, computeMCP_targets, computeMCP_exec, computeMCP_job_*, computeMCP_slurm, computeMCP_target_draft, computeMCP_session_*, computeMCP_file_*.
 ---
 
 # computeMCP
@@ -191,12 +191,15 @@ computeMCP_job_diagnose(job_id, environment?) # owned job state/reason/estimate,
 
 ### 1.2 Managed Slurm queues, inspection and validation
 
-Some targets are policy-enabled with named queue profiles, resource pools,
-scoped inspection, discovery and scheduler TEST_ONLY grants. Read
+Config v2 targets (`config-version = 2`) provide managed queues, queue-local
+environments, resource pools, scoped inspection, discovery fields and scheduler
+TEST_ONLY policies; versionless configs accept only base legacy non-policy
+settings and policy keys fail load with a `config-version = 2` hint. There is
+no migration tool: operators author config v2 fresh. Read
 `slurm_capabilities` from `computeMCP_status(target)` (it is additive to the
-old status fields) and use only the queues, operations and grants it returns.
-A missing capability is not permission to retry a real submission without the
-optional flags.
+old status fields) and use only the queues, operations and access entries it
+returns. A missing capability is not permission to retry a real submission
+without the optional flags.
 
 ```
 # Read-only inspection. Operation is a closed enum; no raw scheduler options.
@@ -237,15 +240,16 @@ computeMCP_job_start(target, kind="private", queue="long", walltime="01:00:00",
   system MPI are deferred). CLI/MCP preview, start/status and test/draft
   results carry an additive `multi_node_scope` notice before several nodes are
   charged; read it and do not assume N containers.
-- On a named-profile target an omitted queue uses only the granted default
-  queue; if it is not granted, the request fails. There is no fallback to the
-  base partition. Reusing a `request_id` with a different queue or setting
+- On a config v2 target an omitted queue uses only the granted default queue;
+  if it is not granted, the request fails. There is no fallback to the base
+  partition. Reusing a `request_id` with a different queue or setting
   conflicts; a matching replay returns the original job.
-- A shared job on a profiled target uses the fixed `shared-queue` and pinned
-  plan. It needs the queue grant, explicit `shared_create` grant and positive
-  private allowance, and rejects overrides, root/home changes and queue
-  switching. Do not try to create shared work implicitly through exec, connect
-  or refresh.
+- A shared job on a config v2 target uses the pinned `shared-queue` and its
+  default environment. Attach/use needs `shared-use` plus the named environment
+  grant; creation additionally needs `shared-create = true` and positive
+  target/queue allowances. Overrides, different environment, root/home changes
+  and queue switching are rejected. Do not try to create shared work implicitly
+  through exec, connect or refresh.
 
 Offline target discovery and draft:
 
@@ -373,8 +377,8 @@ Safety rules for managed Slurm:
 - No raw scheduler options, scripts, account/QoS/partition overrides or
   free-form parameters through any MCP/CLI/HTTP tool. The gateway policy and
   queue aliases are the only authority.
-- For full permissions, configuration schema, worked examples, migration,
-  rollback and site limitations, read
+- For full permissions, configuration schema, worked examples, rollback and
+  site limitations, read
   [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md). All
   site-dependent checks are fake-tested only; the operator must complete the
   site checklist before enabling queues or grants.
@@ -476,24 +480,24 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   `/computemcp-identity`; you must not access or
   modify it, and an unsafe/missing boundary fails closed (sites disable
   fakeroot rather than weakening it).
-- `admin = true` is an explicit operator identity in both v1 and v2 for admin
-  routes (reload/enrollment approval/operator views/job-release); wildcard
-  targets never imply admin, enrollment cannot elevate admin, and admin never
-  grants target/queue/environment access or widens limits. You never have
-  config-write, migration, install, unredacted export, host pin enrollment or
-  reload tools. Operator-only commands:
-  `computeMCP-gatewayctl config-migrate-environments --config PATH
-  [--output NEW_DIRECTORY] [--json]` (offline report/candidate, report-only
-  default, never overwrites, blocks preset tables without copying aliases),
+- `admin = true` is an explicit operator identity in both base legacy v1 and
+  config v2 for admin routes (reload/enrollment approval/operator views/
+  job-release); wildcard targets never imply admin, enrollment cannot elevate
+  admin, and admin never grants target/queue/environment access or widens
+  limits. You never have config-write, install, unredacted export, host pin
+  enrollment or reload tools. Operator-only commands:
   `approve REQUEST_ID --access-target ... --access-environment ...
   --access-queue-max-jobs ... --access-queue-test ... --access-queue-associations
-  ... --access-queue-shared-use ... --access-environment-limit ...` (or `--access-json`), plus `--environment`
-  on `target-sbatch`, `target-shared`, `target-sbatch-test`, `target-draft`,
+  ... --access-queue-shared-use ... --access-environment-limit ...` (or
+  `--access-json`, optional `--resource-limit`), plus `--environment` on
+  `target-sbatch`, `target-shared`, `target-sbatch-test`, `target-draft`,
   `slurm-inspect`, `job-diagnose` and the shim `sinfo`/`squeue`/`sacct`
-  (`--environment`). Legacy `--preset` on legacy targets warns; canonical v2
-  rejects it before dispatch. MCP closed schemas have no `preset` and reject it
-  locally. Old v1 targets reject `environment` explicitly; never fall back or
-  trick a legacy target into accepting it.
+  (`--environment`). There is no `--preset` flag: a granted preset alias uses
+  the existing `target` selector for private preview/submit, and raw preset
+  markers are rejected before dispatch. MCP closed schemas have no `preset` and
+  reject it locally. Base legacy targets reject `environment` explicitly; never
+  fall back or trick a legacy target into accepting it. There is no migration
+  command or tool; operators write config v2 fresh.
 - Host-key trust: a canonical environment's pin lives only on its local queue
   environment. `accept-new` writes only there under operator control; missing
   pins fail closed, and explicit operator pin enrollment (including one-time
@@ -504,10 +508,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) separately from login
   hooks; agents never supply or inject hook lines, and hooks must use explicit
   trusted module-system initialization (no full login environment).
-- Legacy v1 behavior and `--preset` compatibility above remain for legacy
-  targets; read [docs/config-v2.md](../../docs/config-v2.md) for the full v2
-  schema, migration, rollback, security boundaries, limits and site checklist.
-  All site checks are fake-tested only.
+- Base legacy non-policy behavior above remains for legacy targets; config v2
+  is required for all managed Slurm policy and there is no migration tool.
+  Read [docs/config-v2.md](../../docs/config-v2.md) for the full v2 schema,
+  clean start, rollback, security boundaries, limits and site checklist. All
+  site checks are fake-tested only.
 
 ### 1.4 Locked presets, queue limits and native host targets
 
@@ -541,8 +546,9 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
 - Queue limits are operator ceilings under
   `[targets.<T>.queues.<Q>.limits]` (`nodes`/`time` mandatory, per-node counts
   optional and derived from node shape when omitted). Omission tracks hardware
-  on reload; an explicit equal value is a pin. The complete old flat form stays
-  readable while mixed/partial forms fail load; v1 is unchanged. Preview
+  on reload; an explicit equal value is a pin. The complete five-key flat form
+  stays readable while mixed/partial forms fail load; base legacy non-policy
+  parsing is unchanged. Preview
   `queue_limits` shows frozen `max_nodes`, `effective_max_nodes`, per-node
   caps and time minutes; requests over a cap fail `plan_invalid` (422), never
   `preset_locked`. The agent never edits limits or relies on a preset lock to
@@ -561,12 +567,14 @@ Rules:
   Starting a job never opens a connection and never accepts a second factor.
   If a call fails with `requires a live route connection`, ask the operator to
   run `target-open <target>` (with `--2fa` when required), then retry.
-- `kind="shared"` gets or creates the target's one shared job. On a legacy
-  unprofiled target any authorized client may start it; on a profiled target
-  it requires the fixed `shared-queue` grant, explicit `shared_create` grant
-  and positive private allowance, and rejects overrides. If the active shared
-  job has different settings, the result carries `settings_conflict` and the
-  existing `job_id`; the gateway does not replace it.
+- `kind="shared"` gets or creates the target's one shared job. On a base
+  legacy non-policy target any authorized client may start it; on a config v2
+  target it requires the pinned `shared-queue` default environment,
+  `shared-use` plus the named environment grant, and for creation
+  `shared-create = true` plus positive target/queue allowances; overrides are
+  rejected. If the active shared job has different settings, the result carries
+  `settings_conflict` and the existing `job_id`; the gateway does not replace
+  it.
 - `kind="private"` submits a private Slurm job owned by your client and
   consumes one quota slot. It is rejected on a non-Slurm Docker target.
 - `clean_home` selects the private job's home. Your value wins over the
@@ -944,15 +952,14 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   `cluster_mismatch`), and `build-revision`/image/protected host identity/
   module-hook policy is operator-owned, never agent input. Treat unavailable
   store `state_corrupt` as unavailable, not zero usage. Never rely on legacy
-  preset/environment fallbacks; legacy v1 sections above remain for legacy
-  targets.
+  preset/environment fallbacks; base legacy non-policy sections above remain
+  for legacy targets.
 - On locked-preset targets use only granted aliases in the existing `target`
   selector for private preview/submit, respect lock errors (`preset_locked`
   422 with path) and `preset_quota_exceeded` (409), never request denied alias
   surfaces (shared/test/inspection/draft/connect/admin), and pass the explicit
-  job id for alias job operations. Never invent a `preset` parameter, use
-  `--preset` on a canonical target, or fall back from a failed alias to its
-  physical target. Queue caps remain ceilings (`plan_invalid` 422); never ask
+  job id for alias job operations. Never invent a `preset` parameter or raw
+  preset marker, or fall back from a failed alias to its physical target. Queue caps remain ceilings (`plan_invalid` 422); never ask
   for a preset lock to bypass them.
 - Native host targets (`native_access = true`) execute with unsandboxed host
   privileges of the non-root `container_user`; there is no container sandbox.
@@ -976,10 +983,10 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   the safe error and operator action; do not fall back to a less restricted
   command or the shim's native binary.
 - Read [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md) for the
-  legacy v1 permissions matrix, CLI/MCP/HTTP reference, worked examples,
-  migration, rollback and site checklist, and
+  managed queues permissions matrix, CLI/MCP/HTTP reference, worked examples,
+  clean start, rollback and site checklist, and
   [docs/config-v2.md](../../docs/config-v2.md) for config v2 queue-local
   environments, access trees, nested queue limits, locked presets, deployment
   paths, build manifest v2 and `build-revision`, protected host identity,
-  pending-trust adoption, migration staging, rollback, security boundaries,
-  limits and site checklist. Site-dependent checks are fake-tested only.
+  pending-trust adoption, rollback, security boundaries, limits and site
+  checklist. Site-dependent checks are fake-tested only.
