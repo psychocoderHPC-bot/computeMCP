@@ -3949,6 +3949,11 @@ def test_parser_accepts_bootstrap_flags():
     assert args.force is True
     args = parser.parse_args(["--bootstrap", "--non-interactive"])
     assert args.non_interactive is True
+    assert args.config_version is None
+    args = parser.parse_args(["--bootstrap", "--config-version", "2"])
+    assert args.config_version == 2
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--bootstrap", "--config-version", "3"])
 
 
 def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
@@ -3957,10 +3962,13 @@ def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         seen["path"] = str(config_path)
         seen["force"] = force
         seen["terminal"] = wizard.terminal if wizard is not None else None
+        seen["config_version"] = config_version
         return 0
 
     def explode(*a, **k):  # the server must never start
@@ -3973,8 +3981,15 @@ def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
     assert rc == 0
     assert seen["path"] == str(tmp_path / "config.toml")
     assert seen["force"] is False
+    assert seen["config_version"] is None
     # Without --non-interactive the wizard's terminal state follows isatty().
     assert seen["terminal"] in (True, False)
+
+    rc = gateway_mod.main(
+        ["--bootstrap", "--config-dir", str(tmp_path), "--config-version", "2"]
+    )
+    assert rc == 0
+    assert seen["config_version"] == 2
 
 
 def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
@@ -3983,8 +3998,11 @@ def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         seen["terminal"] = wizard.terminal
+        seen["config_version"] = config_version
         return 0
 
     monkeypatch.setattr(setup_mod, "run_bootstrap", fake_run_bootstrap)
@@ -3993,18 +4011,48 @@ def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
     )
     assert rc == 0
     assert seen["terminal"] is False
+    assert seen["config_version"] is None
 
 
 def test_bootstrap_abort_returns_2(monkeypatch, tmp_path):
     import compute_mcp.gateway as gateway_mod
     import compute_mcp.setup as setup_mod
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         raise setup_mod.WizardAbort("stop")
 
     monkeypatch.setattr(setup_mod, "run_bootstrap", fake_run_bootstrap)
     rc = gateway_mod.main(["--bootstrap", "--config-dir", str(tmp_path)])
     assert rc == 2
+
+
+def test_bootstrap_config_version_2_generates_loadable_v2_config(
+    monkeypatch, tmp_path
+):
+    import compute_mcp.gateway as gateway_mod
+    import compute_mcp.setup as setup_mod
+    from compute_mcp.config import load_config
+
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps(["127.0.0.1", "2222", "n", "n"]))
+    monkeypatch.setenv(setup_mod.SETUP_ANSWERS_ENV, str(answers))
+    rc = gateway_mod.main(
+        [
+            "--bootstrap",
+            "--config-dir",
+            str(tmp_path),
+            "--non-interactive",
+            "--config-version",
+            "2",
+        ]
+    )
+    assert rc == 0
+    config_path = tmp_path / "config.toml"
+    assert "config-version = 2" in config_path.read_text()
+    cfg = load_config(config_path)
+    assert cfg.config_version == 2
 
 
 # ============================================================================

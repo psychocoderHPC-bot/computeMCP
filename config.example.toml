@@ -1024,8 +1024,9 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   unsupported/binding failure with no numeric cancel fallback. Helper
 #   capabilities also include stdout_stderr_separated and test_only_estimate;
 #   parser version is computemcp-slurm-ops-parser-v4 with parser_versions for
-#   squeue-delimited-v4, sacct-delimited-v3, sacctmgr-delimited-v1,
-#   squeue-binding-v3, sacct-binding-v3 and sbatch-delimited-v1; scheduler
+#   sinfo-delimited-v2, squeue-delimited-v4, sacct-delimited-v3,
+#   sacctmgr-delimited-v1, squeue-binding-v3, sacct-binding-v3 and
+#   sbatch-delimited-v1; scheduler
 #   children run with fixed TZ=UTC and stdout/stderr are drained separately. Roll back by freezing
 #   new admissions/probes, reconciling/draining active jobs, then restoring
 #   compatible config/clients; never restore a stale quota snapshot over live

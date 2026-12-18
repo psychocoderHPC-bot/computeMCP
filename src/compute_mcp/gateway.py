@@ -11714,6 +11714,15 @@ def build_parser() -> argparse.ArgumentParser:
         "auth, a hashed client token and optionally a target) and exit",
     )
     parser.add_argument(
+        "--config-version",
+        type=int,
+        choices=(1, 2),
+        default=None,
+        help="with --bootstrap, write this config schema version (default: 1, "
+        "base legacy non-policy; 2 enables managed Slurm queues, environments, "
+        "presets and resource pools)",
+    )
+    parser.add_argument(
         "--config-dir",
         metavar="DIR",
         help="directory for --bootstrap (default: the directory of --config)",
@@ -11944,7 +11953,12 @@ def main(argv: list[str] | None = None) -> int:
                 target_path = Path(config_arg)
             wizard = Wizard(terminal=False if args.non_interactive else None)
             try:
-                return run_bootstrap(target_path, force=args.force, wizard=wizard)
+                return run_bootstrap(
+                    target_path,
+                    force=args.force,
+                    wizard=wizard,
+                    config_version=args.config_version,
+                )
             except WizardAbort as exc:
                 print(f"bootstrap: {exc}", file=sys.stderr)
                 return 2

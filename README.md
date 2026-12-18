@@ -60,7 +60,8 @@ An existing SSH agent is an [opt-in alternative](docs/configuration.md#ssh-agent
 ### 2. Gateway host - configure (bootstrap)
 
 ```bash
-computeMCP-gateway --bootstrap
+computeMCP-gateway --bootstrap                    # base legacy non-policy schema
+computeMCP-gateway --bootstrap --config-version 2 # config v2 managed Slurm schema
 ```
 
 Answer the wizard to keep the gateway-managed container (this is the recommended
@@ -82,16 +83,22 @@ For a Slurm target the wizard also asks **Job transport** (default `direct`;
 choose `mux` when the login node allows one channel per connection, such as
 Frontier) and the Slurm allocation questions.
 
-The wizard defaults to a short basic path and offers grouped advanced prompts
-for config v2 queues/limits, environments, presets, admin/client access and
-resource pools; Enter-through defaults keep the basic path short. For scripts,
-supply deterministic ordered answers through `COMPUTEMCP_SETUP_ANSWERS=/path`
-(a JSON/TOML answers file) with `--bootstrap --non-interactive`; the same
-validators run, including prompt-time checks for ports, memory, durations,
-literal names, image references and `default-time <= limits.time`. Every
-optional key left unset is written as a commented `# key = default` line with a
-short documentation hint and no duplicate active key. Declining the container
-for a non-Slurm target renders `native_access = true` with an unsandboxed
+The wizard defaults to a short basic path: server/operator, target connection,
+container or native choice, and for a config v2 Slurm target one canonical queue
+with its queue-local environment and a resource pool (plus node/allocation and
+sbatch answers). It does not ask separate grouped prompts for presets, client
+access trees or additional resource pools. Every unset optional key is written
+as a commented `# key = default` line with a short documentation hint and no
+duplicate active key; advanced options also have concrete commented TOML
+examples in the generated config (preset definitions plus a client grant,
+client access/resource limits, drafts/pagination, and queue/pool snippets).
+Pass `--config-version 2` to generate config v2; the default stays the base
+legacy non-policy schema. For scripts, supply deterministic ordered answers
+through `COMPUTEMCP_SETUP_ANSWERS=/path` (a JSON/TOML answers file) with
+`--bootstrap --non-interactive`; the same validators run, including
+prompt-time checks for ports, memory, durations, literal names, image
+references and `default-time <= limits.time`. Declining the container for a
+non-Slurm target renders `native_access = true` with an unsandboxed
 host-access warning. The generated operator client has explicit `admin = true`.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
@@ -670,14 +677,19 @@ max-jobs = 2
   a proven-unsent or confirmed-absent record without a scheduler id through the
   audited `computeMCP-gatewayctl job-release` command / release HTTP route with
   reason, confirmation and scheduler evidence.
-- The setup wizard keeps a short basic path and grouped advanced prompts for
-  queues/limits, environments, presets, admin/client access and pools;
-  deterministic JSON/TOML answers files work through
-  `COMPUTEMCP_SETUP_ANSWERS` for non-interactive runs, and prompt-time
-  validators cover ports, memory, durations, literal names, image references
-  and `default-time <= limits.time`. All unset optional keys are written as
-  commented `# key = default` lines with short docs hints (no implicit
-  admin/native/preset grant).
+- The setup wizard keeps a short basic path (server/operator, target
+  connection, container/native or Slurm, and one canonical queue with its
+  queue-local environment and resource pool for config v2 Slurm targets);
+  advanced options are discoverable as concrete commented TOML blocks in the
+  generated config, including preset definitions/client grants, client
+  access/resource-limit examples, drafts/pagination and queue/pool snippets.
+  Deterministic JSON/TOML answers files work through `COMPUTEMCP_SETUP_ANSWERS`
+  for non-interactive runs, and prompt-time validators cover ports, memory,
+  durations, literal names, image references and `default-time <= limits.time`.
+  All unset optional keys are written as commented `# key = default` lines with
+  short docs hints (no implicit admin/native/preset grant).
+  `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
+  default remains the base legacy non-policy schema.
 - CLI/MCP/API additions: `--environment` on `target-sbatch`, `target-shared`,
   `target-sbatch-test`, `target-draft`, `slurm-inspect` and `job-diagnose`;
   MCP optional `environment` on six tools; shim `--environment` on

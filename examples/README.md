@@ -126,7 +126,7 @@ deploy: the gateway deploys the bundle over the route connection and runs it.
 
 | File type | Where | Ownership |
 | --- | --- | --- |
-| Gateway-generated (deployed over the route) | `<bundle.deploy-dir>/{computemcp-provision.sh, computemcp-container.sh, computemcp-job.sh, computemcp-relay.py}` on the remote | Gateway process (both flows re-use the same payload; re-deployed when content marker changes) |
+| Gateway-generated (deployed over the route) | `<bundle.deploy-dir>/{computemcp-provision.sh, computemcp-container.sh, computemcp-job.sh, computemcp-relay.py, computemcp-mux.py, computemcp-slurm-ops.py, bundle-manifest.json, README.md}` on the remote | Gateway process (both flows re-use the same payload; re-deployed when content marker changes) |
 | User-maintained gateway config | `~/.config/computeMCP-gateway/config.toml` (and `include`d per-system files) | Human operator |
 | Shipped provisioning scripts (in this repo) | `examples/` (this directory), `scripts/ensure-container.sh` | Human operator (may be modified to match the site) |
 | Optional custom recipes | anywhere on the remote; conventional `~/.config/computeMCP-gateway/*.sh` | Human operator |

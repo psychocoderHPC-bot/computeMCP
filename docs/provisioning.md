@@ -809,15 +809,20 @@ D/home/shared/                                         default shared home
   preset tables while preserving root/client tables and comments. Deploy the
   new gateway before installing nested limits or preset tables because older
   strict parsers reject the new keys; old readers reject schema-4 preset job
-  records fail closed. The setup wizard keeps a short basic path and grouped
-  advanced queue/environment/preset/client/pool prompts, supports deterministic
-  JSON/TOML answers files through `COMPUTEMCP_SETUP_ANSWERS` for
-  non-interactive runs, validates prompts (ports, memory, durations, literal
-  names, image references and `default-time <= limits.time`), and writes every
-  unset optional key as a commented `# key = default` line with a short docs
-  hint (including nested limits, presets, native access, drafts/pagination and
-  client access trees); no active admin, native or preset grant is emitted
-  unless explicitly supplied.
+  records fail closed. The setup wizard keeps a short basic path and asks one
+  canonical queue/queue-local-environment question set plus a resource pool for
+  a config v2 Slurm target; presets, client access trees and additional pools
+  are not separate prompts. Those advanced options and every unset optional key
+  are discoverable as commented `# key = default` lines and concrete commented
+  TOML blocks in the generated config (preset definitions/client grant, client
+  access/resource limits, nested limits, native access, drafts/pagination and
+  queue/pool snippets). The wizard supports deterministic JSON/TOML answers
+  files through `COMPUTEMCP_SETUP_ANSWERS` for non-interactive runs and
+  validates prompts (ports, memory, durations, literal names, image references
+  and `default-time <= limits.time`); no active admin, native or preset grant
+  is emitted unless explicitly supplied.
+  `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
+  default remains the base legacy non-policy schema.
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
   (default 86400, range 1..2592000) forwarded only to OBSERVE. Sites enabling
   recovery must set `AccountingStoreFlags=job_comment` so `sacct` retains the

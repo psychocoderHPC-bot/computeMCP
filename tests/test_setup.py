@@ -2394,7 +2394,10 @@ def test_presets_setup_renderer_optional_v2_roundtrip_and_default_stable(tmp_pat
     plain_parsed = tomllib.loads(plain)
     assert "presets" not in plain_parsed
     assert "presets" not in plain_parsed["clients"]["alpaka"]
-    assert "[presets" not in plain
+    assert "# [presets.example-short]" in plain
+    assert "# [clients.alpaka.presets.example-short]" in plain
+    assert "\n[presets" not in plain
+    assert "\n[clients.alpaka.presets" not in plain
     assert render_gateway_config(
         **common, preset_definitions={}, client_presets={}
     ) == plain
@@ -2548,7 +2551,10 @@ def test_presets_bootstrap_never_creates_aliases(tmp_path):
     assert all(
         "presets" not in client for client in parsed["clients"].values()
     )
-    assert "[presets" not in text
+    assert "# [presets.example-short]" in text
+    assert "# [clients.admin.presets.example-short]" in text
+    assert "\n[presets" not in text
+    assert "\n[clients.admin.presets" not in text
     assert "--preset" not in text
     cfg = load_config(config_path)
     assert cfg.config_version == 2
@@ -2560,8 +2566,8 @@ def test_presets_bootstrap_never_creates_aliases(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R8: deterministic answers, prompt-time validation and commented-option
-# coverage for the expanded config v2 surface.
+# Deterministic answers, prompt-time validation and commented-option coverage
+# for the expanded config v2 surface.
 # ---------------------------------------------------------------------------
 def _v2_bootstrap_answers():
     return [
@@ -2912,6 +2918,73 @@ def test_v2_bootstrap_answers_creates_default_pool_nested_limits_and_explicit_ad
         )
 
 
+def test_v2_add_target_creates_default_pool_when_config_has_none(
+    tmp_path, monkeypatch
+):
+    quiet = lambda *args, **kwargs: None
+    config_path = tmp_path / "config.toml"
+    run_bootstrap(
+        config_path,
+        config_version=2,
+        wizard=Wizard(
+            answers=["127.0.0.1", "2222", "n", "n"],
+            terminal=False,
+            print_fn=quiet,
+        ),
+    )
+    before = load_config(config_path)
+    assert getattr(before, "resource_pools", {}) == {}
+    answers = [
+        "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+        "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
+        "nvidia",
+        "y", "",
+        "y", "direct", "y",
+        "48", "4", "300000M", "", "", "2", "gpu-v100-int",
+        "01:00:00", "project123", "",
+        "short", "", "", "", "development", "",
+        "01:00:00", "", "hal-site",
+    ]
+    rc = run_add_target(config_path, wizard=_wizard(answers))
+    assert rc == 0
+    cfg = load_config(config_path)
+    assert "hal" in cfg.targets
+    assert set(cfg.resource_pools) == {"hal-site"}
+    assert cfg.targets["hal"].slurm_policy.resource_pool == "hal-site"
+    assert "[resource_pools.hal-site]" in config_path.read_text()
+    assert (tmp_path / "systems" / "hal.toml").exists()
+
+    rollback_dir = tmp_path / "rollback"
+    rollback_dir.mkdir()
+    rollback_path = rollback_dir / "config.toml"
+    run_bootstrap(
+        rollback_path,
+        config_version=2,
+        wizard=Wizard(
+            answers=["127.0.0.1", "2222", "n", "n"],
+            terminal=False,
+            print_fn=quiet,
+        ),
+    )
+    original = rollback_path.read_text()
+    import compute_mcp.setup as setup_module
+
+    calls = {"n": 0}
+    real_load = setup_module.load_config
+
+    def flaky_load(path, token_file=None):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ConfigError("injected validation failure")
+        return real_load(path, token_file=token_file)
+
+    monkeypatch.setattr(setup_module, "load_config", flaky_load)
+    with pytest.raises(WizardAbort):
+        run_add_target(rollback_path, wizard=_wizard(answers))
+    assert rollback_path.read_text() == original
+    assert not (rollback_dir / "systems" / "hal.toml").exists()
+
+
 def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defaults(tmp_path):
     from compute_mcp.setup import SCHEMA_OPTIONAL_KEYS
 
@@ -2935,23 +3008,11 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
                 missing_examples.append(f"{group}:{key}")
     assert not missing_examples, missing_examples
     # Generated configuration exposes every option except the intentionally
-    # preferred-out inline token spelling (token_file is rendered instead) and
-    # preset definitions/grants (mentioned in prose here, shown concretely in
-    # the shipped examples).
+    # preferred-out inline token spelling (token_file is rendered instead);
+    # preset definitions/grants appear as concrete commented TOML.
     generated_skip = {
         ("client_v1", "token"),
         ("client_v2", "token"),
-        ("preset_definition", "target"),
-        ("preset_definition", "inherits"),
-        ("preset_definition", "queue"),
-        ("preset_definition", "environment"),
-        ("preset_definition", "allocation.nodes"),
-        ("preset_definition", "allocation.mode"),
-        ("preset_definition", "allocation.gpus-per-node"),
-        ("preset_definition", "allocation.cpus-per-node"),
-        ("preset_definition", "allocation.mem-per-node"),
-        ("preset_definition", "slurm.sbatch.time"),
-        ("preset_grant", "max-jobs"),
     }
     missing_generated = []
     for group, entries in SCHEMA_OPTIONAL_KEYS.items():
@@ -2961,7 +3022,8 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
             if not _has_manifest_key(generated_text, key, default):
                 missing_generated.append(f"{group}:{key}")
     assert not missing_generated, missing_generated
-    assert "presets" in corpus["v2_main"].lower()
+    assert "# [presets.example-short]" in corpus["v2_main"]
+    assert "# [clients.alpaka.presets.example-short]" in corpus["v2_main"]
 
     # No key may appear both active and commented in the same table.
     for name, text in corpus.items():
@@ -3219,6 +3281,9 @@ def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
     pool_start = next(
         i for i, line in enumerate(lines) if line.startswith("# [resource_pools.rosi-site]")
     )
+    preset_start = next(
+        i for i, line in enumerate(lines) if line.startswith("# [presets.")
+    )
     def _uncomment_option_lines(source_lines, block_start, block_end):
         out = list(source_lines)
         for i in range(block_start, block_end):
@@ -3240,7 +3305,7 @@ def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
     uncommented = list(lines)
     for block_start, block_end in (
         (start, end),
-        (end, pool_start),
+        (end, preset_start),
         (pool_start, len(lines)),
     ):
         uncommented = _uncomment_option_lines(uncommented, block_start, block_end)
@@ -3418,6 +3483,71 @@ def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
     loaded = load_config(preset_path, token_file=str(preset_tokens))
     assert set(loaded.preset_definitions) == {"short-1"}
     assert loaded.clients["alpaka"].preset_grants["short-1"].max_jobs == 1
+
+
+def test_bootstrap_v2_commented_presets_and_grant_uncomment_and_load(tmp_path):
+    quiet = lambda *args, **kwargs: None
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(
+        config_path,
+        config_version=2,
+        wizard=Wizard(
+            answers=_v2_bootstrap_answers(), terminal=False, print_fn=quiet
+        ),
+    )
+    assert rc == 0
+    original = config_path.read_text()
+    assert "# [presets.example-short]" in original
+    assert '# target = "rosi"' in original
+    assert '# queue = "short"' in original
+    assert '# environment = "development"' in original
+    assert "# [clients.admin.presets.example-short]" in original
+    lines = original.splitlines()
+    access_start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.strip() == "# [clients.admin.access.rosi]"
+    )
+    drafts_start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("# Optional config v2 global draft defaults")
+    )
+    preset_start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.strip() == "# [presets.example-short]"
+    )
+    pool_start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.strip() == "[resource_pools.rosi-site]"
+    )
+    out = list(lines)
+    for start, stop in (
+        (access_start, drafts_start),
+        (preset_start, pool_start),
+    ):
+        for i in range(start, stop):
+            line = lines[i]
+            if line == "#":
+                out[i] = ""
+                continue
+            if not line.startswith("# "):
+                continue
+            candidate = line[2:]
+            try:
+                tomllib.loads(candidate)
+            except tomllib.TOMLDecodeError:
+                continue
+            out[i] = candidate
+    config_path.write_text("\n".join(out) + "\n")
+    cfg = load_config(config_path)
+    assert set(cfg.preset_definitions) == {"example-short", "example-derived"}
+    grant = cfg.clients["admin"].preset_grants["example-short"]
+    assert grant.max_jobs == 1
+    assert "rosi" in cfg.clients["admin"].slurm_policy.access
+    assert cfg.targets["rosi"].slurm_policy is not None
 
 
 def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):

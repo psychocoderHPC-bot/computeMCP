@@ -535,20 +535,25 @@ rendered).
 
 The setup wizard (`computeMCP-gateway --bootstrap` and
 `computeMCP-gatewayctl --add-target`) keeps a short basic path (server/operator,
-target connection, container or native/Slurm choice) with grouped advanced
-prompts for config v2 queues/limits, environments, presets, admin/client access
-and resource pools; Enter-through defaults keep the basic path short. When
-bootstrapping or adding to a config v2 entry the wizard asks the canonical
-queue/queue-local-environment questions; base legacy bootstrap asks only
-base non-policy target questions. Declining the container on a non-Slurm target
-renders explicit `native_access = true` with an unsandboxed host-access
-warning. Every unset optional key in entry, target and client blocks is written
-as a commented `# key = default` line with a short documentation hint,
-including nested `[limits]` per-node keys, `[drafts]`/`[pagination]`, preset
-definitions/grants and native access; no active admin, native or preset grant
-is emitted unless explicitly supplied and no active key is duplicated as a
-comment. For Slurm targets this includes the `node`, `allocation`,
-`slurm.sbatch`, `slurm.sbatch-map`, `slurm.srun`, and `slurm.srun-map` tables.
+target connection, container or native/Slurm choice). When bootstrapping or
+adding to a config v2 entry the wizard asks the canonical single queue and
+queue-local environment questions; bootstrap also asks for one resource pool
+while `--add-target` uses existing pools or synthesizes a default pool when the
+config has none. Base legacy bootstrap asks only base non-policy target
+questions. The wizard does not ask separate grouped prompts for presets,
+client access trees or additional pools; those advanced options are
+discoverable through commented TOML blocks in the generated configuration
+(concrete preset definitions/client grant, client access and resource-limit
+examples, drafts/pagination and queue/pool snippets). Declining the container
+on a non-Slurm target renders explicit `native_access = true` with an
+unsandboxed host-access warning. Every unset optional key in entry, target and
+client blocks is written as a commented `# key = default` line with a short
+documentation hint, including nested `[limits]` per-node keys,
+`[drafts]`/`[pagination]`, preset definitions/grants and native access; no
+active admin, native or preset grant is emitted unless explicitly supplied and
+no active key is duplicated as a comment. For Slurm targets this includes the
+`node`, `allocation`, `slurm.sbatch`, `slurm.sbatch-map`, `slurm.srun`, and
+`slurm.srun-map` tables.
 The commented sbatch map lists the default representations:
 `gpus-per-node = "gres"`, `nodes = "nodes"`, `cpus-per-node = "cpus-per-task"`,
 `memory-per-node = "mem"`, and `exclusive = "exclusive"`.
@@ -557,8 +562,9 @@ Deterministic non-interactive setup uses an ordered answers file or sequence.
 A JSON file may be a bare array or an object with an `answers` array; a TOML
 file carries `answers = [...]`; values are coerced to prompt strings with
 booleans mapped to `y`/`n`. Point `COMPUTEMCP_SETUP_ANSWERS` at the file while
-running `--bootstrap --non-interactive` (or pass the answers through the setup
-API). The same defaults, choices and validators run as in interactive mode:
+running `--bootstrap --non-interactive` (add `--config-version 2` for config
+v2, or pass the answers through the setup API). The same defaults, choices and
+validators run as in interactive mode:
 prompt-time validation covers ports 1..65535, memory quantities, durations,
 literal names for partitions/accounts/QoS/pools, GPU vendors, config v2 image
 references and `default-time <= limits.time`. Interactive mode re-prompts;
@@ -883,7 +889,8 @@ a specific config value or blocks the whole request.
 | `--token-file PATH` | optional | from `[auth] token_file` | Override `[auth] token_file` after load. |
 | `--no-console` | optional | false | Run headless. Headless is also implied when stdin is not a TTY. |
 | `--generate-tokens [OUT]` | optional (arg optional; defaults to the default token path) | - | Generate `sha256:` hashes for all clients, write them to OUT (or the default token path), print the plaintext tokens once, and exit without binding. |
-| `--bootstrap` | optional | false | Run the setup wizard (short basic path plus grouped advanced queues/limits/environments/presets/admin/clients/pools prompts where the schema supports them), write the config with every unset optional key commented with a short docs hint, optionally add a target, and exit. |
+| `--bootstrap` | optional | false | Run the setup wizard (short basic path; config v2 Slurm targets ask one canonical queue, queue-local environment and resource pool), write the config with every unset optional key commented with a short docs hint and concrete commented advanced examples, optionally add a target, and exit. |
+| `--config-version {1,2}` | optional | `1` | With `--bootstrap`: config schema to generate. `2` writes `config-version = 2` for managed Slurm queues/environments/presets/pools; `1` keeps the base legacy non-policy schema. |
 | `--config-dir DIR` | optional | directory of `--config` | Location to write into when `--bootstrap` runs. |
 | `--force` | optional | false | `--bootstrap`: overwrite an existing configuration. |
 | `--non-interactive` | optional | false | `--bootstrap`: run deterministically from `COMPUTEMCP_SETUP_ANSWERS=/path/to/answers.{json,toml}`. Without a terminal or answers source, fail with a clear error instead of prompting. |

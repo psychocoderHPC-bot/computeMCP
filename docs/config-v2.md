@@ -1343,8 +1343,9 @@ native-command rejection (`sbatch`, `srun`, `salloc`, `scancel`, `scontrol`,
 There is no migration command or tool; the legacy v1 policy schema is removed.
 Author a config v2 file fresh, starting from
 [examples/config-v2.example.toml](../examples/config-v2.example.toml) or the
-setup wizard with `config-version = 2`. Config writers use unique staging,
-no-replace publication and ownership-only cleanup where they write files.
+setup wizard with `computeMCP-gateway --bootstrap --config-version 2`. Config
+writers use unique staging, no-replace publication and ownership-only cleanup
+where they write files.
 
 A versionless/legacy v1 configuration may use only the base legacy non-policy
 target/client features (route/transport, container/bundle, node/allocation,

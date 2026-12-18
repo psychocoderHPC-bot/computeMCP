@@ -868,7 +868,7 @@ async def _lifecycle_request(
     return response
 
 
-class R9MuxSession(_fake_ops.MuxSession):
+class LifecycleMuxSession(_fake_ops.MuxSession):
     async def request(
         self,
         op: str,
@@ -891,7 +891,7 @@ class R9MuxSession(_fake_ops.MuxSession):
         )
 
 
-class R9DirectSession(_fake_ops.DirectSession):
+class LifecycleDirectSession(_fake_ops.DirectSession):
     async def request(
         self,
         op: str,
@@ -914,8 +914,8 @@ class R9DirectSession(_fake_ops.DirectSession):
         )
 
 
-class R9MuxTestHarness(MuxTestHarness):
-    """MuxTestHarness with a CR2-capable helper and direct/mux sessions."""
+class LifecycleMuxTestHarness(MuxTestHarness):
+    """MuxTestHarness with a lifecycle-capable helper and direct/mux sessions."""
 
     def __init__(
         self,
@@ -960,7 +960,7 @@ class R9MuxTestHarness(MuxTestHarness):
             )
         negotiated = min(client_protocol, self.protocol)
         session = self._allocate_session(route_obj, "mux")
-        mux = R9MuxSession(
+        mux = LifecycleMuxSession(
             self,
             route_obj,
             session.session_id,
@@ -975,7 +975,7 @@ class R9MuxTestHarness(MuxTestHarness):
             await self.open_route(route)
         route_obj = self._require_route(route)
         session = self._allocate_session(route_obj, "direct")
-        direct = R9DirectSession(self, route_obj, session.session_id)
+        direct = LifecycleDirectSession(self, route_obj, session.session_id)
         route_obj.sessions.append(direct)
         return direct
 
@@ -1026,7 +1026,7 @@ async def open_managed(
     configure_default_helper: bool = True,
     tunnel_mux: bool | None = None,
 ):
-    harness = R9MuxTestHarness(
+    harness = LifecycleMuxTestHarness(
         max_sessions=max_sessions,
         protocol=3,
         timeout=5.0,

@@ -6,8 +6,9 @@
 
 ``computeMCP-gateway --bootstrap`` creates the initial configuration (server,
 auth, one client, and optionally one or more targets) and writes a hashed client
-token. ``computeMCP-gatewayctl --add-target`` appends a target to an existing
-configuration.
+token. Pass ``--config-version 2`` to generate config v2; the default stays the
+base legacy non-policy schema. ``computeMCP-gatewayctl --add-target`` appends a
+target to an existing configuration.
 
 Config v1 output stays limited to the base legacy non-policy target and client
 schema.  Slurm policy, queues, environments, presets, queue limits, resource
@@ -1459,6 +1460,18 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _append_resource_pool_block(
+    config_path: Path, pool: ResourcePoolAnswers
+) -> None:
+    """Append one default pool table to an existing config, preserving text."""
+    block = render_resource_pool_block(pool).rstrip("\n")
+    existing = config_path.read_text()
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    updated = existing.rstrip("\n") + "\n\n" + block + "\n"
+    _atomic_write(config_path, updated)
+
+
 # ---------------------------------------------------------------------------
 # Config v2 (queue-local environments and access trees) renderers
 # ---------------------------------------------------------------------------
@@ -2016,17 +2029,31 @@ def render_v2_access_block(client_id: str, access: Mapping[str, object]) -> str:
 
 
 def _commented_v2_client_access_snippet(
-    client_id: str, *, include_resource_limits: bool = True
+    client_id: str,
+    *,
+    include_resource_limits: bool = True,
+    target_name: str = "rosi",
+    queue_name: str = "short",
+    environment_name: str = "development",
+    pool_name: str = "rosi-site",
 ) -> list[str]:
     client = validate_target_name(client_id)
+    target = validate_target_name(target_name)
+    queue = validate_target_name(queue_name)
+    environment = validate_target_name(environment_name)
+    pool = validate_literal_name(pool_name, what="resource pool name")
+    target_table = _toml_key_path(("clients", client, "access", target))
+    queue_table = _toml_key_path(
+        ("clients", client, "access", target, "queues", queue)
+    )
     lines = [
         "# Slurm access grants (comments only; the empty access table grants nothing).",
-        f"# [clients.{client}.access.rosi]",
+        f"# [{target_table}]",
         "# max-jobs = 1  # target-wide private job cap",
         "# shared-create = false  # allow creating the fixed shared job",
-        '# environment-limits = { "development" = 1 }  # target-wide cap per environment name',
-        f"# [clients.{client}.access.rosi.queues.short]",
-        '# environments = ["development"]  # granted environments; empty hides the queue',
+        f'# environment-limits = {{ {_toml_quote(environment)} = 1 }}  # target-wide cap per environment name',
+        f"# [{queue_table}]",
+        f'# environments = {_toml_array((environment,))}  # granted environments; empty hides the queue',
         "# max-jobs = 1  # queue private job cap",
         "# test = false  # bounded test-only grants",
         "# associations = false  # own-associations inspect grant",
@@ -2036,7 +2063,7 @@ def _commented_v2_client_access_snippet(
         lines += [
             "#",
             "# Optional cross-target pool budget (comments only):",
-            f"# [clients.{client}.resource_limits.rosi-site]",
+            f"# [{_toml_key_path(('clients', client, 'resource_limits', pool))}]",
             "# max-active-jobs = 2",
             "# max-total-nodes = 2",
             "# max-total-gpus = 8",
@@ -2251,15 +2278,76 @@ def _commented_pagination_snippet() -> list[str]:
     ]
 
 
-def _commented_v2_preset_notes() -> list[str]:
+def _comment_toml_lines(lines: Sequence[str]) -> list[str]:
+    return ["# " + line if line else "#" for line in lines]
+
+
+def _commented_v2_preset_snippet(
+    client_id: str,
+    *,
+    target_name: str = "rosi",
+    queue_name: str = "gpu-v100",
+    environment_name: str = "development",
+    reserved_aliases: Sequence[str] = (),
+) -> list[str]:
+    """Concrete commented preset definitions and a client grant (no active keys)."""
+    client = validate_target_name(client_id)
+    target = validate_target_name(target_name)
+    queue = validate_target_name(queue_name)
+    environment = validate_target_name(environment_name)
+    reserved = set(reserved_aliases) | {target, queue, environment}
+    base_alias = "example-short"
+    while base_alias in reserved:
+        base_alias += "-x"
+    derived_alias = "example-derived"
+    if derived_alias == base_alias:
+        derived_alias += "-derived"
+    while derived_alias in reserved:
+        derived_alias += "-x"
+    raw_definitions: dict[str, object] = {
+        base_alias: {
+            "target": target,
+            "queue": queue,
+            "environment": environment,
+            "allocation": {
+                "nodes": 1,
+                "mode": "gpu-proportional",
+                "gpus-per-node": 1,
+                "cpus-per-node": 4,
+                "mem-per-node": "32000M",
+            },
+            "slurm": {"sbatch": {"time": "00:15:00"}},
+        },
+        derived_alias: {
+            "inherits": base_alias,
+            "slurm": {"sbatch": {"time": "00:20:00"}},
+        },
+    }
+    definitions, raw_tables = _normalize_preset_definitions_for_setup(
+        raw_definitions
+    )
+    definition_lines: list[str] = []
+    for index, alias in enumerate((base_alias, derived_alias)):
+        if index:
+            definition_lines.append("")
+        definition_lines.extend(
+            _render_preset_definition_lines(
+                alias,
+                definitions[alias],
+                raw_tables.get(alias),
+            )
+        )
+    grant_lines = _render_client_presets_lines(client, [(base_alias, 1)])
     return [
-        "# Optional locked presets (config v2; comments only). Define a preset",
-        "# under a root presets table with target, queue, environment and any",
-        "# lock paths (allocation.nodes, allocation.mode, allocation.gpus-per-node,",
-        "# allocation.cpus-per-node, allocation.mem-per-node, slurm.sbatch.time);",
-        "# optional inherits chains from a parent preset. Grant an alias with a",
-        "# client presets table carrying max-jobs = 1. Presets never grant",
-        "# access without an explicit client grant.",
+        "# Optional locked presets (config v2; comments only). Uncomment the",
+        "# definitions and client grant together, edit target/queue/environment",
+        "# and lock values to fit a configured runnable queue, and keep an",
+        f"# explicit client access anchor under clients.{client}.access.<target>",
+        "# with enough max-jobs. Presets never grant access without an explicit",
+        "# client grant.",
+        *_comment_toml_lines(definition_lines),
+        "#",
+        *_comment_toml_lines(grant_lines),
     ]
 
 
@@ -2959,6 +3047,9 @@ def render_gateway_config(
     client_admin: bool = False,
     preset_definitions: Mapping[str, object] | None = None,
     client_presets: Mapping[str, object] | None = None,
+    preset_example_target: str | None = None,
+    preset_example_queue: str | None = None,
+    preset_example_environment: str | None = None,
 ) -> str:
     """Render the whole gateway configuration as commented TOML.
 
@@ -2975,7 +3066,7 @@ def render_gateway_config(
     entry file only.  Clients carry no ``targets`` list; ``client_access`` is
     the operator-approved access tree rendered as ``[clients.<id>.access.*]``
     tables and omitted access renders an active empty access table (which
-    grants nothing) plus comments-only examples.  ``client_resource_limits``
+    grants nothing) plus concrete commented examples.  ``client_resource_limits``
     renders the v2 per-pool budgets.  Legacy grant maps are rejected; no token
     or secret is ever rendered.
 
@@ -2987,8 +3078,11 @@ def render_gateway_config(
     strict config v2 ``[presets.<alias>]`` definitions and
     ``[clients.<id>.presets.<alias>]`` grants for an existing validated config;
     both are rejected for config v1, and omitted or malformed input is never
-    synthesized or dropped.  Default output without presets is unchanged and
-    bootstrap never creates preset aliases automatically.
+    synthesized or dropped.  Default output without active presets is unchanged
+    and bootstrap never creates active preset aliases automatically.  The
+    optional ``preset_example_*`` names anchor the commented preset and client
+    discovery examples to a real target/queue/environment when known; they are
+    only rendered as comments and grant nothing.
     """
     if type(client_admin) is not bool:
         raise ConfigError("client_admin must be true or false")
@@ -3112,10 +3206,19 @@ def render_gateway_config(
             lines.append(
                 f"[{_toml_key_path(('clients', client_id, 'access'))}]"
             )
+            example_pool = (
+                resource_pools[0].name
+                if resource_pools
+                else "rosi-site"
+            )
             lines.extend(
                 _commented_v2_client_access_snippet(
                     client_id,
                     include_resource_limits=client_resource_limits is None,
+                    target_name=preset_example_target or "rosi",
+                    queue_name=preset_example_queue or "short",
+                    environment_name=preset_example_environment or "development",
+                    pool_name=example_pool,
                 )
             )
         else:
@@ -3151,7 +3254,18 @@ def render_gateway_config(
     lines.extend(_commented_pagination_snippet())
     if v2:
         lines.append("")
-        lines.extend(_commented_v2_preset_notes())
+        lines.extend(
+            _commented_v2_preset_snippet(
+                client_id,
+                target_name=preset_example_target or "rosi",
+                queue_name=preset_example_queue or "gpu-v100",
+                environment_name=preset_example_environment or "development",
+                reserved_aliases=(
+                    *preset_defs,
+                    *(alias for alias, _max_jobs in preset_grants),
+                ),
+            )
+        )
     if v2 and resource_pools is not None:
         for pool in resource_pools:
             if not isinstance(pool, ResourcePoolAnswers):
@@ -3724,6 +3838,27 @@ def collect_target(
 # ---------------------------------------------------------------------------
 # Flows
 # ---------------------------------------------------------------------------
+def _first_target_preset_example(
+    targets: Sequence[TargetAnswers],
+) -> tuple[str | None, str | None, str | None]:
+    """Return the first runnable target/queue/environment for commented examples."""
+    for target in targets:
+        for profile in target.queue_profiles:
+            if profile.stub:
+                continue
+            environment_name = profile.default_environment
+            if environment_name is None and profile.environments:
+                environment_name = profile.environments[0].name
+            if environment_name is not None:
+                return target.name, profile.name, environment_name
+    for target in targets:
+        if target.queue_profiles:
+            return target.name, target.queue_profiles[0].name, None
+    if targets:
+        return targets[0].name, None, None
+    return None, None, None
+
+
 def _run_targets(
     wizard: Wizard,
     *,
@@ -3845,6 +3980,9 @@ def run_bootstrap(
                 )
                 pool_names.add(target.resource_pool)
     if version == CONFIG_VERSION_V2:
+        example_target, example_queue, example_environment = (
+            _first_target_preset_example(targets)
+        )
         text = render_gateway_config(
             listen=listen,
             port=port,
@@ -3858,6 +3996,9 @@ def run_bootstrap(
             client_access=client_access if client_access is not None else {},
             client_admin=True,
             resource_pools=rendered_pools or None,
+            preset_example_target=example_target,
+            preset_example_queue=example_queue,
+            preset_example_environment=example_environment,
         )
     else:
         text = render_gateway_config(
@@ -3955,12 +4096,22 @@ def run_add_target(
         )
     config = load_config(path, token_file=None)
     version = getattr(config, "config_version", 1)
+    existing_pools = set(getattr(config, "resource_pools", {}))
     answers = collect_target(
         wizard,
         set(config.targets),
         config_version=version,
-        existing_resource_pools=tuple(getattr(config, "resource_pools", {})),
+        existing_resource_pools=tuple(existing_pools),
     )
+    new_pool: ResourcePoolAnswers | None = None
+    if (
+        version == CONFIG_VERSION_V2
+        and answers.resource_pool
+        and answers.resource_pool not in existing_pools
+    ):
+        # A v2 config may have no pool yet; synthesize the same safe default
+        # table bootstrap uses so the appended queue target loads immediately.
+        new_pool = ResourcePoolAnswers(name=answers.resource_pool)
 
     relative = target_relative_path(answers.name)
     before = path.read_text()
@@ -3969,9 +4120,11 @@ def run_add_target(
         target_path = write_target_file(
             path.parent, answers, config_version=version
         )
+        if new_pool is not None:
+            _append_resource_pool_block(path, new_pool)
         append_include(path, relative)
         load_config(path, token_file=None)
-    except (ConfigError, WizardAbort) as exc:
+    except (ConfigError, WizardAbort, OSError) as exc:
         # Leave the main config as it was and drop the orphaned target file.
         _atomic_write(path, before, mode=0o600)
         if target_path is not None:
@@ -3983,6 +4136,10 @@ def run_add_target(
 
     wizard.section("Done")
     wizard.say(f"  wrote target {answers.name!r} to {target_path}")
+    if new_pool is not None:
+        wizard.say(
+            f"  wrote default resource pool {new_pool.name!r} to {path}"
+        )
     wizard.say(f"  included it from {path}")
     wizard.say("  reload a running gateway:  computeMCP-gatewayctl reload")
     return 0
