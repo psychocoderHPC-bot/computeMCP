@@ -10,18 +10,22 @@ scheduler, SSH login or credentials are used.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib.util
 import itertools
 import json
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-import test_slurm_inspect as base
-
 from compute_mcp.jobs import (
+    JobRecord,
+    JobStore,
+    RateLimiter,
     accounting_evidence_matches,
     managed_binding_expectation,
     normalize_scheduler_state,
@@ -31,11 +35,241 @@ from compute_mcp.jobs import (
     verify_managed_binding_records,
     verify_managed_binding_row,
 )
-from compute_mcp.slurm_inspect import _validate_slurm_nodelist
+from compute_mcp.slurm_inspect import SlurmInspectionService, _validate_slurm_nodelist
 
-OBSERVED = base.OBSERVED
-EPOCH = base.EPOCH
+OBSERVED = "2023-11-14T22:13:20Z"
+EPOCH = 1_700_000_000.0
 _COUNTER = itertools.count(1)
+
+
+class StubTransport:
+    """Self-contained transport double using the frozen inspection fields."""
+
+    def __init__(self, handler=None):
+        self.handler = handler
+        self.calls: list[SimpleNamespace] = []
+
+    async def inspect(self, target, request):
+        self.calls.append(SimpleNamespace(target=target, request=request))
+        if self.handler is None:
+            return result()
+        outcome = self.handler(target, request)
+        if asyncio.iscoroutine(outcome):
+            outcome = await outcome
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def request_factory(
+    *, request_id, op, kind, filters, timeout_s, max_output_bytes
+):
+    return SimpleNamespace(
+        request_id=request_id,
+        op=op,
+        kind=kind,
+        filters=SimpleNamespace(**filters),
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
+def result(
+    records=(),
+    *,
+    status="ok",
+    code="ok",
+    observed_at=OBSERVED,
+    parser_version="stub-parser-v1",
+    remote_cost=1,
+):
+    return SimpleNamespace(
+        status=status,
+        code=code,
+        records=records,
+        observed_at=observed_at,
+        parser_version=parser_version,
+        remote_cost=remote_cost,
+    )
+
+
+def make_service(
+    tmp_path,
+    *,
+    snapshot=None,
+    transport=None,
+    store=None,
+    limiter=None,
+    cursor_secret=b"test-cursor-secret",
+    **kwargs,
+):
+    snap = snapshot if snapshot is not None else _snapshot()
+    store = store if store is not None else JobStore(tmp_path / "state")
+    if limiter is None:
+        limiter = RateLimiter(tmp_path / "state", snap)
+    transport = transport if transport is not None else StubTransport()
+    service = SlurmInspectionService(
+        transport=transport,
+        job_store=store,
+        rate_limiter=limiter,
+        request_factory=request_factory,
+        cursor_secret=cursor_secret,
+        **kwargs,
+    )
+    return SimpleNamespace(
+        snapshot=snap,
+        store=store,
+        limiter=limiter,
+        transport=transport,
+        service=service,
+    )
+
+
+def job_row(
+    scheduler_id="500",
+    *,
+    state="PENDING",
+    partition="gpu",
+    job_name="job",
+    user="agent",
+    cpus=4,
+    nodes=1,
+    time="00:01:00",
+    nodelist=None,
+    reason="Resources",
+    estimated_start=None,
+    source="squeue",
+    comment=None,
+    cluster=None,
+    managed_job_id=None,
+):
+    row = {
+        "source": source,
+        "scheduler_id": scheduler_id,
+        "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
+        "partition": partition,
+        "job_name": job_name,
+        "user": user,
+        "cpus": cpus,
+        "nodes": nodes,
+        "time": time,
+        "nodelist": nodelist,
+        "reason": reason,
+        "estimated_start": estimated_start,
+    }
+    if comment is not None:
+        row["comment"] = comment
+    if cluster is not None:
+        row["cluster"] = cluster
+    if managed_job_id is not None:
+        row["managed_job_id"] = managed_job_id
+    return row
+
+
+def accounting_row(
+    scheduler_id="500",
+    *,
+    state="COMPLETED",
+    partition="gpu",
+    account="proj",
+    user="agent",
+    elapsed="00:01:00",
+    exit_code="0:0",
+    start=OBSERVED,
+    end="2023-11-14T22:15:20Z",
+    source="sacct",
+    submit="2023-11-14T22:13:18Z",
+    job_name="job",
+    comment="",
+    cluster=None,
+):
+    return {
+        "source": source,
+        "scheduler_id": scheduler_id,
+        "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
+        "partition": partition,
+        "account": account,
+        "user": user,
+        "elapsed": elapsed,
+        "exit_code": exit_code,
+        "start": start,
+        "end": end,
+        "submit": submit,
+        "job_name": job_name,
+        "comment": comment,
+        "cluster": cluster,
+    }
+
+
+def managed_job(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        job_name="computemcp-" + record.job_id,
+        user="agent",
+        comment=record.correlation_token,
+    )
+    values.update(overrides)
+    return job_row(**values)
+
+
+def managed_accounting(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        user="agent",
+        job_name="computemcp-" + record.job_id,
+        comment=record.correlation_token,
+        cluster=None,
+    )
+    values.update(overrides)
+    return accounting_row(**values)
+
+
+def save_job(
+    store,
+    *,
+    owner="A",
+    target="rosi",
+    state="pending",
+    slurm_job_id="500",
+    partition="gpu",
+    queue="long",
+    cluster="rosi-cluster",
+    created_at=EPOCH,
+    terminal_at=None,
+    scheduler_state=None,
+    terminal_reason=None,
+    request_id="req",
+):
+    job_id = "job-" + hashlib.sha256(
+        f"{owner}:{target}:{request_id}".encode("utf-8")
+    ).hexdigest()[:32]
+    record = JobRecord(
+        job_id=job_id,
+        request_id=request_id,
+        owner_client_id=owner,
+        target=target,
+        kind="private",
+        state=state,
+        slurm_job_id=slurm_job_id,
+        cluster=cluster,
+        scheduler_state=scheduler_state,
+        root_mode="fakeroot",
+        terminal_reason=terminal_reason,
+        created_at=created_at,
+        updated_at=created_at,
+        submitted_at=created_at,
+        terminal_at=terminal_at,
+        partition=partition,
+        queue=queue,
+    )
+    store.save_record(record)
+    return record
 
 
 def _unique_dir(root, prefix):
@@ -134,10 +368,10 @@ def _snapshot():
 
 
 async def _service_with_rows(tmp_path, rows):
-    env = base.make_service(
+    env = make_service(
         tmp_path,
         snapshot=_snapshot(),
-        transport=base.StubTransport(lambda t, r: base.result(rows)),
+        transport=StubTransport(lambda t, r: result(rows)),
     )
     return env
 
@@ -151,7 +385,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "jobs", [])
-    rec = base.save_job(
+    rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="500",
@@ -159,7 +393,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
         queue="long",
         request_id="inspect-jobs-binding",
     )
-    row = base.managed_job(rec)
+    row = managed_job(rec)
 
     async def project(rows):
         service_env = await _service_with_rows(
@@ -187,7 +421,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     # A job row that carries the matching durable comment is accepted, while a
     # missing/mismatching comment or foreign metadata fails closed.
     assert (
-        await project([base.managed_job(rec, comment=rec.correlation_token)])
+        await project([managed_job(rec, comment=rec.correlation_token)])
     ).unavailable is False
     for mutation in (
         {"comment": None},
@@ -198,7 +432,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
         {"user": "other"},
         {"cluster": "other-cluster"},
     ):
-        bad = await project([base.managed_job(rec, **mutation)])
+        bad = await project([managed_job(rec, **mutation)])
         assert bad.unavailable is True, mutation
         assert bad.rows == ()
         bad_dump = json.dumps(bad.to_dict())
@@ -209,8 +443,8 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     # Duplicate contradictory rows never resolve to one state.
     duplicate = await project(
         [
-            base.managed_job(rec, state="PENDING"),
-            base.managed_job(rec, state="RUNNING"),
+            managed_job(rec, state="PENDING"),
+            managed_job(rec, state="RUNNING"),
         ]
     )
     assert duplicate.unavailable is True
@@ -221,12 +455,12 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     assert (
         await project(
             [
-                base.job_row(
+                job_row(
                     "500_1", partition="gpu", user="agent",
                     job_name="other-array",
                 ),
                 row,
-                base.job_row(
+                job_row(
                     "500_[1-9]", partition="gpu", user="agent",
                     job_name="other-array-2",
                 ),
@@ -235,7 +469,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     ).unavailable is False
     ambiguous_array = await project(
         [
-            base.job_row(
+            job_row(
                 "500_[1-9]", partition="gpu", user="agent",
                 job_name="computemcp-" + rec.job_id,
             )
@@ -248,7 +482,7 @@ async def test_jobs_inventory_binding_identity_comment_and_redaction(
     mixed = await project(
         [
             row,
-            base.job_row(
+            job_row(
                 "501", partition="gpu", user="agent",
                 job_name="foreign-job",
             ),
@@ -266,7 +500,7 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     env = await _service_with_rows(tmp_path / "acct", [])
     base_created = _epoch("2026-12-17T11:58:00Z")
     terminal = _epoch("2026-12-17T12:15:00Z")
-    rec = base.save_job(
+    rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="700",
@@ -332,7 +566,7 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
 
     # DST boundary: the two sides of the spring-forward transition retain
     # their exact UTC instants instead of a guessed local offset.
-    dst_rec = base.save_job(
+    dst_rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="701",
@@ -465,7 +699,7 @@ async def test_accounting_identity_timezone_dst_unknown_and_parity(
     array_env = await _service_with_rows(
         tmp_path / "acct-array",
         [
-            base.accounting_row(
+            accounting_row(
                 "700_1", partition="gpu", user="agent",
                 job_name="unrelated-step",
                 comment="cmcp-other",
@@ -499,7 +733,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
     fake_slurm = _fake_slurm_module()
     env = await _service_with_rows(tmp_path / "proj", [])
     recs = {
-        sid: base.save_job(
+        sid: save_job(
             env.store,
             owner="A",
             slurm_job_id=sid,
@@ -608,7 +842,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
             helper.validate_slurm_nodelist(bad)
         with pytest.raises(Exception):
             _validate_slurm_nodelist(bad)
-        invalid_row = base.managed_job(recs["10001"], nodelist=bad)
+        invalid_row = managed_job(recs["10001"], nodelist=bad)
         invalid_env = await _service_with_rows(
             _unique_dir(tmp_path, "bad-nodelist"), [invalid_row]
         )
@@ -625,7 +859,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
 
     # A valid binding surrounded by unrelated array rows succeeds; an array
     # row carrying the managed name or a malformed ID fails closed.
-    diag_rec = base.save_job(
+    diag_rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="500",
@@ -645,12 +879,12 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
 
     surrounded = await diagnose(
         [
-            base.job_row(
+            job_row(
                 "500_1", partition="gpu", user="agent",
                 job_name="other-array",
             ),
-            base.managed_job(diag_rec, reason="Priority"),
-            base.job_row(
+            managed_job(diag_rec, reason="Priority"),
+            job_row(
                 "500_[1-9]", partition="gpu", user="agent",
                 job_name="array-job",
             ),
@@ -662,7 +896,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
 
     ambiguous = await diagnose(
         [
-            base.job_row(
+            job_row(
                 "500_[1-9]", partition="gpu", user="agent",
                 job_name="computemcp-" + diag_rec.job_id,
             )
@@ -673,7 +907,7 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
 
     malformed = await diagnose(
         [
-            base.job_row(
+            job_row(
                 "500_", partition="gpu", user="agent",
                 job_name="computemcp-" + diag_rec.job_id,
             )
@@ -692,7 +926,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "states", [])
-    rec = base.save_job(
+    rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="500",
@@ -726,7 +960,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
     }
     for raw_state, expected_state in terminal_cases.items():
         assert scheduler_state_is_terminal(raw_state) is True
-        row = base.managed_job(
+        row = managed_job(
             rec, state=raw_state, reason=None, estimated_start=None
         )
         diag = await diagnose(row)
@@ -745,7 +979,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
     }
     for raw_state, expected_state in nonterminal_cases.items():
         assert scheduler_state_is_terminal(raw_state) is False
-        row = base.managed_job(
+        row = managed_job(
             rec,
             state=raw_state,
             reason=None,
@@ -763,7 +997,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
             assert "reason is unknown" in lowered
 
     # Accounting output normalizes the same terminal/cancel states.
-    acct_rec = base.save_job(
+    acct_rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="800",
@@ -779,7 +1013,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
         ("CANCELLED by 1000", "CANCELLED"),
         ("CANCELED+", "CANCELLED"),
     ):
-        row = base.managed_accounting(
+        row = managed_accounting(
             acct_rec,
             scheduler_id="800",
             state=raw_state,
@@ -801,10 +1035,10 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
         assert page.rows[0]["state"] == expected_state
 
     # Corrupt store snapshots make jobs inspection unavailable, never empty.
-    corrupt_env = base.make_service(
+    corrupt_env = make_service(
         tmp_path / "corrupt",
         snapshot=_snapshot(),
-        transport=base.StubTransport(lambda t, r: base.result([])),
+        transport=StubTransport(lambda t, r: result([])),
     )
     bad_dir = corrupt_env.store.jobs_dir / ("job-" + "a" * 32)
     bad_dir.mkdir(parents=True)
@@ -842,7 +1076,7 @@ async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "slm1", [])
-    rec = base.save_job(
+    rec = save_job(
         env.store,
         owner="A",
         slurm_job_id="500",
@@ -850,7 +1084,7 @@ async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
         queue="long",
         request_id="slm1-iso",
     )
-    good = base.managed_job(rec)
+    good = managed_job(rec)
 
     async def project(rows):
         service_env = await _service_with_rows(
@@ -877,7 +1111,7 @@ async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
     assert failed.rows == ()
 
     # A syntactically valid spoof with the wrong durable comment fails closed.
-    spoof = await project([base.managed_job(rec, comment="wrong")])
+    spoof = await project([managed_job(rec, comment="wrong")])
     assert spoof.unavailable is True
     assert spoof.rows == ()
 
