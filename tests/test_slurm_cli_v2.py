@@ -1630,3 +1630,399 @@ def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
         {"status": "passed", "resources": {"nodes": 1}}
     )
     assert "multi_node_scope" not in single
+
+
+# ---------------------------------------------------------------------------
+# R7 Task F: preset selector/presence/error-path surfaces
+# ---------------------------------------------------------------------------
+
+
+def _alias_v2_config():
+    from types import SimpleNamespace
+
+    cfg = canonical_v2_config()
+    definitions = {
+        "rosi-short": SimpleNamespace(
+            alias="rosi-short",
+            target="rosi",
+            explicit_locks={"slurm.sbatch.time": 30},
+        )
+    }
+    object.__setattr__(cfg, "preset_definitions", definitions)
+    for client_id, client in cfg.clients.items():
+        grants = (
+            {"rosi-short": SimpleNamespace(max_jobs=1)}
+            if client_id == "alpaka"
+            else {}
+        )
+        object.__setattr__(client, "preset_grants", grants)
+    return cfg
+
+
+def test_parse_gateway_error_payload_preserves_safe_preset_fields():
+    payload = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps(
+            {
+                "code": "preset_locked",
+                "message": "request conflicts with a locked preset value at slurm.sbatch.time",
+                "path": "slurm.sbatch.time",
+                "reason": "value_conflict",
+                "correlation_id": "corr-1",
+            }
+        ),
+    )
+    assert payload == {
+        "code": "preset_locked",
+        "message": "request conflicts with a locked preset value at slurm.sbatch.time",
+        "path": "slurm.sbatch.time",
+        "reason": "value_conflict",
+        "correlation_id": "corr-1",
+    }
+    # Nested error object and non-string additive values stay bounded/safe.
+    nested = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps(
+            {"error": {"code": "preset_locked", "message": "m", "path": 5}}
+        ),
+    )
+    assert nested == {"code": "preset_locked", "message": "m"}
+
+
+def test_validate_overrides_and_build_plan_body_presence_contract():
+    for overrides in (
+        {"nodes": None},
+        {"gpus-per-node": None},
+        {"mem-per-node": None},
+        {"mode": None},
+        {"nodes": False},
+        {"nodes": []},
+    ):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.validate_overrides(overrides)
+        assert excinfo.value.code == "invalid_request"
+
+    # Legacy callers (no supplied set) still omit unset fields.
+    assert slurm_cli.build_plan_body(queue=None, walltime=None) is None
+    # Presence-aware callers forward explicit nulls, never silently omitting.
+    assert slurm_cli.build_plan_body(
+        queue=None,
+        environment=None,
+        walltime=None,
+        root_mode=None,
+        clean_home=None,
+        request_id=None,
+        supplied={
+            "queue",
+            "environment",
+            "walltime",
+            "root_mode",
+            "clean_home",
+            "request_id",
+        },
+    ) == {
+        "queue": None,
+        "environment": None,
+        "walltime": None,
+        "root_mode": None,
+        "clean_home": None,
+        "request_id": None,
+    }
+    with pytest.raises(slurm_cli.InterfaceError):
+        slurm_cli.build_plan_body(
+            overrides=None, supplied={"overrides"}
+        )
+    assert slurm_cli.build_plan_body(
+        overrides={}, supplied={"overrides"}
+    ) == {"set": {}}
+    # Legacy preset forwarding remains opt-in only for legacy callers.
+    assert slurm_cli.build_plan_body(preset="legacy-a") == {
+        "preset": "legacy-a"
+    }
+
+
+def test_target_selector_validation_accepts_alias_names_rejects_junk():
+    assert slurm_cli.validate_target_selector("rosi-short") == "rosi-short"
+    assert slurm_cli.validate_target_selector("rosi.quick") == "rosi.quick"
+    for bad in ("", "*", "bad/name", "bad name", "-leading", None):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.validate_target_selector(bad)
+        assert excinfo.value.code == "invalid_request"
+
+
+async def test_alias_preview_submit_cli_mcp_http_parity_and_preset_locked_path(
+    monkeypatch, capsys
+):
+    cfg = _alias_v2_config()
+    async with running_gateway() as (gateway, base):
+        preview = {
+            "target": "rosi",
+            "selector": "rosi-short",
+            "physical_target": "rosi",
+            "preset": "rosi-short",
+            "preset_locks": {"slurm.sbatch.time": 30},
+            "planned": {"plan": {"nodes": 1}},
+            "budgets": {"preset": {"alias": "rosi-short", "remaining": 1}},
+        }
+        gateway.set_response("POST", "/v1/targets/rosi-short/preview", preview)
+
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "rosi-short",
+                "--set", "nodes=1", "--walltime", "00:30:00", "--dry-run",
+            ],
+            cfg=cfg,
+        )
+        cli_preview = json.loads(capsys.readouterr().out)
+        mcp_preview = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "rosi-short",
+                "kind": "private",
+                "overrides": {"nodes": 1},
+                "walltime": "00:30:00",
+            },
+        )
+        status, http_preview = await _raw_post(
+            base,
+            "/v1/targets/rosi-short/preview",
+            {"set": {"nodes": 1}, "walltime": "00:30:00"},
+            token=TOKEN,
+        )
+        assert status == 200
+        assert cli_preview == mcp_preview == http_preview
+        preview_requests = [
+            req["body"]
+            for req in gateway.requests
+            if req["path"] == "/v1/targets/rosi-short/preview"
+        ]
+        assert preview_requests == [
+            {"set": {"nodes": 1}, "walltime": "00:30:00"},
+        ] * 3
+
+        job = {"job_id": "J7", "target": "rosi", "selector": "rosi-short", "state": "pending"}
+        gateway.set_response("POST", "/v1/targets/rosi-short/sbatch", job)
+        gateway.requests.clear()
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            ["--json", "target-sbatch", "rosi-short", "--set", "nodes=1"],
+            cfg=cfg,
+        )
+        cli_job = json.loads(capsys.readouterr().out)
+        mcp_job = await _call_mcp(
+            base,
+            "computeMCP_job_start",
+            {
+                "target": "rosi-short",
+                "kind": "private",
+                "overrides": {"nodes": 1},
+            },
+        )
+        status, http_job = await _raw_post(
+            base,
+            "/v1/targets/rosi-short/sbatch",
+            {"set": {"nodes": 1}},
+            token=TOKEN,
+        )
+        assert status == 200
+        assert cli_job == mcp_job == http_job
+        submit_requests = [
+            req["body"]
+            for req in gateway.requests
+            if req["path"] == "/v1/targets/rosi-short/sbatch"
+        ]
+        assert submit_requests == [{"set": {"nodes": 1}}] * 3
+
+        # Conflict: gateway 422 preset_locked with canonical path; CLI, MCP
+        # and HTTP all surface the same code/path (no value leak).
+        error = {
+            "code": "preset_locked",
+            "message": "request conflicts with a locked preset value at slurm.sbatch.time",
+            "path": "slurm.sbatch.time",
+            "reason": "value_conflict",
+            "correlation_id": "corr-42",
+        }
+        gateway.set_error("POST", "/v1/targets/rosi-short/preview", 422, error)
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_cli(
+                monkeypatch,
+                base,
+                [
+                    "target-sbatch", "rosi-short",
+                    "--walltime", "00:10:00", "--dry-run",
+                ],
+                cfg=cfg,
+            )
+        assert excinfo.value.code == 1
+        cli_error = json.loads(capsys.readouterr().err)
+        mcp_exc = await _call_mcp_error(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "rosi-short",
+                "kind": "private",
+                "walltime": "00:10:00",
+            },
+        )
+        mcp_error = _extract_json_object(str(mcp_exc))
+        status, http_error = await _raw_post(
+            base,
+            "/v1/targets/rosi-short/preview",
+            {"walltime": "00:10:00"},
+            token=TOKEN,
+        )
+        assert status == 422
+        for surface in (cli_error, mcp_error, http_error):
+            assert surface["code"] == "preset_locked"
+            assert surface["path"] == "slurm.sbatch.time"
+            assert surface["reason"] == "value_conflict"
+            assert surface["correlation_id"] == "corr-42"
+            assert "00:10:00" not in json.dumps(surface)
+
+        # Alias submit without queue/env/walltime flags still uses the
+        # structured error path so the path is surfaced.
+        gateway.set_error("POST", "/v1/targets/rosi-short/sbatch", 422, error)
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_cli(
+                monkeypatch,
+                base,
+                ["target-sbatch", "rosi-short", "--set", "nodes=2"],
+                cfg=cfg,
+            )
+        assert excinfo.value.code == 1
+        submit_error = json.loads(capsys.readouterr().err)
+        assert submit_error["code"] == "preset_locked"
+        assert submit_error["path"] == "slurm.sbatch.time"
+
+
+async def test_mcp_presence_forwards_explicit_null_and_rejects_null_overrides():
+    client = RecordingClient({"target": "rosi", "planned": {"plan": {}}})
+    server = build_server(client)
+    await server.call_tool(
+        "computeMCP_job_preview",
+        {
+            "target": "rosi-short",
+            "kind": "private",
+            "queue": None,
+            "environment": None,
+            "walltime": None,
+            "root_mode": None,
+            "clean_home": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi-short/preview",
+        {
+            "queue": None,
+            "environment": None,
+            "walltime": None,
+            "root_mode": None,
+            "clean_home": None,
+        },
+    )
+    # Omitted fields stay omitted (legacy byte-for-byte payload).
+    client.calls.clear()
+    await server.call_tool("computeMCP_job_preview", {"target": "rosi-short"})
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi-short/preview",
+        None,
+    )
+    # Start forwards explicit nulls too; shared still ignores clean_home and
+    # request_id from the shared payload contract.
+    client.calls.clear()
+    client.response = {"job_id": "J1", "state": "pending"}
+    await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi-short",
+            "kind": "private",
+            "queue": None,
+            "walltime": None,
+            "clean_home": None,
+            "request_id": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi-short/sbatch",
+        {
+            "queue": None,
+            "walltime": None,
+            "clean_home": None,
+            "request_id": None,
+        },
+    )
+    client.calls.clear()
+    await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi",
+            "kind": "shared",
+            "queue": None,
+            "clean_home": None,
+            "request_id": None,
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/shared",
+        {"queue": None},
+    )
+
+    # Null/false/zero/raw override values fail locally before any request.
+    client.calls.clear()
+    for arguments in (
+        {"target": "rosi", "kind": "private", "overrides": None},
+        {"target": "rosi", "kind": "private", "overrides": {"nodes": None}},
+        {"target": "rosi", "kind": "private", "overrides": {"nodes": False}},
+        {"target": "rosi", "kind": "private", "overrides": {"nodes": 0}},
+        {"target": "rosi", "kind": "private", "overrides": {"walltime": "00:30:00"}},
+        {"target": "bad/name", "kind": "private"},
+    ):
+        with pytest.raises(Exception):
+            await server.call_tool("computeMCP_job_start", arguments)
+    assert client.calls == []
+
+
+async def test_shim_rejects_invalid_target_before_http(monkeypatch, capsys):
+    seen = []
+
+    async def post(*a, **k):
+        seen.append((a, k))
+        raise AssertionError("gateway must not be contacted")
+
+    monkeypatch.setattr(slurm_cli, "_post_gateway", post)
+    args = slurm_cli.build_shim_parser().parse_args(
+        ["--target", "bad/name", "sinfo"]
+    )
+    rc = await slurm_cli._execute_view(args, base="http://x", token="t")
+    assert rc == 2
+    err = json.loads(capsys.readouterr().err)
+    assert err["code"] == "invalid_request"
+    assert seen == []
+
+
+async def test_http_duplicate_json_keys_rejected_before_preview(tmp_path):
+    async with real_gateway(tmp_path) as (_env, base):
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{base}/v1/targets/rosi/preview",
+                data=b'{"queue":"q-v100","queue":"q-v100"}',
+                headers={
+                    "Authorization": "Bearer tok-alpaka",
+                    "Content-Type": "application/json",
+                },
+            ) as response:
+                assert response.status == 400
+                payload = await response.json()
+                assert payload["code"] == "invalid_request"

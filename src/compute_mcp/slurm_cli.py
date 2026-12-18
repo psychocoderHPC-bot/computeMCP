@@ -226,7 +226,23 @@ def validate_environment_name(value: object) -> str | None:
         raise _invalid("'environment' must be a valid environment name") from exc
 
 
+def validate_target_selector(value: object, field: str = "target") -> str:
+    """Validate a target or preset-alias selector before any HTTP request.
+
+    Physical target names and preset aliases share the target identifier
+    grammar (literal dots are allowed via quoted TOML components).  This only
+    checks syntax; authorization and alias resolution stay in the gateway.
+    """
+    if not isinstance(value, str) or not value:
+        raise _invalid(f"'{field}' must be a valid target or alias name")
+    try:
+        return validate_target_name(value)
+    except ConfigError as exc:
+        raise _invalid(f"'{field}' must be a valid target or alias name") from exc
+
+
 def _validate_preset(value: object) -> str | None:
+    """Validate a legacy preset selector (legacy non-v2 targets only)."""
     if value is None:
         return None
     if not isinstance(value, str) or not value or "*" in value:
@@ -251,6 +267,8 @@ def validate_overrides(overrides: object) -> dict[str, object] | None:
             raise _invalid("unsupported override field")
     for key in sorted(overrides):
         value = overrides[key]
+        if value is None:
+            raise _invalid(f"override {key!r} must not be null")
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise _invalid(f"override {key!r} must be a positive integer")
@@ -397,42 +415,76 @@ def build_plan_body(
     request_id: str | None = None,
     kind: str | None = None,
     preset: str | None = None,
+    supplied: object = None,
 ) -> dict[str, object] | None:
     """Build the legacy preview/sbatch/shared body with queue/walltime added.
 
     The legacy override key stays ``set`` so old gateway payload contracts are
     byte-for-byte preserved when the new options are omitted.  ``environment``
     is additive and validated with the literal name grammar; ``preset`` is the
-    legacy selector forwarded only for legacy targets (canonical targets reject
-    it before dispatch).
+    legacy selector forwarded only for legacy targets (canonical targets and
+    preset aliases reject it before dispatch; closed v2 builders never emit
+    it).
+
+    ``supplied`` carries the caller's authoritative set of explicitly supplied
+    field names (for example from MCP presence-aware argument models).  A
+    supplied field with ``None`` is serialized as explicit JSON null rather
+    than silently omitted, so a gateway lock check can reject null instead of
+    treating it as absent.  Existing callers that omit ``supplied`` keep the
+    legacy omit-when-None behavior.
     """
+    supplied_names = frozenset(supplied) if supplied is not None else frozenset()
+
+    def was_supplied(name: str) -> bool:
+        return name in supplied_names or (
+            name == "overrides" and "set" in supplied_names
+        )
+
     body: dict[str, object] = {}
-    validated = validate_overrides(overrides)
-    if validated:
-        body["set"] = validated
+    if overrides is not None:
+        validated = validate_overrides(overrides)
+        if validated is not None and (validated or was_supplied("overrides")):
+            body["set"] = validated
+    elif was_supplied("overrides"):
+        raise _invalid("overrides must not be null")
     if root_mode is not None:
         if not isinstance(root_mode, str) or root_mode not in ("fakeroot", "clean"):
             raise _invalid("root_mode must be 'fakeroot' or 'clean'")
         body["root_mode"] = root_mode
+    elif was_supplied("root_mode"):
+        body["root_mode"] = None
     if clean_home is not None:
         _nonempty_str(clean_home, "clean_home")
         body["clean_home"] = clean_home
+    elif was_supplied("clean_home"):
+        body["clean_home"] = None
     if queue is not None:
         _nonempty_str(queue, "queue")
         body["queue"] = queue
-    environment_v = validate_environment_name(environment)
-    if environment_v is not None:
-        body["environment"] = environment_v
+    elif was_supplied("queue"):
+        body["queue"] = None
+    if environment is not None:
+        environment_v = validate_environment_name(environment)
+        if environment_v is not None:
+            body["environment"] = environment_v
+    elif was_supplied("environment"):
+        body["environment"] = None
     if walltime is not None:
         _nonempty_str(walltime, "walltime")
         body["walltime"] = walltime
+    elif was_supplied("walltime"):
+        body["walltime"] = None
     if request_id is not None:
         _nonempty_str(request_id, "request_id")
         body["request_id"] = request_id
+    elif was_supplied("request_id"):
+        body["request_id"] = None
     if kind is not None and kind != "private":
         if kind not in ("private", "shared"):
             raise _invalid("kind must be 'private' or 'shared'")
         body["kind"] = kind
+    elif kind is None and was_supplied("kind"):
+        body["kind"] = None
     preset_v = _validate_preset(preset)
     if preset_v is not None:
         body["preset"] = preset_v
@@ -551,6 +603,11 @@ def parse_gateway_error_payload(status: int, text: str) -> dict[str, object]:
     payload: dict[str, object] = {"code": code, "message": message}
     if retry_after is not None:
         payload["retry_after"] = retry_after
+    # Additive safe structured fields (preset lock path/reason, correlation).
+    for additive in ("path", "reason", "correlation_id"):
+        value = candidate.get(additive)
+        if isinstance(value, str) and value:
+            payload[additive] = value[:500]
     return payload
 
 
@@ -954,6 +1011,7 @@ async def _execute_view(
 ) -> int:
     try:
         operation, body = _view_operation(args)
+        selector = validate_target_selector(args.target)
     except InterfaceError as exc:
         print(json.dumps(exc.to_dict(), sort_keys=True), file=sys.stderr)
         return 2
@@ -969,7 +1027,7 @@ async def _execute_view(
         page = await _post_gateway(
             base,
             token,
-            f"/v1/targets/{args.target}/slurm",
+            f"/v1/targets/{selector}/slurm",
             body,
         )
     except GatewayHTTPError as exc:

@@ -29,6 +29,7 @@ import logging
 import os
 import sys
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 
 import aiohttp
@@ -57,6 +58,8 @@ from .slurm_cli import (
     render_diagnosis,
     render_inspection_page,
     render_test_result,
+    validate_overrides,
+    validate_target_selector,
 )
 from .slurm_policy import PolicyError
 
@@ -158,11 +161,16 @@ def _resolve_timeout(
         return action_timeout
     if getattr(args, "timeout", None) is not None:
         return args.timeout
-    provisions = [
-        config.targets[name].provision_timeout
-        for name in target_names
-        if name in config.targets and config.targets[name].provision_timeout > 0
-    ]
+    provisions = []
+    for selector in target_names:
+        physical = selector
+        if physical not in config.targets:
+            physical = _alias_physical_target(config, selector) or selector
+        if (
+            physical in config.targets
+            and config.targets[physical].provision_timeout > 0
+        ):
+            provisions.append(config.targets[physical].provision_timeout)
     if provisions:
         return max(provisions) + PROVISION_HANDSHAKE_MARGIN
     return DEFAULT_TIMEOUT
@@ -486,28 +494,53 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
 def _parse_overrides(entries: list[str] | None) -> dict | None:
     """Parse repeated ``--set key=value`` entries into an override dict.
 
-    Malformed entries (no ``=``, empty key) are rejected here; unknown keys and
-    invalid values are rejected by the allocation layer on the gateway, so the
-    CLI does not duplicate that vocabulary.  Returns ``None`` when no entry was
-    given, keeping the request body byte-for-byte as before.
+    Every entry is collected before mapping: a repeated key is rejected even
+    when the numeric value would normalize to the same number, so a
+    last-write-wins dict can never hide a duplicate or conflicting spelling.
+    Malformed entries, unknown/raw keys, container/boolean/null values and
+    alternate walltime slots are rejected locally with a structured
+    ``invalid_request`` before any gateway request.  A single normalized value
+    is forwarded once; lock conflicts are decided by the gateway and surface
+    as ``preset_locked`` with the canonical path.  Returns ``None`` when no
+    entry was given, keeping the request body byte-for-byte as before.
     """
     if not entries:
         return None
-    overrides: dict = {}
+    collected: dict[str, object] = {}
+    seen: set[str] = set()
     for entry in entries:
         key, sep, value = entry.partition("=")
         key = key.strip()
         if not sep or not key:
-            raise SystemExit(
-                f"malformed --set {entry!r}: expected KEY=VALUE "
-                "(e.g. --set gpus-per-node=2)"
+            _fail_structured(
+                {
+                    "code": "invalid_request",
+                    "message": (
+                        f"malformed --set {entry!r}: expected KEY=VALUE "
+                        "(e.g. --set gpus-per-node=2)"
+                    ),
+                },
+                code=2,
             )
+        if key in seen:
+            _fail_structured(
+                {
+                    "code": "invalid_request",
+                    "message": f"duplicate --set key {key!r}",
+                },
+                code=2,
+            )
+        seen.add(key)
         # A shell/argparse value is always a string; numeric-looking values are
         # handed to the gateway as integers so the allocation layer's type
         # checks accept them.  Memory quantities (e.g. 100G) and mode names stay
-        # strings.  Unknown keys still fail in the allocation layer.
-        overrides[key] = int(value) if value.isdigit() else value
-    return overrides
+        # strings.
+        collected[key] = int(value) if value.isdigit() else value
+    try:
+        validated = validate_overrides(collected)
+    except InterfaceError as exc:
+        _fail_structured(exc.to_dict(), code=2)
+    return validated or {}
 
 
 def _option_value_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
@@ -851,7 +884,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")
 
-    p = sub.add_parser("target-connect", help="connect a target")
+    p = sub.add_parser(
+        "target-connect",
+        help="connect a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--2fa",
@@ -874,7 +910,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="preview the allocation without connecting (no allocation)",
     )
 
-    p = sub.add_parser("target-refresh", help="refresh a target")
+    p = sub.add_parser(
+        "target-refresh",
+        help="refresh a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
@@ -889,11 +928,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="preview the allocation without connecting (no allocation)",
     )
-    p = sub.add_parser("target-stop", help="stop a target")
+    p = sub.add_parser(
+        "target-stop",
+        help="stop a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
 
     p = sub.add_parser(
-        "target-open", help="open or reuse a target's login route (never submits)"
+        "target-open",
+        help="open or reuse a physical target's login route (never submits; "
+        "preset aliases are not accepted)",
     )
     p.add_argument("target")
     p.add_argument(
@@ -916,7 +960,11 @@ def build_parser() -> argparse.ArgumentParser:
                    default=argparse.SUPPRESS, metavar="SECONDS",
                    help="override the request timeout")
 
-    p = sub.add_parser("target-shared", help="start or reuse a target's shared job")
+    p = sub.add_parser(
+        "target-shared",
+        help="start or reuse a physical target's shared job (preset aliases "
+        "are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
@@ -949,7 +997,12 @@ def build_parser() -> argparse.ArgumentParser:
                    default=argparse.SUPPRESS, metavar="SECONDS",
                    help="override the request timeout")
 
-    p = sub.add_parser("target-sbatch", help="submit a private Slurm job")
+    p = sub.add_parser(
+        "target-sbatch",
+        help="submit a private Slurm job; TARGET may be a physical target or "
+        "a granted locked preset alias (private preview/submit only; locked "
+        "fields must be omitted or equal after normalization)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
@@ -996,7 +1049,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "slurm-inspect",
-        help="inspect managed Slurm views through the gateway",
+        help="inspect managed Slurm views through the gateway (physical "
+        "targets only; preset aliases are not accepted)",
     )
     p.add_argument("target")
     p.add_argument(
@@ -1027,7 +1081,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "target-draft",
-        help="generate an offline draft target for a physical partition",
+        help="generate an offline draft target for a physical partition "
+        "(physical source target only; preset aliases are not accepted)",
     )
     p.add_argument("source_target")
     p.add_argument(
@@ -1076,7 +1131,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "target-sbatch-test",
-        help="run a dedicated scheduler TEST_ONLY validation (never submits)",
+        help="run a dedicated scheduler TEST_ONLY validation (never submits; "
+        "physical targets only, preset aliases are not accepted)",
     )
     p.add_argument("target")
     p.add_argument(
@@ -1343,6 +1399,151 @@ async def _structured_request(
     )
 
 
+def _config_preset_aliases(config: GatewayConfig) -> set[str]:
+    """Return alias names the loaded local config knows about.
+
+    Works with the Task B/C config objects when present (``preset_definitions``
+    and the frozen snapshot ``presets.definitions``/``grants``) and degrades to
+    an empty set on pre-preset configs.  Only names are read; values and
+    hidden grants are never displayed.
+    """
+    aliases: set[str] = set()
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        aliases.update(str(key) for key in definitions)
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    if presets is not None:
+        resolved = getattr(presets, "definitions", None)
+        if isinstance(resolved, Mapping):
+            aliases.update(str(key) for key in resolved)
+        grants = getattr(presets, "grants", None)
+        if isinstance(grants, Mapping):
+            for key in grants:
+                if isinstance(key, tuple) and len(key) == 2:
+                    aliases.add(str(key[1]))
+                elif isinstance(key, str):
+                    aliases.add(key)
+    raw = getattr(config, "raw", None)
+    if (
+        getattr(config, "config_version", 1) == 2
+        and isinstance(raw, Mapping)
+        and isinstance(raw.get("presets"), Mapping)
+    ):
+        aliases.update(str(key) for key in raw["presets"])
+    return aliases
+
+
+def _alias_definition(config: GatewayConfig, alias: str):
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        return definitions.get(alias)
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    resolved = getattr(presets, "definitions", None)
+    if isinstance(resolved, Mapping):
+        return resolved.get(alias)
+    return None
+
+
+def _alias_physical_target(config: GatewayConfig, alias: str) -> str | None:
+    definition = _alias_definition(config, alias)
+    target = getattr(definition, "target", None)
+    if isinstance(target, str) and target:
+        return target
+    return None
+
+
+def _is_alias_selector(config: GatewayConfig, target: str) -> bool:
+    return target in _config_preset_aliases(config)
+
+
+def _config_preset_granted(
+    config: GatewayConfig, client_id: str | None, alias: str
+) -> bool | None:
+    """Return grant presence for ``client_id``/``alias`` if config knows it.
+
+    ``None`` means the local config carries no grant metadata (e.g. a
+    hand-built config in front of a live gateway); callers then fail closed on
+    the requested surface while the gateway remains the live authority.
+    """
+    if not client_id:
+        return None
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    if presets is not None:
+        getter = getattr(presets, "get_grant", None)
+        if callable(getter):
+            try:
+                return getter(client_id, alias) is not None
+            except Exception:
+                return None
+        grants = getattr(presets, "grants", None)
+        if isinstance(grants, Mapping):
+            return (client_id, alias) in grants
+    client = None
+    clients = getattr(config, "clients", None)
+    if isinstance(clients, Mapping):
+        client = clients.get(client_id)
+    preset_grants = getattr(client, "preset_grants", None)
+    if isinstance(preset_grants, Mapping):
+        return alias in preset_grants
+    return None
+
+
+def _reject_alias_surface(
+    config: GatewayConfig,
+    target: str,
+    *,
+    command: str,
+    client_id: str | None = None,
+) -> None:
+    """Reject an alias selector locally on a non-private-preview/submit surface.
+
+    Authorized/granted aliases see ``operation_denied``; aliases known but not
+    granted to the selected local client use the same non-enumerating
+    ``not_found`` answer as the gateway.  The gateway still validates the live
+    configuration and remains the authority.
+    """
+    if not _is_alias_selector(config, target):
+        return
+    granted = _config_preset_granted(config, client_id, target)
+    if granted is False:
+        _fail_structured(
+            {
+                "code": "not_found",
+                "message": "the requested object is not available",
+            },
+            code=2,
+        )
+    _fail_structured(
+        {
+            "code": "operation_denied",
+            "message": (
+                f"preset alias selectors are not supported for {command}; "
+                "private preview and submit are the only alias operations"
+            ),
+        },
+        code=2,
+    )
+
+
+def _reject_alias_target_keys(
+    config: GatewayConfig,
+    mapping: object,
+    *,
+    command: str,
+    client_id: str | None,
+) -> None:
+    if not isinstance(mapping, Mapping):
+        return
+    for key in mapping:
+        if isinstance(key, str):
+            _reject_alias_surface(
+                config, key, command=command, client_id=client_id
+            )
+
+
 def _target_is_canonical_v2(config: GatewayConfig, target: str) -> bool:
     """True when the loaded local config declares ``target`` as canonical v2.
 
@@ -1372,13 +1573,16 @@ def _reject_canonical_preset(
     """
     if preset is None:
         return
-    if _target_is_canonical_v2(config, target):
+    if _target_is_canonical_v2(config, target) or _is_alias_selector(
+        config, target
+    ):
         _fail_structured(
             {
                 "code": "invalid_request",
                 "message": (
-                    "preset selectors are not supported on canonical targets; "
-                    "use --queue and --environment"
+                    "preset selectors are not supported on canonical targets "
+                    "or preset aliases; use --queue and --environment or a "
+                    "granted alias selector"
                 ),
             },
             code=2,
@@ -1387,6 +1591,13 @@ def _reject_canonical_preset(
         "warning: --preset is deprecated; legacy preset selector preserved",
         file=sys.stderr,
     )
+
+
+def _checked_selector(value: object, field: str = "target") -> str:
+    try:
+        return validate_target_selector(value, field)
+    except InterfaceError as exc:
+        _fail_structured(exc.to_dict(), code=2)
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -1463,6 +1674,21 @@ async def _run(args: argparse.Namespace) -> int:
                     payload["job_limits"] = limits
                 if grants:
                     payload.update(grants)
+            for key in (
+                "access",
+                "job_limits",
+                "allowed_queues",
+                "queue_limits",
+                "slurm_discovery",
+                "slurm_tests",
+                "shared_create",
+            ):
+                _reject_alias_target_keys(
+                    config,
+                    payload.get(key),
+                    command="approve",
+                    client_id=getattr(args, "client", None),
+                )
             body = await control.request(
                 "POST", f"/v1/enroll-requests/{args.request_id}/approve",
                 json_body=payload or None,
@@ -1478,6 +1704,11 @@ async def _run(args: argparse.Namespace) -> int:
             )
             _emit(args, body, lambda b: f"denied {b['request_id']}")
         elif cmd == "target-connect":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(args.overrides)
             if args.dry_run:
                 payload = _target_body(factor, overrides)
@@ -1495,6 +1726,11 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_target(args, body)
         elif cmd == "target-refresh":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(args.overrides)
             if getattr(args, "dry_run", False):
                 payload = _target_body(None, overrides)
@@ -1512,9 +1748,19 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_target(args, body)
         elif cmd == "target-stop":
-            body = await control.request("POST", f"/v1/targets/{args.target}/stop")
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            body = await control.request("POST", f"/v1/targets/{target}/stop")
             _emit(args, body, lambda b: f"{b['name']} -> {b['state']}")
         elif cmd == "target-open":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(getattr(args, "overrides", None))
             if getattr(args, "dry_run", False):
                 # A dry-run must never open the route; reuse the preview path.
@@ -1532,8 +1778,13 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_route(args, body)
         elif cmd == "target-shared":
+            target = _checked_selector(args.target)
             _reject_canonical_preset(
-                config, args.target, getattr(args, "preset", None)
+                config, target, getattr(args, "preset", None)
+            )
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
             )
             overrides = _parse_overrides(args.overrides)
             try:
@@ -1572,8 +1823,9 @@ async def _run(args: argparse.Namespace) -> int:
                 )
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
+            target = _checked_selector(args.target)
             _reject_canonical_preset(
-                config, args.target, getattr(args, "preset", None)
+                config, target, getattr(args, "preset", None)
             )
             overrides = _parse_overrides(args.overrides)
             try:
@@ -1595,36 +1847,54 @@ async def _run(args: argparse.Namespace) -> int:
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
+            alias_target = _is_alias_selector(config, target)
             if args.dry_run:
                 # Strictly offline: only the read-only preview endpoint is
                 # called; no route open, scheduler RPC or config mutation.
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
-                    json_body=payload,
-                    timeout=_resolve_timeout(args, config, [args.target]),
-                )
+                # Alias previews use the structured error path so a
+                # preset_locked conflict surfaces its code/path; legacy direct
+                # calls keep their historical error text.
+                if alias_target:
+                    body = await _structured_request(control,
+                        "POST", f"/v1/targets/{target}/preview",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
+                else:
+                    body = await control.request(
+                        "POST", f"/v1/targets/{target}/preview",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
                 _emit_preview(args, body)
             else:
                 # Preserve the exact legacy error/output contract for calls
-                # that do not use the new managed queue/environment selectors.
+                # that do not use the new managed queue/environment selectors
+                # or an alias selector.
                 if (
-                    args.queue is not None
+                    alias_target
+                    or args.queue is not None
                     or getattr(args, "environment", None) is not None
                     or args.walltime is not None
                 ):
                     body = await _structured_request(control,
-                        "POST", f"/v1/targets/{args.target}/sbatch",
+                        "POST", f"/v1/targets/{target}/sbatch",
                         json_body=payload,
-                        timeout=_resolve_timeout(args, config, [args.target]),
+                        timeout=_resolve_timeout(args, config, [target]),
                     )
                 else:
                     body = await control.request(
-                        "POST", f"/v1/targets/{args.target}/sbatch",
+                        "POST", f"/v1/targets/{target}/sbatch",
                         json_body=payload,
-                        timeout=_resolve_timeout(args, config, [args.target]),
+                        timeout=_resolve_timeout(args, config, [target]),
                     )
                 _emit_job(args, body)
         elif cmd == "slurm-inspect":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             try:
                 payload = build_inspection_body(
                     args.operation,
@@ -1638,7 +1908,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(args.target)}/slurm",
+                f"/v1/targets/{urllib.parse.quote(target)}/slurm",
                 json_body=payload,
             )
             if args.json:
@@ -1646,6 +1916,16 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 print(render_inspection_page(args.operation, body))
         elif cmd == "target-draft":
+            source_target = _checked_selector(args.source_target, "source_target")
+            _reject_alias_surface(
+                config, source_target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            if isinstance(args.name, str) and _is_alias_selector(config, args.name):
+                _reject_alias_surface(
+                    config, args.name, command=cmd,
+                    client_id=getattr(args, "client", None),
+                )
             try:
                 association = _association_from_args(args)
                 payload = build_draft_body(
@@ -1661,7 +1941,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(args.source_target)}/drafts",
+                f"/v1/targets/{urllib.parse.quote(source_target)}/drafts",
                 json_body=payload,
             )
             if args.json:
@@ -1669,6 +1949,11 @@ async def _run(args: argparse.Namespace) -> int:
             else:
                 print(render_artifacts(body))
         elif cmd == "target-sbatch-test":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             try:
                 payload = build_sbatch_test_body(
                     draft_id=args.draft_id,
@@ -1684,9 +1969,9 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(args.target)}/sbatch-test",
+                f"/v1/targets/{urllib.parse.quote(target)}/sbatch-test",
                 json_body=payload,
-                timeout=_resolve_timeout(args, config, [args.target]),
+                timeout=_resolve_timeout(args, config, [target]),
             )
             _emit_test_result(args, body)
             # CLI exits zero only for a passed scheduler test.
@@ -1759,6 +2044,12 @@ async def _client_action(
     args, control: Control, config: GatewayConfig, action: str
 ) -> None:
     name = args.name
+    if getattr(args, "target", None):
+        _reject_alias_surface(
+            config, args.target,
+            command=f"client-{action}",
+            client_id=getattr(args, "client", None),
+        )
     body = await control.request("GET", f"/v1/clients/{name}")
     if action == "kill":
         result = await control.request("DELETE", f"/v1/clients/{name}/sessions")
@@ -1952,6 +2243,16 @@ def _job_lines(job: dict) -> list[str]:
     for key in ("environment", "deployment_id", "recipe_build_revision"):
         if job.get(key) is not None:
             lines.append(f"{key}: {job.get(key)}")
+    # Additive locked-preset provenance fields only when present; parent
+    # chains stay hidden so ungranted ancestor aliases are not disclosed.
+    for key in (
+        "selector",
+        "preset_alias",
+        "preset_binding_digest",
+        "preset_lock_digest",
+    ):
+        if job.get(key) is not None:
+            lines.append(f"{key}: {_display_text(job.get(key))}")
     selectors = job.get("requested_selectors")
     if isinstance(selectors, dict) and selectors:
         lines.append(
@@ -2011,12 +2312,20 @@ def _emit_jobs(args, body: dict) -> None:
     if not jobs:
         print("no jobs")
         return
-    print(
+    show_selector = any(
+        isinstance(job, dict)
+        and (job.get("selector") is not None or job.get("preset_alias") is not None)
+        for job in jobs
+    )
+    header = (
         f"{'JOB_ID':<22}{'TARGET':<16}{'KIND':<8}{'STATE':<12}"
         f"{'SLURM_JOB_ID':<16}CLUSTER"
     )
+    if show_selector:
+        header += " SELECTOR"
+    print(header)
     for job in jobs:
-        print(
+        row = (
             f"{str(job.get('job_id') or '-'):<22}"
             f"{str(job.get('target') or '-'):<16}"
             f"{str(job.get('kind') or '-'):<8}"
@@ -2024,6 +2333,11 @@ def _emit_jobs(args, body: dict) -> None:
             f"{str(job.get('slurm_job_id') or '-'):<16}"
             f"{job.get('cluster') or '-'}"
         )
+        if show_selector:
+            row += " " + (
+                f"{str(job.get('selector') or job.get('preset_alias') or '-'):<16}"
+            )
+        print(row)
 
 
 def _preview_lookup(body: dict, *keys):
@@ -2076,6 +2390,25 @@ def _emit_preview(args, body: dict) -> None:
     if body.get("needs_refresh"):
         print("needs_refresh: true")
 
+    # Additive locked-preset selector/binding/window fields.  Only fields
+    # actually present are rendered (no invented defaults), and values are
+    # JSON-safe escaped/sanitized so sanitized gateway payloads stay sanitized.
+    for label in ("selector", "physical_target", "preset"):
+        value = _preview_lookup(body, label)
+        if value is not None:
+            print(f"{label}: {_preview_display(value)}")
+    for label in (
+        "preset_locks",
+        "preset_binding_digest",
+        "preset_lock_digest",
+    ):
+        value = _preview_lookup(body, label)
+        if value is not None:
+            print(f"{label}: {_preview_display(value)}")
+    budgets = _preview_lookup(body, "budgets")
+    if budgets is not None:
+        print(f"budgets: {_preview_display(budgets)}")
+
     # Root mode, home selection, shared reuse/conflict and private quota are
     # part of the design's preview contract (design section 8).  The current
     # gateway preview route does not return them yet, so missing fields render
@@ -2103,6 +2436,10 @@ def _emit_preview(args, body: dict) -> None:
             f"  quota_remaining: unavailable code={code}; "
             "admission blocked (fail closed until state is reconciled)"
         )
+    elif isinstance(quota_remaining, dict):
+        preset_slots = quota_remaining.get("preset_slots")
+        if preset_slots is not None:
+            print(f"  preset_slots: {_preview_display(preset_slots)}")
     for label, keys in (
         ("environment", ("environment",)),
         ("deployment_id", ("deployment_id",)),
@@ -2170,6 +2507,31 @@ def _rights_lines(summary: object, *, indent: str = "") -> list[str]:
                 f"{name}={limits[name]}" for name in sorted(limits)
             )
             lines.append(f"{indent}  environment-limits: {rendered}")
+        presets = info.get("presets") or {}
+        if isinstance(presets, dict):
+            for alias in sorted(presets):
+                preset = presets[alias] or {}
+                if not isinstance(preset, dict):
+                    continue
+                parts: list[str] = []
+                for key in ("fixed_pair", "runnable", "can_submit"):
+                    if key in preset:
+                        parts.append(
+                            f"{key.replace('_', '-')}="
+                            f"{'yes' if preset.get(key) else 'no'}"
+                        )
+                max_jobs = preset.get("max_jobs", preset.get("max-jobs"))
+                if max_jobs is not None:
+                    parts.append(f"max-jobs={max_jobs}")
+                locks = preset.get("locks")
+                if isinstance(locks, dict) and locks:
+                    parts.append(
+                        "locks=" + json.dumps(locks, sort_keys=True)
+                    )
+                suffix = (" " + " ".join(parts)) if parts else ""
+                lines.append(
+                    f"{indent}  preset {_display_text(alias)}:{suffix}"
+                )
         queues = info.get("queues") or {}
         if not isinstance(queues, dict):
             continue

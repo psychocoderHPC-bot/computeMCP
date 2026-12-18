@@ -51,6 +51,30 @@ def _parse_system(value: str | None) -> list[str]:
     return [item.strip() for item in value.replace(" ", "").split(",") if item.strip()]
 
 
+def _validate_system_targets(targets: list[str]) -> list[str]:
+    """Validate the physical-target enrollment allow-list.
+
+    ``--system`` accepts physical target identifiers (or the documented ``*``
+    wildcard); preset aliases are never resolved to physical targets here and
+    cannot be used to widen enrollment.  Alias-shaped names are sent verbatim
+    and the gateway rejects them as unknown physical targets.
+    """
+    from .config import ConfigError, validate_target_name
+
+    validated: list[str] = []
+    for item in targets:
+        if item == "*":
+            validated.append(item)
+            continue
+        try:
+            validated.append(validate_target_name(item))
+        except ConfigError as exc:
+            raise HandshakeError(
+                f"invalid --system target {item!r}: {exc}"
+            ) from None
+    return validated
+
+
 async def _request_enrollment(
     base: str, client_id: str, targets: list[str], label: str | None, timeout: float
 ) -> dict:
@@ -164,8 +188,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"gateway port (default: {DEFAULT_PORT})")
     parser.add_argument(
         "--system",
-        help="comma-separated target allow-list, e.g. 'hal,fwk394'; "
-        "omit for an empty ACL (* = all targets)",
+        help="comma-separated physical target allow-list, e.g. "
+        "'hal,fwk394'; omit for an empty ACL (* = all targets). Preset "
+        "aliases are not accepted for enrollment and cannot widen this list.",
     )
     parser.add_argument("--label", help="human-readable label for this client")
     parser.add_argument(
@@ -190,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _run(args: argparse.Namespace) -> int:
     base = _build_gateway_url(args)
-    targets = _parse_system(args.system)
+    targets = _validate_system_targets(_parse_system(args.system))
 
     print(f"Requesting access to {base} as client {args.client_id!r}")
     print(f"targets: {', '.join(targets) or '(empty - no systems)'}")

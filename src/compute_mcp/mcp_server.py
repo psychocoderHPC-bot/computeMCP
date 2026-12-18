@@ -19,6 +19,7 @@ import os
 import posixpath
 import re
 import sys
+from contextvars import ContextVar
 from typing import Any, IO, Literal
 
 import aiohttp
@@ -36,6 +37,7 @@ from .slurm_cli import (
     attach_multi_node_scope,
     multi_node_scope_notice,
     parse_gateway_error_payload,
+    validate_target_selector,
 )
 from .slurm_policy import PolicyError
 
@@ -100,11 +102,21 @@ class GatewayToolError(ToolError):
     """Stable structured error surfaced by the new Slurm MCP tools."""
 
     def __init__(
-        self, code: str, message: str, retry_after: int | None = None
+        self,
+        code: str,
+        message: str,
+        retry_after: int | None = None,
+        *,
+        path: str | None = None,
+        reason: str | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         self.code = code
         self.message = message
         self.retry_after = retry_after
+        self.path = path
+        self.reason = reason
+        self.correlation_id = correlation_id
         super().__init__(_json.dumps(self.to_dict(), sort_keys=True))
 
     def to_dict(self) -> dict[str, object]:
@@ -114,7 +126,42 @@ class GatewayToolError(ToolError):
         }
         if self.retry_after is not None:
             payload["retry_after"] = self.retry_after
+        if self.path is not None:
+            payload["path"] = self.path
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        if self.correlation_id is not None:
+            payload["correlation_id"] = self.correlation_id
         return payload
+
+
+def _gateway_tool_error_from_payload(
+    payload: dict[str, object],
+    *,
+    default_code: str = "gateway_error",
+    default_message: str = "gateway error",
+) -> GatewayToolError:
+    retry = payload.get("retry_after")
+    retry_after = (
+        retry
+        if isinstance(retry, int) and not isinstance(retry, bool)
+        else None
+    )
+    path = payload.get("path")
+    reason = payload.get("reason")
+    correlation = payload.get("correlation_id")
+    return GatewayToolError(
+        str(payload.get("code", default_code)),
+        str(payload.get("message", default_message)),
+        retry_after,
+        path=path if isinstance(path, str) and path else None,
+        reason=reason if isinstance(reason, str) and reason else None,
+        correlation_id=(
+            correlation
+            if isinstance(correlation, str) and correlation
+            else None
+        ),
+    )
 
 
 def _interface_error_payload(exc: BaseException) -> dict[str, object]:
@@ -130,13 +177,10 @@ def _local_validate(fn):
         return fn()
     except (InterfaceError, PolicyError) as exc:
         payload = _interface_error_payload(exc)
-        raise GatewayToolError(
-            str(payload.get("code", "invalid_request")),
-            str(payload.get("message", "invalid request")),
-            payload.get("retry_after")
-            if isinstance(payload.get("retry_after"), int)
-            and not isinstance(payload.get("retry_after"), bool)
-            else None,
+        raise _gateway_tool_error_from_payload(
+            payload,
+            default_code="invalid_request",
+            default_message="invalid request",
         ) from None
 
 
@@ -155,13 +199,8 @@ async def _request_structured(
         )
     except GatewayRequestError as exc:
         payload = parse_gateway_error_payload(exc.status, exc.text)
-        raise GatewayToolError(
-            str(payload.get("code", "gateway_error")),
-            str(payload.get("message", "gateway error")),
-            payload.get("retry_after")
-            if isinstance(payload.get("retry_after"), int)
-            and not isinstance(payload.get("retry_after"), bool)
-            else None,
+        raise _gateway_tool_error_from_payload(
+            payload, default_code="gateway_error"
         ) from None
     except RuntimeError as exc:
         matched = re.search(r"failed with (\d+):\s*(.*)", str(exc), re.S)
@@ -169,13 +208,8 @@ async def _request_structured(
             payload = parse_gateway_error_payload(
                 int(matched.group(1)), matched.group(2)
             )
-            raise GatewayToolError(
-                str(payload.get("code", "gateway_error")),
-                str(payload.get("message", "gateway error")),
-                payload.get("retry_after")
-                if isinstance(payload.get("retry_after"), int)
-                and not isinstance(payload.get("retry_after"), bool)
-                else None,
+            raise _gateway_tool_error_from_payload(
+                payload, default_code="gateway_error"
             ) from None
         raise GatewayToolError(
             "gateway_unavailable", "gateway request failed"
@@ -517,6 +551,49 @@ def _client_from_env() -> GatewayClient:
     return GatewayClient(url, token)
 
 
+_SUPPLIED_FIELDS: ContextVar[frozenset[str]] = ContextVar(
+    "compute_mcp_supplied_fields", default=frozenset()
+)
+
+
+def _take_supplied_fields() -> frozenset[str]:
+    """Return then clear the raw tool argument keys supplied by the caller."""
+    supplied = _SUPPLIED_FIELDS.get()
+    _SUPPLIED_FIELDS.set(frozenset())
+    return supplied
+
+
+def _install_presence_tracking(
+    server: MCPServer, names: tuple[str, ...]
+) -> None:
+    """Record which tool arguments were explicitly supplied before validation.
+
+    The MCP SDK validates arguments into a Pydantic model and passes every
+    field (including unset defaults) to the tool function.  Wrapping the
+    metadata validator preserves the caller's key set so explicit JSON null is
+    forwarded instead of being collapsed into an omitted field.
+    """
+    for name in names:
+        tool = server._tool_manager.get_tool(name)
+        if tool is None:  # pragma: no cover - registration guard
+            continue
+        metadata = tool.fn_metadata
+        original = metadata.validate_arguments
+
+        def make_validator(orig):
+            def validate_arguments(arguments):
+                supplied = frozenset(arguments.keys())
+                result = orig(arguments)
+                _SUPPLIED_FIELDS.set(supplied)
+                return result
+
+            return validate_arguments
+
+        object.__setattr__(
+            metadata, "validate_arguments", make_validator(original)
+        )
+
+
 def _close_tool_schemas(server: MCPServer, names: tuple[str, ...]) -> None:
     """Make the new Slurm tool argument models reject unknown extra fields."""
     from pydantic import ConfigDict
@@ -701,8 +778,16 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `kind="private"` submits one private Slurm job owned by this client
         and consumes one quota slot; it is rejected on a non-Slurm target.
+        `target` may be a physical target name or a granted locked preset
+        alias. Alias selectors work only for private preview/submit; shared
+        jobs, tests, inspection, drafts and admin operations deny aliases.
+        Locked fields must be omitted or supplied once with the same
+        normalized value; a conflict returns `preset_locked` with the safe
+        canonical path. There is no separate `preset` tool argument.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
+        Keys are retained and explicitly supplied null, boolean, container or
+        unknown values are rejected instead of being treated as omitted.
         A multi-node allocation reserves all requested nodes, but computeMCP
         launches the container and relay on the first allocated node only;
         per-node container steps and system MPI are deferred (the allocation
@@ -724,17 +809,25 @@ def build_server(client: GatewayClient) -> MCPServer:
         carry a stable code and safe message; shared/private submissions on a
         policy-enabled target never honor raw or nested parameters.
         """
+        supplied = _take_supplied_fields()
+        selector = _local_validate(
+            lambda: validate_target_selector(target)
+        )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
+        supplied = supplied - {"target", "kind"}
+        if kind == "shared":
+            supplied = supplied - {"clean_home", "request_id"}
         body = _local_validate(
             lambda: build_plan_body(
-                overrides=overrides or None,
-                root_mode=root_mode or None,
-                clean_home=(clean_home or None) if kind == "private" else None,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home if kind == "private" else None,
                 queue=queue,
                 environment=environment,
                 walltime=walltime,
-                request_id=(request_id or None) if kind == "private" else None,
+                request_id=request_id if kind == "private" else None,
+                supplied=supplied,
             )
         )
         requested_nodes = (
@@ -744,7 +837,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
         if kind == "shared":
             result = await _request_structured(
-                client, "POST", f"/v1/targets/{target}/shared", json=body
+                client, "POST", f"/v1/targets/{selector}/shared", json=body
             )
             result = _split_route_job(result)
             nodes = requested_nodes
@@ -763,7 +856,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                     nodes = resources.get("nodes")
             return attach_multi_node_scope(result, nodes)
         result = await _request_structured(
-            client, "POST", f"/v1/targets/{target}/sbatch", json=body
+            client, "POST", f"/v1/targets/{selector}/sbatch", json=body
         )
         nodes = requested_nodes
         if isinstance(result, dict):
@@ -799,22 +892,37 @@ def build_server(client: GatewayClient) -> MCPServer:
         job or changes configuration. Queue-local environments are resolved by
         the gateway policy; hidden names are indistinguishable from absent
         ones.
+
+        `target` may be a physical target name or a granted locked preset
+        alias. Only private preview/submit accepts alias selectors; a shared
+        alias preview is denied by the gateway. Omitted fields stay omitted
+        while explicitly supplied null values are forwarded for lock
+        checking; locked fields must be omitted or match once after native
+        normalization, otherwise `preset_locked` returns the canonical path.
+        Additive preview fields (`selector`, `physical_target`, `preset`,
+        `preset_locks`, binding/lock digests and `budgets`) pass through when
+        the gateway provides them. There is no `preset` tool argument.
         """
+        supplied = _take_supplied_fields()
+        selector = _local_validate(
+            lambda: validate_target_selector(target)
+        )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
         body = _local_validate(
             lambda: build_plan_body(
-                overrides=overrides or None,
-                root_mode=root_mode or None,
-                clean_home=clean_home or None,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
                 queue=queue,
                 environment=environment,
                 walltime=walltime,
                 kind=kind,
+                supplied=supplied,
             )
         )
         result = await _request_structured(
-            client, "POST", f"/v1/targets/{target}/preview", json=body
+            client, "POST", f"/v1/targets/{selector}/preview", json=body
         )
         requested_nodes = (
             overrides.get("nodes")
@@ -881,8 +989,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         filter and policy revision. Responses are sanitized rows with
         unavailable/stale/zero-capacity flags; hidden records are
         indistinguishable from absent ones. This tool never runs a host
-        command and never exposes raw scheduler text.
+        command and never exposes raw scheduler text. Preset aliases are not
+        accepted for raw inspection; use a physical target name here.
         """
+        selector = _local_validate(
+            lambda: validate_target_selector(target)
+        )
         body = _local_validate(
             lambda: build_inspection_body(
                 operation,
@@ -894,7 +1006,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             )
         )
         return await _request_structured(
-            client, "POST", f"/v1/targets/{target}/slurm", json=body
+            client, "POST", f"/v1/targets/{selector}/slurm", json=body
         )
 
     @mcp.tool()
@@ -921,6 +1033,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         incomplete; full operator export is a local operator command, never an
         MCP tool.
         """
+        selector = _local_validate(
+            lambda: validate_target_selector(source_target, "source_target")
+        )
         body = _local_validate(
             lambda: build_draft_body(
                 partition,
@@ -935,7 +1050,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         return await _request_structured(
             client,
             "POST",
-            f"/v1/targets/{source_target}/drafts",
+            f"/v1/targets/{selector}/drafts",
             json=body,
         )
 
@@ -965,6 +1080,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         submission grant; call computeMCP_job_preview/start separately under
         the approved managed policy.
         """
+        selector = _local_validate(
+            lambda: validate_target_selector(target)
+        )
         body = _local_validate(
             lambda: build_sbatch_test_body(
                 draft_id=draft_id,
@@ -976,7 +1094,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             )
         )
         return await _request_structured(
-            client, "POST", f"/v1/targets/{target}/sbatch-test", json=body
+            client, "POST", f"/v1/targets/{selector}/sbatch-test", json=body
         )
 
     @mcp.tool()
@@ -1374,6 +1492,13 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_target_draft",
             "computeMCP_job_test",
             "computeMCP_job_diagnose",
+        ),
+    )
+    _install_presence_tracking(
+        mcp,
+        (
+            "computeMCP_job_start",
+            "computeMCP_job_preview",
         ),
     )
     return mcp

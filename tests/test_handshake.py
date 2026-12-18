@@ -4,13 +4,17 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from compute_mcp.handshake import (
     BEGIN_MARK,
     END_MARK,
+    HandshakeError,
     _mcp_snippet,
     _parse_system,
     _render_env_file,
     _update_bashrc,
+    _validate_system_targets,
 )
 
 
@@ -116,5 +120,90 @@ async def test_handshake_end_to_end(tmp_path):
         ) as s:
             async with s.get(f"{base}/v1/targets") as r:
                 assert r.status == 200
+    finally:
+        await runner.cleanup()
+
+
+def test_validate_system_targets_is_physical_acl_without_alias_mapping():
+    assert _validate_system_targets([]) == []
+    assert _validate_system_targets(["hal", "fwk394", "*"]) == [
+        "hal", "fwk394", "*",
+    ]
+    # Alias-shaped names are valid target identifiers; handshake never maps
+    # them to a physical target, so the gateway rejects unknown entries.
+    assert _validate_system_targets(["rosi-short"]) == ["rosi-short"]
+    for bad in ("bad/name", "bad name", "-leading", "."):
+        with pytest.raises(HandshakeError):
+            _validate_system_targets([bad])
+
+
+async def test_handshake_system_acl_sends_exact_selectors_and_rejects_invalid(
+    monkeypatch,
+):
+    import compute_mcp.handshake as handshake_mod
+
+    seen = []
+
+    async def capture(base, client_id, targets, label, timeout):
+        seen.append(list(targets))
+        raise HandshakeError("stop before polling")
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", capture)
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "hal,rosi-short", "--no-write", "ci"]
+    )
+    with pytest.raises(HandshakeError):
+        await handshake_mod._run(args)
+    assert seen == [["hal", "rosi-short"]]
+
+    seen.clear()
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "bad/name", "--no-write", "ci"]
+    )
+    with pytest.raises(HandshakeError):
+        await handshake_mod._run(args)
+    assert seen == []
+
+
+async def test_handshake_cannot_enroll_alias_like_target_on_gateway(tmp_path):
+    """The gateway accepts only physical target IDs; alias-looking entries fail."""
+    from aiohttp import web
+
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.handshake import _request_enrollment
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+        [server]
+        allow_enrollment = true
+
+        [clients.admin]
+        token = "admin-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    app = gw.create_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(HandshakeError) as excinfo:
+            await _request_enrollment(
+                f"http://127.0.0.1:{port}", "newci", ["rosi-short"], None, 5.0
+            )
+        assert "unknown target" in str(excinfo.value)
     finally:
         await runner.cleanup()

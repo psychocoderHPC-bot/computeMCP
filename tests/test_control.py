@@ -1984,3 +1984,428 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
         assert "admin:     True" in out
     finally:
         await runner.cleanup()
+
+
+# -- locked preset interfaces (Task F) ---------------------------------------
+
+
+def _alias_config(*, granted_clients=("alpaka",)):
+    """Canonical v2 config with synthetic preset alias metadata attached.
+
+    Task B/C add ``preset_definitions`` / ``preset_grants`` to the loaded
+    config objects; attaching them here keeps the CLI surface tests runnable
+    before those branches are integrated.
+    """
+    from types import SimpleNamespace
+
+    from test_slurm_cli_v2 import canonical_v2_config
+
+    cfg = canonical_v2_config()
+    definitions = {
+        "rosi-short": SimpleNamespace(
+            alias="rosi-short",
+            target="rosi",
+            explicit_locks={
+                "slurm.sbatch.time": 30,
+                "allocation.nodes": 1,
+                "allocation.gpus-per-node": 1,
+            },
+        ),
+    }
+    object.__setattr__(cfg, "preset_definitions", definitions)
+    for client_id, client in cfg.clients.items():
+        grants = (
+            {"rosi-short": SimpleNamespace(max_jobs=1)}
+            if client_id in granted_clients
+            else {}
+        )
+        object.__setattr__(client, "preset_grants", grants)
+    return cfg
+
+
+def test_parse_overrides_rejects_duplicates_raw_keys_and_normalizes_once(capsys):
+    from compute_mcp.control import _parse_overrides
+
+    # Distinct keys still work; a single numeric spelling normalizes once.
+    assert _parse_overrides(["nodes=01", "mode=full"]) == {
+        "nodes": 1,
+        "mode": "full",
+    }
+    for entries in (
+        ["nodes=2", "nodes=2"],       # repeated identical value
+        ["nodes=2", "nodes=02"],      # repeated normalized-equal value
+        ["nodes=2", "nodes=3"],       # conflicting duplicate
+        ["nodes=2", "nodes=1"],
+    ):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            _parse_overrides(entries)
+        assert excinfo.value.code == 2
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "invalid_request"
+        assert "duplicate --set" in payload["message"]
+
+    for entry in (
+        "walltime=00:30:00",
+        "time=30",
+        "gres=gpu:2",
+        "partition=other",
+        "wrap=bash",
+        "nodes=0",
+        "nodes=true",
+    ):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            _parse_overrides([entry])
+        assert excinfo.value.code == 2
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "invalid_request"
+
+
+async def test_control_duplicate_set_rejected_before_http(monkeypatch, capsys):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    for argv in (
+        ["target-sbatch", "rosi", "--set", "nodes=2", "--set", "nodes=2", "--dry-run"],
+        ["target-sbatch", "rosi", "--set", "nodes=2", "--set", "nodes=02", "--dry-run"],
+        ["target-sbatch", "rosi", "--set", "walltime=00:30:00", "--dry-run"],
+        ["target-sbatch", "rosi", "--set", "nodes=0"],
+        ["target-sbatch", "bad/name", "--dry-run"],
+        ["target-sbatch", "rosi", "--walltime", ""],
+    ):
+        capsys.readouterr()
+        args = build_parser().parse_args(["--config", "x.toml"] + argv)
+        with pytest.raises(SystemExit) as excinfo:
+            await control_mod._run(args)
+        assert excinfo.value.code == 2, argv
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "invalid_request", argv
+    assert calls == []
+
+
+async def test_control_single_equal_override_forwarded_once(monkeypatch):
+    # A single supplied value is normalized once and forwarded once (the
+    # gateway decides lock equality/conflict).
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-sbatch", "rosi", "--set", "nodes=01", "--walltime", "00:30:00", "--dry-run"],
+        {"target": "rosi", "planned": {"plan": {}}},
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi/preview",
+            {"set": {"nodes": 1}, "walltime": "00:30:00"},
+        )
+    ]
+
+
+async def test_control_alias_accepted_for_private_preview_and_submit(monkeypatch, capsys):
+    cfg = _alias_config()
+    preview = {
+        "target": "rosi",
+        "connected": False,
+        "selector": "rosi-short",
+        "physical_target": "rosi",
+        "preset": "rosi-short",
+        "preset_locks": {"allocation.nodes": 1, "slurm.sbatch.time": 30},
+        "planned": {"plan": {}},
+    }
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "--client", "alpaka",
+            "target-sbatch", "rosi-short", "--set", "nodes=1",
+            "--walltime", "00:30:00", "--dry-run",
+        ],
+        preview,
+        cfg=cfg,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi-short/preview",
+            {"set": {"nodes": 1}, "walltime": "00:30:00"},
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "selector: rosi-short" in out
+    assert "preset: rosi-short" in out
+
+    job = {"job_id": "J7", "target": "rosi", "state": "pending", "selector": "rosi-short"}
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["target-sbatch", "rosi-short", "--set", "nodes=1"],
+        job,
+        cfg=cfg,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/targets/rosi-short/sbatch",
+            {"set": {"nodes": 1}},
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "selector: rosi-short" in out
+
+
+async def test_control_rejects_legacy_preset_on_alias_and_canonical(
+    monkeypatch, capsys
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    cfg = _alias_config()
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    for argv in (
+        ["target-sbatch", "rosi-short", "--preset", "old", "--dry-run"],
+        ["target-shared", "rosi-short", "--preset", "old", "--dry-run"],
+    ):
+        capsys.readouterr()
+        args = build_parser().parse_args(["--config", "x.toml"] + argv)
+        with pytest.raises(SystemExit) as excinfo:
+            await control_mod._run(args)
+        assert excinfo.value.code == 2
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "invalid_request"
+        assert "preset" in payload["message"]
+        assert "canonical" in payload["message"]
+    assert calls == []
+
+
+async def test_control_rejects_alias_on_unsupported_surfaces_before_http(
+    monkeypatch, capsys
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    cfg = _alias_config()
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    for argv in (
+        ["target-connect", "rosi-short"],
+        ["target-connect", "rosi-short", "--dry-run"],
+        ["target-refresh", "rosi-short", "--dry-run"],
+        ["target-stop", "rosi-short"],
+        ["target-open", "rosi-short", "--dry-run"],
+        ["target-shared", "rosi-short"],
+        ["target-shared", "rosi-short", "--dry-run"],
+        ["slurm-inspect", "rosi-short", "partitions"],
+        ["target-draft", "rosi-short", "--partition", "p", "--name", "n"],
+        ["target-draft", "rosi", "--partition", "p", "--name", "rosi-short"],
+        ["target-sbatch-test", "rosi-short", "--queue", "q"],
+        ["client-stop", "alpaka", "rosi-short"],
+        ["approve", "req", "--access-target", "rosi-short=max-jobs=1"],
+    ):
+        capsys.readouterr()
+        args = build_parser().parse_args(
+            ["--config", "x.toml", "--client", "alpaka"] + argv
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            await control_mod._run(args)
+        assert excinfo.value.code == 2, argv
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "operation_denied", (argv, payload)
+    assert calls == []
+
+    # Ungranted alias uses the non-enumerating not_found answer locally too.
+    capsys.readouterr()
+    args = build_parser().parse_args([
+        "--config", "x.toml", "--client", "restricted",
+        "target-shared", "rosi-short",
+    ])
+    with pytest.raises(SystemExit) as excinfo:
+        await control_mod._run(args)
+    assert excinfo.value.code == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload == {
+        "code": "not_found",
+        "message": "the requested object is not available",
+    }
+    assert calls == []
+
+
+async def test_control_preview_renders_preset_budgets_and_redacts_extras(
+    monkeypatch, capsys
+):
+    preview = {
+        "target": "rosi",
+        "connected": False,
+        "selector": "rosi-short",
+        "physical_target": "rosi",
+        "preset": "rosi-short",
+        "preset_locks": {"allocation.nodes": 1, "slurm.sbatch.time": 30},
+        "preset_binding_digest": "sha256:binding",
+        "preset_lock_digest": "sha256:lock",
+        "budgets": {
+            "preset": {"alias": "rosi-short", "max_jobs": 1, "used": 0, "remaining": 1},
+            "target": {"max_jobs": 2, "used": 0, "remaining": 2},
+        },
+        "quota_remaining": {
+            "preset_slots": {"rosi-short": {"max_jobs": 1, "remaining": 1}},
+        },
+        "planned": {"plan": {}},
+        "preset_parent_chain": ["hidden-parent"],
+        "unrelated_secret": "DO-NOT-PRINT",
+    }
+    await _run_control(
+        monkeypatch,
+        ["target-sbatch", "rosi", "--dry-run"],
+        preview,
+    )
+    out = capsys.readouterr().out
+    assert "selector: rosi-short" in out
+    assert "physical_target: rosi" in out
+    assert "preset: rosi-short" in out
+    assert "preset_locks:" in out
+    assert "preset_binding_digest: sha256:binding" in out
+    assert "preset_lock_digest: sha256:lock" in out
+    assert "budgets:" in out
+    assert "preset_slots:" in out
+    assert "hidden-parent" not in out
+    assert "DO-NOT-PRINT" not in out
+
+
+async def test_control_job_surfaces_render_preset_fields_without_parent_chain(
+    monkeypatch, capsys
+):
+    job = dict(
+        JOB,
+        selector="rosi-short",
+        preset_alias="rosi-short",
+        preset_binding_digest="sha256:binding",
+        preset_lock_digest="sha256:lock",
+        preset_parent_chain=["hidden-parent"],
+    )
+    await _run_control(monkeypatch, ["job-status", "J7"], job)
+    out = capsys.readouterr().out
+    assert "selector: rosi-short" in out
+    assert "preset_alias: rosi-short" in out
+    assert "preset_binding_digest: sha256:binding" in out
+    assert "preset_lock_digest: sha256:lock" in out
+    assert "hidden-parent" not in out
+
+    await _run_control(monkeypatch, ["job-list"], {"jobs": [job]})
+    out = capsys.readouterr().out
+    assert "SELECTOR" in out
+    assert "rosi-short" in out
+
+
+def test_rights_render_granted_presets_only(capsys):
+    import argparse
+    import compute_mcp.control as control_mod
+
+    body = {
+        "name": "alpaka",
+        "label": "Alpaka",
+        "token_fingerprint": "sha256:abc",
+        "allow_all": False,
+        "admin": False,
+        "targets": ["rosi"],
+        "session_count": 0,
+        "sessions": [],
+        "effective_rights": {
+            "rosi": {
+                "max_jobs": 2,
+                "effective_max_jobs": 2,
+                "shared_create": False,
+                "queues": {},
+                "presets": {
+                    "rosi-short": {
+                        "fixed_pair": True,
+                        "runnable": True,
+                        "can_submit": True,
+                        "max_jobs": 1,
+                        "locks": {"slurm.sbatch.time": 30},
+                        "parent_chain": ["hidden-parent"],
+                    }
+                },
+            }
+        },
+    }
+    control_mod._emit_client(argparse.Namespace(json=False), body)
+    out = capsys.readouterr().out
+    assert "preset rosi-short:" in out
+    assert "fixed-pair=yes" in out
+    assert "runnable=yes" in out
+    assert "can-submit=yes" in out
+    assert "max-jobs=1" in out
+    assert "locks=" in out
+    assert "hidden-parent" not in out

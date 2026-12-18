@@ -905,3 +905,70 @@ async def test_release_multi_node_scope_in_mcp_preview_and_start():
         )
     )
     assert "multi_node_scope" not in single
+
+
+async def test_mcp_preview_passes_preset_fields_and_structured_path():
+    from compute_mcp.mcp_server import GatewayRequestError, build_server
+
+    preview = {
+        "target": "rosi",
+        "selector": "rosi-short",
+        "physical_target": "rosi",
+        "preset": "rosi-short",
+        "preset_locks": {"allocation.nodes": 1, "slurm.sbatch.time": 30},
+        "preset_binding_digest": "sha256:binding",
+        "preset_lock_digest": "sha256:lock",
+        "budgets": {"preset": {"alias": "rosi-short", "remaining": 1}},
+        "planned": {"plan": {}},
+    }
+    client = RecordingClient(preview)
+    server = build_server(client)
+    result = _content(
+        await server.call_tool(
+            "computeMCP_job_preview",
+            {
+                "target": "rosi-short",
+                "kind": "private",
+                "overrides": {"nodes": 1},
+                "walltime": "00:30:00",
+            },
+        )
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi-short/preview",
+        {"set": {"nodes": 1}, "walltime": "00:30:00"},
+    )
+    for key in (
+        "selector",
+        "physical_target",
+        "preset",
+        "preset_locks",
+        "preset_binding_digest",
+        "preset_lock_digest",
+        "budgets",
+    ):
+        assert result[key] == preview[key]
+
+    class FailingClient(RecordingClient):
+        async def request(self, method, path, *, json=None, params=None, timeout=None):
+            raise GatewayRequestError(
+                method,
+                path,
+                422,
+                '{"code":"preset_locked",'
+                '"message":"request conflicts with a locked preset value at slurm.sbatch.time",'
+                '"path":"slurm.sbatch.time","reason":"value_conflict"}',
+            )
+
+    failing = build_server(FailingClient())
+    with pytest.raises(Exception) as excinfo:
+        await failing.call_tool(
+            "computeMCP_job_preview",
+            {"target": "rosi-short", "walltime": "00:10:00"},
+        )
+    text = str(excinfo.value)
+    assert "preset_locked" in text
+    assert "slurm.sbatch.time" in text
+    assert "value_conflict" in text
+    assert "00:10:00" not in text
