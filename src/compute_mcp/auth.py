@@ -48,23 +48,13 @@ def is_v2_client_config(client: ClientConfig) -> bool:
     explicit_version = getattr(client, "config_version", None)
     if explicit_version is not None:
         return explicit_version == 2
-    policy = client.slurm_policy
-    if policy.access:
+    if client.slurm_policy.access:
         return True
-    legacy_grant_maps = (
-        policy.allowed_queues
-        or policy.queue_limits
-        or policy.slurm_discovery
-        or policy.slurm_tests
-        or policy.shared_create
-        or policy.resource_limits
-    )
     return (
         not client.allow_all
         and not client.admin
         and not client.job_limits
         and not client.targets
-        and not legacy_grant_maps
     )
 
 
@@ -138,32 +128,29 @@ class Client:
         """Visible queue aliases for ``target`` (never hidden names).
 
         Config v2 returns only explicitly listed access queues (including
-        discovery-only empty entries); legacy clients keep ``allowed_queues``.
+        discovery-only empty entries); a legacy non-policy client has no queue
+        grants and returns an empty set.
         """
-        if self.uses_v2_access:
-            access = self._target_access(target)
-            return frozenset(access.queues if access is not None else ())
-        return frozenset(self.slurm_policy.allowed_queues.get(target, ()))
+        access = self._target_access(target)
+        return frozenset(access.queues if access is not None else ())
 
     def visible_queues(self, target: str) -> frozenset[str]:
         """Alias of :meth:`allowed_queues` with a v2-safe name."""
         return self.allowed_queues(target)
 
     def may_use_queue(self, target: str, queue: str) -> bool:
-        if self.uses_v2_access:
-            access = self._target_access(target)
-            return bool(access is not None and queue in access.queues)
-        return queue in self.slurm_policy.allowed_queues.get(target, frozenset())
+        access = self._target_access(target)
+        return bool(access is not None and queue in access.queues)
 
     def queue_limit(self, target: str, queue: str) -> int | None:
-        """Effective queue max-jobs (v2) or legacy explicit queue limit.
+        """Effective queue max-jobs (v2) or ``None`` for legacy clients.
 
         For config v2 this is always the effective value ``min(queue, target)``
         (0 when the queue is not granted), never an inherited ``None``.
         """
-        if self.uses_v2_access:
-            return _effective_queue_max_jobs(self.slurm_policy, target, queue)
-        return self.slurm_policy.queue_limits.get(target, {}).get(queue)
+        if not self.uses_v2_access:
+            return None
+        return _effective_queue_max_jobs(self.slurm_policy, target, queue)
 
     def environments(self, target: str, queue: str) -> frozenset[str]:
         """Environment names granted on ``queue`` (empty for hidden/legacy)."""
@@ -213,20 +200,18 @@ class Client:
         return _shared_use_granted(self.slurm_policy, target, queue)
 
     def slurm_discovery(self, target: str) -> frozenset[str]:
-        # Legacy partition grant map.  Config v2 carries discovery in the
-        # access tree/inspect.fields and exposes no legacy partition list.
-        return frozenset(self.slurm_policy.slurm_discovery.get(target, ()))
+        # Config v2 carries discovery in the access tree/inspect.fields and
+        # exposes no legacy partition grant list.
+        return frozenset()
 
     def slurm_tests(self, target: str) -> frozenset[str]:
-        # Legacy partition test map; config v2 uses ``queue_test``.
-        return frozenset(self.slurm_policy.slurm_tests.get(target, ()))
+        # Config v2 uses ``queue_test``; legacy partition test maps are gone.
+        return frozenset()
 
     def may_shared_create(self, target: str) -> bool:
         """Raw explicit shared-creation grant; queue/profile rules still apply."""
-        if self.uses_v2_access:
-            access = self._target_access(target)
-            return bool(access is not None and access.shared_create)
-        return self.slurm_policy.shared_create.get(target) is True
+        access = self._target_access(target)
+        return bool(access is not None and access.shared_create)
 
     def shared_create_allowed(self, target: str, queue: str) -> bool:
         """Full shared-creation check (target flag, queue shared-use, caps)."""
@@ -252,53 +237,28 @@ class Client:
         if snapshot is not None:
             return dict(effective_access_summary(snapshot, self.client_id))
         summary: dict[str, object] = {}
-        if self.uses_v2_access:
-            for target in sorted(self.slurm_policy.access):
-                access = self.slurm_policy.access[target]
-                queues: dict[str, object] = {}
-                for alias in sorted(access.queues):
-                    entry = access.queues[alias]
-                    queues[alias] = {
-                        "max_jobs": entry.max_jobs,
-                        "effective_max_jobs": _effective_queue_max_jobs(
-                            self.slurm_policy, target, alias
-                        ),
-                        "environments": sorted(entry.environments),
-                        "test": bool(entry.test),
-                        "associations": bool(entry.associations),
-                        "shared_use": bool(entry.shared_use),
-                    }
-                summary[target] = {
-                    "max_jobs": access.max_jobs,
-                    "effective_max_jobs": _effective_target_max_jobs(
-                        self.slurm_policy, target
-                    ),
-                    "shared_create": bool(access.shared_create),
-                    "environment_limits": dict(access.environment_limits),
-                    "queues": queues,
-                }
-            return summary
-        for target in sorted(self.slurm_policy.allowed_queues):
-            queues = {}
-            for alias in sorted(self.slurm_policy.allowed_queues[target]):
+        for target in sorted(self.slurm_policy.access):
+            access = self.slurm_policy.access[target]
+            queues: dict[str, object] = {}
+            for alias in sorted(access.queues):
+                entry = access.queues[alias]
                 queues[alias] = {
-                    "max_jobs": self.slurm_policy.queue_limits.get(
-                        target, {}
-                    ).get(alias),
+                    "max_jobs": entry.max_jobs,
                     "effective_max_jobs": _effective_queue_max_jobs(
                         self.slurm_policy, target, alias
                     ),
-                    "environments": [],
-                    "test": alias
-                    in self.slurm_policy.slurm_tests.get(target, frozenset()),
-                    "associations": False,
-                    "shared_use": False,
+                    "environments": sorted(entry.environments),
+                    "test": bool(entry.test),
+                    "associations": bool(entry.associations),
+                    "shared_use": bool(entry.shared_use),
                 }
             summary[target] = {
-                "max_jobs": self.job_limit(target),
-                "effective_max_jobs": self.job_limit(target),
-                "shared_create": self.may_shared_create(target),
-                "environment_limits": {},
+                "max_jobs": access.max_jobs,
+                "effective_max_jobs": _effective_target_max_jobs(
+                    self.slurm_policy, target
+                ),
+                "shared_create": bool(access.shared_create),
+                "environment_limits": dict(access.environment_limits),
                 "queues": queues,
             }
         return summary

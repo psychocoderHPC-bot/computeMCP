@@ -55,35 +55,6 @@ class EnrollmentQueueFull(EnrollmentError):
     """Too many pending requests; maps to HTTP 429."""
 
 
-def _normalize_list_map(name: str, raw: object) -> dict[str, list[str]] | None:
-    """Validate a ``target -> [name, ...]`` grant map (shape only).
-
-    Referential checks (unknown queues/partitions, ``@all-visible`` placement,
-    name syntax) belong to the configuration loader and are applied when the
-    approved client block is written and re-read.  This helper only guarantees
-    the pending record never stores a shape that cannot be rendered.
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise EnrollmentError(f"{name} must be a mapping of target -> list")
-    result: dict[str, list[str]] = {}
-    for target, value in raw.items():
-        if not isinstance(target, str) or not target:
-            raise EnrollmentError(f"{name} keys must be target names")
-        if not isinstance(value, (list, tuple, set, frozenset)) or isinstance(
-            value, str
-        ):
-            raise EnrollmentError(f"{name}[{target!r}] must be a list of strings")
-        if not all(isinstance(item, str) for item in value):
-            raise EnrollmentError(f"{name}[{target!r}] must contain only strings")
-        items = sorted(value) if isinstance(value, (set, frozenset)) else list(value)
-        if len(items) != len(set(items)):
-            raise EnrollmentError(f"{name}[{target!r}] contains duplicates")
-        result[target] = items
-    return result
-
-
 def _normalize_nested_int_map(name: str, raw: object) -> dict[str, dict[str, int]] | None:
     """Validate a ``target/pool -> {key: non-negative int}`` grant map."""
     if raw is None:
@@ -110,21 +81,6 @@ def _normalize_nested_int_map(name: str, raw: object) -> dict[str, dict[str, int
                 )
             inner[key] = limit
         result[outer] = inner
-    return result
-
-
-def _normalize_bool_map(name: str, raw: object) -> dict[str, bool] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise EnrollmentError(f"{name} must be a mapping of target -> bool")
-    result: dict[str, bool] = {}
-    for target, flag in raw.items():
-        if not isinstance(target, str) or not target:
-            raise EnrollmentError(f"{name} keys must be target names")
-        if not isinstance(flag, bool):
-            raise EnrollmentError(f"{name}[{target!r}] must be true or false")
-        result[target] = flag
     return result
 
 
@@ -287,6 +243,18 @@ def _copy_access(access: Mapping[str, object]) -> dict[str, object]:
     return copied
 
 
+def _reject_legacy_grants(values: Mapping[str, object]) -> None:
+    unsupported = {
+        name: value for name, value in values.items() if value is not None
+    }
+    if unsupported:
+        raise EnrollmentError(
+            "legacy Slurm grant field(s) "
+            + ", ".join(sorted(unsupported))
+            + " are unsupported; config-version = 2 access grants are required"
+        )
+
+
 def normalize_enrollment_grants(
     *,
     allowed_queues: object = None,
@@ -299,45 +267,30 @@ def normalize_enrollment_grants(
 ) -> dict[str, object]:
     """Validate operator-approved grants before anything is persisted.
 
-    Legacy callers receive the historical six-key dict keyed by the
-    ``[clients.<id>]`` grant names; a key whose input was ``None`` maps to
-    ``None`` so callers can distinguish "leave unchanged" from "explicitly
-    empty".  A config v2 approval passes ``access`` (the version 2 access
-    tree), which cannot be mixed with legacy grant fields; the result carries
-    only the normalized ``access`` tree and optional pool ``resource_limits``
-    for ``append_client(..., access=..., config_version=2)``.  All validation
-    happens before any value is returned, so a rejected approval cannot
-    partially mutate a pending request or a client block.
+    A config v2 approval passes ``access`` (the version 2 access tree) and
+    optional pool ``resource_limits`` for
+    ``append_client(..., access=..., config_version=2)``.  The removed v1
+    Slurm grant fields are rejected explicitly with a config-version = 2
+    message.  All validation happens before any value is returned, so a
+    rejected approval cannot partially mutate a pending request or a client
+    block.
     """
-    if access is not None:
-        legacy = {
-            name: value
-            for name, value in (
-                ("allowed_queues", allowed_queues),
-                ("queue_limits", queue_limits),
-                ("slurm_discovery", slurm_discovery),
-                ("slurm_tests", slurm_tests),
-                ("shared_create", shared_create),
-            )
-            if value is not None
+    _reject_legacy_grants(
+        {
+            "allowed_queues": allowed_queues,
+            "queue_limits": queue_limits,
+            "slurm_discovery": slurm_discovery,
+            "slurm_tests": slurm_tests,
+            "shared_create": shared_create,
         }
-        if legacy:
-            raise EnrollmentError(
-                "cannot mix config v2 access with legacy Slurm grant field(s) "
-                + ", ".join(sorted(legacy))
-            )
-        return {
-            "access": _normalize_v2_access(access),
-            "resource_limits": _normalize_nested_int_map(
-                "resource_limits", resource_limits
-            ),
-        }
+    )
+    if access is None:
+        raise EnrollmentError(
+            "config-version = 2 access grants are required; legacy Slurm "
+            "grant fields are unsupported"
+        )
     return {
-        "allowed_queues": _normalize_list_map("allowed_queues", allowed_queues),
-        "queue_limits": _normalize_nested_int_map("queue_limits", queue_limits),
-        "slurm_discovery": _normalize_list_map("slurm_discovery", slurm_discovery),
-        "slurm_tests": _normalize_list_map("slurm_tests", slurm_tests),
-        "shared_create": _normalize_bool_map("shared_create", shared_create),
+        "access": _normalize_v2_access(access),
         "resource_limits": _normalize_nested_int_map(
             "resource_limits", resource_limits
         ),
@@ -359,15 +312,10 @@ class PendingEnrollment:
     # field of the unauthenticated request: only an operator approval may set
     # quota.  Empty means "use the configured default".
     job_limits: dict[str, int] = field(default_factory=dict)
-    # Operator-approved Slurm grants.  Like ``job_limits`` these are *not*
-    # fields of the unauthenticated request; pending requests carry empty maps
-    # and therefore create no authority.  Persisted through ``append_client``
-    # by the gateway when the operator approves the request.
-    allowed_queues: dict[str, list[str]] = field(default_factory=dict)
-    queue_limits: dict[str, dict[str, int]] = field(default_factory=dict)
-    slurm_discovery: dict[str, list[str]] = field(default_factory=dict)
-    slurm_tests: dict[str, list[str]] = field(default_factory=dict)
-    shared_create: dict[str, bool] = field(default_factory=dict)
+    # Operator-approved config v2 pool resource limits.  Like ``job_limits``
+    # these are *not* fields of the unauthenticated request; pending requests
+    # carry empty maps and therefore create no authority.  Persisted through
+    # ``append_client`` by the gateway when the operator approves the request.
     resource_limits: dict[str, dict[str, int]] = field(default_factory=dict)
     # Operator-approved config v2 access tree (target -> grants).  ``None``
     # means no v2 tree was approved (legacy clients); an explicitly approved
@@ -382,41 +330,18 @@ class PendingEnrollment:
     def client_grant_kwargs(self) -> dict[str, object]:
         """Fresh keyword arguments for ``config.append_client``.
 
-        Config v2 approvals return only ``access`` plus pool
+        Config v2 approvals (``access`` set) return only ``access`` plus pool
         ``resource_limits`` so a caller passes ``targets=()`` and
         ``config_version=2`` (legacy grant keys are rejected by the v2
-        writer).  Legacy approvals return the historical legacy grant fields
-        (``job_limits`` is passed separately by the existing approval flow).
-        Empty maps render no client keys, so an approval without grants cannot
-        switch a legacy configuration into policy mode or widen another client.
-        Returned structures are copies, never live handles into pending state.
+        writer).  A legacy non-policy request carries no config v2 grant tree
+        and returns an empty dict; ``job_limits`` is passed separately by the
+        existing legacy approval flow.  Returned structures are copies, never
+        live handles into pending state.
         """
-        if self.access is not None:
-            return {
-                "access": _copy_access(self.access),
-                "resource_limits": {
-                    pool: dict(limits)
-                    for pool, limits in self.resource_limits.items()
-                },
-            }
+        if self.access is None:
+            return {}
         return {
-            "allowed_queues": {
-                target: list(values)
-                for target, values in self.allowed_queues.items()
-            },
-            "queue_limits": {
-                target: dict(limits)
-                for target, limits in self.queue_limits.items()
-            },
-            "slurm_discovery": {
-                target: list(values)
-                for target, values in self.slurm_discovery.items()
-            },
-            "slurm_tests": {
-                target: list(values)
-                for target, values in self.slurm_tests.items()
-            },
-            "shared_create": dict(self.shared_create),
+            "access": _copy_access(self.access),
             "resource_limits": {
                 pool: dict(limits)
                 for pool, limits in self.resource_limits.items()
@@ -522,61 +447,65 @@ class EnrollmentManager:
         request_id: str,
         job_limits: dict[str, int] | None = None,
         *,
+        resource_limits: object = None,
+        access: object = None,
         allowed_queues: object = None,
         queue_limits: object = None,
         slurm_discovery: object = None,
         slurm_tests: object = None,
         shared_create: object = None,
-        resource_limits: object = None,
-        access: object = None,
     ) -> tuple[PendingEnrollment, str]:
         """Mark a pending request approved and mint its token.
 
-        ``job_limits`` and the Slurm grant kwargs are the operator-supplied
-        per-target grants.  The unauthenticated ``create`` path never accepts
-        them, so a requester cannot grant itself quota or queue access.  Values
-        are validated here for shape; target existence, queue/pool references
-        and client authorization are enforced when the client is appended to
-        the configuration and the loader re-validates it.
+        A legacy non-policy approval accepts only the optional ``job_limits``
+        map.  A config v2 approval passes the validated ``access`` tree (with
+        optional pool ``resource_limits``); the removed v1 Slurm grant fields
+        are rejected explicitly with a config-version = 2 message.  The
+        unauthenticated ``create`` path never accepts operator grants, so a
+        requester cannot grant itself quota or queue access.  Values are
+        validated here for shape; target existence, queue/pool references and
+        client authorization are enforced when the client is appended to the
+        configuration and the loader re-validates it.
 
         All validation completes before any field or status is mutated, so an
         invalid or denied approval leaves the pending request untouched.
         """
         request = self.get_by_id(request_id)
-        legacy_fields = {
-            name: value
-            for name, value in (
-                ("job_limits", job_limits),
-                ("allowed_queues", allowed_queues),
-                ("queue_limits", queue_limits),
-                ("slurm_discovery", slurm_discovery),
-                ("slurm_tests", slurm_tests),
-                ("shared_create", shared_create),
-            )
-            if value is not None
-        }
-        if access is not None and legacy_fields:
-            raise EnrollmentError(
-                "cannot mix config v2 access with legacy grant field(s) "
-                + ", ".join(sorted(legacy_fields))
-            )
-        existing_legacy = bool(
-            request.job_limits
-            or request.allowed_queues
-            or request.queue_limits
-            or request.slurm_discovery
-            or request.slurm_tests
-            or request.shared_create
+        _reject_legacy_grants(
+            {
+                "allowed_queues": allowed_queues,
+                "queue_limits": queue_limits,
+                "slurm_discovery": slurm_discovery,
+                "slurm_tests": slurm_tests,
+                "shared_create": shared_create,
+            }
         )
-        if access is not None and existing_legacy:
+        if access is not None and job_limits is not None:
             raise EnrollmentError(
-                "pending request already carries legacy grants; cannot mix "
-                "config v2 access"
+                "cannot mix config v2 access with legacy job_limits"
             )
-        if access is None and request.access is not None and legacy_fields:
+        if access is not None and request.job_limits:
+            raise EnrollmentError(
+                "pending request already carries legacy job_limits; cannot "
+                "mix config v2 access"
+            )
+        if (
+            access is None
+            and job_limits is not None
+            and request.access is not None
+        ):
             raise EnrollmentError(
                 "pending request already carries config v2 access; cannot mix "
-                "legacy grants"
+                "legacy job_limits"
+            )
+        if (
+            resource_limits is not None
+            and access is None
+            and request.access is None
+        ):
+            raise EnrollmentError(
+                "config-version = 2 access grants are required for "
+                "resource_limits"
             )
         normalized_job_limits: dict[str, int] | None = None
         if job_limits is not None:
@@ -594,15 +523,18 @@ class EnrollmentManager:
                         "non-negative integer"
                     )
                 normalized_job_limits[str(target)] = value
-        normalized_grants = normalize_enrollment_grants(
-            allowed_queues=allowed_queues,
-            queue_limits=queue_limits,
-            slurm_discovery=slurm_discovery,
-            slurm_tests=slurm_tests,
-            shared_create=shared_create,
-            resource_limits=resource_limits,
-            access=access,
-        )
+        normalized_grants: dict[str, object] = {}
+        if access is not None:
+            normalized_grants = normalize_enrollment_grants(
+                access=access,
+                resource_limits=resource_limits,
+            )
+        elif resource_limits is not None:
+            normalized_grants = {
+                "resource_limits": _normalize_nested_int_map(
+                    "resource_limits", resource_limits
+                )
+            }
         if request.status == PENDING:
             status = APPROVED
             token = new_token()

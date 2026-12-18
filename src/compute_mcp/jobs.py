@@ -2484,54 +2484,14 @@ def _recheck_grants_for_fields(
             return caps_code
         return None
     if profiled:
-        if kind == "shared":
-            if policy.shared_queue is None:
-                return "operation_denied"
-            if queue != policy.shared_queue:
-                return "operation_denied"
-            if queue not in policy.queues:
-                return "not_found"
-            allowed = client_policy.allowed_queues.get(target, frozenset())
-            if queue not in allowed:
-                return "operation_denied"
-            if client_policy.shared_create.get(target) is not True:
-                return "shared_create_denied"
-            if client_cfg.job_limit(target) <= 0:
-                return "operation_denied"
-            if root_mode is not None or home is not None:
-                return "invalid_request"
-        else:
-            if queue is None or queue not in policy.queues:
-                return "not_found"
-            allowed = client_policy.allowed_queues.get(target, frozenset())
-            if queue not in allowed:
-                return "operation_denied"
-        profile = policy.queues.get(queue) if queue is not None else None
-        if profile is None:
-            return "not_found"
-        if kind == "shared":
-            if walltime_minutes != profile.default_time_minutes:
-                return "operation_denied"
-        if partition != profile.partition:
-            return "plan_mismatch"
-        if association is not None and association != profile.association:
-            return "plan_mismatch"
-        caps_code = _check_profile_caps(values, walltime_minutes, profile)
-        if caps_code:
-            return caps_code
-        return None
+        # Queue profiles require a canonical config v2 snapshot; legacy v1
+        # policy snapshots are no longer supported.
+        return "operation_denied"
     if queue is not None:
         return "not_found"
     if kind == "shared" and policy_enabled:
-        if (
-            client_policy.shared_create.get(
-                target, policy.shared_create_default
-            )
-            is not True
-        ):
-            return "shared_create_denied"
-        if root_mode is not None or home is not None:
-            return "invalid_request"
+        # Shared creation requires a config v2 queue profile and access tree.
+        return "shared_create_denied"
     if policy_enabled and policy.resource_pool is not None:
         if values["cpus"] < 1 or values["memory_mib"] < 1:
             return "pool_state_unpriced"
@@ -2791,40 +2751,9 @@ def usage_report(
         if has_presets:
             report["preset_slots"] = _preset_slots()
         return report
-    # Legacy v1 target report.
+    # Legacy non-policy target report: base upstream job limit only; queue
+    # grants and queue limits are config v2 access-tree features.
     max_jobs = int(client_cfg.job_limit(target))
-    queues_report = {}
-    if target_policy is not None:
-        visible = client_policy.allowed_queues.get(target, frozenset())
-        for queue_name in sorted(
-            name for name in target_policy.queues if name in visible
-        ):
-            entry = queue_access(client_policy, target, queue_name)
-            if entry is None:
-                continue
-            queue_used = sum(
-                1 for record in private_active if record.queue == queue_name
-            )
-            raw_limit = client_policy.queue_limits.get(target, {}).get(queue_name)
-            queue_effective = int(raw_limit) if raw_limit is not None else None
-            remaining = (
-                max(0, queue_effective - queue_used)
-                if queue_effective is not None
-                else None
-            )
-            reasons = queue_runnable_reasons(
-                target_policy, client_policy, target, queue_name, client_cfg
-            )
-            queues_report[queue_name] = {
-                "max_jobs": raw_limit,
-                "effective_max_jobs": queue_effective,
-                "used": queue_used,
-                "remaining": remaining,
-                "runnable": not any(
-                    reason in blocking_reasons for reason in reasons
-                ),
-                "reasons": list(reasons),
-            }
     report = {
         "target": {
             "max_jobs": max_jobs,
@@ -2832,7 +2761,7 @@ def usage_report(
             "used": target_used,
             "remaining": max(0, max_jobs - target_used),
         },
-        "queues": queues_report,
+        "queues": {},
         "environments": {},
     }
     if has_presets:
@@ -4462,23 +4391,6 @@ class JobStore:
                         return Admission(
                             ADMISSION_DENIED, code="operation_denied"
                         )
-                if plan.queue is not None:
-                    qlimit = client_policy.queue_limits.get(
-                        physical_target, {}
-                    ).get(plan.queue)
-                    if qlimit is not None:
-                        used_queue = sum(
-                            1
-                            for rec in active_records
-                            if (rec.owner_bucket or rec.owner_client_id)
-                            == owner_bucket
-                            and rec.target == physical_target
-                            and rec.queue == plan.queue
-                        )
-                        if qlimit == 0 or used_queue + 1 > qlimit:
-                            return Admission(
-                                ADMISSION_DENIED, code="queue_quota_exceeded"
-                            )
 
             schema_version = (
                 4

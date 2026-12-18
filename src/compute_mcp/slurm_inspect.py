@@ -51,7 +51,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .config import ALL_VISIBLE_DISCOVERY, TargetConfig
+from .config import TargetConfig
 from .jobs import (
     OPERATOR_PRINCIPAL,
     RATE_BUCKET_BY_OPERATION,
@@ -842,36 +842,9 @@ def _visible_queues(
     client_policy: ClientSlurmPolicy,
     target: str,
 ) -> tuple[str, ...]:
-    granted = client_policy.allowed_queues.get(target, frozenset())
+    access = client_policy.access.get(target)
+    granted = frozenset(access.queues) if access is not None else frozenset()
     return tuple(name for name in target_policy.queues if name in granted)
-
-
-def _discovery_scope(
-    target_policy: TargetSlurmPolicy,
-    client_policy: ClientSlurmPolicy,
-    target: str,
-) -> tuple[bool, frozenset[str] | None] | None:
-    """Return ``(all_visible, explicit_partitions)`` or None when denied."""
-    discovery = target_policy.discovery
-    if discovery is None:
-        return None
-    grant = client_policy.slurm_discovery.get(target, frozenset())
-    if not grant:
-        return None
-    client_all = ALL_VISIBLE_DISCOVERY in grant
-    target_all = bool(discovery.all_visible)
-    if client_all and target_all:
-        return True, None
-    if client_all:
-        parts = frozenset(discovery.partitions or ())
-        return (False, parts) if parts else None
-    if target_all:
-        explicit = frozenset(
-            entry for entry in grant if entry != ALL_VISIBLE_DISCOVERY
-        )
-        return (False, explicit) if explicit else None
-    parts = frozenset(grant) & frozenset(discovery.partitions or ())
-    return (False, parts) if parts else None
 
 
 def _legacy_partition(target_config: TargetConfig) -> str | None:
@@ -4089,26 +4062,9 @@ class SlurmInspectionService:
                 sorted(metadata_aliases),
             )
         else:
-            scope = _discovery_scope(target_policy, client_policy, target)
-            if scope is None:
-                raise _denied("discovery is not permitted")
-            all_visible, allowed_parts = scope
-            if requested is not None and not all_visible:
-                if allowed_parts is None or requested not in allowed_parts:
-                    raise _not_found()
-            if requested is not None:
-                allowed_filter = {requested}
-            elif all_visible:
-                allowed_filter = None
-            else:
-                allowed_filter = set(allowed_parts or ())
-            filters = _filters(partition=requested)
-            cache_extra = (
-                sorted(allowed_filter)
-                if allowed_filter is not None
-                else None,
-                requested,
-            )
+            # Discovery requires the config v2 inspect policy; legacy v1
+            # discovery grants were removed.
+            raise _denied("discovery is not permitted")
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
@@ -4187,24 +4143,9 @@ class SlurmInspectionService:
                 sorted(metadata_aliases),
             )
         else:
-            scope = _discovery_scope(target_policy, client_policy, target)
-            if scope is None:
-                raise _denied("discovery is not permitted")
-            discovery = target_policy.discovery
-            if discovery is None or "own-associations" not in discovery.fields:
-                raise _denied("discovery of associations is not permitted")
-            all_visible, allowed_parts = scope
-            if requested is not None and not all_visible:
-                if allowed_parts is None or requested not in allowed_parts:
-                    raise _not_found()
-            allowed_filter_v2 = set(allowed_parts or ())
-            physical_requested = requested
-            filters = _filters(partition=requested)
-            cache_extra = (
-                requested,
-                sorted(allowed_parts) if allowed_parts is not None else None,
-                all_visible,
-            )
+            # Association discovery requires the config v2 inspect policy;
+            # legacy v1 discovery grants were removed.
+            raise _denied("discovery is not permitted")
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
