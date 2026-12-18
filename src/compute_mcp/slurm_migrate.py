@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import copy
 import os
+import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -1693,11 +1695,84 @@ def _output_path_problem(path: Path) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _WriteOutcome:
+    generated: tuple[str, ...] = ()
+    wrote: bool = False
+    candidate_path: Path | None = None
+    candidate_identity: tuple[int, int] | None = None
+    output_dir: Path | None = None
+    created_output_dir: bool = False
+    output_dir_identity: tuple[int, int] | None = None
+
+
+def _file_identity(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _unlink_owned_file(
+    path: Path, identity: tuple[int, int] | None
+) -> None:
+    if identity is None:
+        return
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(current.st_mode):
+        return
+    if _file_identity(current) != identity:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _rmdir_owned_dir(
+    path: Path, identity: tuple[int, int] | None
+) -> None:
+    if identity is None:
+        return
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISDIR(current.st_mode):
+        return
+    if _file_identity(current) != identity:
+        return
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError("short write while writing candidate config")
+        remaining = remaining[written:]
+
+
+def _discard_published_candidate(outcome: _WriteOutcome) -> None:
+    if outcome.candidate_path is not None:
+        _unlink_owned_file(
+            outcome.candidate_path, outcome.candidate_identity
+        )
+    if outcome.created_output_dir and outcome.output_dir is not None:
+        _rmdir_owned_dir(
+            outcome.output_dir, outcome.output_dir_identity
+        )
+
+
 def _write_candidate(
     output_dir: Path,
     text: str,
     problems: _Problems,
-) -> tuple[tuple[str, ...], bool]:
+) -> _WriteOutcome:
     problem = _output_path_problem(output_dir)
     if problem is not None:
         problems.add(
@@ -1710,42 +1785,63 @@ def _write_candidate(
                 "the input include graph; existing files are never overwritten"
             ),
         )
-        return (), False
-    created_dir = False
+        return _WriteOutcome()
     candidate_path = output_dir / CANDIDATE_FILENAME
+    payload = text.encode("utf-8")
+    created_dir = False
+    output_identity: tuple[int, int] | None = None
+    staging_fd: int | None = None
+    staging_path: Path | None = None
+    staging_identity: tuple[int, int] | None = None
     try:
         if not output_dir.exists():
             output_dir.parent.mkdir(parents=True, exist_ok=True)
             os.mkdir(output_dir, 0o700)
             created_dir = True
-        else:
+            output_identity = _file_identity(os.lstat(output_dir))
             os.chmod(output_dir, 0o700)
-        fd = os.open(
-            candidate_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
+        staging_fd, staging_name = tempfile.mkstemp(
+            prefix=f".{CANDIDATE_FILENAME}.",
+            suffix=".tmp",
+            dir=str(output_dir),
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        staging_path = Path(staging_name)
+        staging_identity = _file_identity(os.fstat(staging_fd))
+        os.fchmod(staging_fd, 0o600)
+        _write_all(staging_fd, payload)
+        os.close(staging_fd)
+        staging_fd = None
+        # Publish atomically without replacing an existing candidate.  If a
+        # competing writer published first, link() fails with EEXIST.
+        os.link(staging_path, candidate_path)
+        _unlink_owned_file(staging_path, staging_identity)
+        staging_path = None
     except OSError as exc:
-        if candidate_path.exists():
+        if staging_fd is not None:
             try:
-                candidate_path.unlink()
+                os.close(staging_fd)
             except OSError:
                 pass
+        if staging_path is not None:
+            _unlink_owned_file(staging_path, staging_identity)
         if created_dir:
-            try:
-                output_dir.rmdir()
-            except OSError:
-                pass
+            _rmdir_owned_dir(output_dir, output_identity)
         problems.add(
             "output_write_failed",
             "blocking",
             f"could not write candidate config: {exc}",
             path=str(output_dir),
         )
-        return (), False
-    return (str(candidate_path),), True
+        return _WriteOutcome()
+    return _WriteOutcome(
+        generated=(str(candidate_path),),
+        wrote=True,
+        candidate_path=candidate_path,
+        candidate_identity=staging_identity,
+        output_dir=output_dir,
+        created_output_dir=created_dir,
+        output_dir_identity=output_identity,
+    )
 
 
 def _run_migration(
@@ -2751,33 +2847,27 @@ def _run_migration(
         return finish()
 
     if write and out_value is not None:
-        generated, wrote = _write_candidate(
+        outcome = _write_candidate(
             out_value, candidate_text, problems
         )
         if problems.blocking():
             return finish()
-        if wrote:
+        if outcome.wrote:
+            assert outcome.candidate_path is not None
             try:
-                load_config(Path(generated[0]))
+                load_config(outcome.candidate_path)
             except (ConfigError, OSError, ValueError) as exc:
-                try:
-                    Path(generated[0]).unlink()
-                except OSError:
-                    pass
+                _discard_published_candidate(outcome)
                 problems.add(
                     "candidate_validation_failed",
                     "blocking",
                     f"generated candidate failed load_config validation: "
                     f"{_sanitize(exc, secrets)}",
-                    path=generated[0],
+                    path=outcome.generated[0],
                 )
-                try:
-                    out_value.rmdir()
-                except OSError:
-                    pass
                 return finish()
-        base_report["generated_files"] = generated
-        base_report["writes_performed"] = wrote
+        base_report["generated_files"] = outcome.generated
+        base_report["writes_performed"] = outcome.wrote
 
     return finish()
 

@@ -12,15 +12,18 @@ network, key generation, hook or reload is touched.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
+import threading
 import tomllib
 from pathlib import Path
 
 import pytest
 import tomlkit
 
+from compute_mcp import slurm_migrate
 from compute_mcp.config import ConfigError, load_config, parse_config
 from compute_mcp.slurm_migrate import (
     CANDIDATE_FILENAME,
@@ -891,3 +894,190 @@ def test_non_slurm_docker_target_and_resource_limits_preserved(tmp_path: Path):
     assert ci.targets == ("docker",)
     assert effective_target_max_jobs(ci.slurm_policy, "docker") == 3
     assert ci.slurm_policy.access["docker"].max_jobs == 3
+
+
+# -- Finding 09: migration writer race/ownership ---------------------------
+
+
+def test_concurrent_migration_writers_publish_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    raw = _managed_raw()
+    entry = _write_single(tmp_path, raw)
+    os.chmod(entry, 0o640)
+    entry_before = entry.read_bytes()
+    entry_mode = entry.stat().st_mode & 0o777
+
+    expected_dir = tmp_path / "expected-out"
+    expected = migrate_config(entry, output_dir=expected_dir, write=True)
+    assert expected.status == "ok"
+    expected_bytes = Path(expected.generated_files[0]).read_bytes()
+    assert (expected_dir.stat().st_mode & 0o777) == 0o700
+
+    out = tmp_path / "concurrent-out"
+    out.mkdir()
+    os.chmod(out, 0o750)
+    out_mode = out.stat().st_mode & 0o777
+
+    original_preflight = slurm_migrate._output_path_problem
+    barrier = threading.Barrier(2, timeout=10)
+
+    def synchronized_preflight(path: Path) -> str | None:
+        problem = original_preflight(path)
+        barrier.wait()
+        return problem
+
+    monkeypatch.setattr(
+        slurm_migrate, "_output_path_problem", synchronized_preflight
+    )
+
+    results: list[object] = [None, None]
+    errors: list[BaseException] = []
+
+    def run(index: int) -> None:
+        try:
+            results[index] = migrate_config(
+                entry, output_dir=out, write=True
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run, args=(index,)) for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    statuses = sorted(
+        result.status for result in results if result is not None
+    )
+    assert statuses == ["blocked", "ok"]
+    winner = next(result for result in results if result.status == "ok")
+    loser = next(result for result in results if result.status == "blocked")
+    assert winner.writes_performed is True
+    assert len(winner.generated_files) == 1
+    assert loser.writes_performed is False
+    assert loser.generated_files == ()
+    assert "output_write_failed" in {i.code for i in loser.issues}
+    assert any(
+        "could not write candidate config" in i.message
+        for i in loser.issues
+    )
+    candidate = out / CANDIDATE_FILENAME
+    assert candidate.is_file()
+    assert candidate.read_bytes() == expected_bytes
+    assert sorted(path.name for path in out.iterdir()) == [
+        CANDIDATE_FILENAME
+    ]
+    assert (out.stat().st_mode & 0o777) == out_mode == 0o750
+    assert (entry.stat().st_mode & 0o777) == entry_mode == 0o640
+    assert entry.read_bytes() == entry_before
+
+
+def test_migration_permission_failure_preserves_modes_and_cleans_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    raw = _managed_raw()
+    entry = _write_single(tmp_path, raw)
+    os.chmod(entry, 0o640)
+    entry_before = entry.read_bytes()
+    entry_mode = entry.stat().st_mode & 0o777
+    out = tmp_path / "permission-out"
+    out.mkdir()
+    os.chmod(out, 0o750)
+    out_mode = out.stat().st_mode & 0o777
+
+    def deny_link(src: object, dst: object, *args: object, **kwargs: object):
+        raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+
+    monkeypatch.setattr(slurm_migrate.os, "link", deny_link)
+
+    report = migrate_config(entry, output_dir=out, write=True)
+    assert report.status == "blocked"
+    assert report.writes_performed is False
+    assert report.generated_files == ()
+    assert "output_write_failed" in {i.code for i in report.issues}
+    assert any(
+        "could not write candidate config" in i.message
+        for i in report.issues
+    )
+    assert list(out.iterdir()) == []
+    assert (out.stat().st_mode & 0o777) == out_mode == 0o750
+    assert (entry.stat().st_mode & 0o777) == entry_mode == 0o640
+    assert entry.read_bytes() == entry_before
+
+
+def test_migration_short_write_failure_cleans_staging_and_preserves_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    raw = _managed_raw()
+    entry = _write_single(tmp_path, raw)
+    os.chmod(entry, 0o640)
+    entry_before = entry.read_bytes()
+    entry_mode = entry.stat().st_mode & 0o777
+    out = tmp_path / "short-write-out"
+    out.mkdir()
+    os.chmod(out, 0o750)
+    out_mode = out.stat().st_mode & 0o777
+
+    real_write = os.write
+    state: dict[str, object] = {"fd": None}
+
+    def short_write(fd: int, data: object) -> int:
+        payload = bytes(data)  # type: ignore[arg-type]
+        if state["fd"] is None and payload.startswith(
+            b"# Generated offline by compute_mcp.slurm_migrate"
+        ):
+            state["fd"] = fd
+            return real_write(fd, payload[:8])
+        if fd == state["fd"]:
+            return 0
+        return real_write(fd, data)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(slurm_migrate.os, "write", short_write)
+
+    report = migrate_config(entry, output_dir=out, write=True)
+    assert report.status == "blocked"
+    assert report.writes_performed is False
+    assert report.generated_files == ()
+    assert "output_write_failed" in {i.code for i in report.issues}
+    assert any(
+        "could not write candidate config" in i.message
+        for i in report.issues
+    )
+    assert list(out.iterdir()) == []
+    assert (out.stat().st_mode & 0o777) == out_mode == 0o750
+    assert (entry.stat().st_mode & 0o777) == entry_mode == 0o640
+    assert entry.read_bytes() == entry_before
+
+
+def test_migration_validation_failure_removes_only_owned_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    raw = _managed_raw()
+    entry = _write_single(tmp_path, raw)
+    out = tmp_path / "validation-out"
+    out.mkdir()
+    os.chmod(out, 0o750)
+    out_mode = out.stat().st_mode & 0o777
+
+    real_load_config = slurm_migrate.load_config
+
+    def fail_candidate(path: object, *args: object, **kwargs: object):
+        if Path(path).name == CANDIDATE_FILENAME:  # type: ignore[arg-type]
+            raise ConfigError("injected candidate validation failure")
+        return real_load_config(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(slurm_migrate, "load_config", fail_candidate)
+
+    report = migrate_config(entry, output_dir=out, write=True)
+    assert report.status == "blocked"
+    assert report.writes_performed is False
+    assert report.generated_files == ()
+    assert "candidate_validation_failed" in {i.code for i in report.issues}
+    assert list(out.iterdir()) == []
+    assert out.is_dir()
+    assert (out.stat().st_mode & 0o777) == out_mode == 0o750
