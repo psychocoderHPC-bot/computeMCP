@@ -2360,3 +2360,43 @@ def test_strict_toml_root_and_target_command_arrays_reject_strings():
     raw["targets"]["hal"]["ssh_targets"] = "hal"
     with pytest.raises(ConfigError, match=r"ssh_targets.*array of strings"):
         parse_config(raw)
+
+
+def test_append_client_and_token_hash_dotted_ids_round_trip(tmp_path):
+    import tomllib
+
+    from compute_mcp.auth import hash_token
+    from compute_mcp.config import append_client, append_token_hash
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        textwrap.dedent(
+            """\
+            # operator comment, must be preserved
+            [targets."site.a"]
+            transport = "direct"
+            remote_host = "127.0.0.1"
+            remote_port = 9
+            user = "agent"
+            host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+            native_access = true
+            """
+        )
+    )
+    tok = tmp_path / "tokens.toml"
+    append_token_hash(tok, "ci.bot", "plain", create=True)
+    append_client(cfg, "ci.bot", ("site.a",), "Bot")
+    text = cfg.read_text()
+    assert "# operator comment, must be preserved" in text
+    assert '[clients."ci.bot"]' in text
+    assert "[clients.ci.bot]" not in text
+    parsed = tomllib.loads(text)
+    assert set(parsed["clients"]) == {"ci.bot"}
+    assert "ci" not in parsed["clients"]
+    assert set(parsed["targets"]) == {"site.a"}
+    assert "site" not in parsed["targets"]
+    loaded = load_config(cfg, token_file=str(tok))
+    assert set(loaded.clients) == {"ci.bot"}
+    assert set(loaded.targets) == {"site.a"}
+    assert loaded.clients["ci.bot"].may_access("site.a")
+    assert tomllib.loads(tok.read_text())["tokens"]["ci.bot"] == hash_token("plain")

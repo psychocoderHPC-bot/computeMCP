@@ -2873,3 +2873,113 @@ def test_v2_shared_create_valid_combination_and_invalid_combinations():
     raw["clients"]["ci"]["access"]["site"].pop("queues")
     with pytest.raises(ConfigError, match="queue grant"):
         parse_config(raw)
+
+
+def _dotted_v2_raw() -> dict:
+    """V2 fixture whose target, client, pool, partition, queue, env and preset
+    names all contain dots, so every writer path must quote each key part."""
+    raw = _v2_raw()
+    pool = raw["resource_pools"].pop("pool")
+    raw["resource_pools"]["pool.a"] = pool
+
+    target = raw["targets"].pop("site")
+    target["slurm"]["resource-pool"] = "pool.a"
+    target["slurm"]["default-queue"] = "q.a"
+    queues = target["queues"]
+    q1 = queues.pop("q1")
+    q1["partition"] = "gpu.a"
+    envs = q1["environments"]
+    dev = envs.pop("dev")
+    bench = envs.pop("bench")
+    envs["env.a"] = dev
+    envs["bench.a"] = bench
+    q1["default-environment"] = "env.a"
+    queues["q.a"] = q1
+    raw["targets"]["site.a"] = target
+
+    access = raw["clients"]["ci"]["access"].pop("site")
+    q1_access = access["queues"].pop("q1")
+    q1_access["environments"] = ["env.a", "bench.a"]
+    access["queues"]["q.a"] = q1_access
+    raw["clients"]["ci"]["access"]["site.a"] = access
+    raw["presets"] = {
+        "pre.a": {
+            "target": "site.a",
+            "queue": "q.a",
+            "environment": "env.a",
+            "allocation": {
+                "nodes": 1,
+                "mode": "gpu-proportional",
+                "gpus-per-node": 1,
+                "cpus-per-node": 4,
+                "mem-per-node": "32000M",
+            },
+        }
+    }
+    return raw
+
+
+def test_v2_append_client_dotted_paths_round_trip_and_preserve_prefix(tmp_path):
+    import tomllib
+
+    import tomlkit
+
+    path = tmp_path / "config.toml"
+    path.write_text("# operator comment\n" + tomlkit.dumps(_dotted_v2_raw()))
+    tokens = tmp_path / "tokens.toml"
+    append_token_hash(tokens, "ci.bot", "token-ci-bot", create=True)
+    base = load_config(path)
+    assert set(base.targets) == {"site.a"}
+    assert set(base.resource_pools) == {"pool.a"}
+    original = path.read_text()
+
+    append_client(
+        path,
+        "ci.bot",
+        (),
+        label="Bot",
+        access={
+            "site.a": {
+                "max-jobs": 2,
+                "environment-limits": {"env.a": 1},
+                "queues": {
+                    "q.a": {
+                        "environments": ["env.a"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+        resource_limits={"pool.a": {"max-active-jobs": 1}},
+        presets={"pre.a": {"max-jobs": 1}},
+        config_version=2,
+    )
+    text = path.read_text()
+    assert text.startswith(original)
+    for header in (
+        '[clients."ci.bot"]',
+        '[clients."ci.bot".access."site.a"]',
+        '[clients."ci.bot".access."site.a".queues."q.a"]',
+        '[clients."ci.bot".presets."pre.a"]',
+    ):
+        assert header in text
+    assert 'resource_limits = { "pool.a" = { "max-active-jobs" = 1 } }' in text
+    assert 'environment-limits = { "env.a" = 1 }' in text
+    parsed = tomllib.loads(text)
+    assert set(parsed["clients"]) == {"ci", "ci.bot"}
+    assert "ci.bot" in parsed["clients"]
+    assert set(parsed["clients"]["ci.bot"]["access"]) == {"site.a"}
+    assert set(parsed["clients"]["ci.bot"]["access"]["site.a"]["queues"]) == {"q.a"}
+
+    updated = load_config(path)
+    newci = updated.clients["ci.bot"]
+    assert newci.targets == ("site.a",)
+    assert environment_limit(
+        updated.policy_snapshot.clients["ci.bot"], "site.a", "env.a"
+    ) == 1
+    assert queue_environments_granted(
+        updated.policy_snapshot.clients["ci.bot"], "site.a", "q.a"
+    ) == frozenset({"env.a"})
+    assert newci.slurm_policy.resource_limits["pool.a"]["max-active-jobs"] == 1
+    assert newci.preset_grants["pre.a"].max_jobs == 1
+    assert set(updated.clients["ci"].preset_grants) == set()

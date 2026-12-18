@@ -1316,7 +1316,7 @@ def render_inspect_block(
         if not isinstance(op, str) or op not in INSPECT_OPERATIONS:
             raise ConfigError(f"unsupported inspect operation {op!r}")
     lines = [
-        f"[targets.{target}.slurm.inspect]",
+        f"[{_toml_key_path(('targets', target, 'slurm', 'inspect'))}]",
         f"operations = {_toml_array(tuple(ops))}",
     ]
     inspect_active = {"operations"}
@@ -1408,7 +1408,7 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
     name = _literal(pool.name, "resource pool name")
     parse_memory_mib_exact(pool.max_total_memory, where="pool max-total-memory")
     lines = [
-        f"[resource_pools.{name}]",
+        f"[{_toml_key_path(('resource_pools', name))}]",
         f"max-active-jobs = {_validate_positive_int(pool.max_active_jobs, 'pool max-active-jobs')}",
         f"max-total-nodes = {_validate_positive_int(pool.max_total_nodes, 'pool max-total-nodes')}",
         f"max-total-gpus = {_validate_positive_int(pool.max_total_gpus, 'pool max-total-gpus', allow_zero=True)}",
@@ -1424,7 +1424,7 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
                 "#",
                 "# Optional partition narrowing (comments only; omitted dimensions",
                 "# inherit the pool value):",
-                f"# [resource_pools.{name}.partitions.gpu]",
+                f"# [{_toml_key_path(('resource_pools', name, 'partitions', 'gpu'))}]",
                 *_commented_defaults(RESOURCE_POOL_PARTITION_OPTIONALS),
             ]
         )
@@ -1435,7 +1435,9 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
                 f"resource pool {name!r} partition {part!r} limits must be a table"
             )
         lines.append("")
-        lines.append(f"[resource_pools.{name}.partitions.{part}]")
+        lines.append(
+            f"[{_toml_key_path(('resource_pools', name, 'partitions', part))}]"
+        )
         partition_active: set[str] = set()
         for key, raw_value in limits.items():
             if key not in _POOL_PARTITION_KEYS:
@@ -1642,7 +1644,7 @@ def render_v2_environment_recipe_block(
     """Render an operator-approved reusable ``[targets.T.environments.<name>]``."""
     target = validate_target_name(target_name)
     name = validate_target_name(env.name)
-    lines = [f"[targets.{target}.environments.{name}]"]
+    lines = [f"[{_toml_key_path(('targets', target, 'environments', name))}]"]
     lines += _v2_environment_lines(env, recipe=True)
     return "\n".join(lines) + "\n"
 
@@ -1654,7 +1656,9 @@ def render_v2_queue_environment_block(
     target = validate_target_name(target_name)
     alias = validate_target_name(queue_alias)
     name = validate_target_name(env.name)
-    lines = [f"[targets.{target}.queues.{alias}.environments.{name}]"]
+    lines = [
+        f"[{_toml_key_path(('targets', target, 'queues', alias, 'environments', name))}]"
+    ]
     lines += _v2_environment_lines(env, recipe=False)
     return "\n".join(lines) + "\n"
 
@@ -1684,7 +1688,7 @@ def render_v2_queue_block(
     """
     target = validate_target_name(target_name)
     alias = validate_target_name(profile.name)
-    lines = [f"[targets.{target}.queues.{alias}]"]
+    lines = [f"[{_toml_key_path(('targets', target, 'queues', alias))}]"]
     if profile.stub:
         if (
             profile.environments
@@ -1725,7 +1729,9 @@ def render_v2_queue_block(
                     f"match stub queue {alias!r}"
                 )
             lines.append("")
-            lines.append(f"[targets.{target}.queues.{alias}.test]")
+            lines.append(
+                f"[{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]"
+            )
             lines += _test_policy_field_lines(profile.test)
         return "\n".join(lines) + "\n"
     environments = tuple(profile.environments)
@@ -1762,7 +1768,7 @@ def render_v2_queue_block(
             f"# default-environment = {_toml_str(default_comment)}  # required with multiple environments"
         )
     lines.append("")
-    lines.append(f"[targets.{target}.queues.{alias}.limits]")
+    lines.append(f"[{_toml_key_path(('targets', target, 'queues', alias, 'limits'))}]")
     lines += _v2_queue_limits_lines(alias, profile)
     node_values = (
         profile.node_cpus,
@@ -1788,7 +1794,9 @@ def render_v2_queue_block(
             profile.node_memory, where=f"queue {alias!r} node.memory"
         )
         lines.append("")
-        lines.append(f"[targets.{target}.queues.{alias}.node]")
+        lines.append(
+            f"[{_toml_key_path(('targets', target, 'queues', alias, 'node'))}]"
+        )
         lines.append(f"cpus = {q_cpus}")
         lines.append(f"gpus = {q_gpus}")
         lines.append(f"memory = {_toml_str(str(profile.node_memory))}")
@@ -1805,7 +1813,7 @@ def render_v2_queue_block(
         lines += [
             "",
             "# Optional complete queue-local node replacement (comments only):",
-            f"# [targets.{target}.queues.{alias}.node]",
+            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'node'))}]",
             f"# cpus = {node_cpus_hint}  # allocatable Slurm CPUs per node",
             f"# gpus = {node_gpus_hint}  # scheduler-visible GPU units per node",
             f"# memory = {_toml_str(str(node_mem_hint))}  # allocatable host memory with a unit",
@@ -1874,7 +1882,9 @@ def render_v2_queue_block(
             )
             alloc_active.add("default-cpus")
         lines.append("")
-        lines.append(f"[targets.{target}.queues.{alias}.allocation]")
+        lines.append(
+            f"[{_toml_key_path(('targets', target, 'queues', alias, 'allocation'))}]"
+        )
         lines.extend(alloc_lines)
         lines.extend(
             _commented_defaults(
@@ -1886,7 +1896,7 @@ def render_v2_queue_block(
         lines += [
             "",
             "# Optional complete queue-local allocation replacement (comments only):",
-            f"# [targets.{target}.queues.{alias}.allocation]",
+            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'allocation'))}]",
             "# default-gpus = 1",
             "# default-cpus = 4",
             '# single-node = "gpu-proportional"',
@@ -1897,14 +1907,16 @@ def render_v2_queue_block(
         "",
         "# Optional complete queue-local stage replacement (comments only;",
         "# both sbatch and srun are required when stages is provided):",
-        f"# [targets.{target}.queues.{alias}.stages.sbatch]",
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'sbatch'))}]",
         "# ntasks-per-node = 1",
-        f"# [targets.{target}.queues.{alias}.stages.srun]",
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'srun'))}]",
         "# ntasks-per-node = 1",
     ]
     if profile.provision_env_login or profile.provision_env_compute:
         lines.append("")
-        lines.append(f"[targets.{target}.queues.{alias}.provision-env]")
+        lines.append(
+            f"[{_toml_key_path(('targets', target, 'queues', alias, 'provision-env'))}]"
+        )
         provision_active: set[str] = set()
         if profile.provision_env_login:
             values = _v2_provision_env_lines(
@@ -1925,7 +1937,7 @@ def render_v2_queue_block(
         lines += [
             "",
             "# Optional queue-local provisioning hooks (comments only):",
-            f"# [targets.{target}.queues.{alias}.provision-env]",
+            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'provision-env'))}]",
             '# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
             '# compute = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
         ]
@@ -1939,13 +1951,15 @@ def render_v2_queue_block(
                 f"match queue {alias!r}"
             )
         lines.append("")
-        lines.append(f"[targets.{target}.queues.{alias}.test]")
+        lines.append(
+            f"[{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]"
+        )
         lines += _test_policy_field_lines(profile.test)
     else:
         lines += [
             "",
             "# Optional bounded queue-local test policy (comments only):",
-            f"# [targets.{target}.queues.{alias}.test]",
+            f"# [{_toml_key_path(('targets', target, 'queues', alias, 'test'))}]",
             '# accounts = ["proj"]  # or pairs = [{ account = "proj", qos = "normal" }]',
             '# qos = ["normal"]  # required with accounts; never mix accounts/qos with pairs',
             "# max-nodes = 1",
@@ -2088,48 +2102,48 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         '# mem-per-node = "378000M"  # optional; omitted derives from the resolved node',
     ]
     return [
-        f"# [targets.{target}.node]",
+        f"# [{_toml_key_path(('targets', target, 'node'))}]",
         "# cpus = 24  # allocatable Slurm CPUs per node",
         "# gpus = 4  # scheduler-visible GPU units per node",
         '# memory = "378000M"  # allocatable host memory with a unit',
-        f"# [targets.{target}.allocation]",
+        f"# [{_toml_key_path(('targets', target, 'allocation'))}]",
         "# default-gpus = 1",
         "# default-cpus = 4",
         '# single-node = "gpu-proportional"',
         '# multi-node = "full"',
         "# max-nodes = 4",
-        f"# [targets.{target}.slurm]",
+        f"# [{_toml_key_path(('targets', target, 'slurm'))}]",
         '# cluster_id = "example-cluster"  # stable cluster id for pooled/discovery targets',
         '# resource-pool = "rosi-site"',
         '# default-queue = "short"',
         '# shared-queue = "short"',
-        f"# [targets.{target}.slurm.inspect]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'inspect'))}]",
         '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
         '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
         "# timeout-seconds = 10",
         "# max-output-bytes = 262144",
         "# cache-seconds = 30",
         "# accounting-lookback-seconds = 86400",
-        f"# [targets.{target}.slurm.sbatch]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'sbatch'))}]",
         '# partition = "gpu-debug"',
         '# time = "00:30:00"',
         '# account = "proj"',
         '# qos = "debug"',
         "# ntasks-per-node = 1",
-        f"# [targets.{target}.slurm.sbatch-map]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'sbatch-map'))}]",
         '# nodes = "nodes"',
         '# gpus-per-node = "gres"',
         '# cpus-per-node = "cpus-per-task"',
         '# memory-per-node = "mem"',
         '# exclusive = "exclusive"',
-        f"# [targets.{target}.slurm.srun]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'srun'))}]",
         "# ntasks-per-node = 1",
         '# account = ""',
         '# cpu-bind = "none"',
-        f"# [targets.{target}.slurm.srun-map]",
+        f"# [{_toml_key_path(('targets', target, 'slurm', 'srun-map'))}]",
         '# nodes = "nodes"',
         '# cpus-per-node = "cpus-per-task"',
-        f"# [targets.{target}.environments.development]",
+        f"# [{_toml_key_path(('targets', target, 'environments', 'development'))}]",
         '# image = "docker://ubuntu:24.04"',
         '# gpus = ["nvidia"]',
         "# sandbox = false",
@@ -2138,28 +2152,28 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         '# container_user = "developer"',
         '# root_mode = "fakeroot"',
         '# build-revision = "recipe-2026-01"',
-        f"# [targets.{target}.queues.short]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short'))}]",
         '# partition = "gpu-debug"',
         '# account = "proj"',
         '# qos = "debug"',
         '# default-environment = "development"',
         '# default-time = "00:10:00"',
-        f"# [targets.{target}.queues.short.limits]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'limits'))}]",
         *limits,
-        f"# [targets.{target}.queues.short.node]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'node'))}]",
         "# cpus = 24",
         "# gpus = 4",
         '# memory = "378000M"',
-        f"# [targets.{target}.queues.short.allocation]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'allocation'))}]",
         "# default-gpus = 1",
         "# default-cpus = 4",
         '# single-node = "gpu-proportional"',
         '# multi-node = "full"',
         "# max-nodes = 1",
-        f"# [targets.{target}.queues.short.provision-env]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'provision-env'))}]",
         '# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
         '# compute = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
-        f"# [targets.{target}.queues.short.test]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'test'))}]",
         '# pairs = [{ account = "proj", qos = "debug" }]',
         "# max-nodes = 1",
         "# max-gpus-per-node = 1",
@@ -2168,7 +2182,7 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         '# max-time = "00:30:00"',
         "# max-attempts-per-draft = 5",
         "# min-interval-seconds = 15",
-        f"# [targets.{target}.queues.short.environments.development]",
+        f"# [{_toml_key_path(('targets', target, 'queues', 'short', 'environments', 'development'))}]",
         '# image = "docker://ubuntu:24.04"',
         '# gpus = ["nvidia"]',
         "# sandbox = false",
@@ -2391,7 +2405,7 @@ def render_target_block(
             "entry file"
         )
     policy_active = bool(policy_fields)
-    lines: list[str] = ["", f"[targets.{answers.name}]"]
+    lines: list[str] = ["", f"[{_toml_key_path(('targets', answers.name))}]"]
     if answers.transport == "direct":
         lines.append('transport = "direct"')
         lines.append(f"remote_host = {_toml_str(answers.direct_host or '127.0.0.1')}")
@@ -2487,7 +2501,9 @@ def render_target_block(
     lines += _commented_defaults(root_entries, skip=tuple(root_active))
     if answers.bundle:
         lines.append("")
-        lines.append(f"[targets.{answers.name}.bundle]")
+        lines.append(
+            f"[{_toml_key_path(('targets', answers.name, 'bundle'))}]"
+        )
         lines.append('source = "computemcp-container"')
         if answers.bundle_deploy_dir:
             lines.append(f"deploy-dir = {_toml_str(answers.bundle_deploy_dir)}")
@@ -2508,7 +2524,9 @@ def render_target_block(
         )
     if answers.container_runtime:
         lines.append("")
-        lines.append(f"[targets.{answers.name}.container]")
+        lines.append(
+            f"[{_toml_key_path(('targets', answers.name, 'container'))}]"
+        )
         lines.append(f"runtime = {_toml_str(answers.container_runtime)}")
         if answers.container_storage_root:
             lines.append(f"storage-root = {_toml_str(answers.container_storage_root)}")
@@ -2584,7 +2602,9 @@ def render_target_block(
         )
         if not queues_own_nodes:
             lines.append("")
-            lines.append(f"[targets.{answers.name}.node]")
+            lines.append(
+                f"[{_toml_key_path(('targets', answers.name, 'node'))}]"
+            )
             node_active = set()
             if answers.node_cpus is not None:
                 lines.append(f"cpus = {answers.node_cpus}")
@@ -2600,7 +2620,9 @@ def render_target_block(
             )
 
         lines.append("")
-        lines.append(f"[targets.{answers.name}.allocation]")
+        lines.append(
+            f"[{_toml_key_path(('targets', answers.name, 'allocation'))}]"
+        )
         allocation_active = set()
         if answers.allocation_single:
             lines.append(f"single-node = {_toml_str(answers.allocation_single)}")
@@ -2621,7 +2643,9 @@ def render_target_block(
             or answers.shared_queue
         ):
             lines.append("")
-            lines.append(f"[targets.{answers.name}.slurm]")
+            lines.append(
+                f"[{_toml_key_path(('targets', answers.name, 'slurm'))}]"
+            )
             if answers.resource_pool:
                 lines.append(
                     f"resource-pool = {_toml_str(_literal(answers.resource_pool, 'resource pool name'))}"
@@ -2636,7 +2660,9 @@ def render_target_block(
                 )
 
         lines.append("")
-        lines.append(f"[targets.{answers.name}.slurm.sbatch]")
+        lines.append(
+            f"[{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch'))}]"
+        )
         sbatch_active = set()
         if answers.sbatch_partition:
             lines.append(f"partition = {_toml_str(answers.sbatch_partition)}")
@@ -2655,11 +2681,15 @@ def render_target_block(
         # Calculated-value mapping defaults.  An enabled mapping overrides only
         # the fields it names; these entries describe the implicit sbatch
         # defaults the gateway emits when a mapping field is omitted.
-        lines.append(f"# [targets.{answers.name}.slurm.sbatch-map]")
+        lines.append(
+            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'sbatch-map'))}]"
+        )
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
 
         lines.append("")
-        lines.append(f"[targets.{answers.name}.slurm.srun]")
+        lines.append(
+            f"[{_toml_key_path(('targets', answers.name, 'slurm', 'srun'))}]"
+        )
         lines.append("ntasks-per-node = 1")
         srun_active = {"ntasks-per-node"}
         if answers.srun_cpu_bind:
@@ -2668,7 +2698,9 @@ def render_target_block(
         lines += _commented_defaults(
             TARGET_SLURM_STAGE_SRUN_OPTIONALS, skip=tuple(srun_active)
         )
-        lines.append(f"# [targets.{answers.name}.slurm.srun-map]")
+        lines.append(
+            f"# [{_toml_key_path(('targets', answers.name, 'slurm', 'srun-map'))}]"
+        )
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
         if v2:
             if not answers.resource_pool:
@@ -3186,7 +3218,7 @@ def render_gateway_config(
     else:
         lines += _commented_defaults(AUTH_OPTIONALS)
     lines.append("")
-    lines.append("[clients." + client_id + "]")
+    lines.append(f"[{_toml_key_path(('clients', client_id))}]")
     admin_hint = (
         "explicit operator administrator"
         if client_admin

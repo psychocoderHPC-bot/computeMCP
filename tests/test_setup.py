@@ -3625,3 +3625,265 @@ def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):
             assert "rosi-short" in cfg.preset_definitions
             assert "rosi-derived" in cfg.preset_definitions
             assert cfg.clients["alpaka"].preset_grants["rosi-short"].max_jobs == 1
+
+# ---------------------------------------------------------------------------
+# Dotted TOML key path writers (literal keys, never nested tables)
+# ---------------------------------------------------------------------------
+
+def test_dotted_v1_target_and_client_round_trip_and_preserve_hints(tmp_path):
+    target = TargetAnswers(
+        name="site.a",
+        ssh_targets=("site",),
+        user="agent",
+        client_key="/home/u/.ssh/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        bundle=True,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+    )
+    block = render_target_block(target)
+    assert '[targets."site.a"]' in block
+    assert '[targets."site.a".bundle]' in block
+    assert '# container_user = "ubuntu"' in block
+    parsed = tomllib.loads(block)
+    assert set(parsed["targets"]) == {"site.a"}
+    assert "site" not in parsed["targets"]
+    assert "bundle" in parsed["targets"]["site.a"]
+
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text(
+        '[tokens]\n"ci.bot" = "sha256:' + "b" * 64 + '"\n'
+    )
+    main = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="ci.bot",
+        client_targets=("site.a",),
+        client_label="Bot",
+        token_file=str(token_path),
+        include=[target_relative_path("site.a")],
+    )
+    assert '[clients."ci.bot"]' in main
+    assert "# Config v2 policy grants" in main
+    parsed_main = tomllib.loads(main)
+    assert set(parsed_main["clients"]) == {"ci.bot"}
+    assert "ci" not in parsed_main["clients"]
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main)
+    write_target_file(tmp_path, target)
+    assert (tmp_path / "systems" / "site.a.toml").exists()
+    cfg = load_config(config_path, token_file=str(token_path))
+    assert set(cfg.targets) == {"site.a"}
+    assert set(cfg.clients) == {"ci.bot"}
+    assert cfg.clients["ci.bot"].may_access("site.a")
+
+
+def test_dotted_v2_setup_renderers_round_trip_and_preserve_hints(tmp_path):
+    from compute_mcp.setup import QueueEnvironmentAnswers
+
+    env = QueueEnvironmentAnswers(name="env.a", image="docker://ubuntu:24.04")
+    queue = QueueProfileAnswers(
+        name="gpu.a",
+        partition="gpu.a",
+        account="acct.a",
+        qos="qos.a",
+        default_environment="env.a",
+        environments=(env,),
+        test=TestPolicyAnswers(partition="gpu.a", pairs=(("acct.a", "qos.a"),)),
+        provision_env_login=("module load apptainer",),
+        node_cpus=8,
+        node_gpus=1,
+        node_memory="32000M",
+        allocation_single="gpu-proportional",
+    )
+    target = TargetAnswers(
+        name="site.a",
+        ssh_targets=("site",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/comp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        node_cpus=24,
+        node_gpus=4,
+        node_memory="300000M",
+        allocation_single="gpu-proportional",
+        allocation_max_nodes=2,
+        resource_pool="pool.a",
+        default_queue="gpu.a",
+        queue_profiles=(queue,),
+        environment_recipes=(
+            QueueEnvironmentAnswers(name="recipe.a", image="docker://ubuntu:24.04"),
+        ),
+        inspect_operations=("partitions",),
+        config_version=2,
+    )
+    target_text = render_target_file(target)
+    for header in (
+        '[targets."site.a"]',
+        '[targets."site.a".bundle]',
+        '[targets."site.a".container]',
+        '[targets."site.a".slurm.inspect]',
+        '[targets."site.a".environments."recipe.a"]',
+        '[targets."site.a".queues."gpu.a"]',
+        '[targets."site.a".queues."gpu.a".limits]',
+        '[targets."site.a".queues."gpu.a".node]',
+        '[targets."site.a".queues."gpu.a".allocation]',
+        '[targets."site.a".queues."gpu.a".provision-env]',
+        '[targets."site.a".queues."gpu.a".test]',
+        '[targets."site.a".queues."gpu.a".environments."env.a"]',
+        '# [targets."site.a".slurm.sbatch-map]',
+        '# [targets."site.a".queues."gpu.a".stages.sbatch]',
+        '# [targets."site.a".queues."gpu.a".stages.srun]',
+    ):
+        assert header in target_text
+    parsed_target = tomllib.loads(target_text)
+    assert set(parsed_target["targets"]) == {"site.a"}
+    site = parsed_target["targets"]["site.a"]
+    assert set(site["queues"]) == {"gpu.a"}
+    assert set(site["environments"]) == {"recipe.a"}
+    assert set(site["queues"]["gpu.a"]["environments"]) == {"env.a"}
+    assert site["queues"]["gpu.a"]["partition"] == "gpu.a"
+    assert site["slurm"]["resource-pool"] == "pool.a"
+    assert site["slurm"]["default-queue"] == "gpu.a"
+
+    pool = ResourcePoolAnswers(
+        name="pool.a", partitions={"gpu.a": {"max-active-jobs": 2}}
+    )
+    pool_text = render_resource_pool_block(pool)
+    assert '[resource_pools."pool.a"]' in pool_text
+    assert '[resource_pools."pool.a".partitions."gpu.a"]' in pool_text
+    assert "# max-total-nodes = 4" in pool_text
+    parsed_pool = tomllib.loads(pool_text)
+    assert parsed_pool["resource_pools"]["pool.a"]["partitions"]["gpu.a"][
+        "max-active-jobs"
+    ] == 2
+    assert "pool" not in parsed_pool["resource_pools"]
+
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"ci.bot" = "sha256:' + "c" * 64 + '"\n')
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="ci.bot",
+        client_targets=(),
+        client_label="Bot",
+        token_file=str(tokens),
+        include=[target_relative_path("site.a")],
+        config_version=2,
+        client_access={
+            "site.a": {
+                "max-jobs": 2,
+                "queues": {
+                    "gpu.a": {"environments": ["env.a"], "max-jobs": 1}
+                },
+            }
+        },
+        client_resource_limits={"pool.a": {"max-active-jobs": 2}},
+        resource_pools=[pool],
+        preset_definitions={
+            "pre.a": {
+                "target": "site.a",
+                "queue": "gpu.a",
+                "environment": "env.a",
+                "allocation": {
+                    "nodes": 1,
+                    "mode": "gpu-proportional",
+                    "gpus-per-node": 1,
+                    "cpus-per-node": 4,
+                    "mem-per-node": "32000M",
+                },
+            }
+        },
+        client_presets={"pre.a": {"max-jobs": 1}},
+        preset_example_target="site.a",
+        preset_example_queue="gpu.a",
+        preset_example_environment="env.a",
+    )
+    for header in (
+        '[presets."pre.a"]',
+        '[clients."ci.bot"]',
+        '[clients."ci.bot".access."site.a"]',
+        '[clients."ci.bot".access."site.a".queues."gpu.a"]',
+        '[clients."ci.bot".presets."pre.a"]',
+        '[resource_pools."pool.a"]',
+        '[resource_pools."pool.a".partitions."gpu.a"]',
+    ):
+        assert header in main_text
+    assert "# [drafts]" in main_text
+    assert "# [pagination]" in main_text
+    parsed_main = tomllib.loads(main_text)
+    assert set(parsed_main["clients"]) == {"ci.bot"}
+    assert "ci" not in parsed_main["clients"]
+    assert set(parsed_main["presets"]) == {"pre.a"}
+    assert set(parsed_main["resource_pools"]) == {"pool.a"}
+    assert parsed_main["clients"]["ci.bot"]["resource_limits"]["pool.a"][
+        "max-active-jobs"
+    ] == 2
+    assert set(parsed_main["clients"]["ci.bot"]["access"]) == {"site.a"}
+    assert set(parsed_main["clients"]["ci.bot"]["access"]["site.a"]["queues"]) == {
+        "gpu.a"
+    }
+    assert set(parsed_main["clients"]["ci.bot"]["presets"]) == {"pre.a"}
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    write_target_file(tmp_path, target, config_version=2)
+    cfg = load_config(config_path, token_file=str(tokens))
+    assert set(cfg.targets) == {"site.a"}
+    assert set(cfg.clients) == {"ci.bot"}
+    assert set(cfg.resource_pools) == {"pool.a"}
+    assert set(cfg.policy_snapshot.targets["site.a"].queues) == {"gpu.a"}
+    assert set(cfg.policy_snapshot.clients["ci.bot"].access) == {"site.a"}
+
+
+def test_add_target_dotted_v2_names_append_pool_and_preserve_hints(tmp_path):
+    quiet = lambda *args, **kwargs: None
+    config_path = tmp_path / "config.toml"
+    run_bootstrap(
+        config_path,
+        config_version=2,
+        wizard=Wizard(
+            answers=["127.0.0.1", "2222", "n", "n"],
+            terminal=False,
+            print_fn=quiet,
+        ),
+    )
+    answers = [
+        "site.a", "tunnel", "site", "agent", "/k", "", "n", "n",
+        "y", "apptainer", "/scratch/u/comp", "docker://ubuntu:24.04",
+        "nvidia",
+        "y", "",
+        "y", "direct", "y",
+        "48", "4", "300000M", "", "", "2", "gpu.a",
+        "01:00:00", "acct.a", "",
+        "q.a", "", "", "", "env.a", "",
+        "01:00:00", "", "pool.a",
+    ]
+    rc = run_add_target(config_path, wizard=_wizard(answers))
+    assert rc == 0
+    main_text = config_path.read_text()
+    target_path = tmp_path / "systems" / "site.a.toml"
+    target_text = target_path.read_text()
+    assert '[resource_pools."pool.a"]' in main_text
+    assert "# [resource_pools.rosi-site]" in main_text
+    assert '[targets."site.a".queues."q.a"]' in target_text
+    assert '[targets."site.a".queues."q.a".environments."env.a"]' in target_text
+    assert '# [targets."site.a".slurm.sbatch-map]' in target_text
+    parsed_main = tomllib.loads(main_text)
+    assert set(parsed_main["resource_pools"]) == {"pool.a"}
+    parsed_target = tomllib.loads(target_text)
+    assert set(parsed_target["targets"]) == {"site.a"}
+    cfg = load_config(config_path)
+    assert set(cfg.targets) == {"site.a"}
+    assert set(cfg.resource_pools) == {"pool.a"}
+    assert set(cfg.policy_snapshot.targets["site.a"].queues) == {"q.a"}
+    assert cfg.targets["site.a"].slurm_policy.resource_pool == "pool.a"

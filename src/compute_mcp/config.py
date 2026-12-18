@@ -6547,7 +6547,7 @@ def append_client(
 
     lines = [
         "",
-        f"[clients.{client_id}]",
+        f"[{_toml_key_path(('clients', client_id))}]",
         f"targets = [{', '.join(_toml_quote(t) for t in targets)}]",
     ]
     if label:
