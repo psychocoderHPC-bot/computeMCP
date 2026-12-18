@@ -180,6 +180,10 @@ _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
 SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4})
 _PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+#: Upper bound for how long a persisted dispatch lease without a live local
+#: owner pid is considered in flight.  A local live pid with the same
+#: process start ticks is authoritative regardless of wall-clock drift.
+DISPATCH_LEASE_SECONDS = 300.0
 
 
 def _valid_preset_selector(value: object) -> bool:
@@ -912,6 +916,33 @@ class JobRecord:
         self.requested_selectors = _plain_json_value(
             self.requested_selectors, what="requested_selectors"
         )
+        if self.schema_version >= 4:
+            # Schema-4 records must carry their stored alias/target provenance:
+            # a missing or mismatched target selector must never be silently
+            # accepted and later authorized against the current alias target.
+            if self.requested_selectors.get("target") != {
+                "named": self.preset_alias
+            }:
+                raise JobError(
+                    "schema 4 requested_selectors.target must name preset_alias"
+                )
+            identity = self.deployment_identity
+            if "target" in identity and identity.get("target") != self.target:
+                raise JobError(
+                    "schema 4 deployment_identity target mismatch"
+                )
+            if (
+                "deployment_id" in identity
+                and identity.get("deployment_id") != self.deployment_id
+            ):
+                raise JobError("schema 4 deployment_id mismatch")
+            for key in ("queue", "environment", "partition"):
+                if key in identity and identity.get(key) != getattr(
+                    self, key
+                ):
+                    raise JobError(
+                        f"schema 4 deployment_identity {key} mismatch"
+                    )
         if isinstance(self.revision, bool) or not isinstance(self.revision, int) or self.revision < 0:
             raise JobError("revision must be a non-negative integer")
         if not isinstance(self.auth_verified, bool):
@@ -947,6 +978,13 @@ class JobRecord:
         self.shared = self.kind == "shared"
         if self.scheduler_binding is None:
             self.scheduler_binding = self.correlation_token
+        if (
+            self.schema_version >= 3
+            and self.scheduler_binding != self.correlation_token
+        ):
+            raise JobError(
+                "scheduler_binding must equal correlation_token for schema >= 3"
+            )
 
     @property
     def legacy(self) -> bool:
@@ -1090,7 +1128,30 @@ class JobRecord:
                 raise JobError(f"invalid schema_version: {raw_schema!r}")
             schema_version = raw_schema
         legacy = schema_version < 2
-        correlation_token = payload.get("correlation_token") or new_correlation_token()
+        raw_token = payload.get("correlation_token")
+        if schema_version >= 3:
+            if not isinstance(raw_token, str) or not raw_token.strip():
+                raise JobError(
+                    f"schema {schema_version} record requires a non-empty "
+                    "correlation_token"
+                )
+            correlation_token = raw_token
+            raw_binding = payload.get("scheduler_binding")
+            if (
+                not isinstance(raw_binding, str)
+                or not raw_binding
+                or raw_binding != correlation_token
+            ):
+                raise JobError(
+                    f"schema {schema_version} record requires "
+                    "scheduler_binding equal to correlation_token"
+                )
+        else:
+            correlation_token = (
+                raw_token
+                if isinstance(raw_token, str) and raw_token
+                else new_correlation_token()
+            )
         if legacy:
             # Backfill v1 as legacy: never relabel with today's pool/default
             # queue and never silently re-charge it through the new pool path.
@@ -1121,6 +1182,12 @@ class JobRecord:
                 "requested_selectors": {},
             }
         else:
+            raw_selectors = payload.get("requested_selectors") or {}
+            if not isinstance(raw_selectors, Mapping):
+                raise JobError("requested_selectors must be a mapping")
+            raw_identity = payload.get("deployment_identity") or {}
+            if not isinstance(raw_identity, Mapping):
+                raise JobError("deployment_identity must be a mapping")
             extra = {
                 "pool_id": payload.get("pool_id"),
                 "partition": payload.get("partition"),
@@ -1153,13 +1220,9 @@ class JobRecord:
                 ),
                 "environment": payload.get("environment"),
                 "deployment_id": payload.get("deployment_id"),
-                "deployment_identity": dict(
-                    payload.get("deployment_identity") or {}
-                ),
+                "deployment_identity": dict(raw_identity),
                 "recipe_build_revision": payload.get("recipe_build_revision"),
-                "requested_selectors": dict(
-                    payload.get("requested_selectors") or {}
-                ),
+                "requested_selectors": dict(raw_selectors),
             }
         return cls(
             job_id=str(payload["job_id"]),
@@ -2153,6 +2216,49 @@ def _preset_record_identity_valid(record: "JobRecord") -> bool:
         return False
     if not record.deployment_identity or not record.recipe_build_revision:
         return False
+    if record.requested_selectors.get("target") != {
+        "named": record.preset_alias
+    }:
+        return False
+    identity = record.deployment_identity
+    if "target" in identity and identity.get("target") != record.target:
+        return False
+    if (
+        "deployment_id" in identity
+        and identity.get("deployment_id") != record.deployment_id
+    ):
+        return False
+    return True
+
+
+def _preset_record_stored_target_identity_valid(record: "JobRecord") -> bool:
+    """Whether stored schema-4 provenance proves the record's physical target.
+
+    Used when the preset alias has been retargeted since the job was
+    submitted: authorization must come from the frozen deployment identity,
+    never from the alias's current target.  Minimal synthetic identities
+    without a stored ``target`` are not accepted across a retarget.
+    """
+    if not _preset_record_identity_valid(record):
+        return False
+    identity = record.deployment_identity
+    if not isinstance(identity, Mapping):
+        return False
+    stored_target = identity.get("target")
+    if not isinstance(stored_target, str) or stored_target != record.target:
+        return False
+    deployment_id = identity.get("deployment_id")
+    if (
+        not isinstance(deployment_id, str)
+        or not deployment_id
+        or deployment_id != record.deployment_id
+    ):
+        return False
+    if not deployment_id.startswith(record.target + "/queues/"):
+        return False
+    for key in ("queue", "environment", "partition"):
+        if key in identity and identity.get(key) != getattr(record, key):
+            return False
     return True
 
 
@@ -2365,7 +2471,13 @@ def preset_job_record_authorized(
     definitions = getattr(presets, "definitions", {}) if presets else {}
     resolved = definitions.get(record.preset_alias)
     if resolved is not None and resolved.target != record.target:
-        return False
+        # The alias was retargeted after this job was created.  Keep the
+        # stored job visible and cleanable for its owner/operator by trusting
+        # only the frozen schema-4 deployment identity, never the new alias
+        # target; this also rejects a sibling-target record masquerading as a
+        # stored alias job.
+        if not _preset_record_stored_target_identity_valid(record):
+            return False
     if record.owner_client_id == principal:
         return True
     if not admin_control:
@@ -2695,6 +2807,7 @@ def usage_report(
                 and record.state != TERMINAL
                 and record.preset_alias == alias
                 and record.owner_client_id == principal
+                and record.target == target
             )
             slots[alias] = {
                 "alias": alias,
@@ -3602,6 +3715,7 @@ class JobStore:
             "status": "aborted",
             "dispatch_state": "aborted",
             "abort_code": code,
+            "dispatch_lease": None,
         }
         if submission_extra:
             updates.update(submission_extra)
@@ -3657,6 +3771,28 @@ class JobStore:
             ):
                 return record
             return self._abort_unsent_locked(record, code, when)
+
+    def release_dispatch_lease(self, job_id: str) -> None:
+        """Clear an in-flight dispatch lease after the submitting task unwinds.
+
+        Normal success/failure paths clear the lease as part of their state
+        update; this fallback covers an exception escaping between scheduling
+        and acknowledgement while the process stays alive (for example an
+        injected phase-hook crash simulation).  A real process death is still
+        detected by pid/start-ticks, so this never hides a live remote call.
+        """
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            self.load_record(job_id)
+            submission = self.load_submission(job_id)
+            if not isinstance(submission, Mapping):
+                return
+            if submission.get("dispatch_lease") is None:
+                return
+            payload = dict(submission)
+            payload["dispatch_lease"] = None
+            self.save_submission(job_id, payload)
 
     def operator_release(
         self,
@@ -3718,6 +3854,11 @@ class JobStore:
                 )
             submission = self.load_submission(job_id)
             unsent = _submission_is_unsent(submission)
+            if not unsent and _submission_dispatch_in_flight(submission):
+                raise AdmissionDenied(
+                    "conflict",
+                    "submission is in flight; retry after dispatch completes",
+                )
             if not unsent:
                 if not confirmed_absent:
                     raise JobError(
@@ -4274,7 +4415,11 @@ class JobStore:
                         return Admission(
                             ADMISSION_DENIED, code="shared_create_denied"
                         )
-                else:
+                elif kind == "private":
+                    # Target/queue/environment private slot counters apply
+                    # only to private jobs.  Shared creation is gated above by
+                    # shared_use/shared_create and positive allowance plus the
+                    # pool/partition resource charge, never by private slots.
                     alias_definition = (
                         known_definitions.get(incoming_alias)
                         if incoming_alias is not None
@@ -4390,6 +4535,9 @@ class JobStore:
                                     code="environment_quota_exceeded",
                                 )
                     if incoming_alias is not None:
+                        # Count alias slots only for this physical target.  A
+                        # retargeted alias leaves old-target jobs charged to
+                        # the old target instead of consuming the new one.
                         alias_used = sum(
                             1
                             for rec in active_records
@@ -4397,6 +4545,7 @@ class JobStore:
                             and rec.kind == "private"
                             and rec.owner_client_id == principal
                             and rec.preset_alias == incoming_alias
+                            and rec.target == physical_target
                         )
                         if alias_grant is None:
                             return Admission(
@@ -4833,6 +4982,7 @@ class JobStore:
                     status="submitting",
                     dispatch_state="submitting",
                     authorized_at=when,
+                    dispatch_lease=_new_dispatch_lease(),
                 )
                 record.updated_at = when
                 record.uncertainty_code = None
@@ -4872,13 +5022,80 @@ class JobStore:
         outer = self.load_record(job_id)
         with self._record_guard(outer):
             record = self.load_record(job_id)
-            if record.state == TERMINAL:
-                return record
             sid = str(slurm_job_id).strip()
             if record.slurm_job_id and record.slurm_job_id != sid:
                 record.uncertainty_code = "scheduler_id_conflict"
                 record.updated_at = when
-                self._update_submission(record, now=when, status="unknown")
+                if record.state == TERMINAL:
+                    # Never discard a conflicting accepted id after terminal;
+                    # quarantine it and retain charge for reconciliation.
+                    record.charged = True
+                self._update_submission(
+                    record,
+                    now=when,
+                    status="unknown",
+                    conflicting_slurm_job_id=sid,
+                    dispatch_lease=None,
+                )
+                record.revision += 1
+                self.save_record(record)
+                return record
+            if record.state == TERMINAL:
+                if record.slurm_job_id == sid:
+                    # Duplicate acknowledgement for an already-persisted
+                    # terminal scheduler id is idempotent.
+                    return record
+                # The scheduler accepted a job after this record was released
+                # terminal (for example an operator release raced the submit).
+                # Quarantine the accepted id in an uncertain non-terminal state
+                # so reconciliation owns it and the charge is retained.
+                record.slurm_job_id = sid
+                if cluster is not None:
+                    record.cluster = cluster
+                record.state = SUBMISSION_UNKNOWN
+                record.charged = True
+                record.uncertainty_code = "accepted_after_terminal"
+                record.terminal_reason = None
+                record.terminal_at = None
+                record.scheduler_state = None
+                record.scheduler_status = None
+                record.scheduler_code = None
+                record.updated_at = when
+                self.save_scheduler(
+                    record.job_id,
+                    {
+                        "slurm_job_id": record.slurm_job_id,
+                        "cluster": record.cluster,
+                        "scheduler_state": record.scheduler_state,
+                        "managed_job_id": record.job_id,
+                        "scheduler_binding": record.scheduler_binding,
+                        "late_ack": True,
+                        "updated_at": when,
+                    },
+                )
+                self._update_submission(
+                    record,
+                    now=when,
+                    status="unknown",
+                    dispatch_state="late_ack",
+                    slurm_job_id=record.slurm_job_id,
+                    accepted_at=when,
+                    late_ack=True,
+                    uncertainty_code="accepted_after_terminal",
+                    dispatch_lease=None,
+                )
+                existing_terminal = self.load_terminal(record.job_id)
+                if isinstance(existing_terminal, Mapping):
+                    superseded = dict(existing_terminal)
+                    superseded.update(
+                        {
+                            "superseded": True,
+                            "superseded_reason": "late_scheduler_ack",
+                            "late_slurm_job_id": record.slurm_job_id,
+                            "superseded_at": when,
+                        }
+                    )
+                    self.save_terminal(record.job_id, superseded)
                 record.revision += 1
                 self.save_record(record)
                 return record
@@ -4907,6 +5124,7 @@ class JobStore:
                 status="accepted",
                 dispatch_state="submitted",
                 accepted_at=when,
+                dispatch_lease=None,
             )
             record.revision += 1
             self.save_record(record)
@@ -4943,6 +5161,7 @@ class JobStore:
                 now=when,
                 status="unknown",
                 uncertainty_code=code,
+                dispatch_lease=None,
             )
             record.revision += 1
             self.save_record(record)
@@ -4988,6 +5207,7 @@ class JobStore:
                 now=when,
                 status="rejected",
                 dispatch_state="rejected",
+                dispatch_lease=None,
             )
             record.revision += 1
             self.save_record(record)
@@ -5048,6 +5268,7 @@ class JobStore:
                 status="terminal",
                 dispatch_state="terminal",
                 terminal_reason=record.terminal_reason,
+                dispatch_lease=None,
             )
             record.revision += 1
             self.save_record(record)
@@ -5058,17 +5279,45 @@ class JobStore:
         return _read_json(path)
 
     @classmethod
-    def _lock_file_is_stale(cls, path: Path, *, now: float | None = None) -> bool:
-        payload = cls._read_lock_file(path)
-        if payload is None:
-            return False
+    def _inspect_lock_file(
+        cls, path: Path
+    ) -> tuple[str, dict[str, Any] | None, os.stat_result | None]:
+        """Classify a lock path as missing, valid JSON dict, or corrupt.
+
+        ``_read_json`` intentionally maps malformed/unreadable files to
+        ``None`` for state payloads; locks must distinguish that from a
+        genuinely absent lock file, otherwise a corrupt lock can never become
+        stale and blocks every waiter forever.
+        """
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return "missing", None, None
+        except OSError:
+            return "corrupt", None, None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing", None, None
+        except (OSError, ValueError):
+            return "corrupt", None, st
         if not isinstance(payload, dict):
+            return "corrupt", None, st
+        return "ok", payload, st
+
+    @classmethod
+    def _lock_file_is_stale(cls, path: Path, *, now: float | None = None) -> bool:
+        status, payload, _stat = cls._inspect_lock_file(path)
+        if status == "missing":
+            return False
+        if status == "corrupt" or payload is None:
             return True
         current = time.time() if now is None else now
         lease = payload.get("lease_until")
         if not isinstance(lease, (int, float)) or isinstance(lease, bool):
             return True
-        if float(lease) <= current:
+        if not math.isfinite(float(lease)) or float(lease) <= current:
             return True
         host = payload.get("host")
         if host == socket.gethostname():
@@ -5101,36 +5350,107 @@ class JobStore:
         deadline = time.monotonic() + float(timeout)
         while True:
             owner = _owner_payload(lease_seconds=lease_seconds, identity=identity)
+            data = json.dumps(owner, sort_keys=True).encode("utf-8")
+            tmp = path.with_name(
+                f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+            )
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                payload = self._read_lock_file(path)
-                token = payload.get("token") if isinstance(payload, dict) else None
-                if self._lock_file_is_stale(path):
-                    # Only remove the exact lock instance we observed as stale.
-                    self._unlink_if_token(path, token)
-                    continue
-                if time.monotonic() >= deadline:
-                    raise LockTimeout(path, timeout)
-                time.sleep(poll_interval)
-                continue
-            try:
-                data = json.dumps(owner, sort_keys=True).encode("utf-8")
-                _write_all(fd, data)
-                os.fsync(fd)
+                fd = os.open(
+                    tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                )
+                try:
+                    _write_all(fd, data)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                try:
+                    # Publish the fully written lock atomically: readers can
+                    # never observe an empty/partial lock from this writer.
+                    os.link(tmp, path)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (
+                        errno.EPERM,
+                        errno.ENOTSUP,
+                        errno.EOPNOTSUPP,
+                        errno.EXDEV,
+                    ):
+                        raise
+                    try:
+                        fd2 = os.open(
+                            path,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600,
+                        )
+                    except FileExistsError:
+                        pass
+                    else:
+                        try:
+                            _write_all(fd2, data)
+                            os.fsync(fd2)
+                        except BaseException:
+                            os.close(fd2)
+                            with contextlib.suppress(OSError):
+                                os.unlink(path)
+                            raise
+                        else:
+                            os.close(fd2)
+                        _fsync_dir(path.parent)
+                        return _FileLock(path, owner)
+                else:
+                    _fsync_dir(path.parent)
+                    return _FileLock(path, owner)
             finally:
-                os.close(fd)
-            _fsync_dir(path.parent)
-            return _FileLock(path, owner)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+
+            status, payload, st = self._inspect_lock_file(path)
+            token = (
+                payload.get("token")
+                if isinstance(payload, dict)
+                else None
+            )
+            if self._lock_file_is_stale(path):
+                # Remove only the exact observed instance: verify its token
+                # when readable, and its inode for malformed/corrupt locks.
+                self._unlink_if_token(path, token, expected_stat=st)
+                continue
+            if time.monotonic() >= deadline:
+                raise LockTimeout(path, timeout)
+            time.sleep(poll_interval)
 
     @staticmethod
-    def _unlink_if_token(path: Path, token: str | None) -> None:
-        """Remove a stale lock only if its token still matches the snapshot."""
-        payload = _read_json(path)
-        if payload is None:
+    def _unlink_if_token(
+        path: Path,
+        token: str | None,
+        *,
+        expected_stat: os.stat_result | None = None,
+    ) -> None:
+        """Remove a stale lock only if the observed instance is unchanged."""
+        try:
+            current_stat = os.lstat(path)
+        except (FileNotFoundError, OSError):
             return
-        if token is not None and payload.get("token") != token:
+        if expected_stat is not None and (
+            current_stat.st_dev != expected_stat.st_dev
+            or current_stat.st_ino != expected_stat.st_ino
+        ):
             return
+        status, payload, _stat = JobStore._inspect_lock_file(path)
+        if status == "missing":
+            return
+        if status == "ok" and payload is not None:
+            current_token = payload.get("token")
+            if token is not None and current_token != token:
+                return
+            if token is None and (
+                current_token is not None or expected_stat is None
+            ):
+                return
+        else:
+            if expected_stat is None:
+                return
         with contextlib.suppress(OSError):
             os.unlink(path)
             _fsync_dir(path.parent)
@@ -5854,6 +6174,98 @@ def _submission_is_unsent(submission: Mapping[str, Any] | None) -> bool:
     return False
 
 
+def _new_dispatch_lease(
+    *, lease_seconds: float = DISPATCH_LEASE_SECONDS
+) -> dict[str, Any]:
+    """Describe the process currently inside ``scheduler.submit``.
+
+    The lease is persisted before any scheduler I/O and cleared by every
+    terminal/uncertain acknowledgement.  A crashed local process is detected by
+    pid/start-ticks (or boot id), so recovery is not blocked by a long lease.
+    """
+    pid = os.getpid()
+    wall = time.time()
+    return {
+        "host": socket.gethostname(),
+        "boot_id": _boot_id(),
+        "pid": pid,
+        "start_ticks": _proc_start_ticks(pid),
+        "lease_until": wall + float(lease_seconds),
+        "created_at": wall,
+    }
+
+
+def _submission_dispatch_in_flight(
+    submission: Mapping[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Whether a durable submission is currently inside ``sbatch``.
+
+    A reserved intent is never in flight.  For ``status=submitting`` a valid
+    persisted lease is authoritative: a live local pid with matching start
+    ticks keeps the gate closed; a dead/changed pid or expired remote lease
+    reopens recovery/operator release.  Records written before leases existed
+    are treated as in flight for a bounded wall-clock grace after
+    ``authorized_at`` (or until explicitly resolved when no timestamp exists).
+    """
+    if not isinstance(submission, Mapping):
+        return False
+    status = submission.get("status")
+    dispatch_state = submission.get("dispatch_state")
+    if status is not None and status != "submitting":
+        return False
+    if status != "submitting" and dispatch_state != "submitting":
+        return False
+    if _submission_is_unsent(submission):
+        return False
+    if "dispatch_lease" in submission:
+        lease = submission.get("dispatch_lease")
+        if lease is None:
+            # Explicitly cleared/released gate by the unwinding dispatcher.
+            return False
+        if not isinstance(lease, Mapping):
+            return True
+        host = lease.get("host")
+        if host == socket.gethostname():
+            boot = lease.get("boot_id")
+            if boot and boot != _boot_id():
+                return False
+            pid = lease.get("pid")
+            if (
+                not isinstance(pid, int)
+                or isinstance(pid, bool)
+                or pid <= 0
+                or not _pid_alive(pid)
+            ):
+                return False
+            recorded_ticks = lease.get("start_ticks")
+            live_ticks = _proc_start_ticks(pid)
+            if (
+                isinstance(recorded_ticks, int)
+                and live_ticks is not None
+                and recorded_ticks != live_ticks
+            ):
+                return False
+            return True
+        lease_until = lease.get("lease_until")
+        current = time.time() if now is None else float(now)
+        if (
+            isinstance(lease_until, bool)
+            or not isinstance(lease_until, (int, float))
+        ):
+            return True
+        return float(lease_until) > current
+    authorized_at = submission.get("authorized_at")
+    if (
+        isinstance(authorized_at, (int, float))
+        and not isinstance(authorized_at, bool)
+    ):
+        current = time.time() if now is None else float(now)
+        return current <= float(authorized_at) + DISPATCH_LEASE_SECONDS
+    return True
+
+
 @dataclass
 class JobRequest:
     """One caller submission; ``request_id`` makes it idempotent."""
@@ -6168,6 +6580,7 @@ class JobManager:
                     status="rejected",
                     dispatch_state="rejected",
                     terminal_reason=current.terminal_reason,
+                    dispatch_lease=None,
                 )
                 return current
             if current.charged:
@@ -6181,6 +6594,22 @@ class JobManager:
             expected_revision=record.revision,
             mutate=mutate,
             now=when,
+        )
+        return update.record
+
+    def _reload_record_under_guard(self, job_id: str) -> JobRecord:
+        """Re-read a record through the durable CAS/guard without writing.
+
+        A no-op CAS mutation acquires the pool/job guards, loads the current
+        record, and returns it.  Used around awaits in lifecycle operations so
+        a concurrent terminal transition or identity change is observed before
+        any scheduler I/O.
+        """
+        update = self.store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=lambda _current: None,
+            now=self._now(),
         )
         return update.record
 
@@ -6238,6 +6667,14 @@ class JobManager:
             )
             await self.quota.release(record.job_id, definitive=True)
             raise SubmissionRejected(rejected, exc) from exc
+        except asyncio.CancelledError:
+            self.store.record_uncertain(
+                record.job_id,
+                code="submit_cancelled",
+                reason="submit_cancelled",
+                now=self._now(),
+            )
+            raise
         except Exception as exc:  # noqa: BLE001 - outcome is ambiguous
             reason = f"submit_error: {exc!r}"
             when = self._now()
@@ -6304,7 +6741,10 @@ class JobManager:
         acked = self.store.record_ack(
             record.job_id, slurm_job_id, cluster, now=self._now()
         )
-        await self.quota.mark(acked.job_id, acked.state)
+        if acked.uncertainty_code == "accepted_after_terminal":
+            await self.quota.restore(self.store.scan())
+        else:
+            await self.quota.mark(acked.job_id, acked.state)
         self._phase("after_submit_persist", acked)
         self._phase("before_response", acked)
         return acked
@@ -6368,41 +6808,64 @@ class JobManager:
         if decision.record is not None:
             record = decision.record
         # Lock is released; the frozen plan is dispatched once.
-        self._phase("before_submit", record)
         try:
-            result = await self._call(self.scheduler.submit, record)
-        except SchedulerRejected as exc:
-            self.store.record_rejection(
-                record.job_id,
-                f"scheduler_rejected: {exc}",
-                now=self._now(),
+            self._phase("before_submit", record)
+            try:
+                result = await self._call(self.scheduler.submit, record)
+            except SchedulerRejected as exc:
+                self.store.record_rejection(
+                    record.job_id,
+                    f"scheduler_rejected: {exc}",
+                    now=self._now(),
+                )
+                raise SubmissionRejected(record, exc) from exc
+            except asyncio.CancelledError:
+                self.store.record_uncertain(
+                    record.job_id,
+                    code="submit_cancelled",
+                    reason="submit_cancelled",
+                    now=self._now(),
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - ambiguous outcome
+                self.store.record_uncertain(
+                    record.job_id,
+                    code="submit_uncertain",
+                    reason=f"submit_error: {exc!r}",
+                    now=self._now(),
+                )
+                raise SubmissionUncertain(record, exc) from exc
+            slurm_job_id, cluster = _split_submit_result(result)
+            if not _valid_slurm_id(slurm_job_id):
+                self.store.record_uncertain(
+                    record.job_id,
+                    code="invalid_scheduler_id",
+                    reason=f"invalid_scheduler_id: {result!r}",
+                    now=self._now(),
+                )
+                raise SubmissionUncertain(
+                    record, ValueError("invalid scheduler job id")
+                )
+            # ---- crash window: scheduler accepted, numeric id not yet persisted.
+            self._phase("after_submit_accept", record)
+            acked = self.store.record_ack(
+                record.job_id, slurm_job_id, cluster, now=self._now()
             )
-            raise SubmissionRejected(record, exc) from exc
-        except Exception as exc:  # noqa: BLE001 - ambiguous outcome
-            self.store.record_uncertain(
-                record.job_id,
-                code="submit_uncertain",
-                reason=f"submit_error: {exc!r}",
-                now=self._now(),
-            )
-            raise SubmissionUncertain(record, exc) from exc
-        slurm_job_id, cluster = _split_submit_result(result)
-        if not _valid_slurm_id(slurm_job_id):
-            self.store.record_uncertain(
-                record.job_id,
-                code="invalid_scheduler_id",
-                reason=f"invalid_scheduler_id: {result!r}",
-                now=self._now(),
-            )
-            raise SubmissionUncertain(record, ValueError("invalid scheduler job id"))
-        # ---- crash window: scheduler accepted, numeric id not yet persisted.
-        self._phase("after_submit_accept", record)
-        acked = self.store.record_ack(
-            record.job_id, slurm_job_id, cluster, now=self._now()
-        )
-        self._phase("after_submit_persist", acked)
-        self._phase("before_response", acked)
-        return acked
+            if acked.uncertainty_code == "accepted_after_terminal":
+                await self.quota.restore(self.store.scan())
+            else:
+                await self.quota.mark(acked.job_id, acked.state)
+            self._phase("after_submit_persist", acked)
+            self._phase("before_response", acked)
+            return acked
+        except BaseException:
+            # The submitting task is unwinding while this process is still
+            # alive; release the in-flight gate so reconciliation can recover
+            # the scheduler binding by id/token instead of waiting for pid
+            # death that will never happen in this process.
+            with contextlib.suppress(Exception):
+                self.store.release_dispatch_lease(record.job_id)
+            raise
 
     # -- readiness ----------------------------------------------------------
 
@@ -6732,6 +7195,7 @@ class JobManager:
                     status="terminal",
                     dispatch_state="terminal",
                     terminal_reason=current.terminal_reason,
+                    dispatch_lease=None,
                 )
                 return current
 
@@ -6752,6 +7216,8 @@ class JobManager:
                         scheduler_state=state,
                         now=when,
                     )
+                    if current.uncertainty_code == "accepted_after_terminal":
+                        current.uncertainty_code = None
                 # A starting/ready job never moves backwards on stale PENDING.
                 self.store.save_scheduler(
                     current.job_id,
@@ -6767,6 +7233,8 @@ class JobManager:
                         scheduler_state=state,
                         now=when,
                     )
+                    if current.uncertainty_code == "accepted_after_terminal":
+                        current.uncertainty_code = None
                 if current.state == PENDING:
                     transition(
                         current,
@@ -6838,8 +7306,9 @@ class JobManager:
         """Explicitly cancel a job; this is the only path that calls scancel.
 
         STOPPING is persisted under the record guard before any scheduler I/O
-        (never while holding the guard).  A concurrent terminal transition
-        wins and suppresses cancellation; a stale poll cannot revert STOPPING.
+        (never while holding the guard).  The durable record is re-read under
+        the CAS guard immediately before and after awaits; a concurrent
+        terminal transition or identity change wins and suppresses ``scancel``.
         """
         validate_job_id(job_id)
         loaded = self.store.load_record(job_id)
@@ -6874,12 +7343,39 @@ class JobManager:
         )
         record = update.record
         if record.state == TERMINAL:
+            await self.quota.release(job_id, definitive=True)
             return record
         if update.applied:
             await self.quota.mark(job_id, record.state)
-        if record.slurm_job_id:
-            await self._cancel_scheduler(record)
-        return record
+        cancel_identity = (
+            record.job_id,
+            record.slurm_job_id,
+            record.correlation_token,
+            record.generation,
+        )
+        # Re-read durable state under the CAS guard after the quota await.
+        current = self._reload_record_under_guard(job_id)
+        if current.state == TERMINAL:
+            await self.quota.release(job_id, definitive=True)
+            return current
+        if (
+            current.job_id,
+            current.slurm_job_id,
+            current.correlation_token,
+            current.generation,
+        ) != cancel_identity:
+            await self.quota.mark(job_id, current.state)
+            return current
+        if current.slurm_job_id:
+            await self._cancel_scheduler(current)
+        # Re-read once more after the scheduler await; never return a stale
+        # STOPPING snapshot over a concurrent terminal transition.
+        current = self._reload_record_under_guard(job_id)
+        if current.state == TERMINAL:
+            await self.quota.release(job_id, definitive=True)
+        else:
+            await self.quota.mark(job_id, current.state)
+        return current
 
     async def operator_release(
         self,
@@ -7004,7 +7500,8 @@ class JobManager:
                 # still occupies its slot; leave it for an operator.
                 report.uncertain += 1
                 return
-            if _submission_is_unsent(self.store.load_submission(record.job_id)):
+            submission = self.store.load_submission(record.job_id)
+            if _submission_is_unsent(submission):
                 aborted = self.store.abort_unsent_intent(
                     record.job_id, "reconcile_unsent_intent", now=self._now()
                 )
@@ -7013,6 +7510,13 @@ class JobManager:
                     report.terminal += 1
                     return
                 record = aborted
+            if _submission_dispatch_in_flight(submission):
+                # A live dispatch process owns the outcome of this submit.
+                # Never declare it unknown or release it from under the
+                # in-flight call; retain the charge and wait for its ack.
+                await self.quota.mark(record.job_id, record.state)
+                report.uncertain += 1
+                return
             binding = record.scheduler_binding or record.correlation_token
             found = await self._find_by_token_async(binding)
             if not found:

@@ -1684,3 +1684,159 @@ def test_terminal_state_fixtures_requeue_delayed_accounting_release_once(
     next_plan = resolve_effective_plan(snapshot, next_req, mode="submit")
     admitted = store.reserve_intent(snapshot, next_req, next_plan, now=1601.0)
     assert admitted.status == "reserved"
+
+
+# ---------------------------------------------------------------------------
+# R2-HIGH1: in-flight submit gate and late ack quarantine
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inflight_submit_blocks_release_reconcile_and_completes_ack(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    class BlockingSubmitScheduler(ManagedScheduler):
+        async def submit(self, record: JobRecord) -> str:
+            self.submit_calls += 1
+            # Simulate sbatch blocked before the scheduler has registered the
+            # job under the correlation token.
+            entered.set()
+            await proceed.wait()
+            slurm_id = "7777"
+            self.tokens[record.correlation_token] = slurm_id
+            self.states[slurm_id] = "PENDING"
+            return slurm_id
+
+    scheduler = BlockingSubmitScheduler()
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="inflight-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    task = asyncio.create_task(
+        manager.submit_managed(plan, request, snapshot)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    record = store.find_by_request_id("inflight-1")
+    assert record is not None
+    assert record.state == jobs.SUBMITTING
+    assert record.slurm_job_id is None
+    assert record.charged is True
+    submission = store.load_submission(record.job_id)
+    assert submission["status"] == "submitting"
+    assert isinstance(submission.get("dispatch_lease"), dict)
+
+    # While the dispatch process is live, neither operator release nor
+    # reconciliation may declare the record absent or free its charge.
+    with pytest.raises(jobs.JobError):
+        store.operator_release(
+            record.job_id,
+            reason="race",
+            operator="admin",
+            scheduler_evidence="squeue empty",
+            confirmed_absent=True,
+        )
+    with pytest.raises(jobs.JobError):
+        await manager.operator_release(
+            record.job_id,
+            reason="race",
+            operator="admin",
+            scheduler_evidence="squeue empty",
+            confirmed_absent=True,
+        )
+    report = await manager.reconcile_job(record.job_id)
+    assert report.uncertain == 1
+    still = store.load_record(record.job_id)
+    assert still.state == jobs.SUBMITTING
+    assert still.slurm_job_id is None
+    assert still.charged is True
+    assert still.state != jobs.TERMINAL
+
+    proceed.set()
+    completed = await asyncio.wait_for(task, timeout=5)
+    assert completed.state == jobs.PENDING
+    assert completed.slurm_job_id == "7777"
+    assert completed.charged is True
+    assert (
+        store.load_submission(record.job_id) or {}
+    ).get("dispatch_lease") is None
+
+
+@pytest.mark.asyncio
+async def test_late_ack_reopens_released_terminal_record_for_reconciliation(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "late-ack")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="late-ack-1",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admitted = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admitted.status == "reserved"
+    job_id = admitted.record.job_id
+    released = store.operator_release(
+        job_id, reason="operator absent", operator="admin", now=101.0
+    )
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+
+    acked = store.record_ack(job_id, "8888", "cluster-1", now=102.0)
+    assert acked.state == jobs.SUBMISSION_UNKNOWN
+    assert acked.slurm_job_id == "8888"
+    assert acked.charged is True
+    assert acked.uncertainty_code == "accepted_after_terminal"
+    assert acked.terminal_reason is None
+    scheduler_disk = store.load_scheduler(job_id)
+    assert scheduler_disk is not None
+    assert scheduler_disk["slurm_job_id"] == "8888"
+    assert scheduler_disk["late_ack"] is True
+    submission = store.load_submission(job_id)
+    assert submission["status"] == "unknown"
+    assert submission["dispatch_state"] == "late_ack"
+    assert submission["late_ack"] is True
+    assert submission["slurm_job_id"] == "8888"
+    terminal_disk = store.load_terminal(job_id)
+    assert terminal_disk["superseded"] is True
+    assert terminal_disk["late_slurm_job_id"] == "8888"
+
+    scheduler = ManagedScheduler()
+    scheduler.states["8888"] = "PENDING"
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    report = await manager.reconcile_job(job_id)
+    recovered = store.load_record(job_id)
+    assert recovered.state == jobs.PENDING
+    assert recovered.slurm_job_id == "8888"
+    assert recovered.charged is True
+    assert recovered.uncertainty_code is None
+    assert report.recovered == 0
+    assert manager.quota.counted("A", "rosi") == 1
+
+    scheduler.states["8888"] = "COMPLETED"
+    await manager.reconcile_job(job_id)
+    finished = store.load_record(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert manager.quota.counted("A", "rosi") == 0
+    # Duplicate late ack for the persisted terminal id is idempotent.
+    again = store.record_ack(job_id, "8888", "cluster-1", now=103.0)
+    assert again.state == jobs.TERMINAL
+    assert again.charged is False
+    assert again.slurm_job_id == "8888"

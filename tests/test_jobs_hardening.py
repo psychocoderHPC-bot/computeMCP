@@ -1182,3 +1182,193 @@ def test_cross_process_mutate_record_compare_and_set(tmp_path):
     assert disk.revision == 1
     assert disk.state == jobs.STARTING
     assert disk.node == "child-node"
+
+
+# ---------------------------------------------------------------------------
+# R3-MED1: shared creation is not gated by private target/queue/env slots
+# ---------------------------------------------------------------------------
+
+
+def test_shared_creation_allowed_with_private_slots_full_and_preview_parity(
+    tmp_path,
+):
+    raw = base_managed_raw()
+    access = raw["clients"]["A"]["access"]["rosi"]
+    access["max-jobs"] = 1
+    access["queues"]["short"]["max-jobs"] = 1
+    access["environment-limits"] = {"dev": 1}
+    raw["clients"]["A"]["resource_limits"]["site"]["max-active-jobs"] = 4
+    raw["resource_pools"]["site"]["max-active-jobs"] = 4
+    cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+    private_req = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        environment="dev",
+        request_id="private-fills-slots",
+    )
+    private_plan = resolve_effective_plan(
+        snapshot, private_req, mode="submit"
+    )
+    private = asyncio.run(
+        manager.submit_managed(private_plan, private_req, snapshot)
+    )
+    assert private.state == jobs.PENDING
+    assert private.environment == "dev"
+    report_before = jobs.usage_report(
+        snapshot, store.scan(), "A", "rosi"
+    )
+    assert report_before["target"]["used"] == 1
+
+    shared_req = PlanInput(
+        principal="A",
+        target="rosi",
+        kind="shared",
+        queue=None,
+        request_id="shared-with-private-full",
+    )
+    shared_plan = resolve_effective_plan(
+        snapshot, shared_req, mode="shared_create"
+    )
+    preview_plan = resolve_effective_plan(
+        snapshot, shared_req, mode="preview"
+    )
+    assert preview_plan.queue == shared_plan.queue
+    assert preview_plan.environment == shared_plan.environment
+    assert preview_plan.resources == shared_plan.resources
+    shared = asyncio.run(
+        manager.submit_managed(shared_plan, shared_req, snapshot)
+    )
+    assert shared.kind == "shared"
+    assert shared.state == jobs.PENDING
+    assert shared.charged is True
+    # Shared work does not consume the displayed private counters, while both
+    # records remain charged once in durable state.
+    report_after = jobs.usage_report(
+        snapshot, store.scan(), "A", "rosi"
+    )
+    assert report_after["target"]["used"] == 1
+    assert report_after["queues"]["short"]["used"] == 1
+    assert report_after["environments"]["dev"]["used"] == 1
+    active = [
+        record
+        for record in store.scan()
+        if record.state != jobs.TERMINAL and record.charged
+    ]
+    assert len(active) == 2
+    assert scheduler.submit_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# R2-MED6: stop rechecks durable terminal state around awaits
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_skips_scancel_when_terminal_transition_wins_before_cancel(
+    tmp_path,
+):
+    class PausingQuota(QuotaManager):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.stop_entered = asyncio.Event()
+            self.stop_resume = asyncio.Event()
+            self._paused = False
+
+        async def mark(self, job_id, state, *, definitive=False):
+            result = await super().mark(
+                job_id, state, definitive=definitive
+            )
+            if state == jobs.STOPPING and not self._paused:
+                self._paused = True
+                self.stop_entered.set()
+                await self.stop_resume.wait()
+            return result
+
+    class AsyncScheduler:
+        def __init__(self):
+            self.states = {}
+            self.cancels = []
+
+        async def submit(self, record):
+            return "9001"
+
+        async def query(self, record_or_id):
+            sid = _scheduler_id(record_or_id)
+            return self.states.get(sid)
+
+        async def cancel(self, record_or_id):
+            sid = _scheduler_id(record_or_id)
+            self.cancels.append(sid)
+            self.states[sid] = "CANCELLED"
+
+    scheduler = AsyncScheduler()
+    store = JobStore(tmp_path / "state")
+    quota = PausingQuota({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = await manager.submit(request("stop-pre-cancel"))
+    scheduler.states["9001"] = "RUNNING"
+
+    stop_task = asyncio.create_task(manager.stop(record.job_id))
+    await asyncio.wait_for(quota.stop_entered.wait(), timeout=5)
+    assert store.load_record(record.job_id).state == jobs.STOPPING
+    scheduler.states["9001"] = "COMPLETED"
+    terminal = await manager.poll(record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert quota.counted("agent", "hal") == 0
+
+    quota.stop_resume.set()
+    stopped = await asyncio.wait_for(stop_task, timeout=5)
+    assert stopped.state == jobs.TERMINAL
+    assert scheduler.cancels == []
+    assert quota.counted("agent", "hal") == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_reloads_after_cancel_await_and_returns_terminal_state(
+    tmp_path,
+):
+    class BlockingCancelScheduler:
+        def __init__(self):
+            self.states = {}
+            self.cancels = []
+            self.cancel_entered = asyncio.Event()
+            self.cancel_resume = asyncio.Event()
+
+        async def submit(self, record):
+            return "9002"
+
+        async def query(self, record_or_id):
+            return self.states.get(_scheduler_id(record_or_id))
+
+        async def cancel(self, record_or_id):
+            sid = _scheduler_id(record_or_id)
+            self.cancels.append(sid)
+            self.cancel_entered.set()
+            await self.cancel_resume.wait()
+            self.states[sid] = "CANCELLED"
+
+    scheduler = BlockingCancelScheduler()
+    store = JobStore(tmp_path / "state")
+    quota = QuotaManager({}, default_limit=2)
+    manager = JobManager(store, scheduler, quota)
+    record = await manager.submit(request("stop-after-cancel"))
+    scheduler.states["9002"] = "RUNNING"
+    stop_task = asyncio.create_task(manager.stop(record.job_id))
+    await asyncio.wait_for(scheduler.cancel_entered.wait(), timeout=5)
+    scheduler.states["9002"] = "COMPLETED"
+    terminal = await manager.poll(record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    scheduler.cancel_resume.set()
+    stopped = await asyncio.wait_for(stop_task, timeout=5)
+    assert stopped.state == jobs.TERMINAL
+    assert stopped.charged is False
+    assert store.load_record(record.job_id).state == jobs.TERMINAL
+    assert quota.counted("agent", "hal") == 0

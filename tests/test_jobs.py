@@ -952,6 +952,8 @@ def test_revision_field_is_additive_legacy_zero_and_roundtrips(tmp_path):
             "owner_client_id": "agent",
             "target": "hal",
             "kind": "private",
+            "correlation_token": "cmcp-schema3-token",
+            "scheduler_binding": "cmcp-schema3-token",
         },
     ):
         loaded = JobRecord.from_dict(payload)
@@ -1187,3 +1189,80 @@ async def test_legacy_scheduler_string_adapter_still_receives_scoped_id(tmp_path
         ("query", record.slurm_job_id),
         ("cancel", record.slurm_job_id),
     ]
+
+
+def test_corrupt_empty_and_unreadable_lock_files_are_stale_and_recovered(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    for content in (
+        "",
+        "{not json",
+        "[]",
+        json.dumps({"token": "x"}),
+        json.dumps(_lock_payload(lease_until=float("nan"))),
+    ):
+        lock_path.write_text(content, encoding="utf-8")
+        assert store.lock_is_stale(job_id) is True
+        acquired = store.acquire_lock(job_id, timeout=0.5)
+        try:
+            assert store.lock_is_stale(job_id) is False
+            payload = json.loads(lock_path.read_text(encoding="utf-8"))
+            assert payload["token"] == acquired.owner["token"]
+        finally:
+            acquired.release()
+        assert not lock_path.exists()
+
+    # Unreadable lock content is corrupt (not missing) and recovers.
+    lock_path.write_text(json.dumps({"token": "unreadable"}), encoding="utf-8")
+    os.chmod(lock_path, 0o000)
+    try:
+        if os.access(lock_path, os.R_OK):
+            pytest.skip("test requires a non-root user")
+        assert store.lock_is_stale(job_id) is True
+        acquired = store.acquire_lock(job_id, timeout=0.5)
+        acquired.release()
+    finally:
+        if lock_path.exists():
+            os.chmod(lock_path, 0o600)
+
+
+def test_stale_lock_cleanup_is_inode_safe_when_instance_replaced(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    stale_payload = _lock_payload(pid=2_000_000_000)
+    stale_payload["token"] = "stale-token"
+    lock_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+    stale_stat = os.lstat(lock_path)
+    assert store.lock_is_stale(job_id) is True
+
+    # Replace the path with a fresh live lock instance before stale cleanup
+    # (rename a new inode over the old path so inode identity changes).
+    live_payload = _lock_payload()
+    live_payload["token"] = "fresh-token"
+    live_tmp = lock_path.with_name("fresh.lock.tmp")
+    live_tmp.write_text(json.dumps(live_payload), encoding="utf-8")
+    os.replace(live_tmp, lock_path)
+    live_stat = os.lstat(lock_path)
+    assert (live_stat.st_dev, live_stat.st_ino) != (
+        stale_stat.st_dev,
+        stale_stat.st_ino,
+    )
+
+    jobs.JobStore._unlink_if_token(
+        lock_path, "stale-token", expected_stat=stale_stat
+    )
+    assert lock_path.exists()
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["token"] == (
+        "fresh-token"
+    )
+    # A live lock also survives exact-token mismatched cleanup.
+    jobs.JobStore._unlink_if_token(
+        lock_path, "wrong-token", expected_stat=live_stat
+    )
+    assert lock_path.exists()

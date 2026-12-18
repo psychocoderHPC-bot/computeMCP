@@ -94,11 +94,12 @@ def _preset_policy(
     ci_quick_max: int | None = None,
     include_short: bool = True,
     parent_time: int = 120,
+    base_target: str = "site",
 ) -> ResolvedPresetPolicy:
     defs = {
         "rosi-base": PresetDefinition(
             alias="rosi-base",
-            target="site",
+            target=base_target,
             inherits=None,
             explicit_locks={
                 "queue": "q1",
@@ -120,7 +121,7 @@ def _preset_policy(
         ),
         "quick": PresetDefinition(
             alias="quick",
-            target="site",
+            target=base_target,
             inherits=None,
             explicit_locks={"slurm.sbatch.time": 15},
             source_path="presets.quick",
@@ -1273,3 +1274,183 @@ def test_alias_quota_race_cross_process_reserves_exactly_once(tmp_path):
     denied = [item for item in outcomes if item["status"] == "denied"]
     assert denied[0]["code"] == PRESET_QUOTA_CODE
     assert len(JobStore(state).scan()) == 1
+
+
+# ---------------------------------------------------------------------------
+# R2-MED5: malformed schema-4 records fail closed on load
+# ---------------------------------------------------------------------------
+
+
+def test_schema4_from_dict_rejects_missing_token_binding_and_target_metadata(
+    tmp_path, alias_resolver
+):
+    _cfg, snapshot = _snapshot()
+    store = JobStore(tmp_path / "malformed-schema4")
+    req, plan = _alias_plan(snapshot, "CI", "short", "s4-malformed")
+    admitted = store.reserve_intent(
+        snapshot,
+        req,
+        plan,
+        now=1000.0,
+        settings_factory=_settings_factory,
+    )
+    assert admitted.status == "reserved"
+    payload = admitted.record.to_dict()
+    assert JobRecord.from_dict(payload).to_dict() == payload
+
+    # Legacy schema 1/2 records without correlation token still backfill one
+    # binding token and remain loadable; schema >= 3 never gets a random
+    # replacement binding.
+    for schema_version in (1, 2):
+        legacy = {
+            "schema_version": schema_version,
+            "job_id": jobs.new_job_id(),
+            "request_id": f"legacy-{schema_version}",
+            "owner_client_id": "A",
+            "target": "site",
+            "kind": "private",
+        }
+        if schema_version == 1:
+            legacy["version"] = 1
+            legacy.pop("schema_version")
+        loaded = JobRecord.from_dict(legacy)
+        assert loaded.correlation_token
+        assert loaded.scheduler_binding == loaded.correlation_token
+
+    def bad_variants():
+        for field in ("correlation_token", "scheduler_binding"):
+            missing = copy.deepcopy(payload)
+            missing.pop(field)
+            yield missing
+            empty = copy.deepcopy(payload)
+            empty[field] = ""
+            yield empty
+            blank = copy.deepcopy(payload)
+            blank[field] = "   "
+            yield blank
+        token_mismatch = copy.deepcopy(payload)
+        token_mismatch["scheduler_binding"] = "cmcp-other-token"
+        yield token_mismatch
+        for selectors in (
+            {},
+            {"queue": {"named": "q1"}},
+            {"target": {"named": "other"}},
+            {"target": "short"},
+        ):
+            bad_selectors = copy.deepcopy(payload)
+            bad_selectors["requested_selectors"] = selectors
+            yield bad_selectors
+        target_mismatch = copy.deepcopy(payload)
+        target_mismatch["deployment_identity"]["target"] = "site-other"
+        yield target_mismatch
+        deployment_mismatch = copy.deepcopy(payload)
+        deployment_mismatch["deployment_identity"]["deployment_id"] = (
+            "site/queues/q1/environments/other"
+        )
+        yield deployment_mismatch
+        queue_mismatch = copy.deepcopy(payload)
+        queue_mismatch["deployment_identity"]["queue"] = "q2"
+        yield queue_mismatch
+
+    for variant in bad_variants():
+        with pytest.raises(jobs.JobError):
+            JobRecord.from_dict(variant)
+
+
+# ---------------------------------------------------------------------------
+# R2-HIGH3: retargeted alias keeps stored jobs visible and isolates counters
+# ---------------------------------------------------------------------------
+
+
+def test_alias_retarget_keeps_stored_identity_acl_and_isolates_counters(
+    tmp_path, alias_resolver
+):
+    raw = _raw(ci_max_jobs=4)
+    raw["targets"]["site2"] = copy.deepcopy(raw["targets"]["site"])
+    raw["clients"]["CI"]["access"]["site2"] = {"max-jobs": 4}
+    raw["clients"]["ADMIN"]["access"]["site2"] = {"max-jobs": 2}
+
+    _cfg_old, snapshot_old = _snapshot(
+        raw, policy=_preset_policy(ci_short_max=1)
+    )
+    store = JobStore(tmp_path / "retarget")
+    manager, _scheduler = _manager(store)
+    req_old, plan_old = _alias_plan(
+        snapshot_old, "CI", "short", "retarget-old"
+    )
+    old = asyncio.run(
+        manager.submit_managed(
+            plan_old,
+            req_old,
+            snapshot_old,
+            settings_factory=_settings_factory,
+        )
+    )
+    assert old.target == "site"
+    assert old.preset_alias == "short"
+    assert old.state == jobs.PENDING
+
+    # Reload with the alias retargeted to site2: stored identity still
+    # authorizes owner use/cleanup and explicit admin cleanup on the old
+    # physical target.
+    _cfg_new, snapshot_new = _snapshot(
+        raw,
+        policy=_preset_policy(base_target="site2", ci_short_max=1),
+    )
+    assert (
+        snapshot_new.presets.definitions["short"].target == "site2"
+    )
+    for operation in ("use", "read", "stop", "list", "exec", "transfer"):
+        assert preset_job_record_authorized(
+            snapshot_new,
+            old,
+            principal="CI",
+            operation=operation,
+        )
+    assert not preset_job_record_authorized(
+        snapshot_new, old, principal="ADMIN"
+    )
+    assert preset_job_record_authorized(
+        snapshot_new,
+        old,
+        principal="ADMIN",
+        admin_control=True,
+    )
+
+    # Counters are keyed by physical target: the old-target job does not
+    # consume the retargeted alias grant on site2.
+    site2_report = usage_report(snapshot_new, store.scan(), "CI", "site2")
+    assert site2_report["target"]["used"] == 0
+    assert site2_report["preset_slots"]["short"]["used"] == 0
+    assert site2_report["preset_slots"]["short"]["remaining"] == 1
+    site_report = usage_report(snapshot_new, store.scan(), "CI", "site")
+    assert site_report["target"]["used"] == 1
+
+    # A new job on the retargeted alias is admitted despite short_max=1 and
+    # the old target job remains listed/charged on its own target.
+    req_new, plan_new = _alias_plan(
+        snapshot_new, "CI", "short", "retarget-new"
+    )
+    new_record = asyncio.run(
+        manager.submit_managed(
+            plan_new,
+            req_new,
+            snapshot_new,
+            settings_factory=lambda record, plan: {
+                **_settings_factory(record, plan),
+                "COMPUTEMCP_SYSTEM": "site2",
+                "COMPUTEMCP_STATE_DIR": (
+                    f"{STORAGE_ROOT}/site2/state/jobs/{record.job_id}"
+                ),
+            },
+        )
+    )
+    assert new_record.target == "site2"
+    assert new_record.preset_alias == "short"
+    assert new_record.state == jobs.PENDING
+    assert usage_report(snapshot_new, store.scan(), "CI", "site2")[
+        "preset_slots"
+    ]["short"]["used"] == 1
+    assert usage_report(snapshot_new, store.scan(), "CI", "site")[
+        "target"
+    ]["used"] == 1
