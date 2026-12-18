@@ -124,9 +124,11 @@ from .slurm_policy import (
     load_policy_snapshot,
     managed_settings_path as slurm_managed_settings_path,
     plan_summary as slurm_plan_summary,
+    policy_enables_managed_submit,
     queue_visible,
     resolve_effective_plan,
     shared_use_granted,
+    slurm_config_enables_managed_submit,
     verify_rendered_plan as slurm_verify_rendered_plan,
 )
 from .ssh_backend import HostKeyError, SSHError, SSHBackend
@@ -1895,38 +1897,23 @@ class Gateway:
         return snapshot
 
     def _policy_enabled_target(self, name: str) -> bool:
+        """Whether this target uses managed submission/shared semantics.
+
+        Targets with only read-only policy fields (inspection, discovery,
+        tests, cluster identity) keep the legacy submit and shared-job path.
+        """
         target = self.config.targets.get(name)
         if target is None:
             return False
-        if target.slurm_policy is not None:
-            return True
-        policy = self._policy_snapshot().targets.get(name)
-        if policy is not None and (
-            policy.cluster_id is not None
-            or policy.resource_pool is not None
-            or policy.default_queue is not None
-            or policy.shared_queue is not None
-            or policy.shared_create_default
-            or policy.inspect is not None
-            or policy.discovery is not None
-            or policy.queues
-            or policy.tests
+        if policy_enables_managed_submit(
+            getattr(target, "slurm_policy", None)
         ):
             return True
-        slurm = target.slurm
-        return bool(
-            slurm is not None
-            and (
-                slurm.resource_pool is not None
-                or slurm.default_queue is not None
-                or slurm.shared_queue is not None
-                or slurm.shared_create_default
-                or slurm.cluster_id is not None
-                or slurm.inspect is not None
-                or slurm.discovery is not None
-                or slurm.queues
-                or slurm.tests
-            )
+        policy = self._policy_snapshot().targets.get(name)
+        if policy_enables_managed_submit(policy):
+            return True
+        return slurm_config_enables_managed_submit(
+            getattr(target, "slurm", None)
         )
 
     def _route_only_slurm_target(self, target: TargetConfig) -> bool:
@@ -6036,22 +6023,26 @@ class Gateway:
             async with self.backend.sftp_client(conn) as sftp:
                 yield sftp
 
+    def _watched_environment_names(self) -> list[str]:
+        """Environments behind a shared login watched for crash/idle release."""
+        return [
+            name
+            for name, target in self.config.targets.items()
+            if target.environment_of is not None
+            and target.transport.kind != "direct"
+            and not self._is_multijob(target)
+        ]
+
     async def _watch_environments(self) -> None:
         """Release environments that crashed or that nobody uses.
 
-        Only containers behind a shared login are watched: a target without
-        environments keeps its container and its login until it is stopped.
+        Only environment containers are watched: the declaring target's
+        default container keeps its container and login until it is stopped.
         Slurm ends its jobs itself.
         """
         while not self._stopping:
             await asyncio.sleep(ENVIRONMENT_POLL_SECONDS)
-            names = [
-                name
-                for name, target in self.config.targets.items()
-                if target.login
-                and target.transport.kind != "direct"
-                and not self._is_multijob(target)
-            ]
+            names = self._watched_environment_names()
             results = await asyncio.gather(
                 *(self._check_environment(name) for name in names),
                 return_exceptions=True,
@@ -6073,7 +6064,11 @@ class Gateway:
             runtime.silent_since = None
             if runtime.active_requests or self.sessions.count_for_target(name):
                 runtime.last_used = now
-            elif target.idle_stop and now - runtime.last_used >= target.idle_stop:
+            elif (
+                target.environment_of is not None
+                and target.idle_stop
+                and now - runtime.last_used >= target.idle_stop
+            ):
                 log.info("environment %s: unused, stopping its container", name)
                 await self.stop_target(name)
             return

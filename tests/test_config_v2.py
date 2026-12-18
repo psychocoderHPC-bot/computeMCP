@@ -2554,3 +2554,32 @@ def test_proxy_jump_allowed_in_v2_canonical_and_direct_rejected():
     raw["targets"]["site"]["ssh_targets"] = []
     with pytest.raises(ConfigError, match="proxy_jump"):
         parse_config(raw)
+
+
+def test_v2_target_idle_stop_is_inherited_only_by_environments():
+    raw = {
+        "config-version": 2,
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "client_key": "key",
+                "idle_stop": 45,
+                "container": {"runtime": "docker", "storage-root": "/srv"},
+                "bundle": {"source": "computemcp-slurm"},
+                "environments": {"a": {}, "b": {"idle_stop": 60}},
+            }
+        },
+        "clients": {
+            "one": {
+                "token": "one",
+                "access": {
+                    "host.a": {"max-jobs": 1},
+                    "host.b": {"max-jobs": 1},
+                },
+            }
+        },
+    }
+    cfg = parse_config(raw)
+    assert cfg.targets["host"].idle_stop == 0
+    assert cfg.targets["host.a"].idle_stop == 45
+    assert cfg.targets["host.b"].idle_stop == 60

@@ -1874,21 +1874,19 @@ def _policy_enabled_target(snapshot: Any, target: str) -> bool:
     target_cfg = snapshot.config.targets.get(target)
     if target_cfg is None:
         return False
-    if getattr(target_cfg, "slurm_policy", None) is not None:
+    from .slurm_policy import (
+        policy_enables_managed_submit,
+        slurm_config_enables_managed_submit,
+    )
+
+    if policy_enables_managed_submit(
+        getattr(target_cfg, "slurm_policy", None)
+    ):
         return True
-    policy = snapshot.targets.get(target)
-    if policy is None:
-        return False
-    return bool(
-        policy.cluster_id is not None
-        or policy.resource_pool is not None
-        or policy.default_queue is not None
-        or policy.shared_queue is not None
-        or policy.shared_create_default
-        or policy.inspect is not None
-        or policy.discovery is not None
-        or policy.queues
-        or policy.tests
+    if policy_enables_managed_submit(snapshot.targets.get(target)):
+        return True
+    return slurm_config_enables_managed_submit(
+        getattr(target_cfg, "slurm", None)
     )
 
 

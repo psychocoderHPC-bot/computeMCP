@@ -547,6 +547,30 @@ async def test_unused_environment_is_stopped(machine, make_gateway):
     assert await run(gateway, "host.b") == "host.b"
 
 
+async def test_target_idle_stop_watches_environments_not_default(
+    machine, make_gateway
+):
+    gateway = await make_gateway(
+        "idle_stop = 45\n", **{"idle_stop = 60\n": ""}
+    )
+    # The declaring target keeps its default container out of the idle policy;
+    # environments inherit the target-level value.
+    assert gateway.config.targets["host"].idle_stop == 0
+    assert gateway.config.targets["host.a"].idle_stop == 45
+    assert gateway.config.targets["host.b"].idle_stop == 45
+    assert gateway._watched_environment_names() == ["host.a", "host.b"]
+
+    for name in ("host", "host.a"):
+        await run(gateway, name)
+        gateway.runtimes[name].last_used -= 46
+    await gateway._check_environment("host")
+    for name in gateway._watched_environment_names():
+        await gateway._check_environment(name)
+    assert "host" in machine.containers
+    assert "host.a" not in machine.containers
+    assert await run(gateway, "host") == "host"
+
+
 # -- Slurm -----------------------------------------------------------------
 async def test_slurm_environments_share_one_route(config_file, tmp_path):
     config_file.write_text(

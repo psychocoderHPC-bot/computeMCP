@@ -3009,3 +3009,289 @@ async def test_r5a_v1_route_cluster_drift_fails_closed_on_dial_and_exec(
     finally:
         await client.close()
         await gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# Read-only policy keys keep legacy submit/shared semantics
+# ---------------------------------------------------------------------------
+
+
+def _legacy_policy_raw(
+    *,
+    name: str = "legacy",
+    inspect: bool = True,
+    cluster_id: str | None = None,
+    resource_pool: str | None = None,
+) -> dict:
+    slurm = {
+        "sbatch": {
+            "partition": "gpu",
+            "account": "proj",
+            "qos": "normal",
+            "time": "01:00:00",
+            "ntasks-per-node": 1,
+        },
+        "sbatch-map": {
+            "nodes": "nodes",
+            "gpus-per-node": "gres",
+            "cpus-per-node": "cpus-per-task",
+            "memory-per-node": "mem",
+        },
+        "srun": {"ntasks-per-node": 1},
+        "srun-map": {
+            "nodes": "nodes",
+            "cpus-per-node": "cpus-per-task",
+        },
+    }
+    if inspect:
+        slurm["inspect"] = {"operations": ["partitions", "jobs"]}
+    if resource_pool is not None:
+        slurm["resource-pool"] = resource_pool
+    target = {
+        "transport": "tunnel",
+        "ssh_targets": [name],
+        "user": "agent",
+        "client_key": "/tmp/does-not-exist-key",
+        "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
+        "allocation": {
+            "single-node": "gpu-proportional",
+            "multi-node": "full",
+            "max-nodes": 2,
+        },
+        "container": {
+            "runtime": "apptainer",
+            "storage-root": f"/scratch/agent/{name}",
+            "image": "docker://ubuntu:24.04",
+            "gpus": ["nvidia"],
+        },
+        "bundle": {
+            "source": "computemcp-slurm",
+            "deploy-dir": "/scratch/agent/bundle",
+        },
+        "slurm": slurm,
+    }
+    if cluster_id is not None:
+        target["cluster_id"] = cluster_id
+    raw = {
+        "clients": {
+            "a": {
+                "token": "tok-a",
+                "targets": [name],
+                "job_limits": {name: 2},
+                "shared_create": {name: True},
+            },
+            "b": {
+                "token": "tok-b",
+                "targets": [name],
+                "job_limits": {name: 1},
+            },
+        },
+        "targets": {name: target},
+    }
+    if resource_pool is not None:
+        raw["resource_pools"] = {
+            resource_pool: {
+                "max-active-jobs": 8,
+                "max-total-nodes": 8,
+                "max-total-gpus": 32,
+                "max-total-cpus": 512,
+                "max-total-memory": "1024000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        }
+    return raw
+
+
+async def test_read_only_inspect_keeps_legacy_submit_and_shared_visibility(
+    tmp_path,
+):
+    from compute_mcp import jobs as jobs_module
+    from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+
+    cfg = parse_config(copy.deepcopy(_legacy_policy_raw()))
+    assert cfg.targets["legacy"].slurm_policy is not None
+    assert cfg.targets["legacy"].slurm_policy.inspect is not None
+    provisioner = FakeProvisioner()
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        provisioner=provisioner,
+        job_poll_interval=0.02,
+        job_poll_steady_interval=60.0,
+    )
+    gw.route_opener = _offline_route_opener
+    assert gw._policy_enabled_target("legacy") is False
+    assert (
+        jobs_module._policy_enabled_target(gw._policy_snapshot(), "legacy")
+        is False
+    )
+    caps = gw._policy_snapshot().capabilities("b", "legacy")
+    assert "inspect" in caps.operations
+    assert caps.inspect_operations == frozenset({"partitions", "jobs"})
+    assert (
+        gw._shared_use_allowed(
+            gw.auth.authenticate_bearer("Bearer tok-b"), "legacy"
+        )
+        is True
+    )
+    legacy_plan = resolve_effective_plan(
+        gw._policy_snapshot(),
+        PlanInput(principal="b", target="legacy"),
+        mode="preview",
+    )
+    assert legacy_plan._managed is False
+    assert legacy_plan.queue is None
+
+    await gw.open_target("legacy")
+    client = await make_client(gw)
+    try:
+        caps_resp = await client.get(
+            "/v1/targets/legacy/slurm-capabilities", headers=auth("tok-b")
+        )
+        assert caps_resp.status == 200, await caps_resp.text()
+        caps_body = await caps_resp.json()
+        assert "inspect" in caps_body["operations"]
+        assert sorted(caps_body["inspect_operations"]) == [
+            "jobs",
+            "partitions",
+        ]
+
+        # B has no queue or shared grant; the legacy shared path still works.
+        shared_resp = await client.post(
+            "/v1/targets/legacy/shared", headers=auth("tok-b"), json={}
+        )
+        assert shared_resp.status == 200, await shared_resp.text()
+        shared = await shared_resp.json()
+        assert shared["job"]["kind"] == "shared"
+        assert provisioner.submit_calls == 1
+
+        # Legacy private submit accepts the historical raw parameters shape and
+        # produces a non-managed record.
+        private_resp = await client.post(
+            "/v1/targets/legacy/sbatch",
+            headers=auth("tok-b"),
+            json={
+                "parameters": {"set": {"nodes": 1}},
+                "request_id": "legacy-raw",
+            },
+        )
+        assert private_resp.status == 200, await private_resp.text()
+        private = await private_resp.json()
+        assert private["kind"] == "own"
+        assert provisioner.submit_calls == 2
+        record = gw.job_store.load_record(private["job_id"])
+        assert record.kind == "private"
+        assert record.plan_digest is None
+        assert record.policy_revision is None
+
+        # The shared job stays visible to an ordinary target client.
+        job_resp = await client.get(
+            f"/v1/jobs/{shared['job_id']}", headers=auth("tok-b")
+        )
+        assert job_resp.status == 200, await job_resp.text()
+        list_resp = await client.get(
+            "/v1/jobs", headers=auth("tok-b"), params={"target": "legacy"}
+        )
+        assert list_resp.status == 200
+        ids = {
+            entry["job_id"] for entry in (await list_resp.json())["jobs"]
+        }
+        assert shared["job_id"] in ids
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+def test_read_only_policy_split_managed_gates_and_cluster_identity():
+    from compute_mcp import jobs as jobs_module
+    from compute_mcp.slurm_policy import (
+        PlanInput,
+        PolicyDenied,
+        resolve_effective_plan,
+    )
+
+    managed_cfg = parse_config(
+        copy.deepcopy(
+            _legacy_policy_raw(
+                name="managed",
+                inspect=True,
+                cluster_id="cl-managed",
+                resource_pool="pool",
+            )
+        )
+    )
+    managed_gw = Gateway(managed_cfg, state_root=None)
+    assert managed_gw._policy_enabled_target("managed") is True
+    assert (
+        jobs_module._policy_enabled_target(
+            managed_cfg.policy_snapshot, "managed"
+        )
+        is True
+    )
+    b_client = managed_gw.auth.authenticate_bearer("Bearer tok-b")
+    a_client = managed_gw.auth.authenticate_bearer("Bearer tok-a")
+    assert managed_gw._shared_use_allowed(b_client, "managed") is False
+    assert managed_gw._shared_use_allowed(a_client, "managed") is True
+    managed_plan = resolve_effective_plan(
+        managed_cfg.policy_snapshot,
+        PlanInput(principal="a", target="managed"),
+        mode="preview",
+    )
+    assert managed_plan._managed is True
+    with pytest.raises(PolicyDenied):
+        resolve_effective_plan(
+            managed_cfg.policy_snapshot,
+            PlanInput(principal="b", target="managed", kind="shared"),
+            mode="shared_create",
+        )
+    shared_plan = resolve_effective_plan(
+        managed_cfg.policy_snapshot,
+        PlanInput(principal="a", target="managed", kind="shared"),
+        mode="shared_create",
+    )
+    assert shared_plan.shared is True
+
+    # cluster_id-only keeps read-only policy identity and the legacy path.
+    cluster_cfg = parse_config(
+        copy.deepcopy(
+            _legacy_policy_raw(
+                name="clusteronly", inspect=False, cluster_id="cl-only"
+            )
+        )
+    )
+    cluster_target = cluster_cfg.targets["clusteronly"]
+    assert cluster_target.slurm_policy is not None
+    assert cluster_target.slurm_policy.cluster_id == "cl-only"
+    cluster_gw = Gateway(cluster_cfg, state_root=None)
+    assert cluster_gw._policy_enabled_target("clusteronly") is False
+    assert (
+        jobs_module._policy_enabled_target(
+            cluster_cfg.policy_snapshot, "clusteronly"
+        )
+        is False
+    )
+    cluster_caps = cluster_cfg.policy_snapshot.capabilities(
+        "b", "clusteronly"
+    )
+    assert "inspect" not in cluster_caps.operations
+    assert (
+        cluster_gw._shared_use_allowed(
+            cluster_gw.auth.authenticate_bearer("Bearer tok-b"),
+            "clusteronly",
+        )
+        is True
+    )
+    cluster_plan = resolve_effective_plan(
+        cluster_cfg.policy_snapshot,
+        PlanInput(principal="b", target="clusteronly"),
+        mode="preview",
+    )
+    assert cluster_plan._managed is False
+    assert Gateway._route_cluster_mismatch(
+        SimpleNamespace(cluster="other-cluster"), cluster_target
+    ) is True
+    assert Gateway._route_cluster_mismatch(
+        SimpleNamespace(cluster="cl-only"), cluster_target
+    ) is False

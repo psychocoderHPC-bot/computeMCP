@@ -1752,20 +1752,47 @@ def _authorize_target(
     return client_config, target_config
 
 
-def _policy_enabled(target: TargetConfig, policy: TargetSlurmPolicy) -> bool:
-    if target.slurm_policy is not None:
-        return True
+def policy_enables_managed_submit(
+    policy: TargetSlurmPolicy | None,
+) -> bool:
+    """Whether a target policy selects managed submission/shared semantics.
+
+    Read-only policy fields (``inspect``, ``discovery``, ``tests`` and
+    ``cluster_id``) authorize inspection, discovery and scheduler tests while
+    keeping the historical legacy submit and shared-job path.  Queues, pools
+    and managed shared admission keep their managed policy behavior.
+    """
+    if policy is None:
+        return False
     return bool(
-        policy.cluster_id is not None
-        or policy.resource_pool is not None
+        policy.resource_pool is not None
         or policy.default_queue is not None
         or policy.shared_queue is not None
         or policy.shared_create_default
-        or policy.inspect is not None
-        or policy.discovery is not None
         or policy.queues
-        or policy.tests
     )
+
+
+def slurm_config_enables_managed_submit(slurm: SlurmConfig | None) -> bool:
+    """Fallback managed-submit check for targets built without a policy."""
+    if slurm is None:
+        return False
+    return bool(
+        slurm.resource_pool is not None
+        or slurm.default_queue is not None
+        or slurm.shared_queue is not None
+        or slurm.shared_create_default
+        or slurm.queues
+    )
+
+
+def _policy_enabled(target: TargetConfig, policy: TargetSlurmPolicy) -> bool:
+    if policy_enables_managed_submit(policy):
+        return True
+    target_policy = getattr(target, "slurm_policy", None)
+    if policy_enables_managed_submit(target_policy):
+        return True
+    return slurm_config_enables_managed_submit(getattr(target, "slurm", None))
 
 
 def _validate_request_schema(request: PlanInput) -> dict[str, object]:
@@ -5443,7 +5470,9 @@ def _validate_script(script: bytes | None) -> None:
 
 
 def _target_is_managed(target: TargetConfig) -> bool:
-    return target.slurm_policy is not None
+    return policy_enables_managed_submit(
+        getattr(target, "slurm_policy", None)
+    ) or slurm_config_enables_managed_submit(getattr(target, "slurm", None))
 
 
 def _validate_stage_mappings(stages: Mapping[str, SlurmStageConfig]) -> None:

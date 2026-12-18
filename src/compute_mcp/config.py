@@ -2447,6 +2447,9 @@ def _target_policy_from_config(
         raise ConfigError(
             f"target {target.name!r}: discovery, test and pooled targets require cluster_id"
         )
+    # Read-only keys (inspect/discovery/tests/cluster_id) still build a policy
+    # snapshot for inspection authorization.  policy_enables_managed_submit()
+    # keeps them on the legacy submit/shared path unless managed fields exist.
     return TargetSlurmPolicy(
         cluster_id=cluster_id,
         resource_pool=resource_pool,
@@ -2704,7 +2707,11 @@ def _load_targets(
                 f"target {name!r} environments require a [targets.{name}.container] "
                 f"and a [targets.{name}.bundle] block"
             )
-        targets[name] = replace(target, login=name) if environments else target
+        targets[name] = (
+            replace(target, login=name, idle_stop=0.0)
+            if environments
+            else target
+        )
         for full_name, table in environments.items():
             targets[full_name] = _load_environment(
                 full_name, table, target, value, ssh, strict=strict, pools=pools
@@ -4672,7 +4679,11 @@ def _load_targets_v2(
                 f"target {name!r} environments require a [targets.{name}.container] "
                 f"and a [targets.{name}.bundle] block"
             )
-        targets[name] = replace(target, login=name) if environments else target
+        targets[name] = (
+            replace(target, login=name, idle_stop=0.0)
+            if environments
+            else target
+        )
         for full_name, table in environments.items():
             targets[full_name] = _load_environment(
                 full_name, table, target, value, ssh, strict=True, pools=pools
