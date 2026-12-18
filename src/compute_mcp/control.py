@@ -1318,6 +1318,29 @@ def _is_alias_selector(config: GatewayConfig, target: str) -> bool:
     return target in _config_preset_aliases(config)
 
 
+def _is_managed_v2_target(config: GatewayConfig, target: str) -> bool:
+    """Whether ``target`` selects managed config v2 preview semantics."""
+    if getattr(config, "config_version", 1) != 2:
+        return False
+    snapshot = getattr(config, "policy_snapshot", None)
+    if snapshot is not None:
+        from .slurm_policy import policy_enables_managed_submit
+
+        policy = (getattr(snapshot, "targets", None) or {}).get(target)
+        if policy_enables_managed_submit(policy):
+            return True
+    target_cfg = (getattr(config, "targets", None) or {}).get(target)
+    slurm = getattr(target_cfg, "slurm", None)
+    if slurm is None:
+        return False
+    return bool(
+        getattr(slurm, "resource_pool", None) is not None
+        or getattr(slurm, "default_queue", None) is not None
+        or getattr(slurm, "shared_queue", None) is not None
+        or getattr(slurm, "queues", None)
+    )
+
+
 def _config_preset_granted(
     config: GatewayConfig, client_id: str | None, alias: str
 ) -> bool | None:
@@ -1592,6 +1615,11 @@ async def _run(args: argparse.Namespace) -> int:
                     shared_preview = _preview_body(
                         overrides, args.root_mode, args.clean_home,
                         environment=getattr(args, "environment", None),
+                        kind=(
+                            "shared"
+                            if _is_managed_v2_target(config, target)
+                            else None
+                        ),
                     )
                     shared_submit = None
                 else:
@@ -1929,13 +1957,15 @@ def _preview_body(
     queue: str | None = None,
     environment: str | None = None,
     walltime: str | None = None,
+    kind: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
     The preview mirrors the allocation-selecting submit fields: repeatable
     overrides plus the requested private root mode and clean home, and the
     optional managed queue/environment/walltime selectors. A 2FA factor and a
-    submit idempotency id are never part of a preview.
+    submit idempotency id are never part of a preview. Managed shared dry-runs
+    carry ``kind = "shared"``; legacy targets keep the byte-for-byte body.
     """
     return build_plan_body(
         overrides=overrides,
@@ -1944,6 +1974,7 @@ def _preview_body(
         queue=queue,
         environment=environment,
         walltime=walltime,
+        kind=kind,
     )
 
 

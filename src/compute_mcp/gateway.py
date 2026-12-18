@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -594,6 +595,69 @@ def _require_allowed_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
     unknown = set(body) - set(allowed)
     if unknown:
         raise PolicyError("invalid_request", "request has unknown fields")
+
+
+def _query_required_string(request: web.Request, name: str) -> str:
+    value = request.query.get(name)
+    if not isinstance(value, str) or not value:
+        raise PolicyError(
+            "invalid_request", f"'{name}' query parameter is required"
+        )
+    return value
+
+
+def _body_required_string(body: Mapping[str, Any], name: str) -> str:
+    value = body.get(name)
+    if not isinstance(value, str) or not value:
+        raise PolicyError(
+            "invalid_request", f"'{name}' must be a non-empty string"
+        )
+    return value
+
+
+def _body_optional_string(
+    body: Mapping[str, Any], name: str, default: str | None = None
+) -> str | None:
+    if name not in body:
+        return default
+    value = body.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise PolicyError("invalid_request", f"'{name}' must be a string")
+    return value
+
+
+def _body_int(
+    body: Mapping[str, Any],
+    name: str,
+    *,
+    default: int | None = None,
+    required: bool = False,
+) -> int | None:
+    if name not in body:
+        if required:
+            raise PolicyError("invalid_request", f"'{name}' is required")
+        return default
+    value = body.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PolicyError("invalid_request", f"'{name}' must be an integer")
+    return value
+
+
+def _body_number(
+    body: Mapping[str, Any], name: str, *, default: float = 0.0
+) -> float:
+    if name not in body or body.get(name) in (None, ""):
+        return default
+    value = body.get(name)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise PolicyError("invalid_request", f"'{name}' must be a number")
+    return float(value)
 
 
 def _bounded_json_response(
@@ -2016,6 +2080,14 @@ class Gateway:
             slurm is not None and (slurm.queues or slurm.resource_pool is not None)
         )
 
+    def _operator_only_route_target(
+        self, target: TargetConfig | None
+    ) -> bool:
+        """Whether stopping/refreshing this target's route is admin-only."""
+        return bool(
+            target is not None and self._route_only_slurm_target(target)
+        )
+
     def _principal_for_managed(self, client: Client | None) -> str:
         if client is not None:
             return client.client_id
@@ -2659,6 +2731,18 @@ class Gateway:
         ):
             return None
         return alias
+
+    def _stored_alias_records_exist(self, selector: str) -> bool:
+        if self.job_store is None:
+            return False
+        try:
+            records = self.job_store.scan()
+        except Exception:  # noqa: BLE001 - fail closed as unknown selector
+            return False
+        return any(
+            Gateway._record_stored_preset_alias(record) == selector
+            for record in records
+        )
 
     @classmethod
     def _record_has_preset_identity(cls, record: "jobcore.JobRecord") -> bool:
@@ -3636,6 +3720,75 @@ class Gateway:
                 raise jobcore.SchedulerRejected("managed_plan_unavailable")
         return await self._dispatch_managed_submit_plan(record, plan)
 
+    def _managed_dispatch_target_locked(
+        self, record: "jobcore.JobRecord", plan
+    ) -> TargetConfig:
+        """Re-validate the snapshot and frozen binding before dispatch.
+
+        Capability reads are awaitable, so a concurrent ``apply_config`` can
+        publish a new snapshot while this dispatch is waiting.  Re-resolve the
+        frozen preset identity against the current snapshot and return the
+        current target config; callers must invoke the transport immediately
+        afterwards without any intervening await.
+        """
+        snapshot = self._policy_snapshot()
+        revision = str(snapshot.revision)
+        if (
+            str(getattr(plan, "policy_revision", "")) != revision
+            or str(getattr(record, "policy_revision", "")) != revision
+            or getattr(plan, "target", None) != record.target
+            or getattr(plan, "principal", None) != record.owner_client_id
+            or getattr(plan, "kind", None) != record.kind
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.SchedulerRejected("not_found")
+        if self._record_has_preset_identity(record):
+            stored_alias = self._record_stored_preset_alias(record)
+            if not stored_alias:
+                raise jobcore.SchedulerRejected("stale_policy")
+            try:
+                resolution = self._resolve_alias_selector(
+                    snapshot,
+                    None,
+                    stored_alias,
+                    kind=record.kind,
+                    mode="submit",
+                    operation="submit",
+                    principal=record.owner_client_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - revoked/rebound fails closed
+                raise jobcore.SchedulerRejected("stale_policy") from exc
+            binding = getattr(resolution, "binding", None)
+            expected_binding = getattr(plan, "preset_binding_digest", None)
+            expected_lock = getattr(plan, "preset_lock_digest", None)
+            expected_chain = tuple(
+                getattr(plan, "preset_parent_chain", ()) or ()
+            )
+            record_chain = tuple(
+                getattr(record, "preset_parent_chain", ()) or ()
+            )
+            if (
+                getattr(resolution, "physical_target", None) != record.target
+                or binding is None
+                or expected_binding
+                != getattr(record, "preset_binding_digest", None)
+                or expected_lock != getattr(record, "preset_lock_digest", None)
+                or expected_chain != record_chain
+                or binding.binding_digest != expected_binding
+                or binding.lock_digest != expected_lock
+                or tuple(binding.parent_chain) != expected_chain
+            ):
+                raise jobcore.SchedulerRejected("stale_policy")
+        elif (
+            getattr(plan, "selector", None) is not None
+            or getattr(plan, "preset_alias", None) is not None
+            or getattr(plan, "preset_binding_digest", None) is not None
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        return target_cfg
+
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
@@ -3657,9 +3810,9 @@ class Gateway:
             await self._require_stdout_stderr_capability(record.target)
         except PolicyError as exc:
             raise jobcore.SchedulerRejected("operator_action_required") from exc
-        target_cfg = self.config.targets.get(record.target)
-        if target_cfg is None:
-            raise jobcore.SchedulerRejected("not_found")
+        # Re-check after every awaitable capability read and keep the path to
+        # the transport call synchronous so a reload cannot interleave here.
+        target_cfg = self._managed_dispatch_target_locked(record, plan)
         try:
             rendered = slurm_bind_submit_rendering(
                 plan,
@@ -4648,6 +4801,55 @@ class Gateway:
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         return record
 
+    def _authorized_admin_control_record(
+        self, client: Client, job_id: str
+    ) -> "jobcore.JobRecord":
+        """Resolve a job for an administrator control route.
+
+        Enforces the administrator's configured target ACL (never only the
+        ``admin = true`` flag).  A record whose target was removed from the
+        live config stays releasable when the administrator's own ACL still
+        covers that target, preserving cleanup of historical records.
+        """
+        self._ensure_jobs()
+        record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if not client.is_admin:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if self._record_has_preset_identity(record):
+            authorized = self._preset_job_record_authorized(
+                self._policy_snapshot(),
+                record,
+                client,
+                admin_control=True,
+                operation="control",
+            )
+            if (
+                not authorized
+                and record.target not in self.config.targets
+                and self._client_may_access_target(client, record.target)
+            ):
+                validator = getattr(
+                    jobcore, "_preset_record_stored_target_identity_valid", None
+                )
+                if not callable(validator):
+                    validator = getattr(
+                        jobcore, "_preset_record_identity_valid", None
+                    )
+                try:
+                    authorized = bool(
+                        validator(record) if callable(validator) else False
+                    )
+                except Exception:  # noqa: BLE001 - fail closed
+                    authorized = False
+            if not authorized:
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            return record
+        if not self._client_may_access_target(client, record.target):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        return record
+
     def _authorized_alias_job(
         self,
         client: Client,
@@ -5132,7 +5334,9 @@ class Gateway:
         if value is None:
             return None
         if not isinstance(value, str) or not value:
-            raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
+            raise PolicyError(
+                "invalid_request", "'job_id' must be a non-empty string"
+            )
         return value
 
     @staticmethod
@@ -5140,8 +5344,10 @@ class Gateway:
         if "job_id" not in request.query:
             return None
         value = request.query.get("job_id")
-        if not value:
-            raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
+        if not isinstance(value, str) or not value:
+            raise PolicyError(
+                "invalid_request", "'job_id' must be a non-empty string"
+            )
         return value
 
     def _request_job_id(
@@ -5222,9 +5428,7 @@ class Gateway:
         A legacy (non-multijob) target has no jobs, so an explicit ``job_id``
         is rejected instead of silently running against the target container.
         """
-        target_name = request.query.get("target")
-        if not target_name:
-            raise web.HTTPBadRequest(text="'target' query parameter is required")
+        target_name = _query_required_string(request, "target")
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         alias_record = None
@@ -5603,6 +5807,7 @@ class Gateway:
         self._ensure_jobs()
         filter_selector: str | None = None
         physical_target = target
+        require_visible_record = False
         if target is not None:
             snapshot = self._policy_snapshot()
             if self._selector_is_alias(snapshot, target):
@@ -5611,17 +5816,37 @@ class Gateway:
                         snapshot, client, target
                     )
                 )
-                if not authorized or resolved is None:
+                if resolved is None:
                     raise PolicyError(
                         "not_found",
                         "the requested object is not available",
                     )
-                physical_target = resolved.target
+                # Stored schema-4 identity, not the current alias definition,
+                # selects the retargeted record's physical target.
+                physical_target = None
                 filter_selector = target
+                require_visible_record = not authorized
+            elif (
+                target not in self.config.targets
+                and self._stored_alias_records_exist(target)
+            ):
+                physical_target = None
+                filter_selector = target
+                require_visible_record = True
+            elif self._is_v2_config():
+                target_cfg = self.config.targets.get(target)
+                if target_cfg is None or not self._client_may_access_target(
+                    client, target
+                ):
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    )
             else:
                 client.require_target(target)
                 if target not in self.config.targets:
                     raise web.HTTPNotFound(text="unknown target")
+        refreshed_any = False
         for record in self.job_store.scan():  # type: ignore[union-attr]
             if physical_target is not None and record.target != physical_target:
                 continue
@@ -5636,9 +5861,15 @@ class Gateway:
             if not self._job_record_visible(client, record):
                 continue
             if record.kind == "shared":
+                refreshed_any = True
                 await self.refresh_job_if_stale(record.job_id)
             elif client.is_admin or record.owner_client_id == client.client_id:
+                refreshed_any = True
                 await self.refresh_job_if_stale(record.job_id)
+        if filter_selector is not None and require_visible_record and not refreshed_any:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
 
     # -- allocation resolution --------------------------------------------
     @staticmethod
@@ -8495,6 +8726,7 @@ class Gateway:
         self._ensure_jobs()
         filter_selector: str | None = None
         physical_target = target
+        require_visible_record = False
         if target is not None:
             snapshot = self._policy_snapshot()
             if self._selector_is_alias(snapshot, target):
@@ -8503,13 +8735,23 @@ class Gateway:
                         snapshot, client, target
                     )
                 )
-                if not authorized or resolved is None:
+                if resolved is None:
                     raise PolicyError(
                         "not_found",
                         "the requested object is not available",
                     )
-                physical_target = resolved.target
+                # Use the stored schema-4 alias identity; a retargeted alias
+                # definition never changes the durable record's physical target.
+                physical_target = None
                 filter_selector = target
+                require_visible_record = not authorized
+            elif (
+                target not in self.config.targets
+                and self._stored_alias_records_exist(target)
+            ):
+                physical_target = None
+                filter_selector = target
+                require_visible_record = True
             elif self._is_v2_config():
                 target_cfg = self.config.targets.get(target)
                 if target_cfg is None or not self._client_may_access_target(
@@ -8544,6 +8786,10 @@ class Gateway:
             elif client.is_admin or record.owner_client_id == client.client_id:
                 visible.append(_public_job(record, include_owner=client.is_admin))
         visible.sort(key=lambda item: item["created_at"])
+        if filter_selector is not None and require_visible_record and not visible:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
         return visible
 
     async def wait_job(
@@ -9162,24 +9408,13 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         self._deny_alias_operation(name, client, "refresh")
-        if self._is_v2_config():
-            self._require_http_target_access(client, name)
-        else:
-            client.require_target(name)
-        managed = name in self.config.targets and self._policy_enabled_target(name)
-        route_only_managed = (
-            managed
-            and name in self.config.targets
-            and self._route_only_slurm_target(self.config.targets[name])
-        )
-        if (
-            name in self.config.targets
-            and (self._is_multijob(self.config.targets[name]) or route_only_managed)
-            and not client.is_admin
-        ):
+        self._require_http_target_access(client, name)
+        target_cfg = self.config.targets.get(name)
+        if self._operator_only_route_target(target_cfg) and not client.is_admin:
             # A destructive route refresh (and any future shared-job replace)
             # is operator-only.
             raise web.HTTPForbidden(text="forbidden")
+        managed = target_cfg is not None and self._policy_enabled_target(name)
         if managed:
             self._begin_audit(request, client, name, "refresh")
             body = await _read_closed_json(request)
@@ -9306,12 +9541,9 @@ class Gateway:
         client = self._auth(request)
         name = request.match_info["target"]
         self._deny_alias_operation(name, client, "stop")
-        client.require_target(name)
-        if (
-            name in self.config.targets
-            and self._is_multijob(self.config.targets[name])
-            and not client.is_admin
-        ):
+        self._require_http_target_access(client, name)
+        target_cfg = self.config.targets.get(name)
+        if self._operator_only_route_target(target_cfg) and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
         return web.json_response(await self.stop_target(name))
 
@@ -9989,7 +10221,7 @@ class Gateway:
         _require_allowed_fields(body, {"environment"})
         environment = self._body_environment(body)
         try:
-            record = self._authorized_job(client, job_id)
+            record = self._authorized_job(client, job_id, admin_control=True)
         except web.HTTPNotFound:
             raise
         self._require_managed_slurm_target(record.target, "job diagnosis")
@@ -10009,7 +10241,13 @@ class Gateway:
         inspection, _draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
         mapping = await self._with_remote_audit(
-            request, lambda: inspection.diagnose(snapshot, record)
+            request,
+            lambda: inspection.diagnose(
+                snapshot,
+                record,
+                principal=client.client_id,
+                admin=client.is_admin,
+            ),
         )
         self._ensure_snapshot_current(snapshot)
         if mapping.get("unavailable"):
@@ -10070,6 +10308,13 @@ class Gateway:
         client.require_admin()
         job_id = request.match_info["job_id"]
         self._begin_audit(request, client, None, "job-release")
+        manager = self._ensure_jobs()
+        store = manager.store
+        # Enforce the administrator's target ACL before body validation or any
+        # mutation; foreign and unknown job ids collapse to the same 404.
+        record = self._authorized_admin_control_record(client, job_id)
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
         body = await _read_closed_json(request)
         _require_allowed_fields(
             body, {"reason", "scheduler_evidence", "confirm_absent"}
@@ -10101,13 +10346,6 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "confirm_absent must be a boolean"
             )
-        manager = self._ensure_jobs()
-        store = manager.store
-        record = store.try_load_record(str(job_id))
-        if record is None:
-            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
-        request["audit_context"]["target"] = record.target
-        request["audit_context"]["job_id"] = record.job_id
         if record.state == jobcore.TERMINAL:
             return web.json_response(_public_job(record))
         if record.slurm_job_id:
@@ -10193,11 +10431,13 @@ class Gateway:
 
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        name = body.get("target")
+        body = await _read_closed_json(request)
+        name = _body_required_string(body, "target")
         command = body.get("command")
-        if not name or not isinstance(command, str):
-            raise web.HTTPBadRequest(text="'target' and 'command' are required")
+        if not isinstance(command, str):
+            raise PolicyError(
+                "invalid_request", "'target' and 'command' are required"
+            )
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         route_name = name
@@ -10253,22 +10493,32 @@ class Gateway:
                     )
                 target, conn = await self._connection_provider(route_name)
                 job_scoped = False
-        timeout = body.get("timeout")
-        if timeout is None:
-            timeout = self.config.server.exec_timeout
+        timeout = (
+            _body_number(
+                body,
+                "timeout",
+                default=float(self.config.server.exec_timeout),
+            )
+            if "timeout" in body
+            else float(self.config.server.exec_timeout)
+        )
+        cwd = _body_optional_string(body, "cwd")
+        stdin = _body_optional_string(body, "stdin")
         env = body.get("env")
         if env is not None and not isinstance(env, dict):
-            raise web.HTTPBadRequest(text="'env' must be an object of strings")
+            raise PolicyError(
+                "invalid_request", "'env' must be an object of strings"
+            )
         env = {str(k): str(v) for k, v in env.items()} if env else None
         try:
             with self._using(route_name):
                 result = await self.backend.run(
                     conn,
                     command,
-                    cwd=body.get("cwd"),
-                    timeout=float(timeout),
+                    cwd=cwd,
+                    timeout=timeout,
                     env=env,
-                    stdin=body.get("stdin"),
+                    stdin=stdin,
                 )
         finally:
             # A job connection is cached per (job, generation) and shared by
@@ -10288,10 +10538,8 @@ class Gateway:
     # sessions
     async def h_session_create(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        name = body.get("target")
-        if not name:
-            raise web.HTTPBadRequest(text="'target' is required")
+        body = await _read_closed_json(request)
+        name = _body_required_string(body, "target")
         raw_job_id = self._request_job_id(request, body)
         snapshot = self._policy_snapshot()
         alias_record = None
@@ -10333,9 +10581,9 @@ class Gateway:
             session = await self.sessions.create(
                 client.client_id,
                 target,
-                cwd=body.get("cwd"),
-                columns=int(body.get("columns", 160)),
-                rows=int(body.get("rows", 50)),
+                cwd=_body_optional_string(body, "cwd"),
+                columns=_body_int(body, "columns", default=160),
+                rows=_body_int(body, "rows", default=50),
                 job_id=job_id,
             )
         except JobAccessError:
@@ -10410,8 +10658,10 @@ class Gateway:
 
     async def h_session_write(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
         data = body.get("data", "")
+        if not isinstance(data, str):
+            raise PolicyError("invalid_request", "'data' must be a string")
         self._session_for_job_check(client, request, body)
         written = await self.sessions.write(
             request.match_info["session"], client.client_id, data
@@ -10420,12 +10670,13 @@ class Gateway:
 
     async def h_session_read(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = {}
-        if request.can_read_body:
-            with contextlib.suppress(Exception):
-                body = await request.json()
-        max_bytes = int(body.get("max_bytes", 0))
-        wait = float(body.get("wait", 0) or 0)
+        body = await _read_closed_json(request)
+        max_bytes = _body_int(body, "max_bytes", default=0)
+        wait = _body_number(body, "wait", default=0.0)
+        if max_bytes < 0:
+            raise PolicyError(
+                "invalid_request", "'max_bytes' must be non-negative"
+            )
         self._session_for_job_check(client, request, body)
         result = await self.sessions.read(
             request.match_info["session"], client.client_id, max_bytes, wait=wait
@@ -10434,13 +10685,15 @@ class Gateway:
 
     async def h_session_resize(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
+        columns = _body_int(body, "columns", required=True)
+        rows = _body_int(body, "rows", required=True)
         self._session_for_job_check(client, request, body)
         await self.sessions.resize(
             request.match_info["session"],
             client.client_id,
-            int(body["columns"]),
-            int(body["rows"]),
+            columns,
+            rows,
         )
         return web.json_response({"resized": True})
 
@@ -10882,9 +11135,7 @@ class Gateway:
         own transport, which is closed on exit.  Shared targets reuse the
         cached connection.
         """
-        target_name = request.query.get("target")
-        if not target_name:
-            raise web.HTTPBadRequest(text="'target' query parameter is required")
+        target_name = _query_required_string(request, "target")
         client.require_target(target_name)
         target, conn = await self._connection_provider(target_name)
         owned = target.connect_mode == "dedicated"
@@ -10897,7 +11148,7 @@ class Gateway:
 
     async def h_file_stat(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             return web.json_response(
@@ -10910,7 +11161,7 @@ class Gateway:
 
     async def h_file_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             entries = await self._run_file_op(
@@ -10922,7 +11173,7 @@ class Gateway:
 
     async def h_file_read(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         encoding = request.query.get("encoding")
         target_name = request.query.get("target")
         job_id = self._file_job_id(client, request)
@@ -11031,12 +11282,25 @@ class Gateway:
         import base64
 
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
-        if body.get("encoding") == "base64":
-            content = base64.b64decode(body.get("content", ""))
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
+        encoding = _body_optional_string(body, "encoding")
+        raw_content = body.get("content", "")
+        if not isinstance(raw_content, str):
+            raise PolicyError("invalid_request", "'content' must be a string")
+        if encoding == "base64":
+            try:
+                content = base64.b64decode(raw_content, validate=True)
+            except Exception as exc:  # noqa: BLE001 - malformed client input
+                raise PolicyError(
+                    "invalid_request", "'content' is not valid base64"
+                ) from exc
+        elif encoding in (None, "utf-8", "utf8"):
+            content = raw_content.encode("utf-8")
         else:
-            content = body.get("content", "").encode("utf-8")
+            raise PolicyError(
+                "invalid_request", "'encoding' must be base64 or utf-8"
+            )
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -11054,7 +11318,7 @@ class Gateway:
         beyond one chunk and no bytes are returned to the caller.
         """
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         append = request.query.get("append", "false").lower() in ("1", "true", "yes")
         parents = request.query.get("parents", "false").lower() in ("1", "true", "yes")
         content_length = request.content_length
@@ -11104,8 +11368,8 @@ class Gateway:
 
     async def h_file_mkdir(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -11118,8 +11382,8 @@ class Gateway:
 
     async def h_file_remove(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -11132,36 +11396,39 @@ class Gateway:
 
     async def h_file_rename(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
+        source = _body_required_string(body, "source")
+        destination = _body_required_string(body, "destination")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client,
                     job_id,
-                    lambda j: self.files.rename(
-                        j, body["source"], body["destination"]
-                    ),
+                    lambda j: self.files.rename(j, source, destination),
                 )
             )
         async with self._sftp_session(client, request) as sftp:
             return web.json_response(
-                await files_rename(sftp, body["source"], body["destination"])
+                await files_rename(sftp, source, destination)
             )
 
     async def h_file_chmod(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
+        if "mode" not in body:
+            raise PolicyError("invalid_request", "'mode' is required")
         mode = files_parse_mode(body["mode"])
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.chmod(j, body["path"], mode)
+                    client, job_id, lambda j: self.files.chmod(j, path, mode)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
-            return web.json_response(await files_chmod(sftp, body["path"], mode))
+            return web.json_response(await files_chmod(sftp, path, mode))
 
     async def h_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "version": __version__})

@@ -38,7 +38,20 @@ from .config import (
     ConfigError,
     _normalize_v2_access_parameter,
     parse_limit_memory_mib,
+    validate_literal_name,
     validate_target_name,
+)
+
+_RESOURCE_LIMIT_INT_DIMENSIONS = frozenset(
+    {
+        "max-active-jobs",
+        "max-total-nodes",
+        "max-total-gpus",
+        "max-total-cpus",
+    }
+)
+_RESOURCE_LIMIT_DIMENSIONS = _RESOURCE_LIMIT_INT_DIMENSIONS | frozenset(
+    {"max-total-memory"}
 )
 
 PENDING = "pending"
@@ -73,12 +86,21 @@ def _normalize_resource_limits(
     for outer, value in raw.items():
         if not isinstance(outer, str) or not outer:
             raise EnrollmentError(f"{name} keys must be names")
+        try:
+            outer_name = validate_literal_name(outer, what="resource pool name")
+        except ConfigError as exc:
+            raise EnrollmentError(str(exc)) from exc
         if not isinstance(value, Mapping):
             raise EnrollmentError(f"{name}[{outer!r}] must be a table")
         inner: dict[str, int] = {}
         for key, limit in value.items():
             if not isinstance(key, str) or not key:
                 raise EnrollmentError(f"{name}[{outer!r}] keys must be names")
+            if key not in _RESOURCE_LIMIT_DIMENSIONS:
+                raise EnrollmentError(
+                    f"{name}[{outer!r}] has unsupported dimension {key!r}; "
+                    f"valid dimensions: {', '.join(sorted(_RESOURCE_LIMIT_DIMENSIONS))}"
+                )
             if key == "max-total-memory":
                 try:
                     parsed = parse_limit_memory_mib(
@@ -89,15 +111,19 @@ def _normalize_resource_limits(
                 inner[key] = parsed
                 continue
             if (
-                not isinstance(limit, int)
-                or isinstance(limit, bool)
+                isinstance(limit, bool)
+                or not isinstance(limit, int)
                 or limit < 0
             ):
                 raise EnrollmentError(
                     f"{name}[{outer!r}][{key!r}] must be a non-negative integer"
                 )
+            if limit > MAX_POLICY_COUNT:
+                raise EnrollmentError(
+                    f"{name}[{outer!r}][{key!r}] is out of range"
+                )
             inner[key] = limit
-        result[outer] = inner
+        result[outer_name] = inner
     return result
 
 

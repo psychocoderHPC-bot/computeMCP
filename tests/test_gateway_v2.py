@@ -3096,3 +3096,173 @@ async def test_operator_named_pending_host_key_binding_requires_explicit_admin(
             client=explicit_admin,
         )
     assert invalid.value.code == "invalid_fingerprint"
+
+
+async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path):
+    from compute_mcp.gateway import Gateway
+
+    raw = {
+        "config-version": 2,
+        "resource_pools": {
+            "pool": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 4,
+                "max-total-gpus": 4,
+                "max-total-cpus": 16,
+                "max-total-memory": "64000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "targets": {
+            "site": {
+                "ssh_targets": ["site"],
+                "user": "site-login",
+                "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "route_host_key_sha256": PIN_A,
+                "host_key_check": "on",
+                "job_transport": "mux",
+                "home_base": HOME_BASE,
+                "root_mode": "fakeroot",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": STORAGE_ROOT,
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "build-location": "login",
+                },
+                "slurm": {
+                    "resource-pool": "pool",
+                    "sbatch": {"ntasks-per-node": 1},
+                    "srun": {"ntasks-per-node": 1},
+                },
+                "queues": {"q-stub": {}},
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {
+                    "site": {
+                        "max-jobs": 1,
+                        "queues": {"q-stub": {}},
+                    }
+                },
+            },
+            "outsider": {"token": "outsider-token", "access": {}},
+            "admin": {
+                "token": "admin-token",
+                "admin": True,
+                "access": {
+                    "site": {
+                        "max-jobs": 1,
+                        "queues": {"q-stub": {}},
+                    }
+                },
+            },
+        },
+    }
+    gw = Gateway(parse_config(raw), state_root=tmp_path / "state")
+    target = gw.config.targets["site"]
+    assert gw._is_multijob(target) is False
+    assert gw._route_only_slurm_target(target) is True
+    called = []
+
+    async def fake_stop(name):
+        called.append(("stop", name))
+        return {"name": name, "state": "disconnected"}
+
+    async def fake_refresh(name, **kwargs):
+        called.append(("refresh", name))
+        return {"name": name, "state": "connected"}
+
+    gw.stop_target = fake_stop  # type: ignore[assignment]
+    gw.refresh_target = fake_refresh  # type: ignore[assignment]
+    client = await http_client(gw, gw.create_app())
+    try:
+        for path in ("stop", "refresh"):
+            denied = await client.post(
+                f"/v1/targets/site/{path}",
+                headers=auth("ci-token"),
+                json={},
+            )
+            assert denied.status == 403, await denied.text()
+            hidden = await client.post(
+                f"/v1/targets/site/{path}",
+                headers=auth("outsider-token"),
+                json={},
+            )
+            assert hidden.status == 404, await hidden.text()
+            assert (await hidden.json())["code"] == "not_found"
+        allowed_stop = await client.post(
+            "/v1/targets/site/stop",
+            headers=auth("admin-token"),
+        )
+        assert allowed_stop.status == 200, await allowed_stop.text()
+        allowed_refresh = await client.post(
+            "/v1/targets/site/refresh",
+            headers=auth("admin-token"),
+            json={},
+        )
+        assert allowed_refresh.status == 200, await allowed_refresh.text()
+        assert ("stop", "site") in called
+        assert ("refresh", "site") in called
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_operator_job_diagnose_uses_caller_principal_and_admin(tmp_path):
+    env = await open_gateway(
+        tmp_path, raw=gateway_raw(), transport=FakeTransport(), admin=True
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        submitted = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "diag-operator",
+            },
+        )
+        assert submitted.status == 200, await submitted.text()
+        job_id = (await submitted.json())["job_id"]
+
+        # Revoke the owner's target access while retaining the explicit admin.
+        revoked = gateway_raw()
+        revoked["clients"]["alpaka"]["access"] = {}
+        await env.gw.apply_config(_with_admin(parse_config(revoked)))
+
+        # The operator admin can diagnose a job whose owner lost access.
+        operator = await client.post(
+            f"/v1/jobs/{job_id}/diagnose",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert operator.status == 200, await operator.text()
+        assert (await operator.json())["job_id"] == job_id
+
+        # The revoked owner is denied with the same response as unknown.
+        denied = await client.post(
+            f"/v1/jobs/{job_id}/diagnose",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        missing = await client.post(
+            "/v1/jobs/job-" + "0" * 32 + "/diagnose",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert denied.status == 404
+        assert missing.status == 404
+        denied_text = (await denied.text()).strip()
+        missing_text = (await missing.text()).strip()
+        assert denied_text == missing_text
+        assert job_id not in denied_text
+    finally:
+        await client.close()
+        await env.gw.stop()

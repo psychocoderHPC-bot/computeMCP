@@ -2701,29 +2701,41 @@ class SlurmInspectionService:
         if self._capability_attr(caps, "stdout_stderr_separated", False) is not True:
             return False, {}
         ops = self._capability_attr(caps, "operations", None)
+        inspect_kinds = self._capability_attr(caps, "inspect_kinds", None)
         inspect_ops = self._capability_attr(caps, "inspect_operations", None)
         raw_caps = self._capability_attr(caps, "capabilities", None)
+        advertised_kinds = (
+            inspect_kinds if inspect_kinds is not None else inspect_ops
+        )
         allowed = False
-        for candidate in (ops, raw_caps):
-            if candidate is None:
-                continue
+        if advertised_kinds is not None:
+            # An explicitly advertised inspect kind list is authoritative: a
+            # generic INSPECT operation never widens it to every parser kind.
+            if isinstance(advertised_kinds, (str, bytes)):
+                return False, {}
             try:
-                values = set(candidate)
+                allowed = kind in set(advertised_kinds)
             except TypeError:
-                continue
-            if "INSPECT" in values or "inspect" in values:
-                allowed = True
-                break
-        if not allowed and inspect_ops is not None:
-            try:
-                allowed = kind in set(inspect_ops)
-            except TypeError:
-                allowed = False
-        if not allowed and ops is not None:
-            try:
-                allowed = kind in set(ops)
-            except TypeError:
-                allowed = False
+                return False, {}
+        else:
+            for candidate in (ops, raw_caps):
+                if candidate is None:
+                    continue
+                if isinstance(candidate, (str, bytes)):
+                    continue
+                try:
+                    values = set(candidate)
+                except TypeError:
+                    continue
+                if "INSPECT" in values or "inspect" in values or kind in values:
+                    allowed = True
+                    break
+            if not allowed and ops is not None:
+                if not isinstance(ops, (str, bytes)):
+                    try:
+                        allowed = kind in set(ops)
+                    except TypeError:
+                        allowed = False
         if not allowed:
             return False, {}
         parser_versions_raw = self._capability_attr(
@@ -3840,12 +3852,15 @@ class SlurmInspectionService:
         target_policy = _target_policy(snapshot, target)
         client_policy = _client_policy(snapshot, principal)
         client_config = snapshot.config.clients.get(principal)
+        operator_request = operator_request or operator_principal_allowed(
+            snapshot, principal
+        )
         allowed = bool(
             client_config is not None and client_config.may_access(target)
         )
         if not allowed and snapshot.config_version == 2:
             allowed = target in client_policy.access
-        if not allowed:
+        if not allowed and not operator_request:
             if snapshot.config_version == 2:
                 raise _not_found()
             raise _denied("target access denied")
@@ -4387,12 +4402,20 @@ class SlurmInspectionService:
         record: JobRecord,
         *,
         now: float | None = None,
+        principal: str | None = None,
+        admin: bool = False,
     ) -> dict[str, object]:
         when = self._now(now)
         if not isinstance(snapshot, PolicySnapshot):
             raise _invalid("snapshot must be a PolicySnapshot")
         if not isinstance(record, JobRecord):
             raise _invalid("record must be a JobRecord")
+        if principal is not None and (
+            not isinstance(principal, str) or not principal
+        ):
+            raise _invalid("principal must be a non-empty string")
+        if type(admin) is not bool:
+            raise _invalid("admin must be true or false")
         self._prune_revision(snapshot.revision)
         store = self._resolve_store()
         if store is None:
@@ -4413,13 +4436,21 @@ class SlurmInspectionService:
             or authoritative.target != record.target
         ):
             raise _not_found()
+        caller_principal = (
+            principal
+            if isinstance(principal, str) and principal
+            else authoritative.owner_client_id
+        )
+        operator_request = bool(admin) or operator_principal_allowed(
+            snapshot, caller_principal
+        )
         try:
             prepared = self._prepare_diagnose_record(
                 snapshot,
-                authoritative.owner_client_id,
+                caller_principal,
                 authoritative.target,
                 authoritative,
-                operator_request=False,
+                operator_request=operator_request,
             )
         except _LocalUnavailable:
             return self._unavailable_diagnosis(authoritative)
@@ -4472,16 +4503,22 @@ async def diagnose_job(
     *,
     now: float | None = None,
     principal: str | None = None,
+    admin: bool = False,
     service: SlurmInspectionService | None = None,
 ) -> dict[str, object]:
-    """Diagnose an owned job through a default or injected service."""
+    """Diagnose an owned or operator-visible job through a service."""
+    if type(admin) is not bool:
+        raise _invalid("admin must be true or false")
     if principal is not None:
         if not isinstance(record, JobRecord):
             raise _invalid("record must be a JobRecord")
         if (
-            not operator_principal_allowed(snapshot, principal)
+            not admin
+            and not operator_principal_allowed(snapshot, principal)
             and record.owner_client_id != principal
         ):
             raise _not_found()
     svc = service if service is not None else SlurmInspectionService()
-    return await svc.diagnose(snapshot, record, now=now)
+    return await svc.diagnose(
+        snapshot, record, now=now, principal=principal, admin=admin
+    )

@@ -5592,3 +5592,256 @@ def test_gateway_without_slurm_helper_env_keeps_default_transport_env(
     assert transport._tools_dir is None
     assert transport._helper_env is None
     assert gw._slurm_tunnel_helper_env() is None
+
+
+async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
+    from compute_mcp import jobs as jobcore
+
+    pin = "SHA256:" + "A" * 43
+    raw = {
+        "targets": {
+            "frontier": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": pin,
+                "native_access": True,
+            },
+            "gpu03": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": pin,
+                "native_access": True,
+            },
+        },
+        "clients": {
+            "agent": {
+                "token": "agent-token",
+                "targets": ["frontier", "gpu03"],
+            },
+            "scoped-admin": {
+                "token": "scoped-token",
+                "targets": ["frontier"],
+                "admin": True,
+            },
+            "target-admin": {
+                "token": "target-admin-token",
+                "targets": ["frontier", "gpu03"],
+                "admin": True,
+            },
+        },
+    }
+    gw = Gateway(parse_config(raw), state_root=tmp_path / "state")
+    store = gw._ensure_jobs().store
+
+    def _seed(job_id, target="gpu03"):
+        record = jobcore.JobRecord(
+            job_id=job_id,
+            request_id="req-" + job_id,
+            owner_client_id="agent",
+            target=target,
+            kind="private",
+        )
+        store.save_record(record)
+        store.save_submission(
+            job_id, {"status": "intent", "dispatch_state": "reserved"}
+        )
+        return record
+
+    job_id = "job-" + "a" * 32
+    _seed(job_id)
+    client = await make_client(gw)
+    try:
+        # Scoped admin cannot release a job outside its target ACL; foreign
+        # and unknown ids look identical and the record is untouched.
+        denied = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("scoped-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert denied.status == 404, await denied.text()
+        missing = await client.post(
+            "/v1/jobs/" + "job-" + "0" * 32 + "/release",
+            headers=auth("scoped-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert missing.status == 404
+        assert store.load_record(job_id).state != jobcore.TERMINAL
+        assert store.load_submission(job_id)["status"] == "intent"
+
+        allowed = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("target-admin-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert allowed.status == 200, await allowed.text()
+        assert store.load_record(job_id).state == jobcore.TERMINAL
+
+        # Removed-target cleanup still succeeds while the admin ACL covers it.
+        removed_job = "job-" + "b" * 32
+        _seed(removed_job)
+        gw.config = dataclasses.replace(
+            gw.config,
+            targets={
+                name: target
+                for name, target in gw.config.targets.items()
+                if name != "gpu03"
+            },
+        )
+        removed = await client.post(
+            f"/v1/jobs/{removed_job}/release",
+            headers=auth("target-admin-token"),
+            json={"reason": "removed target cleanup"},
+        )
+        assert removed.status == 200, await removed.text()
+        assert store.load_record(removed_job).state == jobcore.TERMINAL
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_malformed_json_missing_params_and_bad_ints_are_400():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        cases = (
+            ("POST", "/v1/exec", auth("alpaka-token"), {"json": []}),
+            (
+                "POST",
+                "/v1/exec",
+                {**auth("alpaka-token"), "Content-Type": "application/json"},
+                {"data": "not-json"},
+            ),
+            ("POST", "/v1/exec", auth("alpaka-token"), {"json": {}}),
+            (
+                "GET",
+                "/v1/files/stat?target=hal",
+                auth("alpaka-token"),
+                {},
+            ),
+            (
+                "GET",
+                "/v1/files/list?target=hal&path=",
+                auth("alpaka-token"),
+                {},
+            ),
+            (
+                "PUT",
+                "/v1/files/upload?target=hal",
+                auth("alpaka-token"),
+                {"data": b"payload"},
+            ),
+            (
+                "PUT",
+                "/v1/files/write?target=hal",
+                auth("alpaka-token"),
+                {"json": []},
+            ),
+            (
+                "PUT",
+                "/v1/files/write?target=hal",
+                auth("alpaka-token"),
+                {"json": {"content": "x"}},
+            ),
+            (
+                "POST",
+                "/v1/files/mkdir?target=hal",
+                auth("alpaka-token"),
+                {"json": {}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/resize",
+                auth("alpaka-token"),
+                {"json": {}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/resize",
+                auth("alpaka-token"),
+                {"json": {"columns": "80", "rows": 24}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/read",
+                auth("alpaka-token"),
+                {"json": {"max_bytes": "lots"}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/write",
+                auth("alpaka-token"),
+                {"json": {"data": ["x"]}},
+            ),
+        )
+        for method, path, headers, kwargs in cases:
+            response = await client.request(method, path, headers=headers, **kwargs)
+            assert response.status == 400, (
+                method,
+                path,
+                response.status,
+                await response.text(),
+            )
+            body = await response.json()
+            assert body["code"] == "invalid_request", (path, body)
+    finally:
+        await client.close()
+
+
+async def test_enrollment_rejects_invalid_resource_limits_before_mutation(
+    tmp_path,
+):
+    from compute_mcp.config import load_config, load_tokens
+    from test_gateway_multijob import managed_raw
+    from test_gateway_production import _dump_toml
+
+    raw = managed_raw()
+    raw["clients"] = {
+        "admin": {"token": "tok-admin", "admin": True, "access": {}}
+    }
+    raw["server"] = {"allow_enrollment": True}
+    path = tmp_path / "config.toml"
+    path.write_text(_dump_toml(raw))
+    gw = Gateway(load_config(path))
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "limitci", "targets": ["rosi"]},
+        )
+        assert resp.status == 200, await resp.text()
+        rid = (await resp.json())["request_id"]
+        for limits in (
+            {"rosi-pool": {"max-active-job": 1}},
+            {"rosi-pool": {"max-active-jobs": 2**31}},
+            {"rosi-pool": {"max-total-memory": "1.5M"}},
+        ):
+            resp = await client.post(
+                f"/v1/enroll-requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={
+                    "access": {"rosi": {"max-jobs": 1}},
+                    "resource_limits": limits,
+                },
+            )
+            assert resp.status == 400, (limits, await resp.text())
+            assert "limitci" not in load_config(path).clients
+            tokens = tmp_path / "tokens.toml"
+            if tokens.exists():
+                assert "limitci" not in load_tokens(tokens)
+            assert "limitci" not in path.read_text()
+        # Request is still pending and approvable with valid limits.
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={
+                "access": {"rosi": {"max-jobs": 1}},
+                "resource_limits": {"rosi-pool": {"max-active-jobs": 1}},
+            },
+        )
+        assert resp.status == 200, await resp.text()
+    finally:
+        await client.close()

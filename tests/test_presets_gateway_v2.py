@@ -9,6 +9,7 @@ Task A preset policies, fake transports and no live cluster/credentials.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from types import SimpleNamespace
 
@@ -792,4 +793,160 @@ async def test_draft_service_rejects_alias_selectors_and_presets_fragments(
                 pool_raw=None,
             )
     finally:
+        await env.gw.stop()
+
+
+async def test_alias_dispatch_rechecks_snapshot_after_capability_awaits(tmp_path):
+    """A reload during awaited capability reads cannot dispatch an old plan."""
+    from compute_mcp.config import parse_config
+
+    transport = FakeTransport()
+    env, _policy = await open_alias_gateway(tmp_path, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_caps = transport.capabilities
+
+    async def slow_caps(target=None):
+        started.set()
+        await release.wait()
+        return original_caps(target)
+
+    transport.capabilities = slow_caps
+    try:
+        task = asyncio.create_task(
+            client.post(
+                "/v1/targets/rosi-short/sbatch",
+                headers=auth("tok-restricted"),
+                json={"request_id": "reload-race"},
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5.0)
+        # Apply a config without the preset grant/definitions while the
+        # capability await is still in flight.
+        await env.gw.apply_config(parse_config(gateway_raw()))
+        release.set()
+        response = await task
+        assert response.status == 409, await response.text()
+        assert (await response.json())["code"] == "stale_policy"
+        assert transport.submits == []
+        assert env.gw.job_store is not None
+        assert all(not record.charged for record in env.gw.job_store.scan())
+    finally:
+        release.set()
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_retargeted_alias_jobs_use_stored_schema4_identity_gateway(
+    tmp_path, monkeypatch
+):
+    """Gateway paths key retargeted aliases by the stored schema-4 identity."""
+    import dataclasses
+
+    env, policy = await open_alias_gateway(tmp_path)
+    gw = env.gw
+    record = _synthetic_preset_record(job_id="job-" + "c" * 32)
+    gw.job_store = FakeStore([record])
+    gw.jobs = SimpleNamespace()
+
+    # Emulate the jobs-worker stored-identity authorization hook: an owner (or
+    # explicit admin with target ACL) keeps access after alias retargeting.
+    def stored_identity_auth(
+        snapshot, candidate, *, principal, admin_control=False, operation="use"
+    ):
+        if not jobcore._preset_record_identity_valid(candidate):
+            return False
+        if candidate.owner_client_id == principal:
+            return True
+        if not admin_control:
+            return False
+        cfg = snapshot.config.clients.get(principal)
+        return bool(
+            cfg is not None
+            and cfg.admin
+            and cfg.may_access(candidate.target)
+        )
+
+    monkeypatch.setattr(
+        jobcore, "preset_job_record_authorized", stored_identity_auth
+    )
+    # Retarget the alias definition to a different physical target while the
+    # durable record still points at "rosi".
+    snapshot = gw._policy_snapshot()
+    retargeted_definition = dataclasses.replace(
+        policy.definitions["rosi-short"], target="other"
+    )
+    retargeted_policy = presets.ResolvedPresetPolicy(
+        definitions={"rosi-short": retargeted_definition},
+        grants=policy.grants,
+        revision=policy.revision,
+    )
+    object.__setattr__(snapshot, "presets", retargeted_policy)
+
+    client = await http_client(gw, gw.create_app())
+    try:
+        restricted = gw.auth.authenticate_bearer("Bearer tok-restricted")
+        listed = gw.list_jobs(restricted, "rosi-short")
+        assert [job["job_id"] for job in listed] == [record.job_id]
+        assert listed[0]["target"] == "rosi"
+        assert listed[0]["selector"] == "rosi-short"
+        assert listed[0]["preset"] == "rosi-short"
+        async def _refresh(job_id):
+            return record
+
+        gw.refresh_job_if_stale = _refresh  # type: ignore[assignment]
+        # Stored identity also resolves refresh/list visibility and explicit
+        # job-scoped alias selectors.
+        await gw.refresh_jobs_if_stale(restricted, "rosi-short")
+        assert (
+            gw._authorized_alias_job(restricted, "rosi-short", record.job_id)
+            is record
+        )
+        assert gw.resolve_job(restricted, "rosi-short", record.job_id) is record
+        assert (
+            gw._file_job_id(
+                restricted,
+                SimpleNamespace(
+                    query={"target": "rosi-short", "job_id": record.job_id}
+                ),
+            )
+            == record.job_id
+        )
+        get_resp = await client.get(
+            f"/v1/jobs/{record.job_id}",
+            headers=auth("tok-restricted"),
+        )
+        assert get_resp.status == 200, await get_resp.text()
+        assert (await get_resp.json())["target"] == "rosi"
+
+        routed = []
+
+        async def fake_job_provider(name, job_id):
+            routed.append((name, job_id))
+            return gw.config.targets[name], object()
+
+        class _ExecResult:
+            exit_status = 0
+            stdout = b"ok\n"
+            stderr = b""
+
+        async def fake_run(conn, command, **kwargs):
+            return _ExecResult()
+
+        monkeypatch.setattr(gw, "_job_connection_provider", fake_job_provider)
+        monkeypatch.setattr(gw.backend, "run", fake_run)
+        exec_resp = await client.post(
+            "/v1/exec",
+            headers=auth("tok-restricted"),
+            json={
+                "target": "rosi-short",
+                "command": "true",
+                "job_id": record.job_id,
+            },
+        )
+        assert exec_resp.status == 200, await exec_resp.text()
+        assert routed == [("rosi", record.job_id)]
+    finally:
+        await client.close()
         await env.gw.stop()

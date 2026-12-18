@@ -567,3 +567,55 @@ def test_enrollment_never_accepts_or_sets_admin():
     mgr.approve(pending.request_id)
     assert pending.targets == ("*",)
     assert not hasattr(pending, "admin")
+
+
+def test_approve_v2_resource_limits_rejects_typos_and_unbounded_values():
+    from compute_mcp.config import MAX_POLICY_COUNT
+
+    mgr = EnrollmentManager()
+    pending, _secret = mgr.create("limitci", ("rosi",), None, None)
+    pending.access = {"rosi": {"max-jobs": 1}}
+    pending.token = None
+    cases = (
+        {"rosi-site": {"max-active-job": 1}},
+        {"rosi-site": {"max-total-nodes": MAX_POLICY_COUNT + 1}},
+        {"rosi-site": {"max-total-gpus": 1 << 63}},
+        {"rosi-site": {"max-total-cpus": -1}},
+        {"rosi-site": {"max-total-memory": "not-a-memory"}},
+        {"rosi-site": {"max-total-memory": 2**63}},
+        {"bad pool": {"max-active-jobs": 1}},
+    )
+    for resource_limits in cases:
+        with pytest.raises(EnrollmentError):
+            mgr.approve(
+                pending.request_id,
+                access={"rosi": {"max-jobs": 1}},
+                resource_limits=resource_limits,
+            )
+        assert pending.status == "pending"
+        assert pending.token is None
+        assert pending.resource_limits == {}
+        assert pending.access == {"rosi": {"max-jobs": 1}}
+
+    # All five config dimensions and exact memory remain accepted at bounds.
+    mgr.approve(
+        pending.request_id,
+        access={"rosi": {"max-jobs": 1}},
+        resource_limits={
+            "rosi-site": {
+                "max-active-jobs": MAX_POLICY_COUNT,
+                "max-total-nodes": 0,
+                "max-total-gpus": 0,
+                "max-total-cpus": 0,
+                "max-total-memory": "512M",
+            }
+        },
+    )
+    assert pending.status == "approved"
+    assert pending.resource_limits["rosi-site"] == {
+        "max-active-jobs": MAX_POLICY_COUNT,
+        "max-total-nodes": 0,
+        "max-total-gpus": 0,
+        "max-total-cpus": 0,
+        "max-total-memory": 512,
+    }

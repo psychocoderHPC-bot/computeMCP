@@ -2077,3 +2077,75 @@ async def test_reserved_operator_inspection_shortcut_requires_explicit_admin(
                 now=clock.now(),
             )
         assert denied.value.code == "not_found"
+
+
+async def test_inspect_kinds_advertised_by_manifest_are_enforced(tmp_path):
+    class CapsTransport(StubTransport):
+        def __init__(self, caps):
+            super().__init__(lambda target, request: result(partition_rows()))
+            self.caps = caps
+
+        def capabilities(self, target):
+            return self.caps
+
+    for index, caps in enumerate((
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_kinds": ["partitions"],
+        },
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_operations": ["partitions"],
+        },
+    )):
+        transport = CapsTransport(caps)
+        env = make_service(
+            tmp_path / f"caps-{index}",
+            transport=transport,
+        )
+        allowed = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "partitions",
+            now=EPOCH,
+        )
+        assert allowed.unavailable is False
+        assert len(transport.calls) == 1
+        # Generic INSPECT does not widen the manifest to unlisted kinds.
+        denied = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "jobs",
+            now=EPOCH,
+        )
+        assert denied.unavailable is True
+        assert denied.rows == ()
+        assert len(transport.calls) == 1
+
+    # Empty explicit inspect kinds fail closed even with generic INSPECT.
+    empty_transport = CapsTransport(
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_kinds": [],
+        }
+    )
+    empty_env = make_service(
+        tmp_path / "caps-empty", transport=empty_transport
+    )
+    blocked = await empty_env.service.inspect(
+        empty_env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        now=EPOCH,
+    )
+    assert blocked.unavailable is True
+    assert empty_transport.calls == []

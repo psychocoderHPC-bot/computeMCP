@@ -261,7 +261,16 @@ def validate_overrides(overrides: object) -> dict[str, object] | None:
         if value is None:
             raise _invalid(f"override {key!r} must not be null")
         if key in ("nodes", "gpus-per-node", "cpus-per-node"):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _invalid(f"override {key!r} must be an integer")
+            if key == "gpus-per-node":
+                # Zero is structurally valid (CPU-only presets lock it); the
+                # preset-aware gateway decides lock equality and range bounds.
+                if value < 0:
+                    raise _invalid(
+                        "override 'gpus-per-node' must be a non-negative integer"
+                    )
+            elif value <= 0:
                 raise _invalid(f"override {key!r} must be a positive integer")
         elif key == "mem-per-node":
             if isinstance(value, bool) or not isinstance(value, (int, str)):

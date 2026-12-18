@@ -1991,3 +1991,182 @@ async def test_http_duplicate_json_keys_rejected_before_preview(tmp_path):
                 assert response.status == 400
                 payload = await response.json()
                 assert payload["code"] == "invalid_request"
+
+
+async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
+    tmp_path, monkeypatch, capsys
+):
+    """Zero-GPU override is structurally local and decided by the preset gateway."""
+    from compute_mcp.gateway import Gateway
+    from test_gateway_v2 import FakeTransport
+    from test_presets_policy_v2 import _attach_and_build, _cpu_only_raw
+
+    # Local validation accepts zero but still enforces type/container checks.
+    assert slurm_cli.validate_overrides({"gpus-per-node": 0}) == {
+        "gpus-per-node": 0
+    }
+    for bad in (
+        {"gpus-per-node": -1},
+        {"gpus-per-node": True},
+        {"gpus-per-node": "0"},
+        {"gpus-per-node": []},
+        {"gpus-per-node": {"count": 0}},
+        {"nodes": 0},
+        {"cpus-per-node": 0},
+    ):
+        with pytest.raises(slurm_cli.InterfaceError):
+            slurm_cli.validate_overrides(bad)
+
+    cfg = parse_config(_cpu_only_raw())
+    _attach_and_build(
+        cfg,
+        definitions_toml="""
+            [presets.cpu-only]
+            target = "rosi"
+            queue = "q-v100"
+            environment = "development"
+            allocation.mode = "cpu-proportional"
+            allocation.gpus-per-node = 0
+            slurm.sbatch.time = "00:30:00"
+        """,
+        grants={"restricted": (("cpu-only", 1),)},
+    )
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=FakeTransport()
+    )
+    app = gw.create_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Equal zero lock: CLI, MCP and direct HTTP all accept and agree.
+        capsys.readouterr()
+        await _run_cli(
+            monkeypatch,
+            base,
+            [
+                "--json", "target-sbatch", "cpu-only",
+                "--set", "gpus-per-node=0", "--dry-run",
+            ],
+            cfg=cfg,
+            token="tok-restricted",
+        )
+        cli_zero = json.loads(capsys.readouterr().out)
+        mcp_zero = await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "cpu-only",
+                "kind": "private",
+                "overrides": {"gpus-per-node": 0},
+            },
+            token="tok-restricted",
+        )
+        status, http_zero = await _raw_post(
+            base,
+            "/v1/targets/cpu-only/preview",
+            {"set": {"gpus-per-node": 0}},
+            token="tok-restricted",
+        )
+        assert status == 200, http_zero
+        assert cli_zero == mcp_zero == http_zero
+        assert cli_zero["preset"] == "cpu-only"
+        assert cli_zero["preset_locks"]["allocation.gpus-per-node"] == 0
+
+        # Conflicting nonzero GPU override returns preset_locked everywhere.
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_cli(
+                monkeypatch,
+                base,
+                [
+                    "--json", "target-sbatch", "cpu-only",
+                    "--set", "gpus-per-node=1", "--dry-run",
+                ],
+                cfg=cfg,
+                token="tok-restricted",
+            )
+        assert excinfo.value.code == 1
+        cli_error = json.loads(capsys.readouterr().err)
+        mcp_exc = await _call_mcp_error(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "cpu-only",
+                "kind": "private",
+                "overrides": {"gpus-per-node": 1},
+            },
+            token="tok-restricted",
+        )
+        mcp_error = _extract_json_object(str(mcp_exc))
+        status, http_error = await _raw_post(
+            base,
+            "/v1/targets/cpu-only/preview",
+            {"set": {"gpus-per-node": 1}},
+            token="tok-restricted",
+        )
+        assert status == 422
+        for surface in (cli_error, mcp_error, http_error):
+            assert surface["code"] == "preset_locked"
+            assert surface["path"] == "allocation.gpus-per-node"
+            assert surface["reason"] == "value_conflict"
+    finally:
+        await runner.cleanup()
+        await gw.stop()
+
+
+async def test_target_shared_dry_run_sets_kind_shared_on_v2_only(
+    monkeypatch, capsys
+):
+    async with running_gateway() as (gateway, base):
+        preview = {"target": "rosi", "planned": {"plan": {"nodes": 1}}}
+        gateway.set_response("POST", "/v1/targets/rosi/preview", preview)
+        await _run_cli(
+            monkeypatch,
+            base,
+            ["--json", "target-shared", "rosi", "--dry-run", "--set", "nodes=1"],
+            cfg=canonical_v2_config(),
+        )
+        capsys.readouterr()
+        assert gateway.requests[-1]["body"] == {
+            "set": {"nodes": 1},
+            "kind": "shared",
+        }
+        await _call_mcp(
+            base,
+            "computeMCP_job_preview",
+            {
+                "target": "rosi",
+                "kind": "shared",
+                "overrides": {"nodes": 1},
+            },
+        )
+        mcp_requests = [
+            req["body"]
+            for req in gateway.requests
+            if req["path"] == "/v1/targets/rosi/preview"
+        ]
+        assert mcp_requests[-2:] == [
+            {"set": {"nodes": 1}, "kind": "shared"},
+            {"set": {"nodes": 1}, "kind": "shared"},
+        ]
+
+        # Legacy targets keep the exact historical body without kind.
+        gateway.requests.clear()
+        await _run_cli(
+            monkeypatch,
+            base,
+            ["--json", "target-shared", "rosi", "--dry-run", "--set", "nodes=1"],
+            cfg=legacy_config(),
+        )
+        capsys.readouterr()
+        assert gateway.requests[-1]["body"] == {"set": {"nodes": 1}}
+        legacy_forms = {
+            json.dumps(req["body"], sort_keys=True)
+            for req in gateway.requests
+            if req["path"] == "/v1/targets/rosi/preview"
+        }
+        assert legacy_forms == {json.dumps({"set": {"nodes": 1}}, sort_keys=True)}

@@ -389,7 +389,16 @@ class StubTransport:
         return SimpleNamespace(
             operations=frozenset({"INSPECT", "TEST_ONLY"}),
             capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
-            inspect_operations=frozenset({"partitions"}),
+            inspect_operations=frozenset(
+                {
+                    "partitions",
+                    "jobs",
+                    "accounting",
+                    "diagnose",
+                    "discover_partitions",
+                    "own_associations",
+                }
+            ),
             available=True,
             environment_support=True,
             stdout_stderr_separated=True,
