@@ -539,8 +539,8 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
                 "10003", "COMPLETING", "None", "gpu[01-02],gpu06", "N/A"
             ),
             # Unrelated valid array/step rows are excluded by the helper.
-            "10004_1|PENDING|gpu|other-array|agent|1|1|0:00|(Priority)||N/A|",
-            "10004_[1-9]|PENDING|gpu|array-job|agent|1|1|0:00|(Priority)||N/A|",
+            "10004_1\x1fPENDING\x1fgpu\x1fother-array\x1fagent\x1f1\x1f1\x1f0:00\x1f(Priority)\x1f\x1fN/A\x1f",
+            "10004_[1-9]\x1fPENDING\x1fgpu\x1farray-job\x1fagent\x1f1\x1f1\x1f0:00\x1f(Priority)\x1f\x1fN/A\x1f",
         ]
     )
     rows = helper.parse_squeue_rows(lines)
@@ -804,3 +804,107 @@ async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
     assert corrupt_page.unavailable is True
     assert corrupt_page.rows == ()
     assert corrupt_env.transport.calls == []
+
+
+def test_slm1_helper_partition_list_and_pipe_name_project_through_gateway():
+    helper = _helper_module()
+    from compute_mcp.slurm_inspect import _validate_job_records
+
+    line = (
+        "10001\x1fPENDING\x1fgpu,cpu\x1fname|with|pipe\x1fagent\x1f4\x1f2\x1f0:05\x1fNone\x1f"
+        "gpu[01-02]\x1fN/A\x1fcomment|with|pipe\n"
+    )
+    rows = helper.parse_squeue_rows(line)
+    assert len(rows) == 1
+    validated = _validate_job_records(rows)
+    assert validated[0]["partition"] == "gpu,cpu"
+    assert validated[0]["job_name"] == "name|with|pipe"
+    assert validated[0]["comment"] == "comment|with|pipe"
+    assert validated[0]["nodelist"] == "gpu[01-02]"
+
+
+async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
+    tmp_path,
+):
+    env = await _service_with_rows(tmp_path / "slm1", [])
+    rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="r6-slm1-iso",
+    )
+    good = base.managed_job(rec)
+
+    async def project(rows):
+        service_env = await _service_with_rows(
+            _unique_dir(tmp_path, "slm1-case"), rows
+        )
+        service_env.store.save_record(rec)
+        return await service_env.service.inspect(
+            service_env.snapshot,
+            "A",
+            "rosi",
+            "jobs",
+            now=EPOCH,
+        )
+
+    page = await project([{"source": "squeue"}, good])
+    assert page.unavailable is False
+    assert [row["managed_job_id"] for row in page.rows] == [rec.job_id]
+
+    # An invalid row for the managed scheduler id fails the page closed.
+    invalid_managed = dict(good)
+    invalid_managed["partition"] = "bad partition"
+    failed = await project([good, invalid_managed])
+    assert failed.unavailable is True
+    assert failed.rows == ()
+
+    # A syntactically valid spoof with the wrong durable comment fails closed.
+    spoof = await project([base.managed_job(rec, comment="wrong")])
+    assert spoof.unavailable is True
+    assert spoof.rows == ()
+
+
+async def test_slm2_helper_node_state_suffixes_and_gres_projection_parity(
+    tmp_path,
+):
+    helper = _helper_module()
+    from compute_mcp.slurm_inspect import _validate_partition_records
+
+    lines = "\n".join(
+        [
+            "n1|gpu|up|01:00:00|1|idle%|96|256000|gpu:a100:4(S:0,2)|gpu",
+            "n2|gpu|up|01:00:00|1|mixed@|96|256000|gpu:a100:4(S:0,2)|gpu",
+            "n3|gpu|up|01:00:00|1|mixed-|96|256000|gpu:a100:4(S:0,2)|gpu",
+            "n4|gpu|up|01:00:00|1|down*|96|256000|(null)|gpu",
+        ]
+    )
+    rows = helper.parse_sinfo_rows(lines)
+    by_node = {row["node"]: row for row in rows}
+    assert by_node["n1"]["state_flags"] == ["stale"]
+    assert by_node["n2"]["state_flags"] == ["pending_power_down"]
+    assert by_node["n3"]["state_flags"] == ["planned"]
+    assert by_node["n4"]["state_flags"] == ["not_responding"]
+    assert by_node["n1"]["gpus"] == [{"type": "a100", "count": 4}]
+    projected = _validate_partition_records(rows)
+    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4"]
+    assert projected[0].gpus[0].type == "a100"
+    assert projected[0].gpus[0].count == 4
+
+    env = await _service_with_rows(tmp_path / "slm2", rows)
+    page = await env.service.inspect(
+        env.snapshot,
+        "A",
+        "rosi",
+        "partitions",
+        queue="long",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    assert page.rows[0]["partition"] == "gpu"
+    assert page.rows[0]["unavailable_nodes"] == 4
+    assert page.rows[0]["total_nodes"] == 4
+    assert page.rows[0]["total_gpus"] == 12

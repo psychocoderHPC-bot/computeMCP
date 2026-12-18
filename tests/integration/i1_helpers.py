@@ -507,8 +507,8 @@ def managed_binding_row(
 ) -> dict:
     """Build a canonical scheduler row proving a persisted managed binding.
 
-    The defaults mirror the R11 helper binding projection (``squeue %i|%T|%P|
-    %j|%u|%k``) and the persisted record's partition/job id/token.  Callers
+    The defaults mirror the R11 helper unit-separated squeue binding
+    projection and the persisted record's partition/job id/token.  Callers
     mutate or pass overrides for negative fail-closed coverage.
     """
     return {
@@ -1134,12 +1134,12 @@ class StubSlurmTransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
-                "sinfo": "sinfo-delimited-v1",
-                "squeue": "squeue-delimited-v3",
-                "sacct": "sacct-delimited-v2",
+                "sinfo": "sinfo-delimited-v2",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v2",
-                "sacct_binding": "sacct-binding-v2",
+                "squeue_binding": "squeue-binding-v3",
+                "sacct_binding": "sacct-binding-v3",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -1261,7 +1261,7 @@ class StubSlurmTransport:
             code="ok",
             records=(row,),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="squeue-binding-v2",
+            parser_version="squeue-binding-v3",
             remote_cost=1,
         )
 
@@ -1386,13 +1386,13 @@ class StubSlurmTransport:
     async def inspect(self, target, request, *, timeout=None):
         kind = getattr(request, "kind", None) or getattr(request, "op", None)
         parser = {
-            "partitions": "sinfo-delimited-v1",
-            "discover_partitions": "sinfo-delimited-v1",
-            "jobs": "squeue-delimited-v3",
-            "diagnose": "squeue-delimited-v3",
-            "accounting": "sacct-delimited-v2",
+            "partitions": "sinfo-delimited-v2",
+            "discover_partitions": "sinfo-delimited-v2",
+            "jobs": "squeue-delimited-v4",
+            "diagnose": "squeue-delimited-v4",
+            "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v3")
+        }.get(kind, "computemcp-slurm-ops-parser-v4")
         return RemoteResult(
             status="ok",
             code="ok",

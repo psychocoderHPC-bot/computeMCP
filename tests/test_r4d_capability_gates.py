@@ -144,7 +144,7 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
     assert deployed.test_only_estimate is True
     assert deployed.build_manifest_v2 is True
     assert deployed.parser_versions["sbatch"] == "sbatch-delimited-v1"
-    assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v2"
+    assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v3"
 
     allowed, expected_parser = await _capability_allows_test_async(
         local, target

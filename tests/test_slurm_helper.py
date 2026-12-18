@@ -601,9 +601,9 @@ def test_helper_version_capabilities_and_help():
     assert payload["managed_binding_v1"] is True
     assert payload["stdout_stderr_separated"] is True
     assert payload["test_only_estimate"] is True
-    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v3"
-    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v3"
-    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v2"
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v4"
+    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
+    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v3"
     assert "EXEC" not in payload["operations"]
 
     helped = subprocess.run(
@@ -782,7 +782,7 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert result["status"] == "ok", result
     assert result["code"] == "ok"
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "sinfo-delimited-v1"
+    assert result["parser_version"] == "sinfo-delimited-v2"
     assert result["observed_at"].endswith("Z")
     rows = result["records"]
     assert [row["node"] for row in rows] == [
@@ -810,7 +810,7 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert drained["unavailable"] is True
     down = rows[2]
     assert down["state"] == "down"
-    assert "marker_*" in down["state_flags"]
+    assert "not_responding" in down["state_flags"]
     assert down["unavailable"] is True
     assert down["gpu_count"] == 0
     assert down["gpus"] == []
@@ -1029,10 +1029,10 @@ def test_missing_tool_is_unavailable_distinct_from_parser_error(tmp_path):
 
 
 SQUEUE_OUTPUT = (
-    "12345|PENDING|gpu-long|job-one|{user}|24|1|0:00|(Resources)||"
-    "2026-12-17T12:00:00|\n"
-    "22222|RUNNING|gpu-long|other-job|other-user|4|1|1:00|None|node9|N/A|\n"
-    "33333|RUNNING|gpu-debug|job-three|{user}|4|1|1:00|None|node7|N/A|\n"
+    "12345\x1fPENDING\x1fgpu-long\x1fjob-one\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+    "2026-12-17T12:00:00\x1f\n"
+    "22222\x1fRUNNING\x1fgpu-long\x1fother-job\x1fother-user\x1f4\x1f1\x1f1:00\x1fNone\x1fnode9\x1fN/A\x1f\n"
+    "33333\x1fRUNNING\x1fgpu-debug\x1fjob-three\x1f{user}\x1f4\x1f1\x1f1:00\x1fNone\x1fnode7\x1fN/A\x1f\n"
 )
 
 SACCT_OUTPUT = (
@@ -1063,7 +1063,7 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-delimited-v3"
+    assert result["parser_version"] == "squeue-delimited-v4"
     rows = result["records"]
     assert len(rows) == 1
     row = rows[0]
@@ -1083,7 +1083,7 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
     assert invocations[0]["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S|%k",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%C\x1f%D\x1f%M\x1f%r\x1f%N\x1f%S\x1f%k",
         "-u",
         USER,
         "-j",
@@ -1159,7 +1159,7 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "sacct-delimited-v2"
+    assert result["parser_version"] == "sacct-delimited-v3"
     rows = result["records"]
     assert len(rows) == 1
     assert rows[0]["scheduler_id"] == "12345"
@@ -1989,7 +1989,7 @@ def test_observe_and_cancel_reject_site_default_fields_as_unknown(scheduler):
 
 
 BINDING_SQUEUE_LINE = (
-    "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123"
+    "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123"
 )
 BINDING_SACCT_LINE = (
     "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
@@ -2012,7 +2012,7 @@ def test_observe_uses_fixed_squeue_scoped_to_own_user(scheduler):
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-binding-v2"
+    assert result["parser_version"] == "squeue-binding-v3"
     rows = result["records"]
     assert len(rows) == 1
     assert rows[0]["scheduler_id"] == "55555"
@@ -2025,7 +2025,7 @@ def test_observe_uses_fixed_squeue_scoped_to_own_user(scheduler):
     assert invocation["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%k",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
         "-u",
         USER,
         "-j",
@@ -2055,7 +2055,7 @@ def test_observe_falls_back_to_fixed_sacct_when_squeue_hides_terminal(
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-binding-v2"
+    assert result["parser_version"] == "sacct-binding-v3"
     rows = result["records"]
     assert len(rows) == 1
     assert rows[0]["scheduler_id"] == "55555"
@@ -2112,7 +2112,7 @@ def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
     assert result["status"] == "ok", result
     assert result["code"] == "ok"
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-binding-v2"
+    assert result["parser_version"] == "squeue-binding-v3"
     assert result["records"] == [
         {
             "source": "squeue",
@@ -2132,7 +2132,7 @@ def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
     assert invocation["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%k",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
         "-u",
         USER,
     ]
@@ -2151,7 +2151,7 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
     )
     _proc, result = scheduler.call(_observe_binding_request())
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-binding-v2"
+    assert result["parser_version"] == "sacct-binding-v3"
     row = result["records"][0]
     assert row["scheduler_id"] == "55555"
     assert row["state"] == "COMPLETED"
@@ -2202,8 +2202,8 @@ def test_observe_binding_zero_or_mismatched_matches_are_inconclusive(scheduler):
 @pytest.mark.parametrize("source", ["squeue", "sacct"])
 def test_observe_binding_multiple_matches_fail_closed(scheduler, source):
     rows = (
-        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
-        "55556|RUNNING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "55556\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
     ).format(user=USER)
     if source == "squeue":
         scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
@@ -2269,7 +2269,7 @@ def test_observe_with_scheduler_id_keeps_existing_query_when_token_also_set(
     assert invocation["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%k",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
         "-u",
         USER,
         "-j",
@@ -2660,21 +2660,21 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
     scheduler,
 ):
     rows = (
-        "10001|PENDING|gpu-long|job-pending|{user}|24|1|0:00|"
-        "(Resources)||2026-12-17T12:00:00|\n"
-        "10002|RUNNING|gpu-long|job-run|{user}|48|2|0:10|None|"
-        "gpu[01-02,06]|2026-12-17T12:00:00|\n"
-        "10003|COMPLETING|gpu-long|job-comp|{user}|48|2|0:10|None|"
-        "gpu[01-02],gpu06|N/A|\n"
-        "10004_1|PENDING|gpu-long|array-task|{user}|1|1|0:00|"
-        "(Priority)||N/A|\n"
-        "10004_[1-9]|PENDING|gpu-long|array-job|{user}|1|1|0:00|"
-        "(Priority)||N/A|\n"
+        "10001\x1fPENDING\x1fgpu-long\x1fjob-pending\x1f{user}\x1f24\x1f1\x1f0:00\x1f"
+        "(Resources)\x1f\x1f2026-12-17T12:00:00\x1f\n"
+        "10002\x1fRUNNING\x1fgpu-long\x1fjob-run\x1f{user}\x1f48\x1f2\x1f0:10\x1fNone\x1f"
+        "gpu[01-02,06]\x1f2026-12-17T12:00:00\x1f\n"
+        "10003\x1fCOMPLETING\x1fgpu-long\x1fjob-comp\x1f{user}\x1f48\x1f2\x1f0:10\x1fNone\x1f"
+        "gpu[01-02],gpu06\x1fN/A\x1f\n"
+        "10004_1\x1fPENDING\x1fgpu-long\x1farray-task\x1f{user}\x1f1\x1f1\x1f0:00\x1f"
+        "(Priority)\x1f\x1fN/A\x1f\n"
+        "10004_[1-9]\x1fPENDING\x1fgpu-long\x1farray-job\x1f{user}\x1f1\x1f1\x1f0:00\x1f"
+        "(Priority)\x1f\x1fN/A\x1f\n"
     ).format(user=USER)
     scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
     _proc, result = scheduler.call(inspect_request("jobs"))
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "squeue-delimited-v3"
+    assert result["parser_version"] == "squeue-delimited-v4"
     by_id = {row["scheduler_id"]: row for row in result["records"]}
     assert sorted(by_id) == ["10001", "10002", "10003"]
     assert by_id["10001"]["reason"] == "Resources"
@@ -2690,9 +2690,9 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
 
     # A valid binding surrounded by unrelated array tasks recovers normally.
     binding_rows = (
-        "10004_1|PENDING|gpu-debug|other-array|{user}|tok-other\n"
-        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
-        "10004_[1-9]|PENDING|gpu-debug|array-job|{user}|tok-array\n"
+        "10004_1\x1fPENDING\x1fgpu-debug\x1fother-array\x1f{user}\x1ftok-other\n"
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "10004_[1-9]\x1fPENDING\x1fgpu-debug\x1farray-job\x1f{user}\x1ftok-array\n"
     ).format(user=USER)
     scheduler.reset_log()
     scheduler.set_behavior("squeue", stdout=binding_rows, exit_code=0)
@@ -2706,8 +2706,8 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
     scheduler.set_behavior(
         "squeue",
         stdout=(
-            "55555_[1-9]|PENDING|gpu-debug|computemcp-job-1|"
-            "{user}|tok-abc123\n"
+            "55555_[1-9]\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f"
+            "{user}\x1ftok-abc123\n"
         ).format(user=USER),
         exit_code=0,
     )
@@ -2734,32 +2734,32 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
 
 def test_r4_c_squeue_comment_schema_is_bounded_and_versioned():
     module = _load_helper_module()
-    assert module.SQUEUE_PARSER == "squeue-delimited-v3"
-    assert module.PARSER_VERSIONS["squeue"] == "squeue-delimited-v3"
+    assert module.SQUEUE_PARSER == "squeue-delimited-v4"
+    assert module.PARSER_VERSIONS["squeue"] == "squeue-delimited-v4"
     line = (
-        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
-        "node1|2026-12-17T12:00:00|tok-abc123\n"
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1f2026-12-17T12:00:00\x1ftok-abc123\n"
     ).format(user=USER)
     rows = module.parse_squeue_rows(line)
     assert rows[0]["comment"] == "tok-abc123"
     unmanaged = (
-        "10002|PENDING|gpu-long|job-two|{user}|24|1|0:00|(Resources)||"
-        "2026-12-17T12:00:00|\n"
+        "10002\x1fPENDING\x1fgpu-long\x1fjob-two\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+        "2026-12-17T12:00:00\x1f\n"
     ).format(user=USER)
     assert module.parse_squeue_rows(unmanaged)[0]["comment"] == ""
     for bad in (
         # Legacy schema missing the durable comment column fails closed.
-        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
-        "node1|2026-12-17T12:00:00\n",
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1f2026-12-17T12:00:00\n",
         # Overlong comment text.
-        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
-        "node1|N/A|" + "x" * 257 + "\n",
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1f" + "x" * 257 + "\n",
         # Extra delimiter attempts to inject fields.
-        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
-        "node1|N/A|tok|extra\n",
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1ftok\x1fextra\n",
         # Control character in comment text.
-        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
-        "node1|N/A|tok\x01\n",
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1ftok\x01\n",
     ):
         with pytest.raises(module.ParserError):
             module.parse_squeue_rows(bad.format(user=USER))
@@ -2769,16 +2769,16 @@ def test_r4_c_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
     scheduler.set_behavior(
         "squeue",
         stdout=(
-            "55555|RUNNING|gpu-debug|computemcp-job-1|{user}|1|1|0:00|None|"
-            "node1|N/A|tok-abc123\n"
-            "55556|RUNNING|gpu-debug|job-other|{user}|1|1|0:00|None|"
-            "node2|N/A|\n"
+            "55555\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1f"
+            "node1\x1fN/A\x1ftok-abc123\n"
+            "55556\x1fRUNNING\x1fgpu-debug\x1fjob-other\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1f"
+            "node2\x1fN/A\x1f\n"
         ).format(user=USER),
         exit_code=0,
     )
     _proc, result = scheduler.call(inspect_request("jobs"))
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "squeue-delimited-v3"
+    assert result["parser_version"] == "squeue-delimited-v4"
     by_id = {row["scheduler_id"]: row for row in result["records"]}
     assert by_id["55555"]["comment"] == "tok-abc123"
     assert by_id["55555"]["job_name"] == "computemcp-job-1"
@@ -2951,7 +2951,7 @@ def test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_un
         )
     )
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-delimited-v2"
+    assert result["parser_version"] == "sacct-delimited-v3"
     row = result["records"][0]
     assert row["start"] == "2026-12-17T17:00:00Z"
     assert row["end"] == "2026-12-17T12:10:00.123456Z"
@@ -3103,13 +3103,13 @@ def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_
     # Same number/user/partition but different managed name or comment must
     # never reach scancel or accounting fallback.
     bad_rows = (
-        ("55555|PENDING|gpu-debug|foreign-name|{user}|tok-abc123\n").format(
+        ("55555\x1fPENDING\x1fgpu-debug\x1fforeign-name\x1f{user}\x1ftok-abc123\n").format(
             user=USER
         ),
-        ("55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-other\n").format(
+        ("55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-other\n").format(
             user=USER
         ),
-        ("55555|PENDING|gpu-other|computemcp-job-1|{user}|tok-abc123\n").format(
+        ("55555\x1fPENDING\x1fgpu-other\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n").format(
             user=USER
         ),
     )
@@ -3145,8 +3145,8 @@ def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_
     # Duplicate contradictory rows for one scheduler id fail closed.
     scheduler.reset_log()
     duplicate_rows = (
-        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
-        "55555|RUNNING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "55555\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
     ).format(user=USER)
     scheduler.set_behavior("squeue", stdout=duplicate_rows, exit_code=0)
     _proc, result = scheduler.call(cancel)
@@ -3171,7 +3171,7 @@ def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_
     scheduler.set_behavior("sacct", stdout=good_sacct, exit_code=0)
     _proc, result = scheduler.call(observe)
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-binding-v2"
+    assert result["parser_version"] == "sacct-binding-v3"
     row = result["records"][0]
     assert row["scheduler_id"] == "55555"
     assert row["cluster"] == "testcluster"
@@ -3462,3 +3462,132 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
             "(S5a-owned)"
         )
     assert base + "bundle-manifest.json" in names
+
+
+def test_slm1_partition_list_pipe_name_and_row_isolation(scheduler):
+    rows = (
+        "10001\x1fPENDING\x1fgpu,cpu\x1fname|with|pipes\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+        "2026-12-17T12:00:00\x1f\n"
+        "malformed-row-with-three-fields\n"
+        "10002\x1fRUNNING\x1fgpu\x1fjob-two\x1f{user}\x1f4\x1f1\x1f0:05\x1fNone\x1fnode1\x1fN/A\x1fcomment|also\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v4"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert sorted(by_id) == ["10001", "10002"]
+    assert by_id["10001"]["partition"] == "gpu,cpu"
+    assert by_id["10001"]["job_name"] == "name|with|pipes"
+    assert by_id["10002"]["comment"] == "comment|also"
+    assert result["warnings"] == ["skipped_malformed_squeue_row_2"]
+
+    # A page consisting only of malformed rows still fails closed.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "10001\x1fPENDING\x1fgpu\x1fname\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1fnode\x1fN/A\x1ftok\x1fextra\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+    # A malformed row that names a managed job fails closed even beside a
+    # valid unrelated row.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "10001\x1fPENDING\x1fgpu,cpu\x1fjob-one\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+            "2026-12-17T12:00:00\x1f\n"
+            "bad-managed-row\x1fcomputemcp-job-1\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+def test_slm1_binding_skips_unrelated_bad_row_but_protects_managed_row(
+    scheduler,
+):
+    good_binding = BINDING_SQUEUE_LINE.format(user=USER)
+    scheduler.set_behavior(
+        "squeue",
+        stdout="broken-row\n" + good_binding + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+
+    # A malformed row that carries the managed name/token/id must fail closed
+    # even when a valid unrelated managed row is present.
+    bad_managed = (
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\x1fEXTRA\n"
+    ).format(user=USER)
+    scheduler.set_behavior(
+        "squeue", stdout=good_binding + "\n" + bad_managed, exit_code=0
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+
+def test_slm2_node_state_suffixes_gres_parentheses_and_projection_parity(
+    scheduler,
+):
+    module = _load_helper_module()
+    raw, gpus, total = module.parse_gres("gpu:a100:4(S:0,2),gpu:2")
+    assert raw == "gpu:a100:4(S:0,2),gpu:2"
+    assert gpus == [{"type": "a100", "count": 4}, {"type": None, "count": 2}]
+    assert total == 6
+    assert module.parse_gres("gpu:a100:4(S:0,2)") == (
+        "gpu:a100:4(S:0,2)",
+        [{"type": "a100", "count": 4}],
+        4,
+    )
+    assert module.parse_features("gpu,nvlink(foo,bar)") == [
+        "gpu",
+        "nvlink(foo,bar)",
+    ]
+    for raw_state, state, flag in (
+        ("idle%", "idle", "stale"),
+        ("mixed@", "mixed", "pending_power_down"),
+        ("mixed-", "mixed", "planned"),
+        ("down*", "down", "not_responding"),
+    ):
+        parsed_state, flags, unavailable = module.normalize_node_state(
+            raw_state
+        )
+        assert parsed_state == state
+        assert flag in flags
+        assert unavailable is True
+
+    sinfo = (
+        "n1|gpu|up|01:00:00|1|idle%|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n2|gpu|up|01:00:00|1|mixed@|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n3|gpu|up|01:00:00|1|mixed-|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n4|gpu|up|01:00:00|1|down*|96|256000|(null)|gpu\n"
+    )
+    scheduler.set_behavior("sinfo", stdout=sinfo, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu"})
+    )
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sinfo-delimited-v2"
+    by_node = {row["node"]: row for row in result["records"]}
+    assert by_node["n1"]["state_flags"] == ["stale"]
+    assert by_node["n2"]["state_flags"] == ["pending_power_down"]
+    assert by_node["n3"]["state_flags"] == ["planned"]
+    assert by_node["n4"]["state_flags"] == ["not_responding"]
+    assert by_node["n1"]["gpus"] == [{"type": "a100", "count": 4}]
+    assert by_node["n1"]["gres"] == "gpu:a100:4(S:0,2)"
+
+    from compute_mcp.slurm_inspect import _validate_partition_records
+
+    projected = _validate_partition_records(result["records"])
+    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4"]

@@ -697,7 +697,7 @@ def _state_parts(raw_state):
     """Map configurable node state to (short, long, base)."""
     text = str(raw_state or "idle").strip()
     suffix = ""
-    while text and text[-1] in "*~#!%$@":
+    while text and text[-1] in "*~#!%$@^-":
         suffix = text[-1] + suffix
         text = text[:-1]
     key = text.lower()
@@ -1370,8 +1370,10 @@ def _cmd_squeue(state_dir, argv):
             continue
         if name is not None and job.get("name") != str(name):
             continue
-        if partition is not None and job.get("partition") != str(partition):
-            continue
+        if partition is not None:
+            job_partitions = str(job.get("partition", "")).split(",")
+            if str(partition) not in job_partitions:
+                continue
         rows.append(job)
 
     lines = []

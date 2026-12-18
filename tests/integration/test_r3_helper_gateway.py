@@ -108,8 +108,8 @@ def _sbatch_records(fake_slurm, *, real: bool):
 
 def _binding_line(record, state: str) -> str:
     return (
-        f"{record.slurm_job_id}|{state}|{record.partition}|"
-        f"computemcp-{record.job_id}|{getpass.getuser()}|"
+        f"{record.slurm_job_id}\x1f{state}\x1f{record.partition}\x1f"
+        f"computemcp-{record.job_id}\x1f{getpass.getuser()}\x1f"
         f"{record.correlation_token}\n"
     )
 
@@ -118,8 +118,8 @@ def _squeue_row(
     sid, state, reason, nodelist, start, name, user, partition, comment=""
 ):
     return (
-        f"{sid}|{state}|{partition}|{name}|{user}|4|2|0:05|{reason}|"
-        f"{nodelist}|{start}|{comment}"
+        f"{sid}\x1f{state}\x1f{partition}\x1f{name}\x1f{user}\x1f4\x1f2\x1f0:05\x1f{reason}\x1f"
+        f"{nodelist}\x1f{start}\x1f{comment}"
     )
 
 
@@ -176,10 +176,10 @@ async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_att
                 ),
                 # Unrelated array rows owned by the same site user must not
                 # break parsing/projection or leak as managed records.
-                f"999001_1|RUNNING|{records[0].partition}|other-array|{user}|"
-                "1|1|0:01|None|gpu01|Unknown|",
-                f"999001_[1-9]|PENDING|{records[0].partition}|array-job|{user}|"
-                "1|1|0:00|(Priority)||Unknown|",
+                f"999001_1\x1fRUNNING\x1f{records[0].partition}\x1fother-array\x1f{user}\x1f"
+                "1\x1f1\x1f0:01\x1fNone\x1fgpu01\x1fUnknown\x1f",
+                f"999001_[1-9]\x1fPENDING\x1f{records[0].partition}\x1farray-job\x1f{user}\x1f"
+                "1\x1f1\x1f0:00\x1f(Priority)\x1f\x1fUnknown\x1f",
             ]
             fake_slurm.set_command_behavior(
                 "squeue",

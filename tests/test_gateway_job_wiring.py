@@ -1125,7 +1125,7 @@ if TOOL == "sbatch":
     raise SystemExit(0)
 if TOOL == "squeue":
     current = state.get("squeue_state", "RUNNING")
-    binding = "%i|%T|%P|%j|%u|%k" in " ".join(ARGV)
+    binding = "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k" in " ".join(ARGV)
     if current != "NONE":
         if binding:
             job_name = state.get("job_name")
@@ -1144,12 +1144,12 @@ if TOOL == "squeue":
                         comment = arg.split("=", 1)[1]
             if job_name and comment:
                 sys.stdout.write(
-                    "9001|%s|%s|%s|%s|%s\\n"
+                    "9001\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\\n"
                     % (current, partition, job_name, USER, comment)
                 )
         else:
             sys.stdout.write(
-                "9001|%s|gpu-debug|computemcp-job-1|%s|24|1|0:01|None|127.0.0.1|2026-01-01T00:00:00\\n"
+                "9001\x1f%s\x1fgpu-debug\x1fcomputemcp-job-1\x1f%s\x1f24\x1f1\x1f0:01\x1fNone\x1f127.0.0.1\x1f2026-01-01T00:00:00\x1f\\n"
                 % (current, USER)
             )
     sys.stdout.flush()

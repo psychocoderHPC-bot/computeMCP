@@ -5,7 +5,7 @@
   "helper_protocol": 1,
   "min_helper_protocol": 1,
   "renderer_revision": "computemcp-slurm-renderer-v1",
-  "parser_version": "computemcp-slurm-ops-parser-v3",
+  "parser_version": "computemcp-slurm-ops-parser-v4",
   "operations": [
     "INSPECT",
     "TEST_ONLY",
@@ -74,12 +74,12 @@
   "test_only_estimate": true,
   "build_manifest_v2": true,
   "parser_versions": {
-    "sinfo": "sinfo-delimited-v1",
-    "squeue": "squeue-delimited-v3",
-    "sacct": "sacct-delimited-v2",
+    "sinfo": "sinfo-delimited-v2",
+    "squeue": "squeue-delimited-v4",
+    "sacct": "sacct-delimited-v3",
     "sacctmgr": "sacctmgr-delimited-v1",
-    "squeue_binding": "squeue-binding-v2",
-    "sacct_binding": "sacct-binding-v2",
+    "squeue_binding": "squeue-binding-v3",
+    "sacct_binding": "sacct-binding-v3",
     "sbatch": "sbatch-delimited-v1"
   }
 }

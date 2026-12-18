@@ -1043,12 +1043,12 @@ class QETransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
-                "sinfo": "sinfo-delimited-v1",
-                "squeue": "squeue-delimited-v3",
-                "sacct": "sacct-delimited-v2",
+                "sinfo": "sinfo-delimited-v2",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v2",
-                "sacct_binding": "sacct-binding-v2",
+                "squeue_binding": "squeue-binding-v3",
+                "sacct_binding": "sacct-binding-v3",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -1075,13 +1075,13 @@ class QETransport:
         elif kind == "own_associations":
             records = list(self.association_rows)
         parser = {
-            "partitions": "sinfo-delimited-v1",
-            "discover_partitions": "sinfo-delimited-v1",
-            "jobs": "squeue-delimited-v3",
-            "diagnose": "squeue-delimited-v3",
-            "accounting": "sacct-delimited-v2",
+            "partitions": "sinfo-delimited-v2",
+            "discover_partitions": "sinfo-delimited-v2",
+            "jobs": "squeue-delimited-v4",
+            "diagnose": "squeue-delimited-v4",
+            "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v3")
+        }.get(kind, "computemcp-slurm-ops-parser-v4")
         return SimpleNamespace(
             status="ok",
             code="ok",
@@ -1191,7 +1191,7 @@ class QETransport:
         return SimpleNamespace(
             status="ok", code="ok", records=records,
             observed_at=OBSERVED_AT,
-            parser_version="squeue-binding-v2", remote_cost=1,
+            parser_version="squeue-binding-v3", remote_cost=1,
         )
 
     async def cancel_job(self, target, **kwargs):

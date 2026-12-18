@@ -2374,9 +2374,9 @@ async def test_r4d_inspection_requires_capability_and_parser_version(tmp_path):
             cursor_secret=b"r4d-secret",
         )
 
-    advertised = {"sinfo": "sinfo-delimited-v1"}
+    advertised = {"sinfo": "sinfo-delimited-v2"}
     good = ParserCapTransport(
-        parser="sinfo-delimited-v1", advertised=advertised
+        parser="sinfo-delimited-v2", advertised=advertised
     )
     page = await make_service(good).inspect(
         snap, "A", "rosi", "partitions", queue="short", now=EPOCH
@@ -2394,7 +2394,7 @@ async def test_r4d_inspection_requires_capability_and_parser_version(tmp_path):
     assert page.rows == ()
 
     missing_sep = ParserCapTransport(
-        parser="sinfo-delimited-v1",
+        parser="sinfo-delimited-v2",
         advertised=advertised,
         separator=False,
     )

@@ -499,7 +499,7 @@ async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
 
     squeue_records = fake_slurm.records("squeue")
     assert any(
-        "%i|%T|%P|%j|%u|%k" in " ".join(rec.argv)
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k" in " ".join(rec.argv)
         for rec in squeue_records
     ), [rec.argv for rec in squeue_records]
     if observation_path == "sacct":

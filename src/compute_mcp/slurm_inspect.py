@@ -147,6 +147,9 @@ _MAX_CURSOR_BYTES = 2048
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _QUEUE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+_FEATURE_RE = re.compile(r"^[A-Za-z0-9_.:@+(),-]{1,256}$")
+_MAX_PARTITION_LIST_ITEMS = 16
+_MAX_SKIPPED_RECORDS = 64
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 _SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _ELAPSED_RE = re.compile(r"^[0-9:-]{1,32}$")
@@ -411,6 +414,32 @@ def _clean_identifier(
     if len(value) > 128 or not _IDENT_RE.match(value):
         raise _ProjectionError(f"{field} is invalid")
     return value
+
+
+def _clean_partition_field(
+    value: object, *, field: str, required: bool = True
+) -> str | None:
+    """Validate a single partition or a bounded comma-separated list."""
+    if value is None:
+        if required:
+            raise _ProjectionError(f"{field} is required")
+        return None
+    if not isinstance(value, str):
+        raise _ProjectionError(f"{field} must be a string")
+    text = value.strip()
+    if not text:
+        if required:
+            raise _ProjectionError(f"{field} is empty")
+        return None
+    if len(text) > 256:
+        raise _ProjectionError(f"{field} is invalid")
+    parts = text.split(",")
+    if len(parts) > _MAX_PARTITION_LIST_ITEMS:
+        raise _ProjectionError(f"{field} is invalid")
+    for part in parts:
+        if not _IDENT_RE.match(part):
+            raise _ProjectionError(f"{field} is invalid")
+    return ",".join(parts)
 
 
 def _validate_filter_identifier(
@@ -1305,7 +1334,9 @@ def _validate_partition_records(
     seen: dict[tuple[str, str], _NodeRow] = {}
     for raw in records:
         _require_keys(raw, _PARTITION_KEYS, "partition")
-        partition = _clean_identifier(raw.get("partition"), field="partition")
+        partition = _clean_partition_field(
+            raw.get("partition"), field="partition"
+        )
         assert partition is not None
         node = _clean_str(raw.get("node"), field="node", max_len=256)
         assert node is not None
@@ -1372,7 +1403,7 @@ def _validate_partition_records(
         for entry in features_raw:
             text = _clean_str(entry, field="feature", max_len=256)
             assert text is not None
-            if not _SAFE_WORD_RE.match(text):
+            if not _FEATURE_RE.match(text):
                 raise _ProjectionError("invalid feature")
             features.append(text)
         partition_state = _clean_str(
@@ -1629,113 +1660,154 @@ def _aggregate_partitions(
     return tuple(partition_summaries), tuple(global_rows)
 
 
-def _validate_job_records(
-    records: Sequence[Mapping[str, object]],
-) -> tuple[dict[str, object], ...]:
-    normalized: list[dict[str, object]] = []
-    for raw in records:
-        _require_record_keys(raw, _JOB_KEYS, _JOB_OPTIONAL_KEYS, "jobs")
-        source = _clean_str(raw.get("source"), field="source", max_len=32)
-        if source != "squeue":
-            raise _ProjectionError("unexpected jobs source")
-        scheduler_id_raw = _clean_str(
-            raw.get("scheduler_id"), field="scheduler_id", max_len=128
-        )
-        assert scheduler_id_raw is not None
-        scheduler_id, _is_plain = _parse_slurm_job_id(scheduler_id_raw)
-        state, normalized_state, state_class = _normalize_row_state(
-            raw.get("state"), raw, field="state"
-        )
-        partition = _clean_identifier(raw.get("partition"), field="partition")
-        assert partition is not None
-        job_name = _clean_str(
-            raw.get("job_name"),
-            field="job_name",
-            max_len=256,
-            allow_empty=True,
-        )
-        assert job_name is not None
-        user = _clean_str(raw.get("user"), field="user", max_len=64)
-        assert user is not None
-        if not _USER_RE.match(user):
-            raise _ProjectionError("invalid user")
-        cpus = _clean_int(raw.get("cpus"), field="cpus", minimum=0)
-        assert cpus is not None
-        nodes = _clean_int(raw.get("nodes"), field="nodes", minimum=0)
-        assert nodes is not None
-        elapsed = _clean_str(raw.get("time"), field="time", max_len=32)
-        assert elapsed is not None
-        if not _ELAPSED_RE.match(elapsed):
-            raise _ProjectionError("invalid elapsed time")
-        nodelist = _validate_slurm_nodelist(raw.get("nodelist"))
-        reason = _clean_str(
-            raw.get("reason"),
-            field="reason",
-            max_len=128,
+def _raw_job_row_protected(
+    raw: object, expectations: Sequence[ManagedBindingExpectation]
+) -> bool:
+    if not isinstance(raw, Mapping):
+        return False
+    for expected in expectations:
+        sid = raw.get("scheduler_id")
+        if (
+            expected.scheduler_id is not None
+            and isinstance(sid, str)
+            and sid == expected.scheduler_id
+        ):
+            return True
+        if raw.get("job_name") == expected.job_name:
+            return True
+        if raw.get("comment") == expected.correlation_token:
+            return True
+        if raw.get("correlation_token") == expected.correlation_token:
+            return True
+        if raw.get("managed_job_id") == expected.managed_job_id:
+            return True
+    return False
+
+
+def _validate_job_record(raw: Mapping[str, object]) -> dict[str, object]:
+    _require_record_keys(raw, _JOB_KEYS, _JOB_OPTIONAL_KEYS, "jobs")
+    source = _clean_str(raw.get("source"), field="source", max_len=32)
+    if source != "squeue":
+        raise _ProjectionError("unexpected jobs source")
+    scheduler_id_raw = _clean_str(
+        raw.get("scheduler_id"), field="scheduler_id", max_len=128
+    )
+    assert scheduler_id_raw is not None
+    scheduler_id, _is_plain = _parse_slurm_job_id(scheduler_id_raw)
+    state, normalized_state, state_class = _normalize_row_state(
+        raw.get("state"), raw, field="state"
+    )
+    partition = _clean_partition_field(raw.get("partition"), field="partition")
+    assert partition is not None
+    job_name = _clean_str(
+        raw.get("job_name"),
+        field="job_name",
+        max_len=256,
+        allow_empty=True,
+    )
+    assert job_name is not None
+    user = _clean_str(raw.get("user"), field="user", max_len=64)
+    assert user is not None
+    if not _USER_RE.match(user):
+        raise _ProjectionError("invalid user")
+    cpus = _clean_int(raw.get("cpus"), field="cpus", minimum=0)
+    assert cpus is not None
+    nodes = _clean_int(raw.get("nodes"), field="nodes", minimum=0)
+    assert nodes is not None
+    elapsed = _clean_str(raw.get("time"), field="time", max_len=32)
+    assert elapsed is not None
+    if not _ELAPSED_RE.match(elapsed):
+        raise _ProjectionError("invalid elapsed time")
+    nodelist = _validate_slurm_nodelist(raw.get("nodelist"))
+    reason = _clean_str(
+        raw.get("reason"),
+        field="reason",
+        max_len=128,
+        allow_none=True,
+        allow_empty=True,
+    )
+    if reason:
+        if not _REASON_RE.match(reason):
+            raise _ProjectionError("invalid job reason")
+    else:
+        reason = None
+    estimated = raw.get("estimated_start")
+    if estimated is not None:
+        estimated = _clean_str(
+            estimated,
+            field="estimated_start",
+            max_len=64,
             allow_none=True,
             allow_empty=True,
         )
-        if reason:
-            if not _REASON_RE.match(reason):
-                raise _ProjectionError("invalid job reason")
+        if estimated is None or not estimated.strip():
+            estimated = None
+        elif estimated.strip().lower() in {
+            "n/a",
+            "unknown",
+            "none",
+            "(null)",
+        }:
+            estimated = None
+        elif parse_scheduler_timestamp(estimated) is None:
+            estimated = None
         else:
-            reason = None
-        estimated = raw.get("estimated_start")
-        if estimated is not None:
-            estimated = _clean_str(
-                estimated,
-                field="estimated_start",
-                max_len=64,
+            estimated = estimated.strip()
+    row: dict[str, object] = {
+        "source": source,
+        "scheduler_id": scheduler_id,
+        "state": state,
+        "normalized_state": normalized_state,
+        "state_class": state_class,
+        "partition": partition,
+        "job_name": job_name,
+        "user": user,
+        "cpus": cpus,
+        "nodes": nodes,
+        "time": elapsed,
+        "nodelist": nodelist,
+        "reason": reason,
+        "estimated_start": estimated,
+    }
+    for key in ("comment", "correlation_token", "managed_job_id"):
+        if key in raw:
+            row[key] = _clean_str(
+                raw.get(key),
+                field=key,
+                max_len=256,
                 allow_none=True,
                 allow_empty=True,
             )
-            if estimated is None or not estimated.strip():
-                estimated = None
-            elif estimated.strip().lower() in {
-                "n/a",
-                "unknown",
-                "none",
-                "(null)",
-            }:
-                estimated = None
-            elif parse_scheduler_timestamp(estimated) is None:
-                estimated = None
-            else:
-                estimated = estimated.strip()
-        row: dict[str, object] = {
-            "source": source,
-            "scheduler_id": scheduler_id,
-            "state": state,
-            "normalized_state": normalized_state,
-            "state_class": state_class,
-            "partition": partition,
-            "job_name": job_name,
-            "user": user,
-            "cpus": cpus,
-            "nodes": nodes,
-            "time": elapsed,
-            "nodelist": nodelist,
-            "reason": reason,
-            "estimated_start": estimated,
-        }
-        for key in ("comment", "correlation_token", "managed_job_id"):
-            if key in raw:
-                row[key] = _clean_str(
-                    raw.get(key),
-                    field=key,
-                    max_len=256,
-                    allow_none=True,
-                    allow_empty=True,
-                )
-        if "cluster" in raw:
-            cluster_raw = raw.get("cluster")
-            if cluster_raw is None or cluster_raw == "":
-                row["cluster"] = None
-            else:
-                row["cluster"] = _clean_identifier(
-                    cluster_raw, field="cluster", required=False
-                )
-        normalized.append(row)
+    if "cluster" in raw:
+        cluster_raw = raw.get("cluster")
+        if cluster_raw is None or cluster_raw == "":
+            row["cluster"] = None
+        else:
+            row["cluster"] = _clean_identifier(
+                cluster_raw, field="cluster", required=False
+            )
+    return row
+
+
+def _validate_job_records(
+    records: Sequence[Mapping[str, object]],
+    *,
+    protected_expectations: Sequence[ManagedBindingExpectation] = (),
+) -> tuple[dict[str, object], ...]:
+    normalized: list[dict[str, object]] = []
+    skipped = 0
+    for raw in records:
+        try:
+            normalized.append(_validate_job_record(raw))
+        except _ProjectionError:
+            if _raw_job_row_protected(raw, protected_expectations):
+                raise
+            skipped += 1
+            if skipped > _MAX_SKIPPED_RECORDS:
+                raise _ProjectionError("too many invalid job records")
+            continue
+    if skipped and not normalized:
+        raise _ProjectionError("no valid job records")
     return tuple(normalized)
 
 
@@ -1758,7 +1830,7 @@ def _validate_accounting_records(
         state, normalized_state, state_class = _normalize_row_state(
             raw.get("state"), raw, field="state"
         )
-        partition = _clean_identifier(
+        partition = _clean_partition_field(
             raw.get("partition"), field="partition", required=False
         )
         account = _clean_identifier(
@@ -3421,7 +3493,12 @@ class SlurmInspectionService:
             remote_records: tuple[Mapping[str, object], ...],
             observed_at: str,
         ) -> _ProjectionResult:
-            parsed = _validate_job_records(remote_records)
+            parsed = _validate_job_records(
+                remote_records,
+                protected_expectations=tuple(
+                    expected for _record, expected in candidate_bindings
+                ),
+            )
             output: list[Mapping[str, object]] = []
             for record, expected in candidate_bindings:
                 relevant = [
@@ -3846,7 +3923,9 @@ class SlurmInspectionService:
         def project(
             records: tuple[Mapping[str, object], ...], observed_at: str
         ) -> _ProjectionResult:
-            parsed = _validate_job_records(records)
+            parsed = _validate_job_records(
+                records, protected_expectations=(expected,)
+            )
             relevant = [
                 row
                 for row in parsed

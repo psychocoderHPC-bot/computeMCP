@@ -66,7 +66,7 @@ import time
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v3"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v4"
 RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 
 OPERATIONS = (
@@ -113,10 +113,14 @@ READ_CHUNK = 4096
 TOOLS_DIR_ENV = "COMPUTEMCP_SLURM_TOOLS_DIR"
 SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
-# Fixed projections.  Delimiters are ASCII '|'; parsers are versioned through
-# parser_version and every malformed row fails closed.
+# Fixed projections.  SINFO/sacct projections use printable delimiters; squeue
+# projections use ASCII unit separator so free-text job names/comments cannot
+# inject fields.  Parsers are versioned through parser_version.
+SQUEUE_DELIMITER = "\x1f"
 UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
-SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S|%k"
+SQUEUE_FORMAT = SQUEUE_DELIMITER.join(
+    ("%i", "%T", "%P", "%j", "%u", "%C", "%D", "%M", "%r", "%N", "%S", "%k")
+)
 SACCT_FORMAT = (
     "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End,"
     "Submit,JobName,Comment"
@@ -125,19 +129,21 @@ SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
 # Fixed binding-recovery projections: own user only, no caller-supplied job
 # id or filter. The managed binding is verified through the canonical job
 # name and correlation-token comment produced by SUBMIT.
-SQUEUE_BINDING_FORMAT = "%i|%T|%P|%j|%u|%k"
+SQUEUE_BINDING_FORMAT = SQUEUE_DELIMITER.join(
+    ("%i", "%T", "%P", "%j", "%u", "%k")
+)
 SACCT_BINDING_FORMAT = (
     "JobID,State,Partition,Account,User,JobName,Comment,Cluster,Submit,Start,End"
 )
 SACCT_BINDING_STARTTIME = "now-1days"
 BINDING_JOB_NAME_PREFIX = "computemcp-"
 
-SINFO_PARSER = "sinfo-delimited-v1"
-SQUEUE_PARSER = "squeue-delimited-v3"
-SACCT_PARSER = "sacct-delimited-v2"
+SINFO_PARSER = "sinfo-delimited-v2"
+SQUEUE_PARSER = "squeue-delimited-v4"
+SACCT_PARSER = "sacct-delimited-v3"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
-SQUEUE_BINDING_PARSER = "squeue-binding-v2"
-SACCT_BINDING_PARSER = "sacct-binding-v2"
+SQUEUE_BINDING_PARSER = "squeue-binding-v3"
+SACCT_BINDING_PARSER = "sacct-binding-v3"
 SBATCH_PARSER = "sbatch-delimited-v1"
 PROVISION_ATTACH_PARSER = "computemcp-provision-attach-v1"
 PROVISION_DETACH_PARSER = "computemcp-provision-detach-v1"
@@ -299,6 +305,10 @@ _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
 _SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+_FEATURE_RE = re.compile(r"^[A-Za-z0-9_.:@+(),-]{1,256}$")
+MAX_PARTITION_LIST_ITEMS = 16
+MAX_ROW_SKIPS = 64
+MAX_ROW_WARNINGS = 10
 _COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
@@ -874,8 +884,9 @@ def make_result(
     observed_at=None,
     parser_version=PARSER_VERSION,
     remote_cost=0,
+    warnings=None,
 ):
-    return {
+    result = {
         "status": status,
         "code": code,
         "records": list(records),
@@ -883,6 +894,9 @@ def make_result(
         "parser_version": parser_version,
         "remote_cost": int(remote_cost),
     }
+    if warnings:
+        result["warnings"] = list(warnings)[:MAX_ROW_WARNINGS]
+    return result
 
 
 def emit_result(result):
@@ -987,9 +1001,18 @@ def _split_records(text):
     return lines
 
 
-def _has_control_characters(text):
+def _split_records_isolated(text):
+    """Split records for per-row parsers (blank lines become skipped rows)."""
+    if text == "":
+        return []
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text.split("\n")
+
+
+def _has_control_characters(text, allowed=""):
     for ch in text:
-        if ord(ch) < 0x20 and ch != "\n":
+        if ord(ch) < 0x20 and ch != "\n" and ch not in allowed:
             return True
         if ord(ch) == 0x7F:
             return True
@@ -1124,6 +1147,41 @@ _NODE_STATE_ALIASES = {
 }
 
 
+#: Documented Slurm sinfo/squeue node-state suffixes mapped to bounded,
+#: projection-safe flag words (the wire schema allows no '*', '~', etc.).
+_NODE_STATE_SUFFIX_FLAGS = {
+    "*": "not_responding",
+    "~": "power_save",
+    "#": "powering_up",
+    "!": "powering_down",
+    "$": "maintenance",
+    "@": "pending_power_down",
+    "^": "pending_reboot",
+    "-": "planned",
+    "%": "stale",
+}
+_NODE_STATE_MARKER_CHARS = "".join(_NODE_STATE_SUFFIX_FLAGS)
+_NODE_STATE_UNAVAILABLE_FLAGS = frozenset(_NODE_STATE_SUFFIX_FLAGS.values())
+
+
+def _strip_node_state_segment(segment, *, is_base):
+    """Return (segment_without_suffix, [safe marker flags])."""
+    if not segment:
+        raise ParserError(
+            "invalid node state" if is_base else "invalid node state flag"
+        )
+    markers = []
+    text = segment
+    while text and text[-1] in _NODE_STATE_MARKER_CHARS:
+        markers.append(_NODE_STATE_SUFFIX_FLAGS[text[-1]])
+        text = text[:-1]
+    if not text or not re.match(r"^[a-z0-9_]+$", text):
+        raise ParserError(
+            "invalid node state" if is_base else "invalid node state flag"
+        )
+    return text, markers
+
+
 def normalize_node_state(raw):
     """Return (state, flags, unavailable) for a Slurm node state token."""
     if not isinstance(raw, str):
@@ -1131,32 +1189,30 @@ def normalize_node_state(raw):
     text = raw.strip()
     if not text:
         raise ParserError("empty node state")
-    flags = []
-    base_text = text.lower()
-    if "+" in base_text:
-        base_text, rest = base_text.split("+", 1)
-        flags.extend(part for part in re.split(r"[+,]", rest) if part)
-    marker_flags = []
-    while base_text and base_text[-1] in "*~#!$^":
-        marker_flags.append("marker_" + base_text[-1])
-        base_text = base_text[:-1]
-    flags.extend(marker_flags)
-    if not base_text or not re.match(r"^[a-z0-9_]+$", base_text):
+    if len(text) > 64:
+        raise ParserError("node state too long")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         raise ParserError("invalid node state")
+    base_text = text.lower()
+    segments = base_text.split("+")
+    base_text, marker_flags = _strip_node_state_segment(
+        segments[0], is_base=True
+    )
+    flags = list(marker_flags)
+    for segment in segments[1:]:
+        flag, markers = _strip_node_state_segment(segment, is_base=False)
+        flags.append(flag)
+        flags.extend(markers)
+    if len(flags) > 16:
+        raise ParserError("too many node state flags")
     state = _NODE_STATE_ALIASES.get(base_text, base_text)
-    for flag in flags:
-        if not (
-            re.match(r"^[a-z0-9_]+$", flag)
-            or re.match(r"^marker_[*~#!$^]$", flag)
-        ):
-            raise ParserError("invalid node state flag")
     unavailable = (
         state in _NODE_UNAVAILABLE_STATES
         or state not in _NODE_AVAILABLE_STATES
         or any(
             flag in _NODE_UNAVAILABLE_STATES
             or flag in ("drain", "draining", "drained", "down", "fail")
-            or flag == "marker_*"
+            or flag in _NODE_STATE_UNAVAILABLE_FLAGS
             for flag in flags
         )
     )
@@ -1169,7 +1225,7 @@ def normalize_partition_state(raw):
     text = raw.strip().lower()
     if not text:
         raise ParserError("empty partition state")
-    while text and text[-1] in "*~#!$^":
+    while text and text[-1] in _NODE_STATE_MARKER_CHARS:
         text = text[:-1]
     aliases = {
         "up": "up",
@@ -1191,11 +1247,58 @@ def normalize_partition_state(raw):
     return state, state != "up"
 
 
+def _split_top_level_commas(text, *, field, max_items=64, max_len=256):
+    """Split comma-separated entries outside parentheses, bounded."""
+    if len(text) > max_len:
+        raise ParserError("%s too long" % field)
+    entries = []
+    start = 0
+    depth = 0
+    for index, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+            if depth > 2:
+                raise ParserError("invalid %s parentheses" % field)
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ParserError("unmatched %s parenthesis" % field)
+        elif ch == "," and depth == 0:
+            entry = text[start:index].strip()
+            if not entry:
+                raise ParserError("empty %s entry" % field)
+            entries.append(entry)
+            if len(entries) > max_items:
+                raise ParserError("too many %s entries" % field)
+            start = index + 1
+    if depth:
+        raise ParserError("unterminated %s parenthesis" % field)
+    last = text[start:].strip()
+    if not last:
+        raise ParserError("empty %s entry" % field)
+    entries.append(last)
+    if len(entries) > max_items:
+        raise ParserError("too many %s entries" % field)
+    return entries
+
+
 def _parse_gres_token(entry):
     """Return (kind, type_or_None, count) for one GRES entry."""
     token = entry.strip()
-    if token.endswith(")") and "(" in token:
-        token = token[: token.rfind("(")].strip()
+    if not token:
+        raise ParserError("empty gres entry")
+    if "(" in token or ")" in token:
+        if (
+            not token.endswith(")")
+            or token.count("(") != 1
+            or token.count(")") != 1
+        ):
+            raise ParserError("malformed gres entry")
+        prefix, _, suffix = token.partition("(")
+        suffix = suffix[:-1].strip()
+        if not re.match(r"^[A-Za-z0-9_.:;=,+-]{0,64}$", suffix):
+            raise ParserError("malformed gres entry")
+        token = prefix.strip()
     if not token:
         raise ParserError("empty gres entry")
     parts = token.split(":")
@@ -1234,7 +1337,7 @@ def parse_gres(raw):
         return "", [], 0
     gpus = []
     total = 0
-    for entry in text.split(","):
+    for entry in _split_top_level_commas(text, field="gres"):
         kind, gpu_type, count = _parse_gres_token(entry)
         if kind.lower() != "gpu":
             continue
@@ -1250,9 +1353,11 @@ def parse_features(raw):
     if text in ("", "(null)"):
         return []
     features = []
-    for item in text.split(","):
+    for item in _split_top_level_commas(
+        text, field="features", max_items=128
+    ):
         feature = item.strip()
-        if not feature or not _SAFE_WORD_RE.match(feature):
+        if not feature or not _FEATURE_RE.match(feature):
             raise ParserError("malformed feature")
         features.append(feature)
     return features
@@ -1267,6 +1372,40 @@ def parse_partition_time_limit(raw):
     if text.lower() in ("infinite", "unlimited", "none"):
         return None, True
     return parse_time_minutes(text), False
+
+
+def _validate_partition_field(
+    raw, field, *, allow_empty=False, strip_star=False
+):
+    """Validate a bounded single partition or comma-separated partition list."""
+    if not isinstance(raw, str):
+        raise ParserError("%s must be string" % field)
+    text = raw.strip()
+    if strip_star:
+        text = text.rstrip("*")
+    if not text:
+        if allow_empty:
+            return ""
+        raise ParserError("invalid %s" % field)
+    if len(text) > 256:
+        raise ParserError("%s too long" % field)
+    parts = text.split(",")
+    if len(parts) > MAX_PARTITION_LIST_ITEMS:
+        raise ParserError("too many %s entries" % field)
+    for part in parts:
+        if not part or not _IDENT_RE.match(part):
+            raise ParserError("invalid %s" % field)
+    return ",".join(parts)
+
+
+def _split_delimited_fields(line, delimiter, expected, label):
+    fields = line.split(delimiter)
+    if len(fields) != expected:
+        raise ParserError("%s row has %d fields" % (label, len(fields)))
+    for field in fields:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in field):
+            raise ParserError("control character in %s row" % label)
+    return fields
 
 
 def parse_sinfo_rows(text):
@@ -1290,9 +1429,9 @@ def parse_sinfo_rows(text):
         ) = fields
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
             raise ParserError("control character in sinfo row")
-        partition = partition_raw.strip().rstrip("*")
-        if not partition or not _IDENT_RE.match(partition):
-            raise ParserError("invalid partition name")
+        partition = _validate_partition_field(
+            partition_raw, "partition name", strip_star=True
+        )
         node = node_raw.strip()
         if not node or not _SAFE_WORD_RE.match(node):
             raise ParserError("invalid node name")
@@ -1379,71 +1518,94 @@ def _require_plain_job_id(raw, field):
     return jobid, is_plain
 
 
-def parse_squeue_rows(text):
+def _parse_squeue_row(line, *, protected_scheduler_id=None):
+    fields = _split_delimited_fields(
+        line, SQUEUE_DELIMITER, 12, "squeue"
+    )
+    (
+        jobid_raw,
+        state_raw,
+        partition_raw,
+        name,
+        user,
+        cpus,
+        nodes,
+        elapsed,
+        reason_raw,
+        nodelist_raw,
+        start_raw,
+        comment_raw,
+    ) = fields
+    jobid, is_plain = parse_scheduler_job_id(jobid_raw, field="job id")
+    if not is_plain:
+        # Unrelated valid array/step rows are not managed numeric ids.  Keep
+        # rows that carry managed identity so verification still fails closed.
+        if BINDING_JOB_NAME_PREFIX not in line and not (
+            protected_scheduler_id and protected_scheduler_id in line
+        ):
+            return None
+    state, normalized_state, state_class = _parse_state_token(
+        state_raw.strip(), "state"
+    )
+    partition = _validate_partition_field(
+        partition_raw, "job partition", strip_star=True
+    )
+    name = _sanitize_text_field(name.strip(), "job name")
+    user = user.strip()
+    if not user or not _USER_RE.match(user):
+        raise ParserError("invalid job user")
+    cpus_value = _parse_nonnegative_int(cpus.strip(), "cpus")
+    nodes_value = _parse_nonnegative_int(nodes.strip(), "nodes")
+    elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
+    if not re.match(r"^[0-9:-]+$", elapsed):
+        raise ParserError("invalid elapsed time")
+    reason = _parse_reason_field(reason_raw)
+    nodelist = validate_slurm_nodelist(nodelist_raw)
+    start_text = _sanitize_text_field(start_raw.strip(), "start time")
+    estimated_start = normalize_scheduler_timestamp(start_text)
+    comment = _sanitize_text_field(comment_raw.strip(), "comment")
+    return {
+        "source": "squeue",
+        "scheduler_id": jobid,
+        "state": state,
+        "normalized_state": normalized_state,
+        "state_class": state_class,
+        "partition": partition,
+        "job_name": name,
+        "user": user,
+        "cpus": cpus_value,
+        "nodes": nodes_value,
+        "time": elapsed,
+        "nodelist": nodelist,
+        "reason": reason,
+        "estimated_start": estimated_start,
+        "comment": comment,
+    }
+
+
+def parse_squeue_rows(text, *, warnings=None, protected_scheduler_id=None):
     rows = []
-    for line in _split_records(text):
-        fields = line.split("|")
-        if len(fields) != 12:
-            raise ParserError("squeue row has %d fields" % len(fields))
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-            raise ParserError("control character in squeue row")
-        (
-            jobid_raw,
-            state_raw,
-            partition,
-            name,
-            user,
-            cpus,
-            nodes,
-            elapsed,
-            reason_raw,
-            nodelist_raw,
-            start_raw,
-            comment_raw,
-        ) = fields
-        jobid, is_plain = parse_scheduler_job_id(jobid_raw, field="job id")
-        if not is_plain:
-            # Unrelated valid array/step rows are not managed numeric ids.
+    skipped = 0
+    for index, line in enumerate(_split_records_isolated(text), 1):
+        try:
+            row = _parse_squeue_row(
+                line, protected_scheduler_id=protected_scheduler_id
+            )
+        except ParserError:
+            if BINDING_JOB_NAME_PREFIX in line or (
+                protected_scheduler_id and protected_scheduler_id in line
+            ):
+                raise ParserError("managed squeue row malformed")
+            skipped += 1
+            if skipped > MAX_ROW_SKIPS:
+                raise ParserError("too many malformed squeue rows")
+            if warnings is not None and len(warnings) < MAX_ROW_WARNINGS:
+                warnings.append("skipped_malformed_squeue_row_%d" % index)
             continue
-        state, normalized_state, state_class = _parse_state_token(
-            state_raw.strip(), "state"
-        )
-        partition = partition.strip().rstrip("*")
-        if not partition or not _IDENT_RE.match(partition):
-            raise ParserError("invalid job partition")
-        name = _sanitize_text_field(name.strip(), "job name")
-        user = user.strip()
-        if not user or not _USER_RE.match(user):
-            raise ParserError("invalid job user")
-        cpus_value = _parse_nonnegative_int(cpus.strip(), "cpus")
-        nodes_value = _parse_nonnegative_int(nodes.strip(), "nodes")
-        elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
-        if not re.match(r"^[0-9:-]+$", elapsed):
-            raise ParserError("invalid elapsed time")
-        reason = _parse_reason_field(reason_raw)
-        nodelist = validate_slurm_nodelist(nodelist_raw)
-        start_text = _sanitize_text_field(start_raw.strip(), "start time")
-        estimated_start = normalize_scheduler_timestamp(start_text)
-        comment = _sanitize_text_field(comment_raw.strip(), "comment")
-        rows.append(
-            {
-                "source": "squeue",
-                "scheduler_id": jobid,
-                "state": state,
-                "normalized_state": normalized_state,
-                "state_class": state_class,
-                "partition": partition,
-                "job_name": name,
-                "user": user,
-                "cpus": cpus_value,
-                "nodes": nodes_value,
-                "time": elapsed,
-                "nodelist": nodelist,
-                "reason": reason,
-                "estimated_start": estimated_start,
-                "comment": comment,
-            }
-        )
+        if row is not None:
+            rows.append(row)
+    if skipped and not rows:
+        raise ParserError("no valid squeue rows")
     return rows
 
 
@@ -1477,9 +1639,9 @@ def parse_sacct_rows(text):
         state, normalized_state, state_class = _parse_state_token(
             state_raw.strip(), "sacct state"
         )
-        partition = partition.strip().rstrip("*")
-        if partition and not _IDENT_RE.match(partition):
-            raise ParserError("invalid sacct partition")
+        partition = _validate_partition_field(
+            partition, "sacct partition", allow_empty=True, strip_star=True
+        )
         account = _sanitize_text_field(account.strip(), "account")
         if account and not _IDENT_RE.match(account):
             raise ParserError("invalid sacct account")
@@ -1526,48 +1688,89 @@ def parse_sacct_rows(text):
     return rows
 
 
-def parse_squeue_binding_rows(text, *, cluster=None):
-    """Parse the fixed binding-recovery squeue projection (own user only)."""
+def _parse_squeue_binding_row(line, cluster):
+    fields = _split_delimited_fields(
+        line, SQUEUE_DELIMITER, 6, "squeue binding"
+    )
+    jobid, state_raw, partition_raw, job_name, user, comment = fields
+    jobid, _is_plain = parse_scheduler_job_id(jobid, field="job id")
+    state, normalized_state, state_class = _parse_state_token(
+        state_raw.strip(), "state"
+    )
+    partition = _validate_partition_field(
+        partition_raw, "job partition", strip_star=True
+    )
+    job_name = _sanitize_text_field(job_name.strip(), "job name")
+    user = user.strip()
+    if not user or not _USER_RE.match(user):
+        raise ParserError("invalid job user")
+    comment = _sanitize_text_field(comment.strip(), "comment")
+    return {
+        "source": "squeue",
+        "scheduler_id": jobid,
+        "state": state,
+        "normalized_state": normalized_state,
+        "state_class": state_class,
+        "partition": partition,
+        "job_name": job_name,
+        "user": user,
+        "comment": comment,
+        "cluster": cluster,
+    }
+
+
+def _parse_squeue_binding_rows_report(text, *, cluster=None):
     if cluster is not None:
         if not isinstance(cluster, str) or not _IDENT_RE.match(cluster):
             raise ParserError("invalid cluster")
     rows = []
-    for line in _split_records(text):
-        fields = line.split("|")
-        if len(fields) != 6:
-            raise ParserError(
-                "squeue binding row has %d fields" % len(fields)
-            )
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-            raise ParserError("control character in squeue binding row")
-        jobid, state_raw, partition, job_name, user, comment = fields
-        jobid, _is_plain = parse_scheduler_job_id(jobid, field="job id")
-        state, normalized_state, state_class = _parse_state_token(
-            state_raw.strip(), "state"
-        )
-        partition = partition.strip().rstrip("*")
-        if not partition or not _IDENT_RE.match(partition):
-            raise ParserError("invalid job partition")
-        job_name = _sanitize_text_field(job_name.strip(), "job name")
-        user = user.strip()
-        if not user or not _USER_RE.match(user):
-            raise ParserError("invalid job user")
-        comment = _sanitize_text_field(comment.strip(), "comment")
-        rows.append(
-            {
-                "source": "squeue",
-                "scheduler_id": jobid,
-                "state": state,
-                "normalized_state": normalized_state,
-                "state_class": state_class,
-                "partition": partition,
-                "job_name": job_name,
-                "user": user,
-                "comment": comment,
-                "cluster": cluster,
-            }
-        )
+    skipped_lines = []
+    skipped = 0
+    for line in _split_records_isolated(text):
+        try:
+            row = _parse_squeue_binding_row(line, cluster)
+        except ParserError:
+            skipped += 1
+            if skipped > MAX_ROW_SKIPS:
+                raise ParserError("too many malformed squeue binding rows")
+            skipped_lines.append(line)
+            continue
+        rows.append(row)
+    if skipped and not rows:
+        raise ParserError("no valid squeue binding rows")
+    return rows, skipped_lines, skipped
+
+
+def parse_squeue_binding_rows(text, *, cluster=None, warnings=None):
+    """Parse the fixed binding-recovery squeue projection (own user only)."""
+    rows, _skipped_lines, skipped = _parse_squeue_binding_rows_report(
+        text, cluster=cluster
+    )
+    if warnings is not None and skipped:
+        warnings.append("skipped_malformed_squeue_binding_rows_%d" % skipped)
     return rows
+
+
+def _binding_skipped_row_mentions(
+    line, *, scheduler_id=None, job_name=None, correlation_token=None
+):
+    stripped = line.strip()
+    if not stripped:
+        return False
+    fields = [part.strip() for part in stripped.split(SQUEUE_DELIMITER)]
+    for field in fields:
+        if job_name and field == job_name:
+            return True
+        if correlation_token and field == correlation_token:
+            return True
+        if scheduler_id and (
+            field == scheduler_id
+            or field.startswith(scheduler_id + "_")
+            or field.startswith(scheduler_id + ".")
+            or field.startswith(scheduler_id + "[")
+        ):
+            return True
+    return False
 
 
 def parse_sacct_binding_rows(text):
@@ -1600,9 +1803,9 @@ def parse_sacct_binding_rows(text):
         state, normalized_state, state_class = _parse_state_token(
             state_raw.strip(), "sacct state"
         )
-        partition = partition.strip().rstrip("*")
-        if partition and not _IDENT_RE.match(partition):
-            raise ParserError("invalid sacct partition")
+        partition = _validate_partition_field(
+            partition, "sacct partition", allow_empty=True, strip_star=True
+        )
         account = _sanitize_text_field(account.strip(), "account")
         if account and not _IDENT_RE.match(account):
             raise ParserError("invalid sacct account")
@@ -2009,7 +2212,12 @@ def _decode_bounded_output(outcome, parser_version):
         return None, make_result(
             "inconclusive", "parser_error", parser_version=parser_version
         )
-    if _has_control_characters(text):
+    allowed = (
+        SQUEUE_DELIMITER
+        if parser_version in (SQUEUE_PARSER, SQUEUE_BINDING_PARSER)
+        else ""
+    )
+    if _has_control_characters(text, allowed):
         return None, make_result(
             "inconclusive", "parser_error", parser_version=parser_version
         )
@@ -2226,7 +2434,18 @@ def _inspect_sacctmgr(filters, timeout_s, max_output_bytes, user):
 def _filter_squeue_rows(rows, filters, user):
     kept = []
     for row in rows:
-        if not re.match(r"^[0-9]{1,20}$", row.get("scheduler_id", "")):
+        sid = row.get("scheduler_id", "")
+        if not re.match(r"^[0-9]{1,20}$", sid):
+            target_id = filters["scheduler_id"]
+            if BINDING_JOB_NAME_PREFIX in str(row.get("job_name", "")):
+                raise ParserError("managed row has non-numeric scheduler id")
+            if target_id is not None and (
+                sid == target_id
+                or sid.startswith(target_id + "_")
+                or sid.startswith(target_id + ".")
+                or sid.startswith(target_id + "[")
+            ):
+                raise ParserError("target row has non-numeric scheduler id")
             continue
         if row["user"] != user:
             continue
@@ -2235,11 +2454,10 @@ def _filter_squeue_rows(rows, filters, user):
             and row["scheduler_id"] != filters["scheduler_id"]
         ):
             continue
-        if (
-            filters["partition"] is not None
-            and row["partition"] != filters["partition"]
-        ):
-            continue
+        if filters["partition"] is not None:
+            row_partitions = str(row["partition"]).split(",")
+            if filters["partition"] not in row_partitions:
+                continue
         kept.append(row)
     return kept
 
@@ -2253,11 +2471,14 @@ def _filter_sacct_rows(rows, filters, user):
             continue
         if row["scheduler_id"] != filters["scheduler_id"]:
             continue
-        if (
-            filters["partition"] is not None
-            and row["partition"] != filters["partition"]
-        ):
-            continue
+        if filters["partition"] is not None:
+            row_partitions = (
+                str(row["partition"]).split(",")
+                if row.get("partition") is not None
+                else []
+            )
+            if filters["partition"] not in row_partitions:
+                continue
         kept.append(row)
     return kept
 
@@ -2345,6 +2566,7 @@ def handle_inspect(obj):
             parser_version=parser,
             remote_cost=cost,
         )
+    warnings = []
     try:
         if kind in ("partitions", "discover_partitions"):
             rows = parse_sinfo_rows(text)
@@ -2355,7 +2577,15 @@ def handle_inspect(obj):
                     if row["partition"] == filters["partition"]
                 ]
         elif kind in ("jobs", "diagnose"):
-            rows = _filter_squeue_rows(parse_squeue_rows(text), filters, user)
+            rows = _filter_squeue_rows(
+                parse_squeue_rows(
+                    text,
+                    warnings=warnings,
+                    protected_scheduler_id=filters["scheduler_id"],
+                ),
+                filters,
+                user,
+            )
         elif kind == "accounting":
             rows = _filter_sacct_rows(parse_sacct_rows(text), filters, user)
         else:
@@ -2376,6 +2606,7 @@ def handle_inspect(obj):
         observed_at=utc_now(),
         parser_version=parser,
         remote_cost=cost,
+        warnings=warnings,
     )
 
 
@@ -2470,7 +2701,7 @@ def _gpu_option_count(name, value):
     total = 0
     found = False
     try:
-        entries = value.split(",")
+        entries = _split_top_level_commas(value, field="gres")
         for entry in entries:
             kind, _gpu_type, count = _parse_gres_token(entry)
             if kind.lower() == "gpu":
@@ -4309,8 +4540,23 @@ def _resolve_known_id_binding(fields, *, user, scheduler_id):
         if failure is not None:
             return failure, None
         try:
-            rows = parse_squeue_binding_rows(text, cluster=cluster)
+            rows, skipped_lines, _skipped = _parse_squeue_binding_rows_report(
+                text, cluster=cluster
+            )
         except ParserError:
+            return (
+                _binding_failure("parser_error", SQUEUE_BINDING_PARSER),
+                None,
+            )
+        if any(
+            _binding_skipped_row_mentions(
+                line,
+                scheduler_id=scheduler_id,
+                job_name=job_name,
+                correlation_token=correlation_token,
+            )
+            for line in skipped_lines
+        ):
             return (
                 _binding_failure("parser_error", SQUEUE_BINDING_PARSER),
                 None,
@@ -4422,10 +4668,19 @@ def _observe_by_binding(
     if failure is not None:
         return failure
     try:
-        rows = parse_squeue_binding_rows(
+        rows, skipped_lines, _skipped = _parse_squeue_binding_rows_report(
             text, cluster=expected_cluster
         )
     except ParserError:
+        return _binding_failure("parser_error", SQUEUE_BINDING_PARSER)
+    if any(
+        _binding_skipped_row_mentions(
+            line,
+            job_name=job_name,
+            correlation_token=correlation_token,
+        )
+        for line in skipped_lines
+    ):
         return _binding_failure("parser_error", SQUEUE_BINDING_PARSER)
     status, payload = _verify_binding_rows(
         rows,

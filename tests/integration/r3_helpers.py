@@ -27,7 +27,7 @@ def result(
     code: str = "ok",
     records=(),
     *,
-    parser_version: str = "squeue-binding-v2",
+    parser_version: str = "squeue-binding-v3",
 ):
     return SimpleNamespace(
         status=status,
@@ -136,12 +136,12 @@ class ScriptedManagedTransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
-                "sinfo": "sinfo-delimited-v1",
-                "squeue": "squeue-delimited-v3",
-                "sacct": "sacct-delimited-v2",
+                "sinfo": "sinfo-delimited-v2",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
-                "squeue_binding": "squeue-binding-v2",
-                "sacct_binding": "sacct-binding-v2",
+                "squeue_binding": "squeue-binding-v3",
+                "sacct_binding": "sacct-binding-v3",
                 "sbatch": "sbatch-delimited-v1",
             },
         }
@@ -156,13 +156,13 @@ class ScriptedManagedTransport:
         kind = getattr(request, "kind", None) or getattr(request, "op", None)
         records = list(self.inspect_records.get(kind, ()))
         parser = {
-            "partitions": "sinfo-delimited-v1",
-            "discover_partitions": "sinfo-delimited-v1",
-            "jobs": "squeue-delimited-v3",
-            "diagnose": "squeue-delimited-v3",
-            "accounting": "sacct-delimited-v2",
+            "partitions": "sinfo-delimited-v2",
+            "discover_partitions": "sinfo-delimited-v2",
+            "jobs": "squeue-delimited-v4",
+            "diagnose": "squeue-delimited-v4",
+            "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v3")
+        }.get(kind, "computemcp-slurm-ops-parser-v4")
         return result("ok", "ok", records, parser_version=parser)
 
     async def test_only(self, target, request, *, timeout=None):
@@ -238,7 +238,7 @@ class ScriptedManagedTransport:
             "ok",
             "ok",
             [binding_row(target, kwargs, state=state)],
-            parser_version="squeue-binding-v2",
+            parser_version="squeue-binding-v3",
         )
 
     async def cancel_job(self, target, **kwargs):

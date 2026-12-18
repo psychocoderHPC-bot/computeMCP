@@ -447,7 +447,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
     result = await client.inspect(target, _inspect("t01-inspect"))
     assert result.status == "ok", result
     assert result.code == "ok"
-    assert result.parser_version == "sinfo-delimited-v1"
+    assert result.parser_version == "sinfo-delimited-v2"
     assert result.records and result.records[0]["partition"] == "gpu-long"
 
     helper_command = connection.commands[0]
@@ -560,7 +560,7 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         code="ok",
         records=[{"partition": "gpu-long", "node": "gpu-node1"}],
         observed_at="2023-11-14T22:13:20Z",
-        parser_version="sinfo-delimited-v1",
+        parser_version="sinfo-delimited-v2",
         remote_cost=1,
     )
     helper.set_result(
@@ -719,7 +719,7 @@ async def test_t02_direct_max_sessions_one_never_opens_second_session(mux_harnes
         status="ok",
         code="ok",
         records=[{"partition": "gpu-long"}],
-        parser_version="sinfo-delimited-v1",
+        parser_version="sinfo-delimited-v2",
         remote_cost=1,
     )
     helper.set_result(
@@ -1853,7 +1853,7 @@ async def test_e01_transport_clients_do_not_share_results_or_submission_state(
         status="ok",
         code="ok",
         records=[{"owner": "A"}],
-        parser_version="sinfo-delimited-v1",
+        parser_version="sinfo-delimited-v2",
         remote_cost=1,
     )
     harness_b.helper.set_result(
@@ -1861,7 +1861,7 @@ async def test_e01_transport_clients_do_not_share_results_or_submission_state(
         status="ok",
         code="ok",
         records=[{"owner": "B"}],
-        parser_version="sinfo-delimited-v1",
+        parser_version="sinfo-delimited-v2",
         remote_cost=1,
     )
     await harness_a.open_route("login")
@@ -1922,7 +1922,7 @@ async def test_t02_transport_client_uses_v3_mux_typed_streams_end_to_end():
                     body = _ok_response(
                         code="ok",
                         records=[{"partition": "gpu-long"}],
-                        parser_version="sinfo-delimited-v1",
+                        parser_version="sinfo-delimited-v2",
                         remote_cost=1,
                     )
                 elif stream.kind == "TEST_ONLY":
@@ -2132,13 +2132,13 @@ if TOOL == "squeue":
     fmt = ""
     if "-o" in ARGV:
         fmt = ARGV[ARGV.index("-o") + 1]
-    if fmt == "%i|%T|%P|%j|%u|%k":
+    if fmt == "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k":
         sys.stdout.write(
-            "12345|RUNNING|gpu-long|computemcp-job-1|{user}|tok-abc123\\n"
+            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\\n"
         )
     else:
         sys.stdout.write(
-            "12345|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:01|None|gpu-node1|2026-12-17T12:00:00\\n"
+            "12345\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:01\x1fNone\x1fgpu-node1\x1f2026-12-17T12:00:00\x1f\\n"
         )
     sys.stdout.flush()
     raise SystemExit(0)
@@ -3091,7 +3091,7 @@ async def test_remediation_03_transport_observe_cancel_binding_fields_and_legacy
                         "managed_job_id": "job-1",
                     }
                 ],
-                parser_version="squeue-binding-v2",
+                parser_version="squeue-binding-v3",
             ),
             stderr=b"",
         )
@@ -3203,11 +3203,11 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v3"
-    assert manifest.parser_versions["squeue"] == "squeue-delimited-v3"
-    assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
-    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"
-    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v2"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v4"
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
+    assert manifest.parser_versions["sacct"] == "sacct-delimited-v3"
+    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v3"
+    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v3"
 
     async def fake_runner(
         connection, helper_argv, *, stdin, timeout, env, max_output_bytes
@@ -3235,7 +3235,7 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
                         "estimated_start": "2026-12-17T12:00:00Z",
                     }
                 ],
-                parser_version="squeue-delimited-v3",
+                parser_version="squeue-delimited-v4",
             ),
             stderr=b"",
         )
@@ -3252,11 +3252,11 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
     assert caps.test_only_estimate is True
     assert caps.to_dict()["managed_binding_v1"] is True
     assert caps.to_dict()["parser_versions"]["squeue_binding"] == (
-        "squeue-binding-v2"
+        "squeue-binding-v3"
     )
     result = await client.inspect(target, _inspect("rem04"))
     assert result.status == "ok", result
-    assert result.parser_version == "squeue-delimited-v3"
+    assert result.parser_version == "squeue-delimited-v4"
     assert result.records[0]["nodelist"] == "gpu[01-02,06]"
     assert result.records[0]["normalized_state"] == "RUNNING"
 
@@ -3288,17 +3288,17 @@ async def test_remediation_05_08_transport_codes_state_and_accounting_fields(
                     "cluster": None,
                 }
             ],
-            parser_version="sacct-delimited-v2",
+            parser_version="sacct-delimited-v3",
         ),
         "OBSERVE": _wire_response(
             "unavailable",
             "permission_denied",
-            parser_version="squeue-binding-v2",
+            parser_version="squeue-binding-v3",
         ),
         "CANCEL": _wire_response(
             "inconclusive",
             "accounting_ambiguous",
-            parser_version="sacct-binding-v2",
+            parser_version="sacct-binding-v3",
         ),
     }
 

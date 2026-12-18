@@ -2093,9 +2093,10 @@ class RemoteResult:
     observed_at: str | None = None
     parser_version: str = ""
     remote_cost: int = 0
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": self.status,
             "code": self.code,
             "records": [dict(record) for record in self.records],
@@ -2103,6 +2104,9 @@ class RemoteResult:
             "parser_version": self.parser_version,
             "remote_cost": int(self.remote_cost),
         }
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -2789,14 +2793,36 @@ def _parse_remote_mapping(
         "parser_version",
         "remote_cost",
     }
+    optional = {"warnings"}
     keys = set(body)
-    unknown = keys - allowed - _TOLERATED_RESPONSE_EXTRAS
+    unknown = keys - allowed - optional - _TOLERATED_RESPONSE_EXTRAS
     if unknown or not allowed.issubset(keys):
         return RemoteResult(
             status="inconclusive",
             code="malformed_response",
             parser_version="transport",
         )
+    warnings: list[str] = []
+    if "warnings" in body:
+        warnings_raw = body.get("warnings")
+        if not isinstance(warnings_raw, list) or len(warnings_raw) > 10:
+            return RemoteResult(
+                status="inconclusive",
+                code="malformed_response",
+                parser_version="transport",
+            )
+        for item in warnings_raw:
+            if (
+                not isinstance(item, str)
+                or len(item) > 64
+                or not re.match(r"^[A-Za-z0-9_.:-]{1,64}$", item)
+            ):
+                return RemoteResult(
+                    status="inconclusive",
+                    code="malformed_response",
+                    parser_version="transport",
+                )
+            warnings.append(item)
     if "request_id" in body and expected_request_id is not None:
         echoed = body.get("request_id")
         if echoed != expected_request_id:
@@ -2880,6 +2906,7 @@ def _parse_remote_mapping(
         observed_at=observed_at,
         parser_version=parser_version,
         remote_cost=remote_cost,
+        warnings=tuple(warnings),
     )
 
 

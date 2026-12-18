@@ -1019,7 +1019,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     assert manifest["bundle_revision"] == 1
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
-    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v3"
+    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v4"
     for capability in (
         "environment_support",
         "managed_binding_v1",
@@ -1029,12 +1029,12 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     ):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
-        "sinfo": "sinfo-delimited-v1",
-        "squeue": "squeue-delimited-v3",
-        "sacct": "sacct-delimited-v2",
+        "sinfo": "sinfo-delimited-v2",
+        "squeue": "squeue-delimited-v4",
+        "sacct": "sacct-delimited-v3",
         "sacctmgr": "sacctmgr-delimited-v1",
-        "squeue_binding": "squeue-binding-v2",
-        "sacct_binding": "sacct-binding-v2",
+        "squeue_binding": "squeue-binding-v3",
+        "sacct_binding": "sacct-binding-v3",
         "sbatch": "sbatch-delimited-v1",
     }
     helper_source = (BUNDLE / "computemcp-slurm-ops.py").read_text()
@@ -1044,7 +1044,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "test_only_estimate",
         "build_manifest_v2",
         '"TZ": "UTC"',
-        "computemcp-slurm-ops-parser-v3",
+        "computemcp-slurm-ops-parser-v4",
     ):
         assert term in helper_source, f"helper omits {term}"
 
