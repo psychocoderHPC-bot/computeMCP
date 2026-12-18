@@ -1373,8 +1373,8 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         '# max-time = "00:30:00"',
         '# default-time = "00:10:00"',
         f"# [targets.{target}.queues.short.provision-env]",
-        '# login = ["module load apptainer"]',
-        '# compute = ["module load apptainer"]',
+        '# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
+        '# compute = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
         f"# [targets.{target}.queues.short.test]",
         '# pairs = [{ account = "proj", qos = "debug" }]',
         "# max-nodes = 1",
@@ -2569,7 +2569,9 @@ def collect_target(
             raw_provision_env = wizard.ask(
                 "Pre-provision environment (comma-separated shell lines)",
                 description="lines run on the remote before the container runtime "
-                "is used, e.g. 'module load apptainer'; empty is a no-op",
+                "is used; if a line calls module, initialize it first, e.g. "
+                "'source /etc/profile.d/modules.sh, module load apptainer'; empty "
+                "is a no-op",
                 default=None,
                 required=False,
             )

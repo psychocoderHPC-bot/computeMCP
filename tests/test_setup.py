@@ -1248,6 +1248,77 @@ def test_collect_target_bundle_provision_env_comma_separated():
     ]
 
 
+def test_wizard_module_init_example_is_explicit_and_generated_config_loads(tmp_path):
+    from compute_mcp.setup import collect_target, render_v2_policy_snippet
+
+    printed: list[str] = []
+    values = iter([
+        "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
+        "y",  # auto-connect on gateway start
+        "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+        "y",  # build/start the container? yes
+        "source /etc/profile.d/modules.sh, module load apptainer",
+        "n",  # no Slurm questions
+    ])
+
+    def _input(prompt=""):
+        try:
+            return next(values)
+        except StopIteration as exc:
+            raise AssertionError(
+                f"wizard asked more questions than provided: {prompt}"
+            ) from exc
+
+    wizard = Wizard(input_fn=_input, print_fn=printed.append, terminal=True)
+    answers = collect_target(wizard, set())
+    expected = ("source /etc/profile.d/modules.sh", "module load apptainer")
+    prompt_text = "\n".join(printed)
+    assert "source /etc/profile.d/modules.sh, module load apptainer" in prompt_text
+    assert prompt_text.index("source /etc/profile.d/modules.sh") < prompt_text.index(
+        "module load apptainer"
+    )
+    assert answers.bundle_provision_env == expected
+
+    rendered = render_target_block(answers)
+    parsed = tomllib.loads(rendered)
+    assert parsed["targets"]["rosi"]["bundle"]["provision-env"] == list(expected)
+
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    write_target_file(tmp_path, answers)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+        )
+    )
+    config = load_config(config_path)
+    assert config.targets["rosi"].bundle is not None
+    assert config.targets["rosi"].bundle.provision_env == expected
+
+    # Comments-only v2 wizard snippet must also show explicit init before module.
+    hooks: dict[str, list[str]] = {}
+    for line in render_v2_policy_snippet("rosi").splitlines():
+        stripped = line[2:] if line.startswith("# ") else line
+        if stripped.startswith(("login =", "compute =")):
+            key, _, value = stripped.partition("=")
+            hooks[key.strip()] = tomllib.loads("v = " + value.strip())["v"]
+    assert set(hooks) == {"login", "compute"}
+    for values_for_stage in hooks.values():
+        assert values_for_stage[0] == "source /etc/profile.d/modules.sh"
+        assert "module load apptainer" in values_for_stage
+        assert values_for_stage.index("source /etc/profile.d/modules.sh") < (
+            values_for_stage.index("module load apptainer")
+        )
+
+
 # -- auto-connect / 2FA coupling -------------------------------------------
 
 def _write_and_load(toml_dir, answers):
