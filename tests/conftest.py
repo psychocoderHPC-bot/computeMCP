@@ -70,13 +70,14 @@ def state_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def minimal_target() -> dict:
-    """One direct-transport target that loads without SSH or a container."""
+    """One direct-transport native target (explicit opt-in, no container)."""
     return {
         "transport": "direct",
         "remote_host": "127.0.0.1",
         "remote_port": 2222,
         "user": "agent",
         "host_key_sha256": TEST_FINGERPRINT,
+        "native_access": True,
     }
 
 

@@ -120,6 +120,7 @@ def legacy_config():
                     "remote_host": "127.0.0.1",
                     "remote_port": 2222,
                     "user": "agent",
+                    "native_access": True,
                 }
             },
         }

@@ -987,6 +987,11 @@ def _legacy_example_a_raw() -> dict:
                 "transport": "direct",
                 "user": "site-login",
                 "cluster_id": "rosi-cluster",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/operator/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 48, "gpus": 4, "memory": "300000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",

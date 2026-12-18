@@ -1252,6 +1252,11 @@ def test_qe15_legacy_unprofiled_docker_shared_and_pin_behavior_unchanged(tmp_pat
             nodes = "nodes"
             cpus-per-node = "cpus-per-task"
 
+            [targets.rosi.container]
+            runtime = "apptainer"
+            storage-root = "/scratch/agent/computemcp"
+            image = "docker://ubuntu:24.04"
+
             [targets.rosi.slurm.queues.short]
             partition = "gpu-debug"
             account = "proj"
@@ -1995,6 +2000,7 @@ def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_pat
             [targets.t]
             transport = "direct"
             user = "agent"
+            native_access = true
 
             [clients.base]
             token = "base"
@@ -2128,6 +2134,7 @@ def test_v2_pin_queue_environment_host_key_writeback_and_rejections(tmp_path: Pa
     legacy_path = tmp_path / "legacy.toml"
     legacy_path.write_text(
         '[targets.t]\ntransport = "direct"\nuser = "agent"\n'
+        'native_access = true\n'
         '[clients.c]\ntoken = "c"\ntargets = ["t"]\n'
     )
     with pytest.raises(ConfigError, match="config-version = 2"):
@@ -2353,7 +2360,13 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
     # Legacy v1 now parses the same explicit admin flag: scoped admin,
     # wildcard without admin, omitted default false, and strict bool parity.
     legacy = {
-        "targets": {"t": {"transport": "direct", "user": "agent"}},
+        "targets": {
+            "t": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+            }
+        },
         "clients": {
             "c": {"token": "c-token", "targets": ["t"], "admin": True}
         },
@@ -2364,14 +2377,26 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
     assert legacy_cfg.clients["c"].may_access("t") is True
     v1_admin = parse_config(
         {
-            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "targets": {
+                "t": {
+                    "transport": "direct",
+                    "user": "agent",
+                    "native_access": True,
+                }
+            },
             "clients": {"a": {"token": "a-token", "targets": ["*"]}},
         }
     ).clients["a"]
     assert v1_admin.allow_all is True and v1_admin.admin is False
     v1_explicit_false = parse_config(
         {
-            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "targets": {
+                "t": {
+                    "transport": "direct",
+                    "user": "agent",
+                    "native_access": True,
+                }
+            },
             "clients": {
                 "a": {"token": "a-token", "targets": ["*"], "admin": False}
             },
@@ -2381,7 +2406,13 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
     assert v1_explicit_false.admin is False
     for bad in ("true", 1, 0, [], None):
         broken_v1 = {
-            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "targets": {
+                "t": {
+                    "transport": "direct",
+                    "user": "agent",
+                    "native_access": True,
+                }
+            },
             "clients": {
                 "a": {"token": "a-token", "targets": ["t"], "admin": bad}
             },
@@ -2392,7 +2423,11 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
     strict_raw = {
         "resource_pools": {},
         "targets": {
-            "t": {"transport": "direct", "user": "agent"}
+            "t": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+            }
         },
         "clients": {
             "a": {
@@ -2619,6 +2654,55 @@ def test_proxy_jump_allowed_in_v2_canonical_and_direct_rejected():
     raw["targets"]["site"]["transport"] = "direct"
     raw["targets"]["site"]["ssh_targets"] = []
     with pytest.raises(ConfigError, match="proxy_jump"):
+        parse_config(raw)
+
+
+def test_v2_native_access_opt_in_rejects_bare_and_preserves_exact_access():
+    raw = {
+        CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "user": "agent",
+                "host_key_sha256": PIN_A,
+            }
+        },
+        "clients": {
+            "allowed": {
+                "token": "allowed-token",
+                "access": {"host": {"max-jobs": 1}},
+            },
+            "empty": {"token": "empty-token", "access": {}},
+        },
+    }
+    with pytest.raises(ConfigError, match="native_access = true"):
+        parse_config(copy.deepcopy(raw))
+    native = copy.deepcopy(raw)
+    native["targets"]["host"]["native_access"] = True
+    cfg = parse_config(native)
+    assert cfg.targets["host"].native_access is True
+    assert cfg.clients["allowed"].may_access("host")
+    assert not cfg.clients["empty"].may_access("host")
+    assert cfg.clients["allowed"].admin is False
+    bad = copy.deepcopy(native)
+    bad["targets"]["host"]["native_access"] = "true"
+    with pytest.raises(ConfigError, match="native_access must be true or false"):
+        parse_config(bad)
+
+
+def test_v2_canonical_managed_slurm_target_rejects_native_access():
+    raw = _v2_raw()
+    raw["targets"]["site"]["native_access"] = True
+    with pytest.raises(ConfigError, match="native_access"):
+        parse_config(raw)
+    # Without any container/bundle/provision block the managed Slurm target
+    # is still rejected for native access rather than treated as bare native.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target["native_access"] = True
+    target.pop("container", None)
+    target.pop("bundle", None)
+    with pytest.raises(ConfigError, match="native_access|Slurm"):
         parse_config(raw)
 
 

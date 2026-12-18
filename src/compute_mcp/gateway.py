@@ -6122,6 +6122,12 @@ class Gateway:
         runtime.connected_since = datetime.now(timezone.utc)
         runtime.needs_refresh = False
         runtime.backoff = 0.0
+        if target.native_access:
+            log.warning(
+                "target %s: native_access enabled; exec/PTY/SFTP run with "
+                "unsandboxed host privileges on the target account",
+                target.name,
+            )
         runtime.state = "connected"
         # A successful connect resolves any outstanding factor: the invariant
         # after this point is ``state == "connected"`` and

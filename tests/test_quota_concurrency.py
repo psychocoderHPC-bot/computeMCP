@@ -50,6 +50,11 @@ def base_managed_raw(*, alias: bool = False) -> dict:
             "transport": "direct",
             "user": "agent",
             "cluster-id": "cluster-1",
+            "container": {
+                "runtime": "apptainer",
+                "storage-root": "/scratch/agent/computemcp",
+                "image": "docker://ubuntu:24.04",
+            },
             "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
             "allocation": {
                 "single-node": "gpu-proportional",
@@ -97,6 +102,11 @@ def base_managed_raw(*, alias: bool = False) -> dict:
         "transport": "direct",
         "user": "agent",
         "cluster-id": "cluster-1",
+        "container": {
+            "runtime": "apptainer",
+            "storage-root": "/scratch/agent/computemcp",
+            "image": "docker://ubuntu:24.04",
+        },
         "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
         "allocation": {
             "single-node": "gpu-proportional",

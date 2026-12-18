@@ -1290,6 +1290,45 @@ def test_wizard_container_target_without_slurm_gets_bundle():
     assert cfg.targets["hal"].node is None
 
 
+def test_wizard_default_container_bundle_and_explicit_native_opt_in(tmp_path):
+    # Default answers: container yes and build/start bundle yes stay default.
+    w = _wizard(
+        [
+            "hal", "tunnel", "hal", "agent", "/home/u/.ssh/k", "", "n", "y",
+            "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+            "y", "", "n",
+        ]
+    )
+    answers = collect_target(w, set())
+    assert answers.container_runtime == "apptainer"
+    assert answers.bundle is True
+    assert answers.native_access is False
+    block = render_target_block(answers)
+    parsed = tomllib.loads(block)
+    assert "container" in parsed["targets"]["hal"]
+    assert "bundle" in parsed["targets"]["hal"]
+    assert "native_access" not in parsed["targets"]["hal"]
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["hal"].native_access is False
+    assert cfg.targets["hal"].container.runtime == "apptainer"
+    assert cfg.targets["hal"].bundle is not None
+
+    # Declining the container asks no native question but renders the
+    # explicit opt-in key so the generated target is never implicitly bare.
+    w = _wizard(
+        ["plain", "tunnel", "plain", "agent", "/home/u/.ssh/k", "", "n", "n", "n"]
+    )
+    answers = collect_target(w, set())
+    assert answers.container_runtime is None
+    assert answers.native_access is True
+    bare = render_target_block(answers)
+    assert "\nnative_access = true\n" in bare
+    assert "container" not in tomllib.loads(bare)["targets"]["plain"]
+    cfg, _ = _write_and_load(tmp_path, answers)
+    assert cfg.targets["plain"].native_access is True
+    assert cfg.targets["plain"].container is None
+
+
 def test_collect_target_bundle_provision_env_comma_separated():
     from compute_mcp.setup import collect_target
 

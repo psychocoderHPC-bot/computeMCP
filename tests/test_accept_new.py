@@ -27,9 +27,11 @@ remote_host = "{LOCALHOST}"
 remote_port = {port}
 host_key_algorithms = ["ssh-ed25519"]
 host_key_check = "{policy}" # retain comment
+native_access = true
 {extra}
 [targets.other]
 host_key_check = "off"
+native_access = true
 '''
     )
     source.chmod(0o600)

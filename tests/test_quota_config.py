@@ -58,6 +58,7 @@ remote_host = "127.0.0.1"
 remote_port = 2222
 user = "agent"
 host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
 """
 
 
@@ -79,6 +80,7 @@ def _raw(job_limits=None, targets=("hal",), allow_all=False):
                 "remote_port": 2222,
                 "user": "agent",
                 "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
             }
         },
     }
@@ -224,6 +226,7 @@ def test_append_client_multi_target_job_limits_are_sorted(tmp_path):
         cfg.read_text()
         + '\n[targets.secondTarget]\ntransport = "direct"\nuser = "agent"\n'
         'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
+        "native_access = true\n"
     )
     append_token_hash(tokens, "newci", "plain", create=True)
     append_client(
@@ -252,6 +255,7 @@ def test_append_client_job_limits_unauthorized_target_rejected(tmp_path):
         cfg.read_text()
         + '\n[targets.other]\ntransport = "direct"\nuser = "agent"\n'
         'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
+        "native_access = true\n"
     )
     before = cfg.read_text()
     with pytest.raises(ConfigError, match="not in client"):

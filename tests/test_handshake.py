@@ -83,6 +83,7 @@ async def test_handshake_end_to_end(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))

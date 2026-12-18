@@ -113,6 +113,7 @@ def _config():
                     "remote_host": "127.0.0.1",
                     "remote_port": 2222,
                     "user": "agent",
+                    "native_access": True,
                 }
             },
         }
@@ -1283,7 +1284,7 @@ def test_draft_export_writes_operator_artifacts_and_refuses_overwrite(
     config.write_text(
         'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\n',
+        'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
         encoding="utf-8",
     )
     config.chmod(0o600)

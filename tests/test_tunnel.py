@@ -510,6 +510,7 @@ async def test_connect_uses_proxy_jump_from_strict_and_v2_configs(
                     "user": "agent",
                     "host_key_sha256": host_pin,
                     "proxy_jump": "jump_alias",
+                    "native_access": True,
                 }
             },
         }
@@ -525,6 +526,7 @@ async def test_connect_uses_proxy_jump_from_strict_and_v2_configs(
                     "user": "agent",
                     "host_key_sha256": host_pin,
                     "proxy_jump": "jump_alias",
+                    "native_access": True,
                 }
             },
         }
@@ -774,6 +776,70 @@ async def test_open_for_route_forwards_static_when_no_provisioning(monkeypatch):
         assert conn.forwarded == [
             ("127.0.0.1", tunnel.local_port, "10.0.0.4", 2244)
         ]
+    finally:
+        await tunnel.stop()
+        mgr.release(tunnel)
+
+
+async def test_native_access_opt_in_config_opens_static_forward(monkeypatch):
+    raw = {
+        "clients": {"c": {"token": "secret", "targets": ["native"]}},
+        "targets": {
+            "native": {
+                "ssh_targets": ["native"],
+                "user": "routeuser",
+                "container_user": "nativeuser",
+                "remote_host": "10.9.8.7",
+                "remote_port": 22,
+                "client_key": "/tmp/key",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    target = parse_config(raw).targets["native"]
+    assert target.native_access is True
+    assert target.container is None and target.bundle is None
+    assert target.provision_command == ()
+    assert target.container_user == "nativeuser"
+
+    conn = _FakeConn(("127.0.0.1", 22))
+    run_calls = []
+    original_run = conn.run
+
+    async def recording_run(command, **kwargs):
+        run_calls.append(command)
+        return await original_run(command, **kwargs)
+
+    conn.run = recording_run
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        return {
+            "alias": alias,
+            "hostname": "127.0.0.1",
+            "user": "routeuser",
+            "port": 22,
+            "identityfiles": (),
+            "jumps": (),
+        }
+
+    async def fake_dial_hop(info, **kwargs):
+        return conn
+
+    async def fake_probe(host, port, timeout=8.0):
+        return True
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel._dial_hop", fake_dial_hop)
+    monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+    mgr = TunnelManager(SSHConfig(internal_port_min=31800, internal_port_max=31810))
+    tunnel = await mgr.open_for_route(target, "native", 31800)
+    try:
+        assert tunnel.provisioned_endpoint is None
+        assert conn.forwarded == [
+            ("127.0.0.1", tunnel.local_port, "10.9.8.7", 22)
+        ]
+        assert run_calls == []
     finally:
         await tunnel.stop()
         mgr.release(tunnel)

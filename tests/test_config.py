@@ -26,6 +26,19 @@ def base_raw(**target_overrides):
         "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
     }
     target.update(target_overrides)
+    if "native_access" not in target and not any(
+        key in target for key in ("container", "bundle", "provision_command")
+    ):
+        if any(key in target for key in ("node", "allocation", "slurm")):
+            # Slurm/allocation fixtures need a container; they cannot opt in
+            # to native host access.
+            target["container"] = {
+                "runtime": "apptainer",
+                "storage-root": "/scratch/agent/computemcp",
+                "image": "docker://ubuntu:24.04",
+            }
+        else:
+            target["native_access"] = True
     return {
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
@@ -597,6 +610,7 @@ def test_load_config_roundtrip(tmp_path: Path):
             ssh_targets = ["hal"]
             user = "agent"
             host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+            native_access = true
             """
         )
     )
@@ -658,6 +672,7 @@ def test_load_config_defaults_to_xdg_config_home(tmp_path, monkeypatch):
             ssh_targets = ["hal"]
             user = "agent"
             host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+            native_access = true
             """
         )
     )
@@ -682,6 +697,7 @@ def test_load_config_picks_up_sibling_default_token_file(tmp_path, monkeypatch):
             ssh_targets = ["hal"]
             user = "agent"
             host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+            native_access = true
             """
         )
     )
@@ -711,6 +727,7 @@ def _write_base_config(path: Path, extra: str = "") -> None:
             ssh_targets = ["hal"]
             user = "agent"
             host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+            native_access = true
             """
         )
         + extra
@@ -769,6 +786,7 @@ def _include_entry_with_target_included(tmp_path, target_file="systems/hal.toml"
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     entry = tmp_path / "gateway.toml"
@@ -816,6 +834,7 @@ def test_append_client_rejects_duplicate_client_defined_in_include(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
 
         [clients.ci]
         token = "ci-secret"
@@ -902,6 +921,8 @@ def test_include_relative_path_resolves_against_including_file(tmp_path: Path, m
         "node.cpus = 24\n"
         "node.gpus = 4\n"
         'node.memory = "378000M"\n'
+        "[targets.hal.container]\n"
+        'runtime = "apptainer"\n'
     )
     entry = root / "gateway.toml"
     entry.write_text('include = ["shared/targets.toml"]\n')
@@ -925,6 +946,7 @@ def test_include_absolute_path_accepted(tmp_path: Path):
         'transport = "direct"\n'
         'user = "agent"\n'
         'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
+        "native_access = true\n"
         "[clients.ci]\n"
         'token = "abc"\n'
         'targets = ["hal"]\n'
@@ -991,9 +1013,9 @@ def test_include_diamond_is_applied_once(tmp_path: Path):
         tmp_path,
         'include = ["a.toml", "b.toml"]\n',
         **{
-            "a.toml": '[targets.hal]\ninclude = ["common.toml"]\n[a]\nx = 1\n[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n',
+            "a.toml": '[targets.hal]\ninclude = ["common.toml"]\nnative_access = true\n[a]\nx = 1\n[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n',
             "b.toml": 'include = ["common.toml"]\n[b]\ny = 2\n',
-            "common.toml": 'transport = "direct"\nuser = "agent"\nhost_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n',
+            "common.toml": 'transport = "direct"\nuser = "agent"\nhost_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\nnative_access = true\n',
         },
     )
     cfg = load_config(entry)
@@ -1011,7 +1033,8 @@ def test_no_include_yields_empty_include_paths(tmp_path: Path):
         tmp_path,
         "[clients.ci]\ntoken = \"abc\"\ntargets = []\n"
         "[targets.hal]\ntransport = \"direct\"\nuser = \"agent\"\n"
-        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n',
+        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n'
+        "native_access = true\n",
     )
     cfg = load_config(entry)
     assert cfg.include_paths == ()
@@ -1380,11 +1403,125 @@ def test_back_compat_config_without_new_tables_loads():
     raw = {
         "server": {"listen": "127.0.0.1", "port": 2222},
         "clients": {"alpaka": {"token": "secret", "targets": ["x"]}},
-        "targets": {"x": {"transport": "direct", "user": "agent"}},
+        "targets": {
+            "x": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+            }
+        },
     }
     cfg = parse_config(raw)
     assert cfg.targets["x"].node is None
     assert cfg.include_paths == ()
+
+
+def _bare_native_raw(route: dict) -> dict:
+    target = {
+        "user": "agent",
+        "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    }
+    target.update(route)
+    return {
+        "clients": {"c": {"token": "secret", "targets": ["bare"]}},
+        "targets": {"bare": target},
+    }
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        {"transport": "direct", "remote_port": 22},
+        {"ssh_targets": ["bare"], "remote_port": 22},
+    ],
+)
+def test_native_access_requires_explicit_opt_in_for_bare_targets(route):
+    raw = _bare_native_raw(route)
+    with pytest.raises(ConfigError, match="native_access = true"):
+        parse_config(raw)
+    raw["targets"]["bare"]["native_access"] = False
+    with pytest.raises(ConfigError, match="native_access = true"):
+        parse_config(raw)
+    raw["targets"]["bare"]["native_access"] = True
+    target = parse_config(raw).targets["bare"]
+    assert target.native_access is True
+    assert target.container is None
+    assert target.bundle is None
+    assert target.provision_command == ()
+
+
+@pytest.mark.parametrize("bad", ["true", 1, 0, None, [], {}])
+def test_native_access_is_a_strict_boolean(bad):
+    raw = _bare_native_raw({"transport": "direct", "remote_port": 22})
+    raw["targets"]["bare"]["native_access"] = bad
+    with pytest.raises(ConfigError, match="native_access must be true or false"):
+        parse_config(raw)
+
+
+def test_native_access_defaults_false_for_provisioned_targets():
+    container = parse_config(
+        base_raw(container={"runtime": "apptainer"})
+    ).targets["hal"]
+    assert container.native_access is False
+    provisioned = parse_config(
+        base_raw(provision_command=["/bin/true"])
+    ).targets["hal"]
+    assert provisioned.native_access is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"container": {"runtime": "apptainer"}},
+        {
+            "bundle": {
+                "source": "computemcp-slurm",
+                "deploy-dir": "/scratch/agent/bundle",
+            },
+            "client_key": "/home/user/.ssh/key",
+        },
+        {
+            "container": {"runtime": "apptainer"},
+            "bundle": {"source": "computemcp-slurm"},
+            "client_key": "/home/user/.ssh/key",
+        },
+        {"provision_command": ["/bin/true"]},
+    ],
+)
+def test_native_access_rejects_container_bundle_and_provision_command(override):
+    with pytest.raises(ConfigError, match="native_access = true requires no"):
+        parse_config(base_raw(native_access=True, **override))
+
+
+def test_native_access_rejected_for_slurm_targets():
+    raw = {
+        "clients": {"c": {"token": "secret", "targets": ["slurm"]}},
+        "targets": {
+            "slurm": {
+                "transport": "direct",
+                "user": "agent",
+                "native_access": True,
+                "slurm": {
+                    "sbatch": {"partition": "gpu"},
+                    "srun": {"ntasks-per-node": 1},
+                },
+            }
+        },
+    }
+    with pytest.raises(
+        ConfigError, match="native_access = true is not supported for Slurm"
+    ):
+        parse_config(raw)
+
+
+def test_strict_v1_accepts_native_access_and_still_rejects_unknown_keys():
+    raw = base_raw(native_access=True)
+    raw["resource_pools"] = {}
+    cfg = parse_config(raw)
+    assert cfg.targets["hal"].native_access is True
+    raw["targets"]["hal"]["native"] = True
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
 
 
 def test_bundle_block_defaults():
@@ -1598,6 +1735,7 @@ def _include_base(tmp_path, include_text=""):
     for name in ("a", "b"):
         (tmp_path / "systems" / f"{name}.toml").write_text(
             f'[targets.{name}]\nssh_targets = ["{name}"]\nuser = "agent"\n'
+            "native_access = true\n"
         )
     return path
 
@@ -1814,7 +1952,7 @@ def test_config_example_loads_through_real_loader():
 def test_names_with_a_dot_survive_loading(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text(
-        '[targets."host.a"]\nuser = "me"\n'
+        '[targets."host.a"]\nuser = "me"\nnative_access = true\n'
         '[clients.one]\ntoken = "one"\ntargets = ["host.a"]\n'
         'job_limits = { "host.a" = 2 }\n'
     )
@@ -1889,6 +2027,11 @@ def _policy_raw(*, client_overrides=None, target_overrides=None, slurm_overrides
         "transport": "direct",
         "user": "agent",
         "cluster_id": "rosi-cluster",
+        "container": {
+            "runtime": "apptainer",
+            "storage-root": "/scratch/agent/computemcp",
+            "image": "docker://ubuntu:24.04",
+        },
         "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
         "allocation": {
             "single-node": "gpu-proportional",
@@ -1975,6 +2118,11 @@ def _mixed_legacy_policy_raw(stage_option):
         "transport": "direct",
         "user": "agent",
         "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+        "container": {
+            "runtime": "apptainer",
+            "storage-root": "/scratch/agent/computemcp",
+            "image": "docker://ubuntu:24.04",
+        },
         "slurm": {
             "sbatch": {"partition": "gpu", **stage_option},
             "srun": {"ntasks-per-node": 1},
@@ -2057,6 +2205,11 @@ def test_c02_include_merge_policy_pool_discovery_tests_and_grants(tmp_path):
             [targets.rosi.slurm.srun-map]
             nodes = "nodes"
             cpus-per-node = "cpus-per-task"
+
+            [targets.rosi.container]
+            runtime = "apptainer"
+            storage-root = "/scratch/agent/computemcp"
+            image = "docker://ubuntu:24.04"
             """
         )
     )
@@ -2500,6 +2653,11 @@ def test_c03_new_tables_unknown_keys_bool_negative_overflow_and_references():
         "transport": "direct",
         "user": "agent",
         "cluster_id": "rosi-cluster",
+        "container": {
+            "runtime": "apptainer",
+            "storage-root": "/scratch/agent/computemcp",
+            "image": "docker://ubuntu:24.04",
+        },
         "slurm": {"inspect": {"operations": ["jobs"]}},
     }
     with pytest.raises(ConfigError, match="cluster_id"):
@@ -2837,7 +2995,10 @@ def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
     with pytest.raises(ConfigError, match="entry config file"):
         load_config(entry)
     # The versionless parser still loads an ordinary include graph unchanged.
-    included.write_text('[targets.hal]\ntransport = "direct"\nuser = "agent"\n')
+    included.write_text(
+        '[targets.hal]\ntransport = "direct"\nuser = "agent"\n'
+        "native_access = true\n"
+    )
     entry.write_text(
         'include = ["included.toml"]\n'
         '[clients.alpaka]\ntoken = "secret"\ntargets = ["hal"]\n'

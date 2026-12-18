@@ -82,6 +82,11 @@ def base_raw() -> dict:
                 "transport": "direct",
                 "user": "agent",
                 "cluster_id": "rosi-cluster",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -242,6 +247,11 @@ max-tests-per-minute = 1
 transport = "direct"
 user = "agent"
 cluster_id = "cluster-1"
+
+[targets.t.container]
+runtime = "apptainer"
+storage-root = "/scratch/agent/computemcp"
+image = "docker://ubuntu:24.04"
 
 [targets.t.node]
 cpus = 8
@@ -1199,6 +1209,11 @@ def test_c03_unprofiled_implicit_site_default_still_denied_for_tests():
                 "transport": "direct",
                 "user": "agent",
                 "cluster_id": "cluster-legacy",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -1276,6 +1291,11 @@ def test_c02_unprofiled_pooled_target_keeps_legacy_plan_and_explicit_shared_rule
                 "transport": "direct",
                 "user": "agent",
                 "cluster_id": "cluster-legacy",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",

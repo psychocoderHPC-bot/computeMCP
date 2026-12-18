@@ -223,6 +223,10 @@ class TargetAnswers:
     bundle: bool = False
     bundle_deploy_dir: str | None = None
     bundle_provision_env: tuple[str, ...] = ()
+    # Explicit containerless native-host opt-in.  The wizard keeps rendering
+    # container/bundle by default; declining the container question sets this
+    # so the generated target is explicit rather than implicitly bare.
+    native_access: bool = False
     # Whether the target sits behind a Slurm scheduler.  Independent of the
     # bundle: a plain Docker host uses the same generic provisioner without a
     # node/allocation/slurm block.
@@ -1644,6 +1648,14 @@ def render_target_block(
         lines.append(f"remote_port = {answers.direct_port}")
     elif answers.ssh_targets:
         lines.append(f"ssh_targets = {_toml_array(answers.ssh_targets)}")
+    bare_native = not answers.container_runtime and not answers.bundle
+    if answers.native_access and (answers.container_runtime or answers.bundle):
+        raise ConfigError(
+            "native_access = true requires no container or bundle"
+        )
+    native_access = answers.native_access or bare_native
+    if native_access:
+        lines.append("native_access = true")
     if answers.user:
         lines.append(f"user = {_toml_str(answers.user)}")
     if answers.client_key:
@@ -1710,6 +1722,7 @@ def render_target_block(
             ("root_mode", answers.root_mode != "fakeroot"),
             ("home_base", bool(answers.home_base)),
             ("clean_home", bool(answers.clean_home)),
+            ("native_access", native_access),
         )
         if present
     }
@@ -1720,6 +1733,7 @@ def render_target_block(
         ("root_mode", "fakeroot"),
         ("home_base", "$HOME/computemcp/home"),
         ("clean_home", "benchmarks/run-42"),
+        ("native_access", False),
     ]
     if answers.transport == "tunnel":
         root_entries += [
@@ -2944,6 +2958,12 @@ def collect_target(
             answers.container_gpus = tuple(
                 v for v in answers.container_gpus if v in GPU_VENDORS
             )
+    else:
+        answers.native_access = True
+        wizard.say(
+            "  No container configured: rendering native_access = true for "
+            "unsandboxed host access."
+        )
 
     # A bundle needs tunnel transport and a public identity (validated by the
     # loader); only offer it where it can actually work.  The shipped bundle is

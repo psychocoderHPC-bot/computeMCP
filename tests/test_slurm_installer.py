@@ -42,6 +42,11 @@ job_transport = "direct"
 sharing = "unknown"
 cluster_id = "rosi-cluster"
 
+[targets.rosi-long.container]
+runtime = "apptainer"
+storage-root = "/scratch/agent/computemcp"
+image = "docker://ubuntu:24.04"
+
 [targets.rosi-long.node]
 cpus = 64
 gpus = 4
@@ -111,6 +116,11 @@ def config_raw() -> dict:
                 "transport": "direct",
                 "user": "agent",
                 "cluster_id": "rosi-cluster",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",

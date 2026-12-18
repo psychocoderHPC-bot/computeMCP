@@ -798,6 +798,11 @@ def test_qe22_wildcards_and_unsupported_mixed_conversion_block_activation(
             "legacy": {
                 "transport": "direct",
                 "user": "agent",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 4, "gpus": 1, "memory": "16000M"},
                 "slurm": {
                     "sbatch": {"partition": "debug"},

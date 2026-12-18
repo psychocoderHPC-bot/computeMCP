@@ -199,6 +199,11 @@ transport = "direct"
 user = "agent"
 cluster_id = "cluster-a"
 
+[targets.rosi.container]
+runtime = "apptainer"
+storage-root = "/scratch/agent/computemcp"
+image = "docker://ubuntu:24.04"
+
 [targets.rosi.node]
 cpus = 8
 gpus = 2
@@ -276,6 +281,11 @@ def test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact():
                     "remote_host": "127.0.0.1",
                     "remote_port": 2222,
                     "user": "agent",
+                    "container": {
+                        "runtime": "apptainer",
+                        "storage-root": "/scratch/agent/computemcp",
+                        "image": "docker://ubuntu:24.04",
+                    },
                     "slurm": {
                         "sbatch": {"partition": "p"},
                         "srun": {"ntasks-per-node": 1},

@@ -2819,6 +2819,7 @@ remote_host = "{LOCALHOST}"
 remote_port = {server.get_port()}
 host_key_algorithms = ["ssh-ed25519"]
 host_key_check = "accept-new"
+native_access = true
 ''',
             encoding="utf-8",
         )

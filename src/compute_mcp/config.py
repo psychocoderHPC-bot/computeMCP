@@ -1994,6 +1994,11 @@ class TargetConfig:
     slurm: SlurmConfig | None = None
     container: ContainerConfig | None = None
     bundle: BundleConfig | None = None
+    # Explicit opt-in for containerless native host access.  Defaults to False:
+    # config loading rejects a target with no container, bundle or
+    # provision_command unless this is true.  Native access gives exec/PTY/SFTP
+    # the account's full, unsandboxed host privileges.
+    native_access: bool = False
     # Root-mode contract and home selection for private container jobs.  These
     # are target-level defaults; a submission may override them.  ``root_mode``
     # is ``fakeroot`` (the current behaviour) or ``clean``.  ``home_base`` is
@@ -2057,6 +2062,35 @@ class TargetConfig:
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"target {self.name!r} {name} must be a non-empty string")
+        if type(self.native_access) is not bool:
+            raise ConfigError(
+                f"target {self.name!r} native_access must be true or false"
+            )
+        if self.native_access:
+            conflicts = []
+            if self.container is not None:
+                conflicts.append("container")
+            if self.bundle is not None:
+                conflicts.append("bundle")
+            if self.provision_command:
+                conflicts.append("provision_command")
+            if conflicts:
+                raise ConfigError(
+                    f"target {self.name!r} native_access = true requires no "
+                    "container, bundle or provision_command "
+                    f"(found: {', '.join(conflicts)})"
+                )
+            if (
+                self.node is not None
+                or self.allocation is not None
+                or self.slurm is not None
+                or self.slurm_policy is not None
+            ):
+                raise ConfigError(
+                    f"target {self.name!r} native_access = true is not supported "
+                    "for Slurm targets; managed Slurm requires a container/image "
+                    "and raw host shell access is unsupported"
+                )
         if self.provision_command and self.transport.kind != "tunnel":
             raise ConfigError(
                 f"target {self.name!r} provision_command requires tunnel transport"
@@ -2418,6 +2452,7 @@ _STRICT_TARGET_KEYS = frozenset(
         "slurm",
         "container",
         "bundle",
+        "native_access",
         "root_mode",
         "root-mode",
         "clean_home",
@@ -2521,6 +2556,24 @@ def _target_policy_from_config(
     )
 
 
+def _require_provisioning_mode(target: TargetConfig) -> None:
+    """Reject implicit containerless targets; native access needs opt-in."""
+    if (
+        not target.native_access
+        and target.container is None
+        and target.bundle is None
+        and not target.provision_command
+    ):
+        raise ConfigError(
+            f"target {target.name!r} has no container, bundle or "
+            "provision_command; containerless native host access is disabled "
+            "by default. Set 'native_access = true' under "
+            f"[targets.{target.name}] to explicitly opt in to unsandboxed "
+            "host privileges, or configure a [targets.<name>.container] and "
+            "a [targets.<name>.bundle] or provision_command."
+        )
+
+
 def _load_target(
     name: str,
     value: dict,
@@ -2557,6 +2610,12 @@ def _load_target(
 
     if "agent" in value and not isinstance(value.get("agent"), (list, tuple)):
         raise ConfigError(f"target {name!r} agent must be a list of tables")
+
+    native_access = value.get("native_access", False)
+    if type(native_access) is not bool:
+        raise ConfigError(
+            f"target {name!r} native_access must be true or false"
+        )
 
     # Absent means "let the SSH config alias or local account decide"; an
     # explicit empty string is treated the same as absent.
@@ -2639,6 +2698,7 @@ def _load_target(
         slurm=slurm,
         container=_load_container_config(name, value.get("container")),
         bundle=_load_bundle_config(name, value.get("bundle")),
+        native_access=native_access,
         root_mode=value.get("root_mode", value.get("root-mode", "fakeroot")),
         clean_home=value.get("clean_home", value.get("clean-home")),
         home_base=value.get("home_base", value.get("home-base")),
@@ -2650,6 +2710,7 @@ def _load_target(
         from .slurm_policy import validate_target_policy
 
         validate_target_policy(target)
+    _require_provisioning_mode(target)
     return target
 
 
@@ -2672,6 +2733,7 @@ _NOT_INHERITED = frozenset(
         "connect_command",
         "connect_command_mode",
         "host_key_sha256",
+        "native_access",
         "provision_command",
     }
 )
@@ -4793,6 +4855,12 @@ def _load_target_v2_canonical(
     if "agent" in value and not isinstance(value.get("agent"), (list, tuple)):
         raise ConfigError(f"target {name!r} agent must be a list of tables")
 
+    native_access = value.get("native_access", False)
+    if type(native_access) is not bool:
+        raise ConfigError(
+            f"target {name!r} native_access must be true or false"
+        )
+
     user = value.get("user", "")
     has_ssh_targets = "ssh_targets" in value
     ssh_targets = tuple(value.get("ssh_targets", ()))
@@ -4905,6 +4973,7 @@ def _load_target_v2_canonical(
         slurm=slurm,
         container=container,
         bundle=bundle,
+        native_access=native_access,
         root_mode=value.get("root_mode", value.get("root-mode", "fakeroot")),
         clean_home=value.get("clean_home", value.get("clean-home")),
         home_base=value.get("home_base", value.get("home-base")),
@@ -4926,6 +4995,7 @@ def _load_target_v2_canonical(
     )
     target = replace(target, slurm_policy=policy)
     validate_target_policy(target)
+    _require_provisioning_mode(target)
     return target
 
 

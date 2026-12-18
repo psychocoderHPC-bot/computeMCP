@@ -828,6 +828,11 @@ async def test_qe22_split_includes_credentials_legacy_quotas_dotted_wildcard_ali
             "legacy": {
                 "transport": "direct",
                 "user": "agent",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 4, "gpus": 1, "memory": "16000M"},
                 "slurm": {
                     "sbatch": {"partition": "debug"},

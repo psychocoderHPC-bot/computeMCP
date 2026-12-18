@@ -371,6 +371,7 @@ async def test_approve_job_limits_round_trip(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg_path))

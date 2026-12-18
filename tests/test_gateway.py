@@ -406,6 +406,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     from compute_mcp.config import load_config
@@ -428,6 +429,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     report = await gw.reload()
@@ -451,6 +453,7 @@ async def test_reload_malformed_keeps_old_config(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     from compute_mcp.config import ConfigError, load_config
@@ -1493,6 +1496,7 @@ async def test_reload_endpoint_admin_only(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg_file))
@@ -1564,6 +1568,7 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     out = tmp_path / "tokens.toml"
@@ -1624,6 +1629,7 @@ async def _enroll_flow(tmp_path, monkeypatch):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1721,6 +1727,7 @@ async def test_enroll_approve_include_based_config_succeeds(tmp_path, monkeypatc
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     cfg.write_text(
@@ -1796,6 +1803,7 @@ async def test_enroll_disabled_returns_403(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1923,6 +1931,7 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -5271,6 +5280,7 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
 
         [targets.gpu03]
         transport = "direct"
@@ -5278,6 +5288,7 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg_path))

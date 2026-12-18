@@ -127,6 +127,9 @@ ssh_targets = ["myTargetHost", "ex_myTargetHost"]
 remote_host = "127.0.0.1"
 remote_port = 2222
 user = "agent"
+# This example target has no container, bundle or provision_command.  Native
+# host access is an explicit opt-in and grants unsandboxed host privileges.
+native_access = true
 # Mandatory for production: pin the development-container host key.  Because a
 # tunnel maps an ephemeral local port to the container, a known_hosts file
 # cannot reliably match; pin the fingerprint instead.  The pinned key is the
@@ -251,6 +254,7 @@ transport = "direct"
 remote_host = "host.containers.internal"
 remote_port = 2222
 user = "agent"
+native_access = true
 known_hosts = "/home/USER/.ssh/known_hosts"
 client_key = "/home/USER/.ssh/terok_hal_task"
 
@@ -259,6 +263,7 @@ ssh_targets = ["secondTarget", "ex_secondTarget"]
 remote_host = "127.0.0.1"
 remote_port = 2222
 user = "agent"
+native_access = true
 host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
 client_key = "/home/USER/.ssh/computemcp_container"
 

@@ -84,6 +84,11 @@ def base_raw() -> dict:
                 "transport": "direct",
                 "user": "agent",
                 "cluster_id": "rosi-cluster",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -1084,6 +1089,11 @@ def test_test_only_removes_submission_only_protocol_flags():
             "legacy": {
                 "transport": "direct",
                 "user": "agent",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
                 "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",

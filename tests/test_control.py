@@ -36,6 +36,7 @@ def make_config_with_target(provision_timeout=900.0):
                 "remote_port": 2222,
                 "user": "agent",
                 "provision_timeout": provision_timeout,
+                "native_access": True,
             }
         }
     )
@@ -144,7 +145,14 @@ async def test_status_separates_long_columns(monkeypatch, capsys, console):
 
     name = "long-ubuntu-nvidia-build"
     route = "compute@login.example.org"
-    gateway = Gateway(make_config(targets={"short": {}, name: {}}))
+    gateway = Gateway(
+        make_config(
+            targets={
+                "short": {"native_access": True},
+                name: {"native_access": True},
+            }
+        )
+    )
     gateway.runtimes[name].active_route = route
     gateway.runtimes[name].state = "connected"
     if console:
@@ -1673,14 +1681,14 @@ def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
     config.write_text(
         'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\n',
+        'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
         encoding="utf-8",
     )
     config.chmod(0o600)
     fragment_text = (
         "# draft fragment\n"
         '[targets.rosi-long]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\n'
+        'remote_port = 2222\nuser = "agent"\nnative_access = true\n'
     )
     fragment = tmp_path / "fragment.toml"
     fragment.write_text(fragment_text, encoding="utf-8")
@@ -1730,7 +1738,7 @@ def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
     config.write_text(
         'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\n',
+        'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
         encoding="utf-8",
     )
     config.chmod(0o600)
@@ -1941,6 +1949,7 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg_path))
