@@ -113,6 +113,7 @@ job_limits = { myTargetHost = 2, secondTarget = 0 }
 [clients.admin]
 token = "REPLACE_WITH_ADMIN_TOKEN"
 targets = ["*"]
+admin = true                 # explicit operator administrator; wildcard targets never imply admin
 
 # ---------------------------------------------------------------------------
 # Targets.  `ssh_targets` are aliases from the local user's SSH config, in
@@ -223,6 +224,8 @@ connect_backoff_max = 60.0
 # client_key = "/home/USER/.ssh/computemcp_container"
 # host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
 # host_key_algorithms = ["ssh-ed25519"]
+# native_access = false                  # explicit opt-in for containerless hosts
+# idle_stop = 0.0                        # stop after idle seconds; 0 disables
 # # Optional: pin the login node host key; unset uses ~/.ssh/known_hosts.
 # # route_host_key_sha256 = "SHA256:REPLACE_WITH_LOGIN_NODE_HOST_KEY_FINGERPRINT"
 # # Gateway reaches the login node via this SSH config alias.
@@ -295,6 +298,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # remote_port = 2222
 # user = "agent"
 # connect_mode = "dedicated"
+# native_access = true                   # containerless host opt-in; unsandboxed access
 # host_key_sha256 = "SHA256:..."
 # client_key = "/home/USER/.ssh/computemcp_container"
 
@@ -556,6 +560,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # storage-root = "/scratch/USER/computemcp"
 # image = "ubuntu:24.04"
 # gpus = ["nvidia"]
+# cpus = 1                               # Docker CPU limit; 0 means no limit
+# memory = "20G"                         # Docker memory limit; 0 or "0" means no limit
 
 # ---------------------------------------------------------------------------
 # Copy-paste skeleton blocks for a Slurm target.
@@ -581,6 +587,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # gpus = ["nvidia"]
 # host-home = "/scratch/USER/computemcp/home"
 # sandbox = true
+# build-location = "login"               # login or compute; compute needs Slurm
 #
 # [targets.X.node]
 # cpus = 24
@@ -598,11 +605,24 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # partition = "REPLACE_WITH_PARTITION_NAME"
 # time = "02:00:00"
 # account = "REPLACE_WITH_ACCOUNT"      # empty/omitted -> no --account
+# qos = "normal"                         # manual QoS option
+# mem = "100G"                           # fixed memory; conflicts with memory mapping
 # ntasks-per-node = 1
 #
 # [targets.X.slurm.sbatch-map]
 # nodes = "nodes"
 # gpus-per-node = "gres"
+# cpus-per-node = "cpus-per-task"
+# memory-per-node = "mem"
+# exclusive = "exclusive"
+#
+# [targets.X.slurm.srun]
+# ntasks-per-node = 1
+# account = ""                           # empty/omitted -> no --account
+# cpu-bind = "none"
+#
+# [targets.X.slurm.srun-map]
+# nodes = "nodes"
 # cpus-per-node = "cpus-per-task"
 
 # ---------------------------------------------------------------------------
@@ -714,7 +734,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #  [targets.myTargetHost-managed.slurm.queues.cpu]
 #  partition = "cpu"
 #  account = "proj"
-#  qos = "normal"
+#  use-site-qos = true                    # explicit site default QoS
 #  max-nodes = 1
 #  max-gpus-per-node = 0
 #  max-cpus-per-node = 64
@@ -815,12 +835,15 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # max-active-jobs = 3
 # max-total-nodes = 4
 # max-total-gpus = 16
+# max-total-cpus = 384
+# max-total-memory = "1024000M"
 #
 #  Client grants.  Missing or empty allowed_queues denies named queues; never
 #  falls back to the base partition.  The default queue must be granted.
 #  queue_limits values are non-negative integers (0 denies that queue).
 # [clients.managed-example]
 # token = "REPLACE_WITH_MANAGED_EXAMPLE_TOKEN"
+# token_hash = "sha256:REPLACE_WITH_64_HEX"   # alternative to inline token
 # targets = ["myTargetHost-managed"]
 # label = "managed queue example"
 # job_limits = { myTargetHost-managed = 2 }
@@ -859,8 +882,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # Uncomment a v2 block only in a copy that has `config-version = 2` in its
 # entry file, and remove the conflicting legacy v1 forms above. Complete
 # synthetic fixture: examples/config-v2.example.toml. Full schema, examples,
-# migration, rollback, security boundaries, limits, site checklist and the
-# QE01-QE23 summary: docs/config-v2.md.
+# migration, rollback, security boundaries, limits and site checklist:
+# docs/config-v2.md.
 #
 # Ownership: target T owns login/route/bundle/runtime/storage-root, common
 # settings and optional reusable recipes; queue Q owns physical partition,
@@ -918,6 +941,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # timeout-seconds = 10
 # max-output-bytes = 262144
 # cache-seconds = 30
+# accounting-lookback-seconds = 86400    # sacct binding-recovery lookback
 #
 # Discovery fields live in T.slurm.inspect.fields (no v2 slurm.discovery list).
 # Test policy lives under each queue as Q.test (no v2 slurm.tests table):
@@ -936,8 +960,11 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # [targets.myTargetHost-v2.environments.development]
 # image = "docker://ubuntu:24.04"
 # gpus = ["nvidia"]
+# sandbox = false
 # container_user = "developer"
 # build-location = "login"
+# architecture = "x86_64"
+# root_mode = "fakeroot"
 # build-revision = "recipe-2026-01"
 #
 # Full runnable queue Q with policy, node shape, independent login/compute
@@ -948,15 +975,17 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # queue entry plus enabled T.slurm.inspect. Promotion grants no client rights.
 # [targets.myTargetHost-v2.queues.gpu-v100]
 # partition = "gpu-v100-int"
-# account = "project123"
-# qos = "normal"
+# use-site-account = true                # explicit site default account
+# use-site-qos = true                    # explicit site default QoS
 # default-environment = "development"    # required when >1 local env; sole env may be implicit
 # default-time = "01:00:00"
-# max-time = "12:00:00"
-# max-nodes = 2
-# max-gpus-per-node = 4
-# max-cpus-per-node = 48
-# max-mem-per-node = "300000M"
+#
+# [targets.myTargetHost-v2.queues.gpu-v100.limits]
+# nodes = 2                              # mandatory queue node ceiling
+# time = "12:00:00"                      # mandatory queue walltime ceiling
+# gpus-per-node = 4                      # optional; omitted derives from resolved node
+# cpus-per-node = 48                     # optional; omitted derives from resolved node
+# mem-per-node = "300000M"               # optional; omitted derives from resolved node
 #
 # [targets.myTargetHost-v2.queues.gpu-v100.node]
 # cpus = 48
@@ -967,6 +996,18 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 # compute = ["source /etc/profile.d/modules.sh", "module load apptainer", "module load openmpi/4.1"]   # multi-line allowed
 #
+# [targets.myTargetHost-v2.queues.gpu-v100.allocation]
+# default-gpus = 1
+# default-cpus = 4
+# single-node = "gpu-proportional"
+# multi-node = "full"
+# max-nodes = 2
+#
+# [targets.myTargetHost-v2.queues.gpu-v100.stages.sbatch]
+# ntasks-per-node = 1
+# [targets.myTargetHost-v2.queues.gpu-v100.stages.srun]
+# ntasks-per-node = 1
+#
 # [targets.myTargetHost-v2.queues.gpu-v100.environments.development]
 # architecture = "x86_64"
 # root_mode = "fakeroot"
@@ -974,6 +1015,14 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # build-revision = "dev-rebuild-2026-01" # optional local override; rotates generation
 # gpus-per-node = 1
 # walltime = "02:00:00"
+# image = "docker://ubuntu:24.04"
+# gpus = ["nvidia"]
+# sandbox = false
+# build-location = "login"
+# container_user = "developer"
+# nodes = 1
+# cpus-per-node = 4
+# mem-per-node = "64000M"
 #
 # Clean mode requires an operator-prepared immutable SIF and expected digest;
 # it uses --fakeroot --containall --writable-tmpfs (not strictly read-only, no
@@ -1030,11 +1079,10 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # additive only within explicit queues; omit an alias to hide it.
 # [clients.alpaka]
 # label = "Alpaka development"
-# # Optional explicit operator identity (v2-only boolean): authorizes admin
-# # routes such as reload/enrollment approval only; never grants target,
-# # queue or environment access and never widens limits. Legacy v1 admins
-# # remain targets = ["*"].
-# # admin = true
+# token_hash = "sha256:REPLACE_WITH_64_HEX"   # alternative to token_file entry
+# # admin is an explicit operator boolean in both schemas; wildcard targets and
+# # access entries never imply admin. Set it only on an explicit operator client
+# # (see the operator example below); it never grants target/queue access.
 # [clients.alpaka.access.myTargetHost-v2]
 # max-jobs = 2
 # shared-create = false                  # creation also needs shared-use, env grant and positive caps
@@ -1044,6 +1092,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # [clients.alpaka.access.myTargetHost-v2.queues.gpu-v100]
 # environments = ["development", "benchmark"]
 # max-jobs = 2
+# test = false                           # bounded TEST_ONLY only
+# associations = false                   # requires inspect.fields own-associations
 # shared-use = false                     # allows fixed shared preview/attach with env grant
 # [clients.restricted]
 # label = "Development only"
@@ -1059,6 +1109,56 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # max-active-jobs = 2
 # max-total-nodes = 2
 # max-total-gpus = 8
+# max-total-cpus = 64
+# max-total-memory = "256000M"
+#
+# Explicit operator client (comments only): admin is a strict boolean, never
+# implied by a wildcard or access grant, and authorizes admin routes only.
+# [clients.operator]
+# label = "Gateway operator"
+# admin = true
+# [clients.operator.access.myTargetHost-v2]
+# max-jobs = 1
+# [clients.operator.access.myTargetHost-v2.queues.gpu-v100]
+# environments = ["development"]
+# max-jobs = 1
+#
+# Locked presets (config v2; comments only). Definitions fix target, queue,
+# environment and optional lock paths; inherits chains from a parent preset.
+# A client presets grant exposes an alias with max-jobs and grants no access
+# without an explicit grant.
+# [presets.my-short]
+# target = "myTargetHost-v2"
+# queue = "gpu-v100"
+# environment = "development"
+# [presets.my-short.allocation]
+# nodes = 1
+# mode = "gpu-proportional"
+# gpus-per-node = 1
+# cpus-per-node = 4
+# mem-per-node = "64000M"
+# [presets.my-short.slurm.sbatch]
+# time = "00:15:00"
+# [presets.my-derived]
+# inherits = "my-short"
+# [presets.my-derived.slurm.sbatch]
+# time = "00:20:00"
+# [clients.alpaka.presets.my-short]
+# max-jobs = 1
+#
+# Non-Slurm containerless native host (config v2; explicit opt-in only):
+# [targets.nativeHost]
+# ssh_targets = ["nativeHost"]
+# native_access = true
+# user = "routeuser"
+# container_user = "nativeuser"
+# remote_host = "127.0.0.1"
+# remote_port = 22
+# client_key = "/home/USER/.ssh/computemcp_host"
+# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"
+# host_key_algorithms = ["ssh-ed25519"]
+# [clients.alpaka.access.nativeHost]
+# max-jobs = 1
 #
 # Host-key trust and accepted pins:
 # - Route trust (route_host_key_sha256/known_hosts) is separate from container
@@ -1124,10 +1224,10 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   `managed_binding_v1`, `build_manifest_v2`); an old helper returns explicit
 #   unsupported/binding failure with no numeric cancel fallback. Helper
 #   capabilities also include stdout_stderr_separated and test_only_estimate;
-#   parser version is computemcp-slurm-ops-parser-v3 with parser_versions for
-#   squeue-delimited-v3, sacct-delimited-v2, squeue-binding-v2 and
-#   sacct-binding-v2; scheduler children run with fixed TZ=UTC and stdout/
-#   stderr are drained separately. Roll back by freezing
+#   parser version is computemcp-slurm-ops-parser-v4 with parser_versions for
+#   squeue-delimited-v4, sacct-delimited-v3, sacctmgr-delimited-v1,
+#   squeue-binding-v3, sacct-binding-v3 and sbatch-delimited-v1; scheduler
+#   children run with fixed TZ=UTC and stdout/stderr are drained separately. Roll back by freezing
 #   new admissions/probes, reconciling/draining active jobs, then restoring
 #   compatible config/clients; never restore a stale quota snapshot over live
 #   allocations, never delete job state/deployment directories, and keep the
@@ -1135,5 +1235,4 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   config-write, no secrets/hooks/pins in drafts, no privileged local keys or
 #   scheduler injection, hidden/absent names indistinguishable. Site-dependent
 #   checks are fake-tested only; complete the site checklist before enabling.
-#   Unsupported/deferred scope and QE01-QE23 summary: docs/config-v2.md. The
-#   row-by-row status matrix is docs/acceptance-matrix.md.
+#   Unsupported/deferred scope is documented in docs/config-v2.md.

@@ -11,8 +11,10 @@ token is stored hashed, and that a bad append rolls back.
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -3040,3 +3042,939 @@ def test_presets_bootstrap_never_creates_aliases(tmp_path):
         getattr(client, "preset_grants", {}) == {}
         for client in cfg.clients.values()
     )
+
+
+# ---------------------------------------------------------------------------
+# R8: deterministic answers, prompt-time validation and commented-option
+# coverage for the expanded config v2 surface.
+# ---------------------------------------------------------------------------
+def _v2_bootstrap_answers():
+    return [
+        "127.0.0.1", "2222", "n",          # server
+        "y",                                # set up a target
+        "rosi", "tunnel", "rosi", "agent", "/k", "", "n", "n",
+        "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
+        "y", "",                            # bundle + pre-provision env
+        "y", "direct", "y",                 # slurm + node capacities
+        "24", "4", "378000M", "", "", "1", "gpu", "01:00:00", "proj", "",
+        "short", "gpu-debug", "proj", "normal", "development",
+        "docker://ubuntu:24.04", "00:30:00", "00:10:00", "rosi-site",
+        "n",                                # no second target
+    ]
+
+
+def _collect_table_keys(text):
+    """Return {table: {"active": set, "commented": set}} for a TOML-ish file."""
+    active: dict[str, set[str]] = {}
+    commented: dict[str, set[str]] = {}
+    active_table = ""
+    comment_table = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# ["):
+            match = re.match(r"#\s+\[([^\]]+)\]$", line)
+            if match:
+                comment_table = match.group(1).strip()
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            active_table = line[1:-1].strip()
+            comment_table = active_table
+            continue
+        if line.startswith("#"):
+            match = re.match(r"#\s+([A-Za-z][A-Za-z0-9_-]*)\s*=", line)
+            if match:
+                commented.setdefault(comment_table, set()).add(match.group(1))
+            continue
+        match = re.match(r'([A-Za-z][A-Za-z0-9_-]*|"[^"]+")\s*=', line)
+        if match:
+            active.setdefault(active_table, set()).add(match.group(1).strip('"'))
+    return {
+        table: {
+            "active": active.get(table, set()),
+            "commented": commented.get(table, set()),
+        }
+        for table in set(active) | set(commented)
+    }
+
+
+def _active_table_commented_options(text):
+    """Commented option lines that belong to the currently active table."""
+    lines = text.splitlines()
+    active_table = ""
+    comment_table = ""
+    found = []
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# ["):
+            match = re.match(r"#\s+\[([^\]]+)\]$", line)
+            if match:
+                comment_table = match.group(1).strip()
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            active_table = line[1:-1].strip()
+            comment_table = active_table
+            continue
+        if line.startswith("#"):
+            match = re.match(r"#\s+([A-Za-z][A-Za-z0-9_-]*)\s*=", line)
+            if match and comment_table == active_table:
+                candidate = line[1:].strip()
+                try:
+                    tomllib.loads(candidate)
+                except tomllib.TOMLDecodeError:
+                    continue
+                found.append((index, raw, match.group(1), active_table))
+            continue
+        comment_table = active_table
+    return lines, found
+
+
+def _discovery_corpus(tmp_path):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-token") + '"\n'
+    )
+    v1_main = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=("*",),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+    )
+    v2_default_main = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access={},
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+    )
+    v2_active_main = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label="Alpaka",
+        token_file=str(tokens),
+        config_version=2,
+        client_access=_v2_grants(),
+        client_resource_limits={"rosi-site": {"max-active-jobs": 2}},
+    )
+    v2_comments_only_target = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="$HOME/computemcp",
+        bundle=True,
+        use_slurm=True,
+    )
+    return {
+        "v1_main": v1_main,
+        "v1_full_target": render_target_file(_full_target()),
+        "v1_managed_target": render_target_file(_managed_target_answers()),
+        "v1_plain_target": render_target_file(_discovery_target()),
+        "v2_main": v2_default_main,
+        "v2_active_main": v2_active_main,
+        "v2_target": render_target_file(
+            _v2_target_answers(with_gpu_hidden=True), config_version=2
+        ),
+        "v2_comments_only_target": render_target_file(
+            v2_comments_only_target, config_version=2
+        ),
+    }
+
+
+def _has_manifest_key(text, key, default):
+    leaf = key.split(".")[-1]
+    if re.search(rf"(?m)^\s*#?\s*{re.escape(leaf)}\s*=", text):
+        return True
+    # Table-valued options appear as table headers (or in prose notes).
+    return isinstance(default, dict) and key in text
+
+
+def test_answers_file_and_env_support_deterministic_generation(tmp_path, monkeypatch):
+    from compute_mcp.setup import (
+        SETUP_ANSWERS_ENV,
+        Wizard,
+        WizardAbort,
+        load_answers_file,
+        run_bootstrap,
+        run_add_target,
+    )
+
+    answers = _bootstrap_answers()
+    json_path = tmp_path / "answers.json"
+    json_path.write_text(json.dumps({"answers": answers}))
+    toml_path = tmp_path / "answers.toml"
+    toml_path.write_text("answers = " + json.dumps(answers) + "\n")
+    assert load_answers_file(json_path) == answers
+    assert load_answers_file(toml_path) == answers
+
+    bool_path = tmp_path / "bools.json"
+    bool_path.write_text(json.dumps([True, False, 2222, "x"]))
+    assert load_answers_file(bool_path) == ["y", "n", "2222", "x"]
+
+    quiet = lambda *args, **kwargs: None
+    config_path = tmp_path / "json" / "config.toml"
+    assert run_bootstrap(
+        config_path, answers=json_path, wizard=None
+    ) in (0,)
+    cfg = load_config(config_path)
+    assert cfg.clients["admin"].admin is True
+    assert "rosi" in cfg.targets
+
+    env_path = tmp_path / "env" / "config.toml"
+    monkeypatch.setenv(SETUP_ANSWERS_ENV, str(toml_path))
+    assert (
+        run_bootstrap(
+            env_path,
+            wizard=Wizard(terminal=False, print_fn=quiet),
+        )
+        == 0
+    )
+    load_config(env_path)
+    assert Wizard(terminal=False, print_fn=quiet).remaining_answers is not None
+
+    # add-target also accepts deterministic answers.
+    base_path = tmp_path / "add" / "config.toml"
+    run_bootstrap(
+        base_path, wizard=_wizard(["127.0.0.1", "2222", "n", "n"])
+    )
+    add_answers = [
+        "hal", "direct", "10.0.0.5", "2222", "agent", "", "n", "n", "n"
+    ]
+    assert run_add_target(base_path, answers=add_answers) == 0
+    added = load_config(base_path)
+    assert "hal" in added.targets
+    assert added.targets["hal"].native_access is True
+
+    with pytest.raises(WizardAbort, match="does not exist"):
+        load_answers_file(tmp_path / "missing.toml")
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json")
+    with pytest.raises(WizardAbort, match="not valid JSON"):
+        load_answers_file(bad_json)
+    missing = tmp_path / "missing.toml"
+    missing.write_text("foo = 1\n")
+    with pytest.raises(WizardAbort, match="answers"):
+        load_answers_file(missing)
+    bad_value = tmp_path / "bad-value.json"
+    bad_value.write_text(json.dumps([None]))
+    with pytest.raises(WizardAbort):
+        load_answers_file(bad_value)
+
+    with pytest.raises(WizardAbort, match="answers ended"):
+        run_bootstrap(tmp_path / "exhaust" / "config.toml", answers=["127.0.0.1"])
+    with pytest.raises(WizardAbort, match=r"answers\[2\]"):
+        run_bootstrap(
+            tmp_path / "bad-port" / "config.toml",
+            answers=["127.0.0.1", "70000", "n", "n"],
+        )
+    with pytest.raises(WizardAbort, match="either wizard or answers"):
+        run_bootstrap(
+            tmp_path / "both" / "config.toml",
+            wizard=_wizard([]),
+            answers=[],
+        )
+
+
+def test_prompt_time_validation_for_ports_durations_and_memory():
+    from compute_mcp.setup import collect_target
+    from compute_mcp.setup import _validate_memory_quantity
+
+    assert (
+        _wizard(["70000", "2222"]).ask_int(
+            "Port", default=2222, minimum=1, maximum=65535
+        )
+        == 2222
+    )
+    assert _validate_memory_quantity("378000M") is None
+    assert _validate_memory_quantity("not-a-memory") is not None
+    assert (
+        _wizard(["bogus", "378000M"]).ask(
+            "Memory", required=False, validator=_validate_memory_quantity
+        )
+        == "378000M"
+    )
+
+    # The v2 queue default-time validator rejects default > max at prompt time
+    # and reprompts instead of failing only after all questions were answered.
+    values = [
+        "rosi", "tunnel", "rosi", "agent", "/k", "", "n", "n",
+        "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
+        "y", "",
+        "y", "direct", "y",
+        "24", "4", "378000M", "", "", "1", "gpu", "01:00:00", "proj", "",
+        "short", "gpu-debug", "proj", "normal", "development",
+        "docker://ubuntu:24.04", "00:30:00",
+        "01:00:00", "00:10:00",          # invalid then valid default-time
+        "rosi-site",
+    ]
+    answers = collect_target(
+        _wizard(values), set(), config_version=2
+    )
+    profile = answers.queue_profiles[0]
+    assert profile.max_time == "00:30:00"
+    assert profile.default_time == "00:10:00"
+    assert answers.resource_pool == "rosi-site"
+
+
+def test_v2_bootstrap_answers_creates_default_pool_nested_limits_and_explicit_admin(tmp_path):
+    from compute_mcp.setup import Wizard
+
+    quiet = lambda *args, **kwargs: None
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(
+        config_path,
+        config_version=2,
+        wizard=Wizard(answers=_v2_bootstrap_answers(), terminal=False, print_fn=quiet),
+    )
+    assert rc == 0
+    cfg = load_config(config_path)
+    assert cfg.config_version == 2
+    assert set(cfg.targets) == {"rosi"}
+    assert set(cfg.resource_pools) == {"rosi-site"}
+    assert set(cfg.clients) == {"admin"}
+    assert cfg.clients["admin"].admin is True
+    assert cfg.clients["admin"].slurm_policy.access == {}
+
+    main_text = config_path.read_text()
+    assert "admin = true" in main_text
+    assert "admin = true" in [
+        line.split("#", 1)[0].strip() for line in main_text.splitlines()
+    ]
+    assert "# [drafts]" in main_text
+    assert "# [pagination]" in main_text
+    assert "presets" in main_text.lower()
+    assert "native_access = true" not in (tmp_path / "systems" / "rosi.toml").read_text()
+
+    target_text = (tmp_path / "systems" / "rosi.toml").read_text()
+    parsed = tomllib.loads(target_text)
+    queue = parsed["targets"]["rosi"]["queues"]["short"]
+    assert queue["limits"] == {"nodes": 1, "time": "00:30:00"}
+    assert "# gpus-per-node = 4" in target_text
+    assert "# cpus-per-node = 24" in target_text
+    assert '# mem-per-node = "378000M"' in target_text
+    assert "config-version" not in target_text
+
+    # A new pool name in add-target is rejected at prompt time when pools
+    # already exist, keeping the existing config valid.
+    from compute_mcp.setup import collect_target
+
+    with pytest.raises(WizardAbort, match="existing resource pool"):
+        collect_target(
+            Wizard(
+                answers=[
+                    "hal", "tunnel", "hal", "agent", "/k", "", "n", "n",
+                    "y", "apptainer", "/scratch/u/computemcp",
+                    "docker://ubuntu:24.04", "", "y", "", "y", "direct",
+                    "y", "24", "4", "378000M", "", "", "1", "gpu",
+                    "01:00:00", "proj", "", "short", "gpu-debug", "proj",
+                    "normal", "development", "docker://ubuntu:24.04",
+                    "00:30:00", "00:10:00", "unknown-pool",
+                ],
+                terminal=False,
+                print_fn=quiet,
+            ),
+            set(),
+            config_version=2,
+            existing_resource_pools=("rosi-site",),
+        )
+
+
+def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defaults(tmp_path):
+    from compute_mcp.setup import SCHEMA_OPTIONAL_KEYS
+
+    corpus = _discovery_corpus(tmp_path)
+    generated_text = "\n".join(corpus.values())
+    examples_text = (
+        (Path(__file__).resolve().parents[1] / "config.example.toml").read_text()
+        + "\n"
+        + (Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml").read_text()
+    )
+    assert SCHEMA_OPTIONAL_KEYS
+    for group, entries in SCHEMA_OPTIONAL_KEYS.items():
+        assert entries, f"manifest group {group} is empty"
+        for key, default, hint in entries:
+            assert hint, f"{group}.{key} lacks a discovery hint"
+    # Shipped examples must expose every schema option, active or commented.
+    missing_examples = []
+    for group, entries in SCHEMA_OPTIONAL_KEYS.items():
+        for key, default, _hint in entries:
+            if not _has_manifest_key(examples_text, key, default):
+                missing_examples.append(f"{group}:{key}")
+    assert not missing_examples, missing_examples
+    # Generated configuration exposes every option except the intentionally
+    # preferred-out inline token spelling (token_file is rendered instead) and
+    # preset definitions/grants (mentioned in prose here, shown concretely in
+    # the shipped examples).
+    generated_skip = {
+        ("client_v1", "token"),
+        ("client_v2", "token"),
+        ("preset_definition", "target"),
+        ("preset_definition", "inherits"),
+        ("preset_definition", "queue"),
+        ("preset_definition", "environment"),
+        ("preset_definition", "allocation.nodes"),
+        ("preset_definition", "allocation.mode"),
+        ("preset_definition", "allocation.gpus-per-node"),
+        ("preset_definition", "allocation.cpus-per-node"),
+        ("preset_definition", "allocation.mem-per-node"),
+        ("preset_definition", "slurm.sbatch.time"),
+        ("preset_grant", "max-jobs"),
+    }
+    missing_generated = []
+    for group, entries in SCHEMA_OPTIONAL_KEYS.items():
+        for key, default, _hint in entries:
+            if (group, key) in generated_skip:
+                continue
+            if not _has_manifest_key(generated_text, key, default):
+                missing_generated.append(f"{group}:{key}")
+    assert not missing_generated, missing_generated
+    assert "presets" in corpus["v2_main"].lower()
+
+    # No key may appear both active and commented in the same table.
+    for name, text in corpus.items():
+        for table, keys in _collect_table_keys(text).items():
+            overlap = keys["active"] & keys["commented"]
+            assert not overlap, f"{name} table {table}: {sorted(overlap)}"
+    for path in (
+        Path(__file__).resolve().parents[1] / "config.example.toml",
+        Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml",
+    ):
+        for table, keys in _collect_table_keys(path.read_text()).items():
+            overlap = keys["active"] & keys["commented"]
+            assert not overlap, f"{path.name} table {table}: {sorted(overlap)}"
+
+    # No hidden admin/native defaults.
+    assert "admin = true" not in corpus["v1_main"]
+    assert "admin = false" in corpus["v1_main"]
+    assert "native_access = true" not in corpus["v1_plain_target"]
+    assert "# native_access = false" in corpus["v1_plain_target"]
+    parsed_v1_example = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "config.example.toml").read_text()
+    )
+    active_admins = [
+        client_id
+        for client_id, client in parsed_v1_example["clients"].items()
+        if client.get("admin") is True
+    ]
+    assert active_admins == ["admin"]
+    parsed_v2_example = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml").read_text()
+    )
+    assert not [
+        client_id
+        for client_id, client in parsed_v2_example["clients"].items()
+        if client.get("admin") is True
+    ]
+    v2_example_text = (
+        Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml"
+    ).read_text()
+    assert "# [clients.operator]" in v2_example_text
+    assert "# admin = true" in v2_example_text
+    assert "Review-remediation" not in v2_example_text
+    assert "docs/acceptance-matrix.md" not in (
+        Path(__file__).resolve().parents[1] / "config.example.toml"
+    ).read_text()
+    assert "QE01-QE23" not in (
+        Path(__file__).resolve().parents[1] / "config.example.toml"
+    ).read_text()
+
+    # The v2 example uses nested limits (no active flat caps) and keeps the
+    # optional per-node ceilings discoverable as comments.
+    v2_target = parsed_v2_example["targets"]["rosi"]
+    for queue_alias in ("gpu-v100", "gpu-h100"):
+        queue = v2_target["queues"][queue_alias]
+        assert "limits" in queue and "nodes" in queue["limits"] and "time" in queue["limits"]
+        for flat in (
+            "max-nodes",
+            "max-gpus-per-node",
+            "max-cpus-per-node",
+            "max-mem-per-node",
+            "max-time",
+        ):
+            assert flat not in queue
+    assert "# gpus-per-node = 4" in v2_example_text
+    assert "# cpus-per-node = 48" in v2_example_text
+    assert '# mem-per-node = "300000M"' in v2_example_text
+
+
+def test_exhaustive_active_table_uncomment_sweep_v1_v2_and_examples(tmp_path):
+    """Every commented option in an active table loads when uncommented alone.
+
+    Contextually exclusive alternatives (use-site account/QoS next to named
+    account/QoS, fixed stage mem next to the managed memory mapping, and
+    clean-image/image-digest outside clean root_mode) are skipped here and
+    exercised in their valid contexts elsewhere.
+    """
+    quiet = lambda *args, **kwargs: None
+    exercised = 0
+    failures = []
+    target_cases = [
+        (_full_target(), 1),
+        (_discovery_target(), 1),
+        (_managed_target_answers(), 1),
+        (_v2_target_answers(with_gpu_hidden=True), 2),
+    ]
+    for answers, version in target_cases:
+        work = tmp_path / f"target-{answers.name}-v{version}"
+        work.mkdir(parents=True, exist_ok=True)
+        tokens = work / "tokens.toml"
+        tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+        main_text = render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=("*",) if version == 1 else (),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path(answers.name)],
+            config_version=version,
+            client_access={} if version == 2 else None,
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+        config_path = work / "config.toml"
+        config_path.write_text(main_text)
+        write_target_file(work, answers, config_version=version)
+        load_config(config_path)
+        target_path = work / "systems" / f"{answers.name}.toml"
+        original = target_path.read_text()
+        lines, candidates = _active_table_commented_options(original)
+        table_keys = _collect_table_keys(original)
+        for index, _raw, key, table in candidates:
+            active_keys = table_keys.get(table, {}).get("active", set())
+            if key in ("use-site-account", "use-site-qos") and (
+                "account" in active_keys or "qos" in active_keys
+            ):
+                continue
+            if key == "mem" and "queues" in original:
+                continue
+            if key in ("clean-image", "image-digest") and "root_mode = \"clean\"" not in original:
+                continue
+            exercised += 1
+            variant = lines.copy()
+            variant[index] = lines[index].lstrip()[1:].lstrip()
+            target_path.write_text("\n".join(variant) + "\n")
+            try:
+                load_config(config_path)
+            except ConfigError as exc:
+                failures.append(f"{answers.name} [{table}] {key}: {exc}")
+            finally:
+                target_path.write_text(original)
+    # Main config active-table options (server/ssh/sessions/client).
+    work = tmp_path / "main"
+    work.mkdir()
+    tokens = work / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    for version in (1, 2):
+        main_text = render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=("*",) if version == 1 else (),
+            client_label=None,
+            token_file=str(tokens),
+            config_version=version,
+            client_access={} if version == 2 else None,
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+        config_path = work / "config.toml"
+        original = main_text
+        lines, candidates = _active_table_commented_options(original)
+        for index, _raw, key, table in candidates:
+            exercised += 1
+            config_path.write_text(original)
+            variant = lines.copy()
+            variant[index] = lines[index].lstrip()[1:].lstrip()
+            config_path.write_text("\n".join(variant) + "\n")
+            try:
+                load_config(config_path, token_file=str(tokens))
+            except ConfigError as exc:
+                failures.append(f"main v{version} [{table}] {key}: {exc}")
+    # Shipped v2 example: every active-table commented option loads alone.
+    work = tmp_path / "example"
+    work.mkdir()
+    tokens = work / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'
+        'restricted = "synthetic-v2-restricted"\n'
+    )
+    example = (
+        Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml"
+    )
+    original = example.read_text()
+    example_path = work / "config.toml"
+    example_path.write_text(original)
+    lines, candidates = _active_table_commented_options(original)
+    for index, _raw, key, table in candidates:
+        exercised += 1
+        variant = lines.copy()
+        variant[index] = lines[index].lstrip()[1:].lstrip()
+        example_path.write_text("\n".join(variant) + "\n")
+        try:
+            load_config(example_path, token_file=str(tokens))
+        except ConfigError as exc:
+            failures.append(f"v2 example [{table}] {key}: {exc}")
+        finally:
+            example_path.write_text(original)
+    assert exercised > 150
+    assert not failures, "uncommentable commented options:\n" + "\n".join(failures)
+
+
+def test_v2_commented_blocks_and_nested_limit_overrides_load(tmp_path):
+    quiet = lambda *args, **kwargs: None
+    from compute_mcp.setup import (
+        QueueEnvironmentAnswers,
+        _commented_v2_policy_snippet,
+    )
+
+    # Example v2 nested per-node limit comments each load when uncommented.
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'
+        'restricted = "synthetic-v2-restricted"\n'
+    )
+    example_text = (
+        Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml"
+    ).read_text()
+    example_path = tmp_path / "example.toml"
+    for line, value in (
+        ("# gpus-per-node = 4", ("gpus-per-node", 4)),
+        ("# cpus-per-node = 48", ("cpus-per-node", 48)),
+        ('# mem-per-node = "300000M"', ("mem-per-node", 300000)),
+    ):
+        variant = example_text.replace(line, line[2:], 1)
+        example_path.write_text(variant)
+        cfg = load_config(example_path, token_file=str(tokens))
+        queue = cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"]
+        assert getattr(
+            queue,
+            {
+                "gpus-per-node": "max_gpus_per_node",
+                "cpus-per-node": "max_cpus_per_node",
+                "mem-per-node": "max_mem_mib_per_node",
+            }[value[0]],
+        ) == value[1]
+
+    # Generated v2 main: commented drafts, pagination, pools and access blocks
+    # all uncomment into valid loadable configuration.
+    main_work = tmp_path / "main"
+    main_work.mkdir()
+    main_tokens = main_work / "tokens.toml"
+    main_tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    minimal = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(main_tokens),
+        config_version=2,
+        client_access={},
+    )
+    lines = minimal.splitlines()
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("# [drafts]")
+    )
+    end = next(
+        i for i, line in enumerate(lines) if line.startswith("# [pagination]")
+    )
+    pool_start = next(
+        i for i, line in enumerate(lines) if line.startswith("# [resource_pools.rosi-site]")
+    )
+    def _uncomment_option_lines(source_lines, block_start, block_end):
+        out = list(source_lines)
+        for i in range(block_start, block_end):
+            line = source_lines[i]
+            if line == "#":
+                out[i] = ""
+                continue
+            if not line.startswith("# "):
+                continue
+            candidate = line[2:]
+            try:
+                tomllib.loads(candidate)
+            except tomllib.TOMLDecodeError:
+                continue
+            out[i] = candidate
+        return out
+
+    # Uncomment drafts block, pagination block and pool block as units.
+    uncommented = list(lines)
+    for block_start, block_end in (
+        (start, end),
+        (end, pool_start),
+        (pool_start, len(lines)),
+    ):
+        uncommented = _uncomment_option_lines(uncommented, block_start, block_end)
+    config_path = main_work / "config.toml"
+    config_path.write_text("\n".join(uncommented) + "\n")
+    cfg = load_config(config_path, token_file=str(main_tokens))
+    assert cfg.draft_defaults is not None
+    assert cfg.pagination.default == 100
+    assert "rosi-site" in cfg.resource_pools
+
+    # Generated v2 target: optional per-node limits comments and commented
+    # optional queue subtable blocks load when uncommented.
+    target_work = tmp_path / "target"
+    target_work.mkdir()
+    target_tokens = target_work / "tokens.toml"
+    target_tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(target_tokens),
+        include=[target_relative_path(answers.name)],
+        config_version=2,
+        client_access=_v2_grants(),
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+    )
+    target_config = target_work / "config.toml"
+    target_config.write_text(main_text)
+    write_target_file(target_work, answers, config_version=2)
+    target_path = target_work / "systems" / f"{answers.name}.toml"
+    target_text = target_path.read_text()
+    # Uncomment each optional limits per-node key in queue gpu-v100.
+    for comment, attr, expected in (
+        ("# gpus-per-node = 4  # optional; omitted derives from the resolved node",
+         "max_gpus_per_node", 4),
+        ("# cpus-per-node = 48  # optional; omitted derives from the resolved node",
+         "max_cpus_per_node", 48),
+        ('# mem-per-node = "300000M"  # optional; omitted derives from the resolved node',
+         "max_mem_mib_per_node", 300000),
+    ):
+        variant = target_text.replace(comment, comment[2:], 1)
+        target_path.write_text(variant)
+        cfg = load_config(target_config)
+        queue = cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"]
+        assert getattr(queue, attr) == expected
+    target_path.write_text(target_text)
+
+    # Uncomment commented optional queue test block (whole table) and load.
+    test_start = target_text.index(
+        "# [targets.rosi.queues.gpu-v100.test]"
+    )
+    test_end = target_text.index(
+        "[targets.rosi.queues.gpu-v100.environments.development]", test_start
+    )
+    variant = target_text[:test_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in target_text[test_start:test_end].splitlines()
+    ) + "\n\n" + target_text[test_end:]
+    target_path.write_text(variant)
+    cfg = load_config(target_config)
+    assert cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].test is not None
+    target_path.write_text(target_text)
+
+    # Uncomment commented queue allocation block and load.
+    alloc_start = target_text.index(
+        "# [targets.rosi.queues.gpu-v100.allocation]"
+    )
+    alloc_end = target_text.index(
+        "# Optional complete queue-local stage replacement", alloc_start
+    )
+    variant = target_text[:alloc_start] + "\n".join(
+        line[2:] if line.startswith("# ") else line
+        for line in target_text[alloc_start:alloc_end].splitlines()
+    ) + "\n" + target_text[alloc_end:]
+    target_path.write_text(variant)
+    cfg = load_config(target_config)
+    alloc = cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].allocation
+    assert alloc.single_node == "gpu-proportional"
+    assert alloc.max_nodes == 2
+    target_path.write_text(target_text)
+
+    # The comments-only v2 target snippet remains comments only and uncomments
+    # into a valid target when the resource pool is present.
+    snippet = _commented_v2_policy_snippet("rosi")
+    assert all(line.startswith("#") for line in snippet)
+    assert "config-version" not in "\n".join(snippet)
+    assert "host_key_sha256" not in "\n".join(snippet)
+    assert "token" not in "\n".join(snippet)
+
+    # Rendered presets definitions/grants load through the real loader.
+    preset_answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/operator/computemcp",
+        bundle=True,
+        use_slurm=True,
+        node_cpus=24,
+        node_gpus=4,
+        node_memory="378000M",
+        allocation_single="gpu-proportional",
+        allocation_multi="full",
+        allocation_max_nodes=2,
+        sbatch_time="00:30:00",
+        cluster_id="cluster",
+        resource_pool="rosi-site",
+        default_queue="short",
+        queue_profiles=(
+            QueueProfileAnswers(
+                name="short",
+                partition="gpu-debug",
+                account="proj",
+                qos="debug",
+                max_nodes=1,
+                max_time="00:30:00",
+                default_time="00:10:00",
+                default_environment="development",
+                environments=(
+                    QueueEnvironmentAnswers(
+                        name="development",
+                        image="docker://ubuntu:24.04",
+                        architecture="x86_64",
+                        gpus_per_node=1,
+                        host_key_sha256="SHA256:" + "b" * 40,
+                    ),
+                ),
+            ),
+        ),
+    )
+    preset_work = tmp_path / "presets"
+    preset_work.mkdir()
+    preset_tokens = preset_work / "tokens.toml"
+    preset_tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    write_target_file(preset_work, preset_answers, config_version=2)
+    preset_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(preset_tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access={
+            "rosi": {
+                "max-jobs": 2,
+                "queues": {
+                    "short": {"environments": ["development"], "max-jobs": 1}
+                },
+            }
+        },
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        preset_definitions={
+            "short-1": {
+                "target": "rosi",
+                "queue": "short",
+                "environment": "development",
+                "allocation": {"nodes": 1, "gpus-per-node": 1},
+                "slurm": {"sbatch": {"time": "00:15:00"}},
+            },
+        },
+        client_presets={"alpaka": {"short-1": {"max-jobs": 1}}},
+    )
+    preset_path = preset_work / "config.toml"
+    preset_path.write_text(preset_text)
+    loaded = load_config(preset_path, token_file=str(preset_tokens))
+    assert set(loaded.preset_definitions) == {"short-1"}
+    assert loaded.clients["alpaka"].preset_grants["short-1"].max_jobs == 1
+
+
+def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):
+    """Representative commented v2 example blocks load through the real loader."""
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\nalpaka = "synthetic-v2-alpaka"\n'
+        'restricted = "synthetic-v2-restricted"\n'
+    )
+    source = (
+        Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml"
+    ).read_text()
+
+    def uncomment_block(text, start_marker, end_marker):
+        lines = text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip() == start_marker)
+        if end_marker is None:
+            end = len(lines)
+        else:
+            end = next(
+                i for i in range(start + 1, len(lines))
+                if lines[i].strip() == end_marker
+            )
+        variant = lines[:]
+        for index in range(start, end):
+            line = lines[index]
+            if line == "#":
+                variant[index] = ""
+                continue
+            if not line.startswith("# "):
+                continue
+            candidate = line[2:]
+            try:
+                tomllib.loads(candidate)
+            except tomllib.TOMLDecodeError:
+                continue
+            variant[index] = candidate
+        return "\n".join(variant) + "\n"
+
+    blocks = [
+        (
+            "# [clients.example-ci]",
+            "# Explicit operator identity: admin is a strict boolean in both schemas. Set",
+        ),
+        (
+            "# [clients.operator]",
+            "# Locked presets (config v2; comments only). A definition fixes target, queue,",
+        ),
+        (
+            "# [targets.nativeHost]",
+            "# Optional global draft defaults (comments only):",
+        ),
+        (
+            "# [targets.rosi.queues.site-default]",
+            "# Non-Slurm containerless native host (explicit opt-in, never a default):",
+        ),
+        (
+            "# [presets.rosi-short]",
+            "# Optional queue-local allocation replacement (complete table, comments only):",
+        ),
+    ]
+    for start_marker, end_marker in blocks:
+        candidate = uncomment_block(source, start_marker, end_marker)
+        path = tmp_path / "config.toml"
+        path.write_text(candidate)
+        cfg = load_config(path, token_file=str(tokens))
+        assert cfg.config_version == 2
+        if start_marker == "# [targets.nativeHost]":
+            assert cfg.targets["nativeHost"].native_access is True
+        if start_marker == "# [clients.operator]":
+            assert cfg.clients["operator"].admin is True
+            assert set(cfg.clients["operator"].slurm_policy.access) == {"rosi"}
+            assert set(cfg.clients) == {"alpaka", "restricted", "operator"}
+        if start_marker == "# [presets.rosi-short]":
+            assert "rosi-short" in cfg.preset_definitions
+            assert "rosi-derived" in cfg.preset_definitions
+            assert cfg.clients["alpaka"].preset_grants["rosi-short"].max_jobs == 1

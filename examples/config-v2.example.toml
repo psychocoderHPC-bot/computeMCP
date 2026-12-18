@@ -9,7 +9,7 @@
 # an included fragment. An absent config-version keeps the legacy v1 parser.
 # See docs/config-v2.md and docs/configuration.md for the full schema.
 #
-# Review-remediation notes for this fixture (all synthetic):
+# Optional fixture notes (all synthetic):
 #   * Queue provision-env hooks run in non-interactive Bash with a minimal
 #     environment. A bare "module" command fails closed unless a trusted hook
 #     line initializes the module system first (for example the site-specific
@@ -29,6 +29,26 @@ config-version = 2
 [auth]
 token_file = "/etc/computemcp/tokens.toml"
 
+# Optional gateway defaults (comments only; uncomment to change defaults).
+# [server]
+# request_timeout = 30.0  # seconds per HTTP request
+# exec_timeout = 900.0  # default exec timeout in seconds
+# max_body_bytes = 268435456  # maximum request body bytes
+# allow_enrollment = false  # expose interactive enrollment
+# enroll_ttl = 600.0  # pending enrollment lifetime seconds
+# enroll_max_pending = 32  # maximum pending enrollment requests
+# [ssh]
+# connect_timeout = 10.0  # SSH connect timeout seconds
+# server_alive_interval = 30  # keepalive interval seconds
+# server_alive_count_max = 3  # missed keepalives before disconnect
+# internal_port_min = 31000  # local forwarded port range start
+# internal_port_max = 31999  # local forwarded port range end
+# config = "/home/USER/.config/computeMCP-gateway/ssh_config"  # dedicated SSH config
+# [sessions]
+# idle_timeout = 3600.0  # seconds before an idle session closes
+# max_per_client = 16  # maximum sessions per client
+# output_buffer_bytes = 4194304  # per-session output buffer
+
 # Physical cluster budget, shared by every target pointing to this cluster.
 [resource_pools.rosi-site]
 max-active-jobs = 8
@@ -45,6 +65,8 @@ max-tests-per-minute = 4
 max-active-jobs = 4
 max-total-nodes = 4
 max-total-gpus = 16
+# max-total-cpus = 384  # partition CPU ceiling
+# max-total-memory = "4096000M"  # partition memory ceiling
 
 # One login and one deployment service. No per-queue SSH credentials.
 [targets.rosi]
@@ -58,11 +80,40 @@ job_transport = "mux"
 home_base = "/scratch/operator/homes"
 root_mode = "fakeroot"
 auto_connect = false
+# Optional target-root settings (comments only; uncomment to opt in):
+# client_public_key = "/home/operator/.ssh/computemcp.pub"  # public key for agent auth
+# agent_path = "SSH_AUTH_SOCK"  # SSH agent socket; omitted keeps legacy auth
+# host_key_sha256 = "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT"  # container endpoint pin
+# host_key_algorithms = ["ssh-ed25519"]  # accepted endpoint host-key algorithms
+# known_hosts = ""  # known_hosts path; empty uses the local default
+# connect_mode = "shared"  # shared multiplexes; dedicated opens one per session
+# sharing = "unknown"  # exclusive, shared or unknown for benchmark trust
+# node_info = []  # free-form operator hints for agents
+# agent = []  # ordered remote agent entries with agent and model
+# interactive_auth = false  # login/route 2FA; forces auto_connect off
+# provision_command = []  # trusted argv run on the login node to print host:port
+# provision_timeout = 900.0  # provision_command timeout seconds
+# close_command = []  # trusted argv run remotely to release an allocation
+# close_command_timeout = 120.0  # close_command timeout seconds
+# connect_command = []  # trusted recovery argv run on the remote host
+# connect_command_timeout = 120.0  # connect_command timeout seconds
+# connect_command_mode = "on_failure"  # on_failure or always
+# connect_backoff_initial = 1.0  # initial reconnect backoff seconds
+# connect_backoff_max = 60.0  # maximum reconnect backoff seconds
+# clean_home = "benchmarks/run-42"  # default private clean-home sub-path
+# idle_stop = 0.0  # stop after idle seconds; 0 disables
+# native_access = false  # explicit opt-in for containerless hosts; managed Slurm rejects true
+# proxy_jump = ""  # optional jump alias dialed before the route alias
+# transport = "tunnel"  # tunnel uses an SSH alias; direct dials host:port
+# remote_host = "127.0.0.1"  # forward endpoint host
+# remote_port = 2222  # forward endpoint port
 
 [targets.rosi.bundle]
 source = "computemcp-container"
 # Site-specific module initialization first; never inherit the login env.
 provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+# deploy-dir = "$HOME/computemcp/bundle"  # remote dir shared by login and compute
+# auto-deploy = true  # upload the bundle when its content marker differs
 
 [targets.rosi.container]
 runtime = "apptainer"
@@ -70,15 +121,21 @@ storage-root = "/scratch/operator/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
 build-location = "login"
+# host-home = "$HOME/computemcp/rosi/home"  # host home trusted by the container
+# sandbox = false  # informational sandbox flag
 
 [targets.rosi.allocation]
 single-node = "gpu-proportional"
 multi-node = "full"
 max-nodes = 2
+# default-gpus = 1  # default GPU count per node
+# default-cpus = 4  # default CPU count
 
 [targets.rosi.slurm]
 resource-pool = "rosi-site"
 default-queue = "gpu-v100"
+# cluster_id = "example-cluster"  # stable cluster id; root or slurm table
+# shared-queue = "gpu-v100"  # fixed shared queue; omit to disable shared access
 
 # Inspect fields live in T.slurm.inspect.fields in config v2 (there is no
 # separate slurm.discovery list). associations grants gate own-associations.
@@ -88,9 +145,14 @@ fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
 timeout-seconds = 10
 max-output-bytes = 262144
 cache-seconds = 30
+# accounting-lookback-seconds = 86400  # sacct binding-recovery lookback
 
 [targets.rosi.slurm.sbatch]
 ntasks-per-node = 1
+# partition = "gpu-v100-int"  # base default sbatch partition
+# time = "01:00:00"  # manual walltime option
+# account = "project123"  # scheduler account; empty omits --account
+# qos = "normal"  # manual QoS option
 
 [targets.rosi.slurm.sbatch-map]
 nodes = "nodes"
@@ -102,10 +164,14 @@ exclusive = "exclusive"
 [targets.rosi.slurm.srun]
 ntasks-per-node = 1
 cpu-bind = "none"
+# account = ""  # scheduler account; empty omits --account
 
 [targets.rosi.slurm.srun-map]
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
+# gpus-per-node = "gres"  # gres or gpus-per-node
+# memory-per-node = "mem"  # whole MiB M unit
+# exclusive = "exclusive"  # emitted only when the plan is exclusive
 
 # Reusable recipe, not an independent authorization or deployment. Recipes
 # hold only image/gpus/sandbox/build-location/architecture/container_user/
@@ -120,6 +186,9 @@ build-location = "login"
 # local build-revision below overrides this recipe value; pin rotation does
 # not change the image generation.
 build-revision = "recipe-2026-01"
+# sandbox = false  # informational sandbox flag
+# architecture = "x86_64"  # target architecture
+# root_mode = "fakeroot"  # fakeroot or clean
 
 # Full runnable queue: purchasing limits, physical node and two environments.
 [targets.rosi.queues.gpu-v100]
@@ -128,11 +197,14 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved queue node.
+# gpus-per-node = 4
+# cpus-per-node = 48
+# mem-per-node = "300000M"
 
 [targets.rosi.queues.gpu-v100.node]
 cpus = 48
@@ -166,6 +238,15 @@ host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 build-revision = "dev-rebuild-2026-01"
 gpus-per-node = 1
 walltime = "02:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# image = "docker://ubuntu:24.04"  # base image reference
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# sandbox = false  # informational sandbox flag
+# build-location = "login"  # login or compute
+# container_user = "developer"  # non-root container username
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 4  # default CPUs per node
+# mem-per-node = "64000M"  # default memory per node
 
 # Clean root mode requires an operator-prepared SIF and expected SHA-256. It
 # never builds a writable sandbox and does not erase the private home.
@@ -178,6 +259,12 @@ image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef012345678
 host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
 gpus-per-node = 4
 walltime = "06:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# build-revision = "benchmark-2026-01"  # local build/rebuild rotation token
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 8  # default CPUs per node
+# mem-per-node = "128000M"  # default memory per node
 
 # The same recipe deployed separately on a different physical partition.
 [targets.rosi.queues.gpu-h100]
@@ -186,11 +273,14 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "00:30:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
+
+[targets.rosi.queues.gpu-h100.limits]
+nodes = 1
+time = "04:00:00"
+# Optional per-node ceilings; omitted keys derive from the resolved queue node.
+# gpus-per-node = 8
+# cpus-per-node = 128
+# mem-per-node = "1024000M"
 
 [targets.rosi.queues.gpu-h100.node]
 cpus = 128
@@ -203,6 +293,16 @@ build-location = "compute"
 host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
 gpus-per-node = 2
 walltime = "01:00:00"
+# Optional environment fields (comments only; uncomment to override):
+# image = "docker://ubuntu:24.04"  # base image reference
+# gpus = ["nvidia"]  # GPU vendors; [] clears inherited vendors
+# sandbox = false  # informational sandbox flag
+# container_user = "developer"  # non-root container username
+# root_mode = "fakeroot"  # fakeroot or clean
+# build-revision = "h100-2026-01"  # local build/rebuild rotation token
+# nodes = 1  # default nodes for this environment
+# cpus-per-node = 8  # default CPUs per node
+# mem-per-node = "128000M"  # default memory per node
 
 # Hardware unknown: inspect only, alias equals the Slurm partition. An empty
 # stub table registers the physical partition; a client needs its own empty
@@ -230,17 +330,26 @@ min-interval-seconds = 15
 # means no runnable environment (never an implicit default). No wildcards.
 [clients.alpaka]
 label = "Alpaka development"
+# token_hash = "sha256:REPLACE_WITH_64_HEX"  # hashed token instead of token_file entry
 
 [clients.alpaka.access.rosi]
 max-jobs = 2
+# shared-create = false  # allow creating the fixed shared job
+# environment-limits = { "development" = 1 }  # target-wide cap per environment name
 
 [clients.alpaka.access.rosi.queues.gpu-v100]
 environments = ["development", "benchmark"]
 max-jobs = 2
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
 
 [clients.alpaka.access.rosi.queues.gpu-h100]
 environments = ["development"]
 max-jobs = 1
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
 
 # Empty grant: inspect this queue only.
 [clients.alpaka.access.rosi.queues.cpu-new]
@@ -254,10 +363,15 @@ label = "Development only"
 
 [clients.restricted.access.rosi]
 max-jobs = 1
+# shared-create = false  # allow creating the fixed shared job
+# environment-limits = { "development" = 1 }  # target-wide cap per environment name
 
 [clients.restricted.access.rosi.queues.gpu-v100]
 environments = ["development"]
 max-jobs = 1
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
 
 # ---------------------------------------------------------------------------
 # Optional commented v2 snippets (synthetic; uncomment with real values).
@@ -267,33 +381,41 @@ max-jobs = 1
 # shared-create = true and positive target/queue allowances. Shared accounting
 # is charged once physically and does not count against displayed private caps.
 #
-# [clients.alpaka.access.rosi]
-# max-jobs = 2
-# shared-create = false
+# [clients.example-ci]
+# label = "Example CI"
+# token = "REPLACE_WITH_EXAMPLE_TOKEN"  # inline token; hashed on load
+# token_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111"  # synthetic fixture hash
 #
-# [clients.alpaka.access.rosi.queues.gpu-v100]
-# environments = ["development", "benchmark"]
+# [clients.example-ci.access.rosi]
 # max-jobs = 2
-# shared-use = false
+# shared-create = false  # allow creating the fixed shared job
 #
-# Target-wide environment cap across all queues for one recipe name; it grants
-# no access and must not exceed any applicable cap.
-# [clients.alpaka.access.rosi.environment-limits]
-# development = 1
+# [clients.example-ci.access.rosi.environment-limits]
+# development = 1  # target-wide cap per environment name; grants no access
+#
+# [clients.example-ci.access.rosi.queues.gpu-v100]
+# environments = ["development", "benchmark"]  # granted environments
+# max-jobs = 2  # queue private job cap
+# test = false  # bounded test-only grants
+# associations = false  # own-associations inspect grant
+# shared-use = false  # attach/use the fixed shared job
 #
 # Cross-target pool budget (v2 keeps resource_limits on the client):
-# [clients.alpaka.resource_limits.rosi-site]
+# [clients.example-ci.resource_limits.rosi-site]
 # max-active-jobs = 2
 # max-total-nodes = 2
 # max-total-gpus = 8
+# max-total-cpus = 64
+# max-total-memory = "256000M"
 #
-# Explicit operator identity: admin = true is v2-only, boolean, and authorizes
-# admin routes (reload, enrollment approval, operator views) only. It never
-# grants target/queue/environment access and never widens the access tree; an
-# admin client still needs its own access entries for job operations.
+# Explicit operator identity: admin is a strict boolean in both schemas. Set
+# admin = true only on an explicit operator client; it authorizes admin routes
+# (reload, enrollment approval, operator views) and never grants target, queue
+# or environment access. Wildcard targets never imply administrator privileges.
 #
 # [clients.operator]
 # label = "Gateway operator"
+# token_hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222"  # synthetic fixture hash
 # admin = true
 #
 # [clients.operator.access.rosi]
@@ -302,6 +424,117 @@ max-jobs = 1
 # [clients.operator.access.rosi.queues.gpu-v100]
 # environments = ["development"]
 # max-jobs = 1
+#
+# Locked presets (config v2; comments only). A definition fixes target, queue,
+# environment and any optional lock paths; inherits chains from another preset.
+# A client grant exposes an alias with max-jobs; presets grant no access alone.
+#
+# [presets.rosi-short]
+# target = "rosi"
+# queue = "gpu-v100"
+# environment = "development"
+#
+# [presets.rosi-short.allocation]
+# nodes = 1
+# mode = "gpu-proportional"
+# gpus-per-node = 1
+# cpus-per-node = 4
+# mem-per-node = "64000M"
+#
+# [presets.rosi-short.slurm.sbatch]
+# time = "00:15:00"
+#
+# [presets.rosi-derived]
+# inherits = "rosi-short"
+#
+# [presets.rosi-derived.slurm.sbatch]
+# time = "00:20:00"
+#
+# [clients.alpaka.presets.rosi-short]
+# max-jobs = 1
+#
+# Optional queue-local allocation replacement (complete table, comments only):
+# [targets.rosi.queues.gpu-v100.allocation]
+# default-gpus = 1
+# default-cpus = 4
+# single-node = "gpu-proportional"
+# multi-node = "full"
+# max-nodes = 2
+#
+# Optional queue-local stage replacement (complete pair, comments only):
+# [targets.rosi.queues.gpu-v100.stages.sbatch]
+# ntasks-per-node = 1
+# mem = "100G"  # fixed memory; conflicts with a memory-per-node mapping
+# [targets.rosi.queues.gpu-v100.stages.srun]
+# ntasks-per-node = 1
+#
+# Optional queue using explicit site account/QoS defaults (mutually exclusive
+# with named account/qos; comments only):
+# [targets.rosi.queues.site-default]
+# partition = "gpu-v100-int"
+# use-site-account = true
+# use-site-qos = true
+# default-environment = "development"
+# default-time = "00:10:00"
+# [targets.rosi.queues.site-default.limits]
+# nodes = 1
+# time = "00:30:00"
+# [targets.rosi.queues.site-default.node]
+# cpus = 48
+# gpus = 4
+# memory = "300000M"
+# [targets.rosi.queues.site-default.environments.development]
+# architecture = "x86_64"
+# root_mode = "fakeroot"
+# host_key_sha256 = "SHA256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA"
+#
+# Optional queue-local test policy using accounts with qos instead of pairs:
+# [targets.rosi.queues.gpu-v100.test]
+# accounts = ["project123"]
+# qos = ["normal"]
+# max-nodes = 1
+# max-gpus-per-node = 1
+# max-cpus-per-node = 16
+# max-mem-per-node = "64000M"
+# max-time = "00:10:00"
+# max-attempts-per-draft = 5
+# min-interval-seconds = 15
+#
+# Non-Slurm containerless native host (explicit opt-in, never a default):
+# [targets.nativeHost]
+# ssh_targets = ["nativeHost"]
+# native_access = true
+# user = "routeuser"
+# container_user = "nativeuser"
+# remote_host = "127.0.0.1"
+# remote_port = 22
+# client_key = "/home/operator/.ssh/computemcp_host"
+# host_key_sha256 = "SHA256:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA"
+# host_key_algorithms = ["ssh-ed25519"]
+# [clients.alpaka.access.nativeHost]
+# max-jobs = 1
+#
+# Optional global draft defaults (comments only):
+# [drafts]
+# lifetime-minutes = 30  # draft lifetime minutes
+# max-live-per-principal-per-source = 8  # live drafts per principal and source
+# max-live-total-per-principal = 16  # live drafts per principal
+# max-revisions = 8  # revisions kept per draft
+# attempt-budget = 5  # test attempt budget
+# min-interval-seconds = 15  # minimum seconds between attempts
+# test-only-concurrency-per-route = 1  # concurrent test-only runs per route
+# process-kill-grace-seconds = 2  # grace period before killing a test process
+# max-stale-display-seconds = 300  # stale display window
+# response-max-bytes = 1048576  # draft response size cap
+# inspect-concurrency-per-route = 4  # concurrent inspections per route
+# inspect-concurrency-per-principal = 2  # concurrent inspections per principal
+#
+# Optional inspection/job pagination defaults (comments only):
+# [pagination]
+# default = 100  # default page size
+# max = 500  # maximum page size
+# cursor-ttl-seconds = 600  # cursor lifetime seconds
+# cursor-max-offset = 10000  # maximum cursor offset
 #
 # Host-key trust: canonical queue environments write accepted pins only to the
 # declaring queue-local environment table under host_key_check = "accept-new"

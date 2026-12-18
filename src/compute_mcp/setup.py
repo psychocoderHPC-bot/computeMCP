@@ -19,10 +19,12 @@ drive the flow without a terminal.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +46,7 @@ from .config import (
     _toml_key_path,
     _toml_quote,
     _validate_positive_int,
+    _validate_v2_build_revision,
     ALL_VISIBLE_DISCOVERY,
     append_include,
     append_token_hash,
@@ -95,6 +98,7 @@ class QueueEnvironmentAnswers:
     root_mode: str | None = None
     clean_image: str | None = None
     image_digest: str | None = None
+    build_revision: str | None = None
     nodes: int | None = None
     gpus_per_node: int | None = None
     cpus_per_node: int | None = None
@@ -240,9 +244,6 @@ class TargetAnswers:
     allocation_max_nodes: int | None = None
     allocation_default_gpus: int | None = None
     allocation_default_cpus: int | None = None
-    allocation_single: str | None = None
-    allocation_multi: str | None = None
-    allocation_max_nodes: int | None = None
     sbatch_partition: str | None = None
     sbatch_time: str | None = None
     sbatch_account: str | None = None
@@ -272,22 +273,141 @@ class TargetAnswers:
 
 
 # ---------------------------------------------------------------------------
+# Non-interactive answers files
+# ---------------------------------------------------------------------------
+SETUP_ANSWERS_ENV = "COMPUTEMCP_SETUP_ANSWERS"
+
+
+def _coerce_answer(value: object, where: str) -> str:
+    if isinstance(value, bool):
+        return "y" if value else "n"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    raise WizardAbort(
+        f"{where} must be a string, number or boolean answer (got {type(value).__name__})"
+    )
+
+
+def load_answers_file(path: str | Path) -> list[str]:
+    """Load ordered wizard answers from a JSON or TOML file.
+
+    Accepted shapes are a bare JSON array (``["127.0.0.1", "2222", ...]``) or
+    a JSON/TOML object carrying an ``answers`` array.  Values are coerced to
+    prompt strings; booleans become ``"y"``/``"n"``.  The same sequence feeds
+    the interactive validators, so a deterministic run never accepts an answer
+    the interactive flow would reject.
+    """
+    answers_path = Path(path)
+    if not answers_path.is_file():
+        raise WizardAbort(f"answers file {answers_path} does not exist or is not a file")
+    try:
+        text = answers_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise WizardAbort(f"could not read answers file {answers_path}: {exc}") from exc
+    suffix = answers_path.suffix.lower()
+    data: object
+    if suffix == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise WizardAbort(f"answers file {answers_path} is not valid JSON: {exc}") from exc
+    elif suffix in (".toml", ".tml"):
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise WizardAbort(f"answers file {answers_path} is not valid TOML: {exc}") from exc
+    else:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            try:
+                data = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as exc:
+                raise WizardAbort(
+                    f"answers file {answers_path} is neither valid JSON nor TOML: {exc}"
+                ) from exc
+    return _extract_answers(data, str(answers_path))
+
+
+def _extract_answers(data: object, where: str) -> list[str]:
+    if isinstance(data, Mapping):
+        if "answers" not in data:
+            raise WizardAbort(
+                f"{where} must contain an 'answers' array (or be a bare JSON array)"
+            )
+        data = data["answers"]
+    if not isinstance(data, list):
+        raise WizardAbort(f"{where}: 'answers' must be an array")
+    return [
+        _coerce_answer(value, f"{where}: answers[{index}]")
+        for index, value in enumerate(data)
+    ]
+
+
+def _coerce_answer_source(answers: object) -> list[str]:
+    if isinstance(answers, (str, Path)):
+        return load_answers_file(answers)
+    if isinstance(answers, Mapping):
+        return _extract_answers(answers, "answers")
+    if isinstance(answers, Sequence) and not isinstance(answers, (bytes, bytearray)):
+        return [
+            _coerce_answer(value, f"answers[{index}]")
+            for index, value in enumerate(answers)
+        ]
+    raise WizardAbort("answers must be an ordered sequence, mapping, or file path")
+
+
+# ---------------------------------------------------------------------------
 # Prompt layer
 # ---------------------------------------------------------------------------
 class Wizard:
-    """Prompt helper with injectable I/O and per-question descriptions."""
+    """Prompt helper with injectable I/O and per-question descriptions.
 
-    def __init__(self, *, input_fn=input, print_fn=print, terminal: bool | None = None):
+    ``answers`` makes the flow deterministic and non-interactive: prompts still
+    run through the same defaults, choices and validators, but values come from
+    an ordered sequence (or a JSON/TOML file/mapping).  Without ``answers`` the
+    ``COMPUTEMCP_SETUP_ANSWERS`` environment variable may point at an answers
+    file; otherwise a non-terminal wizard aborts as before.
+    """
+
+    def __init__(
+        self,
+        *,
+        input_fn=input,
+        print_fn=print,
+        terminal: bool | None = None,
+        answers: object | None = None,
+    ):
         self._input = input_fn
         self._print = print_fn
         self.terminal = sys.stdin.isatty() if terminal is None else terminal
+        if answers is None:
+            env_answers = os.environ.get(SETUP_ANSWERS_ENV)
+            if env_answers:
+                answers = env_answers
+        self._answers: list[str] | None = (
+            _coerce_answer_source(answers) if answers is not None else None
+        )
+        self._answer_index = 0
+
+    @property
+    def remaining_answers(self) -> int | None:
+        """Number of unconsumed answers, or ``None`` for interactive mode."""
+        if self._answers is None:
+            return None
+        return max(0, len(self._answers) - self._answer_index)
 
     def _require_terminal(self) -> None:
-        if not self.terminal:
-            raise WizardAbort(
-                "the setup wizard needs an interactive terminal; run it without "
-                "--non-interactive, or edit the configuration by hand"
-            )
+        if self._answers is not None or self.terminal:
+            return
+        raise WizardAbort(
+            "the setup wizard needs an interactive terminal; run it without "
+            "--non-interactive, or supply deterministic answers with "
+            f"{SETUP_ANSWERS_ENV}=/path/to/answers.toml (or edit the "
+            "configuration by hand)"
+        )
 
     def say(self, message: str = "") -> None:
         self._print(message)
@@ -312,6 +432,14 @@ class Wizard:
         if choices:
             self._print(f"  options: {', '.join(choices)}")
         suffix = f" [{default}]" if default not in (None, "") else ""
+        if self._answers is not None:
+            return self._ask_from_answers(
+                question,
+                default=default,
+                required=required,
+                validator=validator,
+                choices=choices,
+            )
         while True:
             try:
                 raw = self._input(f"{question}{suffix}: ").strip()
@@ -339,6 +467,41 @@ class Wizard:
                     self._print(f"  {message}")
                     continue
             return value
+
+    def _ask_from_answers(
+        self,
+        question: str,
+        *,
+        default: str | None,
+        required: bool,
+        validator,
+        choices: tuple[str, ...] | None,
+    ) -> str:
+        assert self._answers is not None
+        number = self._answer_index + 1
+        if self._answer_index >= len(self._answers):
+            raise WizardAbort(
+                f"answers ended before question {question!r} (answer #{number})"
+            )
+        raw = self._answers[self._answer_index]
+        self._answer_index += 1
+        value = raw.strip() or (str(default) if default is not None else "")
+        where = f"answers[{number}] for {question!r}"
+        if not value:
+            if required:
+                raise WizardAbort(f"{where}: a value is required")
+            return ""
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise WizardAbort(f"{where}: no control characters or newlines")
+        if choices and value not in choices:
+            raise WizardAbort(
+                f"{where}: choose one of: {', '.join(choices)} (got {value!r})"
+            )
+        if validator is not None:
+            message = validator(value)
+            if message:
+                raise WizardAbort(f"{where}: {message}")
+        return value
 
     def confirm(
         self,
@@ -369,6 +532,7 @@ class Wizard:
         description: str | None = None,
         default: int | None = None,
         minimum: int = 0,
+        maximum: int | None = None,
     ) -> int | None:
         def check(value: str) -> str | None:
             try:
@@ -377,6 +541,8 @@ class Wizard:
                 return "enter a whole number"
             if number < minimum:
                 return f"must be >= {minimum}"
+            if maximum is not None and number > maximum:
+                return f"must be <= {maximum}"
             return None
 
         result = self.ask(
@@ -456,6 +622,70 @@ def _validate_remote_path(value: str) -> str | None:
     return "enter an absolute path or a $HOME/... reference"
 
 
+def _validate_memory_quantity(value: str) -> str | None:
+    try:
+        parse_memory_mib_exact(value, where="memory")
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_duration(value: str) -> str | None:
+    try:
+        parse_duration_minutes_exact(value, where="duration")
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_literal_name(value: str, what: str = "name") -> str | None:
+    try:
+        validate_literal_name(value, what=what)
+    except ConfigError as exc:
+        return str(exc)
+    return None
+
+
+def _validate_v2_image(value: str) -> str | None:
+    if not _V2_IMAGE_RE.match(value):
+        return "enter a valid image reference (no spaces or control characters)"
+    return None
+
+
+def _validate_gpu_vendors(value: str) -> str | None:
+    items = [v.strip() for v in value.replace(" ", "").split(",") if v.strip()]
+    unknown = [v for v in items if v not in GPU_VENDORS]
+    if unknown:
+        return (
+            f"unsupported GPU vendor(s): {', '.join(sorted(set(unknown)))}; "
+            f"use {', '.join(GPU_VENDORS)} or leave blank"
+        )
+    return None
+
+
+def _validate_account(value: str) -> str | None:
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return "account must not contain whitespace or control characters"
+    return None
+
+
+def _validate_duration_not_after(limit: str):
+    def check(value: str) -> str | None:
+        message = _validate_duration(value)
+        if message:
+            return message
+        try:
+            value_minutes = parse_duration_minutes_exact(value, where="duration")
+            limit_minutes = parse_duration_minutes_exact(limit, where="duration")
+        except ConfigError as exc:
+            return str(exc)
+        if value_minutes > limit_minutes:
+            return f"must not exceed the maximum time {limit}"
+        return None
+
+    return check
+
+
 def _expand_local_home(value: str) -> str:
     """Expand a leading ``~`` or ``$HOME`` using the gateway user's home.
 
@@ -501,24 +731,438 @@ def _toml_value(value: object) -> str:
         return repr(value)
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, Mapping):
+        if not value:
+            return "{}"
+        rendered = ", ".join(
+            f"{_toml_quote(str(key))} = {_toml_value(item)}"
+            for key, item in value.items()
+        )
+        return "{ " + rendered + " }"
     raise TypeError(f"cannot render {value!r} as TOML")
 
 
+# ---------------------------------------------------------------------------
+# Central optional-option manifest
+# ---------------------------------------------------------------------------
+# Each entry is (TOML key, uncommented default/example value, short hint).
+# Renderers use these entries to emit discovery lines (``# key = value  # hint``)
+# so every optional schema key the loader accepts stays visible in generated
+# configuration and shipped examples.  ``_commented_defaults`` skips keys that
+# are already emitted active in the same table, so a key never appears both
+# ways.  Entries marked with the same value in different tables (for example
+# ``max-jobs``) are intentionally table-local.
+SERVER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("request_timeout", 30.0, "seconds per HTTP request"),
+    ("exec_timeout", 900.0, "default exec timeout in seconds"),
+    ("max_body_bytes", 268435456, "maximum request body bytes"),
+    ("enroll_ttl", 600.0, "pending enrollment lifetime seconds"),
+    ("enroll_max_pending", 32, "maximum pending enrollment requests"),
+)
+SSH_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("connect_timeout", 10.0, "SSH connect timeout seconds"),
+    ("server_alive_interval", 30, "keepalive interval seconds"),
+    ("server_alive_count_max", 3, "missed keepalives before disconnect"),
+    ("internal_port_min", 31000, "local forwarded port range start"),
+    ("internal_port_max", 31999, "local forwarded port range end"),
+    ("config", "/home/USER/.config/computeMCP-gateway/ssh_config", "dedicated SSH config"),
+)
+SESSION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("idle_timeout", 3600.0, "seconds before an idle session closes"),
+    ("max_per_client", 16, "maximum sessions per client"),
+    ("output_buffer_bytes", 4194304, "per-session output buffer"),
+)
+AUTH_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    (
+        "token_file",
+        "/home/USER/.config/computeMCP-gateway/tokens.toml",
+        "hashed token store; inline token values take precedence",
+    ),
+)
+TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("container_user", "ubuntu", "dial account inside the container; never root"),
+    ("user", "", "route/login account; empty defers to the SSH config"),
+    ("client_key", "~/.ssh/computemcp_container", "private endpoint key path"),
+    ("client_public_key", "~/.ssh/computemcp_container.pub", "public key for agent auth"),
+    ("agent_path", "SSH_AUTH_SOCK", "SSH agent socket; omitted keeps legacy auth"),
+    (
+        "host_key_sha256",
+        "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT",
+        "pin the container endpoint host key",
+    ),
+    (
+        "route_host_key_sha256",
+        "SHA256:REPLACE_WITH_FINGERPRINT",
+        "optional pin for the login/route host key",
+    ),
+    ("host_key_algorithms", ["ssh-ed25519"], "accepted endpoint host-key algorithms"),
+    ("host_key_check", "on", "on requires a pin; accept-new trusts first key; off disables"),
+    ("known_hosts", "", "known_hosts path; empty uses the local default"),
+    ("connect_mode", "shared", "shared multiplexes; dedicated opens one connection per session"),
+    ("job_transport", "direct", "direct reuses the route; mux uses one helper channel"),
+    ("sharing", "unknown", "exclusive, shared or unknown for benchmark trust"),
+    ("node_info", [], "free-form operator hints for agents"),
+    ("agent", [], "ordered remote agent entries with agent and model"),
+    ("interactive_auth", False, "login/route 2FA; forces auto_connect off"),
+    ("provision_command", [], "trusted argv run on the login node to print host:port"),
+    ("provision_timeout", 900.0, "provision_command timeout seconds"),
+    ("close_command", [], "trusted argv run remotely to release an allocation"),
+    ("close_command_timeout", 120.0, "close_command timeout seconds"),
+    ("connect_command", [], "trusted recovery argv run on the remote host"),
+    ("connect_command_timeout", 120.0, "connect_command timeout seconds"),
+    ("connect_command_mode", "on_failure", "on_failure or always"),
+    ("auto_connect", False, "connect at gateway start and reload"),
+    ("connect_backoff_initial", 1.0, "initial reconnect backoff seconds"),
+    ("connect_backoff_max", 60.0, "maximum reconnect backoff seconds"),
+    ("root_mode", "fakeroot", "fakeroot or clean for private container jobs"),
+    ("home_base", "$HOME/computemcp/home", "host base for per-client homes"),
+    ("clean_home", "benchmarks/run-42", "default private clean-home sub-path"),
+    ("native_access", False, "explicit opt-in for containerless host access"),
+    ("idle_stop", 0.0, "stop after idle seconds; 0 disables"),
+    ("transport", "tunnel", "tunnel uses an SSH alias; direct dials host:port"),
+    ("remote_host", "127.0.0.1", "forward endpoint host"),
+    ("remote_port", 2222, "forward endpoint port"),
+    ("proxy_jump", "", "optional jump alias dialed before the route alias"),
+)
+TARGET_BUNDLE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("deploy-dir", "$HOME/computemcp/bundle", "remote dir shared by login and compute"),
+    ("auto-deploy", True, "upload the bundle when its content marker differs"),
+    ("provision-env", [], "remote shell lines run before the container runtime"),
+)
+TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("storage-root", "$HOME/computemcp", "remote root for sandbox, home and state"),
+    ("image", "docker://ubuntu:24.04", "base image reference"),
+    ("gpus", [], "GPU vendors; empty is CPU-only"),
+    ("host-home", "$HOME/computemcp/<target>/home", "host home trusted by the container"),
+    ("sandbox", False, "informational sandbox flag"),
+    ("build-location", "login", "login or compute; compute needs Slurm"),
+    ("cpus", 1, "Docker CPU limit; 0 means no limit"),
+    ("memory", "20G", "Docker memory limit; 0 or '0' means no limit"),
+)
+TARGET_NODE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("cpus", 24, "allocatable Slurm CPUs per node"),
+    ("gpus", 4, "scheduler-visible GPU units per node"),
+    ("memory", "378000M", "allocatable host memory with a unit"),
+)
+TARGET_ALLOCATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("default-gpus", 1, "default GPU count per node"),
+    ("default-cpus", 4, "default CPU count"),
+    ("single-node", "gpu-proportional", "gpu-proportional, cpu-proportional, full or exclusive"),
+    ("multi-node", "full", "full or exclusive when nodes > 1"),
+    ("max-nodes", 4, "upper bound for requested nodes"),
+)
+TARGET_SLURM_STAGE_SBATCH_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("partition", "REPLACE_WITH_PARTITION_NAME", "default sbatch partition"),
+    ("time", "02:00:00", "manual walltime option"),
+    ("account", "", "scheduler account; empty omits --account"),
+    ("qos", "normal", "manual QoS option"),
+    ("mem", "100G", "fixed memory option; conflicts with memory mapping"),
+    ("ntasks-per-node", 1, "one task per node for cpu mapping"),
+)
+TARGET_SLURM_STAGE_SRUN_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("ntasks-per-node", 1, "one task per node for cpu mapping"),
+    ("account", "", "scheduler account; empty omits --account"),
+    ("cpu-bind", "none", "step CPU binding; none keeps scheduler defaults"),
+)
+TARGET_MAPPING_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("nodes", "nodes", "calculated nodes option spelling"),
+    ("gpus-per-node", "gres", "gres or gpus-per-node"),
+    ("cpus-per-node", "cpus-per-task", "cpus-per-task requires one task per node"),
+    ("memory-per-node", "mem", "whole MiB M unit"),
+    ("exclusive", "exclusive", "emitted only when the plan is exclusive"),
+)
+TARGET_SLURM_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("cluster_id", "example-cluster", "stable cluster id for pooled/discovery targets"),
+    ("resource-pool", "rosi-site", "shared physical resource pool"),
+    ("default-queue", "short", "named queue used when none is requested"),
+    ("shared-queue", "short", "fixed shared queue; omit to disable shared access"),
+    ("shared-create", False, "legacy target-level shared-create default"),
+)
+TARGET_SLURM_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("cluster_id", "example-cluster", "stable cluster id; root or slurm table"),
+    ("resource-pool", "rosi-site", "shared physical resource pool"),
+    ("default-queue", "short", "named queue used when none is requested"),
+    ("shared-queue", "short", "fixed shared queue; omit to disable shared access"),
+)
+TARGET_INSPECT_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("operations", ["partitions", "jobs", "accounting", "diagnose"], "allowed inspect views"),
+    ("timeout-seconds", 10, "inspect command timeout"),
+    ("max-output-bytes", 262144, "inspect output cap"),
+    ("cache-seconds", 30, "inspect cache lifetime; 0 disables"),
+    ("accounting-lookback-seconds", 86400, "sacct binding-recovery lookback"),
+)
+TARGET_INSPECT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("operations", ["partitions", "jobs", "accounting", "diagnose"], "allowed inspect views"),
+    ("fields", ["partition-limits", "node-shapes", "gpu-types", "own-associations"], "discovery fields"),
+    ("timeout-seconds", 10, "inspect command timeout"),
+    ("max-output-bytes", 262144, "inspect output cap"),
+    ("cache-seconds", 30, "inspect cache lifetime; 0 disables"),
+    ("accounting-lookback-seconds", 86400, "sacct binding-recovery lookback"),
+)
+TARGET_DISCOVERY_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("partitions", ["gpu-debug", "gpu-long"], "visible partitions or @all-visible"),
+    ("fields", ["partition-limits", "node-shapes", "gpu-types", "own-associations"], "discovery fields"),
+)
+TARGET_TEST_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("pairs", [("account", "qos")], "account/QoS pairs; use instead of accounts and qos"),
+    ("accounts", ["proj"], "approved accounts; pair with qos"),
+    ("qos", ["normal"], "approved QoS names"),
+    ("max-nodes", 1, "bounded test nodes"),
+    ("max-gpus-per-node", 1, "bounded test GPUs per node"),
+    ("max-cpus-per-node", 24, "bounded test CPUs per node"),
+    ("max-mem-per-node", "64000M", "bounded test memory per node"),
+    ("max-time", "00:30:00", "bounded test walltime"),
+    ("max-attempts-per-draft", 5, "draft attempt budget"),
+    ("min-interval-seconds", 15, "minimum seconds between attempts"),
+)
+TARGET_QUEUE_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("partition", "gpu-debug", "physical Slurm partition"),
+    ("account", "proj", "scheduler account or use-site-account"),
+    ("qos", "debug", "scheduler QoS or use-site-qos"),
+    ("use-site-account", True, "explicit site default account; mutually exclusive with account"),
+    ("use-site-qos", True, "explicit site default QoS; mutually exclusive with qos"),
+    ("max-nodes", 1, "queue node ceiling"),
+    ("max-gpus-per-node", 1, "queue GPU-per-node ceiling"),
+    ("max-cpus-per-node", 24, "queue CPU-per-node ceiling"),
+    ("max-mem-per-node", "64000M", "queue memory-per-node ceiling"),
+    ("max-time", "00:30:00", "queue walltime ceiling"),
+    ("default-time", "00:10:00", "default walltime; must not exceed max-time"),
+)
+TARGET_QUEUE_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("partition", "gpu-debug", "physical Slurm partition"),
+    ("account", "proj", "scheduler account or use-site-account"),
+    ("qos", "debug", "scheduler QoS or use-site-qos"),
+    ("use-site-account", True, "explicit site default account; mutually exclusive with account"),
+    ("use-site-qos", True, "explicit site default QoS; mutually exclusive with qos"),
+    ("default-environment", "development", "queue-local environment used by default"),
+    ("default-time", "00:10:00", "default walltime; must not exceed limits.time"),
+    ("limits", {}, "mandatory nested limit table with nodes and time"),
+    ("node", {}, "optional complete queue-local node replacement"),
+    ("allocation", {}, "optional complete queue-local allocation replacement"),
+    ("stages", {}, "optional complete sbatch and srun replacement"),
+    ("provision-env", {}, "optional queue-local login and compute hooks"),
+    ("test", {}, "optional queue-local bounded test policy"),
+    ("environments", {}, "queue-local environment tables"),
+)
+TARGET_QUEUE_V2_LIMITS_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("nodes", 1, "mandatory queue node ceiling"),
+    ("time", "00:30:00", "mandatory queue walltime ceiling"),
+    ("gpus-per-node", 4, "optional GPU ceiling; omitted derives from resolved node"),
+    ("cpus-per-node", 24, "optional CPU ceiling; omitted derives from resolved node"),
+    ("mem-per-node", "378000M", "optional memory ceiling; omitted derives from resolved node"),
+)
+TARGET_QUEUE_V2_PROVISION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("login", ["source /etc/profile.d/modules.sh"], "hook lines on the login node"),
+    ("compute", ["source /etc/profile.d/modules.sh"], "hook lines on the compute node"),
+)
+TARGET_ENV_RECIPE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("image", "docker://ubuntu:24.04", "base image reference"),
+    ("gpus", ["nvidia"], "GPU vendors; [] clears inherited vendors"),
+    ("sandbox", False, "informational sandbox flag"),
+    ("build-location", "login", "login or compute"),
+    ("architecture", "x86_64", "target architecture"),
+    ("container_user", "developer", "non-root container username"),
+    ("root_mode", "fakeroot", "fakeroot or clean"),
+    ("clean-image", "/scratch/operator/prepared/recipe.sif", "prepared SIF for clean mode"),
+    (
+        "image-digest",
+        "sha256:" + "0" * 64,
+        "expected SHA-256 digest for clean mode",
+    ),
+    ("build-revision", "recipe-2026-01", "build/rebuild rotation token"),
+)
+TARGET_ENV_LOCAL_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("image", "docker://ubuntu:24.04", "base image reference"),
+    ("gpus", ["nvidia"], "GPU vendors; [] clears inherited vendors"),
+    ("sandbox", False, "informational sandbox flag"),
+    ("build-location", "login", "login or compute"),
+    ("architecture", "x86_64", "target architecture"),
+    ("container_user", "developer", "non-root container username"),
+    ("root_mode", "fakeroot", "fakeroot or clean"),
+    ("clean-image", "/scratch/operator/prepared/env.sif", "prepared SIF for clean mode"),
+    (
+        "image-digest",
+        "sha256:" + "0" * 64,
+        "expected SHA-256 digest for clean mode",
+    ),
+    ("build-revision", "dev-rebuild-2026-01", "local build/rebuild rotation token"),
+    (
+        "host_key_sha256",
+        "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY",
+        "environment-owned container host-key pin",
+    ),
+    ("nodes", 1, "default nodes for this environment"),
+    ("gpus-per-node", 1, "default GPUs per node"),
+    ("cpus-per-node", 4, "default CPUs per node"),
+    ("mem-per-node", "64000M", "default memory per node"),
+    ("walltime", "00:10:00", "default walltime"),
+)
+TARGET_ENV_LEGACY_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("image", "docker://ubuntu:24.04", "base image reference"),
+    ("gpus", ["nvidia"], "GPU vendors"),
+    ("host-home", "$HOME/computemcp/home", "host home for this environment"),
+    ("sandbox", False, "informational sandbox flag"),
+    ("build-location", "login", "login or compute"),
+    ("cpus", 4, "Docker CPU limit"),
+    ("memory", "20G", "Docker memory limit"),
+    ("auto_connect", False, "connect this environment at gateway start"),
+    ("host_key_sha256", "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT", "environment pin"),
+    ("idle_stop", 0.0, "stop after idle seconds; 0 disables"),
+    ("node_info", [], "free-form operator hints for agents"),
+)
+RESOURCE_POOL_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("max-active-jobs", 8, "simultaneous active jobs in the pool"),
+    ("max-total-nodes", 8, "aggregate node ceiling"),
+    ("max-total-gpus", 32, "aggregate GPU ceiling"),
+    ("max-total-cpus", 768, "aggregate CPU ceiling"),
+    ("max-total-memory", "2048000M", "aggregate memory ceiling"),
+    ("max-submissions-per-minute", 10, "submission rate limit"),
+    ("max-inspections-per-minute", 30, "inspection rate limit"),
+    ("max-tests-per-minute", 4, "test rate limit"),
+)
+RESOURCE_POOL_PARTITION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("max-active-jobs", 3, "partition active-job ceiling"),
+    ("max-total-nodes", 4, "partition node ceiling"),
+    ("max-total-gpus", 16, "partition GPU ceiling"),
+    ("max-total-cpus", 384, "partition CPU ceiling"),
+    ("max-total-memory", "1024000M", "partition memory ceiling"),
+)
+DRAFTS_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("lifetime-minutes", 30, "draft lifetime minutes"),
+    ("max-live-per-principal-per-source", 8, "live drafts per principal and source"),
+    ("max-live-total-per-principal", 16, "live drafts per principal"),
+    ("max-revisions", 8, "revisions kept per draft"),
+    ("attempt-budget", 5, "test attempt budget"),
+    ("min-interval-seconds", 15, "minimum seconds between attempts"),
+    ("test-only-concurrency-per-route", 1, "concurrent test-only runs per route"),
+    ("process-kill-grace-seconds", 2, "grace period before killing a test process"),
+    ("max-stale-display-seconds", 300, "stale display window"),
+    ("response-max-bytes", 1048576, "draft response size cap"),
+    ("inspect-concurrency-per-route", 4, "concurrent inspections per route"),
+    ("inspect-concurrency-per-principal", 2, "concurrent inspections per principal"),
+)
+PAGINATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("default", 100, "default page size"),
+    ("max", 500, "maximum page size"),
+    ("cursor-ttl-seconds", 600, "cursor lifetime seconds"),
+    ("cursor-max-offset", 10000, "maximum cursor offset"),
+)
+CLIENT_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
+    ("token_hash", "sha256:REPLACE_WITH_64_HEX", "hashed token instead of inline token"),
+    ("targets", ["REPLACE_WITH_TARGET"], "legacy target list; wildcard grants target access only"),
+    ("label", "project label", "display label"),
+    ("admin", False, "explicit operator administrator; never implied by targets"),
+    ("job_limits", {}, "per-target private job caps"),
+    ("allowed_queues", {}, "legacy allowed named queues per target"),
+    ("queue_limits", {}, "legacy per-target queue concurrency limits"),
+    ("slurm_discovery", {}, "legacy discovery partition grants per target"),
+    ("slurm_tests", {}, "legacy test-only partition grants per target"),
+    ("shared_create", {}, "legacy shared-create grants per target"),
+    ("resource_limits", {}, "cross-target pool budgets"),
+)
+CLIENT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
+    ("token_hash", "sha256:REPLACE_WITH_64_HEX", "hashed token instead of inline token"),
+    ("label", "project label", "display label"),
+    ("admin", False, "explicit operator administrator; never implied by access"),
+    ("access", {}, "explicit access tree; empty grants nothing"),
+    ("resource_limits", {}, "cross-target pool budgets"),
+    ("presets", {}, "explicit locked-preset grants"),
+)
+CLIENT_ACCESS_TARGET_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("max-jobs", 1, "target-wide private job cap"),
+    ("shared-create", False, "allow creating the fixed shared job"),
+    ("environment-limits", {"development": 1}, "target-wide cap per environment name"),
+)
+CLIENT_ACCESS_QUEUE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("environments", ["development"], "granted environments; empty hides the queue"),
+    ("max-jobs", 1, "queue private job cap"),
+    ("test", False, "bounded test-only grants for this queue"),
+    ("associations", False, "own-associations inspect grant"),
+    ("shared-use", False, "attach/use the fixed shared job"),
+)
+PRESET_DEFINITION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("target", "rosi", "physical anchor target"),
+    ("inherits", "preset-base", "parent preset alias for lock inheritance"),
+    ("queue", "gpu-v100", "locked queue alias"),
+    ("environment", "development", "locked environment name"),
+    ("allocation.nodes", 1, "locked node count"),
+    ("allocation.mode", "gpu-proportional", "locked allocation mode"),
+    ("allocation.gpus-per-node", 1, "locked GPUs per node"),
+    ("allocation.cpus-per-node", 4, "locked CPUs per node"),
+    ("allocation.mem-per-node", "32000M", "locked memory per node"),
+    ("slurm.sbatch.time", "00:15:00", "locked walltime"),
+)
+PRESET_GRANT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("max-jobs", 1, "simultaneous active jobs allowed through this alias"),
+)
+
+SCHEMA_OPTIONAL_KEYS: dict[str, tuple[tuple[str, object, str], ...]] = {
+    "server": SERVER_OPTIONALS,
+    "ssh": SSH_OPTIONALS,
+    "sessions": SESSION_OPTIONALS,
+    "auth": AUTH_OPTIONALS,
+    "target_root": TARGET_ROOT_OPTIONALS,
+    "target_bundle": TARGET_BUNDLE_OPTIONALS,
+    "target_container": TARGET_CONTAINER_OPTIONALS,
+    "target_node": TARGET_NODE_OPTIONALS,
+    "target_allocation": TARGET_ALLOCATION_OPTIONALS,
+    "target_slurm_sbatch": TARGET_SLURM_STAGE_SBATCH_OPTIONALS,
+    "target_slurm_srun": TARGET_SLURM_STAGE_SRUN_OPTIONALS,
+    "target_slurm_mapping": TARGET_MAPPING_OPTIONALS,
+    "target_slurm_v1": TARGET_SLURM_V1_OPTIONALS,
+    "target_slurm_v2": TARGET_SLURM_V2_OPTIONALS,
+    "target_inspect_v1": TARGET_INSPECT_V1_OPTIONALS,
+    "target_inspect_v2": TARGET_INSPECT_V2_OPTIONALS,
+    "target_discovery_v1": TARGET_DISCOVERY_V1_OPTIONALS,
+    "target_test": TARGET_TEST_OPTIONALS,
+    "target_queue_v1": TARGET_QUEUE_V1_OPTIONALS,
+    "target_queue_v2": TARGET_QUEUE_V2_OPTIONALS,
+    "target_queue_v2_limits": TARGET_QUEUE_V2_LIMITS_OPTIONALS,
+    "target_queue_v2_provision": TARGET_QUEUE_V2_PROVISION_OPTIONALS,
+    "target_env_recipe": TARGET_ENV_RECIPE_OPTIONALS,
+    "target_env_local": TARGET_ENV_LOCAL_OPTIONALS,
+    "target_env_legacy": TARGET_ENV_LEGACY_OPTIONALS,
+    "resource_pool": RESOURCE_POOL_OPTIONALS,
+    "resource_pool_partition": RESOURCE_POOL_PARTITION_OPTIONALS,
+    "drafts": DRAFTS_OPTIONALS,
+    "pagination": PAGINATION_OPTIONALS,
+    "client_v1": CLIENT_V1_OPTIONALS,
+    "client_v2": CLIENT_V2_OPTIONALS,
+    "client_access_target": CLIENT_ACCESS_TARGET_OPTIONALS,
+    "client_access_queue": CLIENT_ACCESS_QUEUE_OPTIONALS,
+    "preset_definition": PRESET_DEFINITION_OPTIONALS,
+    "preset_grant": PRESET_GRANT_OPTIONALS,
+}
+
+
 def _commented_defaults(
-    entries: list[tuple[str, object]], *, skip: tuple[str, ...] = ()
+    entries: Sequence[tuple[str, object] | tuple[str, object, str]],
+    *,
+    skip: tuple[str, ...] = (),
 ) -> list[str]:
     """Render unset options as ``# key = default`` discovery lines.
 
     ``entries`` pairs a TOML key (spelled exactly as the loader reads it) with
-    its loader default; ``skip`` names keys already emitted uncommented in the
-    same table, so a key is never present both ways.
+    its loader default and an optional short hint; ``skip`` names keys already
+    emitted uncommented in the same table, so a key is never present both ways.
     """
     skipped = set(skip)
-    return [
-        f"# {key} = {_toml_value(value)}"
-        for key, value in entries
-        if key not in skipped
-    ]
+    lines: list[str] = []
+    for entry in entries:
+        if len(entry) == 3:
+            key, value, hint = entry
+        else:
+            key, value = entry
+            hint = ""
+        if key in skipped:
+            continue
+        line = f"# {key} = {_toml_value(value)}"
+        if hint:
+            line += f"  # {hint}"
+        lines.append(line)
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -592,8 +1236,12 @@ def _queue_profile_policy_lines(
         )
     if profile.use_site_account:
         lines.append("use-site-account = true")
+        lines.append('# account = "REPLACE_WITH_ACCOUNT"  # alternative to use-site-account')
     elif profile.account is not None:
         lines.append(f"account = {_toml_str(_literal(profile.account, 'account name'))}")
+        lines.append(
+            "# use-site-account = true  # explicit site default; mutually exclusive with account"
+        )
     else:
         raise ConfigError(
             f"queue {alias!r} requires account or use-site-account = true"
@@ -602,8 +1250,12 @@ def _queue_profile_policy_lines(
         raise ConfigError(f"queue {alias!r} sets both qos and use-site-qos")
     if profile.use_site_qos:
         lines.append("use-site-qos = true")
+        lines.append('# qos = "REPLACE_WITH_QOS"  # alternative to use-site-qos')
     elif profile.qos is not None:
         lines.append(f"qos = {_toml_str(_literal(profile.qos, 'qos name'))}")
+        lines.append(
+            "# use-site-qos = true  # explicit site default; mutually exclusive with qos"
+        )
     else:
         raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
     max_nodes = _validate_positive_int(
@@ -652,9 +1304,13 @@ def _v2_queue_scalar_lines(
         )
     if profile.use_site_account:
         lines.append("use-site-account = true")
+        lines.append('# account = "REPLACE_WITH_ACCOUNT"  # alternative to use-site-account')
     elif profile.account is not None:
         lines.append(
             f"account = {_toml_str(_literal(profile.account, 'account name'))}"
+        )
+        lines.append(
+            "# use-site-account = true  # explicit site default; mutually exclusive with account"
         )
     else:
         raise ConfigError(
@@ -664,8 +1320,12 @@ def _v2_queue_scalar_lines(
         raise ConfigError(f"queue {alias!r} sets both qos and use-site-qos")
     if profile.use_site_qos:
         lines.append("use-site-qos = true")
+        lines.append('# qos = "REPLACE_WITH_QOS"  # alternative to use-site-qos')
     elif profile.qos is not None:
         lines.append(f"qos = {_toml_str(_literal(profile.qos, 'qos name'))}")
+        lines.append(
+            "# use-site-qos = true  # explicit site default; mutually exclusive with qos"
+        )
     else:
         raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
     parse_duration_minutes_exact(
@@ -697,6 +1357,7 @@ def _v2_queue_limits_lines(
         f"nodes = {nodes}",
         f"time = {_toml_str(profile.max_time)}",
     ]
+    active: set[str] = set()
     if profile.limits_gpus_per_node is not None:
         gpus = _validate_positive_int(
             profile.limits_gpus_per_node,
@@ -704,12 +1365,14 @@ def _v2_queue_limits_lines(
             allow_zero=True,
         )
         lines.append(f"gpus-per-node = {gpus}")
+        active.add("gpus-per-node")
     if profile.limits_cpus_per_node is not None:
         cpus = _validate_positive_int(
             profile.limits_cpus_per_node,
             f"queue {alias!r} limits.cpus-per-node",
         )
         lines.append(f"cpus-per-node = {cpus}")
+        active.add("cpus-per-node")
     if profile.limits_mem_per_node is not None:
         parse_memory_mib_exact(
             profile.limits_mem_per_node,
@@ -723,6 +1386,45 @@ def _v2_queue_limits_lines(
             lines.append(
                 f"mem-per-node = {_toml_str(str(profile.limits_mem_per_node))}"
             )
+        active.add("mem-per-node")
+    # Commented optional per-node ceilings: omitting them tracks the resolved
+    # node shape on reload, while an explicit value (including zero GPUs or an
+    # equal pin) fixes an absolute ceiling.
+    default_gpus = (
+        profile.node_gpus
+        if profile.node_gpus is not None
+        else profile.max_gpus_per_node
+    )
+    default_cpus = (
+        profile.node_cpus
+        if profile.node_cpus is not None
+        else profile.max_cpus_per_node
+    )
+    default_memory = (
+        profile.node_memory
+        if profile.node_memory is not None
+        else profile.max_mem_per_node
+    )
+    lines += _commented_defaults(
+        [
+            (
+                "gpus-per-node",
+                default_gpus,
+                "optional; omitted derives from the resolved node",
+            ),
+            (
+                "cpus-per-node",
+                default_cpus,
+                "optional; omitted derives from the resolved node",
+            ),
+            (
+                "mem-per-node",
+                default_memory,
+                "optional; omitted derives from the resolved node",
+            ),
+        ],
+        skip=tuple(active),
+    )
     return lines
 
 
@@ -890,6 +1592,16 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
         f"max-inspections-per-minute = {_validate_positive_int(pool.max_inspections_per_minute, 'pool max-inspections-per-minute')}",
         f"max-tests-per-minute = {_validate_positive_int(pool.max_tests_per_minute, 'pool max-tests-per-minute')}",
     ]
+    if not pool.partitions:
+        lines.extend(
+            [
+                "#",
+                "# Optional partition narrowing (comments only; omitted dimensions",
+                "# inherit the pool value):",
+                f"# [resource_pools.{name}.partitions.gpu]",
+                *_commented_defaults(RESOURCE_POOL_PARTITION_OPTIONALS),
+            ]
+        )
     for partition, limits in sorted(pool.partitions.items()):
         part = _literal(partition, "partition name")
         if not isinstance(limits, Mapping):
@@ -898,6 +1610,7 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
             )
         lines.append("")
         lines.append(f"[resource_pools.{name}.partitions.{part}]")
+        partition_active: set[str] = set()
         for key, raw_value in limits.items():
             if key not in _POOL_PARTITION_KEYS:
                 raise ConfigError(f"unsupported resource pool partition key {key!r}")
@@ -914,6 +1627,10 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
                     allow_zero=True,
                 )
                 lines.append(f"{key} = {value}")
+            partition_active.add(key)
+        lines += _commented_defaults(
+            RESOURCE_POOL_PARTITION_OPTIONALS, skip=tuple(partition_active)
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -985,10 +1702,12 @@ def _v2_environment_lines(
     name = validate_target_name(env.name)
     where = f"environment {name!r}"
     lines: list[str] = []
+    active: set[str] = set()
     if env.image is not None:
         if not isinstance(env.image, str) or not _V2_IMAGE_RE.match(env.image):
             raise ConfigError(f"{where}: image is invalid")
         lines.append(f"image = {_toml_str(env.image)}")
+        active.add("image")
     if env.gpus is not None:
         if not isinstance(env.gpus, (list, tuple)) or isinstance(env.gpus, str):
             raise ConfigError(f"{where}: gpus must be an array of vendor names")
@@ -1000,10 +1719,12 @@ def _v2_environment_lines(
                 raise ConfigError(f"{where}: duplicate GPU vendor {item!r}")
             gpus.append(item)
         lines.append(f"gpus = {_toml_array(tuple(gpus))}")
+        active.add("gpus")
     if env.sandbox is not None:
         if type(env.sandbox) is not bool:
             raise ConfigError(f"{where}: sandbox must be true or false")
         lines.append(f"sandbox = {'true' if env.sandbox else 'false'}")
+        active.add("sandbox")
     if env.build_location is not None:
         location = env.build_location
         if location == "compute-node":
@@ -1011,12 +1732,14 @@ def _v2_environment_lines(
         if location not in ("login", "compute"):
             raise ConfigError(f"{where}: build-location must be login or compute")
         lines.append(f"build-location = {_toml_str(location)}")
+        active.add("build-location")
     if env.architecture is not None:
         if not isinstance(env.architecture, str) or not _V2_ARCHITECTURE_RE.match(
             env.architecture
         ):
             raise ConfigError(f"{where}: architecture is invalid")
         lines.append(f"architecture = {_toml_str(env.architecture)}")
+        active.add("architecture")
     if env.host_key_sha256 is not None:
         if recipe:
             raise ConfigError(
@@ -1028,6 +1751,7 @@ def _v2_environment_lines(
         ) or len(env.host_key_sha256) < 12:
             raise ConfigError(f"{where}: host_key_sha256 must look like 'SHA256:...'")
         lines.append(f"host_key_sha256 = {_toml_str(env.host_key_sha256)}")
+        active.add("host_key_sha256")
     if env.container_user is not None:
         if (
             not isinstance(env.container_user, str)
@@ -1038,21 +1762,32 @@ def _v2_environment_lines(
                 f"{where}: container_user must be a non-root container username"
             )
         lines.append(f"container_user = {_toml_str(env.container_user)}")
+        active.add("container_user")
     if env.root_mode is not None:
         if env.root_mode not in ROOT_MODES:
             raise ConfigError(
                 f"{where}: root_mode must be one of {', '.join(ROOT_MODES)}"
             )
         lines.append(f"root_mode = {_toml_str(env.root_mode)}")
+        active.add("root_mode")
     if env.clean_image is not None:
         _v2_validate_path(env.clean_image, f"{where}: clean-image")
         lines.append(f"clean-image = {_toml_str(env.clean_image)}")
+        active.add("clean-image")
     if env.image_digest is not None:
         if not isinstance(env.image_digest, str) or not _V2_IMAGE_DIGEST_RE.match(
             env.image_digest
         ):
             raise ConfigError(f"{where}: image-digest must look like 'sha256:<64 hex>'")
         lines.append(f"image-digest = {_toml_str(env.image_digest)}")
+        active.add("image-digest")
+    if env.build_revision is not None:
+        try:
+            _validate_v2_build_revision(env.build_revision, what=f"{where}: build-revision")
+        except ConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+        lines.append(f"build-revision = {_toml_str(env.build_revision)}")
+        active.add("build-revision")
     if env.root_mode == "clean":
         if not env.clean_image or not env.image_digest:
             raise ConfigError(
@@ -1089,17 +1824,26 @@ def _v2_environment_lines(
                 f"{where}: allocation defaults belong to a queue-local "
                 "environment, not a target recipe"
             )
+        lines += _commented_defaults(
+            TARGET_ENV_RECIPE_OPTIONALS, skip=tuple(active)
+        )
         return lines
     for key, value, _ in allocation_fields:
         if value is not None:
             validated = _validate_positive_int(value, f"{where}: {key}")
             lines.append(f"{key} = {validated}")
+            active.add(key)
     if env.mem_per_node is not None:
         parse_memory_mib_exact(env.mem_per_node, where=f"{where}: mem-per-node")
         lines.append(f"mem-per-node = {_toml_str(str(env.mem_per_node))}")
+        active.add("mem-per-node")
     if env.walltime is not None:
         parse_duration_minutes_exact(env.walltime, where=f"{where}: walltime")
         lines.append(f"walltime = {_toml_str(env.walltime)}")
+        active.add("walltime")
+    lines += _commented_defaults(
+        TARGET_ENV_LOCAL_OPTIONALS, skip=tuple(active)
+    )
     return lines
 
 
@@ -1223,6 +1967,11 @@ def render_v2_queue_block(
         raise ConfigError(
             f"queue {alias!r} with multiple environments requires default_environment"
         )
+    else:
+        default_comment = env_names[0]
+        lines.append(
+            f"# default-environment = {_toml_str(default_comment)}  # required with multiple environments"
+        )
     lines.append("")
     lines.append(f"[targets.{target}.queues.{alias}.limits]")
     lines += _v2_queue_limits_lines(alias, profile)
@@ -1231,7 +1980,8 @@ def render_v2_queue_block(
         profile.node_gpus,
         profile.node_memory,
     )
-    if any(value is not None for value in node_values):
+    node_present = any(value is not None for value in node_values)
+    if node_present:
         if any(value is None for value in node_values):
             raise ConfigError(
                 f"queue {alias!r} node override requires node_cpus, "
@@ -1253,6 +2003,24 @@ def render_v2_queue_block(
         lines.append(f"cpus = {q_cpus}")
         lines.append(f"gpus = {q_gpus}")
         lines.append(f"memory = {_toml_str(str(profile.node_memory))}")
+    else:
+        node_gpus_hint = (
+            profile.max_gpus_per_node if profile.max_gpus_per_node is not None else 1
+        )
+        node_cpus_hint = (
+            profile.max_cpus_per_node if profile.max_cpus_per_node is not None else 24
+        )
+        node_mem_hint = (
+            profile.max_mem_per_node if profile.max_mem_per_node is not None else "64000M"
+        )
+        lines += [
+            "",
+            "# Optional complete queue-local node replacement (comments only):",
+            f"# [targets.{target}.queues.{alias}.node]",
+            f"# cpus = {node_cpus_hint}  # allocatable Slurm CPUs per node",
+            f"# gpus = {node_gpus_hint}  # scheduler-visible GPU units per node",
+            f"# memory = {_toml_str(str(node_mem_hint))}  # allocatable host memory with a unit",
+        ]
     allocation_values = (
         profile.allocation_single,
         profile.allocation_multi,
@@ -1262,6 +2030,7 @@ def render_v2_queue_block(
     )
     if any(value is not None for value in allocation_values):
         alloc_lines: list[str] = []
+        alloc_active: set[str] = set()
         if profile.allocation_single is not None:
             if profile.allocation_single not in ALLOCATION_MODES:
                 raise ConfigError(
@@ -1271,6 +2040,7 @@ def render_v2_queue_block(
             alloc_lines.append(
                 f"single-node = {_toml_str(profile.allocation_single)}"
             )
+            alloc_active.add("single-node")
         if profile.allocation_multi is not None:
             if profile.allocation_multi not in MULTI_NODE_MODES:
                 raise ConfigError(
@@ -1280,6 +2050,7 @@ def render_v2_queue_block(
             alloc_lines.append(
                 f"multi-node = {_toml_str(profile.allocation_multi)}"
             )
+            alloc_active.add("multi-node")
         if profile.allocation_max_nodes is not None:
             alloc_lines.append(
                 "max-nodes = "
@@ -1290,6 +2061,7 @@ def render_v2_queue_block(
                     )
                 )
             )
+            alloc_active.add("max-nodes")
         if profile.allocation_default_gpus is not None:
             alloc_lines.append(
                 "default-gpus = "
@@ -1300,6 +2072,7 @@ def render_v2_queue_block(
                     )
                 )
             )
+            alloc_active.add("default-gpus")
         if profile.allocation_default_cpus is not None:
             alloc_lines.append(
                 "default-cpus = "
@@ -1310,22 +2083,63 @@ def render_v2_queue_block(
                     )
                 )
             )
+            alloc_active.add("default-cpus")
         lines.append("")
         lines.append(f"[targets.{target}.queues.{alias}.allocation]")
         lines.extend(alloc_lines)
+        lines.extend(
+            _commented_defaults(
+                TARGET_ALLOCATION_OPTIONALS, skip=tuple(alloc_active)
+            )
+        )
+    else:
+        alloc_max_hint = profile.max_nodes if profile.max_nodes else 1
+        lines += [
+            "",
+            "# Optional complete queue-local allocation replacement (comments only):",
+            f"# [targets.{target}.queues.{alias}.allocation]",
+            "# default-gpus = 1",
+            "# default-cpus = 4",
+            '# single-node = "gpu-proportional"',
+            '# multi-node = "full"',
+            f"# max-nodes = {alloc_max_hint}",
+        ]
+    lines += [
+        "",
+        "# Optional complete queue-local stage replacement (comments only;",
+        "# both sbatch and srun are required when stages is provided):",
+        f"# [targets.{target}.queues.{alias}.stages.sbatch]",
+        "# ntasks-per-node = 1",
+        f"# [targets.{target}.queues.{alias}.stages.srun]",
+        "# ntasks-per-node = 1",
+    ]
     if profile.provision_env_login or profile.provision_env_compute:
         lines.append("")
         lines.append(f"[targets.{target}.queues.{alias}.provision-env]")
+        provision_active: set[str] = set()
         if profile.provision_env_login:
             values = _v2_provision_env_lines(
                 profile.provision_env_login, f"queue {alias!r} provision-env.login"
             )
             lines.append(f"login = {_toml_array(tuple(values))}")
+            provision_active.add("login")
         if profile.provision_env_compute:
             values = _v2_provision_env_lines(
                 profile.provision_env_compute, f"queue {alias!r} provision-env.compute"
             )
             lines.append(f"compute = {_toml_array(tuple(values))}")
+            provision_active.add("compute")
+        lines += _commented_defaults(
+            TARGET_QUEUE_V2_PROVISION_OPTIONALS, skip=tuple(provision_active)
+        )
+    else:
+        lines += [
+            "",
+            "# Optional queue-local provisioning hooks (comments only):",
+            f"# [targets.{target}.queues.{alias}.provision-env]",
+            '# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
+            '# compute = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
+        ]
     if profile.test is not None:
         if profile.test.partition and profile.test.partition not in (
             alias,
@@ -1338,6 +2152,20 @@ def render_v2_queue_block(
         lines.append("")
         lines.append(f"[targets.{target}.queues.{alias}.test]")
         lines += _test_policy_field_lines(profile.test)
+    else:
+        lines += [
+            "",
+            "# Optional bounded queue-local test policy (comments only):",
+            f"# [targets.{target}.queues.{alias}.test]",
+            '# pairs = [{ account = "proj", qos = "normal" }]  # or accounts with qos',
+            "# max-nodes = 1",
+            "# max-gpus-per-node = 1",
+            "# max-cpus-per-node = 24",
+            '# max-mem-per-node = "64000M"',
+            '# max-time = "00:10:00"',
+            "# max-attempts-per-draft = 5",
+            "# min-interval-seconds = 15",
+        ]
     for env in environments:
         lines.append("")
         lines.extend(
@@ -1410,35 +2238,64 @@ def render_v2_access_block(client_id: str, access: Mapping[str, object]) -> str:
     return "\n".join(render_v2_access_lines(client_id, access)) + "\n"
 
 
-def _commented_v2_client_access_snippet(client_id: str) -> list[str]:
+def _commented_v2_client_access_snippet(
+    client_id: str, *, include_resource_limits: bool = True
+) -> list[str]:
     client = validate_target_name(client_id)
-    return [
+    lines = [
         "# Slurm access grants (comments only; the empty access table grants nothing).",
         f"# [clients.{client}.access.rosi]",
-        "# max-jobs = 1",
-        "# shared-create = false",
-        '# environment-limits = { "development" = 1 }',
+        "# max-jobs = 1  # target-wide private job cap",
+        "# shared-create = false  # allow creating the fixed shared job",
+        '# environment-limits = { "development" = 1 }  # target-wide cap per environment name',
         f"# [clients.{client}.access.rosi.queues.short]",
-        '# environments = ["development"]',
-        "# max-jobs = 1",
-        "# test = false",
-        "# associations = false",
-        "# shared-use = false",
+        '# environments = ["development"]  # granted environments; empty hides the queue',
+        "# max-jobs = 1  # queue private job cap",
+        "# test = false  # bounded test-only grants",
+        "# associations = false  # own-associations inspect grant",
+        "# shared-use = false  # attach/use the fixed shared job",
     ]
+    if include_resource_limits:
+        lines += [
+            "#",
+            "# Optional cross-target pool budget (comments only):",
+            f"# [clients.{client}.resource_limits.rosi-site]",
+            "# max-active-jobs = 2",
+            "# max-total-nodes = 2",
+            "# max-total-gpus = 8",
+            "# max-total-cpus = 64",
+            '# max-total-memory = "256000M"',
+        ]
+    lines += [
+        "#",
+        "# Locked presets are granted per client with a presets table and a",
+        "# positive max-jobs value after the preset definition exists.",
+    ]
+    return lines
 
 
 def _commented_v2_policy_snippet(target_name: str) -> list[str]:
     target = validate_target_name(target_name)
+    limits = [
+        "# nodes = 1  # mandatory queue node ceiling",
+        '# time = "00:30:00"  # mandatory queue walltime ceiling',
+        "# gpus-per-node = 4  # optional; omitted derives from the resolved node",
+        "# cpus-per-node = 24  # optional; omitted derives from the resolved node",
+        '# mem-per-node = "378000M"  # optional; omitted derives from the resolved node',
+    ]
     return [
         f"# [targets.{target}.node]",
-        "# cpus = 24",
-        "# gpus = 4",
-        '# memory = "378000M"',
+        "# cpus = 24  # allocatable Slurm CPUs per node",
+        "# gpus = 4  # scheduler-visible GPU units per node",
+        '# memory = "378000M"  # allocatable host memory with a unit',
         f"# [targets.{target}.allocation]",
+        "# default-gpus = 1",
+        "# default-cpus = 4",
         '# single-node = "gpu-proportional"',
         '# multi-node = "full"',
         "# max-nodes = 4",
         f"# [targets.{target}.slurm]",
+        '# cluster_id = "example-cluster"  # stable cluster id for pooled/discovery targets',
         '# resource-pool = "rosi-site"',
         '# default-queue = "short"',
         '# shared-queue = "short"',
@@ -1448,7 +2305,12 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         "# timeout-seconds = 10",
         "# max-output-bytes = 262144",
         "# cache-seconds = 30",
+        "# accounting-lookback-seconds = 86400",
         f"# [targets.{target}.slurm.sbatch]",
+        '# partition = "gpu-debug"',
+        '# time = "00:30:00"',
+        '# account = "proj"',
+        '# qos = "debug"',
         "# ntasks-per-node = 1",
         f"# [targets.{target}.slurm.sbatch-map]",
         '# nodes = "nodes"',
@@ -1458,6 +2320,7 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         '# exclusive = "exclusive"',
         f"# [targets.{target}.slurm.srun]",
         "# ntasks-per-node = 1",
+        '# account = ""',
         '# cpu-bind = "none"',
         f"# [targets.{target}.slurm.srun-map]",
         '# nodes = "nodes"',
@@ -1465,18 +2328,30 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         f"# [targets.{target}.environments.development]",
         '# image = "docker://ubuntu:24.04"',
         '# gpus = ["nvidia"]',
+        "# sandbox = false",
         '# build-location = "login"',
+        '# architecture = "x86_64"',
+        '# container_user = "developer"',
+        '# root_mode = "fakeroot"',
+        '# build-revision = "recipe-2026-01"',
         f"# [targets.{target}.queues.short]",
         '# partition = "gpu-debug"',
         '# account = "proj"',
         '# qos = "debug"',
         '# default-environment = "development"',
-        "# max-nodes = 1",
-        "# max-gpus-per-node = 4",
-        "# max-cpus-per-node = 24",
-        '# max-mem-per-node = "378000M"',
-        '# max-time = "00:30:00"',
         '# default-time = "00:10:00"',
+        f"# [targets.{target}.queues.short.limits]",
+        *limits,
+        f"# [targets.{target}.queues.short.node]",
+        "# cpus = 24",
+        "# gpus = 4",
+        '# memory = "378000M"',
+        f"# [targets.{target}.queues.short.allocation]",
+        "# default-gpus = 1",
+        "# default-cpus = 4",
+        '# single-node = "gpu-proportional"',
+        '# multi-node = "full"',
+        "# max-nodes = 1",
         f"# [targets.{target}.queues.short.provision-env]",
         '# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
         '# compute = ["source /etc/profile.d/modules.sh", "module load apptainer"]',
@@ -1490,9 +2365,18 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         "# max-attempts-per-draft = 5",
         "# min-interval-seconds = 15",
         f"# [targets.{target}.queues.short.environments.development]",
+        '# image = "docker://ubuntu:24.04"',
+        '# gpus = ["nvidia"]',
+        "# sandbox = false",
+        '# build-location = "login"',
         '# architecture = "x86_64"',
+        '# container_user = "developer"',
         '# root_mode = "fakeroot"',
+        '# build-revision = "dev-rebuild-2026-01"',
+        "# nodes = 1",
         "# gpus-per-node = 1",
+        "# cpus-per-node = 4",
+        '# mem-per-node = "64000M"',
         '# walltime = "00:10:00"',
     ]
 
@@ -1573,16 +2457,17 @@ def _commented_policy_snippet(target_name: str) -> list[str]:
     target = validate_target_name(target_name)
     return [
         f"# [targets.{target}.slurm]",
-        '# cluster_id = "rosi-cluster"',
+        '# cluster_id = "rosi-cluster"  # stable cluster id for pooled/discovery targets',
         '# resource-pool = "rosi-site"',
         '# default-queue = "short"',
         '# shared-queue = "short"',
-        "# shared-create = false",
+        "# shared-create = false  # legacy target-level shared-create default",
         f"# [targets.{target}.slurm.inspect]",
         '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
         "# timeout-seconds = 10",
         "# max-output-bytes = 262144",
         "# cache-seconds = 30",
+        "# accounting-lookback-seconds = 86400",
         f"# [targets.{target}.slurm.discovery]",
         '# partitions = ["gpu-debug", "gpu-long"]',
         '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
@@ -1590,14 +2475,15 @@ def _commented_policy_snippet(target_name: str) -> list[str]:
         '# partition = "gpu-debug"',
         '# account = "proj"',
         '# qos = "debug"',
-        "# max-nodes = 1",
+        "# max-nodes = 1  # legacy v1 flat queue caps",
         "# max-gpus-per-node = 1",
         "# max-cpus-per-node = 24",
         '# max-mem-per-node = "378000M"',
         '# max-time = "00:30:00"',
         '# default-time = "00:10:00"',
         f"# [targets.{target}.slurm.tests.gpu-debug]",
-        '# pairs = [{ account = "proj", qos = "debug" }]',
+        '# accounts = ["proj"]',
+        '# qos = ["debug"]',
         "# max-nodes = 1",
         "# max-gpus-per-node = 1",
         "# max-cpus-per-node = 24",
@@ -1610,21 +2496,41 @@ def _commented_policy_snippet(target_name: str) -> list[str]:
 
 _COMMENTED_POOL_SNIPPET = [
     "# Resource pool policy (comments only; required for named queues and tests).",
+    "# Optional partition narrowing follows; omitted dimensions inherit the pool value.",
     "# [resource_pools.rosi-site]",
-    "# max-active-jobs = 8",
-    "# max-total-nodes = 8",
-    "# max-total-gpus = 32",
-    "# max-total-cpus = 768",
-    '# max-total-memory = "2048000M"',
-    "# max-submissions-per-minute = 10",
-    "# max-inspections-per-minute = 30",
-    "# max-tests-per-minute = 4",
+    *_commented_defaults(RESOURCE_POOL_OPTIONALS),
     "#",
     "# [resource_pools.rosi-site.partitions.gpu]",
-    "# max-active-jobs = 3",
-    "# max-total-nodes = 4",
-    "# max-total-gpus = 16",
+    *_commented_defaults(RESOURCE_POOL_PARTITION_OPTIONALS),
 ]
+
+
+def _commented_drafts_snippet() -> list[str]:
+    return [
+        "# Optional global draft defaults (comments only).",
+        "# [drafts]",
+        *_commented_defaults(DRAFTS_OPTIONALS),
+    ]
+
+
+def _commented_pagination_snippet() -> list[str]:
+    return [
+        "# Optional inspection/job pagination defaults (comments only).",
+        "# [pagination]",
+        *_commented_defaults(PAGINATION_OPTIONALS),
+    ]
+
+
+def _commented_v2_preset_notes() -> list[str]:
+    return [
+        "# Optional locked presets (config v2; comments only). Define a preset",
+        "# under a root presets table with target, queue, environment and any",
+        "# lock paths (allocation.nodes, allocation.mode, allocation.gpus-per-node,",
+        "# allocation.cpus-per-node, allocation.mem-per-node, slurm.sbatch.time);",
+        "# optional inherits chains from a parent preset. Grant an alias with a",
+        "# client presets table carrying max-jobs = 1. Presets never grant",
+        "# access without an explicit client grant.",
+    ]
 
 
 def render_target_block(
@@ -1697,13 +2603,11 @@ def render_target_block(
             f"cluster_id = {_toml_str(_literal(answers.cluster_id, 'cluster id'))}"
         )
     # Discovery defaults for every root scalar the loader knows but the wizard
-    # did not ask about (or that stays at its default).  ``proxy_jump`` is only
-    # meaningful for tunnel transport; deriving it from an empty user for a
-    # tunnel would yield "" which the loader rejects, so it is guarded.  Every
-    # commented value keeps one invariant: uncommenting any single line must
-    # still load.  Values the loader rejects when empty (container user,
-    # fingerprints, non-empty strings) therefore show the fully resolved
-    # default rather than "".
+    # did not ask about (or that stays at its default).  ``proxy_jump`` and
+    # tunnel forwarding defaults are only meaningful for tunnel transport.
+    # Values the loader rejects when empty (container user, fingerprints) show
+    # the fully resolved default, and every commented value keeps the
+    # invariant that uncommenting it alone still loads.
     root_active = {
         key
         for key, present in (
@@ -1723,69 +2627,19 @@ def render_target_block(
             ("home_base", bool(answers.home_base)),
             ("clean_home", bool(answers.clean_home)),
             ("native_access", native_access),
+            ("transport", answers.transport == "direct"),
+            ("remote_host", answers.transport == "direct"),
+            ("remote_port", answers.transport == "direct"),
         )
         if present
     }
-    # container_user = "ubuntu" mirrors the dial-time resolution
-    # (TargetConfig.container_user unset -> "ubuntu").
-    root_entries: list[tuple[str, object]] = [
-        ("container_user", "ubuntu"),
-        ("root_mode", "fakeroot"),
-        ("home_base", "$HOME/computemcp/home"),
-        ("clean_home", "benchmarks/run-42"),
-        ("native_access", False),
-    ]
-    if answers.transport == "tunnel":
-        root_entries += [
-            ("transport", "tunnel"),
-            ("remote_host", "127.0.0.1"),
-            ("remote_port", 2222),
+    root_entries = list(TARGET_ROOT_OPTIONALS)
+    if answers.transport == "direct":
+        root_entries = [
+            entry
+            for entry in root_entries
+            if entry[0] not in ("transport", "remote_host", "remote_port", "proxy_jump")
         ]
-    if not answers.user:
-        root_entries.append(("user", ""))
-    if not answers.client_key:
-        root_entries.append(("client_key", "~/.ssh/computemcp_container"))
-    if not answers.client_public_key:
-        root_entries.append(("client_public_key", "~/.ssh/computemcp_container.pub"))
-    if not answers.agent_path:
-        root_entries.append(("agent_path", "SSH_AUTH_SOCK"))
-    if not answers.host_key_sha256:
-        root_entries.append(
-            ("host_key_sha256", "SHA256:REPLACE_WITH_CONTAINER_HOST_KEY_FINGERPRINT")
-        )
-    if not answers.known_hosts:
-        root_entries.append(("known_hosts", ""))
-    # A format-complete placeholder that passes the loader's route host-key
-    # check, so uncommenting the line itself keeps the config loadable; the
-    # operator swaps in a real fingerprint the same way as for the
-    # fingerprint question.
-    root_entries.append(("route_host_key_sha256", "SHA256:REPLACE_WITH_FINGERPRINT"))
-    if answers.host_key_check == "on":
-        root_entries.append(("host_key_check", "on"))
-    root_entries.append(("host_key_algorithms", ["ssh-ed25519"]))
-    if answers.transport == "tunnel":
-        root_entries.append(("proxy_jump", ""))
-    root_entries += [
-        ("interactive_auth", False),
-        ("connect_mode", "shared"),
-        ("job_transport", "direct"),
-        ("sharing", "unknown"),
-        ("node_info", []),
-        ("agent", []),
-        ("provision_command", []),
-        ("provision_timeout", 900.0),
-        ("close_command", []),
-        ("close_command_timeout", 120.0),
-        ("connect_command", []),
-        ("connect_command_timeout", 120.0),
-        ("connect_command_mode", "on_failure"),
-    ]
-    if not answers.auto_connect:
-        root_entries.append(("auto_connect", False))
-    root_entries += [
-        ("connect_backoff_initial", 1.0),
-        ("connect_backoff_max", 60.0),
-    ]
     lines += _commented_defaults(root_entries, skip=tuple(root_active))
     if answers.bundle:
         lines.append("")
@@ -1797,12 +2651,6 @@ def render_target_block(
             lines.append(
                 f"provision-env = {_toml_array(answers.bundle_provision_env)}"
             )
-        bundle_entries: list[tuple[str, object]] = [
-            ("auto-deploy", True),
-            ("provision-env", []),
-        ]
-        if not answers.bundle_deploy_dir:
-            bundle_entries.insert(0, ("deploy-dir", "$HOME/computemcp/bundle"))
         bundle_active = {
             key
             for key, present in (
@@ -1811,7 +2659,9 @@ def render_target_block(
             )
             if present
         }
-        lines += _commented_defaults(bundle_entries, skip=tuple(bundle_active))
+        lines += _commented_defaults(
+            TARGET_BUNDLE_OPTIONALS, skip=tuple(bundle_active)
+        )
     if answers.container_runtime:
         lines.append("")
         lines.append(f"[targets.{answers.name}.container]")
@@ -1824,33 +2674,6 @@ def render_target_block(
             lines.append(f"gpus = {_toml_array(answers.container_gpus)}")
         if answers.container_host_home:
             lines.append(f"host-home = {_toml_str(answers.container_host_home)}")
-        container_entries: list[tuple[str, object]] = []
-        if not answers.container_storage_root:
-            # The loader rejects an empty storage root, so the commented
-            # discovery default is the wizard's own default rather than "".
-            container_entries.append(("storage-root", "$HOME/computemcp"))
-        if not answers.container_image:
-            # A real reference that loads when uncommented: Apptainer needs
-            # the docker:// transport, Docker runs the plain tag.
-            container_entries.append(
-                (
-                    "image",
-                    "docker://ubuntu:24.04"
-                    if answers.container_runtime == "apptainer"
-                    else "ubuntu:24.04",
-                )
-            )
-        if not answers.container_gpus:
-            container_entries.append(("gpus", []))
-        if not answers.container_host_home:
-            container_entries.append(
-                ("host-home", f"$HOME/computemcp/{answers.name}/home")
-            )
-        container_entries.append(("sandbox", False))
-        container_entries.append(("build-location", "login"))
-        if answers.container_runtime == "docker":
-            container_entries.append(("cpus", 1))
-            container_entries.append(("memory", "20G"))
         container_active = {
             key
             for key, present in (
@@ -1861,6 +2684,15 @@ def render_target_block(
             )
             if present
         }
+        container_entries: list[tuple[str, object] | tuple[str, object, str]] = []
+        for key, value, hint in TARGET_CONTAINER_OPTIONALS:
+            if key in ("cpus", "memory") and answers.container_runtime != "docker":
+                continue
+            if key == "host-home":
+                value = f"$HOME/computemcp/{answers.name}/home"
+            elif key == "image" and answers.container_runtime == "docker":
+                value = "ubuntu:24.04"
+            container_entries.append((key, value, hint))
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
     policy_active = bool(
         answers.cluster_id
@@ -1933,8 +2765,7 @@ def render_target_block(
                 lines.append(f"memory = {_toml_str(answers.node_memory)}")
                 node_active.add("memory")
             lines += _commented_defaults(
-                [("cpus", 24), ("gpus", 4), ("memory", "378000M")],
-                skip=tuple(node_active),
+                TARGET_NODE_OPTIONALS, skip=tuple(node_active)
             )
 
         lines.append("")
@@ -1950,14 +2781,7 @@ def render_target_block(
             lines.append(f"max-nodes = {answers.allocation_max_nodes}")
             allocation_active.add("max-nodes")
         lines += _commented_defaults(
-            [
-                ("default-gpus", 1),
-                ("default-cpus", 4),
-                ("single-node", "gpu-proportional"),
-                ("multi-node", "full"),
-                ("max-nodes", 4),
-            ],
-            skip=tuple(allocation_active),
+            TARGET_ALLOCATION_OPTIONALS, skip=tuple(allocation_active)
         )
 
         if v2 and answers.shared_create:
@@ -2001,40 +2825,28 @@ def render_target_block(
             lines.append(f"account = {_toml_str(answers.sbatch_account)}")
             sbatch_active.add("account")
         lines.append("ntasks-per-node = 1")
+        sbatch_active.add("ntasks-per-node")
         lines += _commented_defaults(
-            [
-                ("partition", "REPLACE_WITH_PARTITION_NAME"),
-                ("time", "02:00:00"),
-                ("account", ""),
-            ],
-            skip=tuple(sbatch_active),
+            TARGET_SLURM_STAGE_SBATCH_OPTIONALS, skip=tuple(sbatch_active)
         )
         # Calculated-value mapping defaults.  An enabled mapping overrides only
         # the fields it names; these entries describe the implicit sbatch
         # defaults the gateway emits when a mapping field is omitted.
         lines.append(f"# [targets.{answers.name}.slurm.sbatch-map]")
-        lines.append('# gpus-per-node = "gres"')
-        lines.append('# nodes = "nodes"')
-        lines.append('# cpus-per-node = "cpus-per-task"')
-        lines.append('# memory-per-node = "mem"')
-        lines.append('# exclusive = "exclusive"')
+        lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
 
         lines.append("")
         lines.append(f"[targets.{answers.name}.slurm.srun]")
         lines.append("ntasks-per-node = 1")
-        srun_active = set()
+        srun_active = {"ntasks-per-node"}
         if answers.srun_cpu_bind:
             lines.append(f"cpu-bind = {_toml_str(answers.srun_cpu_bind)}")
             srun_active.add("cpu-bind")
         lines += _commented_defaults(
-            [("account", ""), ("cpu-bind", "none")], skip=tuple(srun_active)
+            TARGET_SLURM_STAGE_SRUN_OPTIONALS, skip=tuple(srun_active)
         )
         lines.append(f"# [targets.{answers.name}.slurm.srun-map]")
-        lines.append('# gpus-per-node = "gres"')
-        lines.append('# nodes = "nodes"')
-        lines.append('# cpus-per-node = "cpus-per-task"')
-        lines.append('# memory-per-node = "mem"')
-        lines.append('# exclusive = "exclusive"')
+        lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
         if v2 and answers.environment_recipes and not slurm_configured:
             raise ConfigError(
                 "config v2 environment recipes belong to a canonical Slurm target"
@@ -2550,42 +3362,24 @@ def render_gateway_config(
         f"port = {port}",
         f"allow_enrollment = {'true' if allow_enrollment else 'false'}",
     ]
-    # Discovery defaults for the bounded enrollment surface; approval itself is
-    # always manual.  Both keys have loader defaults in ServerConfig.
-    lines += _commented_defaults(
-        [
-            ("request_timeout", 30.0),
-            ("exec_timeout", 900.0),
-            ("max_body_bytes", 268435456),
-            ("enroll_ttl", 600.0),
-            ("enroll_max_pending", 32),
-        ]
-    )
+    lines += _commented_defaults(SERVER_OPTIONALS)
     lines += ["", "[ssh]"]
-    lines += _commented_defaults(
-        [
-            ("connect_timeout", 10.0),
-            ("server_alive_interval", 30),
-            ("server_alive_count_max", 3),
-            ("internal_port_min", 31000),
-            ("internal_port_max", 31999),
-            ("config", "/home/USER/.config/computeMCP-gateway/ssh_config"),
-        ]
-    )
+    lines += _commented_defaults(SSH_OPTIONALS)
     lines += ["", "[sessions]"]
-    lines += _commented_defaults(
-        [
-            ("idle_timeout", 3600.0),
-            ("max_per_client", 16),
-            ("output_buffer_bytes", 4194304),
-        ]
-    )
+    lines += _commented_defaults(SESSION_OPTIONALS)
     lines += ["", "[auth]"]
     if token_file:
         lines.append(f"token_file = {_toml_str(token_file)}")
+    else:
+        lines += _commented_defaults(AUTH_OPTIONALS)
     lines.append("")
     lines.append("[clients." + client_id + "]")
-    admin_line = f"admin = {'true' if client_admin else 'false'}"
+    admin_hint = (
+        "explicit operator administrator"
+        if client_admin
+        else "explicit operator flag; wildcard targets or access never imply admin"
+    )
+    admin_line = f"admin = {'true' if client_admin else 'false'}  # {admin_hint}"
     if v2:
         if client_label:
             lines.append(f"label = {_toml_str(client_label)}")
@@ -2604,11 +3398,16 @@ def render_gateway_config(
                     resource_limits=client_resource_limits,
                 )
             )
-        if client_access is None:
+        if not client_access:
             lines.append(
                 f"[{_toml_key_path(('clients', client_id, 'access'))}]"
             )
-            lines.extend(_commented_v2_client_access_snippet(client_id))
+            lines.extend(
+                _commented_v2_client_access_snippet(
+                    client_id,
+                    include_resource_limits=client_resource_limits is None,
+                )
+            )
         else:
             lines.append("")
             lines.extend(render_v2_access_lines(client_id, client_access))
@@ -2641,12 +3440,25 @@ def render_gateway_config(
         rendered_grant_keys = {
             line.split("=", 1)[0].strip() for line in active_grant_lines
         }
+        pre_grant_keys = {"label", "token_hash", "job_limits"}
+        lines += _commented_defaults(
+            [entry for entry in CLIENT_V1_OPTIONALS if entry[0] in pre_grant_keys],
+            skip=("label",) if client_label else (),
+        )
         lines.append(
             "# Slurm policy grants (comments only; empty defaults grant nothing)."
         )
-        for key in _CLIENT_GRANT_KEYS:
-            if key not in rendered_grant_keys:
-                lines.append(f"# {key} = {{}}")
+        lines += _commented_defaults(
+            [entry for entry in CLIENT_V1_OPTIONALS if entry[0] in _CLIENT_GRANT_KEYS],
+            skip=tuple(rendered_grant_keys),
+        )
+    lines.append("")
+    lines.extend(_commented_drafts_snippet())
+    lines.append("")
+    lines.extend(_commented_pagination_snippet())
+    if v2:
+        lines.append("")
+        lines.extend(_commented_v2_preset_notes())
     if resource_pools is not None:
         for pool in resource_pools:
             if not isinstance(pool, ResourcePoolAnswers):
@@ -2848,7 +3660,11 @@ def collect_target(
     else:
         host = wizard.ask("Remote host", description="IP or hostname")
         port = wizard.ask_int(
-            "Remote port", description="container sshd port", default=2222, minimum=1
+            "Remote port",
+            description="container sshd port",
+            default=2222,
+            minimum=1,
+            maximum=65535,
         )
         answers.ssh_targets = ()
         answers.direct_host = host
@@ -2948,16 +3764,11 @@ def collect_target(
             "CPU-only",
             default="",
             required=False,
+            validator=_validate_gpu_vendors,
         )
         answers.container_gpus = tuple(
             v.strip() for v in vendors.replace(" ", "").split(",") if v.strip()
         )
-        unknown = [v for v in answers.container_gpus if v not in GPU_VENDORS]
-        if unknown:
-            wizard.say(f"  ignoring unknown vendors: {', '.join(unknown)}")
-            answers.container_gpus = tuple(
-                v for v in answers.container_gpus if v in GPU_VENDORS
-            )
     else:
         answers.native_access = True
         wizard.say(
@@ -3049,6 +3860,7 @@ def collect_target(
                 description="allocatable host memory with a unit, e.g. 378000M",
                 default=None,
                 required=False,
+                validator=_validate_memory_quantity,
             ) or None
             answers.allocation_single = wizard.ask(
                 "Single-node allocation mode",
@@ -3073,11 +3885,13 @@ def collect_target(
                 description="partition name for sbatch",
                 default=None,
                 required=False,
+                validator=lambda value: _validate_literal_name(value, "partition name"),
             ) or None
             answers.sbatch_time = wizard.ask(
                 "Time limit",
                 description="wall time for sbatch, e.g. 02:00:00",
                 default="02:00:00",
+                validator=_validate_duration,
             )
             answers.sbatch_account = wizard.ask(
                 "Slurm account",
@@ -3085,6 +3899,7 @@ def collect_target(
                 "leave empty to omit the option",
                 default=None,
                 required=False,
+                validator=_validate_account,
             ) or None
             answers.srun_cpu_bind = wizard.ask(
                 "srun cpu-bind",
@@ -3116,44 +3931,65 @@ def collect_target(
             "Queue partition",
             description="physical Slurm partition",
             default=answers.sbatch_partition or queue_alias,
+            validator=lambda value: _validate_literal_name(value, "partition name"),
         )
         account = wizard.ask(
             "Queue account",
             description="Slurm account (or leave the earlier sbatch account)",
             default=answers.sbatch_account or None,
+            validator=lambda value: _validate_literal_name(value, "account name"),
         )
         qos = wizard.ask(
             "Queue QoS",
             description="Slurm QoS",
             default="normal",
+            validator=lambda value: _validate_literal_name(value, "qos name"),
         )
         env_name = wizard.ask(
             "Environment name",
             description="queue-local environment name",
             default="development",
+            validator=_validate_target_name,
         )
         image = wizard.ask(
             "Environment image",
             description="container image or reference for this environment",
             default=answers.container_image or "docker://ubuntu:24.04",
+            validator=_validate_v2_image,
         )
         max_time = wizard.ask(
             "Maximum time",
             description="maximum walltime for this queue",
             default=answers.sbatch_time or "00:30:00",
+            validator=_validate_duration,
         )
         default_time = wizard.ask(
             "Default time",
             description="default walltime for this queue",
             default="00:10:00",
+            validator=_validate_duration_not_after(max_time),
         )
+
+        def validate_pool(value: str) -> str | None:
+            message = _validate_literal_name(value, "resource pool name")
+            if message:
+                return message
+            if existing_resource_pools and value not in existing_resource_pools:
+                return (
+                    "choose an existing resource pool: "
+                    + ", ".join(sorted(existing_resource_pools))
+                )
+            return None
+
         pool_default = (
             sorted(existing_resource_pools)[0] if existing_resource_pools else None
         )
         resource_pool = wizard.ask(
             "Resource pool",
-            description="existing [resource_pools.<name>] table for this target",
+            description="existing [resource_pools.<name>] table for this target "
+            "(new names get a default pool from --bootstrap)",
             default=pool_default,
+            validator=validate_pool,
         )
         answers.resource_pool = resource_pool
         answers.default_queue = queue_alias
@@ -3164,11 +4000,18 @@ def collect_target(
                 account=account or None,
                 qos=qos,
                 max_nodes=1,
+                # Keep the legacy numeric fields aligned with the node for
+                # commented discovery defaults; v2 rendering omits the actual
+                # limits_gpus/cpus/mem pins so omitted costs still track the
+                # resolved hardware node.
+                max_gpus_per_node=answers.node_gpus,
+                max_cpus_per_node=answers.node_cpus,
+                max_mem_per_node=answers.node_memory or "64000M",
                 max_time=max_time,
                 default_time=default_time,
-                # Omitted per-node v2 limits track the resolved hardware node;
-                # leave limits_gpus/cpus/mem unset rather than pinning today's
-                # node values.
+                limits_gpus_per_node=None,
+                limits_cpus_per_node=None,
+                limits_mem_per_node=None,
                 default_environment=env_name,
                 environments=(
                     QueueEnvironmentAnswers(
@@ -3221,19 +4064,30 @@ def run_bootstrap(
     wizard: Wizard | None = None,
     config_version: int | None = None,
     client_access: Mapping[str, object] | None = None,
+    answers: object | None = None,
+    resource_pools: Sequence[ResourcePoolAnswers] | None = None,
 ) -> int:
-    """Create a new gateway configuration interactively.
+    """Create a new gateway configuration interactively or from answers.
 
     ``config_version=2`` writes the canonical queue-local environment schema
     with an operator-approved (or empty, grant-nothing) access tree.  Omitted
     or ``1`` keeps the historical legacy output.
+
+    ``answers`` supplies an ordered answer sequence/file for deterministic
+    non-interactive generation (the same validators and renderers run).  When a
+    config v2 target names a resource pool not passed in ``resource_pools``,
+    bootstrap renders a default pool table so the generated config loads
+    immediately; existing configs still need the explicit pool limits.
     """
     version = 1 if config_version is None else config_version
     if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
         raise WizardAbort(f"unsupported config version {version!r}")
     if version != CONFIG_VERSION_V2 and client_access is not None:
         raise WizardAbort("client_access requires config_version=2")
-    wizard = wizard or Wizard()
+    if wizard is not None and answers is not None:
+        raise WizardAbort("pass either wizard or answers, not both")
+    if wizard is None:
+        wizard = Wizard(answers=answers) if answers is not None else Wizard()
     path = Path(config_path)
     token_path = path.parent / Path(default_token_path()).name
 
@@ -3254,7 +4108,11 @@ def run_bootstrap(
         default="127.0.0.1",
     )
     port = wizard.ask_int(
-        "Port", description="gateway HTTP port", default=2222, minimum=1
+        "Port",
+        description="gateway HTTP port",
+        default=2222,
+        minimum=1,
+        maximum=65535,
     )
     allow_enrollment = wizard.confirm(
         "Allow interactive enrollment (handshake)?",
@@ -3274,6 +4132,17 @@ def run_bootstrap(
 
     token = new_token()
     include = [target_relative_path(t.name) for t in targets]
+    rendered_pools: list[ResourcePoolAnswers] = []
+    if resource_pools is not None:
+        for pool in resource_pools:
+            if not isinstance(pool, ResourcePoolAnswers):
+                raise WizardAbort("resource_pools entries must be ResourcePoolAnswers")
+            rendered_pools.append(pool)
+    pool_names = {pool.name for pool in rendered_pools}
+    for target in targets:
+        if target.resource_pool and target.resource_pool not in pool_names:
+            rendered_pools.append(ResourcePoolAnswers(name=target.resource_pool))
+            pool_names.add(target.resource_pool)
     if version == CONFIG_VERSION_V2:
         text = render_gateway_config(
             listen=listen,
@@ -3287,6 +4156,7 @@ def run_bootstrap(
             config_version=2,
             client_access=client_access if client_access is not None else {},
             client_admin=True,
+            resource_pools=rendered_pools or None,
         )
     else:
         text = render_gateway_config(
@@ -3299,6 +4169,7 @@ def run_bootstrap(
             token_file=str(token_path),
             include=include,
             client_admin=True,
+            resource_pools=rendered_pools or None,
         )
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3358,14 +4229,23 @@ def run_bootstrap(
     return 0
 
 
-def run_add_target(config_path: str | Path, *, wizard: Wizard | None = None) -> int:
+def run_add_target(
+    config_path: str | Path,
+    *,
+    wizard: Wizard | None = None,
+    answers: object | None = None,
+) -> int:
     """Add one target to an existing configuration as its own include file.
 
     The existing entry file's schema version (legacy v1 or config v2) is
     detected and the new include fragment is rendered in that schema; existing
-    clients and grants are never modified.
+    clients and grants are never modified.  ``answers`` supplies an ordered
+    answer sequence/file for deterministic non-interactive generation.
     """
-    wizard = wizard or Wizard()
+    if wizard is not None and answers is not None:
+        raise WizardAbort("pass either wizard or answers, not both")
+    if wizard is None:
+        wizard = Wizard(answers=answers) if answers is not None else Wizard()
     path = Path(config_path)
     if not path.exists():
         raise WizardAbort(
