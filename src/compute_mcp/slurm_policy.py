@@ -42,10 +42,8 @@ from .presets import (
 )
 from .config import (
     ALLOCATION_MODES,
-    ALL_VISIBLE_DISCOVERY,
     CONTAINER_USER_RE,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
-    DEFAULT_JOB_LIMIT,
     DISCOVERY_FIELDS,
     MAPPING_VOCABULARY,
     MAX_ACCOUNTING_LOOKBACK_SECONDS,
@@ -552,13 +550,6 @@ class InspectionPolicy:
 
 
 @dataclass(frozen=True)
-class DiscoveryPolicy:
-    partitions: frozenset[str] | None
-    fields: frozenset[str]
-    all_visible: bool
-
-
-@dataclass(frozen=True)
 class TestPolicy:
     partition: str
     accounts: tuple[str, ...] | None
@@ -676,20 +667,12 @@ class TargetSlurmPolicy:
     resource_pool: str | None = None
     default_queue: str | None = None
     shared_queue: str | None = None
-    shared_create_default: bool = False
     inspect: InspectionPolicy | None = None
     queues: Mapping[str, QueueProfile | StubQueue] = field(default_factory=_empty_map)
-    discovery: DiscoveryPolicy | None = None
-    tests: Mapping[str, TestPolicy] = field(default_factory=_empty_map)
 
 
 @dataclass(frozen=True)
 class ClientSlurmPolicy:
-    allowed_queues: Mapping[str, frozenset[str]] = field(default_factory=_empty_map)
-    queue_limits: Mapping[str, Mapping[str, int]] = field(default_factory=_empty_map)
-    slurm_discovery: Mapping[str, frozenset[str]] = field(default_factory=_empty_map)
-    slurm_tests: Mapping[str, frozenset[str]] = field(default_factory=_empty_map)
-    shared_create: Mapping[str, bool] = field(default_factory=_empty_map)
     resource_limits: Mapping[str, Mapping[str, int]] = field(default_factory=_empty_map)
     access: Mapping[str, TargetAccess] = field(default_factory=_empty_map)
 
@@ -888,11 +871,6 @@ def _not_found() -> PolicyError:
 
 def empty_client_slurm_policy() -> ClientSlurmPolicy:
     return ClientSlurmPolicy(
-        allowed_queues=MappingProxyType({}),
-        queue_limits=MappingProxyType({}),
-        slurm_discovery=MappingProxyType({}),
-        slurm_tests=MappingProxyType({}),
-        shared_create=MappingProxyType({}),
         resource_limits=MappingProxyType({}),
         access=MappingProxyType({}),
     )
@@ -937,7 +915,6 @@ def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
     queues = MappingProxyType(
         {name: _freeze_queue(queue) for name, queue in policy.queues.items()}
     )
-    tests = MappingProxyType(dict(policy.tests))
     inspect = policy.inspect
     if inspect is not None:
         inspect = replace(
@@ -945,20 +922,7 @@ def _freeze_target_policy(policy: TargetSlurmPolicy) -> TargetSlurmPolicy:
             operations=frozenset(inspect.operations),
             fields=frozenset(inspect.fields),
         )
-    discovery = policy.discovery
-    if discovery is not None:
-        discovery = replace(
-            discovery,
-            partitions=(
-                frozenset(discovery.partitions)
-                if discovery.partitions is not None
-                else None
-            ),
-            fields=frozenset(discovery.fields),
-        )
-    return replace(
-        policy, queues=queues, tests=tests, inspect=inspect, discovery=discovery
-    )
+    return replace(policy, queues=queues, inspect=inspect)
 
 
 def _freeze_target_access(access: TargetAccess) -> TargetAccess:
@@ -983,22 +947,6 @@ def _freeze_target_access(access: TargetAccess) -> TargetAccess:
 
 def _freeze_client_policy(policy: ClientSlurmPolicy) -> ClientSlurmPolicy:
     return ClientSlurmPolicy(
-        allowed_queues=MappingProxyType(
-            {t: frozenset(v) for t, v in policy.allowed_queues.items()}
-        ),
-        queue_limits=MappingProxyType(
-            {
-                t: MappingProxyType(dict(v))
-                for t, v in policy.queue_limits.items()
-            }
-        ),
-        slurm_discovery=MappingProxyType(
-            {t: frozenset(v) for t, v in policy.slurm_discovery.items()}
-        ),
-        slurm_tests=MappingProxyType(
-            {t: frozenset(v) for t, v in policy.slurm_tests.items()}
-        ),
-        shared_create=MappingProxyType(dict(policy.shared_create)),
         resource_limits=MappingProxyType(
             {
                 t: MappingProxyType(dict(v))
@@ -1237,10 +1185,6 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
             },
             "test": _canonical_test(queue.test),
         }
-    tests = {
-        partition: _canonical_test(policy.tests[partition])
-        for partition in sorted(policy.tests)
-    }
     inspect = None
     if policy.inspect is not None:
         inspect = {
@@ -1253,46 +1197,18 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
                 policy.inspect.accounting_lookback_seconds
             ),
         }
-    discovery = None
-    if policy.discovery is not None:
-        discovery = {
-            "partitions": (
-                sorted(policy.discovery.partitions)
-                if policy.discovery.partitions is not None
-                else None
-            ),
-            "fields": sorted(policy.discovery.fields),
-            "all_visible": policy.discovery.all_visible,
-        }
     return {
         "cluster_id": policy.cluster_id,
         "resource_pool": policy.resource_pool,
         "default_queue": policy.default_queue,
         "shared_queue": policy.shared_queue,
-        "shared_create_default": policy.shared_create_default,
         "inspect": inspect,
         "queues": queues,
-        "discovery": discovery,
-        "tests": tests,
     }
 
 
 def _canonical_client_policy(policy: ClientSlurmPolicy) -> dict[str, Any]:
     return {
-        "allowed_queues": {
-            t: sorted(v) for t, v in sorted(policy.allowed_queues.items())
-        },
-        "queue_limits": {
-            t: dict(sorted(v.items()))
-            for t, v in sorted(policy.queue_limits.items())
-        },
-        "slurm_discovery": {
-            t: sorted(v) for t, v in sorted(policy.slurm_discovery.items())
-        },
-        "slurm_tests": {
-            t: sorted(v) for t, v in sorted(policy.slurm_tests.items())
-        },
-        "shared_create": dict(sorted(policy.shared_create.items())),
         "resource_limits": {
             p: dict(sorted(v.items()))
             for p, v in sorted(policy.resource_limits.items())
@@ -2402,10 +2318,8 @@ def policy_enables_managed_submit(
 ) -> bool:
     """Whether a target policy selects managed submission/shared semantics.
 
-    Read-only policy fields (``inspect``, ``discovery``, ``tests`` and
-    ``cluster_id``) authorize inspection, discovery and scheduler tests while
-    keeping the historical legacy submit and shared-job path.  Queues, pools
-    and managed shared admission keep their managed policy behavior.
+    A config v2 canonical target has queues (and usually a resource pool or
+    fixed queues); an empty policy preserves the legacy target behavior.
     """
     if policy is None:
         return False
@@ -2413,7 +2327,6 @@ def policy_enables_managed_submit(
         policy.resource_pool is not None
         or policy.default_queue is not None
         or policy.shared_queue is not None
-        or policy.shared_create_default
         or policy.queues
     )
 
@@ -2426,18 +2339,8 @@ def slurm_config_enables_managed_submit(slurm: SlurmConfig | None) -> bool:
         slurm.resource_pool is not None
         or slurm.default_queue is not None
         or slurm.shared_queue is not None
-        or slurm.shared_create_default
         or slurm.queues
     )
-
-
-def _policy_enabled(target: TargetConfig, policy: TargetSlurmPolicy) -> bool:
-    if policy_enables_managed_submit(policy):
-        return True
-    target_policy = getattr(target, "slurm_policy", None)
-    if policy_enables_managed_submit(target_policy):
-        return True
-    return slurm_config_enables_managed_submit(getattr(target, "slurm", None))
 
 
 def _validate_request_schema(request: PlanInput) -> dict[str, object]:
@@ -3988,53 +3891,17 @@ def _merge_plan_defaults_for(
 # -- unified access helpers ------------------------------------------------
 
 
-def _legacy_target_access_synthesized(
-    policy: ClientSlurmPolicy, target: str
-) -> TargetAccess | None:
-    legacy_queues = policy.allowed_queues.get(target)
-    legacy_limits = policy.queue_limits.get(target)
-    legacy_tests = policy.slurm_tests.get(target, frozenset())
-    if (
-        legacy_queues is None
-        and not legacy_limits
-        and not legacy_tests
-        and target not in policy.shared_create
-        and target not in policy.slurm_discovery
-    ):
-        return None
-    queues: dict[str, QueueAccess] = {}
-    for queue in sorted(legacy_queues or ()):
-        queues[queue] = QueueAccess(
-            environments=frozenset(),
-            max_jobs=(legacy_limits or {}).get(queue),
-            test=False,
-            associations=False,
-            shared_use=False,
-        )
-    return TargetAccess(
-        max_jobs=DEFAULT_JOB_LIMIT,
-        shared_create=policy.shared_create.get(target) is True,
-        queues=MappingProxyType(queues),
-        environment_limits=MappingProxyType({}),
-    )
-
-
 def target_access(
     policy: ClientSlurmPolicy, target: str
 ) -> TargetAccess | None:
-    """Return the explicit v2 target access tree or a legacy synthesis."""
-    access = policy.access.get(target)
-    if access is not None:
-        return access
-    return _legacy_target_access_synthesized(policy, target)
+    """Return the explicit config v2 target access tree entry."""
+    return policy.access.get(target)
 
 
 def queue_access(
     policy: ClientSlurmPolicy, target: str, queue: str
 ) -> QueueAccess | None:
-    if target in policy.access:
-        return policy.access[target].queues.get(queue)
-    access = _legacy_target_access_synthesized(policy, target)
+    access = policy.access.get(target)
     if access is None:
         return None
     return access.queues.get(queue)
@@ -4043,33 +3910,24 @@ def queue_access(
 def effective_target_max_jobs(
     policy: ClientSlurmPolicy,
     target: str,
-    *,
-    legacy_target: bool = False,
 ) -> int:
     access = policy.access.get(target)
-    if access is not None:
-        return access.max_jobs
-    if legacy_target:
-        return DEFAULT_JOB_LIMIT
-    return 0
+    return access.max_jobs if access is not None else 0
 
 
 def effective_queue_max_jobs(
     policy: ClientSlurmPolicy, target: str, queue: str
 ) -> int:
-    if target in policy.access:
-        access = policy.access[target]
-        entry = access.queues.get(queue)
-        if entry is None:
-            return 0
-        parent = access.max_jobs
-        if entry.max_jobs is None:
-            return parent
-        return min(entry.max_jobs, parent)
-    legacy_limits = policy.queue_limits.get(target)
-    if legacy_limits is not None and queue in legacy_limits:
-        return int(legacy_limits[queue])
-    return DEFAULT_JOB_LIMIT
+    access = policy.access.get(target)
+    if access is None:
+        return 0
+    entry = access.queues.get(queue)
+    if entry is None:
+        return 0
+    parent = access.max_jobs
+    if entry.max_jobs is None:
+        return parent
+    return min(entry.max_jobs, parent)
 
 
 def queue_environments_granted(
@@ -4099,10 +3957,8 @@ def environment_limit(
 def shared_use_granted(
     policy: ClientSlurmPolicy, target: str, queue: str
 ) -> bool:
-    if target in policy.access:
-        entry = policy.access[target].queues.get(queue)
-        return bool(entry is not None and entry.shared_use)
-    return False
+    entry = queue_access(policy, target, queue)
+    return bool(entry is not None and entry.shared_use)
 
 
 def shared_create_granted(
@@ -4111,13 +3967,10 @@ def shared_create_granted(
     queue: str,
     client_cfg: ClientConfig,
 ) -> bool:
-    if target not in policy.access:
-        return bool(
-            policy.shared_create.get(target) is True
-            and client_cfg.may_access(target)
-            and client_cfg.job_limit(target) > 0
-        )
-    access = policy.access[target]
+    del client_cfg  # kept in the signature for existing callers
+    access = policy.access.get(target)
+    if access is None:
+        return False
     if not access.shared_create:
         return False
     if access.max_jobs <= 0:
@@ -4128,7 +3981,6 @@ def shared_create_granted(
     if entry.max_jobs is not None and entry.max_jobs <= 0:
         return False
     return effective_queue_max_jobs(policy, target, queue) > 0
-
 
 def resolve_partition_selector(
     target_policy: TargetSlurmPolicy,
@@ -4191,11 +4043,8 @@ def queue_visible(
     if client is None:
         return False
     policy = snapshot.clients.get(principal) or _empty_client_policy()
-    if target in policy.access:
-        return queue in policy.access[target].queues
-    if not client.may_access(target):
-        return False
-    return queue in policy.allowed_queues.get(target, frozenset())
+    access = policy.access.get(target)
+    return bool(access is not None and queue in access.queues)
 
 
 def queue_runnable_reasons(
@@ -4212,49 +4061,32 @@ def queue_runnable_reasons(
     """
     if queue not in target_policy.queues:
         return ("missing_queue_grant",)
-    if target in client_policy.access:
-        access = client_policy.access[target]
-        entry = access.queues.get(queue)
-        if entry is None:
-            return ("missing_queue_grant",)
-        profile = target_policy.queues[queue]
-        reasons: list[str] = []
-        if isinstance(profile, StubQueue):
-            reasons.append("stub_not_runnable")
-            if effective_queue_max_jobs(client_policy, target, queue) <= 0:
-                reasons.append("max_jobs_zero")
-            return tuple(reasons)
+    entry = queue_access(client_policy, target, queue)
+    if entry is None:
+        return ("missing_queue_grant",)
+    profile = target_policy.queues[queue]
+    reasons: list[str] = []
+    if isinstance(profile, StubQueue):
+        reasons.append("stub_not_runnable")
         if effective_queue_max_jobs(client_policy, target, queue) <= 0:
             reasons.append("max_jobs_zero")
-        local_envs = set(profile.environments)
-        granted = set(entry.environments)
-        unknown = granted - local_envs
-        if unknown:
-            reasons.append("unknown_environment")
-        usable = granted & local_envs
-        if not usable:
-            reasons.append("no_environments_granted")
-        default_env = _effective_default_environment(profile)
-        if default_env is None or default_env not in usable:
-            reasons.append("default_environment_not_granted")
-        if (
-            target_policy.shared_queue == queue
-            and not entry.shared_use
-        ):
-            reasons.append("shared_use_disabled")
         return tuple(reasons)
-    # Legacy v1 target grants.
-    legacy_queues = client_policy.allowed_queues.get(target, frozenset())
-    if queue not in legacy_queues:
-        return ("missing_queue_grant",)
-    reasons = []
-    legacy_limit = client_policy.queue_limits.get(target, {}).get(queue)
-    if legacy_limit is not None and int(legacy_limit) <= 0:
+    if effective_queue_max_jobs(client_policy, target, queue) <= 0:
         reasons.append("max_jobs_zero")
-    if target_policy.shared_queue == queue and not client_policy.shared_create.get(target, False):
+    local_envs = set(profile.environments)
+    granted = set(entry.environments)
+    unknown = granted - local_envs
+    if unknown:
+        reasons.append("unknown_environment")
+    usable = granted & local_envs
+    if not usable:
+        reasons.append("no_environments_granted")
+    default_env = _effective_default_environment(profile)
+    if default_env is None or default_env not in usable:
+        reasons.append("default_environment_not_granted")
+    if target_policy.shared_queue == queue and not entry.shared_use:
         reasons.append("shared_use_disabled")
     return tuple(reasons)
-
 
 def _preset_discovery_view(
     snapshot: PolicySnapshot, principal: str, target: str
@@ -4281,33 +4113,15 @@ def effective_access_summary(
     client_policy = snapshot.clients.get(principal) or _empty_client_policy()
     targets: dict[str, object] = {}
     for target_name in sorted(snapshot.config.targets):
-        target_config = snapshot.config.targets[target_name]
         target_policy = _target_policy_for(snapshot, target_name)
-        has_access = bool(
-            target_name in client_policy.access
-            or (
-                target_name not in client_policy.access
-                and client_cfg.may_access(target_name)
-                and (
-                    client_policy.allowed_queues.get(target_name) is not None
-                    or target_name in client_policy.slurm_discovery
-                )
-            )
-        )
-        if not has_access:
+        access_obj = client_policy.access.get(target_name)
+        if access_obj is None:
             continue
-        v2_access = target_name in client_policy.access
-        visible_queues: list[str] = []
-        if v2_access:
-            for name in target_policy.queues:
-                if name in client_policy.access[target_name].queues:
-                    visible_queues.append(name)
-        else:
-            for name in target_policy.queues:
-                if name in client_policy.allowed_queues.get(
-                    target_name, frozenset()
-                ):
-                    visible_queues.append(name)
+        visible_queues = [
+            name
+            for name in target_policy.queues
+            if name in access_obj.queues
+        ]
         queue_summary: dict[str, object] = {}
         for queue_name in visible_queues:
             profile = target_policy.queues[queue_name]
@@ -4321,11 +4135,7 @@ def effective_access_summary(
             )
             usable_envs: list[str] = []
             default_env: str | None = None
-            if (
-                v2_access
-                and isinstance(profile, QueueProfile)
-                and entry is not None
-            ):
+            if isinstance(profile, QueueProfile) and entry is not None:
                 allowed_names = set(entry.environments) & set(
                     profile.environments
                 )
@@ -4340,18 +4150,7 @@ def effective_access_summary(
                 "max_jobs_zero",
             }
             runnable = not any(reason in blocking for reason in reasons)
-            if v2_access:
-                queue_fetch = entry
-                allowed_max = (
-                    queue_fetch.max_jobs if queue_fetch is not None else None
-                )
-            else:
-                legacy_limits = client_policy.queue_limits.get(target_name, {})
-                allowed_max = (
-                    int(legacy_limits[queue_name])
-                    if queue_name in legacy_limits
-                    else None
-                )
+            allowed_max = entry.max_jobs if entry is not None else None
             queue_summary[queue_name] = {
                 "max_jobs": allowed_max,
                 "effective_max_jobs": effective_queue_max_jobs(
@@ -4390,20 +4189,10 @@ def effective_access_summary(
                 "shared_use": bool(entry is not None and entry.shared_use),
                 "reasons": list(reasons),
             }
-        environment_limits: dict[str, int] = {}
-        access_obj = client_policy.access.get(target_name)
-        if access_obj is not None:
-            environment_limits = dict(access_obj.environment_limits)
         targets[target_name] = {
-            "max_jobs": (
-                access_obj.max_jobs
-                if access_obj is not None
-                else client_cfg.job_limit(target_name)
-            ),
-            "effective_max_jobs": (
-                effective_target_max_jobs(client_policy, target_name)
-                if v2_access
-                else client_cfg.job_limit(target_name)
+            "max_jobs": access_obj.max_jobs,
+            "effective_max_jobs": effective_target_max_jobs(
+                client_policy, target_name
             ),
             "shared_create": (
                 shared_create_granted(
@@ -4415,14 +4204,13 @@ def effective_access_summary(
                 if target_policy.shared_queue
                 else False
             ),
-            "environment_limits": environment_limits,
+            "environment_limits": dict(access_obj.environment_limits),
             "queues": queue_summary,
             "presets": _preset_discovery_view(
                 snapshot, principal, target_name
             ),
         }
     return targets
-
 
 def _compute_profile_values(
     target: TargetConfig,
@@ -4564,22 +4352,6 @@ def _compute_profile_values(
     }
 
 
-def _v2_policy_detected(policy: TargetSlurmPolicy) -> bool:
-    for queue in policy.queues.values():
-        if isinstance(queue, StubQueue):
-            return True
-        if isinstance(queue, QueueProfile):
-            if (
-                queue.environments
-                or queue.default_environment is not None
-                or queue.provision_env.login
-                or queue.provision_env.compute
-                or queue.test is not None
-            ):
-                return True
-    return bool(policy.inspect is not None and policy.inspect.fields)
-
-
 def _validate_canonical_environment_config(
     target: TargetConfig,
     profile: QueueProfile,
@@ -4637,21 +4409,6 @@ def _validate_canonical_environment_config(
 
 
 def _validate_v2_target_policy(target: TargetConfig, policy: TargetSlurmPolicy) -> None:
-    if policy.tests:
-        raise ConfigError(
-            f"target {target.name!r}: target-level slurm.tests is not supported "
-            "in config v2; configure test policy under the queue"
-        )
-    if policy.discovery is not None:
-        raise ConfigError(
-            f"target {target.name!r}: slurm.discovery is not supported in "
-            "config v2; put discovery fields under slurm.inspect.fields"
-        )
-    if policy.shared_create_default:
-        raise ConfigError(
-            f"target {target.name!r}: target-level shared-create is not "
-            "supported in config v2; grant shared-create in client access"
-        )
     if policy.inspect is not None:
         unknown_fields = sorted(
             set(policy.inspect.fields) - set(DISCOVERY_FIELDS)
@@ -4770,97 +4527,7 @@ def validate_target_policy(target: TargetConfig) -> None:
             allocation_module.validate_conflicts(target)
         except ConfigError:
             raise
-    if _v2_policy_detected(policy):
-        _validate_v2_target_policy(target, policy)
-        return
-    for name, profile in policy.queues.items():
-        if isinstance(profile, StubQueue):
-            raise ConfigError(
-                f"target {target.name!r}: queue {name!r} is not a full queue"
-            )
-        if profile.name != name:
-            raise ConfigError(
-                f"target {target.name!r}: queue mapping key {name!r} does not "
-                f"match profile name {profile.name!r}"
-            )
-        try:
-            _compute_profile_values(
-                target, profile, {}, profile.default_time_minutes
-            )
-            if _effective_max_nodes(profile) >= 2:
-                _compute_profile_values(
-                    target, profile, {"nodes": 2}, profile.default_time_minutes
-                )
-        except PolicyError as exc:
-            raise ConfigError(
-                f"target {target.name!r}: queue {name!r} is not a valid plan: "
-                f"{exc.safe_message}"
-            ) from exc
-
-
-def _visible_queue_names(
-    policy: TargetSlurmPolicy, client_policy: ClientSlurmPolicy, target: str
-) -> tuple[str, ...]:
-    granted = client_policy.allowed_queues.get(target, frozenset())
-    return tuple(
-        name for name in policy.queues if name in granted
-    )
-
-
-def _discovery_visibility(
-    policy: TargetSlurmPolicy,
-    client_policy: ClientSlurmPolicy,
-    target: str,
-) -> tuple[bool, frozenset[str] | None] | None:
-    """Return ``(all_visible, explicit_partitions)`` or None."""
-    discovery = policy.discovery
-    if discovery is None:
-        return None
-    grant = client_policy.slurm_discovery.get(target, frozenset())
-    if not grant:
-        return None
-    client_all = ALL_VISIBLE_DISCOVERY in grant
-    target_all = discovery.all_visible
-    if client_all and target_all:
-        return True, None
-    if client_all:
-        parts = frozenset(discovery.partitions or ())
-        return (False, parts) if parts else None
-    if target_all:
-        return False, frozenset(grant)
-    parts = frozenset(grant) & frozenset(discovery.partitions or ())
-    return (False, parts) if parts else None
-
-
-def _shared_create_allowed(
-    target_config: TargetConfig,
-    policy: TargetSlurmPolicy,
-    client_config: ClientConfig,
-    client_policy: ClientSlurmPolicy,
-    target: str,
-    *,
-    profiled: bool,
-) -> bool:
-    if profiled:
-        if policy.shared_queue is None:
-            return False
-        if policy.shared_queue not in client_policy.allowed_queues.get(
-            target, frozenset()
-        ):
-            return False
-        if client_policy.shared_create.get(target) is not True:
-            return False
-        if client_config.job_limit(target) <= 0:
-            return False
-        return True
-    if _policy_enabled(target_config, policy):
-        return (
-            client_policy.shared_create.get(
-                target, policy.shared_create_default
-            )
-            is True
-        )
-    return False
+    _validate_v2_target_policy(target, policy)
 
 
 def _environment_resolved_defaults(
@@ -5146,6 +4813,11 @@ def _capabilities(
         raise PolicyDenied("target access denied")
     policy = _target_policy_for(snapshot, target)
     client_policy = _client_policy_for(snapshot, principal)
+    if policy.queues and snapshot.config_version != 2:
+        raise UnsupportedFeature(
+            "managed Slurm queues require 'config-version = 2' in the entry "
+            "config file"
+        )
     if snapshot.config_version == 2 and policy.queues:
         return _capabilities_v2(
             snapshot,
@@ -5157,86 +4829,18 @@ def _capabilities(
             client_policy,
             environment_support=environment_support,
         )
-    profiled = bool(policy.queues)
-    visible_queues = _visible_queue_names(policy, client_policy, target)
-    queue_profiles: dict[str, Mapping[str, object]] = {}
-    for name in visible_queues:
-        queue = policy.queues[name]
-        if isinstance(queue, StubQueue):
-            continue
-        queue_profiles[name] = MappingProxyType(
-            {
-                "partition": queue.partition,
-                "account": queue.association.account,
-                "use_site_account": queue.association.use_site_account,
-                "qos": queue.association.qos,
-                "use_site_qos": queue.association.use_site_qos,
-                "max_nodes": queue.max_nodes,
-                "max_gpus_per_node": queue.max_gpus_per_node,
-                "max_cpus_per_node": queue.max_cpus_per_node,
-                "max_mem_per_node_mib": queue.max_mem_mib_per_node,
-                "max_time_minutes": queue.max_time_minutes,
-                "default_time_minutes": queue.default_time_minutes,
-            }
-        )
-    inspect_operations = (
-        frozenset(policy.inspect.operations)
-        if policy.inspect is not None
-        else frozenset()
-    )
-    discovery_visible = _discovery_visibility(policy, client_policy, target)
-    drafts = discovery_visible is not None
-    discovery_fields = (
-        policy.discovery.fields if policy.discovery is not None else frozenset()
-    )
-    own_associations = bool(
-        discovery_visible is not None
-        and "own-associations" in discovery_fields
-    )
-    tests_granted = client_policy.slurm_tests.get(target, frozenset())
-    scheduler_test = any(
-        partition in tests_granted for partition in policy.tests
-    )
-    shared_create_allowed = _shared_create_allowed(
-        target_config,
-        policy,
-        client_config,
-        client_policy,
-        target,
-        profiled=profiled,
-    )
-    shared_use = False
-    shared_queue_visible: str | None = None
-    if profiled and policy.shared_queue is not None:
-        if policy.shared_queue in visible_queues:
-            shared_use = True
-            shared_queue_visible = policy.shared_queue
-    elif _policy_enabled(target_config, policy):
-        shared_use = shared_create_allowed
-    operations: set[str] = set()
-    operations.update({"preview", "submit"})
-    if inspect_operations:
-        operations.add("inspect")
-    if discovery_visible is not None:
-        operations.add("discover_partitions")
-    if own_associations:
-        operations.add("own_associations")
-    if scheduler_test:
-        operations.add("test")
-    if shared_use:
-        operations.add("shared_use")
-    if shared_create_allowed:
-        operations.add("shared_create")
+    # Legacy / non-queue targets expose only the historical preview/submit
+    # surface; all queue, inspection, draft and grant features require config v2.
     return CapabilitySet(
         target=target,
         policy_revision=snapshot.revision,
-        operations=frozenset(operations),
-        inspect_operations=inspect_operations,
-        queue_profiles=MappingProxyType(queue_profiles),
-        drafts=drafts,
-        scheduler_test=scheduler_test,
-        shared_create=shared_create_allowed,
-        shared_queue=shared_queue_visible,
+        operations=frozenset({"preview", "submit"}),
+        inspect_operations=frozenset(),
+        queue_profiles=MappingProxyType({}),
+        drafts=False,
+        scheduler_test=False,
+        shared_create=False,
+        shared_queue=None,
         helper_protocol=HELPER_PROTOCOL_VERSION,
         capability_version=CAPABILITY_VERSION,
         queue_environments=False,
@@ -5315,35 +4919,8 @@ def _check_test_policy_common(
         raise PlanInvalid("test request exceeds permitted bounds")
 
 
-def _check_test_policy(
-    target_policy: TargetSlurmPolicy,
-    client_policy: ClientSlurmPolicy,
-    target: str,
-    *,
-    partition: str,
-    association: Association,
-    node_shape: NodeShape,
-    resources: ResourceVector,
-    walltime_minutes: int,
-    site_default_authorized: bool,
-) -> None:
-    test_policy = target_policy.tests.get(partition)
-    if test_policy is None:
-        raise PolicyDenied("scheduler testing is not enabled")
-    grant = client_policy.slurm_tests.get(target, frozenset())
-    if partition not in grant:
-        raise PolicyDenied("scheduler testing is not permitted")
-    _check_test_policy_common(
-        test_policy,
-        association=association,
-        resources=resources,
-        walltime_minutes=walltime_minutes,
-        site_default_authorized=site_default_authorized,
-    )
-
-
 def _legacy_association_and_partition(
-    target_config: TargetConfig, *, strict: bool
+    target_config: TargetConfig,
 ) -> tuple[Association, str, int, Mapping[str, SlurmStageConfig]]:
     slurm = target_config.slurm
     if slurm is None:
@@ -5375,11 +4952,7 @@ def _legacy_association_and_partition(
             walltime_minutes = parse_duration_minutes_exact(
                 time_raw, where="target time"
             )
-        except ConfigError as exc:
-            if strict:
-                raise ConfigError(
-                    "target time is not a valid whole-minute duration"
-                ) from exc
+        except ConfigError:
             walltime_minutes = 0
     return (
         Association(
@@ -5414,60 +4987,29 @@ def _legacy_node_shape(target_config: TargetConfig, *, strict: bool) -> NodeShap
 def _compute_legacy_values(
     target_config: TargetConfig,
     normalized_overrides: Mapping[str, object],
-    *,
-    strict: bool,
 ) -> dict[str, object]:
     try:
-        if strict:
-            allocation_module.validate_managed_stages(target_config)
         allocation_module.validate_conflicts(target_config)
         resolved = allocation_module.compute_plan(
             target_config, dict(normalized_overrides)
         )
-        if strict:
-            allocation_module.render_args(target_config, resolved)
     except ConfigError as exc:
         raise PlanInvalid(str(exc)) from exc
     except AssertionError as exc:
         raise PlanInvalid("the effective plan does not render to valid flags") from exc
     association, partition, configured_minutes, stages = _legacy_association_and_partition(
-        target_config, strict=strict
+        target_config
     )
-    node_shape = _legacy_node_shape(target_config, strict=strict)
+    node_shape = _legacy_node_shape(target_config, strict=False)
     nodes = resolved.nodes
     if nodes <= 0:
         raise PlanInvalid("requested node count is out of range")
     gpus_per = resolved.gpus_per_node if resolved.gpus_per_node is not None else 0
     cpus_per = resolved.cpus_per_node if resolved.cpus_per_node is not None else 0
     mem_per = resolved.memory_per_node_mib if resolved.memory_per_node_mib is not None else 0
-    if strict:
-        if cpus_per < 1 or mem_per < 1 or gpus_per < 0:
-            raise PlanInvalid("resource cost cannot be bounded")
-        if (
-            cpus_per > node_shape.cpus
-            or gpus_per > node_shape.gpus
-            or mem_per > node_shape.memory_mib
-        ):
-            raise PlanInvalid("requested resources exceed the node shape")
-        if resolved.mode in ("full", "exclusive"):
-            if (
-                node_shape.cpus != cpus_per
-                or node_shape.gpus != gpus_per
-                or node_shape.memory_mib != mem_per
-            ):
-                raise PlanInvalid(
-                    "partial overrides are not permitted for full or exclusive allocation"
-                )
     total_gpus = nodes * gpus_per
     total_cpus = nodes * cpus_per
     total_memory = nodes * mem_per
-    if strict and (
-        any(
-            isinstance(v, int) and v > MAX_CHARGED_RESOURCE
-            for v in (nodes, total_gpus, total_cpus, total_memory)
-        )
-    ):
-        raise PlanInvalid("charged resource cost is out of range")
     return {
         "resolved": resolved,
         "resources": ResourceVector(
@@ -6086,7 +5628,11 @@ def resolve_effective_plan(
     target_policy = _target_policy_for(snapshot, resolution.physical_target)
     client_policy = _client_policy_for(snapshot, request.principal)
     profiled = bool(target_policy.queues)
-    policy_enabled = _policy_enabled(target_config, target_policy)
+    if profiled and snapshot.config_version != 2:
+        raise UnsupportedFeature(
+            "managed Slurm queues require 'config-version = 2' in the entry "
+            "config file"
+        )
     canonical = snapshot.config_version == 2 and profiled
     if not canonical and effective_request.environment is not None:
         raise _invalid_request(
@@ -6162,208 +5708,29 @@ def resolve_effective_plan(
         requested_selectors = _requested_selectors_for(effective_request)
         queue_limits_value = fields.get("queue_limits")
     else:
-        if profiled:
-            queue_name: str
-            if effective_request.kind == "shared":
-                if mode == "test":
-                    raise _invalid_request(
-                        "shared plans cannot be scheduler-tested"
-                    )
-                if target_policy.shared_queue is None:
-                    raise PolicyDenied("shared access is not enabled")
-                allowed = client_policy.allowed_queues.get(
-                    effective_request.target, frozenset()
-                )
-                if effective_request.queue is not None:
-                    if (
-                        effective_request.queue not in target_policy.queues
-                        or effective_request.queue not in allowed
-                    ):
-                        raise _not_found()
-                    if effective_request.queue != target_policy.shared_queue:
-                        raise PolicyDenied(
-                            "shared jobs use the fixed shared queue"
-                        )
-                queue_name = target_policy.shared_queue
-                if queue_name not in allowed:
-                    raise PolicyDenied("shared queue is not permitted")
-                if mode in ("shared_create", "submit"):
-                    if not _shared_create_allowed(
-                        target_config,
-                        target_policy,
-                        client_config,
-                        client_policy,
-                        effective_request.target,
-                        profiled=True,
-                    ):
-                        raise PolicyDenied("shared creation is not permitted")
-                if overrides:
-                    raise _invalid_request(
-                        "overrides are not permitted for shared jobs"
-                    )
-                if (
-                    effective_request.root_mode is not None
-                    or effective_request.home is not None
-                ):
-                    raise _invalid_request(
-                        "root/home overrides are not permitted for shared jobs"
-                    )
-                profile = target_policy.queues[queue_name]
-                if isinstance(profile, StubQueue):
-                    raise PolicyDenied("queue is not runnable")
-                walltime_minutes = profile.default_time_minutes
-                if (
-                    requested_minutes is not None
-                    and requested_minutes != walltime_minutes
-                ):
-                    raise PolicyDenied("shared jobs use the pinned plan")
-                if mode == "shared_create" and not _shared_create_allowed(
-                    target_config,
-                    target_policy,
-                    client_config,
-                    client_policy,
-                    effective_request.target,
-                    profiled=True,
-                ):
-                    raise PolicyDenied("shared creation is not permitted")
-            else:
-                allowed = client_policy.allowed_queues.get(
-                    effective_request.target, frozenset()
-                )
-                if effective_request.queue is not None:
-                    if (
-                        effective_request.queue not in target_policy.queues
-                        or effective_request.queue not in allowed
-                    ):
-                        raise _not_found()
-                    queue_name = effective_request.queue
-                else:
-                    default_queue = target_policy.default_queue
-                    if (
-                        default_queue is None
-                        or default_queue not in target_policy.queues
-                    ):
-                        raise PolicyDenied(
-                            "default queue is not available"
-                        )
-                    if default_queue not in allowed:
-                        raise PolicyDenied(
-                            "default queue is not permitted"
-                        )
-                    queue_name = default_queue
-                profile = target_policy.queues[queue_name]
-                if isinstance(profile, StubQueue):
-                    raise PolicyDenied("queue is not runnable")
-                if "mode" in overrides:
-                    nodes_requested = int(overrides.get("nodes", 1))
-                    configured = (
-                        profile.allocation.single_node
-                        or "gpu-proportional"
-                        if nodes_requested == 1
-                        else profile.allocation.multi_node or "full"
-                    )
-                    if overrides["mode"] != configured:
-                        raise _invalid_request(
-                            "mode changes are not permitted on named queues"
-                        )
-                walltime_minutes = (
-                    int(requested_minutes)
-                    if requested_minutes is not None
-                    else profile.default_time_minutes
-                )
-                if walltime_minutes > profile.max_time_minutes:
-                    raise PlanInvalid(
-                        "requested duration exceeds the permitted queue bounds: "
-                        f"queue {queue_name!r} walltime {walltime_minutes} minutes "
-                        f"> max-time {profile.max_time_minutes} minutes"
-                    )
-            values = _compute_profile_values(
-                target_config,
-                profile,
-                overrides,
-                walltime_minutes,
-                plan_context=f"queue {queue_name!r}",
-            )
-            if mode == "test":
-                _check_test_policy(
-                    target_policy,
-                    client_policy,
-                    effective_request.target,
-                    partition=profile.partition,
-                    association=profile.association,
-                    node_shape=profile.node,
-                    resources=values["resources"],
-                    walltime_minutes=walltime_minutes,
-                    site_default_authorized=True,
-                )
-            partition = values["partition"]
-            association = values["association"]
-            node_shape = values["node_shape"]
-            resources = values["resources"]
-            allocation_mode = values["allocation_mode"]
-            stages = values["stages"]
-            resolved = values["resolved"]
-            derived = values["derived"]
-            queue_value = queue_name
+        # Legacy unprofiled target path (versionless non-policy Slurm/Docker
+        # targets and v2 non-Slurm targets).  No queue policy is synthesized.
+        if effective_request.queue is not None:
+            raise _not_found()
+        if mode == "test":
+            raise PolicyDenied("scheduler testing is not enabled")
+        values = _compute_legacy_values(target_config, overrides)
+        partition = values["partition"]
+        association = values["association"]
+        node_shape = values["node_shape"]
+        resources = values["resources"]
+        allocation_mode = values["allocation_mode"]
+        stages = values["stages"]
+        resolved = values["resolved"]
+        derived = target_config
+        configured_minutes = values["configured_walltime_minutes"]
+        if requested_minutes is not None:
+            walltime_minutes = int(requested_minutes)
+        elif isinstance(configured_minutes, int) and configured_minutes > 0:
+            walltime_minutes = configured_minutes
         else:
-            if effective_request.queue is not None:
-                raise _not_found()
-            if policy_enabled and effective_request.kind == "shared":
-                if overrides:
-                    raise _invalid_request(
-                        "overrides are not permitted for shared jobs"
-                    )
-                if (
-                    effective_request.root_mode is not None
-                    or effective_request.home is not None
-                ):
-                    raise _invalid_request(
-                        "root/home overrides are not permitted for shared jobs"
-                    )
-                if mode in ("shared_create", "submit"):
-                    if not _shared_create_allowed(
-                        target_config,
-                        target_policy,
-                        client_config,
-                        client_policy,
-                        effective_request.target,
-                        profiled=False,
-                    ):
-                        raise PolicyDenied("shared creation is not permitted")
-            values = _compute_legacy_values(
-                target_config, overrides, strict=policy_enabled
-            )
-            partition = values["partition"]
-            association = values["association"]
-            node_shape = values["node_shape"]
-            resources = values["resources"]
-            allocation_mode = values["allocation_mode"]
-            stages = values["stages"]
-            resolved = values["resolved"]
-            derived = target_config
-            configured_minutes = values["configured_walltime_minutes"]
-            if requested_minutes is not None:
-                walltime_minutes = int(requested_minutes)
-            elif (
-                isinstance(configured_minutes, int)
-                and configured_minutes > 0
-            ):
-                walltime_minutes = configured_minutes
-            else:
-                walltime_minutes = 0
-            queue_value = None
-            if mode == "test":
-                _check_test_policy(
-                    target_policy,
-                    client_policy,
-                    effective_request.target,
-                    partition=partition,
-                    association=association,
-                    node_shape=node_shape,
-                    resources=resources,
-                    walltime_minutes=walltime_minutes,
-                    site_default_authorized=False,
-                )
+            walltime_minutes = 0
+        queue_value = None
         environment_value = None
         deployment_id = None
         deployment_digest = None
@@ -6441,7 +5808,7 @@ def resolve_effective_plan(
         ),
         _target_config=derived,
         _resolved_plan=resolved,
-        _managed=bool(policy_enabled or profiled),
+        _managed=bool(profiled),
         environment=environment_value,
         deployment_id=deployment_id,
         deployment_digest=deployment_digest,

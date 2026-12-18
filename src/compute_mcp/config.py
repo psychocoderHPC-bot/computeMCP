@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from .presets import PresetDefinition, PresetGrant
     from .slurm_policy import (
         ClientSlurmPolicy,
-        DiscoveryPolicy,
         DraftDefaults,
         InspectionPolicy,
         PaginationPolicy,
@@ -93,7 +92,10 @@ _OPTION_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"mem", "mem-per-cpu"}),
 )
 
-NEW_SLURM_KEYS = frozenset(
+# Removed legacy v1 policy keys.  Policy/queue configuration is accepted only
+# with config-version = 2; a versionless config carrying any of these markers
+# is rejected with a config-version hint instead of being silently ignored.
+LEGACY_POLICY_SLURM_KEYS = frozenset(
     {
         "resource-pool",
         "default-queue",
@@ -107,8 +109,8 @@ NEW_SLURM_KEYS = frozenset(
         "cluster_id",
     }
 )
-NEW_TARGET_KEYS = frozenset({"cluster_id", "cluster-id"})
-NEW_CLIENT_KEYS = frozenset(
+LEGACY_POLICY_TARGET_KEYS = frozenset({"cluster_id", "cluster-id"})
+LEGACY_POLICY_CLIENT_KEYS = frozenset(
     {
         "allowed_queues",
         "queue_limits",
@@ -118,7 +120,11 @@ NEW_CLIENT_KEYS = frozenset(
         "resource_limits",
     }
 )
-NEW_ROOT_TABLES = frozenset({"resource_pools", "drafts", "pagination"})
+LEGACY_POLICY_ROOT_TABLES = frozenset({"resource_pools"})
+# Compatibility aliases for code/tests still referencing the old names.
+NEW_SLURM_KEYS = LEGACY_POLICY_SLURM_KEYS
+NEW_TARGET_KEYS = LEGACY_POLICY_TARGET_KEYS
+NEW_CLIENT_KEYS = LEGACY_POLICY_CLIENT_KEYS
 
 # Opt-in schema version.  ``config-version = 2`` in the entry file selects the
 # queue-local environment schema; absent version keeps the historical parser
@@ -547,9 +553,8 @@ class SlurmConfig:
     (job step).  The stages are independent: nothing is copied between them.
     Each stage independently carries its manual options and its mapping.
 
-    The policy fields below are additive: a legacy configuration leaves them
-    at their defaults so nothing changes, while a policy opt-in populates them
-    and switches the target to the strict managed schema.
+    The policy fields below are populated only by the config v2 canonical
+    loader; a versionless legacy target leaves them at their defaults.
     """
 
     sbatch: SlurmStageConfig
@@ -557,12 +562,7 @@ class SlurmConfig:
     resource_pool: str | None = None
     default_queue: str | None = None
     shared_queue: str | None = None
-    shared_create_default: bool = False
     inspect: "InspectionPolicy | None" = None
-    discovery: "DiscoveryPolicy | None" = None
-    tests: Mapping[str, "TestPolicy"] = field(
-        default_factory=lambda: MappingProxyType({})
-    )
     queues: Mapping[str, "QueueProfile"] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -1120,121 +1120,6 @@ def _validate_accounting_lookback(value: object, where: str) -> int:
     return parsed
 
 
-def _load_inspect_policy(name: str, raw: object) -> "InspectionPolicy":
-    from .slurm_policy import InspectionPolicy
-
-    where = f"targets.{name}.slurm.inspect"
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[{where}] must be a table")
-    _reject_unknown_keys(
-        raw,
-        {
-            "operations",
-            "timeout-seconds",
-            "max-output-bytes",
-            "cache-seconds",
-            "accounting-lookback-seconds",
-        },
-        where,
-    )
-    if "operations" not in raw:
-        raise ConfigError(f"[{where}] requires 'operations'")
-    ops_raw = raw["operations"]
-    if not isinstance(ops_raw, (list, tuple)) or isinstance(ops_raw, str):
-        raise ConfigError(f"{where}.operations must be an array of operation names")
-    if not ops_raw:
-        raise ConfigError(f"{where}.operations must not be empty")
-    operations: list[str] = []
-    for entry in ops_raw:
-        if not isinstance(entry, str) or entry not in INSPECT_OPERATIONS:
-            raise ConfigError(
-                f"{where}.operations contains an unsupported operation {entry!r}"
-            )
-        if entry in operations:
-            raise ConfigError(f"{where}.operations contains duplicate {entry!r}")
-        operations.append(entry)
-    timeout = _validate_positive_int(
-        raw.get("timeout-seconds", 10), f"{where}.timeout-seconds"
-    )
-    max_output = _validate_positive_int(
-        raw.get("max-output-bytes", 262144), f"{where}.max-output-bytes"
-    )
-    cache_raw = raw.get("cache-seconds", 30)
-    cache = _validate_positive_int(
-        cache_raw, f"{where}.cache-seconds", allow_zero=True
-    )
-    lookback = _validate_accounting_lookback(
-        raw.get(
-            "accounting-lookback-seconds",
-            DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
-        ),
-        f"{where}.accounting-lookback-seconds",
-    )
-    return InspectionPolicy(
-        operations=frozenset(operations),
-        timeout_seconds=timeout,
-        max_output_bytes=max_output,
-        cache_seconds=cache,
-        accounting_lookback_seconds=lookback,
-    )
-
-
-def _load_discovery_policy(name: str, raw: object) -> "DiscoveryPolicy":
-    from .slurm_policy import DiscoveryPolicy
-
-    where = f"targets.{name}.slurm.discovery"
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[{where}] must be a table")
-    _reject_unknown_keys(raw, {"partitions", "fields"}, where)
-    if "partitions" not in raw:
-        raise ConfigError(f"[{where}] requires 'partitions'")
-    if "fields" not in raw:
-        raise ConfigError(f"[{where}] requires 'fields'")
-    parts_raw = raw["partitions"]
-    if not isinstance(parts_raw, (list, tuple)) or isinstance(parts_raw, str):
-        raise ConfigError(f"{where}.partitions must be an array of partition names")
-    if not parts_raw:
-        raise ConfigError(
-            f"{where}.partitions must not be empty; use "
-            f"['{ALL_VISIBLE_DISCOVERY}'] for explicit all-visible discovery"
-        )
-    if any(not isinstance(p, str) for p in parts_raw):
-        raise ConfigError(f"{where}.partitions must contain only partition names")
-    if ALL_VISIBLE_DISCOVERY in parts_raw:
-        if len(parts_raw) != 1:
-            raise ConfigError(
-                f"{where}.partitions: {ALL_VISIBLE_DISCOVERY!r} must be the sole list element"
-            )
-        partitions: frozenset[str] | None = None
-        all_visible = True
-    else:
-        seen: set[str] = set()
-        for part in parts_raw:
-            validate_literal_name(part, what="partition name")
-            if part in seen:
-                raise ConfigError(f"{where}.partitions contains duplicate {part!r}")
-            seen.add(part)
-        partitions = frozenset(seen)
-        all_visible = False
-    fields_raw = raw["fields"]
-    if not isinstance(fields_raw, (list, tuple)) or isinstance(fields_raw, str):
-        raise ConfigError(f"{where}.fields must be an array of field names")
-    if not fields_raw:
-        raise ConfigError(f"{where}.fields must not be empty")
-    fields: list[str] = []
-    for field in fields_raw:
-        if not isinstance(field, str) or field not in DISCOVERY_FIELDS:
-            raise ConfigError(
-                f"{where}.fields contains an unsupported field {field!r}"
-            )
-        if field in fields:
-            raise ConfigError(f"{where}.fields contains duplicate {field!r}")
-        fields.append(field)
-    return DiscoveryPolicy(
-        partitions=partitions,
-        fields=frozenset(fields),
-        all_visible=all_visible,
-    )
 
 
 def _parse_literal_list(
@@ -1378,286 +1263,6 @@ def _parse_test_policy_table(
     )
 
 
-def _load_test_policies(name: str, raw: object) -> Mapping[str, "TestPolicy"]:
-    where = f"targets.{name}.slurm.tests"
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[{where}] must be a table")
-    if not raw:
-        raise ConfigError(f"[{where}] must define at least one partition")
-    result: dict[str, "TestPolicy"] = {}
-    for partition_key, table in raw.items():
-        partition = validate_literal_name(partition_key, what="partition name")
-        sub_where = f"{where}.{partition}"
-        result[partition] = _parse_test_policy_table(table, partition, sub_where)
-    return MappingProxyType(result)
-
-
-def _load_queue_profiles(
-    name: str,
-    raw: object,
-    *,
-    node: NodeConfig | None,
-    allocation: AllocationConfig | None,
-    sbatch_stage: SlurmStageConfig | None,
-    srun_stage: SlurmStageConfig | None,
-    sbatch_present: bool,
-    srun_present: bool,
-) -> Mapping[str, "QueueProfile"]:
-    from .slurm_policy import NodeShape, QueueProfile, Association
-
-    where = f"targets.{name}.slurm.queues"
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[{where}] must be a table")
-    if not raw:
-        raise ConfigError(f"[{where}] must define at least one named queue")
-    if node is None or node.cpus is None or node.memory is None:
-        raise ConfigError(
-            f"target {name!r}: named queues require a base [targets.{name}.node] "
-            "with cpus and memory"
-        )
-    base_cpus = node.cpus
-    base_gpus = node.gpus if node.gpus is not None else 0
-    if base_gpus < 0:
-        raise ConfigError(f"target {name!r}: invalid base node GPU capacity")
-    base_mem = parse_memory_mib_exact(node.memory, where=f"targets.{name}.node.memory")
-    base_allocation = allocation if allocation is not None else AllocationConfig()
-    base_safety_nodes = base_allocation.max_nodes
-    queue_where_prefix = where
-    allowed = {
-        "partition",
-        "account",
-        "qos",
-        "use-site-account",
-        "use-site-qos",
-        "node",
-        "allocation",
-        "stages",
-        "max-nodes",
-        "max-gpus-per-node",
-        "max-cpus-per-node",
-        "max-mem-per-node",
-        "max-time",
-        "default-time",
-    }
-    result: dict[str, QueueProfile] = {}
-    for alias_key, table in raw.items():
-        alias = validate_target_name(alias_key)
-        sub_where = f"{where}.{alias}"
-        if not isinstance(table, dict):
-            raise ConfigError(f"[{sub_where}] must be a table")
-        _reject_unknown_keys(table, allowed, sub_where)
-        if "partition" not in table:
-            raise ConfigError(f"[{sub_where}] requires 'partition'")
-        partition = validate_literal_name(table["partition"], what="partition name")
-        account = _load_queue_association_side(
-            table, "account", "use-site-account", sub_where
-        )
-        qos = _load_queue_association_side(
-            table, "qos", "use-site-qos", sub_where
-        )
-        association = Association(
-            account=account[0],
-            use_site_account=account[1],
-            qos=qos[0],
-            use_site_qos=qos[1],
-        )
-        # Node shape: either complete replacement or inherit the base node.
-        if "node" in table:
-            node_raw = table["node"]
-            node_where = f"{sub_where}.node"
-            if not isinstance(node_raw, dict):
-                raise ConfigError(f"[{node_where}] must be a table")
-            _reject_unknown_keys(node_raw, {"cpus", "gpus", "memory"}, node_where)
-            for required in ("cpus", "gpus", "memory"):
-                if required not in node_raw:
-                    raise ConfigError(
-                        f"[{node_where}] is a complete replacement and requires {required!r}"
-                    )
-            q_cpus = _validate_positive_int(node_raw["cpus"], f"{node_where}.cpus")
-            q_gpus = _validate_positive_int(
-                node_raw["gpus"], f"{node_where}.gpus", allow_zero=True
-            )
-            q_mem = parse_memory_mib_exact(
-                node_raw["memory"], where=f"{node_where}.memory"
-            )
-            if q_cpus > base_cpus:
-                raise ConfigError(
-                    f"{node_where}.cpus must not exceed the base node capacity {base_cpus}"
-                )
-            if q_gpus > base_gpus:
-                raise ConfigError(
-                    f"{node_where}.gpus must not exceed the base node capacity {base_gpus}"
-                )
-            if q_mem > base_mem:
-                raise ConfigError(
-                    f"{node_where}.memory must not exceed the base node capacity "
-                    f"{base_mem} MiB"
-                )
-            node_shape = NodeShape(cpus=q_cpus, gpus=q_gpus, memory_mib=q_mem)
-        else:
-            node_shape = NodeShape(
-                cpus=base_cpus, gpus=base_gpus, memory_mib=base_mem
-            )
-        # Allocation: complete replacement or inherit base allocation.
-        if "allocation" in table:
-            alloc_raw = table["allocation"]
-            alloc_where = f"{sub_where}.allocation"
-            if not isinstance(alloc_raw, dict):
-                raise ConfigError(f"[{alloc_where}] must be a table")
-            _reject_unknown_keys(
-                alloc_raw,
-                {
-                    "default-gpus",
-                    "default-cpus",
-                    "single-node",
-                    "multi-node",
-                    "max-nodes",
-                },
-                alloc_where,
-            )
-            try:
-                profile_allocation = AllocationConfig(
-                    default_gpus=alloc_raw.get("default-gpus"),
-                    default_cpus=alloc_raw.get("default-cpus"),
-                    single_node=alloc_raw.get("single-node"),
-                    multi_node=alloc_raw.get("multi-node"),
-                    max_nodes=alloc_raw.get("max-nodes"),
-                )
-            except ConfigError as exc:
-                raise ConfigError(f"[{alloc_where}]: {exc}") from exc
-            if (
-                base_safety_nodes is not None
-                and profile_allocation.max_nodes is not None
-                and profile_allocation.max_nodes > base_safety_nodes
-            ):
-                raise ConfigError(
-                    f"[{alloc_where}].max-nodes must not exceed the base "
-                    f"allocation safety ceiling {base_safety_nodes}"
-                )
-        else:
-            profile_allocation = base_allocation
-        # Stages: complete replacement or inherit stripped base stages.
-        stages_where = f"{sub_where}.stages"
-        if "stages" in table:
-            stages_raw = table["stages"]
-            if not isinstance(stages_raw, dict):
-                raise ConfigError(f"[{stages_where}] must be a table")
-            _reject_unknown_keys(
-                stages_raw, {"sbatch", "sbatch-map", "srun", "srun-map"}, stages_where
-            )
-            if "sbatch" not in stages_raw or "srun" not in stages_raw:
-                raise ConfigError(
-                    f"[{stages_where}] is a complete replacement and requires both "
-                    "'sbatch' and 'srun' stages"
-                )
-            q_sbatch = _load_slurm_stage(
-                name,
-                "sbatch",
-                stages_raw.get("sbatch"),
-                stages_raw.get("sbatch-map"),
-                where_prefix=stages_where,
-                queue_local=True,
-            )
-            q_srun = _load_slurm_stage(
-                name,
-                "srun",
-                stages_raw.get("srun"),
-                stages_raw.get("srun-map"),
-                where_prefix=stages_where,
-                queue_local=True,
-            )
-            if q_sbatch is None or q_srun is None:
-                raise ConfigError(f"[{stages_where}] requires both stages")
-            _validate_policy_stage_controls(
-                q_sbatch.options, f"{stages_where}.sbatch", allow_reserved=False
-            )
-            _validate_policy_stage_controls(
-                q_srun.options, f"{stages_where}.srun", allow_reserved=False
-            )
-            profile_stages = MappingProxyType(
-                {"sbatch": q_sbatch, "srun": q_srun}
-            )
-        else:
-            if not (sbatch_present and srun_present):
-                raise ConfigError(
-                    f"[{sub_where}]: inheriting stages requires base "
-                    f"[targets.{name}.slurm.sbatch] and "
-                    f"[targets.{name}.slurm.srun]"
-                )
-            profile_stages = MappingProxyType(
-                {
-                    "sbatch": _strip_reserved_stage(sbatch_stage),
-                    "srun": _strip_reserved_stage(srun_stage),
-                }
-            )
-        # Caps and times.
-        for required in (
-            "max-nodes",
-            "max-gpus-per-node",
-            "max-cpus-per-node",
-            "max-mem-per-node",
-            "max-time",
-            "default-time",
-        ):
-            if required not in table:
-                raise ConfigError(f"[{sub_where}] requires {required!r}")
-        max_nodes = _validate_positive_int(table["max-nodes"], f"{sub_where}.max-nodes")
-        max_gpus = _validate_positive_int(
-            table["max-gpus-per-node"],
-            f"{sub_where}.max-gpus-per-node",
-            allow_zero=True,
-        )
-        max_cpus = _validate_positive_int(
-            table["max-cpus-per-node"], f"{sub_where}.max-cpus-per-node"
-        )
-        max_mem = parse_memory_mib_exact(
-            table["max-mem-per-node"], where=f"{sub_where}.max-mem-per-node"
-        )
-        max_time = parse_duration_minutes_exact(
-            table["max-time"], where=f"{sub_where}.max-time"
-        )
-        default_time = parse_duration_minutes_exact(
-            table["default-time"], where=f"{sub_where}.default-time"
-        )
-        if default_time > max_time:
-            raise ConfigError(
-                f"[{sub_where}] default-time must not exceed max-time"
-            )
-        if base_safety_nodes is not None and max_nodes > base_safety_nodes:
-            raise ConfigError(
-                f"[{sub_where}] max-nodes must not exceed the base allocation "
-                f"safety ceiling {base_safety_nodes}"
-            )
-        if max_gpus > node_shape.gpus:
-            raise ConfigError(
-                f"[{sub_where}] max-gpus-per-node must not exceed the node shape "
-                f"capacity {node_shape.gpus}"
-            )
-        if max_cpus > node_shape.cpus:
-            raise ConfigError(
-                f"[{sub_where}] max-cpus-per-node must not exceed the node shape "
-                f"capacity {node_shape.cpus}"
-            )
-        if max_mem > node_shape.memory_mib:
-            raise ConfigError(
-                f"[{sub_where}] max-mem-per-node must not exceed the node shape "
-                f"capacity {node_shape.memory_mib} MiB"
-            )
-        result[alias] = QueueProfile(
-            name=alias,
-            partition=partition,
-            association=association,
-            node=node_shape,
-            allocation=profile_allocation,
-            stages=profile_stages,
-            max_nodes=max_nodes,
-            max_gpus_per_node=max_gpus,
-            max_cpus_per_node=max_cpus,
-            max_mem_mib_per_node=max_mem,
-            max_time_minutes=max_time,
-            default_time_minutes=default_time,
-        )
-    return MappingProxyType(result)
 
 
 def _load_queue_association_side(
@@ -1687,131 +1292,32 @@ def _load_queue_association_side(
     return value, False
 
 
-def _load_slurm_config(
-    name: str,
-    value: dict | None,
-    *,
-    node: NodeConfig | None = None,
-    allocation: AllocationConfig | None = None,
-    strict: bool = False,
-    target_policy_enabled: bool = False,
-) -> SlurmConfig | None:
-    """Split the per-target ``[slurm]`` table into stages and policy."""
+def _load_slurm_config(name: str, value: dict | None) -> SlurmConfig | None:
+    """Split the legacy per-target ``[slurm]`` table into its two stages."""
     if value is None:
         return None
     key = f"[targets.{name}.slurm]"
     if not isinstance(value, dict):
         raise ConfigError(f"{key} must be a table")
-    legacy_known = {"sbatch", "sbatch-map", "srun", "srun-map"}
-    present_new = set(value) & NEW_SLURM_KEYS
-    known = legacy_known | (NEW_SLURM_KEYS if present_new else set())
+    known = {"sbatch", "sbatch-map", "srun", "srun-map"}
     unknown = sorted(set(value) - known)
     if unknown:
         raise ConfigError(f"{key} has unknown key(s): {', '.join(unknown)}")
     for stage_key in ("sbatch", "sbatch-map", "srun", "srun-map"):
         if stage_key in value and not isinstance(value[stage_key], dict):
             raise ConfigError(f"[{key}.{stage_key}] must be a table")
-    new_tables = {"inspect", "discovery", "tests", "queues"}
-    for sub_name in sorted(present_new & new_tables):
-        if not isinstance(value[sub_name], dict):
-            raise ConfigError(f"[{key}.{sub_name}] must be a table")
-    sbatch_present = "sbatch" in value or "sbatch-map" in value
-    srun_present = "srun" in value or "srun-map" in value
     sbatch_stage = _load_slurm_stage(
         name, "sbatch", value.get("sbatch"), value.get("sbatch-map")
     )
     srun_stage = _load_slurm_stage(
         name, "srun", value.get("srun"), value.get("srun-map")
     )
-    policy_enabled = bool(present_new)
-    # Managed-stage restrictions belong to a target that itself opted into
-    # policy configuration, never to a legacy target merely because another
-    # target made the merged file strict.
-    managed_stage = policy_enabled or target_policy_enabled
-    if managed_stage and (sbatch_stage or srun_stage):
-        if sbatch_stage is not None:
-            _validate_policy_stage_controls(
-                sbatch_stage.options,
-                f"targets.{name}.slurm.sbatch",
-                allow_reserved=True,
-            )
-        if srun_stage is not None:
-            _validate_policy_stage_controls(
-                srun_stage.options,
-                f"targets.{name}.slurm.srun",
-                allow_reserved=True,
-            )
-    if sbatch_stage is None and srun_stage is None and not policy_enabled:
+    if sbatch_stage is None and srun_stage is None:
         # An empty `[slurm]` table is equivalent to no slurm block at all.
         return None
-    slurm = SlurmConfig(
+    return SlurmConfig(
         sbatch=sbatch_stage or SlurmStageConfig(),
         srun=srun_stage or SlurmStageConfig(),
-    )
-    if not policy_enabled:
-        return slurm
-    # New policy fields.
-    resource_pool = value.get("resource-pool")
-    if resource_pool is not None:
-        resource_pool = validate_literal_name(
-            resource_pool, what="resource pool name"
-        )
-    default_queue = value.get("default-queue")
-    if default_queue is not None:
-        default_queue = validate_target_name(default_queue)
-    shared_queue = value.get("shared-queue")
-    if shared_queue is not None:
-        shared_queue = validate_target_name(shared_queue)
-    shared_create = value.get("shared-create", False)
-    if not isinstance(shared_create, bool):
-        raise ConfigError(f"{key}.shared-create must be true or false")
-    slurm_cluster = None
-    has_cluster_snake = "cluster_id" in value
-    has_cluster_hyphen = "cluster-id" in value
-    if has_cluster_snake and has_cluster_hyphen:
-        raise ConfigError(
-            f"{key} sets both alias keys 'cluster_id' and 'cluster-id'"
-        )
-    if has_cluster_snake or has_cluster_hyphen:
-        raw_cluster = value.get("cluster_id", value.get("cluster-id"))
-        slurm_cluster = validate_literal_name(raw_cluster, what="cluster id")
-    inspect = (
-        _load_inspect_policy(name, value["inspect"]) if "inspect" in value else None
-    )
-    discovery = (
-        _load_discovery_policy(name, value["discovery"])
-        if "discovery" in value
-        else None
-    )
-    tests = (
-        _load_test_policies(name, value["tests"]) if "tests" in value else MappingProxyType({})
-    )
-    queues = (
-        _load_queue_profiles(
-            name,
-            value["queues"],
-            node=node,
-            allocation=allocation,
-            sbatch_stage=sbatch_stage,
-            srun_stage=srun_stage,
-            sbatch_present=sbatch_present,
-            srun_present=srun_present,
-        )
-        if "queues" in value
-        else MappingProxyType({})
-    )
-    return SlurmConfig(
-        sbatch=slurm.sbatch,
-        srun=slurm.srun,
-        resource_pool=resource_pool,
-        default_queue=default_queue,
-        shared_queue=shared_queue,
-        shared_create_default=shared_create,
-        inspect=inspect,
-        discovery=discovery,
-        tests=tests,
-        queues=queues,
-        cluster_id=slurm_cluster,
     )
 
 
@@ -2016,8 +1522,8 @@ class TargetConfig:
     # Seconds without a command or session after which an environment's
     # container is stopped.  0 never stops it.
     idle_stop: float = 0.0
-    # Parsed Slurm policy for a policy-enabled target; ``None`` preserves the
-    # historical legacy target behavior byte for byte.
+    # Parsed config v2 Slurm policy for a canonical queue target; ``None``
+    # preserves the versionless legacy target behavior byte for byte.
     slurm_policy: "TargetSlurmPolicy | None" = None
     # Reusable v2 environment recipes declared under
     # ``targets.<name>.environments``.  Empty for legacy targets and for
@@ -2469,92 +1975,6 @@ _STRICT_TARGET_KEYS = frozenset(
 )
 
 
-def _target_policy_from_config(
-    target: TargetConfig,
-    cluster_id: str | None,
-    pools: Mapping[str, "ResourcePoolPolicy"] | None,
-) -> "TargetSlurmPolicy | None":
-    from .slurm_policy import TargetSlurmPolicy
-
-    slurm = target.slurm
-    has_new = slurm is not None and (
-        slurm.resource_pool is not None
-        or slurm.default_queue is not None
-        or slurm.shared_queue is not None
-        or slurm.shared_create_default
-        or slurm.inspect is not None
-        or slurm.discovery is not None
-        or bool(slurm.tests)
-        or bool(slurm.queues)
-        or slurm.cluster_id is not None
-    )
-    if not has_new and cluster_id is None:
-        return None
-    resource_pool = slurm.resource_pool if slurm is not None else None
-    default_queue = slurm.default_queue if slurm is not None else None
-    shared_queue = slurm.shared_queue if slurm is not None else None
-    shared_create_default = (
-        slurm.shared_create_default if slurm is not None else False
-    )
-    inspect = slurm.inspect if slurm is not None else None
-    discovery = slurm.discovery if slurm is not None else None
-    tests = slurm.tests if slurm is not None else MappingProxyType({})
-    queues = slurm.queues if slurm is not None else MappingProxyType({})
-    if default_queue is not None:
-        if not queues:
-            raise ConfigError(
-                f"target {target.name!r}: default-queue requires named queues"
-            )
-        if default_queue not in queues:
-            raise ConfigError(
-                f"target {target.name!r}: default-queue references an unknown queue"
-            )
-    if queues and default_queue is None:
-        raise ConfigError(
-            f"target {target.name!r}: named queues require an explicit default-queue"
-        )
-    if shared_queue is not None:
-        if not queues:
-            raise ConfigError(
-                f"target {target.name!r}: shared-queue requires named queues"
-            )
-        if shared_queue not in queues:
-            raise ConfigError(
-                f"target {target.name!r}: shared-queue references an unknown queue"
-            )
-    if resource_pool is not None:
-        if pools is None or resource_pool not in pools:
-            raise ConfigError(
-                f"target {target.name!r}: references unknown resource pool "
-                f"{resource_pool!r}"
-            )
-    if queues and resource_pool is None:
-        raise ConfigError(
-            f"target {target.name!r}: named queues require a resource-pool"
-        )
-    if tests and resource_pool is None:
-        raise ConfigError(
-            f"target {target.name!r}: test policies require a resource-pool"
-        )
-    if (discovery is not None or tests or resource_pool is not None) and cluster_id is None:
-        raise ConfigError(
-            f"target {target.name!r}: discovery, test and pooled targets require cluster_id"
-        )
-    # Read-only keys (inspect/discovery/tests/cluster_id) still build a policy
-    # snapshot for inspection authorization.  policy_enables_managed_submit()
-    # keeps them on the legacy submit/shared path unless managed fields exist.
-    return TargetSlurmPolicy(
-        cluster_id=cluster_id,
-        resource_pool=resource_pool,
-        default_queue=default_queue,
-        shared_queue=shared_queue,
-        shared_create_default=shared_create_default,
-        inspect=inspect,
-        queues=queues,
-        discovery=discovery,
-        tests=tests,
-    )
-
 
 def _require_provisioning_mode(target: TargetConfig) -> None:
     """Reject implicit containerless targets; native access needs opt-in."""
@@ -2580,7 +2000,6 @@ def _load_target(
     ssh: SSHConfig,
     *,
     strict: bool = False,
-    pools: Mapping[str, "ResourcePoolPolicy"] | None = None,
 ) -> TargetConfig:
     validate_target_name(name)
     if not isinstance(value, dict):
@@ -2599,7 +2018,7 @@ def _load_target(
         )
 
     target_cluster_id = None
-    if "cluster_id" in value or "cluster-id" in value:
+    if strict and ("cluster_id" in value or "cluster-id" in value):
         target_cluster_id = validate_literal_name(
             value.get("cluster_id", value.get("cluster-id")),
             what="cluster id",
@@ -2639,20 +2058,7 @@ def _load_target(
     )
     node = _load_node_config(name, value.get("node"))
     allocation = _load_allocation_config(name, value.get("allocation"))
-    slurm = _load_slurm_config(
-        name,
-        value.get("slurm"),
-        node=node,
-        allocation=allocation,
-        strict=strict,
-        target_policy_enabled=any(key in value for key in NEW_TARGET_KEYS),
-    )
-    if slurm is not None and slurm.cluster_id is not None:
-        if target_cluster_id is not None:
-            raise ConfigError(
-                f"[targets.{name}] sets cluster id in both the target and slurm tables"
-            )
-        target_cluster_id = slurm.cluster_id
+    slurm = _load_slurm_config(name, value.get("slurm"))
 
     target = TargetConfig(
         name=name,
@@ -2704,11 +2110,15 @@ def _load_target(
         home_base=value.get("home_base", value.get("home-base")),
         idle_stop=_float(value.get("idle_stop"), f"targets.{name}.idle_stop", 0.0),
     )
-    policy = _target_policy_from_config(target, target_cluster_id, pools)
-    if policy is not None:
-        target = replace(target, slurm_policy=policy)
-        from .slurm_policy import validate_target_policy
+    if strict and target_cluster_id is not None:
+        # Non-Slurm config v2 targets may carry the optional stable cluster id;
+        # keep it on the parsed policy record for read-only diagnostics.
+        from .slurm_policy import TargetSlurmPolicy, validate_target_policy
 
+        target = replace(
+            target,
+            slurm_policy=TargetSlurmPolicy(cluster_id=target_cluster_id),
+        )
         validate_target_policy(target)
     _require_provisioning_mode(target)
     return target
@@ -2763,7 +2173,6 @@ def _load_environment(
     ssh: SSHConfig,
     *,
     strict: bool = False,
-    pools: Mapping[str, "ResourcePoolPolicy"] | None = None,
 ) -> TargetConfig:
     """Build one environment: the target's settings with its own container."""
     where = f"environment {name!r}"
@@ -2782,7 +2191,7 @@ def _load_environment(
         raw.pop("home-base", None)
         raw["home_base"] = f"{base.home_base.rstrip('/')}/{name}"
     return replace(
-        _load_target(name, raw, ssh, strict=strict, pools=pools),
+        _load_target(name, raw, ssh, strict=strict),
         login=base.name,
         idle_stop=_float(raw.get("idle_stop"), f"{where} idle_stop", 0.0),
     )
@@ -2806,11 +2215,8 @@ def _validate_pool_memberships(targets: Mapping[str, TargetConfig]) -> None:
 def _load_targets(
     raw: dict,
     ssh: SSHConfig,
-    *,
-    strict: bool = False,
-    pools: Mapping[str, "ResourcePoolPolicy"] | None = None,
 ) -> dict[str, TargetConfig]:
-    """Load every target and, as targets of their own, its environments."""
+    """Load every legacy target and, as targets of their own, its environments."""
     targets: dict[str, TargetConfig] = {}
     names = _configured_names(raw)
     for name in names:
@@ -2820,7 +2226,7 @@ def _load_targets(
                 "each needs a unique name"
             )
     for name, value in _require_table(raw, "targets").items():
-        target = _load_target(name, value, ssh, strict=strict, pools=pools)
+        target = _load_target(name, value, ssh)
         environments = _environment_tables(name, value)
         if environments and (target.bundle is None or target.container is None):
             raise ConfigError(
@@ -2834,9 +2240,8 @@ def _load_targets(
         )
         for full_name, table in environments.items():
             targets[full_name] = _load_environment(
-                full_name, table, target, value, ssh, strict=strict, pools=pools
+                full_name, table, target, value, ssh
             )
-    _validate_pool_memberships(targets)
     return targets
 
 
@@ -2911,23 +2316,6 @@ def parse_job_limits(
     return limits
 
 
-_STRICT_CLIENT_KEYS = frozenset(
-    {
-        "token",
-        "token_hash",
-        "targets",
-        "label",
-        "admin",
-        "job_limits",
-        "allowed_queues",
-        "queue_limits",
-        "slurm_discovery",
-        "slurm_tests",
-        "shared_create",
-        "resource_limits",
-    }
-)
-
 _RESOURCE_LIMIT_DIMS = {
     "max-active-jobs": "max_active_jobs",
     "max-total-nodes": "max_total_nodes",
@@ -2956,161 +2344,8 @@ def _client_target_ref(
     return target
 
 
-def _load_allowed_queues(
-    client_id: str,
-    raw: object,
-    targets: Mapping[str, TargetConfig],
-    allow_all: bool,
-    allowed: tuple[str, ...],
-) -> Mapping[str, frozenset[str]]:
-    if raw is None:
-        return MappingProxyType({})
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[clients.{client_id}].allowed_queues must be a table")
-    result: dict[str, frozenset[str]] = {}
-    for target_key, value in raw.items():
-        target = _client_target_ref(
-            f"[clients.{client_id}].allowed_queues[{target_key!r}]",
-            target_key,
-            targets,
-            allow_all,
-            allowed,
-        )
-        where = f"[clients.{client_id}].allowed_queues[{target!r}]"
-        if not isinstance(value, (list, tuple)) or isinstance(value, str):
-            raise ConfigError(f"{where} must be an array of queue aliases")
-        policy = targets[target].slurm_policy
-        known_queues = set(policy.queues) if policy is not None else set()
-        queues: list[str] = []
-        for entry in value:
-            alias = validate_target_name(entry)
-            if alias in queues:
-                raise ConfigError(f"{where} contains duplicate queue {alias!r}")
-            if alias not in known_queues:
-                raise ConfigError(f"{where} references unknown queue {alias!r}")
-            queues.append(alias)
-        result[target] = frozenset(queues)
-    return MappingProxyType(result)
 
 
-def _load_queue_limits(
-    client_id: str,
-    raw: object,
-    targets: Mapping[str, TargetConfig],
-    allow_all: bool,
-    allowed: tuple[str, ...],
-) -> Mapping[str, Mapping[str, int]]:
-    if raw is None:
-        return MappingProxyType({})
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[clients.{client_id}].queue_limits must be a table")
-    result: dict[str, Mapping[str, int]] = {}
-    for target_key, value in raw.items():
-        target = _client_target_ref(
-            f"[clients.{client_id}].queue_limits[{target_key!r}]",
-            target_key,
-            targets,
-            allow_all,
-            allowed,
-        )
-        where = f"[clients.{client_id}].queue_limits[{target!r}]"
-        if not isinstance(value, dict):
-            raise ConfigError(f"{where} must be a table of queue -> limit")
-        policy = targets[target].slurm_policy
-        known_queues = set(policy.queues) if policy is not None else set()
-        limits: dict[str, int] = {}
-        for queue_key, limit in value.items():
-            alias = validate_target_name(queue_key)
-            if alias not in known_queues:
-                raise ConfigError(
-                    f"{where} references unknown queue {alias!r}"
-                )
-            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-                raise ConfigError(
-                    f"{where}[{alias!r}] must be a non-negative integer"
-                )
-            if limit > MAX_POLICY_COUNT:
-                raise ConfigError(f"{where}[{alias!r}] is out of range")
-            limits[alias] = limit
-        result[target] = MappingProxyType(limits)
-    return MappingProxyType(result)
-
-
-def _load_partition_grants(
-    client_id: str,
-    key_name: str,
-    raw: object,
-    targets: Mapping[str, TargetConfig],
-    allow_all: bool,
-    allowed: tuple[str, ...],
-    *,
-    allow_all_visible: bool,
-) -> Mapping[str, frozenset[str]]:
-    if raw is None:
-        return MappingProxyType({})
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[clients.{client_id}].{key_name} must be a table")
-    result: dict[str, frozenset[str]] = {}
-    for target_key, value in raw.items():
-        target = _client_target_ref(
-            f"[clients.{client_id}].{key_name}[{target_key!r}]",
-            target_key,
-            targets,
-            allow_all,
-            allowed,
-        )
-        where = f"[clients.{client_id}].{key_name}[{target!r}]"
-        if not isinstance(value, (list, tuple)) or isinstance(value, str):
-            raise ConfigError(f"{where} must be an array of partition names")
-        if any(not isinstance(entry, str) for entry in value):
-            raise ConfigError(f"{where} must contain only partition names")
-        if ALL_VISIBLE_DISCOVERY in value:
-            if not allow_all_visible:
-                raise ConfigError(
-                    f"{where}: {ALL_VISIBLE_DISCOVERY!r} is not allowed for tests"
-                )
-            if len(value) != 1:
-                raise ConfigError(
-                    f"{where}: {ALL_VISIBLE_DISCOVERY!r} must be the sole list element"
-                )
-            result[target] = frozenset({ALL_VISIBLE_DISCOVERY})
-            continue
-        names: list[str] = []
-        for entry in value:
-            name = validate_literal_name(entry, what="partition name")
-            if name in names:
-                raise ConfigError(f"{where} contains duplicate {name!r}")
-            names.append(name)
-        result[target] = frozenset(names)
-    return MappingProxyType(result)
-
-
-def _load_shared_create_grants(
-    client_id: str,
-    raw: object,
-    targets: Mapping[str, TargetConfig],
-    allow_all: bool,
-    allowed: tuple[str, ...],
-) -> Mapping[str, bool]:
-    if raw is None:
-        return MappingProxyType({})
-    if not isinstance(raw, dict):
-        raise ConfigError(f"[clients.{client_id}].shared_create must be a table")
-    result: dict[str, bool] = {}
-    for target_key, value in raw.items():
-        target = _client_target_ref(
-            f"[clients.{client_id}].shared_create[{target_key!r}]",
-            target_key,
-            targets,
-            allow_all,
-            allowed,
-        )
-        if not isinstance(value, bool):
-            raise ConfigError(
-                f"[clients.{client_id}].shared_create[{target!r}] must be true or false"
-            )
-        result[target] = value
-    return MappingProxyType(result)
 
 
 def _load_client_resource_limits(
@@ -3150,60 +2385,13 @@ def _load_client_resource_limits(
     return MappingProxyType(result)
 
 
-def _load_client_slurm_policy(
-    client_id: str,
-    value: Mapping[str, Any],
-    targets: Mapping[str, TargetConfig],
-    allow_all: bool,
-    allowed: tuple[str, ...],
-    pools: Mapping[str, "ResourcePoolPolicy"],
-) -> "ClientSlurmPolicy":
-    from .slurm_policy import ClientSlurmPolicy
-
-    return ClientSlurmPolicy(
-        allowed_queues=_load_allowed_queues(
-            client_id, value.get("allowed_queues"), targets, allow_all, allowed
-        ),
-        queue_limits=_load_queue_limits(
-            client_id, value.get("queue_limits"), targets, allow_all, allowed
-        ),
-        slurm_discovery=_load_partition_grants(
-            client_id,
-            "slurm_discovery",
-            value.get("slurm_discovery"),
-            targets,
-            allow_all,
-            allowed,
-            allow_all_visible=True,
-        ),
-        slurm_tests=_load_partition_grants(
-            client_id,
-            "slurm_tests",
-            value.get("slurm_tests"),
-            targets,
-            allow_all,
-            allowed,
-            allow_all_visible=False,
-        ),
-        shared_create=_load_shared_create_grants(
-            client_id, value.get("shared_create"), targets, allow_all, allowed
-        ),
-        resource_limits=_load_client_resource_limits(
-            client_id, value.get("resource_limits"), pools
-        ),
-    )
-
 
 def _load_clients(
     raw: dict,
     targets: dict[str, TargetConfig],
     external_hashes: dict[str, str] | None = None,
-    *,
-    strict: bool = False,
-    pools: Mapping[str, "ResourcePoolPolicy"] | None = None,
 ) -> dict[str, ClientConfig]:
     external_hashes = external_hashes or {}
-    pools = pools or MappingProxyType({})
     clients: dict[str, ClientConfig] = {}
     # ``sha256:...`` -> first client id that claimed it.  Built incrementally so
     # insertion order (and therefore the pair named in an error) is deterministic.
@@ -3213,8 +2401,6 @@ def _load_clients(
         validate_target_name(client_id)
         if not isinstance(value, dict):
             raise ConfigError(f"[clients.{client_id}] must be a table")
-        if strict:
-            _reject_unknown_keys(value, _STRICT_CLIENT_KEYS, f"clients.{client_id}")
         token_hash = value.get("token_hash")
         token = value.get("token")
         if token_hash is None and token is None:
@@ -3250,9 +2436,6 @@ def _load_clients(
         job_limits = _load_job_limits(
             client_id, value.get("job_limits"), targets, allow_all, allowed
         )
-        slurm_policy = _load_client_slurm_policy(
-            client_id, value, targets, allow_all, allowed, pools
-        )
         label = value.get("label")
         previous = seen_hashes.get(token_hash)
         if previous is not None:
@@ -3268,7 +2451,6 @@ def _load_clients(
             allow_all=allow_all,
             label=str(label) if label is not None else None,
             job_limits=job_limits,
-            slurm_policy=slurm_policy,
             admin=admin,
             config_version=1,
         )
@@ -3316,9 +2498,16 @@ def _is_v2_empty_table_path(path: tuple[str, ...]) -> bool:
     declaring file is needed for pin write-back).  They must survive flattening
     so the strict v2 loader can validate them instead of silently dropping them.
     """
-    if len(path) >= 4 and path[0] == "targets" and path[2] == "queues":
+    if len(path) >= 3 and path[0] == "targets" and path[2] == "queues":
         return True
+    if len(path) >= 4 and path[0] == "targets" and path[2] == "slurm":
+        if path[3] in LEGACY_POLICY_SLURM_KEYS:
+            return True
     if len(path) >= 3 and path[0] == "clients" and path[2] == "access":
+        return True
+    if len(path) >= 3 and path[0] == "clients" and path[2] in LEGACY_POLICY_CLIENT_KEYS:
+        return True
+    if path == ("resource_pools",):
         return True
     # Preserve empty preset definition/grant tables (including the outer
     # ``[presets]`` / ``[clients.<id>.presets]`` tables and empty lock
@@ -3592,30 +2781,6 @@ _STRICT_SESSION_KEYS = frozenset(
 _STRICT_AUTH_KEYS = frozenset({"token_file"})
 
 
-def _has_new_policy(raw: Mapping[str, Any]) -> bool:
-    if any(key in raw for key in NEW_ROOT_TABLES):
-        return True
-    targets = raw.get("targets")
-    if isinstance(targets, dict):
-        for value in targets.values():
-            if not isinstance(value, dict):
-                continue
-            if any(key in value for key in NEW_TARGET_KEYS):
-                return True
-            slurm = value.get("slurm")
-            if isinstance(slurm, dict) and any(
-                key in slurm for key in NEW_SLURM_KEYS
-            ):
-                return True
-    clients = raw.get("clients")
-    if isinstance(clients, dict):
-        for value in clients.values():
-            if isinstance(value, dict) and any(
-                key in value for key in NEW_CLIENT_KEYS
-            ):
-                return True
-    return False
-
 
 def _load_resource_pools(raw: object) -> Mapping[str, "ResourcePoolPolicy"]:
     from .slurm_policy import PoolLimits, ResourcePoolPolicy
@@ -3884,11 +3049,11 @@ _SLURM_V2_KEYS = frozenset(
     }
 )
 _SLURM_V2_HINTS = {
-    "queues": "config v2 migration: move named queues to [targets.<target>.queues]",
-    "discovery": "config v2 migration: put discovery fields under slurm.inspect.fields",
-    "tests": "config v2 migration: configure test policy under queues.<alias>.test",
-    "shared-create": "config v2 migration: grant shared-create under [clients.<id>.access.<target>]",
-    "shared_create": "config v2 migration: grant shared-create under [clients.<id>.access.<target>]",
+    "queues": "config v2: use canonical [targets.<target>.queues]",
+    "discovery": "config v2: put discovery fields under slurm.inspect.fields",
+    "tests": "config v2: configure test policy under queues.<alias>.test",
+    "shared-create": "config v2: grant shared-create under [clients.<id>.access.<target>]",
+    "shared_create": "config v2: grant shared-create under [clients.<id>.access.<target>]",
 }
 
 
@@ -3910,7 +3075,7 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
         },
         where,
         {
-            "partitions": "config v2 migration: use discovery stubs/queues instead of a physical partition list",
+            "partitions": "config v2: use discovery stubs/queues instead of a physical partition list",
             "timeout_seconds": "use 'timeout-seconds'",
             "max_output_bytes": "use 'max-output-bytes'",
             "cache_seconds": "use 'cache-seconds'",
@@ -3982,7 +3147,7 @@ def _load_slurm_config_v2(
 
     Returns ``(slurm, sbatch_present, srun_present)``.  Only scheduler defaults,
     inspection fields and launch stages are accepted; legacy queue/discovery/
-    test/shared-create placement is rejected with migration hints.
+    test/shared-create placement is rejected with config v2 hints.
     """
     if value is None:
         return None, False, False
@@ -4052,10 +3217,7 @@ def _load_slurm_config_v2(
             resource_pool=resource_pool,
             default_queue=default_queue,
             shared_queue=shared_queue,
-            shared_create_default=False,
             inspect=inspect,
-            discovery=None,
-            tests=MappingProxyType({}),
             queues=MappingProxyType({}),
             cluster_id=cluster_id,
         ),
@@ -4185,9 +3347,9 @@ _V2_LOCAL_ENV_HINTS = {
     "private_key": "keys are owned by the target/operator, not an environment",
     "client_key": "keys are owned by the target/operator, not an environment",
     "default-environment": "set default-environment on the queue, not an environment",
-    "bindings": "config v2 migration: bindings are replaced by queue-local environments",
-    "presets": "config v2 migration: presets are replaced by queue-local environments",
-    "default-preset": "config v2 migration: use the queue default-environment",
+    "bindings": "config v2: bindings are replaced by queue-local environments",
+    "presets": "config v2: define presets under top-level [presets.<alias>], not on a target",
+    "default-preset": "config v2: set default-environment on the queue; presets are defined under [presets.<alias>]",
     "build_location": "use 'build-location'",
     "clean_image": "use 'clean-image'",
     "image_digest": "use 'image-digest'",
@@ -4197,12 +3359,12 @@ _V2_LOCAL_ENV_HINTS = {
     "host-key-sha256": "use 'host_key_sha256'",
 }
 _QUEUE_V2_HINTS = {
-    "bindings": "config v2 migration: bindings are replaced by queue-local environments under queues.<alias>.environments",
-    "presets": "config v2 migration: presets are replaced by queue-local environments",
-    "default-preset": "config v2 migration: use default-environment on the queue",
-    "tests": "config v2 migration: configure test policy under queues.<alias>.test",
-    "discovery": "config v2 migration: discovery fields belong under slurm.inspect.fields",
-    "shared-create": "config v2 migration: grant shared-create under clients.<id>.access.<target>",
+    "bindings": "config v2: bindings are replaced by queue-local environments under queues.<alias>.environments",
+    "presets": "config v2: define presets under top-level [presets.<alias>], not on a target",
+    "default-preset": "config v2: set default-environment on the queue; presets are defined under [presets.<alias>]",
+    "tests": "config v2: configure test policy under queues.<alias>.test",
+    "discovery": "config v2: discovery fields belong under slurm.inspect.fields",
+    "shared-create": "config v2: grant shared-create under clients.<id>.access.<target>",
     "default_environment": "use 'default-environment'",
     "provision_env": "use 'provision-env'",
 }
@@ -4240,11 +3402,11 @@ _QUEUE_V2_LIMITS_KEYS = frozenset(
 )
 _QUEUE_V2_LIMITS_HINTS = {
     "default-time": "default-time belongs on the queue table, not inside limits",
-    "max-nodes": "use 'max-nodes' on the queue table or migrate to limits.nodes",
-    "max-gpus-per-node": "use 'max-gpus-per-node' on the queue table or migrate to limits.gpus-per-node",
-    "max-cpus-per-node": "use 'max-cpus-per-node' on the queue table or migrate to limits.cpus-per-node",
-    "max-mem-per-node": "use 'max-mem-per-node' on the queue table or migrate to limits.mem-per-node",
-    "max-time": "use 'max-time' on the queue table or migrate to limits.time",
+    "max-nodes": "use 'max-nodes' on the queue table or use limits.nodes",
+    "max-gpus-per-node": "use 'max-gpus-per-node' on the queue table or use limits.gpus-per-node",
+    "max-cpus-per-node": "use 'max-cpus-per-node' on the queue table or use limits.cpus-per-node",
+    "max-mem-per-node": "use 'max-mem-per-node' on the queue table or use limits.mem-per-node",
+    "max-time": "use 'max-time' on the queue table or use limits.time",
 }
 _QUEUE_V2_FLAT_LIMIT_KEYS = (
     "max-nodes",
@@ -4814,9 +3976,9 @@ def _load_queues_v2(
 
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})
 _TARGET_V2_HINTS = {
-    "presets": "config v2 migration: presets are replaced by queue-local environments",
-    "default-preset": "config v2 migration: set default-environment on a queue",
-    "bindings": "config v2 migration: bindings are replaced by queue-local environments",
+    "presets": "config v2: define presets under top-level [presets.<alias>], not on a target",
+    "default-preset": "config v2: set default-environment on a queue; presets are defined under [presets.<alias>]",
+    "bindings": "config v2: bindings are replaced by queue-local environments",
 }
 
 
@@ -4987,11 +4149,8 @@ def _load_target_v2_canonical(
         resource_pool=resource_pool,
         default_queue=slurm.default_queue,
         shared_queue=slurm.shared_queue,
-        shared_create_default=False,
         inspect=slurm.inspect,
         queues=queues,
-        discovery=None,
-        tests=MappingProxyType({}),
     )
     target = replace(target, slurm_policy=policy)
     validate_target_policy(target)
@@ -5051,13 +4210,12 @@ def _load_targets_v2(
             raise ConfigError(
                 f"[targets.{name}] legacy unprofiled Slurm target is not "
                 "supported in config v2; keep it in a versionless config or "
-                "migrate its queues to [targets."
-                f"{name}.queues]"
+                f"configure canonical queues under [targets.{name}.queues]"
             )
         # Non-Slurm targets keep the original runtime configuration and the
         # legacy dotted environment expansion; only exact access entries grant
         # rights in v2.
-        target = _load_target(name, value, ssh, strict=True, pools=pools)
+        target = _load_target(name, value, ssh, strict=True)
         environments = _environment_tables(name, value)
         if environments and (target.bundle is None or target.container is None):
             raise ConfigError(
@@ -5071,7 +4229,7 @@ def _load_targets_v2(
         )
         for full_name, table in environments.items():
             targets[full_name] = _load_environment(
-                full_name, table, target, value, ssh, strict=True, pools=pools
+                full_name, table, target, value, ssh, strict=True
             )
     _validate_pool_memberships(targets)
     return targets
@@ -5084,13 +4242,13 @@ _V2_CLIENT_KEYS = frozenset(
 # unchanged for legacy compatibility.
 _V2_CLIENT_KEYS_V2 = frozenset(_V2_CLIENT_KEYS | {"presets"})
 _V2_CLIENT_HINTS = {
-    "targets": "config v2 migration: use [clients.<id>.access.<target>]",
-    "job_limits": "config v2 migration: use clients.<id>.access.<target>.max-jobs",
-    "allowed_queues": "config v2 migration: use [clients.<id>.access.<target>.queues.<alias>]",
-    "queue_limits": "config v2 migration: use clients.<id>.access.<target>.queues.<alias>.max-jobs",
-    "slurm_discovery": "config v2 migration: use an empty client queue entry plus slurm.inspect.fields",
-    "slurm_tests": "config v2 migration: use clients.<id>.access.<target>.queues.<alias>.test and queue-local test",
-    "shared_create": "config v2 migration: use clients.<id>.access.<target>.shared-create",
+    "targets": "config v2: use [clients.<id>.access.<target>]",
+    "job_limits": "config v2: use clients.<id>.access.<target>.max-jobs",
+    "allowed_queues": "config v2: use [clients.<id>.access.<target>.queues.<alias>]",
+    "queue_limits": "config v2: use clients.<id>.access.<target>.queues.<alias>.max-jobs",
+    "slurm_discovery": "config v2: use an empty client queue entry plus slurm.inspect.fields",
+    "slurm_tests": "config v2: use clients.<id>.access.<target>.queues.<alias>.test and queue-local test",
+    "shared_create": "config v2: use clients.<id>.access.<target>.shared-create",
 }
 _ACCESS_TARGET_V2_KEYS = frozenset(
     {"max-jobs", "shared-create", "queues", "environment-limits"}
@@ -5099,8 +4257,8 @@ _ACCESS_TARGET_V2_HINTS = {
     "max_jobs": "use 'max-jobs'",
     "shared_create": "use 'shared-create'",
     "environment_limits": "use 'environment-limits'",
-    "targets": "config v2 migration: access is keyed by target",
-    "job_limits": "config v2 migration: use 'max-jobs'",
+    "targets": "config v2: access is keyed by target",
+    "job_limits": "config v2: use 'max-jobs'",
 }
 _ACCESS_QUEUE_V2_KEYS = frozenset(
     {"environments", "max-jobs", "test", "associations", "shared-use"}
@@ -5415,10 +4573,23 @@ def _load_clients_v2(
     return clients
 
 
-def _reject_v2_markers_in_legacy(raw: Mapping[str, Any]) -> None:
+def _reject_legacy_policy_keys(raw: Mapping[str, Any]) -> None:
+    """Reject removed v1 policy keys in a versionless configuration.
+
+    Legacy non-policy target/client settings keep the historical permissive
+    behaviour.  Queue, profile, inspection, accounting, pool, preset and client
+    grant policy is config v2 only, so every such marker fails closed with an
+    actionable hint naming ``config-version = 2``.
+    """
     if CONFIG_VERSION_KEY in raw:
         raise ConfigError(
             f"'{CONFIG_VERSION_KEY}' requires a supported integer config version"
+        )
+    for table in sorted(set(raw) & LEGACY_POLICY_ROOT_TABLES):
+        raise ConfigError(
+            f"[{table}] is an unsupported legacy policy table; policy "
+            f"configuration requires '{CONFIG_VERSION_KEY} = 2' in the entry "
+            "config file"
         )
     if "presets" in raw:
         raise ConfigError(
@@ -5428,12 +4599,27 @@ def _reject_v2_markers_in_legacy(raw: Mapping[str, Any]) -> None:
     targets = raw.get("targets")
     if isinstance(targets, dict):
         for name, value in targets.items():
-            if isinstance(value, dict) and "queues" in value:
+            if not isinstance(value, dict):
+                continue
+            for key in sorted(set(value) & LEGACY_POLICY_TARGET_KEYS):
+                raise ConfigError(
+                    f"[targets.{name}] uses unsupported policy key {key!r}; "
+                    f"policy configuration requires '{CONFIG_VERSION_KEY} = 2' "
+                    "in the entry config file"
+                )
+            if "queues" in value:
                 raise ConfigError(
                     f"[targets.{name}] uses config v2 key 'queues'; set "
-                    f"'{CONFIG_VERSION_KEY} = 2' in the entry config file "
-                    "(legacy v1 files cannot be mixed with v2)"
+                    f"'{CONFIG_VERSION_KEY} = 2' in the entry config file"
                 )
+            slurm = value.get("slurm")
+            if isinstance(slurm, dict):
+                for key in sorted(set(slurm) & LEGACY_POLICY_SLURM_KEYS):
+                    raise ConfigError(
+                        f"[targets.{name}.slurm] uses unsupported policy key "
+                        f"{key!r}; policy and queue configuration requires "
+                        f"'{CONFIG_VERSION_KEY} = 2' in the entry config file"
+                    )
     clients = raw.get("clients")
     if isinstance(clients, dict):
         for name, value in clients.items():
@@ -5447,10 +4633,14 @@ def _reject_v2_markers_in_legacy(raw: Mapping[str, Any]) -> None:
             if "access" in value:
                 raise ConfigError(
                     f"[clients.{name}] uses config v2 key 'access'; set "
-                    f"'{CONFIG_VERSION_KEY} = 2' in the entry config file "
-                    "(legacy v1 files cannot be mixed with v2)"
+                    f"'{CONFIG_VERSION_KEY} = 2' in the entry config file"
                 )
-
+            for key in sorted(set(value) & LEGACY_POLICY_CLIENT_KEYS):
+                raise ConfigError(
+                    f"[clients.{name}] uses unsupported policy key {key!r}; "
+                    f"queue and grant policy requires '{CONFIG_VERSION_KEY} = 2' "
+                    "in the entry config file"
+                )
 
 def _validate_presets_with_snapshot(
     config: GatewayConfig, snapshot: "PolicySnapshot"
@@ -5670,14 +4860,9 @@ def parse_config(
             token_file=token_file,
             include_paths=include_paths,
         )
-    _reject_v2_markers_in_legacy(raw)
-    strict = _has_new_policy(raw)
-    if strict:
-        _reject_unknown_keys(raw, _STRICT_ROOT_KEYS, "root")
+    _reject_legacy_policy_keys(raw)
 
     server_raw = _require_table(raw, "server")
-    if strict:
-        _reject_unknown_keys(server_raw, _STRICT_SERVER_KEYS, "server")
     server = ServerConfig(
         listen=server_raw.get("listen", "127.0.0.1"),
         port=_int(server_raw.get("port"), "server.port", 2222),
@@ -5692,8 +4877,6 @@ def parse_config(
     )
 
     ssh_raw = _require_table(raw, "ssh")
-    if strict:
-        _reject_unknown_keys(ssh_raw, _STRICT_SSH_KEYS, "ssh")
     ssh = SSHConfig(
         connect_timeout=_float(ssh_raw.get("connect_timeout"), "connect_timeout", 10.0),
         server_alive_interval=_int(ssh_raw.get("server_alive_interval"), "server_alive_interval", 30),
@@ -5706,8 +4889,6 @@ def parse_config(
         raise ConfigError("ssh.internal_port_min cannot exceed internal_port_max")
 
     session_raw = _require_table(raw, "sessions")
-    if strict:
-        _reject_unknown_keys(session_raw, _STRICT_SESSION_KEYS, "sessions")
     sessions = SessionConfig(
         idle_timeout=_float(session_raw.get("idle_timeout"), "sessions.idle_timeout", 3600.0),
         max_per_client=_int(session_raw.get("max_per_client"), "sessions.max_per_client", 16),
@@ -5716,12 +4897,9 @@ def parse_config(
         ),
     )
 
-    pools = _load_resource_pools(raw.get("resource_pools"))
-    targets = _load_targets(raw, ssh, strict=strict, pools=pools)
+    targets = _load_targets(raw, ssh)
 
     auth_raw = _require_table(raw, "auth")
-    if strict:
-        _reject_unknown_keys(auth_raw, _STRICT_AUTH_KEYS, "auth")
     # Resolution order: explicit --token-file, then [auth] token_file, then the
     # conventional tokens.toml next to the config when it exists.  A missing
     # default is not an error -- inline client tokens may still be in use.
@@ -5744,9 +4922,7 @@ def parse_config(
             if explicit_token:
                 raise
             token_path = None
-    clients = _load_clients(
-        raw, targets, external_hashes, strict=strict, pools=pools
-    )
+    clients = _load_clients(raw, targets, external_hashes)
 
     if not clients:
         raise ConfigError("no clients configured; at least one is required")
@@ -5766,7 +4942,6 @@ def parse_config(
         include_paths=include_paths,
         raw=raw,
         policy_snapshot=None,
-        resource_pools=pools,
         draft_defaults=draft_defaults,
         pagination=pagination,
     )
@@ -5777,7 +4952,6 @@ def parse_config(
     # snapshot.config is the same GatewayConfig object the caller receives.
     object.__setattr__(config, "policy_snapshot", snapshot)
     return config
-
 
 def load_tokens(path: str | Path) -> dict[str, str]:
     """Load project tokens -> project id.
@@ -6150,85 +5324,29 @@ def _normalize_append_slurm_grants(
     shared_create: Mapping[str, object] | None,
     resource_limits: Mapping[str, object] | None,
 ) -> list[str]:
+    """Render writer fields for a client block.
+
+    Legacy v1 grant lists are no longer part of the schema; only the v2 pool
+    ``resource_limits`` table is rendered here.  Empty/omitted legacy values
+    remain accepted for compatibility with existing renderer call sites.
+    """
+    del client_id  # kept for call-site compatibility
+    for name, value in (
+        ("allowed_queues", allowed_queues),
+        ("queue_limits", queue_limits),
+        ("slurm_discovery", slurm_discovery),
+        ("slurm_tests", slurm_tests),
+        ("shared_create", shared_create),
+    ):
+        if value is not None and not (
+            isinstance(value, Mapping) and not value
+        ):
+            raise ConfigError(
+                f"legacy client policy grant {name!r} requires "
+                f"'{CONFIG_VERSION_KEY} = 2' in the entry config file; use "
+                "[clients.<id>.access.<target>]"
+            )
     lines: list[str] = []
-
-    def _list_map(name: str, raw: Mapping[str, object] | None) -> Mapping[str, list[str]]:
-        if raw is None:
-            return {}
-        if not isinstance(raw, Mapping):
-            raise ConfigError(f"{name} must be a mapping of target -> list")
-        result: dict[str, list[str]] = {}
-        for target, value in raw.items():
-            if not isinstance(target, str):
-                raise ConfigError(f"{name} keys must be target names")
-            if not isinstance(value, (list, tuple, set, frozenset)) or isinstance(value, str):
-                raise ConfigError(f"{name}[{target!r}] must be a list of strings")
-            items = [str(v) for v in value]
-            if not all(isinstance(v, str) for v in value):
-                raise ConfigError(f"{name}[{target!r}] must be a list of strings")
-            result[target] = items
-        return result
-
-    aq = _list_map("allowed_queues", allowed_queues)
-    if aq:
-        rendered = ", ".join(
-            f"{_toml_quote(t)} = {_toml_inline(v)}" for t, v in sorted(aq.items())
-        )
-        lines.append(f"allowed_queues = {{ {rendered} }}")
-
-    if queue_limits is not None:
-        if not isinstance(queue_limits, Mapping):
-            raise ConfigError("queue_limits must be a mapping")
-        normalized_ql: dict[str, dict[str, int]] = {}
-        for target, value in queue_limits.items():
-            if not isinstance(target, str) or not isinstance(value, Mapping):
-                raise ConfigError("queue_limits must map target -> table")
-            inner: dict[str, int] = {}
-            for queue, limit in value.items():
-                if not isinstance(queue, str):
-                    raise ConfigError("queue_limits queue names must be strings")
-                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-                    raise ConfigError(
-                        f"queue_limits[{target!r}][{queue!r}] must be a non-negative integer"
-                    )
-                inner[queue] = limit
-            normalized_ql[target] = inner
-        if normalized_ql:
-            rendered = ", ".join(
-                f"{_toml_quote(t)} = {_toml_inline(dict(sorted(v.items())))}"
-                for t, v in sorted(normalized_ql.items())
-            )
-            lines.append(f"queue_limits = {{ {rendered} }}")
-
-    sd = _list_map("slurm_discovery", slurm_discovery)
-    if sd:
-        rendered = ", ".join(
-            f"{_toml_quote(t)} = {_toml_inline(v)}" for t, v in sorted(sd.items())
-        )
-        lines.append(f"slurm_discovery = {{ {rendered} }}")
-
-    st = _list_map("slurm_tests", slurm_tests)
-    if st:
-        rendered = ", ".join(
-            f"{_toml_quote(t)} = {_toml_inline(v)}" for t, v in sorted(st.items())
-        )
-        lines.append(f"slurm_tests = {{ {rendered} }}")
-
-    if shared_create is not None:
-        if not isinstance(shared_create, Mapping):
-            raise ConfigError("shared_create must be a mapping")
-        normalized_sc: dict[str, bool] = {}
-        for target, flag in shared_create.items():
-            if not isinstance(target, str) or not isinstance(flag, bool):
-                raise ConfigError("shared_create values must be true or false")
-            normalized_sc[target] = flag
-        if normalized_sc:
-            rendered = ", ".join(
-                f"{_toml_quote(t)} = {_toml_inline(v)}"
-                for t, v in sorted(normalized_sc.items())
-            )
-            lines.append(f"shared_create = {{ {rendered} }}")
-
     if resource_limits is not None:
         if not isinstance(resource_limits, Mapping):
             raise ConfigError("resource_limits must be a mapping")
@@ -6536,17 +5654,13 @@ def append_client(
 
         job_limits = { "frontier" = 2, "juwels" = 0 }
 
-    The optional keyword-only arguments persist the additive Slurm grants
-    (allowed queues, queue limits, discovery/test partitions, shared creation
-    and pool resource limits) without widening any already-written grant; the
-    post-write reload validates every reference and rejects an invalid grant by
-    restoring the original file.
-
-    For config v2, ``presets`` optionally appends strict
-    ``[clients.<id>.presets.<alias>]`` grant tables (only ``max-jobs``) after
-    the access tables.  Alias existence, the physical budget anchor and the
-    target ceiling are validated by the post-write reload; an omitted value
-    never synthesizes or drops preset grants.  Config v1 rejects the keyword.
+    Config v2 writes the explicit ``access`` grant tree, optional pool
+    ``resource_limits`` and optional strict ``[clients.<id>.presets.<alias>]``
+    grant tables (only ``max-jobs``) after the client table; the post-write
+    reload validates every reference and restores the original file on error.
+    A versionless legacy config writes only ``targets``, ``label`` and
+    ``job_limits``; legacy policy grant keywords, ``access`` and ``presets``
+    are rejected until the config opts into ``config-version = 2``.
 
     Enrollment approval appends clients without an ``admin`` key; the appended
     client therefore loads with ``admin = false`` even for ``targets = ["*"]``.
@@ -6633,6 +5747,24 @@ def append_client(
             "append_client 'access' requires 'config-version = 2' in the entry "
             "config file"
         )
+    legacy_policy_kwargs = {
+        name: value
+        for name, value in (
+            ("allowed_queues", allowed_queues),
+            ("queue_limits", queue_limits),
+            ("slurm_discovery", slurm_discovery),
+            ("slurm_tests", slurm_tests),
+            ("shared_create", shared_create),
+            ("resource_limits", resource_limits),
+        )
+        if value is not None and not (isinstance(value, Mapping) and not value)
+    }
+    if legacy_policy_kwargs:
+        raise ConfigError(
+            "append_client legacy policy grant keyword(s) "
+            f"{', '.join(sorted(legacy_policy_kwargs))} require "
+            f"'{CONFIG_VERSION_KEY} = 2' in the entry config file; use access"
+        )
 
     known = set(_configured_names(merged))
     for target in targets:
@@ -6676,17 +5808,6 @@ def append_client(
             for target, value in sorted(normalized_limits.items())
         )
         lines.append(f"job_limits = {{ {rendered} }}")
-    lines.extend(
-        _normalize_append_slurm_grants(
-            client_id,
-            allowed_queues=allowed_queues,
-            queue_limits=queue_limits,
-            slurm_discovery=slurm_discovery,
-            slurm_tests=slurm_tests,
-            shared_create=shared_create,
-            resource_limits=resource_limits,
-        )
-    )
     block = "\n".join(lines) + "\n"
 
     existing = path.read_text()
