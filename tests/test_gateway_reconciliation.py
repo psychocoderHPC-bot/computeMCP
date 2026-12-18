@@ -344,7 +344,7 @@ def test_single_target_scheduler_resolution_uses_policy_cluster(tmp_path):
     raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     cfg = parse_config(raw)
     target_cfg = cfg.targets["rosi"]
-    assert not hasattr(target_cfg, "cluster_id")
+    assert target_cfg.cluster_id == "testcluster"
     assert target_cfg.slurm_policy is not None
     assert target_cfg.slurm_policy.cluster_id == "testcluster"
     gw = Gateway(cfg, state_root=tmp_path / "scope-state")

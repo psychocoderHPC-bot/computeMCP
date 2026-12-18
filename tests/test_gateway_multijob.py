@@ -2396,11 +2396,17 @@ async def test_incomplete_managed_binding_fails_closed_without_duplicate_submit(
         await env.harness.close()
 
 
-async def test_managed_submit_without_settings_source_fails_closed(tmp_path):
-    raw = managed_raw()
-    raw["targets"]["rosi"]["container"].pop("storage-root")
-    env = await open_managed_gateway(tmp_path, raw=raw)
+async def test_managed_submit_without_settings_source_fails_closed(
+    tmp_path, monkeypatch
+):
+    env = await open_managed_gateway(tmp_path)
     try:
+        def missing_settings_source(record, plan):
+            raise RuntimeError("managed settings source unavailable")
+
+        monkeypatch.setattr(
+            env.gw, "_managed_settings_factory", missing_settings_source
+        )
         client = await managed_client(env.gw)
         resp = await client.post(
             "/v1/targets/rosi/sbatch",
