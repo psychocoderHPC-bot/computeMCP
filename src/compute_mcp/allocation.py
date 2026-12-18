@@ -24,10 +24,10 @@ interface" sections of the computeMCP Slurm design document:
 Memory unit semantics (see :func:`parse_memory_mib` for the exact rules):
 K/KiB = 1024 bytes, M/MiB = 1 MiB, G/GiB = 1024 MiB, T/TiB = 1024^2 MiB.
 ``i`` marks the binary interpretation of the magnitude; M is always MiB in
-this context, so ``M`` and ``MiB`` are equivalent.  ``node.memory`` and
-``--set mem-per-node`` accept strings with one of these units; bare integers
-are taken as MiB.  A quantity that would resolve to fewer than one MiB is
-rejected.
+this context, so ``M`` and ``MiB`` are equivalent.  ``node.memory`` in TOML
+accepts strings with one of these units (bare integers are rejected at load);
+``--set mem-per-node`` also accepts a bare integer as MiB.  A quantity that
+would resolve to fewer than one MiB is rejected.
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ from .config import (
     effective_tasks_per_node,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
+    validate_slurm_option_value,
     validate_target_name,
 )
 
@@ -1358,22 +1359,15 @@ def _render_manual(
                 args.append(f"--{key}")
             # bool False: omit
             continue
+        validate_slurm_option_value(
+            value, key=key, where=_ctx(target, stage_name)
+        )
         if isinstance(value, (list, tuple)):
             if value:  # repeated options (arrays); empty arrays are dropped
                 for item in value:
-                    if isinstance(item, bool) or not isinstance(item, (str, int)):
-                        raise ConfigError(
-                            f"{_ctx(target, stage_name)}: option {key!r} must "
-                            "contain only strings or integers"
-                        )
                     text = _check_value_text(item, key, stage_name, target)
                     args.append(f"--{key}={text}" if text else f"--{key}")
             continue
-        if value is None or isinstance(value, (dict, set, bytes)):
-            raise ConfigError(
-                f"{_ctx(target, stage_name)}: option {key!r} must be a "
-                f"string, an integer or an array, not {type(value).__name__}"
-            )
         text = _check_value_text(value, key, stage_name, target)
         args.append(f"--{key}={text}" if text else f"--{key}")
     return args

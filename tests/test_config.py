@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: ISC
 import textwrap
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -865,6 +866,116 @@ def test_append_token_hash_replaces_existing(tmp_path):
     assert load_tokens(tok)["ci"] == hash_token("second")
 
 
+@pytest.mark.parametrize(
+    ("initial", "client_id", "other_id", "other_hash"),
+    [
+        (
+            '[tokens]\n"ci"="sha256:' + "a" * 64 + '"\n',
+            "ci",
+            None,
+            None,
+        ),
+        (
+            "[tokens]\n'ci' = \"sha256:" + "a" * 64 + "\"\n",
+            "ci",
+            None,
+            None,
+        ),
+        (
+            '[ tokens ]\nci = "sha256:' + "a" * 64 + '"\n',
+            "ci",
+            None,
+            None,
+        ),
+        (
+            '[tokens]\n  "ci.bot" = "sha256:' + "a" * 64 + '"\n',
+            "ci.bot",
+            None,
+            None,
+        ),
+        (
+            '[tokens]\n"ci.bot"="sha256:' + "a" * 64 + '"\n',
+            "ci.bot",
+            None,
+            None,
+        ),
+        (
+            '[tokens]\n# keep\n"other" = "sha256:' + "b" * 64 + '"\n',
+            "new.bot",
+            "other",
+            "sha256:" + "b" * 64,
+        ),
+    ],
+)
+def test_append_token_hash_handles_noncanonical_toml(
+    tmp_path, initial, client_id, other_id, other_hash
+):
+    from compute_mcp.auth import hash_token
+    from compute_mcp.config import append_token_hash
+
+    tok = tmp_path / "tokens.toml"
+    tok.write_text(initial)
+    append_token_hash(tok, client_id, "new-secret")
+    loaded = load_tokens(tok)
+    assert loaded[client_id] == hash_token("new-secret")
+    if other_id is not None:
+        assert loaded[other_id] == other_hash
+    text = tok.read_text()
+    headers = [
+        line for line in text.splitlines() if line.strip().replace(" ", "") == "[tokens]"
+    ]
+    assert len(headers) == 1
+    if "# keep" in initial:
+        assert "# keep" in text
+
+
+def test_append_token_hash_malformed_file_is_unchanged(tmp_path):
+    from compute_mcp.config import append_token_hash
+
+    tok = tmp_path / "tokens.toml"
+    original = "[tokens\nbroken = "
+    tok.write_text(original)
+    with pytest.raises(ConfigError, match="malformed token file"):
+        append_token_hash(tok, "ci", "secret")
+    assert tok.read_text() == original
+
+
+def test_load_tokens_malformed_wrapped_as_config_error(tmp_path):
+    tok = tmp_path / "tokens.toml"
+    tok.write_text("[tokens\nbroken")
+    with pytest.raises(ConfigError, match="malformed token file"):
+        load_tokens(tok)
+
+
+def test_load_config_malformed_default_tokens_raises_config_error(tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[clients.ci]\ntoken = "secret"\ntargets = []\n')
+    (tmp_path / "tokens.toml").write_text("not = = toml")
+    with pytest.raises(ConfigError, match="malformed token file"):
+        load_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("token_state", "expected"),
+    [("malformed", ConfigError), ("missing", FileNotFoundError)],
+)
+def test_append_client_restores_config_when_token_file_invalid(
+    tmp_path, token_state, expected
+):
+    from compute_mcp.config import append_client
+
+    cfg = tmp_path / "config.toml"
+    tok = tmp_path / "tokens.toml"
+    _write_base_config(cfg, extra=f'\n[auth]\ntoken_file = "{tok}"\n')
+    if token_state == "malformed":
+        tok.write_text("[tokens\nbroken")
+    before = cfg.read_text()
+    with pytest.raises(expected):
+        append_client(cfg, "newci", ("hal",))
+    assert cfg.read_text() == before
+    assert "[clients.newci]" not in cfg.read_text()
+
+
 # -- route_host_key_sha256 ---------------------------------------------------
 
 def test_route_host_key_sha256_absent_by_default():
@@ -1077,6 +1188,23 @@ def test_node_table_empty_memory_rejected():
 def test_node_table_memory_must_be_string():
     with pytest.raises(ConfigError, match="non-empty string"):
         parse_config(base_raw(node={"memory": 378000}))
+
+
+def test_node_table_memory_quantity_is_validated_at_load():
+    with pytest.raises(ConfigError, match="node.memory must look like|memory quantity"):
+        parse_config(base_raw(node={"memory": "garbage"}))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [1.5, ["ok", 2.5], ["ok", True], {"nested": 1}],
+)
+def test_slurm_manual_option_values_validated_at_config_load(value):
+    with pytest.raises(
+        ConfigError,
+        match="must be a string, an integer or an array|must contain only strings or integers",
+    ):
+        parse_config(base_raw(slurm={"sbatch": {"constraint": value}}))
 
 
 def test_allocation_table_parsed_and_validated():
@@ -1805,6 +1933,29 @@ def test_append_include_extends_multi_line(tmp_path):
     path = _include_base(tmp_path, 'include = [\n    "systems/a.toml",\n]\n\n')
     append_include(path, "systems/b.toml")
     assert set(load_config(path).targets) == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "include_text",
+    [
+        'include = [\n    "systems/a.toml"\n]\n\n',
+        'include = [\n    "systems/a.toml"  # trailing element comment\n]\n\n',
+        "include = [\n    'systems/a.toml'\n]\n\n",
+        'include = [\n    "systems/a.toml",\n    # comment after entry\n]\n\n',
+    ],
+)
+def test_append_include_multiline_without_trailing_comma(tmp_path, include_text):
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, include_text)
+    append_include(path, "systems/b.toml")
+    assert set(load_config(path).targets) == {"a", "b"}
+    if "trailing element comment" in include_text:
+        assert "trailing element comment" in path.read_text()
+    if "comment after entry" in include_text:
+        assert "comment after entry" in path.read_text()
+    reparsed = tomllib.loads(path.read_text())
+    assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
 def test_append_include_reverts_on_invalid(tmp_path):

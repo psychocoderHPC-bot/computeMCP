@@ -778,6 +778,31 @@ def test_render_manual_over_strings_and_ints_only():
         render_args(target, plan)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"constraint": 1.5},
+        {"bad": None},
+        {"bad": {"nested": 1}},
+        {"bad": ["ok", 2.5]},
+        {"bad": ["ok", True]},
+    ],
+)
+def test_render_manual_rejects_invalid_scalar_and_array_values(options):
+    target = make_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(options=options),
+            srun=SlurmStageConfig(),
+        )
+    )
+    plan = compute_plan(target)
+    with pytest.raises(
+        ConfigError,
+        match="must be a string, an integer or an array|must contain only strings or integers",
+    ):
+        render_args(target, plan)
+
+
 def test_render_no_slurm_block_yields_empty_tuples():
     plan = compute_plan(make_target())
     assert render_args(make_target(), plan) == ((), ())

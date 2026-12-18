@@ -955,6 +955,37 @@ def test_bootstrap_no_orphan_token_when_validation_fails(tmp_path, monkeypatch):
     assert not (tmp_path / "tokens.toml").exists()
 
 
+def test_bootstrap_force_malformed_tokens_restores_preexisting_files(tmp_path):
+    from compute_mcp.config import OPERATOR_TOKEN_NAME
+
+    config_path = tmp_path / "config.toml"
+    token_path = tmp_path / "tokens.toml"
+    operator_path = tmp_path / OPERATOR_TOKEN_NAME
+    target_path = tmp_path / "systems" / "rosi.toml"
+    target_path.parent.mkdir()
+    config_path.write_text("# pre-existing gateway config\n[server]\nport = 1111\n")
+    token_path.write_text("[tokens\nbroken = ")
+    operator_path.write_text("pre-existing-operator-token\n")
+    target_path.write_text("# pre-existing target file\n")
+    managed = (config_path, token_path, operator_path, target_path)
+    snapshots = {
+        path: (path.read_text(), path.stat().st_mode & 0o777)
+        for path in managed
+    }
+
+    with pytest.raises(WizardAbort):
+        run_bootstrap(
+            config_path,
+            force=True,
+            wizard=_wizard(_bootstrap_answers()),
+        )
+    for path in managed:
+        expected_text, expected_mode = snapshots[path]
+        assert path.exists(), path
+        assert path.read_text() == expected_text, path
+        assert (path.stat().st_mode & 0o777) == expected_mode, path
+
+
 def test_bootstrap_force_failure_restores_preexisting_files(tmp_path, monkeypatch):
     import compute_mcp.setup as setup_module
     from compute_mcp.config import OPERATOR_TOKEN_NAME

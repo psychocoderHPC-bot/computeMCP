@@ -289,6 +289,13 @@ def parse_limit_memory_mib(value: object, *, where: str) -> int:
     return parse_memory_mib_exact(value, where=where)
 
 
+def _parse_node_memory(value: object, *, where: str) -> int:
+    """Parse a ``node.memory`` value from TOML (strict memory string only)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where} must be a non-empty string (e.g. '378000M')")
+    return parse_memory_mib_exact(value, where=where)
+
+
 _TIME_PATTERNS = (
     ("minutes", re.compile(r"^([0-9]+)$")),
     ("m_s", re.compile(r"^([0-9]+):([0-9]{1,2})$")),
@@ -545,10 +552,8 @@ class NodeConfig:
                 not isinstance(value, int) or isinstance(value, bool) or value <= 0
             ):
                 raise ConfigError(f"node.{label} must be a positive integer")
-        if self.memory is not None and (
-            not isinstance(self.memory, str) or not self.memory.strip()
-        ):
-            raise ConfigError("node.memory must be a non-empty string (e.g. '378000M')")
+        if self.memory is not None:
+            _parse_node_memory(self.memory, where="node.memory")
 
 
 @dataclass(frozen=True)
@@ -1140,6 +1145,38 @@ def _parse_account(
     return raw
 
 
+def validate_slurm_option_value(
+    value: object, *, key: str, where: str
+) -> None:
+    """Validate one manual Slurm option value.
+
+    Accepted shapes match the allocator's renderer: a boolean flag, a plain
+    string or integer (not bool), or an array of strings/integers.  TOML
+    floats, tables, dates and other types are rejected at load and render time.
+    """
+    if isinstance(value, bool):
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                raise ConfigError(
+                    f"{where}: option {key!r} must contain only strings or integers"
+                )
+        return
+    if not isinstance(value, (str, int)):
+        raise ConfigError(
+            f"{where}: option {key!r} must be a string, an integer or an array, "
+            f"not {type(value).__name__}"
+        )
+
+
+def validate_slurm_option_values(
+    options: Mapping[str, Any], *, where: str
+) -> None:
+    for key, value in options.items():
+        validate_slurm_option_value(value, key=str(key), where=where)
+
+
 def _load_slurm_stage(
     name: str,
     stage: str,
@@ -1233,6 +1270,7 @@ def _load_slurm_stage(
         where_prefix=base,
         max_nodes=max_nodes,
     )
+    validate_slurm_option_values(manual, where=f"[{base}.{stage}]")
     return SlurmStageConfig(
         options=manual,
         mapping=mapping,
@@ -4510,7 +4548,7 @@ def _load_queues_v2(
             q_gpus = _validate_positive_int(
                 node_raw["gpus"], f"{node_where}.gpus", allow_zero=True
             )
-            q_mem = parse_memory_mib_exact(
+            q_mem = _parse_node_memory(
                 node_raw["memory"], where=f"{node_where}.memory"
             )
             if node is not None:
@@ -4524,7 +4562,7 @@ def _load_queues_v2(
                         f"{node_where}.gpus must not exceed the base node capacity {base_gpus}"
                     )
                 if node.memory is not None:
-                    base_mem = parse_memory_mib_exact(
+                    base_mem = _parse_node_memory(
                         node.memory, where=f"targets.{name}.node.memory"
                     )
                     if q_mem > base_mem:
@@ -4540,7 +4578,7 @@ def _load_queues_v2(
                     f"requires a base [targets.{name}.node] with cpus and memory"
                 )
             base_gpus = node.gpus if node.gpus is not None else 0
-            base_mem = parse_memory_mib_exact(
+            base_mem = _parse_node_memory(
                 node.memory, where=f"targets.{name}.node.memory"
             )
             node_shape = NodeShape(
@@ -5735,11 +5773,14 @@ def load_tokens(path: str | Path) -> dict[str, str]:
     """
 
     path = Path(path)
-    with path.open("rb") as handle:
-        raw = tomllib.load(handle)
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: malformed token file: {exc}") from exc
     table = raw.get("tokens", raw)
     if not isinstance(table, dict):
-        raise ConfigError("token file must contain a [tokens] table")
+        raise ConfigError(f"{path}: token file must contain a [tokens] table")
     return {str(k): str(v) for k, v in table.items()}
 
 
@@ -6126,75 +6167,54 @@ def _find_include_array_close(
 def append_include(config_path: str | Path, include_entry: str) -> None:
     """Add one path to the top-level ``include`` list, preserving the file.
 
-    TOML has no incremental array append, and this must not disturb the
-    operator's comments or formatting.  The function operates line-wise:
-
-    - an ``include`` array spanning several lines gets the entry inserted on its
-      own line before the closing ``]``;
-    - a single-line ``include = [...]`` is rewritten into the multi-line form;
-    - a file without ``include`` gets one inserted after the leading comment
-      block and before the first table (where TOML allows a root key).
-
-    An entry already present is a no-op, so callers can retry safely.  The file
-    is re-validated after the edit and reverted on failure.
+    The edit uses ``tomlkit`` so valid non-canonical arrays (multiline arrays
+    without a trailing comma, quoted keys, indented keys and trailing comments)
+    are updated without producing duplicate keys or malformed TOML.  An entry
+    already present is a no-op, so callers can retry safely.  The rewritten
+    text is parsed and compared before publication, the file is re-validated
+    after the write and reverted on failure.
     """
     path = Path(config_path)
     original = path.read_text()
-    with path.open("rb") as handle:
-        raw = tomllib.load(handle)
+    try:
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
     current = raw.get("include", [])
     if not isinstance(current, list) or not all(isinstance(e, str) for e in current):
         raise ConfigError(f"{path}: 'include' must be a list of file path strings")
     if include_entry in current:
         return
 
-    lines = original.splitlines()
-    quote = _toml_quote(include_entry)
-    # Match only a root-level key before any table header; quoted and indented
-    # valid spellings are handled, while a nested table's key is ignored.
-    start = _find_root_include_line(lines)
-    if start is None:
+    try:
+        document = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
+    try:
         if "include" in raw:
-            raise ConfigError(f"{path}: could not locate root include array")
-        insert_at = 0
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("#") or not stripped:
-                insert_at = i + 1
-                continue
-            insert_at = i
-            break
-        lines[insert_at:insert_at] = ["", f"include = [{quote}]"]
-    else:
-        end, end_col = _find_include_array_close(lines, start, path)
-        indent = "    "
-        if start == end:
-            # Single-line form: rebuild from the parsed values, so a bracket in
-            # a trailing comment cannot confuse the rewrite.
-            key_match = _ROOT_INCLUDE_KEY_RE.match(lines[start])
-            assert key_match is not None
-            prefix = key_match.group(1)
-            key_text = lines[start][
-                len(prefix) : lines[start].find("=", len(prefix))
-            ].strip()
-            entry_indent = prefix + indent
-            rebuilt = [f"{prefix}{key_text} = ["]
-            rebuilt += [
-                entry_indent + _toml_quote(entry) + "," for entry in current
-            ]
-            rebuilt.append(entry_indent + quote + ",")
-            rebuilt.append(prefix + "]" + lines[start][end_col + 1 :])
-            lines[start : start + 1] = rebuilt
+            document["include"].append(include_entry)
         else:
-            closing = lines[end]
-            indent = closing[: len(closing) - len(closing.lstrip())] or indent
-            lines.insert(end, indent + quote + ",")
+            document["include"] = [include_entry]
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ConfigError(f"{path}: could not update root include array") from exc
+    updated = document.as_string()
 
-    updated = "\n".join(lines).rstrip("\n") + "\n"
+    expected = dict(raw)
+    expected["include"] = [*current, include_entry]
+    try:
+        reparsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: cannot safely append include: {exc}") from exc
+    if reparsed != expected:
+        raise ConfigError(f"{path}: cannot safely append include")
+    if path.read_text() != original:
+        raise ConfigError(f"{path}: configuration changed while appending include")
+
     _atomic_write(path, updated)
     try:
         load_config(path, token_file=None)
-    except (ConfigError, tomllib.TOMLDecodeError):
+    except Exception:
         _atomic_write(path, original)
         raise
 
@@ -6529,7 +6549,9 @@ def _append_client_v2(
     _atomic_write(path, existing + block)
     try:
         load_config(path, token_file=None)
-    except ConfigError:
+    except Exception:
+        # Restore on every validation failure (including malformed/missing
+        # token files) so a bad append cannot leave a broken config behind.
         _atomic_write(path, existing)
         raise
 
@@ -6731,8 +6753,9 @@ def append_client(
     # Validate what we just wrote; leave the file in place only if it is safe.
     try:
         load_config(path, token_file=None)
-    except ConfigError:
-        # Restore the previous content so a bad append cannot brick reloads.
+    except Exception:
+        # Restore the previous content so a bad append cannot brick reloads,
+        # including when token loading fails with missing/malformed files.
         _atomic_write(path, existing)
         raise
 
@@ -6743,44 +6766,78 @@ def append_token_hash(
     """Append ``client_id = sha256:<hash>`` under ``[tokens]`` atomically.
 
     If the file does not exist it is created (chmod 600).  An existing entry for
-    the same client id is replaced in place so rotation is idempotent.
+    the same client id is replaced in place so rotation is idempotent.  The
+    token file is parsed TOML-aware, so non-canonical key/header quoting and
+    whitespace are preserved and never duplicated.  The updated text is
+    re-parsed and compared with the expected table before publication.
     """
     from .auth import hash_token
 
     validate_target_name(client_id)
     path = Path(token_path)
-    entry = f"{_toml_quote(client_id)} = {_toml_quote(hash_token(token))}"
+    digest = hash_token(token)
+    entry = f"{_toml_quote(client_id)} = {_toml_quote(digest)}"
 
     if not path.exists():
         if not create:
             raise ConfigError(f"token file not found: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(path, f"[tokens]\n{entry}\n", mode=0o600)
+        text = f"[tokens]\n{entry}\n"
+        try:
+            parsed_new = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: cannot render token file: {exc}") from exc
+        if parsed_new != {"tokens": {client_id: digest}}:
+            raise ConfigError(f"{path}: cannot safely render token file")
+        _atomic_write(path, text, mode=0o600)
         return
 
-    lines = path.read_text().splitlines()
-    out: list[str] = []
-    replaced = False
-    header_seen = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[tokens]"):
-            header_seen = True
-            out.append(line)
-            continue
-        if stripped.startswith(f"{_toml_quote(client_id)} =") or stripped.startswith(
-            f"{client_id} ="
-        ):
-            out.append(entry)
-            replaced = True
-            continue
-        out.append(line)
-    if not header_seen:
-        out.append("")
-        out.append("[tokens]")
-    if not replaced:
-        out.append(entry)
-    _atomic_write(path, "\n".join(out).rstrip("\n") + "\n", mode=0o600)
+    original = path.read_text()
+    try:
+        raw = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: malformed token file: {exc}") from exc
+    if "tokens" in raw:
+        if not isinstance(raw["tokens"], dict):
+            raise ConfigError(f"{path}: token file must contain a [tokens] table")
+        has_tokens_table = True
+        target_raw = raw["tokens"]
+    else:
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{path}: token file must contain a [tokens] table")
+        has_tokens_table = False
+        target_raw = raw
+
+    try:
+        document = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(f"{path}: malformed token file: {exc}") from exc
+    if has_tokens_table:
+        table = document["tokens"]
+    elif raw:
+        table = document
+    else:
+        has_tokens_table = True
+        table = tomlkit.table()
+        document["tokens"] = table
+    table[client_id] = digest
+    updated = document.as_string()
+
+    if has_tokens_table:
+        expected = {**raw, "tokens": {**target_raw, client_id: digest}}
+    else:
+        expected = {**raw, client_id: digest}
+    try:
+        reparsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"{path}: cannot safely update token file: {exc}"
+        ) from exc
+    if reparsed != expected:
+        raise ConfigError(f"{path}: cannot safely update token file")
+    if path.read_text() != original:
+        raise ConfigError(f"{path}: token file changed during update")
+    _atomic_write(path, updated, mode=0o600)
 
 
 def load_policy_snapshot(config: GatewayConfig) -> "PolicySnapshot":

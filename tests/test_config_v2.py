@@ -1778,6 +1778,73 @@ def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
         assert path.read_text() == after_valid
 
 
+@pytest.mark.parametrize(
+    ("token_state", "expected"),
+    [("malformed", ConfigError), ("missing", FileNotFoundError)],
+)
+def test_v2_append_client_restores_config_when_token_file_invalid(
+    tmp_path: Path, token_state, expected
+):
+    token_path = tmp_path / "broken-tokens.toml"
+    text = _example_toml().replace(
+        'token_file = "/etc/computemcp/tokens.toml"',
+        f'token_file = "{token_path}"',
+    )
+    path = tmp_path / "gateway.toml"
+    path.write_text(text)
+    if token_state == "malformed":
+        token_path.write_text("[tokens\nbroken")
+    before = path.read_text()
+    with pytest.raises(expected):
+        append_client(
+            path,
+            "newci",
+            (),
+            access={"rosi": {"max-jobs": 1}},
+            config_version=2,
+        )
+    assert path.read_text() == before
+    assert "[clients.newci]" not in path.read_text()
+
+
+@pytest.mark.parametrize("zero", [0, "0"])
+def test_v2_pool_partition_memory_limit_zero_writer_loads(zero):
+    import tomllib
+
+    from compute_mcp.setup import ResourcePoolAnswers, render_resource_pool_block
+
+    block = render_resource_pool_block(
+        ResourcePoolAnswers(
+            name="pool",
+            max_total_memory="1200000M",
+            partitions={"p1": {"max-total-memory": zero}},
+        )
+    )
+    assert 'max-total-memory = "0"' in block
+    raw = _v2_raw()
+    raw["resource_pools"] = tomllib.loads(block)["resource_pools"]
+    cfg = parse_config(raw)
+    assert cfg.resource_pools["pool"].partitions["p1"].max_total_memory_mib == 0
+
+
+def test_v2_queue_node_memory_must_be_string():
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["node"] = {
+        "cpus": 8,
+        "gpus": 1,
+        "memory": 64000,
+    }
+    with pytest.raises(ConfigError, match="non-empty string"):
+        parse_config(raw)
+
+
+def test_v2_manual_sbatch_float_value_rejected_at_load():
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = 1.5
+    with pytest.raises(ConfigError, match="must be a string, an integer or an array"):
+        parse_config(raw)
+
+
 def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_path: Path):
     # v1 append output and validation stay byte-compatible; access is rejected.
     v1_path = tmp_path / "v1.toml"

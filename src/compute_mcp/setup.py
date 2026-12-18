@@ -750,6 +750,18 @@ def _render_memory_quantity(value: object, *, where: str) -> str:
     return _toml_str(f"{parsed}M")
 
 
+def _render_limit_memory_quantity(value: object, *, where: str) -> str:
+    """Validate a limit memory quantity and render canonical TOML text.
+
+    Limit tables accept zero as an explicit deny dimension; positive values use
+    the same canonical quoted whole-MiB string as other memory quantities.
+    """
+    parsed = parse_limit_memory_mib(value, where=where)
+    if parsed == 0:
+        return _toml_str("0")
+    return _toml_str(f"{parsed}M")
+
+
 def _toml_value(value: object) -> str:
     """Render one Python value as a TOML literal.
 
@@ -1479,7 +1491,7 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
             if key == "max-total-memory":
                 lines.append(
                     f"{key} = "
-                    + _render_memory_quantity(
+                    + _render_limit_memory_quantity(
                         raw_value,
                         where=f"resource_pools.{name}.partitions.{part}.{key}",
                     )
@@ -4163,7 +4175,7 @@ def run_bootstrap(
             )
         _atomic_write(path, text, mode=0o600)
         load_config(path, token_file=None)
-    except (ConfigError, OSError) as exc:
+    except (ConfigError, OSError, tomllib.TOMLDecodeError) as exc:
         # Restore overwritten files and remove only files created by this run,
         # so no partial state stays and earlier operator data survives.
         for cleanup, snapshot in backups.items():
@@ -4176,7 +4188,7 @@ def run_bootstrap(
                     _atomic_write(cleanup_path, content, mode=mode)
         reason = (
             f"generated configuration did not validate: {exc}"
-            if isinstance(exc, ConfigError)
+            if isinstance(exc, (ConfigError, tomllib.TOMLDecodeError))
             else f"could not write the configuration: {exc}"
         )
         raise WizardAbort(reason) from exc
