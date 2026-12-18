@@ -114,10 +114,12 @@ def _binding_line(record, state: str) -> str:
     )
 
 
-def _squeue_row(sid, state, reason, nodelist, start, name, user, partition):
+def _squeue_row(
+    sid, state, reason, nodelist, start, name, user, partition, comment=""
+):
     return (
         f"{sid}|{state}|{partition}|{name}|{user}|4|2|0:05|{reason}|"
-        f"{nodelist}|{start}"
+        f"{nodelist}|{start}|{comment}"
     )
 
 
@@ -148,6 +150,7 @@ async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_att
                     f"computemcp-{records[0].job_id}",
                     user,
                     records[0].partition,
+                    comment=records[0].correlation_token,
                 ),
                 _squeue_row(
                     records[1].slurm_job_id,
@@ -158,6 +161,7 @@ async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_att
                     f"computemcp-{records[1].job_id}",
                     user,
                     records[1].partition,
+                    comment=records[1].correlation_token,
                 ),
                 _squeue_row(
                     records[2].slurm_job_id,
@@ -168,13 +172,14 @@ async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_att
                     f"computemcp-{records[2].job_id}",
                     user,
                     records[2].partition,
+                    comment=records[2].correlation_token,
                 ),
                 # Unrelated array rows owned by the same site user must not
                 # break parsing/projection or leak as managed records.
                 f"999001_1|RUNNING|{records[0].partition}|other-array|{user}|"
-                "1|1|0:01|None|gpu01|Unknown",
+                "1|1|0:01|None|gpu01|Unknown|",
                 f"999001_[1-9]|PENDING|{records[0].partition}|array-job|{user}|"
-                "1|1|0:00|(Priority)||Unknown",
+                "1|1|0:00|(Priority)||Unknown|",
             ]
             fake_slurm.set_command_behavior(
                 "squeue",

@@ -132,7 +132,7 @@ combinations are unchanged. Managed profiles, inspection, drafts and
 protocol version 3 (minimum compatible version 2) over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
-`computemcp-slurm-ops-parser-v2` with per-scheduler `parser_versions`, and
+`computemcp-slurm-ops-parser-v3` with per-scheduler `parser_versions`, and
 additive capabilities `environment_support`, `managed_binding_v1`,
 `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; it
 participates in the bundle content digest so an upgraded bundle is redeployed

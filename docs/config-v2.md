@@ -608,8 +608,8 @@ change the allocation charge.
   `parsed`, `absent` or `unparseable`; an unavailable estimate is distinct from
   an ignored one. Timeout/truncation kills the process group and exposes no
   partial parseable data. The helper advertises parser version
-  `computemcp-slurm-ops-parser-v2`, `parser_versions` for
-  `squeue-delimited-v2`, `sacct-delimited-v2`, `squeue-binding-v2`,
+  `computemcp-slurm-ops-parser-v3`, `parser_versions` for
+  `squeue-delimited-v3`, `sacct-delimited-v2`, `squeue-binding-v2`,
   `sacct-binding-v2` (plus `sinfo`, `sacctmgr` and `sbatch` versions) and the
   additive capabilities `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`.
@@ -988,7 +988,7 @@ Behavior:
 | Queue `max-time` / `default-time` | Required exact whole-minute durations; `default-time <= max-time` |
 | Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin |
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
-| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v2`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; prepare/read parser versions in `parser_versions` |
+| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v3`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; squeue comments bounded at 256 characters without control characters or extra delimiters; prepare/read parser versions in `parser_versions` |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
 | Job record schema | New canonical records persist schema 3 with frozen environment/deployment identity; legacy schema 1/2 records remain readable and are never relabeled. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest` and one-time host-key adoption marker/timestamp |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |

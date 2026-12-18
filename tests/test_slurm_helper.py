@@ -585,8 +585,8 @@ def test_helper_version_capabilities_and_help():
     assert payload["managed_binding_v1"] is True
     assert payload["stdout_stderr_separated"] is True
     assert payload["test_only_estimate"] is True
-    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v2"
-    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v2"
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v3"
+    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v3"
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v2"
     assert "EXEC" not in payload["operations"]
 
@@ -1014,9 +1014,9 @@ def test_missing_tool_is_unavailable_distinct_from_parser_error(tmp_path):
 
 SQUEUE_OUTPUT = (
     "12345|PENDING|gpu-long|job-one|{user}|24|1|0:00|(Resources)||"
-    "2026-12-17T12:00:00\n"
-    "22222|RUNNING|gpu-long|other-job|other-user|4|1|1:00|None|node9|N/A\n"
-    "33333|RUNNING|gpu-debug|job-three|{user}|4|1|1:00|None|node7|N/A\n"
+    "2026-12-17T12:00:00|\n"
+    "22222|RUNNING|gpu-long|other-job|other-user|4|1|1:00|None|node9|N/A|\n"
+    "33333|RUNNING|gpu-debug|job-three|{user}|4|1|1:00|None|node7|N/A|\n"
 )
 
 SACCT_OUTPUT = (
@@ -1047,7 +1047,7 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-delimited-v2"
+    assert result["parser_version"] == "squeue-delimited-v3"
     rows = result["records"]
     assert len(rows) == 1
     row = rows[0]
@@ -1061,12 +1061,13 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
     assert row["nodelist"] is None
     assert row["estimated_start"] == "2026-12-17T12:00:00Z"
     assert row["source"] == "squeue"
+    assert row["comment"] == ""
     invocations = scheduler.invocations("squeue")
     assert len(invocations) == 1
     assert invocations[0]["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S",
+        "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S|%k",
         "-u",
         USER,
         "-j",
@@ -2560,20 +2561,20 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
 ):
     rows = (
         "10001|PENDING|gpu-long|job-pending|{user}|24|1|0:00|"
-        "(Resources)||2026-12-17T12:00:00\n"
+        "(Resources)||2026-12-17T12:00:00|\n"
         "10002|RUNNING|gpu-long|job-run|{user}|48|2|0:10|None|"
-        "gpu[01-02,06]|2026-12-17T12:00:00\n"
+        "gpu[01-02,06]|2026-12-17T12:00:00|\n"
         "10003|COMPLETING|gpu-long|job-comp|{user}|48|2|0:10|None|"
-        "gpu[01-02],gpu06|N/A\n"
+        "gpu[01-02],gpu06|N/A|\n"
         "10004_1|PENDING|gpu-long|array-task|{user}|1|1|0:00|"
-        "(Priority)||N/A\n"
+        "(Priority)||N/A|\n"
         "10004_[1-9]|PENDING|gpu-long|array-job|{user}|1|1|0:00|"
-        "(Priority)||N/A\n"
+        "(Priority)||N/A|\n"
     ).format(user=USER)
     scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
     _proc, result = scheduler.call(inspect_request("jobs"))
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "squeue-delimited-v2"
+    assert result["parser_version"] == "squeue-delimited-v3"
     by_id = {row["scheduler_id"]: row for row in result["records"]}
     assert sorted(by_id) == ["10001", "10002", "10003"]
     assert by_id["10001"]["reason"] == "Resources"
@@ -2629,6 +2630,68 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
     ):
         with pytest.raises(module.ParserError):
             module.validate_slurm_nodelist(bad)
+
+
+def test_r4_c_squeue_comment_schema_is_bounded_and_versioned():
+    module = _load_helper_module()
+    assert module.SQUEUE_PARSER == "squeue-delimited-v3"
+    assert module.PARSER_VERSIONS["squeue"] == "squeue-delimited-v3"
+    line = (
+        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
+        "node1|2026-12-17T12:00:00|tok-abc123\n"
+    ).format(user=USER)
+    rows = module.parse_squeue_rows(line)
+    assert rows[0]["comment"] == "tok-abc123"
+    unmanaged = (
+        "10002|PENDING|gpu-long|job-two|{user}|24|1|0:00|(Resources)||"
+        "2026-12-17T12:00:00|\n"
+    ).format(user=USER)
+    assert module.parse_squeue_rows(unmanaged)[0]["comment"] == ""
+    for bad in (
+        # Legacy schema missing the durable comment column fails closed.
+        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
+        "node1|2026-12-17T12:00:00\n",
+        # Overlong comment text.
+        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
+        "node1|N/A|" + "x" * 257 + "\n",
+        # Extra delimiter attempts to inject fields.
+        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
+        "node1|N/A|tok|extra\n",
+        # Control character in comment text.
+        "10001|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:00|None|"
+        "node1|N/A|tok\x01\n",
+    ):
+        with pytest.raises(module.ParserError):
+            module.parse_squeue_rows(bad.format(user=USER))
+
+
+def test_r4_c_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555|RUNNING|gpu-debug|computemcp-job-1|{user}|1|1|0:00|None|"
+            "node1|N/A|tok-abc123\n"
+            "55556|RUNNING|gpu-debug|job-other|{user}|1|1|0:00|None|"
+            "node2|N/A|\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v3"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert by_id["55555"]["comment"] == "tok-abc123"
+    assert by_id["55555"]["job_name"] == "computemcp-job-1"
+    assert by_id["55556"]["comment"] == ""
+    _proc, diag = scheduler.call(
+        inspect_request(
+            "diagnose",
+            {"managed_job_id": "job-1", "scheduler_id": "55555"},
+        )
+    )
+    assert diag["status"] == "ok", diag
+    assert diag["records"][0]["comment"] == "tok-abc123"
+    assert diag["records"][0]["scheduler_id"] == "55555"
 
 
 def test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(

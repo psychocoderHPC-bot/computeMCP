@@ -66,7 +66,7 @@ import time
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v2"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v3"
 RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 
 OPERATIONS = (
@@ -116,7 +116,7 @@ SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 # Fixed projections.  Delimiters are ASCII '|'; parsers are versioned through
 # parser_version and every malformed row fails closed.
 UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
-SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S"
+SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S|%k"
 SACCT_FORMAT = (
     "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End,"
     "Submit,JobName,Comment"
@@ -133,7 +133,7 @@ SACCT_BINDING_STARTTIME = "now-1days"
 BINDING_JOB_NAME_PREFIX = "computemcp-"
 
 SINFO_PARSER = "sinfo-delimited-v1"
-SQUEUE_PARSER = "squeue-delimited-v2"
+SQUEUE_PARSER = "squeue-delimited-v3"
 SACCT_PARSER = "sacct-delimited-v2"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
 SQUEUE_BINDING_PARSER = "squeue-binding-v2"
@@ -1381,7 +1381,7 @@ def parse_squeue_rows(text):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
-        if len(fields) != 11:
+        if len(fields) != 12:
             raise ParserError("squeue row has %d fields" % len(fields))
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
             raise ParserError("control character in squeue row")
@@ -1397,6 +1397,7 @@ def parse_squeue_rows(text):
             reason_raw,
             nodelist_raw,
             start_raw,
+            comment_raw,
         ) = fields
         jobid, is_plain = parse_scheduler_job_id(jobid_raw, field="job id")
         if not is_plain:
@@ -1421,6 +1422,7 @@ def parse_squeue_rows(text):
         nodelist = validate_slurm_nodelist(nodelist_raw)
         start_text = _sanitize_text_field(start_raw.strip(), "start time")
         estimated_start = normalize_scheduler_timestamp(start_text)
+        comment = _sanitize_text_field(comment_raw.strip(), "comment")
         rows.append(
             {
                 "source": "squeue",
@@ -1437,6 +1439,7 @@ def parse_squeue_rows(text):
                 "nodelist": nodelist,
                 "reason": reason,
                 "estimated_start": estimated_start,
+                "comment": comment,
             }
         )
     return rows

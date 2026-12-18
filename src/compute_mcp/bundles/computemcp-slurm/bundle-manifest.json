@@ -5,7 +5,7 @@
   "helper_protocol": 1,
   "min_helper_protocol": 1,
   "renderer_revision": "computemcp-slurm-renderer-v1",
-  "parser_version": "computemcp-slurm-ops-parser-v2",
+  "parser_version": "computemcp-slurm-ops-parser-v3",
   "operations": [
     "INSPECT",
     "TEST_ONLY",
@@ -75,7 +75,7 @@
   "build_manifest_v2": true,
   "parser_versions": {
     "sinfo": "sinfo-delimited-v1",
-    "squeue": "squeue-delimited-v2",
+    "squeue": "squeue-delimited-v3",
     "sacct": "sacct-delimited-v2",
     "sacctmgr": "sacctmgr-delimited-v1",
     "squeue_binding": "squeue-binding-v2",

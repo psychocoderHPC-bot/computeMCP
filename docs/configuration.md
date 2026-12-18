@@ -1174,7 +1174,7 @@ keep legacy payloads. New routes return structured JSON errors and a
 `Retry-After` header on 429. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 Managed helper consolidation adds parser version
-`computemcp-slurm-ops-parser-v2`, per-scheduler `parser_versions`, and
+`computemcp-slurm-ops-parser-v3`, per-scheduler `parser_versions`, and
 capabilities `managed_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2` (alongside `environment_support`).
 Public job responses add `scheduler_running`, `endpoint_published`,

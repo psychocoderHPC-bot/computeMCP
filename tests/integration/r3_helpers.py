@@ -130,7 +130,7 @@ class ScriptedManagedTransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
-                "squeue": "squeue-delimited-v2",
+                "squeue": "squeue-delimited-v3",
                 "sacct": "sacct-delimited-v2",
                 "squeue_binding": "squeue-binding-v2",
                 "sacct_binding": "sacct-binding-v2",

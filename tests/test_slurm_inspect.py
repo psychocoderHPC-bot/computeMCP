@@ -442,6 +442,7 @@ def managed_job(record, **overrides):
         partition=record.partition,
         job_name="computemcp-" + record.job_id,
         user="agent",
+        comment=record.correlation_token,
     )
     values.update(overrides)
     return job_row(**values)
@@ -996,6 +997,79 @@ async def test_i03_same_uid_jobs_and_private_rows_are_isolated(tmp_path):
     assert "computemcp-job-foreign" not in dumped
     assert "cmcp-foreign-token" not in dumped
     assert rec_a.correlation_token not in dumped
+
+
+async def test_i03_jobs_and_diagnose_reject_recycled_id_without_comment(
+    tmp_path,
+):
+    env = make_service(tmp_path)
+    clock = FakeClock()
+    rec = save_job(
+        env.store, owner="A", slurm_job_id="500", partition="gpu",
+        queue="long", request_id="recycled-comment",
+    )
+
+    async def project(rows):
+        service = _alt_service(
+            env, StubTransport(lambda t, r, value=rows: result(value))
+        )
+        page = await service.inspect(
+            env.snapshot, "A", "rosi", "jobs", now=clock.now()
+        )
+        diagnosis = await service.diagnose(
+            env.snapshot, rec, now=clock.now()
+        )
+        return page, diagnosis
+
+    # Valid bound row carrying the durable comment is accepted by both
+    # projections; unrelated same-user rows are filtered.
+    valid = managed_job(rec, user="agent")
+    page, diagnosis = await project(
+        [
+            job_row("503", partition="gpu", user="agent", job_name="foreign"),
+            valid,
+        ]
+    )
+    assert page.unavailable is False
+    assert [row["managed_job_id"] for row in page.rows] == [rec.job_id]
+    assert [row["scheduler_id"] for row in page.rows] == ["500"]
+    assert diagnosis["unavailable"] is False
+    assert diagnosis["state"] == "PENDING"
+    public = json.dumps(page.to_dict()) + json.dumps(diagnosis)
+    assert rec.correlation_token not in public
+    assert "comment" not in page.rows[0]
+
+    # Same numeric ID, managed name, partition and user but missing/wrong
+    # durable comment (a recycled spoof) fails closed in jobs and diagnose.
+    for spoof in (
+        managed_job(rec, user="agent", comment=None),
+        managed_job(rec, user="agent", comment=""),
+        managed_job(rec, user="agent", comment="cmcp-wrong"),
+        job_row(
+            "500", partition="gpu", user="agent",
+            job_name="computemcp-" + rec.job_id,
+        ),
+    ):
+        spoof_page, spoof_diag = await project([spoof])
+        assert spoof_page.unavailable is True
+        assert spoof_page.rows == ()
+        assert spoof_diag["unavailable"] is True
+        assert spoof_diag["state"] is None
+        for text in (
+            json.dumps(spoof_page.to_dict()),
+            json.dumps(spoof_diag),
+        ):
+            assert rec.correlation_token not in text
+            assert "cmcp-wrong" not in text
+
+    # A row for the expected numeric ID with foreign metadata and no managed
+    # mention is not filtered; it fails closed rather than being skipped.
+    foreign_same_id = job_row(
+        "500", partition="gpu", user="agent", job_name="someone-else",
+    )
+    foreign_page, _ = await project([foreign_same_id])
+    assert foreign_page.unavailable is True
+    assert foreign_page.rows == ()
 
 
 async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(

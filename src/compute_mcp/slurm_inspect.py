@@ -1855,75 +1855,13 @@ def _verify_squeue_binding_row(
 ) -> ManagedBindingEvidence | None:
     """Verify a squeue projection row against the managed expectation.
 
-    The general squeue jobs/diagnose projection has no comment column, so it
-    relies on the exact managed name plus cluster/id/partition/site identity.
-    A row that carries comment/correlation fields is verified strictly with
-    the shared W1C row verifier.
+    General squeue jobs/diagnose rows carry the durable correlation-token
+    comment (`%k`).  Every managed row must prove it with the shared strict
+    row verifier; a missing or mismatched comment/token fails closed.
     """
-    if "comment" in row or "correlation_token" in row:
-        return verify_managed_binding_row(expected, row)
     if not isinstance(row, Mapping):
         return None
-    try:
-        sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
-    except _ProjectionError:
-        return None
-    if not plain:
-        return None
-    if expected.scheduler_id is not None and sid != expected.scheduler_id:
-        return None
-    state_raw = row.get("state")
-    if not isinstance(state_raw, str):
-        return None
-    state = state_raw.strip()
-    if not state or len(state) > 128 or any(ord(ch) < 32 for ch in state):
-        return None
-    normalized_state = normalize_scheduler_state(state)
-    if normalized_state is None:
-        return None
-    partition_raw = row.get("partition")
-    if not isinstance(partition_raw, str):
-        return None
-    partition = partition_raw.strip().rstrip("*")
-    if not partition or partition != expected.partition:
-        return None
-    job_name = row.get("job_name")
-    if not isinstance(job_name, str) or job_name != expected.job_name:
-        return None
-    managed_hint = row.get("managed_job_id")
-    if managed_hint is not None:
-        if not isinstance(managed_hint, str) or managed_hint != expected.managed_job_id:
-            return None
-    row_user = row.get("user")
-    if not isinstance(row_user, str) or not _USER_RE.match(row_user.strip()):
-        return None
-    row_user = row_user.strip()
-    if expected.site_user is not None and row_user != expected.site_user:
-        return None
-    row_cluster = row.get("cluster")
-    if row_cluster is not None:
-        if not isinstance(row_cluster, str) or not row_cluster.strip():
-            return None
-        row_cluster = row_cluster.strip()
-        if expected.cluster is not None and row_cluster != expected.cluster:
-            return None
-    cluster = row_cluster if row_cluster is not None else expected.cluster
-    source_raw = row.get("source")
-    if source_raw is None:
-        source = "squeue"
-    elif source_raw == "squeue":
-        source = "squeue"
-    else:
-        return None
-    return ManagedBindingEvidence(
-        scheduler_id=sid,
-        state=state,
-        normalized_state=normalized_state,
-        partition=partition,
-        user=row_user,
-        cluster=cluster,
-        source=source,
-    )
+    return verify_managed_binding_row(expected, row)
 
 
 def _verify_squeue_binding_records(

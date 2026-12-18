@@ -633,15 +633,19 @@ unavailable, never guessed.
 
 Binding and row rules for inspection:
 
-- General squeue `jobs`/`diagnose` rows have no comment column, so they verify
-  exact decimal scheduler ID, partition, canonical `computemcp-<job_id>` name,
-  site user from the target configuration and cluster (present must match;
-  absent is supplied by the authenticated route); if `comment` or
-  `correlation_token` is present, the strict shared row verifier is used.
-  Accounting rows additionally require durable submit identity
-  (`JobName`/`Comment`), partition, user, cluster/id and valid timing. Public
-  projections and errors never include `comment`/correlation tokens; errors are
-  static and sanitized.
+- General squeue `jobs`/`diagnose` rows carry the durable correlation-token
+  comment (`%k`) in the fixed bounded projection; the parser accepts only
+  bounded, control-free comment text (at most 256 characters, no extra
+  delimiters) and managed rows must match the exact comment/token, alongside
+  the exact decimal scheduler ID, partition, canonical `computemcp-<job_id>`
+  name, site user from the target configuration and cluster (present must
+  match; absent is supplied by the authenticated route). A missing or
+  mismatched comment/token, recycled numeric ID with spoofed managed name or
+  other foreign metadata fails closed as unavailable; unrelated rows that do
+  not mention the managed identity are filtered out. Accounting rows
+  additionally require durable submit identity (`JobName`/`Comment`),
+  partition, user, cluster/id and valid timing. Public projections and errors
+  never include `comment`/correlation tokens; errors are static and sanitized.
 - State normalization is shared with lifecycle handling: leading token,
   trailing `+` stripped, `CANCELED` → `CANCELLED`, ` by <uid>` and
   parenthetical suffixes ignored; terminal states include `COMPLETED`,
@@ -1387,8 +1391,8 @@ a denied managed request.
   sibling operations helper, never a shell or generic exec.
 - The bundle ships and validates `bundle-manifest.json` (bundle revision 1,
   helper protocol 1, renderer `computemcp-slurm-renderer-v1`, parser version
-  `computemcp-slurm-ops-parser-v2`, `parser_versions` for
-  `sinfo-delimited-v1`, `squeue-delimited-v2`, `sacct-delimited-v2`,
+  `computemcp-slurm-ops-parser-v3`, `parser_versions` for
+  `sinfo-delimited-v1`, `squeue-delimited-v3`, `sacct-delimited-v2`,
   `sacctmgr-delimited-v1`, `squeue-binding-v2`, `sacct-binding-v2` and
   `sbatch-delimited-v1`, declared file list, and additive capability booleans
   `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
@@ -1471,7 +1475,7 @@ Before enabling a site, verify that:
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
 | Managed job binding | Schema-v2 (canonical schema-3 v2) `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, correlation token and scheduler binding, plus additive `revision`, readiness/auth and binding fields; job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script |
-| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v2`; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; binding recovery sacct window `now-1days`; `TZ=UTC` fixed for scheduler children |
+| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v3`; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; squeue comments bounded at 256 characters without control characters or extra delimiters; binding recovery sacct window `now-1days`; `TZ=UTC` fixed for scheduler children |
 | Legacy private job default | 1 private job per authorized target unless `job_limits` overrides |
 | Shared job on profiled target | Consumes no private slot; counts once in pool; requires granted fixed shared queue and explicit creation grant |
 | Config v2 target `access.max-jobs` | 1 when omitted; non-negative integer; `0` disables private starts |

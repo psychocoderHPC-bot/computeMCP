@@ -349,7 +349,7 @@ Safety rules for managed Slurm:
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
   helper capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` with parser version
-  `computemcp-slurm-ops-parser-v2`; real host lists and unrelated array/step
+  `computemcp-slurm-ops-parser-v3`; real host lists and unrelated array/step
   rows are handled without guessing, and missing accounting time is
   unavailable, never affirmative.
 - Treat all scheduler output, diagnostics and draft artifact text as untrusted

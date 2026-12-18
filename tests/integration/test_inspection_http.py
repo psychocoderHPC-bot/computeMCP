@@ -78,6 +78,7 @@ def _bound_job_row(record, scheduler_id, **overrides):
         job_name="computemcp-" + record.job_id,
         partition=record.partition,
     )
+    row["comment"] = record.correlation_token
     row.update(overrides)
     state = row["state"]
     row["normalized_state"] = normalize_scheduler_state(state) or state

@@ -170,12 +170,14 @@ async def test_r3_03_jobs_inventory_binding_identity_comment_and_redaction(
     assert "comment" not in page.rows[0]
     assert rec.correlation_token not in dumped
 
-    # A v2 job row that carries a matching comment is accepted, while a
-    # mismatching comment or foreign metadata fails closed.
+    # A job row that carries the matching durable comment is accepted, while a
+    # missing/mismatching comment or foreign metadata fails closed.
     assert (
         await project([base.managed_job(rec, comment=rec.correlation_token)])
     ).unavailable is False
     for mutation in (
+        {"comment": None},
+        {"comment": ""},
         {"comment": "cmcp-wrong"},
         {"job_name": "computemcp-job-foreign"},
         {"partition": "cpu"},
@@ -519,6 +521,7 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
                 "%r": reason,
                 "%N": nodelist,
                 "%S": start,
+                "%k": recs[sid].correlation_token,
             }
         )
         return fake_slurm._render_format(helper.SQUEUE_FORMAT, mapping)
@@ -536,8 +539,8 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
                 "10003", "COMPLETING", "None", "gpu[01-02],gpu06", "N/A"
             ),
             # Unrelated valid array/step rows are excluded by the helper.
-            "10004_1|PENDING|gpu|other-array|agent|1|1|0:00|(Priority)||N/A",
-            "10004_[1-9]|PENDING|gpu|array-job|agent|1|1|0:00|(Priority)||N/A",
+            "10004_1|PENDING|gpu|other-array|agent|1|1|0:00|(Priority)||N/A|",
+            "10004_[1-9]|PENDING|gpu|array-job|agent|1|1|0:00|(Priority)||N/A|",
         ]
     )
     rows = helper.parse_squeue_rows(lines)

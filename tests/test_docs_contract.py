@@ -1019,7 +1019,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     assert manifest["bundle_revision"] == 1
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
-    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v2"
+    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v3"
     for capability in (
         "environment_support",
         "managed_binding_v1",
@@ -1030,7 +1030,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
         "sinfo": "sinfo-delimited-v1",
-        "squeue": "squeue-delimited-v2",
+        "squeue": "squeue-delimited-v3",
         "sacct": "sacct-delimited-v2",
         "sacctmgr": "sacctmgr-delimited-v1",
         "squeue_binding": "squeue-binding-v2",
@@ -1044,7 +1044,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "test_only_estimate",
         "build_manifest_v2",
         '"TZ": "UTC"',
-        "computemcp-slurm-ops-parser-v2",
+        "computemcp-slurm-ops-parser-v3",
     ):
         assert term in helper_source, f"helper omits {term}"
 
@@ -1117,8 +1117,8 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         "managed_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
-        "computemcp-slurm-ops-parser-v2",
-        "squeue-delimited-v2",
+        "computemcp-slurm-ops-parser-v3",
+        "squeue-delimited-v3",
         "sacct-delimited-v2",
         "squeue-binding-v2",
         "sacct-binding-v2",
@@ -1145,7 +1145,7 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         "state_corrupt",
         "adopt_pending_job_host_key",
         "dropbear_ed25519_host_key",
-        "computemcp-slurm-ops-parser-v2",
+        "computemcp-slurm-ops-parser-v3",
         "tz=utc",
         "no-replace",
         "multi_node_scope",

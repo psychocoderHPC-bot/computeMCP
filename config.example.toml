@@ -1119,8 +1119,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   `managed_binding_v1`, `build_manifest_v2`); an old helper returns explicit
 #   unsupported/binding failure with no numeric cancel fallback. Helper
 #   capabilities also include stdout_stderr_separated and test_only_estimate;
-#   parser version is computemcp-slurm-ops-parser-v2 with parser_versions for
-#   squeue-delimited-v2, sacct-delimited-v2, squeue-binding-v2 and
+#   parser version is computemcp-slurm-ops-parser-v3 with parser_versions for
+#   squeue-delimited-v3, sacct-delimited-v2, squeue-binding-v2 and
 #   sacct-binding-v2; scheduler children run with fixed TZ=UTC and stdout/
 #   stderr are drained separately. Roll back by freezing
 #   new admissions/probes, reconciling/draining active jobs, then restoring

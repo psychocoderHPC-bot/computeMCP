@@ -284,7 +284,7 @@ working and reports typed operations as explicitly unsupported; the gateway
 never opens a second login, never falls back to a live submission or numeric
 cancellation, and never downgrades `TEST_ONLY` into `SUBMIT`. The bundle
 manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v1`,
-parser version `computemcp-slurm-ops-parser-v2` with `parser_versions`, and
+parser version `computemcp-slurm-ops-parser-v3` with `parser_versions`, and
 additive capabilities `environment_support`, `managed_binding_v1`,
 `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; all
 bundle files, including `computemcp-slurm-ops.py` and `bundle-manifest.json`,

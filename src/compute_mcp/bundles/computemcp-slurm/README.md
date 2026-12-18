@@ -68,9 +68,11 @@ fixed interface; there is no generic `EXEC` operation.
 * Scheduler parsing accepts bounded Slurm hostlists (`gpu[01-02,06]`,
   multi-group lists) without expanding ranges, separates `%r` reason text from
   the `%N` node list, and parses then isolates unrelated valid array/step rows
-  (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v2`,
-  `sacct-delimited-v2`, `squeue-binding-v2` and `sacct-binding-v2` replace the
-  v1 combined-projection parsers.  State normalization maps leading tokens,
+  (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v3` includes the
+  bounded `%k` comment needed to verify durable managed bindings on general
+  `jobs`/`diagnose` rows; `sacct-delimited-v2`, `squeue-binding-v2` and
+  `sacct-binding-v2` complete the v2/v3 projection parser set that replaces
+  the v1 combined-projection parsers.  State normalization maps leading tokens,
   strips `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`, with
   terminal states `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`,
   `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE`; requeue/suspend and
@@ -102,7 +104,7 @@ fixed interface; there is no generic `EXEC` operation.
   acknowledgments and timeouts are inconclusive and never retried.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v1`) and parser version
-  (`computemcp-slurm-ops-parser-v2`) consumed by the gateway, plus
+  (`computemcp-slurm-ops-parser-v3`) consumed by the gateway, plus
   `parser_versions`.  The additive manifest/`--capabilities` fields
   `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` advertise optional helper

@@ -3203,8 +3203,8 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v2"
-    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v3"
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v3"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
     assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"
     assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v2"
@@ -3235,7 +3235,7 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
                         "estimated_start": "2026-12-17T12:00:00Z",
                     }
                 ],
-                parser_version="squeue-delimited-v2",
+                parser_version="squeue-delimited-v3",
             ),
             stderr=b"",
         )
@@ -3256,7 +3256,7 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
     )
     result = await client.inspect(target, _inspect("rem04"))
     assert result.status == "ok", result
-    assert result.parser_version == "squeue-delimited-v2"
+    assert result.parser_version == "squeue-delimited-v3"
     assert result.records[0]["nodelist"] == "gpu[01-02,06]"
     assert result.records[0]["normalized_state"] == "RUNNING"
 

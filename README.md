@@ -425,7 +425,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   null (helper `estimate_status` parsed/absent/unparseable). Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`, with parser version
-  `computemcp-slurm-ops-parser-v2` and per-scheduler `parser_versions`.
+  `computemcp-slurm-ops-parser-v3` and per-scheduler `parser_versions`.
 - Preview/status derive availability and usage from one validated job-store
   snapshot; missing/malformed/unreadable records report `unavailable` with
   `state_corrupt` and no numeric/zero capacity counters, while admission stays

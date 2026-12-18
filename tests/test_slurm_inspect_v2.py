@@ -449,6 +449,7 @@ def managed_job(record, **overrides):
         partition=record.partition,
         job_name="computemcp-" + record.job_id,
         user="site-login",
+        comment=record.correlation_token,
     )
     values.update(overrides)
     return job_row(**values)

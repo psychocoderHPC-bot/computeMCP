@@ -623,12 +623,12 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
     assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v2"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v3"
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
     assert manifest.build_manifest_v2 is True
-    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v3"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
     assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"
     assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v2"
@@ -706,7 +706,7 @@ def test_remediation_wire_manifest_capabilities_and_parser_versions_defaults():
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v3"
     raw = json.loads(
         (
             Path(bundle_module.__file__).resolve().parent
