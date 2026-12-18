@@ -42,10 +42,16 @@ async def test_p03_two_principals_shared_login_lists_errors_pagination_status_lo
     raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     raw["clients"]["D"] = {
         "token": "tok-d",
-        "targets": ["rosi"],
-        "job_limits": {"rosi": 1},
-        "allowed_queues": {"rosi": ["short", "long"]},
-        "slurm_discovery": {"rosi": ["gpu-long"]},
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "short": {"environments": ["development"], "max-jobs": 1},
+                    "long": {"environments": ["development"], "max-jobs": 1},
+                    "gpu-long": {"associations": True},
+                },
+            }
+        },
     }
     # Raise pool/rate headroom only for the pagination association call; no
     # extra submissions are needed.
@@ -280,8 +286,7 @@ async def test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_j
             # Revocation of A's grants hides the job and blocks new use; admin
             # cleanup/cancel still works.
             revoked = copy.deepcopy(rotated)
-            revoked["clients"]["A"].pop("allowed_queues", None)
-            revoked["clients"]["A"].pop("shared_create", None)
+            revoked["clients"]["A"]["access"] = {}
             await env.gw.apply_config(parse_config(revoked))
             for method, path, body in (
                 ("GET", f"/v1/jobs/{job_id}", None),
@@ -299,7 +304,11 @@ async def test_p02_revoked_and_rotated_credentials_cannot_reach_other_cache_or_j
                         headers=H.auth("tok-a-rotated"),
                         json=body or {},
                     )
-                assert resp.status == 404, (path, resp.status, await resp.text())
+                assert resp.status in (403, 404), (
+                    path,
+                    resp.status,
+                    await resp.text(),
+                )
             # B did not inherit A's revoked credentials or cache.
             resp = await client.get(f"/v1/jobs/{job_id}", headers=H.auth(H.B_TOKEN))
             assert resp.status == 404

@@ -40,7 +40,7 @@ async def _setup(root: Path, fake_slurm, *, mutate=None, tools_dir=None):
         tools_dir = H.make_clean_tools(root, fake_slurm)
     bundle_dir = H.make_managed_bundle_with_stub(root)
     raw = H.managed_raw(root / "storage")
-    raw["clients"]["A"]["job_limits"]["rosi"] = 8
+    raw["clients"]["A"]["access"]["rosi"]["max-jobs"] = 8
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 8
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 100
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 50
@@ -246,7 +246,7 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
 
     def limit_one(raw):
         raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
-        raw["clients"]["A"]["job_limits"]["rosi"] = 2
+        raw["clients"]["A"]["access"]["rosi"]["max-jobs"] = 2
 
     env = await _setup(tmp_path / "env", fake_slurm, mutate=limit_one)
     tools_dir = env.tools_dir
@@ -523,7 +523,7 @@ async def test_test_only_estimate_gateway_propagation(
     try:
         async with H.running_client(env.gw) as client:
             raw = env.raw
-            raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"][
+            raw["targets"]["rosi"]["queues"]["short"]["test"][
                 "min-interval-seconds"
             ] = 0
             H.write_config(env.config_path, raw)
@@ -563,7 +563,7 @@ async def test_test_only_estimate_status_gateway_http_cli(
     env = await _setup(tmp_path / "env", fake_slurm)
     try:
         raw = env.raw
-        test_policy = raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"]
+        test_policy = raw["targets"]["rosi"]["queues"]["short"]["test"]
         test_policy["min-interval-seconds"] = 0
         test_policy["max-attempts-per-draft"] = 20
         H.write_config(env.config_path, raw)

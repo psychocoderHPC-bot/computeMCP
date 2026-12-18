@@ -1255,12 +1255,79 @@ async def test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typ
         with pytest.raises(ConfigError):
             load_config(bad.config_path, token_file=str(bad.tokens_path))
 
-    # 4. Legacy v1 parser remains unchanged and loads old configuration.
-    legacy_raw = Q.v1_managed_raw()
+    # 4. Removed v1 policy schema fails closed with a config-version = 2 hint;
+    # a legacy non-policy config still loads through the versionless parser.
+    legacy_policy_raw = {
+        "resource_pools": {"pool": {"max-active-jobs": 1}},
+        "targets": {
+            "rosi": {
+                "transport": "direct",
+                "user": "agent",
+                "slurm": {
+                    "resource-pool": "pool",
+                    "default-queue": "q",
+                    "queues": {
+                        "q": {
+                            "partition": "p",
+                            "account": "a",
+                            "qos": "normal",
+                            "default-time": "00:10:00",
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 8,
+                            "max-mem-per-node": "8000M",
+                            "max-time": "00:30:00",
+                        }
+                    },
+                },
+            }
+        },
+        "clients": {
+            "alpaka": {
+                "token": "secret-a",
+                "targets": ["rosi"],
+                "allowed_queues": {"rosi": ["q"]},
+            }
+        },
+    }
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(legacy_policy_raw)
+
+    legacy_raw = {
+        "clients": {
+            "one": {
+                "token": "one",
+                "targets": ["host.a"],
+                "job_limits": {"host.a": 2},
+            }
+        },
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "user": "agent",
+                "client_key": "/tmp/does-not-exist-key",
+                "container": {
+                    "runtime": "docker",
+                    "storage-root": "/srv/computemcp",
+                    "image": "ubuntu:24.04",
+                },
+                "bundle": {
+                    "source": "computemcp-slurm",
+                    "deploy-dir": "/tmp/cmcp",
+                },
+                "slurm": {
+                    "sbatch": {"partition": "p"},
+                    "srun": {"ntasks-per-node": 1},
+                },
+                "environments": {"a": {}},
+            }
+        },
+    }
     legacy_cfg = parse_config(legacy_raw)
     assert legacy_cfg.config_version == 1
     assert legacy_cfg.policy_snapshot.config_version == 1
-    assert "rosi.development" in legacy_cfg.targets
+    assert "host.a" in legacy_cfg.targets
+    assert legacy_cfg.clients["one"].job_limit("host.a") == 2
     legacy_file = tmp_path / "legacy.toml"
     H.write_config(legacy_file, legacy_raw)
     loaded_legacy = load_config(legacy_file)

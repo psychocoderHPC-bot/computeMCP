@@ -283,7 +283,7 @@ def managed_raw(tmp_path, *, pool_limit: int = 8) -> dict:
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 200
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 200
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 50
-    raw["clients"]["A"]["job_limits"]["rosi"] = max(pool_limit, 8)
+    raw["clients"]["A"]["access"]["rosi"]["max-jobs"] = max(pool_limit, 8)
     return raw
 
 
@@ -294,19 +294,11 @@ def two_target_raw(tmp_path, *, pool_limit: int = 8) -> dict:
     second["ssh_targets"] = ["rosi2"]
     second["cluster_id"] = "testcluster"
     raw["targets"]["rosi2"] = second
-    for client_id in ("A", "B", "C"):
+    for client_id in ("A", "B", "C", "admin"):
         client = raw["clients"][client_id]
-        client["targets"] = ["rosi", "rosi2"]
-        for mapping_key in (
-            "job_limits",
-            "allowed_queues",
-            "slurm_discovery",
-            "slurm_tests",
-            "shared_create",
-        ):
-            table = client.get(mapping_key)
-            if isinstance(table, dict) and "rosi" in table:
-                table["rosi2"] = copy.deepcopy(table["rosi"])
+        access = client["access"]
+        if "rosi" in access:
+            access["rosi2"] = copy.deepcopy(access["rosi"])
     return raw
 
 

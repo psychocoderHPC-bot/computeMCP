@@ -135,18 +135,10 @@ def _run_race(tmp_path, raw, combatants, *, alias=True):
         # Add a second alias in the same resource pool on the same cluster.
         alt = copy.deepcopy(raw["targets"]["rosi"])
         raw["targets"]["rosi-alt"] = alt
-        for name, client in raw["clients"].items():
-            if "rosi" not in client.get("targets", []):
-                continue
-            targets = client.setdefault("targets", [])
-            if "rosi-alt" not in targets:
-                targets.append("rosi-alt")
-            limits = client.setdefault("job_limits", {})
-            if name in ("A", "B"):
-                limits["rosi-alt"] = limits.get("rosi", 1)
-            allowed = client.get("allowed_queues")
-            if allowed is not None:
-                allowed["rosi-alt"] = list(allowed["rosi"])
+        for client in raw["clients"].values():
+            access = client.get("access")
+            if isinstance(access, dict) and "rosi" in access:
+                access["rosi-alt"] = copy.deepcopy(access["rosi"])
     H.write_config(config_path, raw)
     state_root = tmp_path / "state"
     barrier_root = tmp_path / "barriers"
@@ -222,7 +214,9 @@ async def test_q01_two_processes_aliases_barrier_one_charge_one_submit_repeat_pr
 
     # Repeat across two principals on different aliases.
     raw2 = copy.deepcopy(raw)
-    raw2["clients"]["B"]["allowed_queues"] = {"rosi": ["short"]}
+    raw2["clients"]["B"]["access"]["rosi"]["queues"] = {
+        "short": {"environments": ["development"], "max-jobs": 1}
+    }
     # Write config path for the second race and let helper add the alias.
     results2, state2, lines2 = _run_race(
         tmp_path / "principals",
@@ -347,8 +341,10 @@ async def test_q06_repeated_drafts_denied_multiple_credentials_restart_rate_wind
     raw["targets"]["rosi"]["cluster_id"] = "testcluster"
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 1
-    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-        test_policy["min-interval-seconds"] = 0
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        test_policy = queue.get("test")
+        if isinstance(test_policy, dict):
+            test_policy["min-interval-seconds"] = 0
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:

@@ -17,8 +17,7 @@ from pathlib import Path
 import pytest
 
 import qe_helpers as Q
-from compute_mcp.config import load_config, parse_config, pin_host_key
-from compute_mcp.slurm_policy import effective_target_max_jobs
+from compute_mcp.config import ConfigError, load_config, parse_config, pin_host_key
 
 H = Q.H
 REPO = Path(__file__).resolve().parents[2]
@@ -107,133 +106,21 @@ async def test_qe15_legacy_loader_unprofiled_environment_docker_shared_unchanged
     assert pinned.targets["host.a"].host_key_sha256 == Q.PIN_A
     assert load_config(pin_path).targets["host.a"].host_key_sha256 == Q.PIN_A
 
-    # 2. Legacy v1 managed shared jobs, pins, home isolation and idle policy are
-    # unchanged: shared creation/reuse uses the legacy pinned plan and does not
-    # emit v2 environment identity settings.
-    legacy_dir = tmp_path / "legacy-managed"
-    legacy_dir.mkdir()
-    legacy_raw = H.managed_raw(legacy_dir / "storage")
-    legacy_raw["targets"]["rosi"]["idle_stop"] = 45
-    config_path = legacy_dir / "config.toml"
-    managed = await H.open_managed(
-        legacy_dir,
-        raw=legacy_raw,
-        config_path=config_path,
-    )
-    try:
-        parsed_legacy = load_config(config_path)
-        assert parsed_legacy.config_version == 1
-        assert parsed_legacy.targets["rosi"].idle_stop == 45
-        assert parsed_legacy.targets["rosi"].container.host_home == str(
-            legacy_dir / "storage" / "home"
-        )
-        async with H.running_client(managed.gw) as client:
-            shared_preview = await client.post(
-                "/v1/targets/rosi/preview",
-                headers=H.auth(H.A_TOKEN),
-                json={"kind": "shared"},
-            )
-            assert shared_preview.status == 200, await shared_preview.text()
-            preview_body = await shared_preview.json()
-            assert preview_body["queue"] == "short"
-            shared = await client.post(
-                "/v1/targets/rosi/shared",
-                headers=H.auth(H.A_TOKEN),
-                json={},
-            )
-            assert shared.status == 200, await shared.text()
-            shared_body = await shared.json()
-            shared_id = shared_body["job_id"]
-            assert shared_body["job"]["kind"] == "shared"
-            assert managed.helper.submission_requests == 1
-            reuse = await client.post(
-                "/v1/targets/rosi/shared",
-                headers=H.auth(H.A_TOKEN),
-                json={},
-            )
-            assert reuse.status == 200
-            assert (await reuse.json())["job_id"] == shared_id
-            assert managed.helper.submission_requests == 1
-            submit_req = [
-                r
-                for r in managed.helper.requests
-                if r.get("op") == "SUBMIT"
-            ][-1]
-            submit_settings = dict(submit_req.get("settings") or {})
-            # Legacy managed submit keeps the old settings shape (no v2
-            # queue/environment deployment identity keys).
-            assert "COMPUTEMCP_ENVIRONMENT" not in submit_settings
-            assert "COMPUTEMCP_QUEUE" not in submit_settings
-            assert "COMPUTEMCP_DEPLOYMENT_ID" not in submit_settings
-            assert submit_settings.get("COMPUTEMCP_ROOT_MODE") in ("fakeroot", "clean")
-            # Non-creator B cannot create a new allocation; if legacy reuse is
-            # allowed it returns the same shared job and never dispatches.
-            b_shared = await client.post(
-                "/v1/targets/rosi/shared",
-                headers=H.auth(H.B_TOKEN),
-                json={},
-            )
-            assert b_shared.status in (200, 403)
-            if b_shared.status == 200:
-                assert (await b_shared.json())["job_id"] == shared_id
-            assert managed.helper.submission_requests == 1
-    finally:
-        await managed.gw.stop()
-
-    # Legacy policy-only config (no legacy queues) stays parseable unchanged.
+    # 2. Removed v1 policy schema fails closed with a config-version = 2 hint.
     legacy_policy = tmp_path / "legacy-policy.toml"
     legacy_policy.write_text(
         """\
 [resource_pools.pool]
 max-active-jobs = 4
-max-total-nodes = 4
-max-total-gpus = 8
-max-total-cpus = 64
-max-total-memory = "256000M"
-max-submissions-per-minute = 10
-max-inspections-per-minute = 30
-max-tests-per-minute = 4
 
 [targets.rosi]
 transport = "direct"
 user = "agent"
 cluster_id = "cluster-a"
 
-[targets.rosi.container]
-runtime = "apptainer"
-storage-root = "/scratch/agent/computemcp"
-image = "docker://ubuntu:24.04"
-
-[targets.rosi.node]
-cpus = 8
-gpus = 2
-memory = "16000M"
-
-[targets.rosi.allocation]
-single-node = "gpu-proportional"
-multi-node = "full"
-max-nodes = 1
-
 [targets.rosi.slurm]
 resource-pool = "pool"
 default-queue = "short"
-shared-queue = "short"
-
-[targets.rosi.slurm.sbatch]
-ntasks-per-node = 1
-
-[targets.rosi.slurm.sbatch-map]
-nodes = "nodes"
-gpus-per-node = "gres"
-cpus-per-node = "cpus-per-task"
-memory-per-node = "mem"
-
-[targets.rosi.slurm.srun]
-ntasks-per-node = 1
-
-[targets.rosi.slurm.srun-map]
-nodes = "nodes"
-cpus-per-node = "cpus-per-task"
 
 [targets.rosi.slurm.queues.short]
 partition = "gpu-debug"
@@ -256,21 +143,41 @@ shared_create = { rosi = true }
 """,
         encoding="utf-8",
     )
-    legacy_cfg = load_config(legacy_policy)
-    assert legacy_cfg.config_version == 1
-    assert legacy_cfg.policy_snapshot.config_version == 1
-    lclient = legacy_cfg.policy_snapshot.clients["alpaka"]
-    assert lclient.allowed_queues["rosi"] == frozenset({"short"})
-    assert lclient.queue_limits["rosi"]["short"] == 1
-    assert lclient.shared_create["rosi"] is True
-    assert legacy_cfg.clients["alpaka"].job_limit("rosi") == 2
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_policy)
+
+    # A versionless legacy non-policy client/target stays parseable.
+    legacy_simple = tmp_path / "legacy-simple.toml"
+    legacy_simple.write_text(
+        """\
+[clients.one]
+token = "one"
+targets = ["host"]
+job_limits = { host = 2 }
+
+[targets.host]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 2222
+user = "agent"
+
+[targets.host.container]
+runtime = "apptainer"
+storage-root = "/scratch/agent/computemcp"
+image = "docker://ubuntu:24.04"
+""",
+        encoding="utf-8",
+    )
+    simple_cfg = load_config(legacy_simple)
+    assert simple_cfg.config_version == 1
+    assert simple_cfg.policy_snapshot.config_version == 1
+    assert simple_cfg.clients["one"].job_limit("host") == 2
 
 
 def test_legacy_parser_and_regression_coverage_intact():
-    # Representative old configs still load through the versionless parser.
+    # Representative old non-policy configs still load through the versionless
+    # parser (legacy Slurm target without queues, dotted Docker environments).
     legacy_raws = (
-        Q.v1_managed_raw(),
-        H.managed_raw(),
         {
             "clients": {
                 "admin": {"token": "x", "targets": ["*"], "admin": True}
@@ -299,10 +206,45 @@ def test_legacy_parser_and_regression_coverage_intact():
         assert cfg.config_version == 1
         assert cfg.policy_snapshot.config_version == 1
 
-    # The negative v2 marker check still prevents legacy silent acceptance.
-    from compute_mcp.config import ConfigError
+    # Removed v1 policy keys fail closed with a config-version = 2 hint.
+    v1_policy = {
+        "resource_pools": {"pool": {"max-active-jobs": 1}},
+        "targets": {
+            "rosi": {
+                "transport": "direct",
+                "user": "agent",
+                "slurm": {
+                    "resource-pool": "pool",
+                    "default-queue": "short",
+                    "queues": {
+                        "short": {
+                            "partition": "gpu-debug",
+                            "account": "proj",
+                            "qos": "debug",
+                            "default-time": "00:10:00",
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 24,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "00:30:00",
+                        }
+                    },
+                },
+            }
+        },
+        "clients": {
+            "A": {
+                "token": "x",
+                "targets": ["rosi"],
+                "allowed_queues": {"rosi": ["short"]},
+            }
+        },
+    }
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(copy.deepcopy(v1_policy))
 
-    mixed = copy.deepcopy(H.managed_raw())
+    # The negative v2 marker check still prevents legacy silent acceptance.
+    mixed = copy.deepcopy(v1_policy)
     mixed["clients"]["A"]["access"] = {"rosi": {}}
     with pytest.raises(ConfigError):
         parse_config(mixed)

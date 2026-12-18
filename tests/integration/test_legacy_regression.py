@@ -333,9 +333,8 @@ async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
-    raw["clients"] = {
-        "admin": {"token": H.ADMIN_TOKEN, "targets": ["*"], "admin": True}
-    }
+    admin = raw["clients"]["admin"]
+    raw["clients"] = {"admin": admin}
     raw["server"] = {"allow_enrollment": True}
     config_path = H.write_config(tmp_path / "config.toml", raw)
     cfg = load_config(config_path)
@@ -350,36 +349,24 @@ async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
             assert resp.status == 200, await resp.text()
             created = await resp.json()
             rid, secret = created["request_id"], created["poll_secret"]
-            grants = {
-                "job_limits": {"rosi": 2},
-                "allowed_queues": {"rosi": ["short"]},
-                "queue_limits": {"rosi": {"short": 1}},
-                "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long"]},
-                "slurm_tests": {"rosi": ["gpu-debug"]},
-                "shared_create": {"rosi": False},
-                "resource_limits": {"rosi-pool": {"max-active-jobs": 2}},
-            }
-            # Operator approval through the real CLI.
+            # Operator approval through the real CLI using the config v2
+            # access tree flags.
             cli = await H.run_gatewayctl(
                 base,
                 H.ADMIN_TOKEN,
                 config_path,
                 "approve",
                 rid,
-                "--job-limit",
-                "rosi=2",
-                "--allowed-queue",
-                "rosi=short",
-                "--queue-limit",
-                "rosi=short:1",
-                "--slurm-discovery",
-                "rosi=gpu-debug",
-                "--slurm-discovery",
-                "rosi=gpu-long",
-                "--slurm-test",
-                "rosi=gpu-debug",
-                "--shared-create",
-                "rosi=false",
+                "--access-target",
+                "rosi=max-jobs=2,shared-create=false",
+                "--access-environment",
+                "rosi:short:development",
+                "--access-queue-max-jobs",
+                "rosi:short=1",
+                "--access-queue-test",
+                "rosi:short=true",
+                "--access-queue-associations",
+                "rosi:short=true",
                 "--resource-limit",
                 "rosi-pool:max-active-jobs=2",
             )
@@ -392,12 +379,14 @@ async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
             token = body["token"]
             loaded = load_config(config_path)
             policy = loaded.clients["newci"].slurm_policy
-            assert set(policy.allowed_queues["rosi"]) == {"short"}
-            assert set(policy.slurm_discovery["rosi"]) == {"gpu-debug", "gpu-long"}
-            assert set(policy.slurm_tests["rosi"]) == {"gpu-debug"}
-            assert policy.shared_create["rosi"] is False
-            assert policy.queue_limits["rosi"]["short"] == 1
-            assert loaded.clients["newci"].job_limits == {"rosi": 2}
+            access = policy.access["rosi"]
+            assert access.max_jobs == 2
+            assert access.shared_create is False
+            assert access.queues["short"].environments == frozenset({"development"})
+            assert access.queues["short"].max_jobs == 1
+            assert access.queues["short"].test is True
+            assert access.queues["short"].associations is True
+            assert policy.resource_limits["rosi-pool"]["max-active-jobs"] == 2
 
             # Token rotation keeps exact grants and revokes the old token.
             old_token = token
@@ -496,7 +485,9 @@ async def test_c02_duplicate_keys_unresolved_refs_invalid_reload_rejected_atomic
 
             # Unresolved queue reference in a client grant.
             bad = copy.deepcopy(raw)
-            bad["clients"]["A"]["allowed_queues"] = {"rosi": ["no-such-queue"]}
+            bad["clients"]["A"]["access"]["rosi"]["queues"]["no-such-queue"] = {
+                "environments": ["development"]
+            }
             H.write_config(config_path, bad)
             resp = await client.post(
                 "/v1/reload", headers=H.auth(H.ADMIN_TOKEN), json={}
@@ -527,22 +518,22 @@ async def test_c03_invalid_defaults_grants_names_units_site_pairs_fail_closed_no
             revision = env.gw.policy_snapshot.revision
             helper_before = len(env.helper.requests)
             invalid_variants = []
-            # Missing default-queue on profiled target.
+            # Missing default-queue on a target with runnable queues.
             v = copy.deepcopy(raw)
             v["targets"]["rosi"]["slurm"].pop("default-queue")
             invalid_variants.append(("missing_default", v))
             # Renamed queue referenced by grants.
             v = copy.deepcopy(raw)
-            q = v["targets"]["rosi"]["slurm"]["queues"].pop("short")
-            v["targets"]["rosi"]["slurm"]["queues"]["short2"] = q
+            q = v["targets"]["rosi"]["queues"].pop("short")
+            v["targets"]["rosi"]["queues"]["short2"] = q
             invalid_variants.append(("renamed_queue", v))
             # Invalid name / units (partition option fragment).
             v = copy.deepcopy(raw)
-            v["targets"]["rosi"]["slurm"]["queues"]["short"]["partition"] = "--gpu"
+            v["targets"]["rosi"]["queues"]["short"]["partition"] = "--gpu"
             invalid_variants.append(("invalid_name", v))
             # Invalid site-default pair (both account and use-site-account).
             v = copy.deepcopy(raw)
-            v["targets"]["rosi"]["slurm"]["queues"]["short"]["use-site-account"] = True
+            v["targets"]["rosi"]["queues"]["short"]["use-site-account"] = True
             invalid_variants.append(("invalid_site_pair", v))
             for name, bad in invalid_variants:
                 with pytest.raises(ConfigError):
@@ -554,10 +545,18 @@ async def test_c03_invalid_defaults_grants_names_units_site_pairs_fail_closed_no
                 assert resp.status == 400, (name, resp.status, await resp.text())
                 assert env.gw.policy_snapshot.revision == revision, name
                 assert "A" in env.gw.config.clients
-            # Missing or empty client grants load but deny named queues.
+            # Missing or empty client queue grants load but deny named queues.
             for name, mutate in (
-                ("missing_grant", lambda b: b["clients"]["A"].pop("allowed_queues")),
-                ("empty_grant", lambda b: b["clients"]["A"].__setitem__("allowed_queues", {"rosi": []})),
+                (
+                    "missing_grant",
+                    lambda b: b["clients"]["A"]["access"]["rosi"].pop("queues"),
+                ),
+                (
+                    "empty_grant",
+                    lambda b: b["clients"]["A"]["access"]["rosi"].__setitem__(
+                        "queues", {"short": {}}
+                    ),
+                ),
             ):
                 bad = copy.deepcopy(raw)
                 mutate(bad)
@@ -599,23 +598,34 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
 ):
     raw = H.managed_raw(tmp_path)
     # CPU replacement queue (complete node/allocation/stages replacement).
-    raw["clients"]["A"]["allowed_queues"] = {"rosi": ["cpu"]}
-    raw["clients"]["B"]["allowed_queues"] = {"rosi": ["cpu"]}
-    raw["clients"]["C"]["allowed_queues"] = {"rosi": ["cpu"]}
+    for client_id in ("A", "B", "C", "admin"):
+        client = raw["clients"][client_id]
+        client["access"] = {
+            "rosi": {
+                "max-jobs": 2 if client_id in ("A", "admin") else 1,
+                "queues": {
+                    "cpu": {
+                        "environments": ["development"],
+                        "max-jobs": 2 if client_id in ("A", "admin") else 1,
+                    }
+                },
+            }
+        }
     raw["targets"]["rosi"]["slurm"]["default-queue"] = "cpu"
     raw["targets"]["rosi"]["slurm"].pop("shared-queue", None)
     raw["resource_pools"]["rosi-pool"]["max-total-gpus"] = 0
-    raw["targets"]["rosi"]["slurm"]["queues"] = {
+    raw["targets"]["rosi"]["queues"] = {
         "cpu": {
             "partition": "cpu",
             "account": "proj",
             "qos": "normal",
+            "default-environment": "development",
+            "default-time": "00:20:00",
             "max-nodes": 1,
             "max-gpus-per-node": 0,
             "max-cpus-per-node": 64,
             "max-mem-per-node": "64000M",
             "max-time": "02:00:00",
-            "default-time": "00:20:00",
             "node": {"cpus": 64, "gpus": 0, "memory": "64000M"},
             "allocation": {
                 "single-node": "cpu-proportional",
@@ -635,6 +645,7 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
                     "cpus-per-node": "cpus-per-task",
                 },
             },
+            "environments": {"development": {}},
         }
     }
     config_path = H.write_config(tmp_path / "config.toml", raw)
@@ -691,9 +702,14 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
             # Alternate GPU stage map (gpus-per-node instead of gres) through
             # a source-like config; check no cross leak into srun.
             alt_raw = H.managed_raw(tmp_path)
-            alt_raw["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
+            alt_raw["clients"]["A"]["access"]["rosi"]["queues"] = {
+                "long": {
+                    "environments": ["development"],
+                    "max-jobs": 2,
+                }
+            }
             alt_raw["targets"]["rosi"]["slurm"]["default-queue"] = "long"
-            alt_raw["targets"]["rosi"]["slurm"]["queues"]["long"]["stages"] = {
+            alt_raw["targets"]["rosi"]["queues"]["long"]["stages"] = {
                 "sbatch": {"ntasks-per-node": 1},
                 "sbatch-map": {
                     "nodes": "nodes",
@@ -734,13 +750,13 @@ async def test_c04_cpu_replacement_alternate_gpu_maps_no_gpu_leakage_http_cli_mc
 
             # Manual memory/task-mapping conflicts are config errors.
             bad = copy.deepcopy(alt_raw)
-            bad["targets"]["rosi"]["slurm"]["queues"]["long"]["stages"][
+            bad["targets"]["rosi"]["queues"]["long"]["stages"][
                 "sbatch"
             ]["mem"] = "100M"
             with pytest.raises(ConfigError):
                 parse_config(bad)
             bad2 = copy.deepcopy(alt_raw)
-            bad2["targets"]["rosi"]["slurm"]["queues"]["long"]["stages"][
+            bad2["targets"]["rosi"]["queues"]["long"]["stages"][
                 "sbatch"
             ]["ntasks-per-node"] = 2
             with pytest.raises(ConfigError):

@@ -117,6 +117,9 @@ def _container_raw(
     target["client_key"] = str(container.client_key_path)
     target["host_key_sha256"] = container.host_key_pin
     target["host_key_algorithms"] = ["ssh-ed25519"]
+    for queue in target["queues"].values():
+        for environment in queue.get("environments", {}).values():
+            environment["host_key_sha256"] = container.host_key_pin
     return raw
 
 

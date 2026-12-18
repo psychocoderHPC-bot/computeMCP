@@ -31,8 +31,10 @@ async def test_e03_audit_success_rejection_timeout_malformed_rate_limit_no_secre
     raw = H.managed_raw(tmp_path)
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 20
-    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-        test_policy["min-interval-seconds"] = 0
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        test_policy = queue.get("test")
+        if isinstance(test_policy, dict):
+            test_policy["min-interval-seconds"] = 0
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     caplog.set_level(logging.INFO, logger="compute_mcp.gateway")

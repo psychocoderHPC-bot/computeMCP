@@ -25,8 +25,10 @@ async def test_d05_operator_preview_apply_through_cli_and_real_loader_config_unc
     raw = H.managed_raw(tmp_path)
     raw["targets"]["rosi"].pop("bundle", None)
     raw["targets"]["rosi"].pop("client_key", None)
-    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-        test_policy["min-interval-seconds"] = 0
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        test_policy = queue.get("test")
+        if isinstance(test_policy, dict):
+            test_policy["min-interval-seconds"] = 0
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
     try:
@@ -45,7 +47,10 @@ async def test_d05_operator_preview_apply_through_cli_and_real_loader_config_unc
             )
             assert resp.status == 200, await resp.text()
             draft = await resp.json()
-            assert draft["status"] == "complete"
+            assert draft["status"] == "incomplete"
+            assert any(
+                item.startswith("redacted:") for item in draft["unresolved"]
+            )
             did = draft["draft_id"]
 
         # Local operator export writes restrictive-permission artifacts.

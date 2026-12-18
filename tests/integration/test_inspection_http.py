@@ -324,7 +324,7 @@ async def test_i02_heterogeneous_gpus_cpu_smt_missing_memory_projects_unavailabl
             # Multiple approved projects and unavailable sacctmgr never invent
             # a billing choice.
             raw = H.managed_raw(tmp_path)
-            raw["targets"]["rosi"]["slurm"]["tests"]["gpu-long"]["pairs"] = [
+            raw["targets"]["rosi"]["queues"]["gpu-long"]["test"]["pairs"] = [
                 {"account": "proj-a", "qos": "normal"},
                 {"account": "proj-b", "qos": "normal"},
             ]

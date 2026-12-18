@@ -81,32 +81,90 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
     else:
         root = str(storage_root)
     return {
+        "config-version": 2,
         "clients": {
             "A": {
                 "token": A_TOKEN,
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 2},
-                "allowed_queues": {"rosi": ["short", "long"]},
-                "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
-                "slurm_tests": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
-                "shared_create": {"rosi": True},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 2,
+                        "shared-create": True,
+                        "queues": {
+                            "short": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                                "shared-use": True,
+                            },
+                            "long": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                            },
+                            "gpu-long": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                            },
+                        },
+                    }
+                },
             },
             "B": {
                 "token": B_TOKEN,
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 1},
-                "allowed_queues": {"rosi": ["short"]},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "short": {
+                                "environments": ["development"],
+                                "max-jobs": 1,
+                            },
+                        },
+                    }
+                },
             },
             "C": {
                 "token": C_TOKEN,
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 1},
-                "allowed_queues": {"rosi": ["long"]},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "long": {
+                                "environments": ["development"],
+                                "max-jobs": 1,
+                            },
+                        },
+                    }
+                },
             },
             "admin": {
                 "token": ADMIN_TOKEN,
-                "targets": ["*"],
                 "admin": True,
+                "access": {
+                    "rosi": {
+                        "max-jobs": 8,
+                        "shared-create": True,
+                        "queues": {
+                            "short": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                                "shared-use": True,
+                            },
+                            "long": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                            },
+                            "gpu-long": {
+                                "environments": ["development"],
+                                "test": True,
+                                "associations": True,
+                            },
+                        },
+                    }
+                },
             },
         },
         "resource_pools": {
@@ -128,6 +186,7 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                 "user": "agent",
                 "client_key": "/tmp/does-not-exist-key",
                 "cluster_id": "testcluster",
+                "home_base": f"{root}/home",
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -177,9 +236,6 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                         "timeout-seconds": 10,
                         "max-output-bytes": 262144,
                         "cache-seconds": 30,
-                    },
-                    "discovery": {
-                        "partitions": ["gpu-debug", "gpu-long", "gpu"],
                         "fields": [
                             "partition-limits",
                             "node-shapes",
@@ -187,19 +243,48 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                             "own-associations",
                         ],
                     },
-                    "tests": {
-                        "gpu-long": {
-                            "pairs": [{"account": "proj-a", "qos": "normal"}],
+                },
+                "queues": {
+                    "short": {
+                        "partition": "gpu-debug",
+                        "account": "proj",
+                        "qos": "debug",
+                        "default-environment": "development",
+                        "default-time": "00:10:00",
+                        "max-nodes": 1,
+                        "max-gpus-per-node": 1,
+                        "max-cpus-per-node": 24,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "00:30:00",
+                        "test": {
+                            "pairs": [
+                                {"account": "proj", "qos": "debug"}
+                            ],
                             "max-nodes": 1,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 64,
+                            "max-gpus-per-node": 1,
+                            "max-cpus-per-node": 24,
                             "max-mem-per-node": "64000M",
-                            "max-time": "01:00:00",
+                            "max-time": "00:30:00",
                             "max-attempts-per-draft": 5,
                             "min-interval-seconds": 15,
                         },
-                        "gpu": {
-                            "pairs": [{"account": "proj", "qos": "normal"}],
+                        "environments": {"development": {}},
+                    },
+                    "long": {
+                        "partition": "gpu",
+                        "account": "proj",
+                        "qos": "normal",
+                        "default-environment": "development",
+                        "default-time": "01:00:00",
+                        "max-nodes": 2,
+                        "max-gpus-per-node": 4,
+                        "max-cpus-per-node": 64,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "08:00:00",
+                        "test": {
+                            "pairs": [
+                                {"account": "proj", "qos": "normal"}
+                            ],
                             "max-nodes": 2,
                             "max-gpus-per-node": 4,
                             "max-cpus-per-node": 64,
@@ -208,40 +293,32 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                             "max-attempts-per-draft": 5,
                             "min-interval-seconds": 15,
                         },
-                        "gpu-debug": {
-                            "pairs": [{"account": "proj", "qos": "debug"}],
-                            "max-nodes": 1,
-                            "max-gpus-per-node": 1,
-                            "max-cpus-per-node": 24,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "00:30:00",
-                            "max-attempts-per-draft": 5,
-                            "min-interval-seconds": 15,
-                        },
+                        "environments": {"development": {}},
                     },
-                    "queues": {
-                        "short": {
-                            "partition": "gpu-debug",
-                            "account": "proj",
-                            "qos": "debug",
+                    "gpu-long": {
+                        "partition": "gpu-long",
+                        "account": "proj",
+                        "qos": "normal",
+                        "default-environment": "development",
+                        "default-time": "00:30:00",
+                        "max-nodes": 1,
+                        "max-gpus-per-node": 4,
+                        "max-cpus-per-node": 64,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "01:00:00",
+                        "test": {
+                            "pairs": [
+                                {"account": "proj-a", "qos": "normal"}
+                            ],
                             "max-nodes": 1,
-                            "max-gpus-per-node": 1,
-                            "max-cpus-per-node": 24,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "00:30:00",
-                            "default-time": "00:10:00",
-                        },
-                        "long": {
-                            "partition": "gpu",
-                            "account": "proj",
-                            "qos": "normal",
-                            "max-nodes": 2,
                             "max-gpus-per-node": 4,
                             "max-cpus-per-node": 64,
                             "max-mem-per-node": "64000M",
-                            "max-time": "08:00:00",
-                            "default-time": "01:00:00",
+                            "max-time": "01:00:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
                         },
+                        "environments": {"development": {}},
                     },
                 },
             }
@@ -250,25 +327,45 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
 
 
 def discovery_source_raw() -> dict:
-    """An unprofiled discovery-only source target with no queue profile."""
+    """A discovery-only source target with a single stub queue."""
 
     return {
+        "config-version": 2,
+        "resource_pools": {
+            "source-pool": {
+                "max-active-jobs": 2,
+                "max-total-nodes": 1,
+                "max-total-gpus": 4,
+                "max-total-cpus": 64,
+                "max-total-memory": "64000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
         "clients": {
             "S": {
                 "token": A_TOKEN,
-                "targets": ["source"],
-                "job_limits": {"source": 0},
-                "slurm_discovery": {"source": ["gpu-long"]},
+                "access": {
+                    "source": {
+                        "max-jobs": 0,
+                        "queues": {"gpu-long": {}},
+                    }
+                },
             },
             "B": {
                 "token": B_TOKEN,
-                "targets": ["source"],
-                "job_limits": {"source": 0},
+                "access": {},
             },
             "admin": {
                 "token": ADMIN_TOKEN,
-                "targets": ["*"],
                 "admin": True,
+                "access": {
+                    "source": {
+                        "max-jobs": 0,
+                        "queues": {"gpu-long": {}},
+                    }
+                },
             },
         },
         "targets": {
@@ -279,22 +376,30 @@ def discovery_source_raw() -> dict:
                 "user": "agent",
                 "client_key": "/tmp/does-not-exist-key",
                 "cluster_id": "source-cluster",
+                "home_base": "/scratch/agent/source-home",
                 "bundle": {
                     "source": "computemcp-slurm",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
                 "slurm": {
-                    "discovery": {
-                        "partitions": ["gpu-long"],
+                    "resource-pool": "source-pool",
+                    "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
+                    "srun": {"ntasks-per-node": 1},
+                    "inspect": {
+                        "operations": [
+                            "partitions",
+                            "jobs",
+                            "accounting",
+                            "diagnose",
+                        ],
                         "fields": [
                             "partition-limits",
                             "node-shapes",
                             "gpu-types",
                         ],
                     },
-                    "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
-                    "srun": {"ntasks-per-node": 1},
                 },
+                "queues": {"gpu-long": {}},
             }
         },
     }
@@ -329,13 +434,24 @@ def redaction_source_raw() -> dict:
             "build-location": "login",
         },
         "slurm": {
-            "discovery": {
-                "partitions": ["gpu-long"],
-                "fields": ["partition-limits", "node-shapes", "gpu-types"],
-            },
+            "resource-pool": "source-pool",
             "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
             "srun": {"ntasks-per-node": 1},
+            "inspect": {
+                "operations": [
+                    "partitions",
+                    "jobs",
+                    "accounting",
+                    "diagnose",
+                ],
+                "fields": [
+                    "partition-limits",
+                    "node-shapes",
+                    "gpu-types",
+                ],
+            },
         },
+        "queues": {"gpu-long": {}},
     }
     return raw
 
@@ -1137,6 +1253,7 @@ class StubSlurmTransport:
             "helper_protocol": 1,
             "min_helper_protocol": 1,
             "mux_protocol": 3,
+            "environment_support": True,
             "managed_binding_v1": True,
             "stdout_stderr_separated": True,
             "test_only_estimate": True,
@@ -1493,6 +1610,7 @@ def make_managed_bundle_with_stub(
     container_port: int = 43210,
     *,
     insecure_settings: bool = False,
+    sleep_seconds: float = 0.0,
 ) -> Path:
     """Copy the shipped bundle and replace its login provision script.
 
@@ -1517,6 +1635,10 @@ LOG=__LOG__
 if [ "$ACTION" = prepare ]; then
   STATE="${COMPUTEMCP_STATE_DIR:?}"; SYSTEM="${COMPUTEMCP_SYSTEM:?}"
   mkdir -p "$STATE"; chmod 700 "$STATE"
+  if [ ! -f "$STATE/.slow_prepare_done" ]; then
+    sleep __SLEEP__
+    : > "$STATE/.slow_prepare_done"
+  fi
   SETTINGS="$STATE/srun-$SYSTEM.settings"
   {
     printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
@@ -1525,6 +1647,91 @@ if [ "$ACTION" = prepare ]; then
   } > "$SETTINGS.tmp"
   chmod __SETTINGS_MODE__ "$SETTINGS.tmp"
   mv -- "$SETTINGS.tmp" "$SETTINGS"
+  IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:?}"
+  mkdir -p "$IMAGE_DIR"
+  if [ -n "${COMPUTEMCP_SANDBOX_DIR:-}" ]; then
+    mkdir -p "$COMPUTEMCP_SANDBOX_DIR"
+  fi
+  if [ ! -e "$IMAGE_DIR/manifest.json" ]; then
+    python3 - "$IMAGE_DIR/manifest.json" "$IMAGE_DIR" <<'PYMANIFEST'
+import json
+import os
+import re
+import sys
+
+dest, image_dir = sys.argv[1], sys.argv[2]
+env = os.environ
+
+
+def source_identity():
+    root_mode = env.get("COMPUTEMCP_ROOT_MODE", "")
+    if root_mode == "clean":
+        ref = env.get("COMPUTEMCP_CLEAN_IMAGE", "") or ""
+        digest = env.get("COMPUTEMCP_IMAGE_DIGEST", "") or None
+        verified = bool(digest and re.match(r"^sha256:[0-9a-f]{64}$", digest))
+        return {
+            "kind": "clean-sif",
+            "ref": ref,
+            "digest": digest if verified else None,
+            "verified": verified,
+        }
+    ref = env.get("COMPUTEMCP_IMAGE", "") or ""
+    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    if match:
+        return {
+            "kind": "oci-digest",
+            "ref": ref,
+            "digest": "sha256:" + match.group(1),
+            "verified": True,
+        }
+    return {
+        "kind": "mutable-tag",
+        "ref": ref,
+        "digest": None,
+        "verified": False,
+    }
+
+
+root_mode = env.get("COMPUTEMCP_ROOT_MODE", "")
+identity = source_identity()
+payload = {
+    "format_version": 2,
+    "target": env.get("COMPUTEMCP_SYSTEM", ""),
+    "queue": env.get("COMPUTEMCP_QUEUE", ""),
+    "environment": env.get("COMPUTEMCP_ENVIRONMENT", ""),
+    "deployment_id": env.get("COMPUTEMCP_DEPLOYMENT_ID", ""),
+    "generation": image_dir.rsplit("/", 1)[-1],
+    "recipe_build_revision": env.get("COMPUTEMCP_RECIPE_BUILD_REVISION", ""),
+    "root_mode": root_mode,
+    "container_user": env.get("COMPUTEMCP_SSH_USER", ""),
+    "gpus": [
+        value
+        for value in env.get("COMPUTEMCP_GPU_VENDORS", "").split(",")
+        if value
+    ],
+    "runtime": env.get("COMPUTEMCP_CONTAINER_RUNTIME", ""),
+    "build_manifest_version": 2,
+    "source_identity": identity,
+    "source_identity_verified": bool(identity["verified"]),
+    "build_setup_digest": env.get("COMPUTEMCP_BUILD_SETUP_DIGEST", ""),
+    "build_helper_revision": env.get("COMPUTEMCP_BUILD_HELPER_REVISION", ""),
+    "build_revision": env.get("COMPUTEMCP_BUILD_REVISION", ""),
+}
+if root_mode == "clean":
+    payload["clean_image"] = env.get("COMPUTEMCP_CLEAN_IMAGE", "")
+    payload["image_digest"] = env.get("COMPUTEMCP_IMAGE_DIGEST", "")
+else:
+    payload["image"] = env.get("COMPUTEMCP_IMAGE", "")
+    payload["architecture"] = env.get("COMPUTEMCP_ARCHITECTURE", "")
+    payload["build_location"] = env.get("COMPUTEMCP_BUILD_LOCATION", "login")
+tmp = dest + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+    handle.write("\\n")
+os.chmod(tmp, 0o444)
+os.replace(tmp, dest)
+PYMANIFEST
+  fi
 elif [ "$ACTION" = attach ]; then
   STATE="${COMPUTEMCP_STATE_DIR:?}"
   printf '127.0.0.1\n' > "$STATE/ready"
@@ -1540,6 +1747,8 @@ exit 0
             "__PORT__", str(int(container_port))
         ).replace(
             "__SETTINGS_MODE__", "644" if insecure_settings else "600"
+        ).replace(
+            "__SLEEP__", str(float(sleep_seconds))
         ),
         encoding="utf-8",
     )

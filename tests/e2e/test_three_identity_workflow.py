@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import tomlkit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import i1_helpers as H
@@ -24,9 +23,7 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
 ):
     monkeypatch.setattr("time.time", fake_clock.now)
     raw = H.managed_raw(tmp_path)
-    raw["clients"] = {
-        "admin": {"token": H.ADMIN_TOKEN, "targets": ["*"], "admin": True}
-    }
+    raw["clients"] = {"admin": raw["clients"]["admin"]}
     raw["server"] = {"allow_enrollment": True}
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
@@ -48,14 +45,12 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
                 config_path,
                 "approve",
                 rid_a,
-                "--job-limit",
-                "rosi=2",
-                "--allowed-queue",
-                "rosi=short",
-                "--slurm-discovery",
-                "rosi=gpu-long",
-                "--slurm-test",
-                "rosi=gpu-long",
+                "--access-target",
+                "rosi=max-jobs=2",
+                "--access-environment",
+                "rosi:short:development",
+                "--access-queue-test",
+                "rosi:gpu-long=true",
             )
             assert cli.returncode == 0, cli.stderr
             resp = await client.get(
@@ -120,11 +115,13 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
             assert env.gw.job_store.scan() == []
 
             # --- Operator separately grants long via an ACL edit + CLI reload.
-            doc = tomlkit.parse(config_path.read_text(encoding="utf-8"))
-            queues = doc["clients"]["agentA"]["allowed_queues"]["rosi"]
-            if "long" not in list(queues):
-                queues.append("long")
-            config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+            config_path.write_text(
+                config_path.read_text(encoding="utf-8")
+                + "\n[clients.agentA.access.rosi.queues.long]\n"
+                + 'environments = ["development"]\n'
+                + "max-jobs = 2\n",
+                encoding="utf-8",
+            )
             reload = await H.run_gatewayctl(
                 base, H.ADMIN_TOKEN, config_path, "reload"
             )
@@ -167,8 +164,17 @@ async def test_e01_operator_a_b_enrollment_draft_test_approval_submit_once_b_iso
                 f"/v1/enroll-requests/{rid_b}/approve",
                 headers=admin_headers,
                 json={
-                    "job_limits": {"rosi": 1},
-                    "allowed_queues": {"rosi": ["short"]},
+                    "access": {
+                        "rosi": {
+                            "max-jobs": 1,
+                            "queues": {
+                                "short": {
+                                    "environments": ["development"],
+                                    "max-jobs": 1,
+                                }
+                            },
+                        }
+                    }
                 },
             )
             assert resp.status == 200, await resp.text()

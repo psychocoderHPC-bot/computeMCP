@@ -24,22 +24,27 @@ async def test_p01_exact_bound_and_one_over_http_preview_sbatch_cli_mcp_costs_ze
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
-    raw["clients"]["A"]["allowed_queues"]["rosi"].append("full")
-    raw["targets"]["rosi"]["slurm"]["queues"]["full"] = {
+    raw["clients"]["A"]["access"]["rosi"]["queues"]["full"] = {
+        "environments": ["development"],
+        "max-jobs": 2,
+    }
+    raw["targets"]["rosi"]["queues"]["full"] = {
         "partition": "gpu",
         "account": "proj",
         "qos": "normal",
+        "default-environment": "development",
+        "default-time": "01:00:00",
         "max-nodes": 2,
         "max-gpus-per-node": 4,
         "max-cpus-per-node": 64,
         "max-mem-per-node": "64000M",
         "max-time": "02:00:00",
-        "default-time": "01:00:00",
         "allocation": {
             "single-node": "full",
             "multi-node": "full",
             "max-nodes": 2,
         },
+        "environments": {"development": {}},
     }
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(tmp_path, raw=raw, config_path=config_path)
@@ -246,8 +251,8 @@ async def test_p02_shared_create_connect_refresh_no_id_exec_pty_file_after_revoc
             # Revoke A's grants: new use is denied, cached info not served,
             # while operator cleanup/cancel still works.
             revoked = copy.deepcopy(raw)
-            revoked["clients"]["A"].pop("allowed_queues", None)
-            revoked["clients"]["A"].pop("shared_create", None)
+            revoked["clients"]["A"]["access"]["rosi"].pop("queues", None)
+            revoked["clients"]["A"]["access"]["rosi"].pop("shared-create", None)
             await env.gw.apply_config(parse_config(revoked))
             for method, path, body in (
                 ("GET", f"/v1/jobs/{shared_id}", None),
@@ -523,7 +528,14 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
             assert resp.status == 200, await resp.text()
             calls = len(env.helper.requests)
             revoked = H.managed_raw(tmp_path)
-            revoked["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
+            revoked["clients"]["A"]["access"]["rosi"]["queues"] = {
+                "long": {
+                    "environments": ["development"],
+                    "max-jobs": 2,
+                    "test": True,
+                    "associations": True,
+                }
+            }
             await env.gw.apply_config(parse_config(revoked))
             resp = await client.post(
                 "/v1/targets/rosi/slurm",

@@ -89,10 +89,10 @@ async def test_d01_discover_only_source_offline_draft_no_test_submit_second_clie
             assert draft["name"] == "source-long"
             assert draft["status"] == "incomplete"
             assert "missing_association" in draft["unresolved"]
-            assert "resource_pool_budget_proposed" in draft["unresolved"]
+            assert "stub_partition_not_runnable" in draft["unresolved"]
             fragment = draft["artifacts"]["toml_fragment"]
             assert "[targets.source-long]" in fragment
-            assert "[targets.source-long.slurm.queues.gpu-long]" in fragment
+            assert "[targets.source-long.queues.gpu-long]" in fragment
             assert draft["artifacts"]["acl_patch"]
             assert draft["artifacts"]["report"]
             assert _test_calls(env.helper) == []
@@ -126,8 +126,8 @@ async def test_d01_discover_only_source_offline_draft_no_test_submit_second_clie
                 headers=H.auth(H.B_TOKEN),
                 json={"partition": "gpu-long", "name": "b-long"},
             )
-            assert denied.status == 403
-            assert (await denied.json())["code"] == "operation_denied"
+            assert denied.status == 404
+            assert (await denied.json())["code"] == "not_found"
             assert len(env.helper.requests) == calls_before
 
             # CLI and MCP draft generation also stay offline.
@@ -195,9 +195,13 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
             )
             assert resp.status == 200, await resp.text()
             first = await resp.json()
-            assert first["status"] == "complete"
+            assert first["status"] == "incomplete"
+            assert any(
+                item.startswith("redacted:") for item in first["unresolved"]
+            )
             assert 'gpus-per-node = "gres"' in first["artifacts"]["toml_fragment"]
-            assert first["artifacts"]["installer"] is not None
+            assert first["artifacts"]["installer"] is None
+            assert first["artifacts"]["trust_status"] == "pending"
 
             # First representation rejected by the fake scheduler.
             env.helper.set_result(
@@ -296,7 +300,7 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
             )
             assert view.status == 200
             view_body = await view.json()
-            assert view_body["status"] == "complete"
+            assert view_body["status"] == "incomplete"
             assert len(view_body["tested_shapes"]) == 1
             assert "gpus=2" in view_body["tested_shapes"][0]
             # Final TOML round-trips through the real loader and policy
@@ -309,13 +313,22 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
             )
             root_cfg = cand_root / "gateway.toml"
             cand_tables = {
+                "config-version": 2,
                 "resource_pools": copy.deepcopy(raw["resource_pools"]),
                 "clients": {
                     "A": {
                         "token": "cand-token",
-                        "targets": ["rosi-long"],
-                        "job_limits": {"rosi-long": 1},
-                        "allowed_queues": {"rosi-long": ["gpu-long"]},
+                        "access": {
+                            "rosi-long": {
+                                "max-jobs": 1,
+                                "queues": {
+                                    "gpu-long": {
+                                        "environments": ["default"],
+                                        "max-jobs": 1,
+                                    }
+                                },
+                            }
+                        },
                     }
                 },
             }
@@ -337,7 +350,10 @@ async def test_d02_reject_first_gpu_accept_second_roundtrip_digest_zero_submissi
             assert validation["syntax_ok"] is True
             assert validation["plan_valid"] is True
             assert validation["toml_round_trip"] is True
-            assert validation["deployable"] is True
+            # The public view redacts protected paths, so only the full
+            # operator export is directly deployable; offline validation of
+            # the redacted view still proves syntax, plan and tested digest.
+            assert validation["deployable"] is False
             assert validation["tested_match"] is True
             assert validation["plan_digest"] == validation["tested_digest"]
             assert validation["plan_digest"] == passed["plan_digest"]
@@ -409,7 +425,7 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
 
             # Narrowed policy (pair removed) invalidates the earlier success.
             narrow = copy.deepcopy(raw)
-            narrow["targets"]["rosi"]["slurm"]["tests"]["gpu-long"]["pairs"] = [
+            narrow["targets"]["rosi"]["queues"]["gpu-long"]["test"]["pairs"] = [
                 {"account": "proj-z", "qos": "normal"}
             ]
             await env.gw.apply_config(parse_config(narrow))
@@ -566,8 +582,10 @@ async def test_d04_configured_queue_and_draft_gatewayctl_mcp_only_test_only_mixe
     tmp_path, monkeypatch, mode
 ):
     raw = H.managed_raw(tmp_path)
-    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-        test_policy["min-interval-seconds"] = 0
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        test_policy = queue.get("test")
+        if isinstance(test_policy, dict):
+            test_policy["min-interval-seconds"] = 0
     config_path = tmp_path / "config.toml"
     env = await H.open_managed(
         tmp_path, raw=raw, config_path=config_path, mode=mode
@@ -814,8 +832,10 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
         raw = H.managed_raw(tmp_path)
         raw["targets"]["rosi"].pop("bundle", None)
         raw["targets"]["rosi"].pop("client_key", None)
-        for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-            test_policy["min-interval-seconds"] = 0
+        for queue in raw["targets"]["rosi"]["queues"].values():
+            test_policy = queue.get("test")
+            if isinstance(test_policy, dict):
+                test_policy["min-interval-seconds"] = 0
         return raw
 
     async def prepare_complete_env(root: Path, state_name: str):
@@ -855,8 +875,12 @@ async def test_d05_installer_preview_apply_redaction_invalid_include_symlink_con
         )
         assert resp.status == 200, await resp.text()
         draft = await resp.json()
-        assert draft["status"] == "complete", draft
-        assert draft["artifacts"]["installer"] is not None
+        assert draft["status"] == "incomplete", draft
+        assert any(
+            item.startswith("redacted:") for item in draft["unresolved"]
+        )
+        assert draft["artifacts"]["installer"] is None
+        assert draft["artifacts"]["trust_status"] == "pending"
         return draft
 
     inst_env, inst_cfg = await prepare_complete_env(

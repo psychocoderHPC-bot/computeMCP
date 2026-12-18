@@ -118,54 +118,10 @@ class _LocalMuxConnection:
 
 
 def _slow_bundle(tmp_path: Path) -> Path:
-    """Copy the real bundle; only the login stage stub sleeps once on prepare."""
-    dest = tmp_path / "real-mux-bundle"
-    shutil.copytree(H.BUNDLE_DIR, dest)
-    log = str(tmp_path / "provision.log")
-    stub = dest / "computemcp-provision.sh"
-    stub.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-ACTION="${1:-}"; JOB_ID="${2:-}"
-LOG=__LOG__
-{
-  printf 'ACTION %s\\n' "$ACTION"
-  printf 'JOB_ID %s\\n' "$JOB_ID"
-  printf -- '--\\n'
-} >> "$LOG"
-if [ "$ACTION" = prepare ]; then
-  STATE="${COMPUTEMCP_STATE_DIR:?}"; SYSTEM="${COMPUTEMCP_SYSTEM:?}"
-  mkdir -p "$STATE"; chmod 700 "$STATE"
-  if [ ! -f "$STATE/.slow_prepare_done" ]; then
-    sleep __SLEEP__
-    : > "$STATE/.slow_prepare_done"
-  fi
-  SETTINGS="$STATE/srun-$SYSTEM.settings"
-  {
-    printf '# computeMCP per-job settings for job %s (slurm none)\\n' "$JOB_ID"
-    printf 'export COMPUTEMCP_JOB_ID=%q\\n' "$JOB_ID"
-    printf 'export COMPUTEMCP_STATE_DIR=%q\\n' "$STATE"
-  } > "$SETTINGS.tmp"
-  chmod 600 "$SETTINGS.tmp"
-  mv -- "$SETTINGS.tmp" "$SETTINGS"
-elif [ "$ACTION" = attach ]; then
-  STATE="${COMPUTEMCP_STATE_DIR:?}"
-  printf '127.0.0.1\\n' > "$STATE/ready"
-  printf '43210\\n' > "$STATE/container.port"
-  printf 'ENDPOINT 127.0.0.1:43210\\n'
-elif [ "$ACTION" = detach ]; then
-  :
-else
-  exit 2
-fi
-exit 0
-""".replace("__LOG__", repr(log)).replace(
-            "__SLEEP__", str(SLOW_PREPARE_SECONDS)
-        ),
-        encoding="utf-8",
+    """Copy the real bundle; the stub sleeps once per job on prepare."""
+    return H.make_managed_bundle_with_stub(
+        tmp_path, sleep_seconds=SLOW_PREPARE_SECONDS
     )
-    stub.chmod(0o755)
-    return dest
 
 
 async def _setup(root: Path, fake_slurm):
@@ -174,7 +130,7 @@ async def _setup(root: Path, fake_slurm):
     tools_dir = H.make_clean_tools(root / "tools", fake_slurm)
     bundle_dir = _slow_bundle(root)
     raw = H.managed_raw(root / "storage")
-    raw["clients"]["A"]["job_limits"]["rosi"] = 8
+    raw["clients"]["A"]["access"]["rosi"]["max-jobs"] = 8
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 8
     raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 100
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 50
