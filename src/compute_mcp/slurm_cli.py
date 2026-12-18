@@ -564,8 +564,8 @@ def parse_gateway_error_payload(status: int, text: str) -> dict[str, object]:
         raw = json.loads(text) if text else None
     except (ValueError, TypeError):
         raw = None
+    candidate: Mapping[str, object] = raw if isinstance(raw, Mapping) else {}
     if isinstance(raw, Mapping):
-        candidate: Mapping[str, object] = raw
         nested = raw.get("error")
         if isinstance(nested, Mapping):
             candidate = nested

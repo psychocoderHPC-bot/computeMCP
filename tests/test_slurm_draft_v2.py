@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import importlib.util
 import json
 import os
 import stat
@@ -1441,6 +1442,214 @@ async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(
     assert env.helper.real_submissions == 0
     assert env.helper.submission_requests == 0
     assert_no_job_records(env.store)
+
+
+def _load_real_ops_helper():
+    helper_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "compute_mcp"
+        / "bundles"
+        / "computemcp-slurm"
+        / "computemcp-slurm-ops.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_draft_v2", str(helper_path)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RealHelperVerifyingTestOnlyTransport:
+    """Transport exposing only TEST_ONLY and verifying with the real helper."""
+
+    def __init__(self, helper):
+        self.helper = helper
+        self.requests = []
+
+    def capabilities(self, target):
+        return SimpleNamespace(
+            operations=frozenset({"TEST_ONLY"}),
+            capabilities=frozenset({"TEST_ONLY"}),
+            inspect_operations=frozenset({"partitions"}),
+            available=True,
+            environment_support=True,
+            stdout_stderr_separated=True,
+            test_only_estimate=True,
+            build_manifest_v2=True,
+        )
+
+    async def test_only(self, target, request):
+        self.requests.append((target, request))
+        constraints = request.constraints
+        raw_constraints = {
+            "account": constraints.account,
+            "partition": constraints.partition,
+            "qos": constraints.qos,
+            "time_minutes": constraints.time_minutes,
+            "nodes": constraints.nodes,
+            "gpus_per_node": constraints.gpus_per_node,
+            "cpus_per_node": constraints.cpus_per_node,
+            "mem_mib_per_node": constraints.mem_mib_per_node,
+            "use_site_account": constraints.use_site_account,
+            "use_site_qos": constraints.use_site_qos,
+        }
+        try:
+            options = self.helper.parse_sbatch_options(
+                list(request.sbatch_argv),
+                self.helper.TEST_ONLY_SBATCH_OPTIONS,
+                mode="test_only",
+            )
+            self.helper._verify_test_only_argv(
+                options,
+                self.helper._validate_test_constraints(raw_constraints),
+            )
+        except self.helper.RequestRejected as exc:
+            return SimpleNamespace(
+                status="rejected",
+                code=exc.code,
+                records=(),
+                observed_at=OBSERVED,
+                parser_version="stub-v2",
+                remote_cost=0,
+            )
+        return SimpleNamespace(
+            status="ok",
+            code="test_passed",
+            records=(
+                {
+                    "submitted": False,
+                    "test_only": True,
+                    "exit_status": 0,
+                    "diagnostics": [],
+                },
+            ),
+            observed_at=OBSERVED,
+            parser_version="stub-v2",
+            remote_cost=1,
+        )
+
+
+async def test_test_only_transport_constraints_match_partial_plan_argv(tmp_path):
+    env = make_v2_env(tmp_path)
+    helper = _load_real_ops_helper()
+    transport = RealHelperVerifyingTestOnlyTransport(helper)
+    service = SlurmDraftService(
+        transport=transport,
+        job_store=env.store,
+        rate_limiter=env.limiter,
+        request_factory=request_factory,
+        state_root=tmp_path / "state",
+        clock=env.clock.now,
+    )
+    plan = resolve_effective_plan(
+        env.snapshot,
+        PlanInput(
+            principal="alpaka",
+            target="rosi",
+            kind="private",
+            queue="q-v100",
+            environment="development",
+        ),
+        mode="test",
+    )
+    assert (
+        plan.node_shape.gpus,
+        plan.node_shape.cpus,
+        plan.node_shape.memory_mib,
+    ) == (4, 48, 300000)
+    assert (
+        plan.resources.nodes,
+        plan.resources.gpus,
+        plan.resources.cpus,
+        plan.resources.memory_mib,
+    ) == (1, 1, 12, 75000)
+    passed = await service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert passed.status == "passed", passed
+    assert len(transport.requests) == 1
+    _target, request = transport.requests[0]
+    constraints = request.constraints
+    assert (
+        constraints.nodes,
+        constraints.gpus_per_node,
+        constraints.cpus_per_node,
+        constraints.mem_mib_per_node,
+    ) == (1, 1, 12, 75000)
+    assert "--gres=gpu:1" in request.sbatch_argv
+    assert "--cpus-per-task=12" in request.sbatch_argv
+    assert "--mem=75000M" in request.sbatch_argv
+    assert "--test-only" in request.sbatch_argv
+    assert env.helper.test_only_requests == 0
+    assert env.helper.submission_requests == 0
+    assert_no_job_records(env.store)
+
+
+def test_build_test_only_request_preserves_full_node_and_fallback_behavior():
+    common = dict(
+        association=SimpleNamespace(
+            account="proj",
+            qos="normal",
+            use_site_account=False,
+            use_site_qos=False,
+        ),
+        partition="gpu-long",
+        walltime_minutes=10,
+        plan_digest="sha256:" + "a" * 64,
+    )
+    rendered = SimpleNamespace(
+        renderer_revision="renderer-1",
+        sbatch_argv=("--test-only",),
+        sbatch_script=b"",
+    )
+    full = SimpleNamespace(
+        **common,
+        resources=SimpleNamespace(
+            nodes=2, gpus=2, cpus=48, memory_mib=128000
+        ),
+        node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+    )
+    full_request = SlurmDraftService._build_test_only_request(
+        full, rendered, "full"
+    )
+    assert (
+        full_request.constraints.nodes,
+        full_request.constraints.gpus_per_node,
+        full_request.constraints.cpus_per_node,
+        full_request.constraints.mem_mib_per_node,
+    ) == (2, 1, 24, 64000)
+    fallback = SimpleNamespace(
+        **common,
+        resources=SimpleNamespace(nodes=1),
+        node_shape=SimpleNamespace(gpus=1, cpus=24, memory_mib=64000),
+    )
+    fallback_request = SlurmDraftService._build_test_only_request(
+        fallback, rendered, "fallback"
+    )
+    assert (
+        fallback_request.constraints.nodes,
+        fallback_request.constraints.gpus_per_node,
+        fallback_request.constraints.cpus_per_node,
+        fallback_request.constraints.mem_mib_per_node,
+    ) == (1, 1, 24, 64000)
+    indivisible = SimpleNamespace(
+        **common,
+        resources=SimpleNamespace(
+            nodes=2, gpus=3, cpus=48, memory_mib=128000
+        ),
+        node_shape=SimpleNamespace(gpus=2, cpus=24, memory_mib=64000),
+    )
+    with pytest.raises(ValueError):
+        SlurmDraftService._build_test_only_request(
+            indivisible, rendered, "indivisible"
+        )
 
 
 # ---------------------------------------------------------------------------

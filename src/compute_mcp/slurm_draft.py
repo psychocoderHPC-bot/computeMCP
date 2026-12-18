@@ -4060,15 +4060,37 @@ class SlurmDraftService:
         from .bundle import TestConstraints, TestOnlyRequest
 
         association = plan.association
+        resources = getattr(plan, "resources", None)
+        node = getattr(plan, "node_shape", None)
+        nodes = int(getattr(resources, "nodes", 0) or 0)
+        if nodes <= 0:
+            raise ValueError("plan has no nodes")
+
+        def _per_node(attr: str, shape_attr: str) -> int:
+            total = getattr(resources, attr, None)
+            if total is None:
+                total = getattr(node, shape_attr, None)
+            if total is None:
+                raise ValueError("plan resource is missing")
+            value = int(total)
+            if value < 0 or value % nodes != 0:
+                raise ValueError("plan resource total is not divisible by nodes")
+            return value // nodes
+
+        gpus_per_node = _per_node("gpus", "gpus")
+        cpus_per_node = _per_node("cpus", "cpus")
+        mem_mib_per_node = _per_node("memory_mib", "memory_mib")
+        if cpus_per_node < 1 or mem_mib_per_node < 1:
+            raise ValueError("plan per-node resources are below safe floors")
         constraints = TestConstraints(
             account=None if association.use_site_account else association.account,
             partition=plan.partition,
             qos=None if association.use_site_qos else association.qos,
             time_minutes=int(plan.walltime_minutes),
-            nodes=int(plan.resources.nodes),
-            gpus_per_node=int(plan.node_shape.gpus),
-            cpus_per_node=int(plan.node_shape.cpus),
-            mem_mib_per_node=int(plan.node_shape.memory_mib),
+            nodes=nodes,
+            gpus_per_node=gpus_per_node,
+            cpus_per_node=cpus_per_node,
+            mem_mib_per_node=mem_mib_per_node,
             use_site_account=bool(association.use_site_account),
             use_site_qos=bool(association.use_site_qos),
         )

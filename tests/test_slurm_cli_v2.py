@@ -1608,6 +1608,53 @@ def test_parse_gateway_error_payload_preserves_safe_preset_fields():
     assert nested == {"code": "preset_locked", "message": "m"}
 
 
+def test_parse_gateway_error_payload_handles_non_object_bodies():
+    plain = "upstream proxy failed\nwhile reading response"
+    assert slurm_cli.parse_gateway_error_payload(502, plain) == {
+        "code": "http_502",
+        "message": "upstream proxy failed while reading response",
+    }
+    html = "<html><body>502 Bad Gateway</body></html>"
+    assert slurm_cli.parse_gateway_error_payload(502, html) == {
+        "code": "http_502",
+        "message": html,
+    }
+    for status, body in (
+        (500, json.dumps(["error", {"code": "ignored"}])),
+        (400, json.dumps("plain string body")),
+        (503, "x" * 900),
+    ):
+        payload = slurm_cli.parse_gateway_error_payload(status, body)
+        assert payload["code"] == f"http_{status}"
+        assert payload["message"] == " ".join(body.split())[:500]
+        assert set(payload) == {"code", "message"}
+    assert slurm_cli.parse_gateway_error_payload(503, "") == {
+        "code": "http_503",
+        "message": "gateway error 503",
+    }
+    structured = slurm_cli.parse_gateway_error_payload(
+        422,
+        json.dumps(
+            {
+                "code": "preset_locked",
+                "message": "locked",
+                "retry_after": 7,
+                "path": "slurm.sbatch.time",
+                "reason": "value_conflict",
+                "correlation_id": "corr-9",
+            }
+        ),
+    )
+    assert structured == {
+        "code": "preset_locked",
+        "message": "locked",
+        "retry_after": 7,
+        "path": "slurm.sbatch.time",
+        "reason": "value_conflict",
+        "correlation_id": "corr-9",
+    }
+
+
 def test_validate_overrides_and_build_plan_body_presence_contract():
     for overrides in (
         {"nodes": None},
