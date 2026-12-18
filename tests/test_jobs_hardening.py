@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import multiprocessing
 import socket
 import threading
 import time
@@ -52,6 +53,12 @@ from test_quota_concurrency import (
 )
 
 
+def _scheduler_id(reference):
+    if isinstance(reference, JobRecord):
+        return reference.slurm_job_id
+    return str(reference)
+
+
 class FakeScheduler:
     """Thread-safe, minimal stateful scheduler shared by the lock test."""
 
@@ -72,14 +79,14 @@ class FakeScheduler:
             self.states[slurm_id] = "PENDING"
             return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         with self._guard:
-            return self.states.get(slurm_job_id)
+            return self.states.get(_scheduler_id(record_or_slurm_job_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         with self._guard:
             self.cancel_calls += 1
-            self.states[slurm_job_id] = "CANCELLED"
+            self.states[_scheduler_id(record_or_slurm_job_id)] = "CANCELLED"
 
     def find_by_token(self, token: str) -> str | None:
         with self._guard:
@@ -827,3 +834,300 @@ def test_usage_report_legacy_target_private_counts_and_hidden_queues(tmp_path):
     assert set(report_b["queues"]) == {"short"}
     assert report_b["target"]["max_jobs"] == 1
     assert report_b["target"]["used"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Remediation 06: revision CAS and state-transition serialization
+# ---------------------------------------------------------------------------
+
+
+def _hardening_manager(root, scheduler, *, default_limit=2):
+    store = JobStore(root / "state")
+    quota = QuotaManager(
+        {},
+        default_limit=default_limit,
+        snapshot=store.scan,
+        guard=store.quota_lock,
+    )
+    return JobManager(store, scheduler, quota), store, quota
+
+
+@pytest.mark.asyncio
+async def test_remediation_06_poll_vs_stop_cas_preserves_stopping_and_terminal_precedence(
+    tmp_path,
+):
+    class DelayedScheduler:
+        def __init__(self):
+            self.next_id = 1000
+            self.states = {}
+            self.cancels = []
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        def submit(self, record):
+            self.next_id += 1
+            slurm_id = str(self.next_id)
+            self.states[slurm_id] = "PENDING"
+            return slurm_id
+
+        async def query(self, record):
+            self.entered.set()
+            await self.release.wait()
+            return self.states.get(record.slurm_job_id)
+
+        async def cancel(self, record):
+            self.cancels.append(record.job_id)
+
+    scheduler = DelayedScheduler()
+    manager, store, quota = _hardening_manager(tmp_path, scheduler)
+    record = await manager.submit(request("poll-stop-race"))
+    scheduler.states[record.slurm_job_id] = "RUNNING"
+
+    poll_task = asyncio.create_task(manager.poll(record.job_id))
+    await scheduler.entered.wait()
+    stopped = await manager.stop(record.job_id)
+    assert stopped.state == jobs.STOPPING
+    assert scheduler.cancels == [record.job_id]
+    stopping_revision = stopped.revision
+
+    # Release the stale RUNNING reply: CAS must discard it instead of
+    # reverting STOPPING to STARTING or publishing an endpoint.
+    scheduler.release.set()
+    polled = await asyncio.wait_for(poll_task, timeout=5)
+    disk = store.load_record(record.job_id)
+    assert polled.state == jobs.STOPPING
+    assert disk.state == jobs.STOPPING
+    assert disk.scheduler_state == "CANCELLING"
+    assert disk.revision == stopping_revision
+    assert disk.container_endpoint is None and disk.relay_endpoint is None
+    assert store.load_ready(record.job_id) is None
+    assert store.load_relay(record.job_id) is None
+    assert quota.counted("agent", "hal") == 1
+
+    # Definitive terminal evidence leaves STOPPING and releases exactly once.
+    scheduler.states[record.slurm_job_id] = "CANCELLED by 1000"
+    terminal = await manager.poll(record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert terminal.terminal_reason == "scheduler_cancelled"
+    assert quota.counted("agent", "hal") == 0
+    terminal_revision = terminal.revision
+    again = await manager.poll(record.job_id)
+    assert again.state == jobs.TERMINAL
+    assert again.revision == terminal_revision
+    assert quota.counted("agent", "hal") == 0
+
+
+@pytest.mark.asyncio
+async def test_remediation_06_poll_vs_terminal_reconciliation_stale_reply_no_revert(
+    tmp_path,
+):
+    class TwoCallScheduler:
+        def __init__(self):
+            self.calls = 0
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        def submit(self, record):
+            return "2000"
+
+        async def query(self, record):
+            self.calls += 1
+            if self.calls == 1:
+                self.entered.set()
+                await self.release.wait()
+                return "RUNNING"
+            return "COMPLETED"
+
+        async def cancel(self, record):
+            return None
+
+    scheduler = TwoCallScheduler()
+    manager, store, quota = _hardening_manager(tmp_path, scheduler)
+    record = await manager.submit(request("poll-terminal-race"))
+
+    stale_task = asyncio.create_task(manager.poll(record.job_id))
+    await scheduler.entered.wait()
+    terminal_reply = await manager.poll(record.job_id)
+    assert terminal_reply.state == jobs.TERMINAL
+    assert terminal_reply.charged is False
+    terminal_revision = terminal_reply.revision
+    assert quota.counted("agent", "hal") == 0
+
+    scheduler.release.set()
+    stale = await asyncio.wait_for(stale_task, timeout=5)
+    assert stale.state == jobs.TERMINAL
+    disk = store.load_record(record.job_id)
+    assert disk.state == jobs.TERMINAL
+    assert disk.terminal_reason == "scheduler_completed"
+    assert disk.scheduler_state == "COMPLETED"
+    assert disk.revision == terminal_revision
+    assert disk.charged is False
+    assert disk.container_endpoint is None and disk.relay_endpoint is None
+    assert store.load_ready(record.job_id) is None
+    assert quota.counted("agent", "hal") == 0
+
+
+@pytest.mark.asyncio
+async def test_remediation_06_attach_vs_stop_generation_fence_and_no_stale_endpoint(
+    tmp_path,
+):
+    scheduler = ManagedScheduler()
+    manager, store, quota = _hardening_manager(
+        tmp_path, scheduler, default_limit=4
+    )
+    record = await manager.submit(request("attach-stop"))
+    scheduler.states[record.slurm_job_id] = "RUNNING"
+    starting = await manager.poll(record.job_id)
+    assert starting.state == jobs.STARTING
+
+    # mark_ready publishes endpoint and keeps authenticated separate.
+    ready = await manager.mark_ready(
+        record.job_id,
+        node="node-1",
+        container_endpoint="10.0.0.1:2222",
+        relay_endpoint="127.0.0.1:31001",
+        generation=1,
+    )
+    assert ready.state == jobs.READY
+    readiness = jobs.job_readiness(ready)
+    assert readiness.scheduler_running is True
+    assert readiness.endpoint_published is True
+    assert readiness.authenticated_ready is False
+    assert quota.counted("agent", "hal") == 1
+
+    authenticated = await manager.mark_authenticated(
+        record.job_id, generation=1
+    )
+    assert jobs.job_readiness(authenticated).authenticated_ready is True
+
+    # A stale (equal/older) reattach generation is rejected and leaves the
+    # published endpoint untouched.
+    with pytest.raises(jobs.JobError) as excinfo:
+        await manager.reattach_ready(
+            record.job_id,
+            relay_endpoint="127.0.0.1:31002",
+            generation=1,
+        )
+    assert str(excinfo.value) == "stale_generation"
+    assert store.load_record(record.job_id).relay_endpoint == "127.0.0.1:31001"
+
+    reattached = await manager.reattach_ready(
+        record.job_id,
+        node="node-2",
+        relay_endpoint="127.0.0.1:31002",
+        generation=2,
+    )
+    assert reattached.generation == 2
+    assert reattached.relay_endpoint == "127.0.0.1:31002"
+    # New endpoint must authenticate again.
+    assert reattached.auth_verified is False
+    assert reattached.auth_verified_at is None
+    assert jobs.job_readiness(reattached).authenticated_ready is False
+
+    # Stop wins over any late attach/mark_ready publication.
+    stopped = await manager.stop(record.job_id)
+    assert stopped.state == jobs.STOPPING
+    ready_payload = store.load_ready(record.job_id)
+    ready_bytes = json.dumps(ready_payload, sort_keys=True)
+    with pytest.raises(jobs.IllegalTransition):
+        await manager.mark_ready(
+            record.job_id,
+            node="stale-node",
+            container_endpoint="10.0.0.9:2222",
+            relay_endpoint="127.0.0.1:31999",
+            generation=3,
+        )
+    after = store.load_record(record.job_id)
+    assert after.state == jobs.STOPPING
+    assert after.relay_endpoint == "127.0.0.1:31002"
+    assert json.dumps(store.load_ready(record.job_id), sort_keys=True) == ready_bytes
+    readiness_after = jobs.job_readiness(after)
+    assert readiness_after.endpoint_published is False
+    assert readiness_after.authenticated_ready is False
+    assert quota.counted("agent", "hal") == 1
+
+    scheduler.states[record.slurm_job_id] = "CANCELLED"
+    terminal = await manager.poll(record.job_id)
+    assert terminal.state == jobs.TERMINAL
+    assert quota.counted("agent", "hal") == 0
+    with pytest.raises(jobs.IllegalTransition):
+        await manager.mark_ready(
+            record.job_id, node="dead", relay_endpoint="127.0.0.1:32000"
+        )
+
+
+def _cas_worker(state_root, job_id, start_event, done_event, result_queue):
+    store = JobStore(state_root)
+    if not start_event.wait(10):
+        return
+    def mutate(current):
+        current.state = jobs.STARTING
+        current.node = "child-node"
+        return current
+    update = store.mutate_record(
+        job_id, expected_revision=0, mutate=mutate, now=200.0
+    )
+    result_queue.put(
+        (
+            update.applied,
+            update.conflict,
+            update.record.revision,
+            update.record.state,
+            update.record.node,
+        )
+    )
+    done_event.set()
+
+
+def test_remediation_06_cross_process_mutate_record_compare_and_set(tmp_path):
+    root = tmp_path / "state"
+    store = JobStore(root)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="cas-cross-process",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.PENDING,
+    )
+    store.save_record(record)
+    assert record.revision == 0
+
+    ctx = multiprocessing.get_context("fork")
+    start_event = ctx.Event()
+    done_event = ctx.Event()
+    result_queue = ctx.Queue()
+    proc = ctx.Process(
+        target=_cas_worker,
+        args=(str(root), record.job_id, start_event, done_event, result_queue),
+    )
+    proc.start()
+    try:
+        start_event.set()
+        assert done_event.wait(10)
+        child = result_queue.get(timeout=10)
+    finally:
+        proc.join(timeout=10)
+    assert proc.exitcode == 0
+    assert child == (True, False, 1, jobs.STARTING, "child-node")
+
+    # Parent loaded the record at revision 0; its CAS must conflict without
+    # overwriting the child's transition.
+    def mutate(current):
+        current.state = jobs.TERMINAL
+        current.node = "parent-node"
+        return current
+
+    update = store.mutate_record(
+        record.job_id, expected_revision=0, mutate=mutate, now=201.0
+    )
+    assert update.applied is False
+    assert update.conflict is True
+    assert update.record.revision == 1
+    assert update.record.state == jobs.STARTING
+    assert update.record.node == "child-node"
+    disk = JobStore(root).load_record(record.job_id)
+    assert disk.revision == 1
+    assert disk.state == jobs.STARTING
+    assert disk.node == "child-node"

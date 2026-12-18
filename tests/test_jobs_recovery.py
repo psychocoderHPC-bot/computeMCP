@@ -44,6 +44,12 @@ from test_quota_concurrency import (
 )
 
 
+def _scheduler_id(reference):
+    if isinstance(reference, JobRecord):
+        return reference.slurm_job_id
+    return str(reference)
+
+
 class SimulatedCrash(RuntimeError):
     """Process death at a named persistence boundary."""
 
@@ -79,13 +85,13 @@ class FakeScheduler:
             raise self.accept_then_raise
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         self.query_calls += 1
-        return self.states.get(slurm_job_id)
+        return self.states.get(_scheduler_id(record_or_slurm_job_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         self.cancel_calls += 1
-        self.states[slurm_job_id] = "CANCELLED"
+        self.states[_scheduler_id(record_or_slurm_job_id)] = "CANCELLED"
 
     def find_by_token(self, token: str) -> str | None:
         return self.tokens.get(token)
@@ -461,10 +467,12 @@ class PersistentScheduler:
         self._save(state)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
+        slurm_job_id = _scheduler_id(record_or_slurm_job_id)
         return self._load()["states"].get(str(slurm_job_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
+        slurm_job_id = _scheduler_id(record_or_slurm_job_id)
         self.cancel_calls += 1
         state = self._load()
         state["states"][str(slurm_job_id)] = "CANCELLED"
@@ -1317,3 +1325,121 @@ def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
     assert replay.record.schema_version == 2
     assert replay.record.environment is None
     assert len(restarted.scan()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Remediation 05: cancelled suffixes, supported terminal states, requeue,
+# delayed accounting and release exactly once
+# ---------------------------------------------------------------------------
+
+
+class _ObservationScheduler(ManagedScheduler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.observation = None
+
+    def query(self, record_or_slurm_job_id):
+        if self.observation is not None:
+            return self.observation
+        return super().query(record_or_slurm_job_id)
+
+
+def test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_release_once(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    scheduler = _ObservationScheduler()
+    store = JobStore(tmp_path / "state")
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=100)
+    )
+
+    def next_request(request_id: str) -> PlanInput:
+        return PlanInput(
+            principal="A", target="rosi", queue="short", request_id=request_id
+        )
+
+    for index, state_text in enumerate(
+        ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL")
+    ):
+        req = next_request(f"term-{index}")
+        plan = resolve_effective_plan(snapshot, req, mode="submit")
+        record = asyncio.run(manager.submit_managed(plan, req, snapshot))
+        assert len(_active_records(store)) == 1
+        scheduler.states[record.slurm_job_id] = state_text
+        terminal = asyncio.run(manager.poll(record.job_id))
+        assert terminal.state == jobs.TERMINAL
+        assert terminal.charged is False
+        assert terminal.terminal_reason == (
+            "scheduler_" + jobs.normalize_scheduler_state(state_text).lower()
+        )
+        assert terminal.scheduler_state == jobs.normalize_scheduler_state(state_text)
+        assert len(_active_records(store)) == 0
+        # Repeat observation and an authoritative store write never double
+        # release or rewrite the terminal reason.
+        again = asyncio.run(manager.poll(record.job_id))
+        assert again.charged is False
+        assert again.terminal_reason == terminal.terminal_reason
+        reread = store.record_terminal(record.job_id, "other", now=1500.0)
+        assert reread.charged is False
+        assert reread.terminal_reason == terminal.terminal_reason
+        # The single slot is free for the next submission.
+        probe = store.reserve_intent(
+            snapshot,
+            next_request(f"term-probe-{index}"),
+            resolve_effective_plan(
+                snapshot,
+                next_request(f"term-probe-{index}"),
+                mode="submit",
+            ),
+            now=1501.0,
+        )
+        assert probe.status == "reserved"
+        store.record_terminal(probe.record.job_id, "operator_cleanup", now=1502.0)
+
+    # Requeued keeps the charge; delayed/unavailable accounting is inconclusive
+    # and keeps it; STOPPING + CANCELLED by UID releases exactly once.
+    req = next_request("requeue-main")
+    plan = resolve_effective_plan(snapshot, req, mode="submit")
+    record = asyncio.run(manager.submit_managed(plan, req, snapshot))
+    slurm_id = record.slurm_job_id
+    assert slurm_id is not None
+    scheduler.states[slurm_id] = "REQUEUED"
+    requeued = asyncio.run(manager.poll(record.job_id))
+    assert requeued.state != jobs.TERMINAL
+    assert requeued.charged is True
+    assert jobs.scheduler_state_class(requeued.scheduler_state) == "other"
+    assert len(_active_records(store)) == 1
+
+    scheduler.observation = jobs.SchedulerObservation(
+        state=None, status="unavailable", code="accounting_unavailable"
+    )
+    delayed = asyncio.run(manager.poll(record.job_id))
+    assert delayed.state != jobs.TERMINAL
+    assert delayed.charged is True
+    assert delayed.scheduler_status == "unavailable"
+    assert delayed.scheduler_code == "accounting_unavailable"
+    report = asyncio.run(manager.reconcile_all())
+    assert report.uncertain >= 1
+    assert store.load_record(record.job_id).charged is True
+    assert len(_active_records(store)) == 1
+
+    scheduler.observation = None
+    stopped = asyncio.run(manager.stop(record.job_id))
+    assert stopped.state == jobs.STOPPING
+    assert len(_active_records(store)) == 1
+    scheduler.states[slurm_id] = "CANCELLED by 1000"
+    terminal = asyncio.run(manager.poll(record.job_id))
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+    assert terminal.terminal_reason == "scheduler_cancelled"
+    assert len(_active_records(store)) == 0
+    for _ in range(2):
+        assert asyncio.run(manager.poll(record.job_id)).charged is False
+        store.record_terminal(record.job_id, "scheduler_cancelled", now=1600.0)
+        assert len(_active_records(store)) == 0
+    next_req = next_request("after-cancel-by-uid")
+    next_plan = resolve_effective_plan(snapshot, next_req, mode="submit")
+    admitted = store.reserve_intent(snapshot, next_req, next_plan, now=1601.0)
+    assert admitted.status == "reserved"

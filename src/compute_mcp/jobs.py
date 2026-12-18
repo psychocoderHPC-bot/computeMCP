@@ -45,6 +45,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Protocol, Sequence
@@ -129,13 +130,48 @@ COUNTED_CATEGORIES = frozenset(
 KINDS = frozenset({"shared", "private"})
 
 #: Native Slurm states that prove a job can no longer be running.
+#: Extend only with documented, site-confirmed terminal states.
 SCHEDULER_TERMINAL_STATES = frozenset(
-    {"COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"}
+    {
+        "COMPLETED",
+        "CANCELLED",
+        "FAILED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
 )
 SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})
 SCHEDULER_RUNNING_STATES = frozenset({"RUNNING", "COMPLETING"})
+#: Non-terminal Slurm states that keep the durable charge but are not one of
+#: the pending/running lifecycle buckets.  Unknown tokens are classified as
+#: ``unknown`` and are treated exactly as conservatively.
+SCHEDULER_OTHER_STATES = frozenset(
+    {
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "SUSPENDED",
+        "STOPPED",
+        "RESIZING",
+        "SIGNALING",
+        "STAGE_OUT",
+        "SPECIAL_EXIT",
+        "POWER_UP_NODE",
+        "RESV_DEL_HOLD",
+        "CANCELLING",
+    }
+)
 
 _JOB_ID_RE = re.compile(r"^job-[0-9a-f]{32}$")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_SITE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+#: Slurm array/step/heterogeneous id suffix after the numeric job id.
+_ARRAY_OR_STEP_ID_RE = re.compile(r"^[0-9]{1,20}[_\[.].*$")
+_HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
 
 # ---------------------------------------------------------------------------
 # Frozen rate-limit defaults and remote operation costs
@@ -217,6 +253,43 @@ class JobNotFound(JobError):
     def __init__(self, job_id: str) -> None:
         super().__init__(f"job not found: {job_id}")
         self.job_id = job_id
+
+
+class AmbiguousJobMatch(JobError):
+    """A legacy numeric scheduler id matched zero or multiple records."""
+
+    def __init__(self, slurm_job_id: object, target: str | None = None) -> None:
+        scope = f" on target {target!r}" if target else ""
+        super().__init__(
+            f"ambiguous scheduler id {slurm_job_id!r}{scope}: refused"
+        )
+        self.slurm_job_id = slurm_job_id
+        self.target = target
+
+
+class JobStateUnavailable(JobError):
+    """The durable job store cannot be read completely and safely."""
+
+    def __init__(
+        self,
+        code: str = "state_corrupt",
+        *,
+        errors: Sequence["StoreScanError"] = (),
+    ) -> None:
+        super().__init__("job state is unavailable")
+        self.code = code
+        self.safe_message = "job state is unavailable"
+        self.errors = tuple(errors)
+
+
+class ManagedBindingError(JobError):
+    """A managed scheduler binding could not be proven; fail closed."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        text = message or f"managed binding rejected: {code}"
+        super().__init__(text)
+        self.code = code
+        self.safe_message = text
 
 
 class LockTimeout(JobError):
@@ -325,12 +398,117 @@ def _iso(timestamp: float | None) -> str | None:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
 
 
+@dataclass(frozen=True)
+class SchedulerObservation:
+    """Backward-compatible scheduler query result with explicit status.
+
+    A plain string (or ``None``) returned by a legacy :class:`Scheduler` is
+    still accepted; implementations may return this record instead to
+    distinguish an unavailable/inconclusive observation from a real terminal
+    state without ever guessing.
+    """
+
+    state: str | None = None
+    status: str = "ok"
+    code: str = ""
+
+
 def normalize_scheduler_state(state: object) -> str | None:
-    """Normalise a scheduler-reported state to an upper-case token."""
+    """Return the canonical leading Slurm state token.
+
+    Handles the documented ``CANCELLED by <uid>`` / ``CANCELLED+`` / ``CANCELED``
+    variants and ignores trailing parenthetical text.  Unknown text returns its
+    leading upper-case token; callers classify it conservatively.
+    """
     if state is None:
         return None
+    if isinstance(state, SchedulerObservation):
+        if state.status != "ok":
+            return None
+        state = state.state
+        if state is None:
+            return None
     text = str(state).strip().upper()
-    return text or None
+    if not text:
+        return None
+    paren = text.find("(")
+    if paren != -1:
+        text = text[:paren].strip()
+    if not text:
+        return None
+    token = text.split()[0].rstrip("+")
+    if token == "CANCELED":
+        token = "CANCELLED"
+    return token or None
+
+
+def scheduler_state_is_terminal(state: object) -> bool:
+    """Whether *state* is a definitive terminal Slurm state."""
+    normalized = normalize_scheduler_state(state)
+    return normalized in SCHEDULER_TERMINAL_STATES
+
+
+def scheduler_state_class(
+    state: object,
+) -> Literal["terminal", "pending", "running", "other", "unknown"]:
+    """Classify a scheduler state for lifecycle, inspection and accounting."""
+    normalized = normalize_scheduler_state(state)
+    if normalized is None:
+        return "unknown"
+    if normalized in SCHEDULER_TERMINAL_STATES:
+        return "terminal"
+    if normalized in SCHEDULER_PENDING_STATES:
+        return "pending"
+    if normalized in SCHEDULER_RUNNING_STATES:
+        return "running"
+    if normalized in SCHEDULER_OTHER_STATES:
+        return "other"
+    return "unknown"
+
+
+def normalize_scheduler_observation(value: object) -> SchedulerObservation:
+    """Coerce a legacy string/None or :class:`SchedulerObservation` result."""
+    if isinstance(value, SchedulerObservation):
+        status = value.status if isinstance(value.status, str) and value.status else "ok"
+        code = value.code if isinstance(value.code, str) else ""
+        state = value.state
+        if state is not None and not isinstance(state, str):
+            state = str(state)
+        return SchedulerObservation(state=state, status=status, code=code)
+    if isinstance(value, Mapping):
+        raw_state = value.get("state")
+        raw_status = value.get("status", "ok")
+        raw_code = value.get("code", "")
+        return SchedulerObservation(
+            state=(
+                raw_state
+                if raw_state is None or isinstance(raw_state, str)
+                else str(raw_state)
+            ),
+            status=(
+                raw_status
+                if isinstance(raw_status, str) and raw_status
+                else "ok"
+            ),
+            code=raw_code if isinstance(raw_code, str) else "",
+        )
+    if value is None:
+        return SchedulerObservation(
+            state=None, status="unavailable", code="no_observation"
+        )
+    state = value if isinstance(value, str) else str(value)
+    if not state.strip():
+        return SchedulerObservation(
+            state=None, status="unavailable", code="empty_observation"
+        )
+    return SchedulerObservation(state=state, status="ok", code="")
+
+
+def scheduler_observation_state(observation: SchedulerObservation) -> str | None:
+    """Return the canonical state only for an affirmative ``ok`` observation."""
+    if observation.status != "ok":
+        return None
+    return normalize_scheduler_state(observation.state)
 
 
 def validate_job_id(job_id: object) -> str:
@@ -510,6 +688,16 @@ class JobRecord:
     deployment_identity: dict[str, Any] = field(default_factory=dict)
     recipe_build_revision: str | None = None
     requested_selectors: dict[str, Any] = field(default_factory=dict)
+    # -- additive remediation fields (schema 1/2/3 compatible) --------------
+    revision: int = 0
+    scheduler_status: str | None = None
+    scheduler_code: str | None = None
+    auth_verified: bool = False
+    auth_verified_at: float | None = None
+    scheduler_running_at: float | None = None
+    deployment_binding_digest: str | None = None
+    host_key_adopted_fingerprint: str | None = None
+    host_key_adopted_at: float | None = None
 
     def __post_init__(self) -> None:
         validate_job_id(self.job_id)
@@ -615,6 +803,32 @@ class JobRecord:
         self.requested_selectors = _plain_json_value(
             self.requested_selectors, what="requested_selectors"
         )
+        if isinstance(self.revision, bool) or not isinstance(self.revision, int) or self.revision < 0:
+            raise JobError("revision must be a non-negative integer")
+        if not isinstance(self.auth_verified, bool):
+            raise JobError("auth_verified must be a boolean")
+        for attr in ("scheduler_status", "scheduler_code", "deployment_binding_digest"):
+            value = getattr(self, attr)
+            if value is not None and (
+                not isinstance(value, str)
+                or not value
+                or any(ch in value for ch in ("\x00", "\r", "\n"))
+            ):
+                raise JobError(f"{attr} must be a non-empty string or None")
+        if self.host_key_adopted_fingerprint is not None:
+            if (
+                not isinstance(self.host_key_adopted_fingerprint, str)
+                or not _HOST_KEY_FINGERPRINT_RE.match(
+                    self.host_key_adopted_fingerprint
+                )
+            ):
+                raise JobError("host_key_adopted_fingerprint must look like 'SHA256:...'")
+        for attr in ("auth_verified_at", "scheduler_running_at", "host_key_adopted_at"):
+            value = getattr(self, attr)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise JobError(f"{attr} must be a timestamp or None")
         if self.owner_bucket is None:
             self.owner_bucket = self.owner_client_id
         if not isinstance(self.owner_bucket, str) or not self.owner_bucket:
@@ -718,6 +932,15 @@ class JobRecord:
             "deployment_identity": dict(self.deployment_identity),
             "recipe_build_revision": self.recipe_build_revision,
             "requested_selectors": dict(self.requested_selectors),
+            "revision": self.revision,
+            "scheduler_status": self.scheduler_status,
+            "scheduler_code": self.scheduler_code,
+            "auth_verified": self.auth_verified,
+            "auth_verified_at": self.auth_verified_at,
+            "scheduler_running_at": self.scheduler_running_at,
+            "deployment_binding_digest": self.deployment_binding_digest,
+            "host_key_adopted_fingerprint": self.host_key_adopted_fingerprint,
+            "host_key_adopted_at": self.host_key_adopted_at,
         }
 
     @classmethod
@@ -846,12 +1069,738 @@ class JobRecord:
             ready_at=payload.get("ready_at"),
             terminal_at=payload.get("terminal_at"),
             schema_version=schema_version,
+            revision=payload.get("revision", 0),
+            scheduler_status=payload.get("scheduler_status"),
+            scheduler_code=payload.get("scheduler_code"),
+            auth_verified=payload.get("auth_verified", False),
+            auth_verified_at=payload.get("auth_verified_at"),
+            scheduler_running_at=payload.get("scheduler_running_at"),
+            deployment_binding_digest=payload.get("deployment_binding_digest"),
+            host_key_adopted_fingerprint=payload.get(
+                "host_key_adopted_fingerprint"
+            ),
+            host_key_adopted_at=payload.get("host_key_adopted_at"),
             **extra,
         )
 
 
 # Convenience alias used by the frozen interface contract.
 DurableJobRecord = JobRecord
+
+
+# ---------------------------------------------------------------------------
+# Readiness, managed binding verification and accounting evidence
+# ---------------------------------------------------------------------------
+
+ACCOUNTING_TIME_TOLERANCE_SECONDS = 300.0
+ACCOUNTING_ORDER_TOLERANCE_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class JobReadiness:
+    """Separate scheduler, endpoint and authenticated-session readiness."""
+
+    scheduler_running: bool
+    endpoint_published: bool
+    authenticated_ready: bool
+    state: str
+
+
+def job_readiness(record: JobRecord) -> JobReadiness:
+    """Classify the three independent lifecycle phases of a job."""
+    state = record.state
+    scheduler_class = scheduler_state_class(record.scheduler_state)
+    scheduler_running = bool(
+        state != TERMINAL
+        and (
+            state in (STARTING, READY, STOPPING)
+            or scheduler_class == "running"
+        )
+    )
+    endpoint_published = bool(
+        state == READY and (record.relay_endpoint or record.container_endpoint)
+    )
+    authenticated_ready = bool(endpoint_published and record.auth_verified)
+    return JobReadiness(
+        scheduler_running=scheduler_running,
+        endpoint_published=endpoint_published,
+        authenticated_ready=authenticated_ready,
+        state=state,
+    )
+
+
+@dataclass(frozen=True)
+class ManagedBindingExpectation:
+    """The durable identity a scheduler binding row must prove."""
+
+    managed_job_id: str
+    correlation_token: str
+    target: str
+    queue: str | None
+    environment: str | None
+    cluster: str | None
+    scheduler_id: str | None
+    partition: str
+    job_name: str
+    site_user: str | None = None
+
+
+@dataclass(frozen=True)
+class ManagedBindingEvidence:
+    """Sanitized proof extracted from one verified scheduler binding row.
+
+    The correlation token/comment is deliberately absent: it is internal
+    evidence and must never appear in public job projections.
+    """
+
+    scheduler_id: str
+    state: str
+    normalized_state: str | None
+    partition: str
+    user: str | None
+    cluster: str | None
+    source: str
+
+
+def _is_plain_scheduler_id(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    return bool(_SCHEDULER_ID_RE.match(text))
+
+
+def _is_array_or_step_id(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    return bool(_ARRAY_OR_STEP_ID_RE.match(str(value).strip()))
+
+
+def _valid_site_user(value: object) -> bool:
+    return isinstance(value, str) and bool(_SITE_USER_RE.match(value.strip()))
+
+
+def managed_binding_expectation(
+    record: JobRecord,
+    *,
+    target_config: Any = None,
+    site_user: str | None = None,
+) -> ManagedBindingExpectation:
+    """Build the exact expectation for *record*, validating frozen context."""
+    if not isinstance(record, JobRecord):
+        raise ManagedBindingError("invalid_record", "binding requires a JobRecord")
+    validate_job_id(record.job_id)
+    if not record.correlation_token:
+        raise ManagedBindingError("binding_incomplete", "missing correlation token")
+    if not isinstance(record.partition, str) or not record.partition.strip():
+        raise ManagedBindingError("binding_incomplete", "missing partition")
+    partition = record.partition.strip()
+    cluster = record.cluster
+    if target_config is not None:
+        config_name = getattr(target_config, "name", None)
+        if config_name is not None and config_name != record.target:
+            raise ManagedBindingError("target_mismatch", "target context mismatch")
+        config_cluster = getattr(target_config, "cluster_id", None)
+        if config_cluster is not None:
+            if not isinstance(config_cluster, str) or not config_cluster.strip():
+                raise ManagedBindingError(
+                    "cluster_mismatch", "invalid target cluster id"
+                )
+            config_cluster = config_cluster.strip()
+            if cluster is not None and cluster != config_cluster:
+                raise ManagedBindingError("cluster_mismatch", "cluster context mismatch")
+            cluster = config_cluster
+        if site_user is None:
+            config_user = getattr(target_config, "user", None)
+            if isinstance(config_user, str) and config_user.strip():
+                site_user = config_user.strip()
+    if cluster is not None and (
+        not isinstance(cluster, str) or not cluster.strip()
+    ):
+        raise ManagedBindingError("cluster_mismatch", "invalid cluster")
+    if cluster is not None:
+        cluster = cluster.strip()
+    identity = record.deployment_identity if isinstance(record.deployment_identity, Mapping) else {}
+    for key, actual, expected_value in (
+        ("target", identity.get("target"), record.target),
+        ("queue", identity.get("queue"), record.queue),
+        ("environment", identity.get("environment"), record.environment),
+        ("partition", identity.get("partition"), partition),
+        (
+            "deployment_id",
+            identity.get("deployment_id"),
+            record.deployment_id,
+        ),
+    ):
+        if actual is not None and expected_value is not None and actual != expected_value:
+            raise ManagedBindingError("binding_mismatch", f"frozen {key} mismatch")
+    scheduler_id = record.slurm_job_id
+    if scheduler_id is not None:
+        if not _is_plain_scheduler_id(scheduler_id):
+            raise ManagedBindingError(
+                "invalid_scheduler_id", "managed scheduler id is not numeric"
+            )
+        scheduler_id = str(scheduler_id).strip()
+    if site_user is not None:
+        if not _valid_site_user(site_user):
+            raise ManagedBindingError("invalid_site_user", "invalid site user")
+        site_user = site_user.strip()
+    return ManagedBindingExpectation(
+        managed_job_id=record.job_id,
+        correlation_token=record.correlation_token,
+        target=record.target,
+        queue=record.queue,
+        environment=record.environment,
+        cluster=cluster,
+        scheduler_id=scheduler_id,
+        partition=partition,
+        job_name="computemcp-" + record.job_id,
+        site_user=site_user,
+    )
+
+
+def verify_managed_binding_row(
+    expectation: ManagedBindingExpectation,
+    row: Mapping[str, Any],
+) -> ManagedBindingEvidence | None:
+    """Verify one scheduler row against the complete managed binding.
+
+    Returns sanitized evidence only when every required field matches;
+    missing, mismatched, array/step or contradictory fields fail closed.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    sid_raw = row.get("scheduler_id")
+    if not _is_plain_scheduler_id(sid_raw):
+        return None
+    sid = str(sid_raw).strip()
+    if expectation.scheduler_id is not None and sid != expectation.scheduler_id:
+        return None
+    state_raw = row.get("state")
+    if not isinstance(state_raw, str):
+        return None
+    state = state_raw.strip()
+    if not state or len(state) > 128 or any(ord(ch) < 32 for ch in state):
+        return None
+    normalized_state = normalize_scheduler_state(state)
+    if normalized_state is None:
+        return None
+    partition_raw = row.get("partition")
+    if not isinstance(partition_raw, str):
+        return None
+    partition = partition_raw.strip().rstrip("*")
+    if not partition or partition != expectation.partition:
+        return None
+    # Managed job name: at least one canonical marker must be present and
+    # every present marker must agree.
+    name_ok = False
+    job_name = row.get("job_name")
+    if job_name is not None:
+        if not isinstance(job_name, str) or job_name != expectation.job_name:
+            return None
+        name_ok = True
+    managed_hint = row.get("managed_job_id")
+    if managed_hint is not None:
+        if not isinstance(managed_hint, str) or managed_hint != expectation.managed_job_id:
+            return None
+        name_ok = True
+    if not name_ok:
+        return None
+    # Durable correlation evidence: comment/correlation_token internal only.
+    token_ok = False
+    comment = row.get("comment")
+    if comment is not None:
+        if not isinstance(comment, str) or comment != expectation.correlation_token:
+            return None
+        token_ok = True
+    corr = row.get("correlation_token")
+    if corr is not None:
+        if not isinstance(corr, str) or corr != expectation.correlation_token:
+            return None
+        token_ok = True
+    if not token_ok:
+        return None
+    # Authenticated site user (shared UID is not ownership evidence alone).
+    row_user = row.get("user")
+    if row_user is not None:
+        if not _valid_site_user(row_user):
+            return None
+        row_user = row_user.strip()
+    if expectation.site_user is not None:
+        if row_user is None or row_user != expectation.site_user:
+            return None
+    # Cluster: the authenticated route binding may establish it when the row
+    # omits the field, but a present cluster must agree exactly.
+    row_cluster = row.get("cluster")
+    if row_cluster is not None:
+        if not isinstance(row_cluster, str) or not row_cluster.strip():
+            return None
+        row_cluster = row_cluster.strip()
+        if expectation.cluster is not None and row_cluster != expectation.cluster:
+            return None
+    cluster = row_cluster if row_cluster is not None else expectation.cluster
+    source_raw = row.get("source")
+    if source_raw is None:
+        source = (
+            "sacct"
+            if any(
+                key in row
+                for key in ("submit", "start", "end", "account", "elapsed", "exit_code")
+            )
+            else "squeue"
+        )
+    elif isinstance(source_raw, str) and source_raw in ("squeue", "sacct"):
+        source = source_raw
+    else:
+        return None
+    return ManagedBindingEvidence(
+        scheduler_id=sid,
+        state=state,
+        normalized_state=normalized_state,
+        partition=partition,
+        user=row_user,
+        cluster=cluster,
+        source=source,
+    )
+
+
+def _row_mentions_managed_binding(
+    expectation: ManagedBindingExpectation, row: Mapping[str, Any]
+) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    job_name = row.get("job_name")
+    if isinstance(job_name, str) and job_name == expectation.job_name:
+        return True
+    managed = row.get("managed_job_id")
+    if isinstance(managed, str) and managed == expectation.managed_job_id:
+        return True
+    comment = row.get("comment")
+    if isinstance(comment, str) and comment == expectation.correlation_token:
+        return True
+    corr = row.get("correlation_token")
+    if isinstance(corr, str) and corr == expectation.correlation_token:
+        return True
+    return False
+
+
+def verify_managed_binding_records(
+    expectation: ManagedBindingExpectation,
+    rows: Sequence[Mapping[str, Any]],
+) -> ManagedBindingEvidence | None:
+    """Return the one unique verified row, or ``None`` on ambiguity/absence.
+
+    Unrelated valid array/step rows are ignored; any row that mentions the
+    managed name/token with an array/step id is an ambiguity and fails closed.
+    A row for the expected scheduler id with foreign metadata also fails closed
+    rather than being skipped.
+    """
+    if rows is None:
+        return None
+    if isinstance(rows, Mapping):
+        rows = [rows]  # type: ignore[list-item]
+    evidence: list[ManagedBindingEvidence] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        sid_raw = row.get("scheduler_id")
+        if not _is_plain_scheduler_id(sid_raw):
+            if _row_mentions_managed_binding(expectation, row):
+                # Managed markers on an array/step/malformed id are ambiguous.
+                return None
+            if _is_array_or_step_id(sid_raw):
+                continue
+            # Ignore unrelated non-numeric rows only if they do not claim this
+            # managed identity; malformed input that mentions nothing cannot
+            # prove or disprove this binding.
+            continue
+        sid = str(sid_raw).strip()
+        mentions = _row_mentions_managed_binding(expectation, row)
+        if expectation.scheduler_id is not None:
+            if sid == expectation.scheduler_id:
+                checked = verify_managed_binding_row(expectation, row)
+                if checked is None:
+                    return None
+                evidence.append(checked)
+            elif mentions:
+                # A row carrying our managed name/token under another id is
+                # contradictory/recycled evidence.
+                return None
+            else:
+                continue
+        else:
+            if mentions:
+                checked = verify_managed_binding_row(expectation, row)
+                if checked is None:
+                    return None
+                evidence.append(checked)
+            else:
+                continue
+    if len(evidence) != 1:
+        return None
+    return evidence[0]
+
+
+def parse_scheduler_timestamp(value: object) -> float | None:
+    """Parse an epoch or an ISO-8601 timestamp with an explicit offset/Z.
+
+    Zone-less text, ``Unknown`` and any unparseable value return ``None``:
+    missing evidence is unknown, never affirmative.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.lower() in {"unknown", "none", "n/a", "na", "null", "-"}:
+        return None
+    if re.match(r"^[+-]?[0-9]+(?:\.[0-9]+)?$", text):
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+        return number if math.isfinite(number) else None
+    iso = text
+    if iso.endswith(("Z", "z")):
+        iso = iso[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    try:
+        timestamp = parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return timestamp if math.isfinite(timestamp) else None
+
+
+def accounting_cancelled_before_start(state: object) -> bool:
+    """Whether *state* is a definitive cancellation that may lack a start."""
+    return normalize_scheduler_state(state) == "CANCELLED"
+
+
+def accounting_timestamp_order(
+    submit: float | None,
+    start: float | None,
+    end: float | None,
+    *,
+    cancelled_before_start: bool = False,
+    tolerance: float = ACCOUNTING_ORDER_TOLERANCE_SECONDS,
+) -> bool:
+    """Validate scheduler submit <= start <= end ordering with tolerance."""
+    if submit is None or end is None:
+        return False
+    tol = max(0.0, float(tolerance))
+    if end < submit - tol:
+        return False
+    if start is None:
+        return bool(cancelled_before_start)
+    if start < submit - tol:
+        return False
+    if end < start - tol:
+        return False
+    return True
+
+
+def _record_timestamp(record: JobRecord, name: str) -> float | None:
+    value = getattr(record, name, None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def accounting_interval_matches(
+    record: JobRecord,
+    submit: float | None,
+    start: float | None,
+    end: float | None,
+    *,
+    now: float | None = None,
+    tolerance: float = ACCOUNTING_TIME_TOLERANCE_SECONDS,
+) -> bool:
+    """Bounds-check scheduler accounting times against the job record."""
+    if submit is None or end is None:
+        return False
+    tol = max(0.0, float(tolerance))
+    created = _record_timestamp(record, "created_at")
+    if created is None:
+        return False
+    lower = created - tol
+    if submit < lower or end < lower:
+        return False
+    if start is not None and start < lower:
+        return False
+    submitted = _record_timestamp(record, "submitted_at")
+    if submitted is not None and submit > submitted + tol:
+        return False
+    terminal = _record_timestamp(record, "terminal_at")
+    upper_base = (
+        terminal
+        if terminal is not None
+        else (time.time() if now is None else float(now))
+    )
+    upper = upper_base + tol
+    if end > upper:
+        return False
+    if start is not None and start > upper:
+        return False
+    return True
+
+
+def accounting_evidence_matches(
+    record: JobRecord,
+    evidence: ManagedBindingEvidence | None,
+    row: Mapping[str, Any],
+    *,
+    expected: ManagedBindingExpectation,
+    now: float | None = None,
+) -> bool:
+    """Return True only for definitive, identity-bound accounting evidence.
+
+    Missing/unparseable timing or identity evidence is unknown and returns
+    False; cancelled-before-start is accepted only with a definitive cancel
+    state, identity, parseable submit/end and valid bounds.
+    """
+    if not isinstance(record, JobRecord):
+        return False
+    if not isinstance(evidence, ManagedBindingEvidence):
+        return False
+    if not isinstance(row, Mapping):
+        return False
+    if expected.managed_job_id != record.job_id:
+        return False
+    if expected.correlation_token != record.correlation_token:
+        return False
+    if expected.target != record.target:
+        return False
+    if expected.partition != record.partition:
+        return False
+    if not evidence.scheduler_id or not _is_plain_scheduler_id(evidence.scheduler_id):
+        return False
+    if record.slurm_job_id is not None and str(record.slurm_job_id) != evidence.scheduler_id:
+        return False
+    if expected.scheduler_id is not None and expected.scheduler_id != evidence.scheduler_id:
+        return False
+    verified = verify_managed_binding_row(expected, row)
+    if verified is None:
+        return False
+    if verified.scheduler_id != evidence.scheduler_id:
+        return False
+    if verified.normalized_state != evidence.normalized_state:
+        return False
+    if verified.source != "sacct" or evidence.source != "sacct":
+        # Accounting requires the submit identity fields of the accounting row.
+        return False
+    state = verified.normalized_state
+    if state is None:
+        return False
+    submit = parse_scheduler_timestamp(row.get("submit"))
+    start = parse_scheduler_timestamp(row.get("start"))
+    end = parse_scheduler_timestamp(row.get("end"))
+    if submit is None or end is None:
+        return False
+    cancelled_before_start = start is None
+    if cancelled_before_start and not accounting_cancelled_before_start(state):
+        return False
+    if not accounting_timestamp_order(
+        submit,
+        start,
+        end,
+        cancelled_before_start=cancelled_before_start,
+    ):
+        return False
+    if not accounting_interval_matches(record, submit, start, end, now=now):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Pending-trust one-time host-key binding
+# ---------------------------------------------------------------------------
+
+
+def deployment_identity_binding_digest(identity: Mapping[str, object]) -> str:
+    """Canonical digest of a frozen deployment identity.
+
+    Uses :func:`compute_mcp.slurm_policy.deployment_identity_digest` when that
+    helper is available so gateway/slurm_policy and jobs agree byte-for-byte;
+    otherwise computes the same canonical JSON SHA-256 representation.
+    """
+    if not isinstance(identity, Mapping):
+        raise ManagedBindingError("invalid_identity", "identity must be a mapping")
+    try:
+        from . import slurm_policy as _policy
+    except Exception:  # pragma: no cover - defensive
+        _policy = None
+    digest_fn = getattr(_policy, "deployment_identity_digest", None)
+    if callable(digest_fn):
+        return str(digest_fn(identity))
+    normalized = _plain_json_value(identity, what="deployment_identity")
+    payload = json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def _validate_pending_fingerprint(fingerprint: object) -> str:
+    if not isinstance(fingerprint, str):
+        raise ManagedBindingError("invalid_fingerprint", "fingerprint is required")
+    text = fingerprint.strip()
+    if not _HOST_KEY_FINGERPRINT_RE.match(text):
+        raise ManagedBindingError(
+            "invalid_fingerprint", "fingerprint must look like 'SHA256:...'"
+        )
+    return text
+
+
+def bind_pending_host_key(
+    record: JobRecord,
+    *,
+    fingerprint: str,
+    expected_identity: Mapping[str, object] | None = None,
+    now: float | None = None,
+) -> JobRecord:
+    """Return a record with the verified pin atomically bound once.
+
+    Pure helper for the operator-only gateway flow: the caller persists the
+    returned record with :meth:`JobStore.mutate_record` under its revision
+    guard.  It never copies a pin onto a stale/conflicting identity, never
+    relaxes host-key verification and never changes the scheduler binding.
+    """
+    if not isinstance(record, JobRecord):
+        raise ManagedBindingError("invalid_record", "binding requires a JobRecord")
+    if record.schema_version < 3:
+        raise ManagedBindingError(
+            "binding_incomplete", "pending-trust binding requires a schema-3 job"
+        )
+    if not isinstance(record.deployment_identity, Mapping) or not record.deployment_identity:
+        raise ManagedBindingError(
+            "binding_incomplete", "job has no frozen deployment identity"
+        )
+    if record.state in (TERMINAL, STOPPING):
+        raise ManagedBindingError(
+            "not_pending", "only an active pending-trust job can be bound"
+        )
+    if not record.slurm_job_id or not _is_plain_scheduler_id(record.slurm_job_id):
+        raise ManagedBindingError(
+            "scheduler_id_required", "job has no scheduler id yet"
+        )
+    if not record.deployment_id or not record.environment or not record.partition:
+        raise ManagedBindingError(
+            "binding_incomplete", "frozen deployment identity is incomplete"
+        )
+    # Validate frozen target/partition/deployment consistency.
+    managed_binding_expectation(record)
+    pin = _validate_pending_fingerprint(fingerprint)
+    when = _now() if now is None else float(now)
+    identity = dict(record.deployment_identity)
+    if expected_identity is not None:
+        if not isinstance(expected_identity, Mapping):
+            raise ManagedBindingError(
+                "invalid_identity", "expected identity must be a mapping"
+            )
+        actual_cmp = {
+            key: value
+            for key, value in identity.items()
+            if key != "host_key_sha256"
+        }
+        expected_cmp = {
+            key: value
+            for key, value in expected_identity.items()
+            if key != "host_key_sha256"
+        }
+        if _plain_json_value(actual_cmp, what="deployment_identity") != _plain_json_value(
+            expected_cmp, what="deployment_identity"
+        ):
+            raise ManagedBindingError(
+                "stale_generation", "job identity does not match current config"
+            )
+    existing_pin = identity.get("host_key_sha256")
+    if existing_pin is not None:
+        if not isinstance(existing_pin, str) or not existing_pin.strip():
+            raise ManagedBindingError("binding_incomplete", "invalid existing pin")
+        existing_pin = existing_pin.strip()
+        if existing_pin != pin:
+            raise ManagedBindingError(
+                "binding_conflict", "job already has a different frozen pin"
+            )
+        if record.host_key_adopted_fingerprint not in (None, pin):
+            raise ManagedBindingError(
+                "binding_conflict", "job already adopted a different fingerprint"
+            )
+        # Idempotent retry after a successful commit (or an already-pinned
+        # job): never rebind a different key and never touch another job.
+        digest = record.deployment_binding_digest or deployment_identity_binding_digest(
+            identity
+        )
+        return replace(
+            record,
+            deployment_binding_digest=digest,
+            host_key_adopted_fingerprint=pin,
+            host_key_adopted_at=(
+                record.host_key_adopted_at
+                if record.host_key_adopted_at is not None
+                else when
+            ),
+            auth_verified=False,
+            auth_verified_at=None,
+            updated_at=when,
+        )
+    if record.host_key_adopted_fingerprint is not None:
+        raise ManagedBindingError(
+            "binding_conflict", "job already used its one-time pin binding"
+        )
+    identity["host_key_sha256"] = pin
+    digest = deployment_identity_binding_digest(identity)
+    return replace(
+        record,
+        deployment_identity=identity,
+        deployment_binding_digest=digest,
+        host_key_adopted_fingerprint=pin,
+        host_key_adopted_at=when,
+        auth_verified=False,
+        auth_verified_at=None,
+        updated_at=when,
+    )
+
+
+def pending_host_key_binding_update(
+    record: JobRecord,
+    *,
+    fingerprint: str,
+    expected_identity: Mapping[str, object] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Sanitized field update for the gateway operator binding flow.
+
+    Contains no correlation token/comment and no client secret; persist the
+    fields under ``JobStore.mutate_record`` with the expected revision.
+    """
+    bound = bind_pending_host_key(
+        record,
+        fingerprint=fingerprint,
+        expected_identity=expected_identity,
+        now=now,
+    )
+    return {
+        "deployment_identity": dict(bound.deployment_identity),
+        "deployment_binding_digest": bound.deployment_binding_digest,
+        "host_key_adopted_fingerprint": bound.host_key_adopted_fingerprint,
+        "host_key_adopted_at": bound.host_key_adopted_at,
+        "auth_verified": bound.auth_verified,
+        "auth_verified_at": bound.auth_verified_at,
+        "updated_at": bound.updated_at,
+    }
 
 
 @dataclass(frozen=True)
@@ -1209,12 +2158,14 @@ def _active_private_records(
 
 def usage_report(
     snapshot: Any,
-    records: Iterable[JobRecord],
+    records: Iterable[JobRecord] | JobStoreSnapshot,
     principal: str,
     target: str,
 ) -> dict[str, Any]:
     """Sanitized per-principal quota usage for preview/status/CLI.
 
+    ``records`` may be a :class:`JobStoreSnapshot`; an incomplete snapshot
+    returns the sanitized unavailable shape and never numeric/zero capacity.
     Return shape::
 
         {
@@ -1240,7 +2191,12 @@ def usage_report(
         queue_visible,
     )
 
-    records_list = list(records)
+    if isinstance(records, JobStoreSnapshot):
+        if not records.complete:
+            return unavailable_usage_report()
+        records_list = list(records.records)
+    else:
+        records_list = list(records)
     cfg = snapshot.config
     target_cfg = cfg.targets.get(target)
     client_cfg = cfg.clients.get(principal)
@@ -1490,6 +2446,80 @@ class _FileLock:
         self.release()
 
 
+@dataclass(frozen=True)
+class StoreScanError:
+    """Sanitized description of one unreadable/invalid job state entry."""
+
+    job_id: str
+    code: str
+
+
+@dataclass(frozen=True)
+class JobStoreSnapshot:
+    """One coherent validated scan of the durable job store."""
+
+    records: tuple[JobRecord, ...]
+    errors: tuple[StoreScanError, ...]
+
+    @property
+    def complete(self) -> bool:
+        return not self.errors
+
+    def require_complete(self) -> tuple[JobRecord, ...]:
+        if self.errors:
+            raise JobStateUnavailable("state_corrupt", errors=self.errors)
+        return self.records
+
+
+@dataclass(frozen=True)
+class RecordUpdate:
+    """Result of a guarded compare-and-set record mutation."""
+
+    applied: bool
+    record: JobRecord
+    conflict: bool = False
+
+
+class _ScanFailure(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _read_job_payload(path: Path) -> dict[str, Any]:
+    """Read one ``job.json`` and classify failures with sanitized codes."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except FileNotFoundError:
+        raise _ScanFailure("missing_state") from None
+    except PermissionError:
+        raise _ScanFailure("unreadable") from None
+    except (OSError, UnicodeError):
+        raise _ScanFailure("unreadable") from None
+    except ValueError:
+        raise _ScanFailure("invalid_json") from None
+    if not isinstance(payload, dict):
+        raise _ScanFailure("invalid_json")
+    return payload
+
+
+def _immutable_record_identity(record: JobRecord) -> tuple[Any, ...]:
+    return (
+        record.job_id,
+        record.target,
+        record.owner_client_id,
+        record.kind,
+        record.correlation_token,
+        record.deployment_id,
+    )
+
+
+def unavailable_usage_report(code: str = "state_corrupt") -> dict[str, Any]:
+    """Sanitized unavailable report: never numeric/zero remaining capacity."""
+    return {"unavailable": True, "code": code}
+
+
 class JobStore:
     """Crash-consistent, filesystem-backed job records under a state root.
 
@@ -1568,26 +2598,166 @@ class JobStore:
         except (JobNotFound, JobError, OSError):
             return None
 
-    def scan(self) -> list[JobRecord]:
-        """Load every valid job record; corrupted entries are reported and skipped."""
-        self.last_scan_errors = []
+    def snapshot(self) -> JobStoreSnapshot:
+        """Read the store once into a validated, all-or-nothing snapshot.
+
+        Invalid/missing/malformed/unreadable job directories are reported with
+        sanitized codes; callers must not treat a partial record tuple as zero
+        usage.  ``last_scan_errors`` remains a compatibility mirror only.
+        """
         records: list[JobRecord] = []
-        if not self.jobs_dir.is_dir():
-            return records
-        for entry in os.scandir(self.jobs_dir):
-            if not entry.is_dir(follow_symlinks=False):
-                continue
+        errors: list[StoreScanError] = []
+        try:
+            if self.jobs_dir.is_dir():
+                entries = list(os.scandir(self.jobs_dir))
+            else:
+                entries = []
+        except OSError:
+            entries = []
+            errors.append(StoreScanError(job_id="", code="unreadable"))
+        for entry in entries:
             if not _JOB_ID_RE.match(entry.name):
                 continue
             try:
-                records.append(self.load_record(entry.name))
-            except Exception as exc:  # noqa: BLE001 - reconciliation must continue
-                self.last_scan_errors.append((entry.name, str(exc)))
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                errors.append(StoreScanError(entry.name, "unreadable"))
+                continue
+            if not is_dir:
+                errors.append(StoreScanError(entry.name, "unreadable"))
+                continue
+            try:
+                payload = _read_job_payload(Path(entry.path) / "job.json")
+            except _ScanFailure as exc:
+                errors.append(StoreScanError(entry.name, exc.code))
+                continue
+            except Exception:  # noqa: BLE001 - sanitize every read failure
+                errors.append(StoreScanError(entry.name, "unreadable"))
+                continue
+            try:
+                records.append(JobRecord.from_dict(payload))
+            except Exception:  # noqa: BLE001 - malformed/invalid record schema
+                errors.append(StoreScanError(entry.name, "invalid_record"))
         records.sort(key=lambda item: item.created_at)
-        return records
+        errors.sort(key=lambda item: (item.job_id, item.code))
+        snapshot = JobStoreSnapshot(tuple(records), tuple(errors))
+        self.last_scan_errors = [(item.job_id, item.code) for item in errors]
+        return snapshot
+
+    def scan(self) -> list[JobRecord]:
+        """Compatibility wrapper returning valid records from one snapshot."""
+        return list(self.snapshot().records)
 
     def list_jobs(self) -> list[JobRecord]:
         return self.scan()
+
+    def find_by_scheduler_id(
+        self,
+        slurm_job_id: object,
+        *,
+        target: str | None = None,
+        cluster: str | None = None,
+    ) -> JobRecord | None:
+        """Resolve a legacy numeric scheduler id, strictly target-scoped.
+
+        Never first-matches across targets or terminal history: the target is
+        mandatory and any ambiguity (zero/multiple matching records) is
+        refused with :class:`AmbiguousJobMatch` (missing returns ``None``).
+        """
+        if not _is_plain_scheduler_id(slurm_job_id):
+            raise AmbiguousJobMatch(slurm_job_id, target)
+        if not isinstance(target, str) or not target:
+            raise JobError("legacy scheduler id lookup requires a target scope")
+        wanted = str(slurm_job_id).strip()
+        snapshot = self.snapshot()
+        if not snapshot.complete:
+            raise JobStateUnavailable("state_corrupt", errors=snapshot.errors)
+        matches = [
+            record
+            for record in snapshot.records
+            if record.slurm_job_id == wanted
+            and record.target == target
+            and (cluster is None or record.cluster == cluster)
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise AmbiguousJobMatch(slurm_job_id, target)
+        return matches[0]
+
+    def resolve_job_reference(
+        self,
+        job_reference: JobRecord | str,
+        *,
+        target: str | None = None,
+        cluster: str | None = None,
+    ) -> JobRecord:
+        """Resolve an exact JobRecord/managed job id, or a scoped numeric id."""
+        if isinstance(job_reference, JobRecord):
+            record = job_reference
+        elif isinstance(job_reference, str):
+            text = job_reference.strip()
+            if not text:
+                raise InvalidJobId(job_reference)
+            if _JOB_ID_RE.match(text):
+                record = self.load_record(text)
+            elif _is_plain_scheduler_id(text):
+                record = self.find_by_scheduler_id(
+                    text, target=target, cluster=cluster
+                )
+                if record is None:
+                    raise JobNotFound(text)
+                return record
+            else:
+                raise AmbiguousJobMatch(job_reference, target)
+        else:
+            raise InvalidJobId(job_reference)
+        if target is not None and record.target != target:
+            raise ManagedBindingError("target_mismatch", "record target mismatch")
+        if cluster is not None:
+            if record.cluster is None or record.cluster != cluster:
+                raise ManagedBindingError("cluster_mismatch", "record cluster mismatch")
+        return record
+
+    def mutate_record(
+        self,
+        job_id: str,
+        *,
+        expected_revision: int | None,
+        mutate: Callable[[JobRecord], JobRecord | None],
+        now: float | None = None,
+    ) -> RecordUpdate:
+        """Guarded compare-and-set mutation of one durable record.
+
+        The pool guard (when pooled) is acquired before the per-job lock; no
+        scheduler/network I/O ever runs while either lock is held by the
+        manager.  A stale revision returns ``conflict=True`` without writing.
+        """
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        when = _now() if now is None else float(now)
+        with self._record_guard(outer):
+            current = self.load_record(job_id)
+            if (
+                expected_revision is not None
+                and current.revision != expected_revision
+            ):
+                return RecordUpdate(applied=False, record=current, conflict=True)
+            before_identity = _immutable_record_identity(current)
+            old_revision = current.revision
+            result = mutate(current)
+            if result is None:
+                return RecordUpdate(applied=False, record=current)
+            if not isinstance(result, JobRecord):
+                raise JobError("record mutator must return a JobRecord or None")
+            if result.job_id != job_id:
+                raise JobError("record mutator changed the job id")
+            if _immutable_record_identity(result) != before_identity:
+                raise JobError("record mutator changed immutable job identity")
+            result.revision = old_revision + 1
+            result.updated_at = when
+            self.save_record(result)
+            return RecordUpdate(applied=True, record=result)
 
     def iter_job_ids(self) -> Iterable[str]:
         for record in self.scan():
@@ -1791,15 +2961,11 @@ class JobStore:
     @contextlib.contextmanager
     def _record_guard(self, record: JobRecord):
         """Serialize record mutations: pool guard first, then job lock."""
-        if record.pool_id:
-            with self.pool_lock(record.pool_id).hold():
-                yield
-            return
-        lock = self.acquire_lock(record.job_id, timeout=10.0)
-        try:
+        with contextlib.ExitStack() as stack:
+            if record.pool_id:
+                stack.enter_context(self.pool_lock(record.pool_id).hold())
+            stack.enter_context(self.acquire_lock(record.job_id, timeout=10.0))
             yield
-        finally:
-            lock.release()
 
     def _settings_bytes(self, settings: Mapping[str, Any]) -> bytes:
         lines = []
@@ -1952,6 +3118,7 @@ class JobStore:
                 "authoritative": True,
             },
         )
+        record.revision += 1
         self.save_record(record)
         return record
 
@@ -2072,9 +3239,10 @@ class JobStore:
         else:
             lock_cm = self.quota_lock(principal, target)
         with lock_cm:
-            records = self.scan()
-            if self.last_scan_errors:
+            store_snapshot = self.snapshot()
+            if not store_snapshot.complete:
                 return Admission(ADMISSION_DENIED, code="state_corrupt")
+            records = list(store_snapshot.records)
 
             if plan.policy_revision != snapshot.revision:
                 return Admission(ADMISSION_DENIED, code="stale_policy")
@@ -2738,6 +3906,7 @@ class JobStore:
             )
             record.updated_at = when
             record.uncertainty_code = None
+            record.revision += 1
             self.save_record(record)
             return Admission(
                 ADMISSION_RESERVED,
@@ -2768,6 +3937,7 @@ class JobStore:
                 record.uncertainty_code = "scheduler_id_conflict"
                 record.updated_at = when
                 self._update_submission(record, now=when, status="unknown")
+                record.revision += 1
                 self.save_record(record)
                 return record
             record.slurm_job_id = sid
@@ -2796,6 +3966,7 @@ class JobStore:
                 dispatch_state="submitted",
                 accepted_at=when,
             )
+            record.revision += 1
             self.save_record(record)
             return record
 
@@ -2831,6 +4002,7 @@ class JobStore:
                 status="unknown",
                 uncertainty_code=code,
             )
+            record.revision += 1
             self.save_record(record)
             return record
 
@@ -2851,6 +4023,7 @@ class JobStore:
                 if record.charged:
                     record.charged = False
                     record.updated_at = when
+                    record.revision += 1
                     self.save_record(record)
                 return record
             transition(record, TERMINAL, reason=reason, now=when)
@@ -2874,6 +4047,7 @@ class JobStore:
                 status="rejected",
                 dispatch_state="rejected",
             )
+            record.revision += 1
             self.save_record(record)
             return record
 
@@ -2896,6 +4070,7 @@ class JobStore:
                 if record.charged:
                     record.charged = False
                     record.updated_at = when
+                    record.revision += 1
                     self.save_record(record)
                 return record
             if slurm_job_id is not None:
@@ -2932,6 +4107,7 @@ class JobStore:
                 dispatch_state="terminal",
                 terminal_reason=record.terminal_reason,
             )
+            record.revision += 1
             self.save_record(record)
             return record
 
@@ -3630,16 +4806,73 @@ class Scheduler(Protocol):
     """Injectable scheduler boundary used by :class:`JobManager`.
 
     ``submit`` returns the numeric scheduler job id (a ``"<id>;<cluster>"``
-    tuple is also accepted).  Implementations should raise
-    :class:`SchedulerRejected` only when the scheduler *definitely* refused the
-    job; any other error is treated as an ambiguous outcome.
+    tuple is also accepted).  ``query``/``cancel`` receive the exact
+    :class:`JobRecord` so implementations resolve by unique managed identity
+    (target/cluster/scheduler id/generation) instead of scanning numeric ids.
+    Legacy adapters that only accept a string remain supported when the
+    method signature clearly takes a scheduler id; managed records must not
+    use numeric lookup.  Implementations should raise :class:`SchedulerRejected`
+    only when the scheduler *definitely* refused the job; any other error is
+    treated as an ambiguous outcome.
     """
 
     def submit(self, record: JobRecord) -> str: ...
 
-    def query(self, slurm_job_id: str) -> str | None: ...
+    def query(self, record: JobRecord) -> str | None | SchedulerObservation: ...
 
-    def cancel(self, slurm_job_id: str) -> None: ...
+    def cancel(self, record: JobRecord) -> None: ...
+
+
+def _scheduler_method_uses_record(scheduler: object, method_name: str) -> bool:
+    """Decide whether a scheduler adapter accepts a JobRecord.
+
+    New implementations take the exact record.  Legacy doubles/gateway
+    adapters that clearly take ``slurm_job_id: str`` keep receiving the
+    numeric string until their caller is updated.  A scheduler may also set
+    ``accepts_record_identity = True/False`` explicitly.
+    """
+    override = getattr(scheduler, "accepts_record_identity", None)
+    if isinstance(override, bool):
+        return override
+    method = getattr(scheduler, method_name, None)
+    if method is None:
+        return False
+    try:
+        signature = inspect.signature(method)
+    except (TypeError, ValueError):
+        return True
+    params = [
+        param
+        for param in signature.parameters.values()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        and param.name != "self"
+    ]
+    if not params:
+        return True
+    param = params[0]
+    annotation = param.annotation
+    if annotation is not inspect.Parameter.empty:
+        text = (
+            annotation
+            if isinstance(annotation, str)
+            else getattr(annotation, "__name__", str(annotation))
+        )
+        lowered = text.lower()
+        if "record" in lowered:
+            return True
+        if lowered in ("str", "str | none", "optional[str]", "typing.optional[str]"):
+            return False
+    name = param.name.lower()
+    if "record" in name:
+        return True
+    if name in ("slurm_job_id", "slurm_id", "slurm_job", "job_id"):
+        return False
+    return True
 
 
 def _split_submit_result(result: Any) -> tuple[str, str | None]:
@@ -3810,6 +5043,48 @@ class JobManager:
             result = await result
         return result
 
+    def _scheduler_accepts_record(self, method_name: str) -> bool:
+        return _scheduler_method_uses_record(self.scheduler, method_name)
+
+    async def _query_scheduler(self, record: JobRecord) -> SchedulerObservation:
+        method = self.scheduler.query
+        argument: Any = (
+            record
+            if self._scheduler_accepts_record("query")
+            else record.slurm_job_id
+        )
+        result = await self._call(method, argument)
+        return normalize_scheduler_observation(result)
+
+    async def _cancel_scheduler(self, record: JobRecord) -> None:
+        method = self.scheduler.cancel
+        argument: Any = (
+            record
+            if self._scheduler_accepts_record("cancel")
+            else record.slurm_job_id
+        )
+        await self._call(method, argument)
+
+    @staticmethod
+    def _observation_identity(record: JobRecord) -> tuple[Any, ...]:
+        try:
+            identity_text = json.dumps(
+                record.deployment_identity,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+        except (TypeError, ValueError):
+            identity_text = repr(record.deployment_identity)
+        return (
+            record.job_id,
+            record.slurm_job_id,
+            record.generation,
+            record.correlation_token,
+            record.deployment_id,
+            identity_text,
+        )
+
     def _find_by_token(self, token: str) -> str | None:
         finder = getattr(self.scheduler, "find_by_token", None)
         if finder is None:
@@ -3862,30 +5137,59 @@ class JobManager:
             "updated_at": self._now(),
         }
 
-    def _scheduler_payload(self, record: JobRecord, state: str | None) -> dict[str, Any]:
+    def _scheduler_payload(
+        self, record: JobRecord, state: str | None, *, now: float | None = None
+    ) -> dict[str, Any]:
         return {
             "slurm_job_id": record.slurm_job_id,
             "cluster": record.cluster,
             "scheduler_state": state,
-            "updated_at": self._now(),
+            "managed_job_id": record.job_id,
+            "scheduler_binding": record.scheduler_binding,
+            "updated_at": self._now() if now is None else float(now),
         }
 
-    def _persist_terminal(self, record: JobRecord, reason: str) -> None:
-        transition(record, TERMINAL, reason=reason, now=self._now())
-        record.charged = False
-        record.uncertainty_code = None
-        self.store.save_terminal(
+    def _persist_terminal(self, record: JobRecord, reason: str) -> JobRecord:
+        """Persist a definitive terminal outcome under CAS (legacy path)."""
+        when = self._now()
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state != TERMINAL:
+                transition(current, TERMINAL, reason=reason, now=when)
+                current.charged = False
+                current.uncertainty_code = None
+                self.store.save_terminal(
+                    current.job_id,
+                    {
+                        "state": current.state,
+                        "reason": current.terminal_reason,
+                        "scheduler_state": current.scheduler_state,
+                        "slurm_job_id": current.slurm_job_id,
+                        "at": current.terminal_at,
+                        "authoritative": True,
+                    },
+                )
+                self.store._update_submission(
+                    current,
+                    now=when,
+                    status="rejected",
+                    dispatch_state="rejected",
+                    terminal_reason=current.terminal_reason,
+                )
+                return current
+            if current.charged:
+                current.charged = False
+                current.uncertainty_code = None
+                return current
+            return None
+
+        update = self.store.mutate_record(
             record.job_id,
-            {
-                "state": record.state,
-                "reason": record.terminal_reason,
-                "scheduler_state": record.scheduler_state,
-                "slurm_job_id": record.slurm_job_id,
-                "at": record.terminal_at,
-                "authoritative": True,
-            },
+            expected_revision=record.revision,
+            mutate=mutate,
+            now=when,
         )
-        self.store.save_record(record)
+        return update.record
 
     # -- submission ---------------------------------------------------------
 
@@ -3894,6 +5198,8 @@ class JobManager:
         if not isinstance(request, JobRequest):
             raise TypeError("submit() expects a JobRequest")
         await self.ensure_reconciled()
+        if not self.store.snapshot().complete:
+            raise AdmissionDenied("state_corrupt")
         signature = _request_signature_of(request)
 
         async with self._submit_lock:
@@ -3934,60 +5240,81 @@ class JobManager:
         try:
             result = await self._call(self.scheduler.submit, record)
         except SchedulerRejected as exc:
-            self._persist_terminal(record, f"scheduler_rejected: {exc}")
-            self.store.save_submission(
-                record.job_id, self._submission_payload(record, "rejected")
+            rejected = self._persist_terminal(
+                record, f"scheduler_rejected: {exc}"
             )
             await self.quota.release(record.job_id, definitive=True)
-            raise SubmissionRejected(record, exc) from exc
+            raise SubmissionRejected(rejected, exc) from exc
         except Exception as exc:  # noqa: BLE001 - outcome is ambiguous
-            transition(
-                record,
-                SUBMISSION_UNKNOWN,
-                reason=f"submit_error: {exc!r}",
-                now=self._now(),
+            reason = f"submit_error: {exc!r}"
+            when = self._now()
+
+            def uncertain_mutate(current: JobRecord) -> JobRecord | None:
+                if current.state == TERMINAL:
+                    return None
+                current.uncertainty_code = "submit_uncertain"
+                if current.state == SUBMITTING:
+                    transition(
+                        current,
+                        SUBMISSION_UNKNOWN,
+                        reason=reason,
+                        now=when,
+                    )
+                self.store.save_submission(
+                    current.job_id, self._submission_payload(current, "unknown")
+                )
+                return current
+
+            update = self.store.mutate_record(
+                record.job_id,
+                expected_revision=record.revision,
+                mutate=uncertain_mutate,
+                now=when,
             )
-            record.uncertainty_code = "submit_uncertain"
-            self.store.save_record(record)
-            self.store.save_submission(
-                record.job_id, self._submission_payload(record, "unknown")
-            )
+            record = update.record
             await self.quota.mark(record.job_id, record.state)
             raise SubmissionUncertain(record, exc) from exc
 
         slurm_job_id, cluster = _split_submit_result(result)
         if not _valid_slurm_id(slurm_job_id):
-            transition(
-                record,
-                SUBMISSION_UNKNOWN,
-                reason=f"invalid_scheduler_id: {result!r}",
-                now=self._now(),
+            reason = f"invalid_scheduler_id: {result!r}"
+            when = self._now()
+
+            def invalid_mutate(current: JobRecord) -> JobRecord | None:
+                if current.state == TERMINAL:
+                    return None
+                current.uncertainty_code = "invalid_scheduler_id"
+                if current.state == SUBMITTING:
+                    transition(
+                        current,
+                        SUBMISSION_UNKNOWN,
+                        reason=reason,
+                        now=when,
+                    )
+                self.store.save_submission(
+                    current.job_id, self._submission_payload(current, "unknown")
+                )
+                return current
+
+            update = self.store.mutate_record(
+                record.job_id,
+                expected_revision=record.revision,
+                mutate=invalid_mutate,
+                now=when,
             )
-            record.uncertainty_code = "invalid_scheduler_id"
-            self.store.save_record(record)
-            self.store.save_submission(
-                record.job_id, self._submission_payload(record, "unknown")
-            )
+            record = update.record
             await self.quota.mark(record.job_id, record.state)
             raise SubmissionUncertain(record, ValueError("invalid scheduler job id"))
 
         # ---- crash window: scheduler accepted, numeric id not yet persisted.
         self._phase("after_submit_accept", record)
-
-        record.slurm_job_id = slurm_job_id
-        record.cluster = cluster
-        transition(record, PENDING, now=self._now())
-        self.store.save_scheduler(
-            record.job_id, self._scheduler_payload(record, None)
+        acked = self.store.record_ack(
+            record.job_id, slurm_job_id, cluster, now=self._now()
         )
-        self.store.save_submission(
-            record.job_id, self._submission_payload(record, "accepted")
-        )
-        self.store.save_record(record)
-        await self.quota.mark(record.job_id, record.state)
-        self._phase("after_submit_persist", record)
-        self._phase("before_response", record)
-        return record
+        await self.quota.mark(acked.job_id, acked.state)
+        self._phase("after_submit_persist", acked)
+        self._phase("before_response", acked)
+        return acked
 
     async def submit_managed(
         self,
@@ -4086,49 +5413,85 @@ class JobManager:
         relay_pid: int | None = None,
         generation: int | None = None,
     ) -> JobRecord:
-        """Publish readiness atomically after the container confirms SSH."""
-        record = self.store.load_record(job_id)
-        if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
-            transition(record, PENDING, now=self._now())
-        if record.state == PENDING:
-            transition(record, STARTING, now=self._now())
-        if record.state != STARTING:
-            raise IllegalTransition(record.state, READY)
+        """Publish readiness atomically under the per-record guard."""
+        validate_job_id(job_id)
+        when = self._now()
+        try:
+            initial = self.store.load_record(job_id)
+        except JobNotFound:
+            raise
+        self._phase("before_ready_publish", initial)
+        rejected: list[str] = []
 
-        self._phase("before_ready_publish", record)
-        host, port = _split_endpoint(relay_endpoint)
-        payload = {
-            "node": node,
-            "container_endpoint": container_endpoint,
-            "relay_endpoint": relay_endpoint,
-            "generation": generation if generation is not None else record.generation,
-            "published_at": self._now(),
-        }
-        self.store.save_ready(job_id, payload)
-        if relay_endpoint:
-            self.store.save_relay(
-                job_id,
-                {
-                    "endpoint": relay_endpoint,
-                    "host": host,
-                    "port": port,
-                    "pid": relay_pid,
-                    "generation": payload["generation"],
-                    "updated_at": self._now(),
-                },
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state in (STOPPING, TERMINAL):
+                rejected.append(current.state)
+                return None
+            if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                transition(current, PENDING, now=when)
+            if current.state == PENDING:
+                transition(current, STARTING, now=when)
+            if current.state != STARTING:
+                rejected.append(current.state)
+                return None
+            target_generation = (
+                current.generation
+                if generation is None
+                else int(generation)
             )
+            if target_generation < current.generation:
+                rejected.append("stale_generation")
+                return None
+            host, port = _split_endpoint(relay_endpoint)
+            payload = {
+                "node": node,
+                "container_endpoint": container_endpoint,
+                "relay_endpoint": relay_endpoint,
+                "generation": target_generation,
+                "published_at": when,
+            }
+            # Ready/relay payloads are written under the same guard before the
+            # record becomes READY, so no reader sees READY without endpoint.
+            self.store.save_ready(job_id, payload)
+            if relay_endpoint:
+                self.store.save_relay(
+                    job_id,
+                    {
+                        "endpoint": relay_endpoint,
+                        "host": host,
+                        "port": port,
+                        "pid": relay_pid,
+                        "generation": target_generation,
+                        "updated_at": when,
+                    },
+                )
+            current.node = node
+            current.container_endpoint = container_endpoint
+            current.relay_endpoint = relay_endpoint
+            current.relay_host = host
+            current.relay_port = port
+            if relay_pid is not None:
+                current.relay_pid = relay_pid
+            current.generation = target_generation
+            current.auth_verified = False
+            current.auth_verified_at = None
+            if current.scheduler_running_at is None:
+                current.scheduler_running_at = when
+            transition(current, READY, now=when)
+            return current
 
-        record.node = node
-        record.container_endpoint = container_endpoint
-        record.relay_endpoint = relay_endpoint
-        record.relay_host = host
-        record.relay_port = port
-        if relay_pid is not None:
-            record.relay_pid = relay_pid
-        if generation is not None:
-            record.generation = generation
-        transition(record, READY, now=self._now())
-        self.store.save_record(record)
+        update = self.store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=when,
+        )
+        if not update.applied:
+            reason = rejected[-1] if rejected else update.record.state
+            if reason == "stale_generation":
+                raise JobError("stale_generation")
+            raise IllegalTransition(update.record.state, READY)
+        record = update.record
         await self.quota.mark(job_id, record.state)
         # ---- crash window: readiness persisted, caller has not been answered.
         self._phase("after_ready_publish", record)
@@ -4144,109 +5507,313 @@ class JobManager:
         relay_pid: int | None = None,
         generation: int | None = None,
     ) -> JobRecord:
-        """Refresh a ready job's endpoint after a route reconnect.
+        """Refresh a ready job's endpoint only while it remains READY.
 
-        The job was already ready and is still running in the scheduler; this
-        updates only the published endpoint/generation (for example when the
-        login-node relay was restarted with a new port).  Ownership and state
-        are preserved.
+        A concurrent stop/terminal transition or a stale generation rejects
+        the publication; no stale endpoint is ever written.
         """
-        record = self.store.load_record(job_id)
-        if record.state != READY:
-            raise IllegalTransition(record.state, READY)
+        validate_job_id(job_id)
         if not relay_endpoint:
             raise JobError("reattach_ready requires a relay endpoint")
-        host, port = _split_endpoint(relay_endpoint)
-        if generation is not None:
-            record.generation = int(generation)
-        record.node = str(node) if node else record.node
-        if container_endpoint is not None:
-            record.container_endpoint = container_endpoint
-        record.relay_endpoint = relay_endpoint
-        record.relay_host = host
-        record.relay_port = port
-        if relay_pid is not None:
-            record.relay_pid = relay_pid
-        record.updated_at = self._now()
-        published_at = self._now()
-        payload = {
-            "node": record.node,
-            "container_endpoint": record.container_endpoint,
-            "relay_endpoint": record.relay_endpoint,
-            "generation": record.generation,
-            "published_at": published_at,
-        }
-        self.store.save_ready(job_id, payload)
-        self.store.save_relay(
+        when = self._now()
+        rejected: list[str] = []
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state != READY:
+                rejected.append(current.state)
+                return None
+            if generation is not None:
+                requested = int(generation)
+                if requested <= current.generation:
+                    rejected.append("stale_generation")
+                    return None
+                current.generation = requested
+            host, port = _split_endpoint(relay_endpoint)
+            current.node = str(node) if node else current.node
+            if container_endpoint is not None:
+                current.container_endpoint = container_endpoint
+            current.relay_endpoint = relay_endpoint
+            current.relay_host = host
+            current.relay_port = port
+            if relay_pid is not None:
+                current.relay_pid = relay_pid
+            current.auth_verified = False
+            current.auth_verified_at = None
+            published_at = when
+            payload = {
+                "node": current.node,
+                "container_endpoint": current.container_endpoint,
+                "relay_endpoint": current.relay_endpoint,
+                "generation": current.generation,
+                "published_at": published_at,
+            }
+            self.store.save_ready(job_id, payload)
+            self.store.save_relay(
+                job_id,
+                {
+                    "endpoint": current.relay_endpoint,
+                    "host": host,
+                    "port": port,
+                    "pid": current.relay_pid,
+                    "generation": current.generation,
+                    "updated_at": published_at,
+                },
+            )
+            return current
+
+        update = self.store.mutate_record(
             job_id,
-            {
-                "endpoint": record.relay_endpoint,
-                "host": host,
-                "port": port,
-                "pid": record.relay_pid,
-                "generation": record.generation,
-                "updated_at": published_at,
-            },
+            expected_revision=None,
+            mutate=mutate,
+            now=when,
         )
-        self.store.save_record(record)
-        return record
+        if not update.applied:
+            reason = rejected[-1] if rejected else update.record.state
+            if reason == "stale_generation":
+                raise JobError("stale_generation")
+            raise IllegalTransition(update.record.state, READY)
+        return update.record
+
+    async def mark_authenticated(
+        self,
+        job_id: str,
+        *,
+        generation: int | None = None,
+        now: float | None = None,
+    ) -> JobRecord:
+        """CAS-mark a published endpoint as authenticated after a verified dial."""
+        validate_job_id(job_id)
+        when = self._now() if now is None else float(now)
+        rejected: list[str] = []
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            readiness = job_readiness(current)
+            if not readiness.endpoint_published:
+                rejected.append(current.state)
+                return None
+            if generation is not None and int(generation) != current.generation:
+                rejected.append("stale_generation")
+                return None
+            current.auth_verified = True
+            current.auth_verified_at = when
+            return current
+
+        update = self.store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=when,
+        )
+        if not update.applied:
+            reason = rejected[-1] if rejected else update.record.state
+            if reason == "stale_generation":
+                raise JobError("stale_generation")
+            raise JobError("job endpoint is not ready")
+        return update.record
+
+    async def bind_pending_host_key(
+        self,
+        job_id: str,
+        *,
+        fingerprint: str,
+        expected_identity: Mapping[str, object] | None = None,
+        now: float | None = None,
+    ) -> JobRecord:
+        """CAS wrapper for the operator-only pending-trust pin binding."""
+        validate_job_id(job_id)
+        when = self._now() if now is None else float(now)
+
+        def mutate(current: JobRecord) -> JobRecord:
+            return bind_pending_host_key(
+                current,
+                fingerprint=fingerprint,
+                expected_identity=expected_identity,
+                now=when,
+            )
+
+        update = self.store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=when,
+        )
+        if not update.applied:
+            raise ManagedBindingError(
+                "binding_conflict", "pending host-key binding was not applied"
+            )
+        return update.record
 
     # -- observation --------------------------------------------------------
 
     async def poll(self, job_id: str) -> JobRecord:
-        """Query the scheduler once and fold the result into the record."""
-        record = self.store.load_record(job_id)
-        if record.state == TERMINAL:
-            return record
-        if not record.slurm_job_id:
-            return record
-        scheduler_state = await self._call(self.scheduler.query, record.slurm_job_id)
-        return await self._apply_scheduler_state(record, scheduler_state)
+        """Query the scheduler once and fold the result under CAS."""
+        validate_job_id(job_id)
+        loaded = self.store.load_record(job_id)
+        if loaded.state == TERMINAL:
+            return loaded
+        if not loaded.slurm_job_id:
+            return loaded
+        observation = await self._query_scheduler(loaded)
+        return await self._apply_scheduler_state(loaded, observation)
 
     async def _apply_scheduler_state(
         self, record: JobRecord, scheduler_state: Any
     ) -> JobRecord:
-        state = normalize_scheduler_state(scheduler_state)
+        loaded = record
+        observation = normalize_scheduler_observation(scheduler_state)
+        state = scheduler_observation_state(observation)
+        when = self._now()
+        expected_identity = self._observation_identity(loaded)
+
         if state is None:
-            return record
-        record.scheduler_state = state
+            # Unavailable/inconclusive/empty observation: record sanitized status
+            # metadata only, never a lifecycle transition and never free quota.
+            def metadata_mutate(current: JobRecord) -> JobRecord | None:
+                if self._observation_identity(current) != expected_identity:
+                    return None
+                if current.state == TERMINAL:
+                    return None
+                current.scheduler_status = observation.status
+                current.scheduler_code = observation.code or None
+                return current
 
-        if state in SCHEDULER_TERMINAL_STATES:
-            self.store.save_scheduler(record.job_id, self._scheduler_payload(record, state))
-            self._persist_terminal(record, f"scheduler_{state.lower()}")
-            await self.quota.release(record.job_id, definitive=True)
-            return record
+            update = self.store.mutate_record(
+                loaded.job_id,
+                expected_revision=loaded.revision,
+                mutate=metadata_mutate,
+                now=when,
+            )
+            if update.applied:
+                await self.quota.mark(update.record.job_id, update.record.state)
+            return update.record
 
-        if state in SCHEDULER_PENDING_STATES:
-            if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
-                transition(record, PENDING, scheduler_state=state, now=self._now())
-            # A job already starting/ready does not go backwards on a stale
-            # PENDING snapshot.
-            self.store.save_scheduler(record.job_id, self._scheduler_payload(record, state))
-            self.store.save_record(record)
-            await self.quota.mark(record.job_id, record.state)
-            return record
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if self._observation_identity(current) != expected_identity:
+                return None
+            if current.state == TERMINAL:
+                return None
+            current.scheduler_state = state
+            current.scheduler_status = observation.status
+            current.scheduler_code = observation.code or None
 
-        if state in SCHEDULER_RUNNING_STATES:
-            if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
-                transition(record, PENDING, scheduler_state=state, now=self._now())
-            if record.state == PENDING:
-                transition(record, STARTING, scheduler_state=state, now=self._now())
-            ready = self.store.load_ready(record.job_id)
-            if record.state == STARTING and ready is not None:
-                self._apply_ready_payload(record, ready)
-                transition(record, READY, scheduler_state=state, now=self._now())
-            self.store.save_scheduler(record.job_id, self._scheduler_payload(record, state))
-            self.store.save_record(record)
-            await self.quota.mark(record.job_id, record.state)
-            return record
+            if scheduler_state_is_terminal(state):
+                transition(
+                    current,
+                    TERMINAL,
+                    reason=f"scheduler_{state.lower()}",
+                    scheduler_state=state,
+                    now=when,
+                )
+                current.charged = False
+                current.uncertainty_code = None
+                self.store.save_scheduler(
+                    current.job_id,
+                    self._scheduler_payload(current, state, now=when),
+                )
+                self.store.save_terminal(
+                    current.job_id,
+                    {
+                        "state": current.state,
+                        "reason": current.terminal_reason,
+                        "scheduler_state": state,
+                        "slurm_job_id": current.slurm_job_id,
+                        "at": current.terminal_at,
+                        "authoritative": True,
+                    },
+                )
+                self.store._update_submission(
+                    current,
+                    now=when,
+                    status="terminal",
+                    dispatch_state="terminal",
+                    terminal_reason=current.terminal_reason,
+                )
+                return current
 
-        # Unknown / suspended / requeued / other states: record the
-        # observation only and keep the full durable charge.
-        self.store.save_scheduler(record.job_id, self._scheduler_payload(record, state))
-        self.store.save_record(record)
-        await self.quota.mark(record.job_id, record.state)
-        return record
+            if current.state == STOPPING:
+                # A stale PENDING/RUNNING reply must never revert STOPPING;
+                # only definitive terminal evidence above leaves it.
+                self.store.save_scheduler(
+                    current.job_id,
+                    self._scheduler_payload(current, state, now=when),
+                )
+                return current
+
+            if state in SCHEDULER_PENDING_STATES:
+                if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                    transition(
+                        current,
+                        PENDING,
+                        scheduler_state=state,
+                        now=when,
+                    )
+                # A starting/ready job never moves backwards on stale PENDING.
+                self.store.save_scheduler(
+                    current.job_id,
+                    self._scheduler_payload(current, state, now=when),
+                )
+                return current
+
+            if state in SCHEDULER_RUNNING_STATES:
+                if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                    transition(
+                        current,
+                        PENDING,
+                        scheduler_state=state,
+                        now=when,
+                    )
+                if current.state == PENDING:
+                    transition(
+                        current,
+                        STARTING,
+                        scheduler_state=state,
+                        now=when,
+                    )
+                if current.scheduler_running_at is None:
+                    current.scheduler_running_at = when
+                ready = self.store.load_ready(current.job_id)
+                if current.state == STARTING and ready is not None:
+                    ready_generation = ready.get("generation")
+                    stale_ready = (
+                        isinstance(ready_generation, int)
+                        and not isinstance(ready_generation, bool)
+                        and ready_generation < current.generation
+                    )
+                    if not stale_ready:
+                        self._apply_ready_payload(current, ready)
+                        transition(
+                            current,
+                            READY,
+                            scheduler_state=state,
+                            now=when,
+                        )
+                        current.auth_verified = False
+                        current.auth_verified_at = None
+                self.store.save_scheduler(
+                    current.job_id,
+                    self._scheduler_payload(current, state, now=when),
+                )
+                return current
+
+            # Requeued/suspended/unknown/other: observation only, full charge.
+            self.store.save_scheduler(
+                current.job_id,
+                self._scheduler_payload(current, state, now=when),
+            )
+            return current
+
+        update = self.store.mutate_record(
+            loaded.job_id,
+            expected_revision=loaded.revision,
+            mutate=mutate,
+            now=when,
+        )
+        if update.applied:
+            if update.record.state == TERMINAL:
+                await self.quota.release(update.record.job_id, definitive=True)
+            else:
+                await self.quota.mark(update.record.job_id, update.record.state)
+        return update.record
 
     @staticmethod
     def _apply_ready_payload(record: JobRecord, payload: Mapping[str, Any]) -> None:
@@ -4257,23 +5824,49 @@ class JobManager:
         record.relay_endpoint = payload.get("relay_endpoint", record.relay_endpoint)
         record.relay_host, record.relay_port = _split_endpoint(record.relay_endpoint)
         generation = payload.get("generation")
-        if isinstance(generation, int):
+        if isinstance(generation, int) and not isinstance(generation, bool):
             record.generation = generation
 
     # -- cancellation and detach -------------------------------------------
 
     async def stop(self, job_id: str, *, reason: str = "cancelled") -> JobRecord:
-        """Explicitly cancel a job; this is the only path that calls scancel."""
-        record = self.store.load_record(job_id)
+        """Explicitly cancel a job; this is the only path that calls scancel.
+
+        STOPPING is persisted under the record guard before any scheduler I/O
+        (never while holding the guard).  A concurrent terminal transition
+        wins and suppresses cancellation; a stale poll cannot revert STOPPING.
+        """
+        validate_job_id(job_id)
+        loaded = self.store.load_record(job_id)
+        if loaded.state == TERMINAL:
+            return loaded
+        when = self._now()
+
+        def mutate(current: JobRecord) -> JobRecord | None:
+            if current.state == TERMINAL:
+                return None
+            transition(
+                current,
+                STOPPING,
+                reason=reason,
+                scheduler_state="CANCELLING",
+                now=when,
+            )
+            return current
+
+        update = self.store.mutate_record(
+            job_id,
+            expected_revision=None,
+            mutate=mutate,
+            now=when,
+        )
+        record = update.record
         if record.state == TERMINAL:
             return record
-        transition(
-            record, STOPPING, reason=reason, scheduler_state="CANCELLING", now=self._now()
-        )
-        self.store.save_record(record)
-        await self.quota.mark(job_id, record.state)
+        if update.applied:
+            await self.quota.mark(job_id, record.state)
         if record.slurm_job_id:
-            await self._call(self.scheduler.cancel, record.slurm_job_id)
+            await self._cancel_scheduler(record)
         return record
 
     async def shutdown(self) -> list[JobRecord]:
@@ -4340,16 +5933,37 @@ class JobManager:
             # Close the window between persisting scheduler.json and job.json.
             persisted = self.store.load_scheduler(record.job_id)
             if persisted is not None and _valid_slurm_id(persisted.get("slurm_job_id")):
-                record.slurm_job_id = str(persisted["slurm_job_id"])
-                record.cluster = persisted.get("cluster") or record.cluster
-                if record.state in (SUBMITTING, SUBMISSION_UNKNOWN):
-                    transition(record, PENDING, now=self._now())
-                record.uncertainty_code = None
-                self.store.save_record(record)
-                self.store.save_submission(
-                    record.job_id, self._submission_payload(record, "accepted")
+                persisted_sid = str(persisted["slurm_job_id"])
+                persisted_cluster = persisted.get("cluster")
+                when = self._now()
+
+                def recover_mutate(current: JobRecord) -> JobRecord | None:
+                    if current.state == TERMINAL or current.slurm_job_id:
+                        return None
+                    current.slurm_job_id = persisted_sid
+                    if persisted_cluster is not None:
+                        current.cluster = persisted_cluster
+                    if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                        transition(current, PENDING, now=when)
+                    current.uncertainty_code = None
+                    self.store.save_submission(
+                        current.job_id,
+                        self._submission_payload(current, "accepted"),
+                    )
+                    return current
+
+                update = self.store.mutate_record(
+                    record.job_id,
+                    expected_revision=record.revision,
+                    mutate=recover_mutate,
+                    now=when,
                 )
-                report.recovered += 1
+                record = update.record
+                if update.applied:
+                    report.recovered += 1
+                if record.state == TERMINAL:
+                    report.terminal += 1
+                    return
 
         if not record.slurm_job_id:
             if record.state not in (SUBMITTING, SUBMISSION_UNKNOWN):
@@ -4361,43 +5975,75 @@ class JobManager:
             found = await self._find_by_token_async(binding)
             if not found:
                 if record.state == SUBMITTING:
-                    transition(
-                        record,
-                        SUBMISSION_UNKNOWN,
-                        reason="reconcile_no_scheduler_record",
-                        now=self._now(),
+                    when = self._now()
+
+                    def uncertain_mutate(current: JobRecord) -> JobRecord | None:
+                        if current.state != SUBMITTING:
+                            return None
+                        transition(
+                            current,
+                            SUBMISSION_UNKNOWN,
+                            reason="reconcile_no_scheduler_record",
+                            now=when,
+                        )
+                        current.uncertainty_code = "reconcile_no_scheduler_record"
+                        self.store.save_submission(
+                            current.job_id,
+                            self._submission_payload(current, "unknown"),
+                        )
+                        return current
+
+                    update = self.store.mutate_record(
+                        record.job_id,
+                        expected_revision=record.revision,
+                        mutate=uncertain_mutate,
+                        now=when,
                     )
-                    record.uncertainty_code = "reconcile_no_scheduler_record"
-                    self.store.save_record(record)
-                    self.store.save_submission(
-                        record.job_id, self._submission_payload(record, "unknown")
-                    )
+                    record = update.record
                 await self.quota.mark(record.job_id, record.state)
                 report.uncertain += 1
                 return
-            record.slurm_job_id = found
-            if record.state == SUBMITTING:
-                transition(record, PENDING, now=self._now())
-            elif record.state == SUBMISSION_UNKNOWN:
-                transition(record, PENDING, now=self._now())
-            record.uncertainty_code = None
-            self.store.save_scheduler(
-                record.job_id, self._scheduler_payload(record, None)
-            )
-            self.store.save_submission(
-                record.job_id, self._submission_payload(record, "accepted")
-            )
-            self.store.save_record(record)
-            report.recovered += 1
+            when = self._now()
 
-        scheduler_state = await self._call(self.scheduler.query, record.slurm_job_id)
-        state = normalize_scheduler_state(scheduler_state)
-        if state is None:
+            def bind_mutate(current: JobRecord) -> JobRecord | None:
+                if current.state == TERMINAL or current.slurm_job_id:
+                    return None
+                current.slurm_job_id = found
+                if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):
+                    transition(current, PENDING, now=when)
+                current.uncertainty_code = None
+                self.store.save_scheduler(
+                    current.job_id,
+                    self._scheduler_payload(current, None, now=when),
+                )
+                self.store.save_submission(
+                    current.job_id,
+                    self._submission_payload(current, "accepted"),
+                )
+                return current
+
+            update = self.store.mutate_record(
+                record.job_id,
+                expected_revision=record.revision,
+                mutate=bind_mutate,
+                now=when,
+            )
+            record = update.record
+            if update.applied:
+                report.recovered += 1
+            if not record.slurm_job_id:
+                await self.quota.mark(record.job_id, record.state)
+                report.uncertain += 1
+                return
+
+        observation = await self._query_scheduler(record)
+        if scheduler_observation_state(observation) is None:
+            record = await self._apply_scheduler_state(record, observation)
             await self.quota.mark(record.job_id, record.state)
             report.uncertain += 1
             return
 
-        await self._apply_scheduler_state(record, state)
+        record = await self._apply_scheduler_state(record, observation)
         if record.state == TERMINAL:
             report.terminal += 1
         else:

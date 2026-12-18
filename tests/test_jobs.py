@@ -28,6 +28,12 @@ from compute_mcp.jobs import (
 )
 
 
+def _scheduler_id(reference):
+    if isinstance(reference, JobRecord):
+        return reference.slurm_job_id
+    return str(reference)
+
+
 class FakeScheduler:
     """Minimal stateful scheduler; every call is counted."""
 
@@ -52,13 +58,13 @@ class FakeScheduler:
         self.states[slurm_id] = "PENDING"
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         self.query_calls += 1
-        return self.states.get(slurm_job_id)
+        return self.states.get(_scheduler_id(record_or_slurm_job_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         self.cancel_calls += 1
-        self.states[slurm_job_id] = "CANCELLED"
+        self.states[_scheduler_id(record_or_slurm_job_id)] = "CANCELLED"
 
     def find_by_token(self, token: str) -> str | None:
         return self.tokens.get(token)
@@ -728,10 +734,10 @@ def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path
             self.calls.append(disk)
             return "4242"
 
-        def query(self, slurm_job_id):
+        def query(self, record_or_slurm_job_id):
             return "PENDING"
 
-        def cancel(self, slurm_job_id):
+        def cancel(self, record_or_slurm_job_id):
             return None
 
         def find_by_token(self, token):
@@ -882,3 +888,299 @@ def test_c01_legacy_records_gain_empty_schema3_fields_without_relabel(tmp_path):
     assert v2.deployment_identity == {}
     assert v2.requested_selectors == {}
     assert v2.to_dict()["schema_version"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Remediation 01/05/06 helpers: scheduler identity, state normalization, revision
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw,normalized,state_class,terminal",
+    [
+        ("CANCELLED by 1000", "CANCELLED", "terminal", True),
+        ("CANCELLED+", "CANCELLED", "terminal", True),
+        ("CANCELED", "CANCELLED", "terminal", True),
+        ("cancelled (by uid 1000)", "CANCELLED", "terminal", True),
+        ("DEADLINE", "DEADLINE", "terminal", True),
+        ("BOOT_FAIL", "BOOT_FAIL", "terminal", True),
+        ("OUT_OF_MEMORY", "OUT_OF_MEMORY", "terminal", True),
+        ("COMPLETED", "COMPLETED", "terminal", True),
+        ("REQUEUED", "REQUEUED", "other", False),
+        ("SUSPENDED", "SUSPENDED", "other", False),
+        ("RUNNING", "RUNNING", "running", False),
+        ("CONFIGURING", "CONFIGURING", "pending", False),
+        ("PENDING", "PENDING", "pending", False),
+        ("SOMETHING_NEW", "SOMETHING_NEW", "unknown", False),
+        (None, None, "unknown", False),
+        ("   ", None, "unknown", False),
+    ],
+)
+def test_normalize_scheduler_state_cancelled_suffixes_deadline_bootfail_requeue(
+    raw, normalized, state_class, terminal
+):
+    assert jobs.normalize_scheduler_state(raw) == normalized
+    assert jobs.scheduler_state_class(raw) == state_class
+    assert jobs.scheduler_state_is_terminal(raw) is terminal
+
+
+def test_revision_field_is_additive_legacy_zero_and_roundtrips(tmp_path):
+    for payload in (
+        {
+            "version": 1,
+            "job_id": jobs.new_job_id(),
+            "request_id": "v1",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+        },
+        {
+            "schema_version": 2,
+            "job_id": jobs.new_job_id(),
+            "request_id": "v2",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+        },
+        {
+            "schema_version": 3,
+            "job_id": jobs.new_job_id(),
+            "request_id": "v3",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+        },
+    ):
+        loaded = JobRecord.from_dict(payload)
+        assert loaded.revision == 0
+
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="rev",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        revision=7,
+        scheduler_status="unavailable",
+        scheduler_code="accounting_unavailable",
+        auth_verified=True,
+        auth_verified_at=12.5,
+        scheduler_running_at=11.5,
+        deployment_binding_digest="sha256:abc",
+    )
+    payload = record.to_dict()
+    assert payload["revision"] == 7
+    assert payload["scheduler_status"] == "unavailable"
+    assert payload["scheduler_code"] == "accounting_unavailable"
+    assert payload["auth_verified"] is True
+    loaded = JobRecord.from_dict(payload)
+    assert loaded.to_dict() == payload
+    store = JobStore(tmp_path / "state")
+    store.save_record(record)
+    assert store.load_record(record.job_id).revision == 7
+    with pytest.raises(jobs.JobError):
+        JobRecord(
+            job_id=jobs.new_job_id(),
+            request_id="bad-revision",
+            owner_client_id="agent",
+            target="hal",
+            kind="private",
+            revision=-1,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse_order", [False, True])
+async def test_scheduler_query_cancel_take_exact_record_and_reject_ambiguous_numeric_id(
+    tmp_path, reverse_order
+):
+    store = JobStore(tmp_path / "state")
+    old_id = jobs.new_job_id()
+    alpha_id = jobs.new_job_id()
+    beta_id = jobs.new_job_id()
+    old_created = 10.0
+    alpha_created = 30.0 if reverse_order else 20.0
+    beta_created = 20.0 if reverse_order else 30.0
+    old_terminal = JobRecord(
+        job_id=old_id,
+        request_id="old-terminal",
+        owner_client_id="agent",
+        target="beta",
+        kind="private",
+        state=jobs.TERMINAL,
+        slurm_job_id="42",
+        cluster="cluster-beta",
+        charged=False,
+        created_at=old_created,
+        updated_at=old_created,
+    )
+    alpha = JobRecord(
+        job_id=alpha_id,
+        request_id="alpha-live",
+        owner_client_id="agent",
+        target="alpha",
+        kind="private",
+        state=jobs.PENDING,
+        slurm_job_id="42",
+        cluster="cluster-alpha",
+        charged=True,
+        created_at=alpha_created,
+        updated_at=alpha_created,
+    )
+    beta = JobRecord(
+        job_id=beta_id,
+        request_id="beta-live",
+        owner_client_id="agent",
+        target="beta",
+        kind="private",
+        state=jobs.PENDING,
+        slurm_job_id="42",
+        cluster="cluster-beta",
+        charged=True,
+        created_at=beta_created,
+        updated_at=beta_created,
+    )
+    for record in (old_terminal, alpha, beta):
+        store.save_record(record)
+
+    # Legacy numeric lookup is target-scoped and refuses ambiguity including
+    # terminal history; a manager resolve validates exact target/cluster.
+    with pytest.raises(jobs.AmbiguousJobMatch):
+        store.find_by_scheduler_id("42", target="beta")
+    assert store.find_by_scheduler_id("42", target="alpha").job_id == alpha_id
+    with pytest.raises(jobs.JobError):
+        store.find_by_scheduler_id("42")  # target scope is mandatory
+    with pytest.raises(jobs.AmbiguousJobMatch):
+        store.resolve_job_reference("42", target="beta")
+    with pytest.raises(jobs.ManagedBindingError):
+        store.resolve_job_reference(alpha, target="beta")
+    with pytest.raises(jobs.ManagedBindingError):
+        store.resolve_job_reference(alpha, cluster="cluster-beta")
+
+    class ExactRecordScheduler:
+        def __init__(self, states):
+            self.states = dict(states)
+            self.queries = []
+            self.cancels = []
+            self.submit_calls = 0
+
+        def submit(self, record):
+            self.submit_calls += 1
+            raise AssertionError("discovery must not submit")
+
+        def query(self, record: JobRecord):
+            assert isinstance(record, JobRecord)
+            self.queries.append(
+                (record.job_id, record.target, record.cluster, record.slurm_job_id)
+            )
+            return self.states.get(record.job_id)
+
+        def cancel(self, record: JobRecord):
+            assert isinstance(record, JobRecord)
+            self.cancels.append(
+                (record.job_id, record.target, record.cluster, record.slurm_job_id)
+            )
+            self.states[record.job_id] = "CANCELLED by 1000"
+
+    scheduler = ExactRecordScheduler(
+        {
+            alpha_id: "RUNNING",
+            beta_id: "RUNNING",
+        }
+    )
+    quota = QuotaManager({"agent": {"alpha": 2, "beta": 2}})
+    manager = JobManager(store, scheduler, quota)
+    await quota.restore(store.scan())
+
+    # Reconcile only the second live job: exact beta record, never alpha or
+    # the older terminal record sharing the numeric id.
+    report = await manager.reconcile_job(beta_id)
+    assert report.errors == []
+    assert scheduler.queries == [
+        (beta_id, "beta", "cluster-beta", "42")
+    ]
+    assert scheduler.cancels == []
+    assert scheduler.submit_calls == 0
+    assert store.load_record(beta_id).state == jobs.STARTING
+    assert store.load_record(alpha_id).state == jobs.PENDING
+    assert store.load_record(old_id).state == jobs.TERMINAL
+    assert quota.counted("agent", "alpha") == 1
+    assert quota.counted("agent", "beta") == 1
+
+    # Restart with fresh store/manager objects and reversed scan timestamps;
+    # stop and poll still address only beta.
+    restarted_store = JobStore(tmp_path / "state")
+    restarted_scheduler = ExactRecordScheduler(
+        {
+            alpha_id: "RUNNING",
+            beta_id: "RUNNING",
+        }
+    )
+    restarted_quota = QuotaManager({"agent": {"alpha": 2, "beta": 2}})
+    await restarted_quota.restore(restarted_store.scan())
+    restarted = JobManager(
+        restarted_store, restarted_scheduler, restarted_quota
+    )
+
+    queried = await restarted.poll(beta_id)
+    # No ready payload exists, so RUNNING keeps STARTING and preserves alpha.
+    assert queried.state == jobs.STARTING
+    assert queried.scheduler_state == "RUNNING"
+    assert restarted_scheduler.queries == [
+        (beta_id, "beta", "cluster-beta", "42")
+    ]
+    stopped = await restarted.stop(beta_id)
+    assert stopped.state == jobs.STOPPING
+    assert restarted_scheduler.cancels == [
+        (beta_id, "beta", "cluster-beta", "42")
+    ]
+    assert restarted_store.load_record(alpha_id).state == jobs.PENDING
+    assert restarted_store.load_record(alpha_id).charged is True
+    assert restarted_store.load_record(old_id).state == jobs.TERMINAL
+    assert restarted_quota.counted("agent", "alpha") == 1
+    assert restarted_quota.counted("agent", "beta") == 1
+
+    final = await restarted.poll(beta_id)
+    assert final.state == jobs.TERMINAL
+    assert final.charged is False
+    assert final.terminal_reason == "scheduler_cancelled"
+    assert restarted_quota.counted("agent", "beta") == 0
+    assert restarted_quota.counted("agent", "alpha") == 1
+    alpha_after = restarted_store.load_record(alpha_id)
+    old_after = restarted_store.load_record(old_id)
+    assert alpha_after.state == jobs.PENDING and alpha_after.charged is True
+    assert old_after.state == jobs.TERMINAL and old_after.charged is False
+    assert all(entry[0] == beta_id for entry in restarted_scheduler.queries)
+    assert restarted_scheduler.submit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_scheduler_string_adapter_still_receives_scoped_id(tmp_path):
+    class LegacyStringScheduler:
+        def __init__(self):
+            self.calls = []
+            self.states = {}
+
+        def submit(self, record):
+            return "100"
+
+        def query(self, slurm_job_id: str):
+            self.calls.append(("query", slurm_job_id))
+            return self.states.get(slurm_job_id)
+
+        def cancel(self, slurm_job_id: str):
+            self.calls.append(("cancel", slurm_job_id))
+            self.states[slurm_job_id] = "CANCELLED"
+
+    manager, scheduler, store, _ = make_manager(
+        tmp_path, LegacyStringScheduler()
+    )
+    record = await manager.submit(request("legacy-str"))
+    scheduler.calls.clear()
+    scheduler.states[record.slurm_job_id] = "RUNNING"
+    await manager.poll(record.job_id)
+    await manager.stop(record.job_id)
+    assert scheduler.calls == [
+        ("query", record.slurm_job_id),
+        ("cancel", record.slurm_job_id),
+    ]

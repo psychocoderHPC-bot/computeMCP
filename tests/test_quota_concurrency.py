@@ -230,6 +230,12 @@ def plan_for(
     )
 
 
+def _scheduler_id(reference):
+    if isinstance(reference, JobRecord):
+        return reference.slurm_job_id
+    return str(reference)
+
+
 class ManagedScheduler:
     """Thread-safe in-memory scheduler for managed submissions."""
 
@@ -249,13 +255,13 @@ class ManagedScheduler:
         self.states[slurm_id] = "PENDING"
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         self.query_calls += 1
-        return self.states.get(slurm_job_id)
+        return self.states.get(_scheduler_id(record_or_slurm_job_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         self.cancel_calls += 1
-        self.states[slurm_job_id] = "CANCELLED"
+        self.states[_scheduler_id(record_or_slurm_job_id)] = "CANCELLED"
 
     def find_by_token(self, token: str) -> str | None:
         return self.tokens.get(token)
@@ -333,10 +339,10 @@ class FileScheduler:
                 os.close(fd)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         return "PENDING"
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         return None
 
     def find_by_token(self, token: str) -> str | None:
@@ -511,10 +517,10 @@ class BarrierScheduler:
         self.ids.append(slurm_id)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         return "PENDING"
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         self.cancel_calls += 1
 
 

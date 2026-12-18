@@ -17,6 +17,7 @@ import copy
 import json
 import multiprocessing
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -285,6 +286,12 @@ def plan_for(
     )
 
 
+def _scheduler_id(reference):
+    if isinstance(reference, JobRecord):
+        return reference.slurm_job_id
+    return str(reference)
+
+
 class RecordingScheduler:
     def __init__(self) -> None:
         self._next = 1000
@@ -303,12 +310,12 @@ class RecordingScheduler:
         self.submitted.append(slurm_id)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
-        return self.states.get(str(slurm_job_id))
+    def query(self, record_or_slurm_job_id) -> str | None:
+        return self.states.get(str(_scheduler_id(record_or_slurm_job_id)))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         self.cancel_calls += 1
-        self.states[str(slurm_job_id)] = "CANCELLED"
+        self.states[str(_scheduler_id(record_or_slurm_job_id))] = "CANCELLED"
 
     def find_by_token(self, token: str) -> str | None:
         return self.tokens.get(token)
@@ -407,10 +414,10 @@ class FileLogScheduler:
             os.close(fd)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
+    def query(self, record_or_slurm_job_id) -> str | None:
         return "PENDING"
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
         return None
 
     def find_by_token(self, token: str) -> str | None:
@@ -544,12 +551,14 @@ class FileTokenScheduler:
             os._exit(42)
         return slurm_id
 
-    def query(self, slurm_job_id: str) -> str | None:
-        return self._load()["states"].get(str(slurm_job_id))
+    def query(self, record_or_slurm_job_id) -> str | None:
+        sched_id = _scheduler_id(record_or_slurm_job_id)
+        return self._load()["states"].get(str(sched_id))
 
-    def cancel(self, slurm_job_id: str) -> None:
+    def cancel(self, record_or_slurm_job_id) -> None:
+        sched_id = _scheduler_id(record_or_slurm_job_id)
         data = self._load()
-        data["states"][str(slurm_job_id)] = "CANCELLED"
+        data["states"][str(sched_id)] = "CANCELLED"
         self._save(data)
 
     def find_by_token(self, token: str) -> str | None:
@@ -2338,3 +2347,348 @@ def test_multiline_compute_provision_env_allowed_and_non_allowlisted_newline_rej
             kind="private",
             settings={"COMPUTEMCP_IMAGE": "one\ntwo"},
         )
+
+
+# ---------------------------------------------------------------------------
+# Remediation 07/11: pending pin binding, readiness phases, store snapshot
+# ---------------------------------------------------------------------------
+
+
+def test_remediation_07_identity_binding_digest_revision_and_one_time_flag(tmp_path):
+    identity = {
+        "target": "site",
+        "queue": "q1",
+        "environment": "dev",
+        "partition": "p1",
+        "deployment_id": "site/queues/q1/environments/dev",
+        "container_user": "developer",
+        "root_mode": "fakeroot",
+        "architecture": "x86_64",
+        "image": "base.sif",
+        "recipe_build_revision": "sha256:recipe",
+        "host_key_sha256": None,
+    }
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="pending-pin",
+        owner_client_id="A",
+        target="site",
+        kind="private",
+        schema_version=3,
+        pool_id="pool",
+        partition="p1",
+        queue="q1",
+        environment="dev",
+        deployment_id="site/queues/q1/environments/dev",
+        deployment_identity=identity,
+        recipe_build_revision="sha256:recipe",
+        plan_digest="sha256:plan",
+        policy_revision="sha256:policy",
+        correlation_token="cmcp-pending-secret",
+        slurm_job_id="42",
+        state=jobs.PENDING,
+        created_at=100.0,
+        updated_at=100.0,
+    )
+    assert record.revision == 0
+    assert record.deployment_binding_digest is None
+    assert record.host_key_adopted_fingerprint is None
+    before = jobs.job_readiness(record)
+    assert before.scheduler_running is False
+    assert before.endpoint_published is False
+    assert before.authenticated_ready is False
+
+    store = JobStore(tmp_path / "state")
+    store.save_record(record)
+    manager = JobManager(
+        store, RecordingScheduler(), QuotaManager({}, default_limit=10)
+    )
+
+    # Stale/conflicting expected identity fails closed before any change.
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        jobs.bind_pending_host_key(
+            record,
+            fingerprint=PIN_A,
+            expected_identity={**identity, "environment": "bench"},
+        )
+    assert excinfo.value.code == "stale_generation"
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        jobs.bind_pending_host_key(
+            record,
+            fingerprint="not-a-fingerprint",
+            expected_identity=identity,
+        )
+    assert excinfo.value.code == "invalid_fingerprint"
+
+    bound = asyncio.run(
+        manager.bind_pending_host_key(
+            record.job_id,
+            fingerprint=PIN_A,
+            expected_identity=identity,
+            now=123.0,
+        )
+    )
+    assert bound.deployment_identity["host_key_sha256"] == PIN_A
+    assert bound.deployment_binding_digest == jobs.deployment_identity_binding_digest(
+        bound.deployment_identity
+    )
+    assert bound.deployment_binding_digest.startswith("sha256:")
+    assert bound.host_key_adopted_fingerprint == PIN_A
+    assert bound.host_key_adopted_at == 123.0
+    assert bound.auth_verified is False
+    assert bound.auth_verified_at is None
+    assert bound.revision == 1
+    assert bound.plan_digest == "sha256:plan"
+    assert bound.recipe_build_revision == "sha256:recipe"
+    assert bound.correlation_token == "cmcp-pending-secret"
+    disk = JobStore(tmp_path / "state").load_record(record.job_id)
+    assert disk.deployment_identity["host_key_sha256"] == PIN_A
+    assert disk.host_key_adopted_fingerprint == PIN_A
+    assert disk.revision == 1
+    assert disk.to_dict() == bound.to_dict()
+
+    # Same fingerprint retry is idempotent; a different fingerprint is a
+    # one-time binding conflict.
+    retried = asyncio.run(
+        manager.bind_pending_host_key(
+            record.job_id,
+            fingerprint=PIN_A,
+            expected_identity=identity,
+            now=124.0,
+        )
+    )
+    assert retried.deployment_identity["host_key_sha256"] == PIN_A
+    assert retried.host_key_adopted_fingerprint == PIN_A
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        asyncio.run(
+            manager.bind_pending_host_key(
+                record.job_id,
+                fingerprint=PIN_B,
+                expected_identity=identity,
+                now=125.0,
+            )
+        )
+    assert excinfo.value.code == "binding_conflict"
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        jobs.bind_pending_host_key(
+            disk,
+            fingerprint=PIN_A,
+            expected_identity={**identity, "container_user": "other"},
+        )
+    assert excinfo.value.code == "stale_generation"
+
+    update = jobs.pending_host_key_binding_update(
+        record,
+        fingerprint=PIN_A,
+        expected_identity=identity,
+        now=126.0,
+    )
+    assert update["deployment_identity"]["host_key_sha256"] == PIN_A
+    assert update["deployment_binding_digest"].startswith("sha256:")
+    assert "correlation_token" not in update
+    assert "comment" not in update
+
+    # Terminal/stopping records and records without a scheduler id cannot bind.
+    for changed, code in (
+        ({"state": jobs.STOPPING}, "not_pending"),
+        ({"state": jobs.TERMINAL}, "not_pending"),
+        ({"slurm_job_id": None}, "scheduler_id_required"),
+    ):
+        copy_record = copy.deepcopy(record)
+        for key, value in changed.items():
+            setattr(copy_record, key, value)
+        with pytest.raises(jobs.ManagedBindingError) as excinfo:
+            jobs.bind_pending_host_key(
+                copy_record, fingerprint=PIN_A, expected_identity=identity
+            )
+        assert excinfo.value.code == code
+
+    # Readiness distinguishes scheduler running, endpoint published and auth.
+    endpoint = copy.deepcopy(record)
+    endpoint.state = jobs.READY
+    endpoint.scheduler_state = "RUNNING"
+    endpoint.ready_at = 200.0
+    endpoint.relay_endpoint = "127.0.0.1:31000"
+    endpoint.container_endpoint = "10.0.0.1:2222"
+    readiness = jobs.job_readiness(endpoint)
+    assert readiness.scheduler_running is True
+    assert readiness.endpoint_published is True
+    assert readiness.authenticated_ready is False
+    endpoint.auth_verified = True
+    endpoint.auth_verified_at = 201.0
+    assert jobs.job_readiness(endpoint).authenticated_ready is True
+    endpoint.state = jobs.STOPPING
+    assert jobs.job_readiness(endpoint).endpoint_published is False
+    assert jobs.job_readiness(endpoint).authenticated_ready is False
+    endpoint.state = jobs.TERMINAL
+    assert jobs.job_readiness(endpoint).scheduler_running is False
+
+
+def test_remediation_11_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition(
+    tmp_path, monkeypatch
+):
+    raw = v2_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+
+    # Baseline complete snapshot (terminal record so admission has free room).
+    valid = _seed_record(
+        store, owner="A", state=jobs.TERMINAL, queue="q1", environment="dev"
+    )
+    snap = store.snapshot()
+    assert isinstance(snap, jobs.JobStoreSnapshot)
+    assert snap.complete is True
+    assert snap.errors == ()
+    assert [item.job_id for item in snap.records] == [valid.job_id]
+    assert snap.require_complete() == (valid,)
+    assert store.last_scan_errors == []
+    report = usage_report(snapshot, snap, "A", "site")
+    assert "unavailable" not in report
+
+    # Admission accepts when the snapshot is complete.
+    req = request("A", request_id="snap-ok")
+    plan = plan_for(snapshot, "A", request_id="snap-ok")
+    first = store.reserve_intent(snapshot, req, plan, now=1000.0)
+    assert first.status == "reserved"
+    store.record_terminal(first.record.job_id, "operator_cleanup", now=1001.0)
+
+    # Missing job.json -> sanitized missing_state error; no zero usage report.
+    missing_id = jobs.new_job_id()
+    (store.jobs_dir / missing_id).mkdir()
+    missing = store.snapshot()
+    assert missing.complete is False
+    assert jobs.StoreScanError(missing_id, "missing_state") in missing.errors
+    assert {item.job_id for item in missing.records} == {
+        valid.job_id,
+        first.record.job_id,
+    }
+    with pytest.raises(jobs.JobStateUnavailable) as excinfo:
+        missing.require_complete()
+    assert excinfo.value.code == "state_corrupt"
+    assert "/" not in str(excinfo.value)
+    assert usage_report(snapshot, missing, "A", "site") == {
+        "unavailable": True,
+        "code": "state_corrupt",
+    }
+    req_blocked = request("A", request_id="snap-blocked")
+    plan_blocked = plan_for(snapshot, "A", request_id="snap-blocked")
+    denied = store.reserve_intent(
+        snapshot, req_blocked, plan_blocked, now=1002.0
+    )
+    assert denied.status == "denied"
+    assert denied.code == "state_corrupt"
+    (store.jobs_dir / missing_id).rmdir()
+
+    # Malformed JSON and invalid record schema are distinct sanitized codes.
+    malformed_id = jobs.new_job_id()
+    malformed_dir = store.jobs_dir / malformed_id
+    malformed_dir.mkdir()
+    (malformed_dir / "job.json").write_text("{not json", encoding="utf-8")
+    invalid_id = jobs.new_job_id()
+    invalid_dir = store.jobs_dir / invalid_id
+    invalid_dir.mkdir()
+    (invalid_dir / "job.json").write_text(
+        json.dumps({"job_id": "bad", "secret": "/private/path"}),
+        encoding="utf-8",
+    )
+
+    # Unreadable file is classified with a sanitized code, never raw error text.
+    unreadable_id = jobs.new_job_id()
+    unreadable_dir = store.jobs_dir / unreadable_id
+    unreadable_dir.mkdir()
+    (unreadable_dir / "job.json").write_text(
+        json.dumps(valid.to_dict()), encoding="utf-8"
+    )
+    real_reader = jobs._read_job_payload
+
+    def selective_reader(path):
+        if Path(path).parent.name == unreadable_id:
+            raise PermissionError("sensitive /private/path details")
+        return real_reader(path)
+
+    monkeypatch.setattr(jobs, "_read_job_payload", selective_reader)
+    noisy = store.snapshot()
+    assert noisy.complete is False
+    codes = {(item.job_id, item.code) for item in noisy.errors}
+    assert (malformed_id, "invalid_json") in codes
+    assert (invalid_id, "invalid_record") in codes
+    assert (unreadable_id, "unreadable") in codes
+    dumped = repr(noisy.errors)
+    assert "sensitive" not in dumped and "/private/path" not in dumped
+    assert usage_report(snapshot, noisy, "A", "site") == {
+        "unavailable": True,
+        "code": "state_corrupt",
+    }
+    for leftover in (malformed_dir, invalid_dir, unreadable_dir):
+        for child in leftover.iterdir():
+            child.unlink()
+        leftover.rmdir()
+
+    # Concurrent terminal transition: deterministic barrier around the read;
+    # the snapshot is either the coherent old or new record, never partial.
+    for terminal_before_read in (False, True):
+        race_store = JobStore(tmp_path / f"race-{terminal_before_read}")
+        transitioned = _seed_record(
+            race_store,
+            owner="A",
+            state=jobs.PENDING,
+            queue="q1",
+            environment="dev",
+        )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_reader(path, *, _before=terminal_before_read):
+            if _before:
+                entered.set()
+                release.wait(10)
+                return real_reader(path)
+            payload = real_reader(path)
+            entered.set()
+            release.wait(10)
+            return payload
+
+        monkeypatch.setattr(jobs, "_read_job_payload", blocking_reader)
+        results = []
+        errors = []
+
+        def snapshot_thread():
+            try:
+                results.append(race_store.snapshot())
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        thread = threading.Thread(target=snapshot_thread)
+        thread.start()
+        assert entered.wait(10)
+        race_store.record_terminal(
+            transitioned.job_id, "operator_cleanup", now=3000.0
+        )
+        release.set()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert errors == []
+        captured = results[0]
+        assert captured.complete is True
+        assert len(captured.records) == 1
+        if terminal_before_read:
+            assert captured.records[0].state == jobs.TERMINAL
+            assert captured.records[0].charged is False
+            expected_used = 0
+        else:
+            captured_record = captured.records[0]
+            assert captured_record.job_id == transitioned.job_id
+            assert captured_record.state in (jobs.PENDING, jobs.TERMINAL)
+            expected_used = 1 if captured_record.state == jobs.PENDING else 0
+        concurrent_report = usage_report(snapshot, captured, "A", "site")
+        assert "unavailable" not in concurrent_report
+        assert concurrent_report["target"]["used"] == expected_used
+        monkeypatch.setattr(jobs, "_read_job_payload", real_reader)
+
+    # Once the store is reconciled/clean, admission is open again.
+    final_req = request("A", request_id="snap-open")
+    final_plan = plan_for(snapshot, "A", request_id="snap-open")
+    admitted = store.reserve_intent(
+        snapshot, final_req, final_plan, now=4000.0
+    )
+    assert admitted.status == "reserved"
