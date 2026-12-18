@@ -144,6 +144,9 @@ ENVIRONMENT_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_IMAGE_DIGEST",
         "COMPUTEMCP_ARCHITECTURE",
         "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
     }
 )
 #: Legacy helper settings allowlist, kept byte-compatible with the helper.
@@ -202,12 +205,16 @@ _V2_OPTIONAL_KEYS = (
     "COMPUTEMCP_IMAGE_DIGEST",
     "COMPUTEMCP_ARCHITECTURE",
     "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+    "COMPUTEMCP_BUILD_REVISION",
+    "COMPUTEMCP_BUILD_SETUP_DIGEST",
+    "COMPUTEMCP_BUILD_HELPER_REVISION",
 )
 _COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 _RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _ROOT_MODES = ("fakeroot", "clean")
 
 
@@ -277,6 +284,7 @@ def _recipe_field(recipe: object, name: str, fallback: object) -> object:
         "image_digest": ("image_digest", "image-digest"),
         "container_user": ("container_user", "container-user"),
         "root_mode": ("root_mode", "root-mode"),
+        "build_revision": ("build_revision", "build-revision"),
     }.get(name, (name,))
     if recipe is None:
         return fallback
@@ -331,6 +339,7 @@ def _effective_recipe_values(
         "image_digest": None,
         "container_user": None,
         "root_mode": None,
+        "build_revision": "0",
         "host_key_sha256": None,
     }
     values: dict[str, object] = {}
@@ -392,6 +401,15 @@ def _effective_recipe_values(
             values["architecture"]
         ):
             raise DeploymentLayoutError("invalid environment architecture")
+    build_revision = values["build_revision"]
+    if (
+        not isinstance(build_revision, str)
+        or not _BUILD_REVISION_RE.match(build_revision)
+    ):
+        raise DeploymentLayoutError(
+            "build-revision must be a safe non-empty token matching "
+            "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+        )
     if root_mode == "clean":
         if values["clean_image"] is None or values["image_digest"] is None:
             raise DeploymentLayoutError(
@@ -421,23 +439,66 @@ def _recipe_revision(
     values: Mapping[str, object],
 ) -> str:
     profile, _ = _profile_for(target, queue)
-    if recipe is None and profile is not None:
+    profile_env = None
+    if profile is not None:
         profile_env = getattr(profile, "environments", {}).get(environment)
-        if profile_env is not None:
-            try:
-                from .slurm_policy import recipe_build_revision_for
+    if (
+        profile is not None
+        and profile_env is not None
+        and (recipe is None or recipe is profile_env)
+    ):
+        try:
+            from .slurm_policy import recipe_build_revision_for
 
-                return recipe_build_revision_for(
-                    target,
-                    profile,
-                    environment,
-                    root_mode=str(values["root_mode"]),
-                    container_user=str(values["container_user"]),
-                )
-            except Exception:  # noqa: BLE001 - fall back to local digest
-                pass
+            return recipe_build_revision_for(
+                target,
+                profile,
+                environment,
+                root_mode=str(values["root_mode"]),
+                container_user=str(values["container_user"]),
+            )
+        except Exception:  # noqa: BLE001 - fall back to local digest
+            pass
     runtime = target.container.runtime if target.container is not None else None
+    try:
+        from .slurm_policy import (
+            BUILD_MANIFEST_VERSION,
+            build_helper_revision,
+            build_setup_digest_for,
+            source_identity_for,
+        )
+
+        source_identity = source_identity_for(
+            str(values["root_mode"]),
+            image=values["image"],
+            clean_image=values["clean_image"],
+            image_digest=values["image_digest"],
+        )
+        bundle_cfg = getattr(target, "bundle", None)
+        bundle_hooks = (
+            tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+            if bundle_cfg is not None
+            else ()
+        )
+        setup_digest = build_setup_digest_for(
+            profile,
+            build_location=str(values["build_location"]),
+            bundle_provision_env=bundle_hooks,
+        )
+        helper_revision = build_helper_revision()
+        manifest_version = BUILD_MANIFEST_VERSION
+    except Exception:  # noqa: BLE001 - deterministic fallback
+        source_identity = {
+            "kind": "mutable-tag",
+            "ref": str(values["image"] or ""),
+            "digest": None,
+            "verified": False,
+        }
+        setup_digest = "sha256:" + ("0" * 64)
+        helper_revision = "sha256:" + ("0" * 64)
+        manifest_version = 2
     payload = {
+        "build_manifest_version": manifest_version,
         "target": target.name,
         "queue": queue,
         "environment": environment,
@@ -451,6 +512,11 @@ def _recipe_revision(
         "root_mode": values["root_mode"],
         "container_user": values["container_user"],
         "runtime": runtime,
+        "source_identity": dict(source_identity),
+        "source_identity_verified": bool(source_identity.get("verified")),
+        "build_setup_digest": setup_digest,
+        "build_helper_revision": helper_revision,
+        "build_revision": values["build_revision"],
     }
     canonical = json.dumps(
         payload,
@@ -713,6 +779,11 @@ def deployment_manifest_payload(
     architecture: str | None = None,
     clean_image: str | None = None,
     image_digest: str | None = None,
+    build_manifest_version: int = 2,
+    build_setup_digest: str | None = None,
+    build_helper_revision: str | None = None,
+    build_revision: str = "0",
+    source_identity: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Deterministic provenance payload written to ``<image-dir>/manifest.json``."""
     validate_path_component(layout.target, "target")
@@ -726,6 +797,62 @@ def deployment_manifest_payload(
         or container_user == "root"
     ):
         raise DeploymentLayoutError("invalid container_user")
+    if build_manifest_version != 2:
+        raise DeploymentLayoutError("invalid build_manifest_version")
+    if (
+        not isinstance(build_revision, str)
+        or not _BUILD_REVISION_RE.match(build_revision)
+    ):
+        raise DeploymentLayoutError("invalid build_revision")
+    from .slurm_policy import (
+        build_helper_revision as _current_build_helper_revision,
+        build_setup_digest_from_hooks,
+        source_identity_for,
+    )
+
+    effective_location = (
+        (build_location or "login") if root_mode == "fakeroot" else "login"
+    )
+    if build_setup_digest is None:
+        build_setup_digest = build_setup_digest_from_hooks(
+            "compute" if effective_location == "compute" else "login", ()
+        )
+    if not isinstance(build_setup_digest, str) or not _RECIPE_REVISION_RE.match(
+        build_setup_digest
+    ):
+        raise DeploymentLayoutError("invalid build_setup_digest")
+    if build_helper_revision is None:
+        build_helper_revision = _current_build_helper_revision()
+    if (
+        not isinstance(build_helper_revision, str)
+        or not _RECIPE_REVISION_RE.match(build_helper_revision)
+    ):
+        raise DeploymentLayoutError("invalid build_helper_revision")
+    if source_identity is None:
+        source_identity = source_identity_for(
+            root_mode,
+            image=image,
+            clean_image=clean_image,
+            image_digest=image_digest,
+        )
+    if not isinstance(source_identity, Mapping):
+        raise DeploymentLayoutError("invalid source_identity")
+    normalized_source = {
+        "kind": str(source_identity.get("kind") or ""),
+        "ref": str(source_identity.get("ref") or ""),
+        "digest": source_identity.get("digest"),
+        "verified": bool(source_identity.get("verified")),
+    }
+    if normalized_source["kind"] not in (
+        "clean-sif",
+        "oci-digest",
+        "mutable-tag",
+    ):
+        raise DeploymentLayoutError("invalid source_identity kind")
+    if normalized_source["kind"] == "mutable-tag" and normalized_source["verified"]:
+        raise DeploymentLayoutError(
+            "a mutable OCI tag cannot claim verified source identity"
+        )
     if isinstance(gpus, str):
         gpus_list = [g for g in gpus.split(",") if g]
     else:
@@ -734,7 +861,8 @@ def deployment_manifest_payload(
         layout.target, layout.queue, layout.environment
     )
     return {
-        "format_version": 1,
+        "format_version": 2,
+        "build_manifest_version": build_manifest_version,
         "target": layout.target,
         "queue": layout.queue,
         "environment": layout.environment,
@@ -746,12 +874,15 @@ def deployment_manifest_payload(
         "runtime": runtime or "",
         "image": (image or "") if root_mode == "fakeroot" else "",
         "gpus": gpus_list,
-        "build_location": (
-            (build_location or "login") if root_mode == "fakeroot" else "login"
-        ),
+        "build_location": effective_location,
         "architecture": architecture or "",
         "clean_image": (clean_image or "") if root_mode == "clean" else "",
         "image_digest": (image_digest or "") if root_mode == "clean" else "",
+        "source_identity": normalized_source,
+        "source_identity_verified": normalized_source["verified"],
+        "build_setup_digest": build_setup_digest,
+        "build_helper_revision": build_helper_revision,
+        "build_revision": build_revision,
     }
 
 
@@ -937,6 +1068,22 @@ def environment_settings_for_plan(
         hooks = tuple(getattr(bundle_cfg, "provision_env", ()) or ()) if bundle_cfg else ()
         login_hooks = hooks
         compute_hooks = ()
+    from .slurm_policy import (
+        build_helper_revision,
+        build_setup_digest_for,
+    )
+
+    bundle_cfg = getattr(target, "bundle", None)
+    bundle_hooks = (
+        tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+        if bundle_cfg is not None
+        else ()
+    )
+    build_setup_digest = build_setup_digest_for(
+        profile,
+        build_location=build_location,
+        bundle_provision_env=bundle_hooks,
+    )
     settings = {
         "COMPUTEMCP_SYSTEM": target.name,
         "COMPUTEMCP_STORAGE_ROOT": layout.storage_root,
@@ -960,6 +1107,9 @@ def environment_settings_for_plan(
         "COMPUTEMCP_ARCHITECTURE": str(values["architecture"] or ""),
         "COMPUTEMCP_PROVISION_ENV": "\n".join(login_hooks),
         "COMPUTEMCP_COMPUTE_PROVISION_ENV": "\n".join(compute_hooks),
+        "COMPUTEMCP_BUILD_REVISION": str(values["build_revision"]),
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": build_setup_digest,
+        "COMPUTEMCP_BUILD_HELPER_REVISION": build_helper_revision(),
     }
     return settings
 
@@ -1032,9 +1182,10 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         raise _RequestRejected("invalid_settings")
     if writable != expected_writable:
         raise _RequestRejected("invalid_settings")
-    if not _RECIPE_REVISION_RE.match(
-        settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
-    ):
+    recipe_revision = settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
+    if not _RECIPE_REVISION_RE.match(recipe_revision):
+        raise _RequestRejected("invalid_settings")
+    if recipe_revision.split(":", 1)[-1] != generation:
         raise _RequestRejected("invalid_settings")
     root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
     if root_mode not in _ROOT_MODES:
@@ -1078,6 +1229,38 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
         raise _RequestRejected("invalid_settings")
+    build_keys = (
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
+    )
+    present = [key for key in build_keys if key in settings]
+    if present:
+        if len(present) != len(build_keys) or not all(
+            settings.get(key) for key in build_keys
+        ):
+            raise _RequestRejected("invalid_settings")
+        if not _BUILD_REVISION_RE.match(settings["COMPUTEMCP_BUILD_REVISION"]):
+            raise _RequestRejected("invalid_settings")
+        for key in (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+        ):
+            if not _RECIPE_REVISION_RE.match(settings[key]):
+                raise _RequestRejected("invalid_settings")
+        from .slurm_policy import build_setup_digest_from_hooks
+
+        stage = "compute" if build_location == "compute" else "login"
+        hook_value = (
+            settings.get("COMPUTEMCP_COMPUTE_PROVISION_ENV", "")
+            if stage == "compute"
+            else settings.get("COMPUTEMCP_PROVISION_ENV", "")
+        )
+        hooks = [line for line in hook_value.split("\n") if line]
+        if build_setup_digest_from_hooks(stage, hooks) != settings[
+            "COMPUTEMCP_BUILD_SETUP_DIGEST"
+        ]:
+            raise _RequestRejected("invalid_settings")
 
 
 def _bundle_dir(source: str) -> str:
@@ -1106,6 +1289,7 @@ class BundleManifest:
     managed_binding_v1: bool = False
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
+    build_manifest_v2: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1306,6 +1490,7 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
     managed_binding_v1 = _optional_bool("managed_binding_v1")
     stdout_stderr_separated = _optional_bool("stdout_stderr_separated")
     test_only_estimate = _optional_bool("test_only_estimate")
+    build_manifest_v2 = _optional_bool("build_manifest_v2")
     parser_versions_raw = raw.get("parser_versions", {})
     if not isinstance(parser_versions_raw, dict):
         raise BundleError(
@@ -1341,6 +1526,7 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
         managed_binding_v1=managed_binding_v1,
         stdout_stderr_separated=stdout_stderr_separated,
         test_only_estimate=test_only_estimate,
+        build_manifest_v2=build_manifest_v2,
         parser_versions=parser_versions,
     )
 
@@ -1819,6 +2005,7 @@ class CapabilitySet:
     managed_binding_v1: bool = False
     stdout_stderr_separated: bool = False
     test_only_estimate: bool = False
+    build_manifest_v2: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -1853,6 +2040,7 @@ class CapabilitySet:
             "managed_binding_v1": self.managed_binding_v1,
             "stdout_stderr_separated": self.stdout_stderr_separated,
             "test_only_estimate": self.test_only_estimate,
+            "build_manifest_v2": self.build_manifest_v2,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -2848,6 +3036,7 @@ class TransportClient:
             managed_binding_v1=manifest.managed_binding_v1,
             stdout_stderr_separated=manifest.stdout_stderr_separated,
             test_only_estimate=manifest.test_only_estimate,
+            build_manifest_v2=manifest.build_manifest_v2,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)

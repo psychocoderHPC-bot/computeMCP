@@ -117,6 +117,7 @@ _LOCAL_ENVIRONMENT_KEYS = frozenset(
         "gpus",
         "sandbox",
         "build-location",
+        "build-revision",
         "architecture",
         "host_key_sha256",
         "container_user",
@@ -136,6 +137,7 @@ _RECIPE_ENVIRONMENT_KEYS = frozenset(
         "gpus",
         "sandbox",
         "build_location",
+        "build_revision",
         "architecture",
         "container_user",
         "root_mode",
@@ -148,6 +150,7 @@ _LOCAL_KEY_TO_FIELD = {
     "gpus": "gpus",
     "sandbox": "sandbox",
     "build-location": "build_location",
+    "build-revision": "build_revision",
     "architecture": "architecture",
     "host_key_sha256": "host_key_sha256",
     "container_user": "container_user",
@@ -193,6 +196,7 @@ _RECIPE_FORBIDDEN_HINTS = frozenset(
 )
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
 _DEFAULT_ORIGINS = frozenset(
@@ -307,6 +311,7 @@ class QueueEnvironment:
     root_mode: str | None = None
     clean_image: str | None = None
     image_digest: str | None = None
+    build_revision: str = "0"
     nodes: int | None = None
     gpus_per_node: int | None = None
     cpus_per_node: int | None = None
@@ -407,6 +412,14 @@ class QueueEnvironment:
                 raise ConfigError(
                     f"environment {self.name!r}: image-digest must look like 'sha256:<64 hex>'"
                 )
+        if (
+            not isinstance(self.build_revision, str)
+            or not _BUILD_REVISION_RE.match(self.build_revision)
+        ):
+            raise ConfigError(
+                f"environment {self.name!r}: build-revision must be a safe "
+                "non-empty token matching [A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+            )
         for label, value, minimum, maximum in (
             ("nodes", self.nodes, 1, MAX_POLICY_COUNT),
             ("gpus_per_node", self.gpus_per_node, 1, MAX_POLICY_COUNT),
@@ -979,6 +992,7 @@ def _canonical_recipe(recipe: Any) -> dict[str, Any] | None:
         ("root_mode", "root_mode"),
         ("clean_image", "clean_image"),
         ("image_digest", "image_digest"),
+        ("build_revision", "build_revision"),
     ):
         if mapping is not None:
             value = mapping.get(attr_name, mapping.get(field_name))
@@ -1003,6 +1017,7 @@ def _canonical_queue_environment(environment: QueueEnvironment) -> dict[str, Any
         "root_mode": environment.root_mode,
         "clean_image": environment.clean_image,
         "image_digest": environment.image_digest,
+        "build_revision": environment.build_revision,
         "nodes": environment.nodes,
         "gpus_per_node": environment.gpus_per_node,
         "cpus_per_node": environment.cpus_per_node,
@@ -2275,6 +2290,7 @@ def resolve_queue_environment(
         "root_mode": None,
         "clean_image": None,
         "image_digest": None,
+        "build_revision": "0",
         "nodes": None,
         "gpus_per_node": None,
         "cpus_per_node": None,
@@ -2531,15 +2547,169 @@ def _resolve_home_base(
     )
 
 
-def recipe_build_revision_for(
+#: Versioned build manifest identity contract shared by the policy/bundle and
+#: the container script/helper.  ``format_version`` 2 manifests record the
+#: effective selected build-stage setup digest, actual build helper revision,
+#: operator build-revision token and canonical immutable source identity.
+BUILD_MANIFEST_VERSION = 2
+_BUILD_HELPER_SCRIPTS = (
+    "computemcp-container.sh",
+    "computemcp-provision.sh",
+    "computemcp-job.sh",
+)
+_OCI_DIGEST_REF_RE = re.compile(r"@sha256:([0-9a-f]{64})$")
+
+
+def build_setup_digest_from_hooks(stage: str, hooks: Any) -> str:
+    """Canonical digest of the effective hook lines for build stage ``stage``."""
+    if stage not in ("login", "compute"):
+        raise PlanInvalid("build setup stage must be login or compute")
+    if hooks is None:
+        hooks = ()
+    if isinstance(hooks, str) or not isinstance(hooks, (tuple, list)):
+        raise PlanInvalid("build setup hooks must be a sequence of strings")
+    normalized: list[str] = []
+    for line in hooks:
+        if not isinstance(line, str) or not line:
+            raise PlanInvalid("build setup hook lines must be non-empty strings")
+        if "\x00" in line or "\r" in line:
+            raise PlanInvalid("build setup hook lines must not contain NUL or CR")
+        normalized.append(line)
+    return _digest({"stage": stage, "hooks": normalized})
+
+
+def build_setup_digest_for(
+    profile: QueueProfile | StubQueue | None,
+    *,
+    build_location: str,
+    bundle_provision_env: Any = (),
+) -> str:
+    """Effective selected build-stage module setup digest.
+
+    Only the hook set that actually runs for the selected build stage is
+    included: the queue ``compute`` hooks for a compute-node build and the
+    queue ``login`` hooks for a login build.  Non-selected hooks (runtime-only
+    for that build location) are deliberately excluded so editing them does not
+    force an image rebuild.  A legacy profile without queue provision-env uses
+    the target bundle ``provision-env`` lines for the login stage.
+    """
+    stage = "compute-node" if build_location == "compute-node" else build_location
+    if stage not in ("login", "compute"):
+        raise PlanInvalid("build_location must be login or compute")
+    provision_env = getattr(profile, "provision_env", None) if profile is not None else None
+    if provision_env is not None:
+        hooks = tuple(
+            getattr(provision_env, stage, ()) or ()
+        )
+    elif stage == "login":
+        hooks = tuple(bundle_provision_env or ())
+    else:
+        hooks = ()
+    return build_setup_digest_from_hooks(stage, hooks)
+
+
+def source_identity_for(
+    root_mode: str,
+    *,
+    image: object = None,
+    clean_image: object = None,
+    image_digest: object = None,
+) -> dict[str, object]:
+    """Canonical immutable-source identity for one build manifest.
+
+    A clean SIF or an OCI reference pinned with ``@sha256:`` is verified by
+    digest.  A mutable tag is explicitly marked ``verified: false``; the
+    manifest never claims content verification for it and the operator's
+    ``build-revision`` token provides the rebuild/rotation control.
+    """
+    if root_mode == "clean":
+        ref = clean_image if isinstance(clean_image, str) else ""
+        digest = image_digest if isinstance(image_digest, str) else None
+        verified = bool(digest and _IMAGE_DIGEST_RE.match(digest))
+        return {
+            "kind": "clean-sif",
+            "ref": ref,
+            "digest": digest if verified else None,
+            "verified": verified,
+        }
+    ref = image if isinstance(image, str) else ""
+    match = _OCI_DIGEST_REF_RE.search(ref)
+    if match:
+        return {
+            "kind": "oci-digest",
+            "ref": ref,
+            "digest": "sha256:" + match.group(1),
+            "verified": True,
+        }
+    return {
+        "kind": "mutable-tag",
+        "ref": ref,
+        "digest": None,
+        "verified": False,
+    }
+
+
+@functools.lru_cache(maxsize=1)
+def _build_helper_revision_cached() -> str:
+    try:
+        root = importlib.resources.files("compute_mcp.bundles").joinpath(
+            "computemcp-slurm"
+        )
+        names = sorted(
+            entry.name for entry in root.iterdir() if entry.is_file()
+        )
+        bundle_digest = hashlib.sha256()
+        for name in names:
+            data = (root / name).read_bytes()
+            bundle_digest.update(name.encode("utf-8"))
+            bundle_digest.update(b"\0")
+            bundle_digest.update(str(len(data)).encode("ascii"))
+            bundle_digest.update(b"\0")
+            bundle_digest.update(data)
+        manifest = json.loads(
+            (root / "bundle-manifest.json").read_bytes().decode("utf-8")
+        )
+        bundle_revision = (
+            manifest.get("bundle_revision")
+            if isinstance(manifest, dict)
+            else None
+        )
+        scripts = {}
+        for name in _BUILD_HELPER_SCRIPTS:
+            data = (root / name).read_bytes()
+            scripts[name] = "sha256:" + hashlib.sha256(data).hexdigest()
+        payload: dict[str, object] = {
+            "build_helper_revision_version": 1,
+            "bundle": "computemcp-slurm",
+            "bundle_revision": bundle_revision,
+            "bundle_digest": "sha256:" + bundle_digest.hexdigest(),
+            "scripts": scripts,
+        }
+    except Exception:
+        payload = {
+            "build_helper_revision_version": 1,
+            "bundle": "computemcp-slurm",
+            "bundle_revision": None,
+            "bundle_digest": None,
+            "scripts": {},
+        }
+    return _digest(payload)
+
+
+def build_helper_revision() -> str:
+    """Actual deployed build helper revision (bundle + build scripts digest)."""
+    return _build_helper_revision_cached()
+
+
+def build_manifest_inputs_for(
     target_config: TargetConfig,
     profile: QueueProfile | StubQueue,
     environment: str | QueueEnvironment,
     *,
     root_mode: str | None = None,
     container_user: str | None = None,
-) -> str:
-    """Deterministic digest of the resolved recipe/build identity."""
+) -> Mapping[str, object]:
+    """Versioned canonical build-manifest input mapping for one environment."""
     if not isinstance(profile, QueueProfile):
         raise PlanInvalid("stub queues do not provide environment builds")
     env = _coerce_environment(profile, environment)
@@ -2562,7 +2732,25 @@ def recipe_build_revision_for(
         if target_config.container is not None
         else None
     )
-    payload = {
+    bundle_cfg = getattr(target_config, "bundle", None)
+    bundle_hooks = (
+        tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+        if bundle_cfg is not None
+        else ()
+    )
+    setup_digest = build_setup_digest_for(
+        profile,
+        build_location=env.build_location,
+        bundle_provision_env=bundle_hooks,
+    )
+    source_identity = source_identity_for(
+        eff_root,
+        image=env.image,
+        clean_image=env.clean_image,
+        image_digest=env.image_digest,
+    )
+    payload: dict[str, object] = {
+        "build_manifest_version": BUILD_MANIFEST_VERSION,
         "target": target_config.name,
         "queue": profile.name,
         "environment": env.name,
@@ -2576,8 +2764,35 @@ def recipe_build_revision_for(
         "root_mode": eff_root,
         "container_user": eff_user,
         "runtime": runtime,
+        "source_identity": source_identity,
+        "source_identity_verified": bool(source_identity["verified"]),
+        "build_setup_digest": setup_digest,
+        "build_helper_revision": build_helper_revision(),
+        "build_revision": env.build_revision,
     }
-    return _digest(payload)
+    return MappingProxyType(payload)
+
+
+def recipe_build_revision_for(
+    target_config: TargetConfig,
+    profile: QueueProfile | StubQueue,
+    environment: str | QueueEnvironment,
+    *,
+    root_mode: str | None = None,
+    container_user: str | None = None,
+) -> str:
+    """Deterministic digest of the versioned build manifest inputs."""
+    return _digest(
+        dict(
+            build_manifest_inputs_for(
+                target_config,
+                profile,
+                environment,
+                root_mode=root_mode,
+                container_user=container_user,
+            )
+        )
+    )
 
 
 def deployment_identity_for(
@@ -2647,6 +2862,8 @@ def deployment_identity_for(
         "root_mode": eff_root,
         "clean_image": env.clean_image,
         "image_digest": env.image_digest,
+        "build_revision": env.build_revision,
+        "build_manifest_version": BUILD_MANIFEST_VERSION,
         "host_key_sha256": env.host_key_sha256,
         "runtime": runtime,
         "storage_root": storage_root,

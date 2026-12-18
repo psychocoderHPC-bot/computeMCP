@@ -197,6 +197,9 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_IMAGE_DIGEST",
         "COMPUTEMCP_ARCHITECTURE",
         "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -300,6 +303,8 @@ _CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 _RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_BUILD_MANIFEST_VERSION = 2
 _V2_IDENTITY_KEYS = (
     "COMPUTEMCP_QUEUE",
     "COMPUTEMCP_ENVIRONMENT",
@@ -2829,6 +2834,63 @@ def _is_v2_settings(settings):
     return False
 
 
+def _build_setup_digest_from_settings(settings):
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+    if root_mode != "fakeroot":
+        build_location = "login"
+    stage = "compute" if build_location == "compute" else "login"
+    hook_key = (
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV"
+        if stage == "compute"
+        else "COMPUTEMCP_PROVISION_ENV"
+    )
+    hooks = [
+        line
+        for line in settings.get(hook_key, "").split("\n")
+        if line
+    ]
+    payload = {"stage": stage, "hooks": hooks}
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _source_identity(root_mode, image, clean_image, image_digest):
+    if root_mode == "clean":
+        ref = clean_image or ""
+        digest = image_digest or None
+        verified = bool(
+            digest and _IMAGE_DIGEST_RE.match(digest)
+        )
+        return {
+            "kind": "clean-sif",
+            "ref": ref,
+            "digest": digest if verified else None,
+            "verified": verified,
+        }
+    ref = image or ""
+    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    if match:
+        return {
+            "kind": "oci-digest",
+            "ref": ref,
+            "digest": "sha256:" + match.group(1),
+            "verified": True,
+        }
+    return {
+        "kind": "mutable-tag",
+        "ref": ref,
+        "digest": None,
+        "verified": False,
+    }
+
+
 def _v2_safe_path(value, code="invalid_settings"):
     return _validate_managed_path(value, code)
 
@@ -2938,6 +3000,31 @@ def _validate_v2_settings(settings):
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):
         raise RequestRejected("invalid_settings")
+    if revision.split(":", 1)[-1] != generation:
+        raise RequestRejected("invalid_settings")
+    build_keys = (
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
+    )
+    present = [key for key in build_keys if key in settings]
+    if present:
+        if len(present) != len(build_keys) or not all(
+            settings.get(key) for key in build_keys
+        ):
+            raise RequestRejected("invalid_settings")
+        if not _BUILD_REVISION_RE.match(settings["COMPUTEMCP_BUILD_REVISION"]):
+            raise RequestRejected("invalid_settings")
+        for key in (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+        ):
+            if not _RECIPE_REVISION_RE.match(settings[key]):
+                raise RequestRejected("invalid_settings")
+        if _build_setup_digest_from_settings(settings) != settings[
+            "COMPUTEMCP_BUILD_SETUP_DIGEST"
+        ]:
+            raise RequestRejected("invalid_settings")
 
 
 def _file_sha256(path):
@@ -2989,16 +3076,25 @@ def _verify_environment_manifest(settings, *, require_exists):
     if not isinstance(manifest, dict):
         return "deployment_mismatch"
     root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    generation = image_dir.rsplit("/", 1)[-1]
+    revision = settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
+    build_keys = (
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
+    )
+    build_present = [key for key in build_keys if key in settings]
+    if build_present and len(build_present) != len(build_keys):
+        return "deployment_mismatch"
+    manifest_version = 2 if build_present else 1
     expected = {
-        "format_version": 1,
+        "format_version": manifest_version,
         "target": settings.get("COMPUTEMCP_SYSTEM"),
         "queue": settings.get("COMPUTEMCP_QUEUE"),
         "environment": settings.get("COMPUTEMCP_ENVIRONMENT"),
         "deployment_id": settings.get("COMPUTEMCP_DEPLOYMENT_ID"),
-        "generation": image_dir.rsplit("/", 1)[-1],
-        "recipe_build_revision": settings.get(
-            "COMPUTEMCP_RECIPE_BUILD_REVISION"
-        ),
+        "generation": generation,
+        "recipe_build_revision": revision,
         "root_mode": root_mode,
         "container_user": settings.get("COMPUTEMCP_SSH_USER"),
         "gpus": [
@@ -3019,6 +3115,27 @@ def _verify_environment_manifest(settings, *, require_exists):
         )
         expected["build_location"] = settings.get(
             "COMPUTEMCP_BUILD_LOCATION", "login"
+        )
+    if manifest_version == 2:
+        identity = _source_identity(
+            root_mode,
+            settings.get("COMPUTEMCP_IMAGE", ""),
+            settings.get("COMPUTEMCP_CLEAN_IMAGE", ""),
+            settings.get("COMPUTEMCP_IMAGE_DIGEST", ""),
+        )
+        expected.update(
+            {
+                "build_manifest_version": _BUILD_MANIFEST_VERSION,
+                "source_identity": identity,
+                "source_identity_verified": bool(identity["verified"]),
+                "build_setup_digest": settings.get(
+                    "COMPUTEMCP_BUILD_SETUP_DIGEST"
+                ),
+                "build_helper_revision": settings.get(
+                    "COMPUTEMCP_BUILD_HELPER_REVISION"
+                ),
+                "build_revision": settings.get("COMPUTEMCP_BUILD_REVISION"),
+            }
         )
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -4563,6 +4680,7 @@ def capabilities_payload():
         "managed_binding_v1": True,
         "stdout_stderr_separated": True,
         "test_only_estimate": True,
+        "build_manifest_v2": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 

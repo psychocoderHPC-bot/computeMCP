@@ -911,6 +911,10 @@ def _write_manifest_for_settings(tmp_path: Path, target, plan, settings, *, clie
         architecture=settings["COMPUTEMCP_ARCHITECTURE"],
         clean_image=settings["COMPUTEMCP_CLEAN_IMAGE"],
         image_digest=settings["COMPUTEMCP_IMAGE_DIGEST"],
+        build_manifest_version=2,
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=settings["COMPUTEMCP_BUILD_REVISION"],
     )
     Path(layout.manifest_path).write_text(
         json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",

@@ -1576,3 +1576,30 @@ def test_shim_argv0_inference_preserves_environment_filter(monkeypatch):
     assert seen[0].view == "sinfo"
     assert seen[0].target == "rosi"
     assert seen[0].environment == "development"
+
+
+def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
+    from compute_mcp import slurm_cli
+
+    assert slurm_cli.multi_node_scope_notice(1) is None
+    assert slurm_cli.multi_node_scope_notice(True) is None
+    notice = slurm_cli.multi_node_scope_notice(2)
+    assert notice is not None
+    assert "reserves 2 nodes" in notice
+    assert "first allocated node only" in notice
+    assert "system MPI" in notice
+
+    test_text = slurm_cli.render_test_result(
+        {"status": "passed", "resources": {"nodes": 2}}
+    )
+    assert "multi_node_scope:" in test_text
+    assert "first allocated node only" in test_text
+    artifacts = slurm_cli.render_artifacts(
+        {"draft_id": "draft-1", "revision": 1, "nodes": 4}
+    )
+    assert "multi_node_scope:" in artifacts
+    assert "reserves 4 nodes" in artifacts
+    single = slurm_cli.render_test_result(
+        {"status": "passed", "resources": {"nodes": 1}}
+    )
+    assert "multi_node_scope" not in single

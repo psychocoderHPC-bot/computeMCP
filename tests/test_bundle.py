@@ -627,6 +627,7 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
+    assert manifest.build_manifest_v2 is True
     assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
     assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"

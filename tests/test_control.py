@@ -1796,3 +1796,46 @@ async def test_control_legacy_preset_forwarded_with_deprecation_notice(
         ("POST", "/v1/targets/rosi/sbatch", {"preset": "legacy-a"})
     ]
     assert "deprecated" in capsys.readouterr().err.lower()
+
+
+async def test_release_multi_node_scope_in_preview_and_submit_confirmation(
+    monkeypatch, capsys
+):
+    preview = {
+        "target": "hal",
+        "connected": False,
+        "planned": {"plan": {"mode": "full", "nodes": 2}},
+    }
+    await _run_control(
+        monkeypatch,
+        ["target-sbatch", "hal", "--dry-run", "--set", "nodes=2"],
+        preview,
+    )
+    out = capsys.readouterr().out
+    assert "multi_node_scope:" in out
+    assert "reserves 2 nodes" in out
+    assert "first allocated node only" in out
+    assert "system MPI" in out
+
+    job = dict(JOB, resources={"nodes": 3})
+    await _run_control(
+        monkeypatch,
+        ["target-sbatch", "hal", "--set", "nodes=3"],
+        job,
+    )
+    out = capsys.readouterr().out
+    assert "multi_node_scope:" in out
+    assert "reserves 3 nodes" in out
+    assert "first allocated node only" in out
+
+    single = {
+        "target": "hal",
+        "connected": False,
+        "planned": {"plan": {"mode": "full", "nodes": 1}},
+    }
+    await _run_control(
+        monkeypatch,
+        ["target-sbatch", "hal", "--dry-run"],
+        single,
+    )
+    assert "multi_node_scope" not in capsys.readouterr().out

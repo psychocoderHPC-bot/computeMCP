@@ -2049,9 +2049,14 @@ def _make_fake_sandbox(root: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         path.chmod(0o755)
-    hostkey = sandbox / "etc/dropbear/dropbear_ed25519_host_key"
-    hostkey.parent.mkdir(parents=True, exist_ok=True)
-    hostkey.write_text("not-a-real-key\n", encoding="utf-8")
+    (sandbox / "etc/dropbear").mkdir(parents=True, exist_ok=True)
+    identity_dir = root / "identity"
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    identity_dir.chmod(0o700)
+    identity_key = identity_dir / "dropbear_ed25519_host_key"
+    if not identity_key.exists():
+        identity_key.write_text("not-a-real-key\n", encoding="utf-8")
+        identity_key.chmod(0o600)
     (sandbox / "etc/passwd").write_text(_SANDBOX_PASSWD, encoding="utf-8")
     (sandbox / "etc/shadow").write_text(
         "root:*:19000:0:99999:7:::\nubuntu:*:19000:0:99999:7:::\n",
@@ -2084,6 +2089,16 @@ def _run_apptainer_configure(
     apptainer_stub.chmod(0o755)
     if sandbox is None:
         sandbox = _make_fake_sandbox(root)
+    identity_dir = sandbox.parent / "identity"
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    identity_dir.chmod(0o700)
+    identity_key = identity_dir / "dropbear_ed25519_host_key"
+    if not identity_key.exists():
+        identity_key.write_text("not-a-real-key\n", encoding="utf-8")
+        identity_key.chmod(0o600)
+    sandbox_key = sandbox / "etc/dropbear/dropbear_ed25519_host_key"
+    if sandbox_key.exists():
+        sandbox_key.unlink()
     host_home = root / "hosthome"
     env = dict(os.environ)
     env.update(

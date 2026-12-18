@@ -56,7 +56,10 @@ from compute_mcp.slurm_policy import (
     TargetAccess,
     TargetSlurmPolicy,
     TestPolicy as QueueTestPolicy,
+    build_helper_revision,
+    build_manifest_inputs_for,
     build_policy_snapshot,
+    build_setup_digest_for,
     deployment_digest_for,
     deployment_id_for,
     deployment_identity_for,
@@ -2131,3 +2134,177 @@ def test_qe23_fixture_roundtrip_capability_immutability_and_legacy_parser():
             mode="preview",
         )
     assert excinfo.value.code == "invalid_request"
+
+
+# -- Finding 10: versioned build manifest / generation identity -------------
+
+
+def test_remediation_10_login_build_depends_on_login_setup_compute_runtime_edit_does_not():
+    _cfg, _snapshot, target = _fixture()
+    policy = _complete_policy()
+    profile = policy.queues["gpu-v100"]
+    original = recipe_build_revision_for(target, profile, "development")
+    manifest = build_manifest_inputs_for(target, profile, "development")
+    assert manifest["build_manifest_version"] == 2
+    assert manifest["build_location"] == "login"
+    assert manifest["build_setup_digest"] == build_setup_digest_for(
+        profile, build_location="login"
+    )
+    assert manifest["build_helper_revision"] == build_helper_revision()
+    assert manifest["build_revision"] == "0"
+    assert manifest["source_identity"]["kind"] == "mutable-tag"
+    assert manifest["source_identity"]["verified"] is False
+    assert manifest["source_identity_verified"] is False
+
+    # A runtime-only compute hook edit does not affect a login-node build.
+    compute_only = dataclasses.replace(
+        profile,
+        provision_env=QueueProvisionEnv(
+            login=("module load apptainer",),
+            compute=("module load openmpi/4.1", "module load hdf5"),
+        ),
+    )
+    assert (
+        recipe_build_revision_for(target, compute_only, "development")
+        == original
+    )
+
+    # A login setup change does change the login build generation.
+    login_changed = dataclasses.replace(
+        profile,
+        provision_env=QueueProvisionEnv(
+            login=("module load apptainer/1.4",),
+            compute=("module load apptainer", "module load openmpi/4.1"),
+        ),
+    )
+    assert (
+        recipe_build_revision_for(target, login_changed, "development")
+        != original
+    )
+
+
+def test_remediation_10_compute_build_depends_on_compute_setup_login_edit_does_not():
+    _cfg, _snapshot, target = _fixture()
+    policy = _complete_policy()
+    profile = policy.queues["gpu-v100"]
+    assert profile.environments["development"].build_location == "login"
+    compute_profile = dataclasses.replace(
+        profile,
+        environments=MappingProxyType(
+            {
+                **dict(profile.environments),
+                "development": dataclasses.replace(
+                    profile.environments["development"],
+                    build_location="compute",
+                ),
+            }
+        ),
+    )
+    original = recipe_build_revision_for(
+        target, compute_profile, "development"
+    )
+    manifest = build_manifest_inputs_for(
+        target, compute_profile, "development"
+    )
+    assert manifest["build_location"] == "compute"
+    assert manifest["build_setup_digest"] == build_setup_digest_for(
+        compute_profile, build_location="compute"
+    )
+
+    # Login hook change is runtime-only for a compute-node build.
+    login_only = dataclasses.replace(
+        compute_profile,
+        provision_env=QueueProvisionEnv(
+            login=("module load apptainer/9",),
+            compute=("module load apptainer", "module load openmpi/4.1"),
+        ),
+    )
+    assert (
+        recipe_build_revision_for(target, login_only, "development")
+        == original
+    )
+
+    # Compute hook change forces a new compute build generation.
+    compute_changed = dataclasses.replace(
+        compute_profile,
+        provision_env=QueueProvisionEnv(
+            login=("module load apptainer",),
+            compute=("module load apptainer", "module load openmpi/5.0"),
+        ),
+    )
+    assert (
+        recipe_build_revision_for(target, changed := compute_changed, "development")
+        != original
+    )
+    assert build_setup_digest_for(
+        compute_changed, build_location="compute"
+    ) != manifest["build_setup_digest"]
+
+
+def test_remediation_10_build_revision_rotates_mutable_tag_and_digest_pin_is_verified():
+    _cfg, _snapshot, target = _fixture()
+    policy = _complete_policy()
+    profile = policy.queues["gpu-v100"]
+    dev = profile.environments["development"]
+    assert dev.build_revision == "0"
+    original = recipe_build_revision_for(target, profile, dev)
+    rotated_env = dataclasses.replace(dev, build_revision="rebuild-2026-12")
+    rotated_profile = dataclasses.replace(
+        profile,
+        environments=MappingProxyType(
+            {**dict(profile.environments), "development": rotated_env}
+        ),
+    )
+    assert (
+        recipe_build_revision_for(target, rotated_profile, "development")
+        != original
+    )
+    rotated = build_manifest_inputs_for(
+        target, rotated_profile, "development"
+    )
+    assert rotated["build_revision"] == "rebuild-2026-12"
+    assert rotated["source_identity"]["kind"] == "mutable-tag"
+    assert rotated["source_identity"]["verified"] is False
+
+    digest_ref = "docker://ubuntu:24.04@sha256:" + "a" * 64
+    pinned = resolve_queue_environment(
+        "development",
+        container=CONTAINER,
+        recipe=DEV_RECIPE,
+        local={
+            "image": digest_ref,
+            "architecture": "x86_64",
+            "root_mode": "fakeroot",
+            "host_key_sha256": PIN_A,
+            "build-revision": "pin-1",
+        },
+    )
+    pinned_profile = dataclasses.replace(
+        profile,
+        environments=MappingProxyType(
+            {**dict(profile.environments), "development": pinned}
+        ),
+    )
+    pinned_manifest = build_manifest_inputs_for(
+        target, pinned_profile, "development"
+    )
+    assert pinned_manifest["source_identity"] == {
+        "kind": "oci-digest",
+        "ref": digest_ref,
+        "digest": "sha256:" + "a" * 64,
+        "verified": True,
+    }
+    assert pinned_manifest["source_identity_verified"] is True
+    assert pinned_manifest["build_revision"] == "pin-1"
+    assert recipe_build_revision_for(
+        target, pinned_profile, "development"
+    ) != original
+
+    # Invalid build-revision tokens fail closed at type construction.
+    with pytest.raises(ConfigError):
+        resolve_queue_environment(
+            "badrev",
+            container=CONTAINER,
+            recipe=DEV_RECIPE,
+            local={"build-revision": "bad token/with slash"},
+        )

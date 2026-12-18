@@ -72,6 +72,7 @@
   "managed_binding_v1": true,
   "stdout_stderr_separated": true,
   "test_only_estimate": true,
+  "build_manifest_v2": true,
   "parser_versions": {
     "sinfo": "sinfo-delimited-v1",
     "squeue": "squeue-delimited-v2",

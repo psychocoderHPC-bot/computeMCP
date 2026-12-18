@@ -104,8 +104,9 @@ fixed interface; there is no generic `EXEC` operation.
   (`computemcp-slurm-renderer-v1`) and parser version
   (`computemcp-slurm-ops-parser-v2`) consumed by the gateway, plus
   `parser_versions`.  The additive manifest/`--capabilities` fields
-  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated` and
-  `test_only_estimate` advertise optional helper behavior; `bundle_revision`,
+  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate` and `build_manifest_v2` advertise optional helper
+  behavior; `bundle_revision`,
   `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
   gateways and v1 targets remain compatible.  A gateway requiring any of these
   capabilities rejects a manifest/helper without them instead of falling back
@@ -142,22 +143,44 @@ per-job settings (and helper environment): `COMPUTEMCP_QUEUE`,
 `COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
 `COMPUTEMCP_RECIPE_BUILD_REVISION`, `COMPUTEMCP_ENVIRONMENT_DIR`,
 `COMPUTEMCP_IMAGE_DIR`, `COMPUTEMCP_WRITABLE_SANDBOX_DIR`,
-`COMPUTEMCP_IMAGE_DIGEST`, optional `COMPUTEMCP_ARCHITECTURE` and
-`COMPUTEMCP_COMPUTE_PROVISION_ENV`, alongside the existing
+`COMPUTEMCP_IMAGE_DIGEST`, optional `COMPUTEMCP_ARCHITECTURE`,
+`COMPUTEMCP_COMPUTE_PROVISION_ENV`, `COMPUTEMCP_BUILD_REVISION`,
+`COMPUTEMCP_BUILD_SETUP_DIGEST` and `COMPUTEMCP_BUILD_HELPER_REVISION`,
+alongside the existing
 `COMPUTEMCP_SANDBOX_DIR` (template/build sandbox), `COMPUTEMCP_HOME_BASE`,
 `COMPUTEMCP_SSH_USER` (resolved `container_user`), `COMPUTEMCP_ROOT_MODE`,
 `COMPUTEMCP_CLEAN_HOME` and `COMPUTEMCP_CLEAN_IMAGE`.  Legacy targets without
 the v2 identity keys keep the original layout and behavior byte-for-byte.
 
-* **fakeroot** builds the protected template once under a generation lock,
-  verifies `<image-dir>/manifest.json` against the frozen identity, and
-  creates a persistent writable copy per client (private) or one shared copy.
-  Writable copies are never shared across clients.  Login configure and the
-  compute-node build/start use the same selected paths; the batch job holds an
-  exclusive non-blocking lock on its writable sandbox for the allocation
-  lifetime, so a concurrent writer is refused rather than corrupting a
-  sandbox.  Architecture checks compare the selected sandbox and requested
-  `COMPUTEMCP_ARCHITECTURE` with the node.
+* **fakeroot** builds the protected template once under a per-generation lock
+  in a hidden staging directory and publishes the complete generation
+  (`sandbox`, `manifest.json`, protected `identity/`) atomically into
+  `<environment-dir>/images/<generation>`.  Existing generations are immutable
+  and retained for running jobs.  The manifest is versioned
+  (`format_version = 2`, `build_manifest_version = 2`) and records the
+  generation/recipe revision, target/queue/environment, runtime, root mode,
+  container account, architecture, image fields, canonical `source_identity`
+  (`clean-sif`, digest-pinned `oci-digest`, or explicitly unverified
+  `mutable-tag`), `source_identity_verified`, the effective selected
+  build-stage hook setup digest (`build_setup_digest`), the actual build helper
+  revision (`build_helper_revision`) and the operator `build_revision` token.
+  The generation hash is derived from these same versioned inputs, so changing
+  the selected build-stage hook setup (login hooks for a login build, compute
+  hooks for a compute build), the image/source identity, or the build helper
+  rotation forces a new generation; editing the non-selected or runtime-only
+  hook stage does not.  A mutable OCI tag never claims digest verification;
+  the operator `build-revision` token (passed as `COMPUTEMCP_BUILD_REVISION`,
+  default `"0"`) provides explicit rebuild/rotation control, and a digest
+  pinned reference (`@sha256:...`) or clean SIF is marked verified.  The
+  existing-template path verifies manifest version/digest and fields and fails
+  closed on an incomplete or incompatible generation rather than reusing it.
+  Writable copies are created per client (private) or one shared copy and are
+  never shared across clients.  Login configure and the compute-node
+  build/start use the same selected paths; the batch job holds an exclusive
+  non-blocking lock on its writable sandbox for the allocation lifetime, so a
+  concurrent writer is refused rather than corrupting a sandbox.  Architecture
+  checks compare the selected sandbox and requested `COMPUTEMCP_ARCHITECTURE`
+  with the node.
 * **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
   matching `COMPUTEMCP_IMAGE_DIGEST` (`sha256:<64 hex>`).  It verifies the
   source digest, materializes an immutable `0444` copy at
@@ -171,20 +194,46 @@ the v2 identity keys keep the original layout and behavior byte-for-byte.
 * **Hooks and stages** stay separate: the login stage applies
   `COMPUTEMCP_PROVISION_ENV` (the queue's `login` provision-env) while the
   compute batch job applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` (the queue's
-  `compute` provision-env).  Environments cannot inject host hooks or command
-  lines.  `INSPECT`, `TEST_ONLY`, validation, previews and drafts never run
-  hooks, build images, acquire pins or submit.
+  `compute` provision-env).  Hook lines run in non-interactive Bash with a
+  minimal inherited environment; the full login environment is not inherited.
+  Production `module` is usually a shell function initialized by site startup
+  scripts, so a bare `module load ...` line fails closed with an actionable
+  error when `module` is not already defined.  Sites must make initialization
+  explicit in each trusted stage hook, for example
+  `source /etc/profile.d/modules.sh && module load apptainer` (or the site's
+  equivalent), before any `module` command.  Environments cannot inject host
+  hooks or command lines.  `INSPECT`, `TEST_ONLY`, validation, previews and
+  drafts never run hooks, build images, acquire pins or submit.
 * **Deployment binding** is verified through the settings allowlist and the
   immutable manifest: `SUBMIT` prepares only through the fixed bundle stage
   and validates the manifest before `sbatch` (deferring for a compute-node
   build); `ATTACH` requires the manifest to match the frozen deployment id,
-  generation, recipe revision, root mode, container account and image identity
-  and rejects missing/mismatched generations instead of falling back to the
-  current default.  `DETACH` remains able to clean up a relay even when the
-  manifest was removed.  Host-key pins live only in the declaring queue-local
-  environment table and are written through the gateway's queue-local pin API,
-  never into a target recipe; the run never generates a new container host key
-  inside a shared image.
+  generation, recipe revision, root mode, container account, build manifest
+  version, selected build-stage setup digest, build helper revision, build
+  revision token and image/source identity, and rejects missing/mismatched
+  generations instead of falling back to the current default.  Legacy
+  `format_version = 1` manifests remain readable for already-frozen old-job
+  reattach settings that predate the build identity fields; new builds always
+  write `format_version = 2`.  `DETACH` remains able to clean up a relay even
+  when the manifest was removed.  Host-key pins live only in the declaring
+  queue-local environment table and are written through the gateway's
+  queue-local pin API, never into a target recipe.
+* **Container identity boundary** (fakeroot): the Dropbear SSH host key is
+  operator-only identity.  The build generates it inside the staging sandbox,
+  immediately moves it into the protected generation directory
+  `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
+  `0600`, operator-owned), and removes every copy from the template and all
+  writable sandboxes.  At runtime the directory is bound read-only at
+  `/computemcp-identity` and Dropbear reads the key from there; the agent
+  account inside the container cannot read or mutate it.  Configuration and
+  start fail closed if the protected key is missing, symlinked, wrongly owned
+  or too broadly mode-permissioned, if the identity directory overlaps a
+  writable layer, or if any writable sandbox still contains a Dropbear host
+  key.  If a site cannot guarantee this protected host path and read-only bind
+  behavior, fakeroot container provisioning must stay disabled rather than
+  falling back to a shared key inside the writable sandbox.  Clean mode uses
+  the operator-prepared immutable SIF's own host identity and never copies it
+  into a writable sandbox.
 
 The gateway ships this bundle as package data and can deploy it for you: a
 `[targets.X.bundle]` block in the gateway config makes the gateway upload the
@@ -477,12 +526,17 @@ login-node relay port; by default the port is chosen dynamically, see below),
 
 `computemcp-job.sh` sources the per-job settings file first, so the container
 start survives `--export=NONE` or a custom export policy.  The settings file
-carries the resolved absolute paths and the site hook
-`COMPUTEMCP_PROVISION_ENV` (one `source`/`module load` line per newline).  The
-helper applies the same lines on the login node before the first Python/runtime
-operation and the batch script applies them again on the compute node, where
-the login-node module environment does not propagate.  The batch script uses no
-PTY, and the relay's `srun --connect` steps use no PTY either.
+carries the resolved absolute paths and the site hooks
+`COMPUTEMCP_PROVISION_ENV` / `COMPUTEMCP_COMPUTE_PROVISION_ENV` (one
+`source`/`module load` line per newline).  The helper applies the login lines
+on the login node before the first Python/runtime operation and the batch
+script applies the compute lines on the compute node, where the login-node
+module environment does not propagate.  Each stage runs in non-interactive
+Bash with a minimal environment; if a hook line invokes `module` before the
+module system is initialized in that shell, it fails closed with an actionable
+message naming the required explicit site initialization line (for example
+`source /etc/profile.d/modules.sh`).  The batch script uses no PTY, and the
+relay's `srun --connect` steps use no PTY either.
 
 ## Relay port allocation
 
@@ -511,10 +565,12 @@ Container homes and immutable base images are preserved by every teardown.  On
 a timeout the job stays tracked so the next `attach` can reuse it.  When a run
 fails after submission, the helper prints the job ID and cluster so a
 half-started allocation is never silent.  `status` reports the job id, numeric
-Slurm id, state, ready node and relay endpoint.  Multi-node allocations start
-the container and relay on the first allocated node; per-node container steps
-and system MPI remain deferred.  Node counts outside `1..100000` fail before
-any scheduler call.
+Slurm id, state, ready node and relay endpoint.  Multi-node **admission**
+reserves all requested nodes (and charges all of them), but the computeMCP
+**container and relay launch on the first allocated node only**; per-node
+container steps and system MPI remain deferred.  CLI/MCP preview, confirmation
+and status output keep that distinction explicit before charging several
+nodes.  Node counts outside `1..100000` fail before any scheduler call.
 
 ## Connect-time overrides
 

@@ -51,6 +51,7 @@ from .slurm_cli import (
     build_inspection_body,
     build_plan_body,
     build_sbatch_test_body,
+    multi_node_scope_notice,
     parse_gateway_error_payload,
     render_artifacts,
     render_diagnosis,
@@ -1923,6 +1924,13 @@ def _job_lines(job: dict) -> list[str]:
         lines.append(
             "requested_selectors: " + json.dumps(selectors, sort_keys=True)
         )
+    resources = job.get("resources")
+    nodes = job.get("nodes")
+    if nodes is None and isinstance(resources, dict):
+        nodes = resources.get("nodes")
+    notice = multi_node_scope_notice(nodes)
+    if notice is not None:
+        lines.append(f"multi_node_scope: {notice}")
     return lines
 
 
@@ -2071,6 +2079,9 @@ def _emit_preview(args, body: dict) -> None:
     print("planned:")
     print(f"  mode: {plan.get('mode')}")
     print(f"  nodes: {plan.get('nodes')}")
+    scope_notice = multi_node_scope_notice(plan.get("nodes"))
+    if scope_notice is not None:
+        print(f"  multi_node_scope: {scope_notice}")
     print(f"  cpus_per_node: {plan.get('cpus_per_node')}")
     print(f"  gpus_per_node: {plan.get('gpus_per_node')}")
     print(f"  memory_per_node_mib: {plan.get('memory_per_node_mib')}")

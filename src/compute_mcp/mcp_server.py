@@ -33,6 +33,8 @@ from .slurm_cli import (
     build_inspection_body,
     build_plan_body,
     build_sbatch_test_body,
+    attach_multi_node_scope,
+    multi_node_scope_notice,
     parse_gateway_error_payload,
 )
 from .slurm_policy import PolicyError
@@ -701,6 +703,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         and consumes one quota slot; it is rejected on a non-Slurm target.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
+        A multi-node allocation reserves all requested nodes, but computeMCP
+        launches the container and relay on the first allocated node only;
+        per-node container steps and system MPI are deferred (the allocation
+        still charges all requested nodes).
         Optional `queue` and `environment` select an authorized managed queue
         and queue-local environment; optional `walltime` requests a managed
         duration. Omitting all selectors keeps the legacy payload byte-for-byte.
@@ -731,14 +737,42 @@ def build_server(client: GatewayClient) -> MCPServer:
                 request_id=(request_id or None) if kind == "private" else None,
             )
         )
+        requested_nodes = (
+            overrides.get("nodes")
+            if isinstance(overrides, dict)
+            else None
+        )
         if kind == "shared":
             result = await _request_structured(
                 client, "POST", f"/v1/targets/{target}/shared", json=body
             )
-            return _split_route_job(result)
-        return await _request_structured(
+            result = _split_route_job(result)
+            nodes = requested_nodes
+            if isinstance(result, dict):
+                job = result.get("job")
+                resources = (
+                    job.get("resources") if isinstance(job, dict) else None
+                )
+                if nodes is None:
+                    nodes = (
+                        job.get("nodes")
+                        if isinstance(job, dict)
+                        else None
+                    )
+                if nodes is None and isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+            return attach_multi_node_scope(result, nodes)
+        result = await _request_structured(
             client, "POST", f"/v1/targets/{target}/sbatch", json=body
         )
+        nodes = requested_nodes
+        if isinstance(result, dict):
+            if nodes is None:
+                nodes = result.get("nodes")
+            resources = result.get("resources")
+            if nodes is None and isinstance(resources, dict):
+                nodes = resources.get("nodes")
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_job_preview(
@@ -755,7 +789,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Returns the gateway's sanitized preview: effective queue and
         environment selection, resolved resources, duration, rendered
-        sbatch/srun arguments, remaining quota and origin of defaults. Optional
+        sbatch/srun arguments, remaining quota and origin of defaults. A
+        multi-node preview reserves all requested nodes; the container and
+        relay launch on the first allocated node only (per-node container steps
+        and system MPI are deferred). Optional
         `queue`/`environment`/`walltime` select a managed profile; omitting
         them preserves the legacy preview. `kind` must be `private` or
         `shared`. A preview never opens a route, allocates capacity, creates a
@@ -776,9 +813,27 @@ def build_server(client: GatewayClient) -> MCPServer:
                 kind=kind,
             )
         )
-        return await _request_structured(
+        result = await _request_structured(
             client, "POST", f"/v1/targets/{target}/preview", json=body
         )
+        requested_nodes = (
+            overrides.get("nodes")
+            if isinstance(overrides, dict)
+            else None
+        )
+        nodes = requested_nodes
+        if isinstance(result, dict):
+            planned = result.get("planned")
+            plan = planned.get("plan") if isinstance(planned, dict) else None
+            if nodes is None and isinstance(plan, dict):
+                nodes = plan.get("nodes")
+            if nodes is None:
+                resources = result.get("resources")
+                if isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+            if nodes is None:
+                nodes = result.get("nodes")
+        return attach_multi_node_scope(result, nodes)
 
     @mcp.tool()
     async def computeMCP_slurm(

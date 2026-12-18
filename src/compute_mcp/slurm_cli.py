@@ -146,6 +146,30 @@ _DIAGNOSE_HEADER = (
 )
 
 
+MULTI_NODE_SCOPE_FIELD = "multi_node_scope"
+
+
+def multi_node_scope_notice(nodes: object) -> str | None:
+    """Describe multi-node admission versus first-node container launch."""
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 1:
+        return None
+    return (
+        f"Allocation reserves {nodes} nodes; the computeMCP container and "
+        "relay launch on the first allocated node only (per-node container "
+        "steps and system MPI are deferred)."
+    )
+
+
+def attach_multi_node_scope(result: object, nodes: object) -> object:
+    """Add additive multi-node scope wording to a result mapping."""
+    notice = multi_node_scope_notice(nodes)
+    if notice is None or not isinstance(result, dict):
+        return result
+    out = dict(result)
+    out.setdefault(MULTI_NODE_SCOPE_FIELD, notice)
+    return out
+
+
 class InterfaceError(ValueError):
     """Stable local validation error for a new Slurm interface request."""
 
@@ -672,6 +696,13 @@ def render_test_result(body: Mapping[str, object]) -> str:
         f"submitted: {_sanitize_cell(body.get('submitted'))}",
         f"resources_allocated: {_sanitize_cell(body.get('resources_allocated'))}",
     ]
+    resources = body.get("resources")
+    nodes = body.get("nodes")
+    if nodes is None and isinstance(resources, Mapping):
+        nodes = resources.get("nodes")
+    notice = multi_node_scope_notice(nodes)
+    if notice is not None:
+        lines.append(f"{MULTI_NODE_SCOPE_FIELD}: {notice}")
     diagnostics = body.get("diagnostics")
     if isinstance(diagnostics, list) and diagnostics:
         for entry in diagnostics:
@@ -688,6 +719,8 @@ def render_test_result(body: Mapping[str, object]) -> str:
 def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, object] | None = None) -> str:
     """Human-readable summary of a draft revision and its artifacts."""
     arts = artifacts if artifacts is not None else body.get("artifacts")
+    nodes = body.get("nodes")
+    notice = multi_node_scope_notice(nodes)
     lines = [
         f"draft_id: {_sanitize_cell(body.get('draft_id'))}",
         f"revision: {_sanitize_cell(body.get('revision'))}",
@@ -703,6 +736,8 @@ def render_artifacts(body: Mapping[str, object], *, artifacts: Mapping[str, obje
         f"tested_shapes: {_sanitize_cell(body.get('tested_shapes'))}",
         f"unresolved: {_sanitize_cell(body.get('unresolved'))}",
     ]
+    if notice is not None:
+        lines.append(f"{MULTI_NODE_SCOPE_FIELD}: {notice}")
     if isinstance(arts, Mapping):
         markers = arts.get("redaction_markers")
         if markers:

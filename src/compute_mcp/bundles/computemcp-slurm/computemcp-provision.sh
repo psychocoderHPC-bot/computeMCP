@@ -250,9 +250,15 @@ NODES="${COMPUTEMCP_NODES:-1}"
 # login-node module load does not propagate to the compute node.
 apply_provision_env() {
     [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ] || return 0
-    local LINE
+    local LINE TRIMMED
     while IFS= read -r LINE; do
         [ -n "$LINE" ] || continue
+        TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+        if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
+            ! type -t module >/dev/null 2>&1; then
+            echo "Provision hook (login) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue login provision-env; the full login environment is not inherited." >&2
+            return 1
+        fi
         eval "$LINE"
     done <<< "$COMPUTEMCP_PROVISION_ENV"
 }
@@ -293,6 +299,9 @@ IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:-}"
 WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}"
 IMAGE_DIGEST="${COMPUTEMCP_IMAGE_DIGEST:-}"
 ARCHITECTURE="${COMPUTEMCP_ARCHITECTURE:-}"
+BUILD_REVISION="${COMPUTEMCP_BUILD_REVISION:-}"
+BUILD_SETUP_DIGEST="${COMPUTEMCP_BUILD_SETUP_DIGEST:-}"
+BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
 COMPUTE_PROVISION_ENV="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
 if [ "$V2_ENV" = 1 ]; then
     if [ -z "${COMPUTEMCP_HOME_BASE:-}" ]; then
@@ -303,7 +312,8 @@ if [ "$V2_ENV" = 1 ]; then
         "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
         "${COMPUTEMCP_SSH_USER:-ubuntu}" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
         "$ARCHITECTURE" "$JOB_KIND" "$CLIENT_ID" "$COMPUTEMCP_HOME_BASE" \
-        "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" <<'PYLAYOUT'
+        "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" \
+        "$BUILD_REVISION" "$BUILD_SETUP_DIGEST" "$BUILD_HELPER_REVISION" <<'PYLAYOUT'
 import re
 import sys
 
@@ -335,7 +345,10 @@ def fail(message):
     image,
     build_location,
     runtime,
-) = sys.argv[1:22]
+    build_revision,
+    build_setup_digest,
+    build_helper_revision,
+) = sys.argv[1:25]
 
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
@@ -437,6 +450,17 @@ if runtime not in ("apptainer", "docker"):
     fail("invalid container runtime")
 if root_mode == "clean" and runtime == "docker":
     fail("clean root mode requires Apptainer")
+BUILD_REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+build_fields = (build_revision, build_setup_digest, build_helper_revision)
+if any(build_fields) and not all(build_fields):
+    fail("incomplete build manifest identity")
+if all(build_fields):
+    if not BUILD_REV_RE.match(build_revision):
+        fail("invalid build revision")
+    if not REV_RE.match(build_setup_digest):
+        fail("invalid build setup digest")
+    if not REV_RE.match(build_helper_revision):
+        fail("invalid build helper revision")
 PYLAYOUT
     if [ "$ROOT_MODE" = clean ]; then
         BUILD_LOCATION=login
@@ -454,6 +478,9 @@ PYLAYOUT
     export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
     export COMPUTEMCP_HOME_BASE="$COMPUTEMCP_HOME_BASE"
     export COMPUTEMCP_BUILD_LOCATION="$BUILD_LOCATION"
+    export COMPUTEMCP_BUILD_REVISION="$BUILD_REVISION"
+    export COMPUTEMCP_BUILD_SETUP_DIGEST="$BUILD_SETUP_DIGEST"
+    export COMPUTEMCP_BUILD_HELPER_REVISION="$BUILD_HELPER_REVISION"
 fi
 
 resolve_home() {
@@ -576,6 +603,9 @@ if [ "$V2_ENV" = 1 ]; then
     export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
     export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
     export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
+    export COMPUTEMCP_BUILD_REVISION="$BUILD_REVISION"
+    export COMPUTEMCP_BUILD_SETUP_DIGEST="$BUILD_SETUP_DIGEST"
+    export COMPUTEMCP_BUILD_HELPER_REVISION="$BUILD_HELPER_REVISION"
 fi
 
 # Resolve the SSH public key to install in the container.
@@ -1140,6 +1170,9 @@ write_settings() {
             printf 'export COMPUTEMCP_IMAGE_DIGEST=%q\n' "$IMAGE_DIGEST"
             printf 'export COMPUTEMCP_ARCHITECTURE=%q\n' "$ARCHITECTURE"
             printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "$COMPUTE_PROVISION_ENV"
+            printf 'export COMPUTEMCP_BUILD_REVISION=%q\n' "$BUILD_REVISION"
+            printf 'export COMPUTEMCP_BUILD_SETUP_DIGEST=%q\n' "$BUILD_SETUP_DIGEST"
+            printf 'export COMPUTEMCP_BUILD_HELPER_REVISION=%q\n' "$BUILD_HELPER_REVISION"
         fi
     } > "$FILE.tmp"
     mv -- "$FILE.tmp" "$FILE"

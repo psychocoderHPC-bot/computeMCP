@@ -327,6 +327,7 @@ def _validated_settings(settings, *, job_id="job-1", client="alpaka", kind="priv
 def test_manifest_environment_support_additive_and_legacy_defaults(monkeypatch):
     manifest = load_bundle_manifest("computemcp-slurm")
     assert manifest.environment_support is True
+    assert manifest.build_manifest_v2 is True
     # Legacy protocol/renderer compatibility stays byte-compatible.
     assert manifest.bundle_revision == 1
     assert manifest.helper_protocol == 1
@@ -857,3 +858,143 @@ def test_qe16_two_container_accounts_route_unchanged_and_mismatch_rejected(
             settings_path=f"{forged_clean['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
             managed_job_id="job-2",
         )
+
+
+# -- Finding 10: build manifest v2 / running job original generation --------
+
+
+def test_remediation_10_manifest_v2_fields_and_mutable_tag_no_false_verification(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(target, plan)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    payload = deployment_manifest_payload(
+        layout,
+        recipe_build_revision=plan.recipe_build_revision,
+        root_mode=settings["COMPUTEMCP_ROOT_MODE"],
+        container_user=settings["COMPUTEMCP_SSH_USER"],
+        runtime=settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=settings["COMPUTEMCP_IMAGE"],
+        gpus=settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=settings["COMPUTEMCP_ARCHITECTURE"],
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=settings["COMPUTEMCP_BUILD_REVISION"],
+    )
+    assert payload["format_version"] == 2
+    assert payload["build_manifest_version"] == 2
+    assert payload["build_setup_digest"] == settings[
+        "COMPUTEMCP_BUILD_SETUP_DIGEST"
+    ]
+    assert payload["build_helper_revision"] == settings[
+        "COMPUTEMCP_BUILD_HELPER_REVISION"
+    ]
+    assert payload["build_revision"] == "0"
+    assert payload["source_identity"]["kind"] == "mutable-tag"
+    assert payload["source_identity"]["verified"] is False
+    assert payload["source_identity_verified"] is False
+    # A mutable tag can never be published as digest-verified.
+    with pytest.raises(BundleError, match="mutable OCI tag"):
+        deployment_manifest_payload(
+            layout,
+            recipe_build_revision=plan.recipe_build_revision,
+            root_mode="fakeroot",
+            container_user="developer",
+            runtime="apptainer",
+            image="docker://ubuntu:24.04",
+            gpus=["nvidia"],
+            build_location="login",
+            architecture="x86_64",
+            build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+            build_helper_revision=settings[
+                "COMPUTEMCP_BUILD_HELPER_REVISION"
+            ],
+            build_revision="0",
+            source_identity={
+                "kind": "mutable-tag",
+                "ref": "docker://ubuntu:24.04",
+                "digest": None,
+                "verified": True,
+            },
+        )
+    # A digest-pinned OCI reference is verified.
+    pinned = deployment_manifest_payload(
+        layout,
+        recipe_build_revision=plan.recipe_build_revision,
+        root_mode="fakeroot",
+        container_user="developer",
+        runtime="apptainer",
+        image="docker://ubuntu:24.04@sha256:" + "b" * 64,
+        gpus=["nvidia"],
+        build_location="login",
+        architecture="x86_64",
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision="pinned",
+    )
+    assert pinned["source_identity"]["kind"] == "oci-digest"
+    assert pinned["source_identity"]["verified"] is True
+    assert pinned["source_identity_verified"] is True
+
+
+def test_qe07_running_job_resolves_original_generation_after_rebuild(tmp_path):
+    path, config, target = _load(tmp_path)
+    old_plan = _plan(config, queue="q1")
+    old_settings = environment_settings_for_plan(target, old_plan)
+    old_layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    Path(old_layout.image_dir).mkdir(parents=True, exist_ok=True)
+    Path(old_layout.sandbox_template).mkdir(parents=True, exist_ok=True)
+    old_payload = deployment_manifest_payload(
+        old_layout,
+        recipe_build_revision=old_settings["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        root_mode=old_settings["COMPUTEMCP_ROOT_MODE"],
+        container_user=old_settings["COMPUTEMCP_SSH_USER"],
+        runtime=old_settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=old_settings["COMPUTEMCP_IMAGE"],
+        gpus=old_settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=old_settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=old_settings["COMPUTEMCP_ARCHITECTURE"],
+        build_setup_digest=old_settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=old_settings[
+            "COMPUTEMCP_BUILD_HELPER_REVISION"
+        ],
+        build_revision=old_settings["COMPUTEMCP_BUILD_REVISION"],
+    )
+    Path(old_layout.manifest_path).write_text(
+        json.dumps(old_payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    old_manifest = Path(old_layout.manifest_path).read_bytes()
+
+    # Rebuild with an edited login module setup line: new generation, while the
+    # old generation and its manifest anchor the running job's frozen settings.
+    _write_config(
+        tmp_path,
+        login_hook="touch {tmp}/login-hook-rebuilt",
+    )
+    config2 = load_config(path, token_file=str(tmp_path / "tokens.toml"))
+    target2 = config2.targets["site"]
+    new_plan = _plan(config2, queue="q1")
+    new_settings = environment_settings_for_plan(target2, new_plan)
+    new_layout = environment_deployment_layout(
+        target2, "q1", "dev", principal="alpaka"
+    )
+    assert new_settings["COMPUTEMCP_BUILD_SETUP_DIGEST"] != (
+        old_settings["COMPUTEMCP_BUILD_SETUP_DIGEST"]
+    )
+    assert new_plan.recipe_build_revision != old_plan.recipe_build_revision
+    assert new_layout.generation != old_layout.generation
+    assert old_settings["COMPUTEMCP_IMAGE_DIR"] == old_layout.image_dir
+    assert Path(old_layout.manifest_path).read_bytes() == old_manifest
+    # A running job's frozen settings still validate against its own manifest;
+    # the new generation has separate paths.
+    old_wire, _ = _validated_settings(old_settings, job_id="job-old")
+    assert old_wire["COMPUTEMCP_IMAGE_DIR"] == old_layout.image_dir
+    assert new_settings["COMPUTEMCP_IMAGE_DIR"] != old_layout.image_dir

@@ -853,3 +853,55 @@ async def test_v2_selector_fields_are_additive_and_schemas_stay_closed():
     start = tools["computeMCP_job_start"].input_schema
     assert "preset" not in start["properties"]
     assert "preset" not in tools["computeMCP_job_preview"].input_schema["properties"]
+
+
+async def test_release_multi_node_scope_in_mcp_preview_and_start():
+    from compute_mcp.mcp_server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(None).list_tools()}
+    for name in ("computeMCP_job_start", "computeMCP_job_preview"):
+        description = tools[name].description or ""
+        assert "first allocated node only" in description, name
+        assert "system MPI" in description, name
+
+    client = RecordingClient(
+        {"target": "rosi", "planned": {"plan": {"nodes": 2}}}
+    )
+    server = build_server(client)
+    preview = _content(
+        await server.call_tool(
+            "computeMCP_job_preview",
+            {"target": "rosi", "overrides": {"nodes": 2}},
+        )
+    )
+    assert "multi_node_scope" in preview
+    assert "reserves 2 nodes" in preview["multi_node_scope"]
+    assert "first allocated node only" in preview["multi_node_scope"]
+
+    client.response = {
+        "job_id": "J1",
+        "state": "pending",
+        "resources": {"nodes": 3},
+    }
+    started = _content(
+        await server.call_tool(
+            "computeMCP_job_start",
+            {"target": "rosi", "kind": "private", "overrides": {"nodes": 3}},
+        )
+    )
+    assert "multi_node_scope" in started
+    assert "reserves 3 nodes" in started["multi_node_scope"]
+    assert "first allocated node only" in started["multi_node_scope"]
+
+    client.response = {
+        "job_id": "J2",
+        "state": "pending",
+        "resources": {"nodes": 1},
+    }
+    single = _content(
+        await server.call_tool(
+            "computeMCP_job_start",
+            {"target": "rosi", "kind": "private"},
+        )
+    )
+    assert "multi_node_scope" not in single

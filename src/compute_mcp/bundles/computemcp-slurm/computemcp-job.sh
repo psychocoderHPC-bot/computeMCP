@@ -60,6 +60,12 @@ fi
 if [ -n "$COMPUTE_HOOK" ]; then
     while IFS= read -r LINE; do
         [ -n "$LINE" ] || continue
+        TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+        if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
+            ! type -t module >/dev/null 2>&1; then
+            echo "Provision hook (compute) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue compute provision-env; the full login environment is not inherited." >&2
+            exit 1
+        fi
         eval "$LINE"
     done <<< "$COMPUTE_HOOK"
 fi

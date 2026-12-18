@@ -188,6 +188,9 @@ IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:-}"
 WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}"
 IMAGE_DIGEST="${COMPUTEMCP_IMAGE_DIGEST:-}"
 ARCHITECTURE="${COMPUTEMCP_ARCHITECTURE:-}"
+BUILD_REVISION="${COMPUTEMCP_BUILD_REVISION:-}"
+BUILD_SETUP_DIGEST="${COMPUTEMCP_BUILD_SETUP_DIGEST:-}"
+BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
 JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
@@ -842,8 +845,12 @@ for relative in (
 ):
     if not os.access(root / relative, os.X_OK):
         raise SystemExit(f"Missing executable: {relative}")
-if not target("etc/dropbear/dropbear_ed25519_host_key").stat().st_size:
-    raise SystemExit("Missing Dropbear host key")
+key_path = root / "etc/dropbear/dropbear_ed25519_host_key"
+if key_path.is_symlink() or key_path.exists():
+    raise SystemExit(
+        "Refusing to configure a writable sandbox that contains a Dropbear "
+        "host key; the operator identity must stay outside writable layers"
+    )
 
 passwd = target("etc/passwd")
 rows = [line.split(":") for line in passwd.read_text().splitlines()]
@@ -985,7 +992,8 @@ if shadow.exists():
           stat.S_IMODE(shadow.stat().st_mode))
 
 for relative in ("root", "home/" + user, "usr/local/bin", "usr/libexec",
-                 ".singularity.d/libs", "run", "computemcp-runtime"):
+                 ".singularity.d/libs", "run", "computemcp-runtime",
+                 "computemcp-identity"):
     target(relative).mkdir(parents=True, exist_ok=True)
 
 write(shell.lstrip("/"), '''#!/bin/sh
@@ -1026,7 +1034,7 @@ PORT="$(cat "$RUNTIME_DIR/container.port")"
 exec env -u LD_PRELOAD -u FAKEROOTKEY FAKEROOTDONTTRYCHOWN=1 \\
     /usr/bin/fakeroot /usr/sbin/dropbear -F -E -e -s -j -k \\
     -p 127.0.0.1:$PORT -P "$RUNTIME_DIR/dropbear.pid" \\
-    -r /etc/dropbear/dropbear_ed25519_host_key
+    -r /computemcp-identity/dropbear_ed25519_host_key
 ''' % (home,), 0o755)
 print(":".join(account))
 CONFIGURE
@@ -1179,6 +1187,10 @@ apptainer_start() {
     check_sandbox_arch
     local RUNTIME_DIR="$STATE/runtime"
     mkdir -p "$RUNTIME_DIR/run"
+    local HOST_IDENTITY_DIR
+    HOST_IDENTITY_DIR="$(host_identity_dir)"
+    verify_protected_host_key "$HOST_IDENTITY_DIR" || exit 1
+    verify_no_writable_host_key "$SANDBOX" || exit 1
     publish_runtime_port "$RUNTIME_DIR"
     local COMMON=(--fakeroot --writable --containall --no-mount "home,cwd,hostfs,bind-paths")
     # Bind /etc/resolv.conf only when the node has one; a missing file makes
@@ -1195,6 +1207,7 @@ apptainer_start() {
     apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
+        --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
@@ -1273,8 +1286,14 @@ apptainer_shell() {
 }
 
 apptainer_fingerprint() {
+    local KEY_PATH
+    if [ "$ROOT_MODE" = clean ]; then
+        KEY_PATH=/etc/dropbear/dropbear_ed25519_host_key
+    else
+        KEY_PATH="$(host_key_runtime_path)"
+    fi
     exec apptainer exec --pwd / "instance://$NAME" \
-        /usr/bin/dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key
+        /usr/bin/dropbearkey -y -f "$KEY_PATH"
 }
 
 # ---------------------------------------------------------------------------
@@ -1611,6 +1630,206 @@ os.chmod(path, mode)
 PYSAFE
 }
 
+# ---------------------------------------------------------------------------
+# Protected Dropbear host identity (outside every writable sandbox)
+# ---------------------------------------------------------------------------
+# The SSH host key is operator-only identity: it must never live in the
+# template or any writable sandbox copied from it.  The image build generates
+# a fresh key inside the staging sandbox, immediately moves it into a 0700/0600
+# operator-only identity directory, and removes it from the sandbox tree.  At
+# runtime the identity directory is bound read-only at /computemcp-identity.
+host_identity_dir() {
+    if [ "$V2_ENV" = 1 ]; then
+        printf '%s/identity' "$IMAGE_DIR"
+    else
+        printf '%s/identity' "$(dirname -- "$SANDBOX")"
+    fi
+}
+
+host_key_runtime_path() {
+    printf '/computemcp-identity/dropbear_ed25519_host_key'
+}
+
+protect_host_key_from_sandbox() {
+    local TREE="$1" IDENTITY_DIR="$2"
+    ensure_safe_dir "$IDENTITY_DIR" 700 || return 2
+    python3 - "$TREE" "$IDENTITY_DIR" "${WRITABLE_SANDBOX:-}" <<'PYK'
+import os
+import stat
+import sys
+import tempfile
+
+tree, identity_dir, writable = sys.argv[1:4]
+key_rel = "etc/dropbear/dropbear_ed25519_host_key"
+src = os.path.join(tree, key_rel)
+dst = os.path.join(identity_dir, "dropbear_ed25519_host_key")
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def inside(child, parent):
+    if not parent:
+        return False
+    child = os.path.realpath(child)
+    parent = os.path.realpath(parent)
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:
+        return False
+
+
+def check_key(path, label):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        fail("%s is not a regular non-empty key file: %s" % (label, path))
+    if st.st_uid != os.getuid():
+        fail("%s is not owned by the operator account: %s" % (label, path))
+    return st
+
+
+if os.path.islink(identity_dir) or not os.path.isdir(identity_dir):
+    fail("protected host identity directory is invalid: %s" % identity_dir)
+if inside(identity_dir, tree) or inside(identity_dir, writable):
+    fail("protected host identity directory overlaps a writable layer: %s" % identity_dir)
+
+existing = check_key(dst, "protected host key")
+if existing is not None:
+    if stat.S_IMODE(existing.st_mode) & 0o077:
+        fail("protected host key has unsafe permissions (expected 0600): %s" % dst)
+
+from_sandbox = check_key(src, "sandbox host key")
+if from_sandbox is not None:
+    if existing is None:
+        with open(src, "rb") as handle:
+            data = handle.read()
+        if not data:
+            fail("sandbox host key is empty: %s" % src)
+        fd, tmp = tempfile.mkstemp(prefix=".hostkey-", dir=identity_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        try:
+            dfd = os.open(identity_dir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    # The sandbox tree must never retain the key (template or writable copy).
+    os.unlink(src)
+    try:
+        os.chmod(os.path.dirname(src), 0o755)
+    except OSError:
+        pass
+elif existing is None:
+    fail("missing Dropbear host key after build (neither sandbox nor protected identity has one)")
+
+os.chmod(identity_dir, 0o700)
+os.chmod(dst, 0o600)
+final = check_key(dst, "protected host key")
+if final is None:
+    fail("protected host key disappeared: %s" % dst)
+if stat.S_IMODE(final.st_mode) & 0o077:
+    fail("protected host key permissions are too broad: %s" % dst)
+PYK
+}
+
+verify_protected_host_key() {
+    local IDENTITY_DIR="${1:-}"
+    [ -n "$IDENTITY_DIR" ] || IDENTITY_DIR="$(host_identity_dir)"
+    python3 - "$IDENTITY_DIR" "${WRITABLE_SANDBOX:-}" "${SANDBOX:-}" <<'PYK'
+import os
+import stat
+import sys
+
+identity_dir, writable, sandbox = sys.argv[1:4]
+key = os.path.join(identity_dir, "dropbear_ed25519_host_key")
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def inside(child, parent):
+    if not parent:
+        return False
+    try:
+        return os.path.commonpath(
+            [os.path.realpath(child), os.path.realpath(parent)]
+        ) == os.path.realpath(parent)
+    except ValueError:
+        return False
+
+
+for label, path, expected in (
+    ("protected host identity directory", identity_dir, 0o700),
+):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        fail("%s missing: %s" % (label, path))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        fail("%s is not a real directory: %s" % (label, path))
+    if st.st_uid != os.getuid():
+        fail("%s is not owned by the operator account: %s" % (label, path))
+    if stat.S_IMODE(st.st_mode) != expected:
+        fail("%s must have mode 0700: %s" % (label, path))
+for parent in (writable, sandbox):
+    if inside(identity_dir, parent):
+        fail("protected host identity overlaps a writable layer: %s" % identity_dir)
+try:
+    st = os.lstat(key)
+except OSError:
+    fail("protected Dropbear host key missing: %s" % key)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    fail("protected Dropbear host key is not a regular non-empty file: %s" % key)
+if st.st_uid != os.getuid():
+    fail("protected Dropbear host key is not owned by the operator account: %s" % key)
+if stat.S_IMODE(st.st_mode) != 0o600:
+    fail("protected Dropbear host key must have mode 0600: %s" % key)
+PYK
+}
+
+verify_no_writable_host_key() {
+    local TREE="$1"
+    python3 - "$TREE" <<'PYK'
+import os
+import stat
+import sys
+
+tree = sys.argv[1]
+path = os.path.join(tree, "etc/dropbear/dropbear_ed25519_host_key")
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+if os.path.islink(os.path.join(tree, "etc")) or os.path.islink(
+    os.path.join(tree, "etc/dropbear")
+):
+    fail("refusing symlink in sandbox dropbear directory: %s" % tree)
+if os.path.lexists(path):
+    fail(
+        "writable sandbox contains a Dropbear host key (%s); protected operator "
+        "identity must stay outside writable layers" % path
+    )
+PYK
+}
+
 file_sha256_hex() {
     local FILE="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -1651,17 +1870,19 @@ PYSRC
 }
 
 v2_write_manifest() {
-    local DEST="$1"
-    python3 - "$DEST" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
+    local DEST="$1" GEN="${2:-${IMAGE_DIR##*/}}"
+    python3 - "$DEST" "$GEN" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
         "$IMAGE_DIR" "$RECIPE_BUILD_REVISION" "$ROOT_MODE" "$SSH_USER" \
         "$RUNTIME" "$IMAGE" "$GPU_VENDORS" "$BUILD_LOCATION" "$ARCHITECTURE" \
         "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYMANIFEST'
 import json
 import os
+import re
 import sys
 
 (
     dest,
+    generation,
     target,
     queue,
     environment,
@@ -1677,10 +1898,60 @@ import sys
     architecture,
     clean_image,
     image_digest,
-) = sys.argv[1:17]
-generation = image_dir.rsplit("/", 1)[-1]
+) = sys.argv[1:18]
+build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
+build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
+build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
+new_fields = (build_revision, build_setup_digest, build_helper_revision)
+if any(new_fields) and not all(new_fields):
+    raise SystemExit(
+        "incomplete build manifest identity: set COMPUTEMCP_BUILD_REVISION, "
+        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION together"
+    )
+if all(new_fields):
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", build_revision):
+        raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
+    for label, value in (
+        ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
+        ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
+    ):
+        if not re.match(r"^sha256:[0-9a-f]{8,128}$", value):
+            raise SystemExit("invalid %s" % label)
+    manifest_version = 2
+else:
+    manifest_version = 1
+
+
+def source_identity():
+    if root_mode == "clean":
+        ref = clean_image or ""
+        digest = image_digest or None
+        verified = bool(digest and re.match(r"^sha256:[0-9a-f]{64}$", digest))
+        return {
+            "kind": "clean-sif",
+            "ref": ref,
+            "digest": digest if verified else None,
+            "verified": verified,
+        }
+    ref = image or ""
+    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    if match:
+        return {
+            "kind": "oci-digest",
+            "ref": ref,
+            "digest": "sha256:" + match.group(1),
+            "verified": True,
+        }
+    return {
+        "kind": "mutable-tag",
+        "ref": ref,
+        "digest": None,
+        "verified": False,
+    }
+
+
 payload = {
-    "format_version": 1,
+    "format_version": manifest_version,
     "target": target,
     "queue": queue,
     "environment": environment,
@@ -1699,6 +1970,18 @@ payload = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
+if manifest_version == 2:
+    identity = source_identity()
+    payload.update(
+        {
+            "build_manifest_version": 2,
+            "source_identity": identity,
+            "source_identity_verified": bool(identity["verified"]),
+            "build_setup_digest": build_setup_digest,
+            "build_helper_revision": build_helper_revision,
+            "build_revision": build_revision,
+        }
+    )
 if os.path.lexists(dest):
     raise SystemExit("refusing to overwrite existing deployment manifest: %s" % dest)
 tmp = "%s.tmp.%d" % (dest, os.getpid())
@@ -1718,6 +2001,14 @@ finally:
     os.close(fd)
 os.chmod(tmp, 0o444)
 os.replace(tmp, dest)
+try:
+    dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
 PYMANIFEST
 }
 
@@ -1728,6 +2019,7 @@ v2_verify_manifest() {
         "$ARCHITECTURE" "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYVERIFY'
 import json
 import os
+import re
 import stat
 import sys
 
@@ -1749,6 +2041,16 @@ import sys
     clean_image,
     image_digest,
 ) = sys.argv[1:17]
+build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
+build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
+build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
+new_fields = (build_revision, build_setup_digest, build_helper_revision)
+if any(new_fields) and not all(new_fields):
+    raise SystemExit(
+        "incomplete build manifest identity: set COMPUTEMCP_BUILD_REVISION, "
+        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION together"
+    )
+manifest_version = 2 if all(new_fields) else 1
 if os.path.islink(path):
     raise SystemExit("deployment manifest is a symlink: %s" % path)
 try:
@@ -1765,13 +2067,16 @@ except Exception:
     raise SystemExit("deployment manifest unreadable: %s" % path)
 if not isinstance(manifest, dict):
     raise SystemExit("deployment manifest is not an object")
+generation = image_dir.rsplit("/", 1)[-1]
+if revision.split(":", 1)[-1] != generation:
+    raise SystemExit("deployment manifest generation does not match recipe revision")
 expected = {
-    "format_version": 1,
+    "format_version": manifest_version,
     "target": target,
     "queue": queue,
     "environment": environment,
     "deployment_id": deployment_id,
-    "generation": image_dir.rsplit("/", 1)[-1],
+    "generation": generation,
     "recipe_build_revision": revision,
     "root_mode": root_mode,
     "container_user": container_user,
@@ -1785,6 +2090,47 @@ expected = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
+if manifest_version == 2:
+    def source_identity():
+        if root_mode == "clean":
+            ref = clean_image or ""
+            digest = image_digest or None
+            verified = bool(
+                digest and re.match(r"^sha256:[0-9a-f]{64}$", digest)
+            )
+            return {
+                "kind": "clean-sif",
+                "ref": ref,
+                "digest": digest if verified else None,
+                "verified": verified,
+            }
+        ref = image or ""
+        match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+        if match:
+            return {
+                "kind": "oci-digest",
+                "ref": ref,
+                "digest": "sha256:" + match.group(1),
+                "verified": True,
+            }
+        return {
+            "kind": "mutable-tag",
+            "ref": ref,
+            "digest": None,
+            "verified": False,
+        }
+
+    identity = source_identity()
+    expected.update(
+        {
+            "build_manifest_version": 2,
+            "source_identity": identity,
+            "source_identity_verified": bool(identity["verified"]),
+            "build_setup_digest": build_setup_digest,
+            "build_helper_revision": build_helper_revision,
+            "build_revision": build_revision,
+        }
+    )
 for key, value in expected.items():
     if manifest.get(key) != value:
         raise SystemExit("deployment manifest mismatch for %s" % key)
@@ -1792,8 +2138,10 @@ PYVERIFY
 }
 
 v2_lock_generation() {
-    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
-    exec 5>"$IMAGE_DIR/.generation.lock"
+    ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
+    ensure_safe_dir "$ENVIRONMENT_DIR/images" 700 || exit 2
+    local GENERATION="${IMAGE_DIR##*/}"
+    exec 5>"$ENVIRONMENT_DIR/images/.generation-$GENERATION.lock"
     if ! flock -w "$LOCK_WAIT_SECONDS" 5; then
         echo "Deployment generation $IMAGE_DIR is busy; retry later." >&2
         exit 75
@@ -1823,6 +2171,22 @@ v2_lock_writable_start() {
     fi
 }
 
+v2_fsync_dir() {
+    python3 - "$1" <<'PYFSYNC'
+import os
+import sys
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY)
+except OSError:
+    raise SystemExit(0)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYFSYNC
+}
+
 v2_ensure_manifest() {
     if [ -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
         v2_verify_manifest || {
@@ -1838,40 +2202,79 @@ v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
     ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
     v2_lock_generation
     local TEMPLATE="$SANDBOX"
-    if [ ! -e "$TEMPLATE" ] && [ ! -L "$TEMPLATE" ]; then
+    local GENERATION="${IMAGE_DIR##*/}"
+    if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
         if [ "$MODE" != build ]; then
             echo "Missing sandbox template; use build first." >&2
             exit 1
         fi
         check_requested_arch
-        local TMP="$IMAGE_DIR/.sandbox.tmp.$$"
-        rm -rf -- "$TMP"
-        if ! SANDBOX="$TMP" apptainer_build; then
-            rm -rf -- "$TMP"
+        local STAGE
+        STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
+        chmod 700 "$STAGE"
+        local STAGE_TEMPLATE="$STAGE/sandbox"
+        if ! SANDBOX="$STAGE_TEMPLATE" apptainer_build; then
+            rm -rf -- "$STAGE"
             exit 1
         fi
-        if ! SANDBOX="$TMP" apptainer_configure; then
-            rm -rf -- "$TMP"
+        # Move the generated host key out of the staging tree before configure
+        # and before any writable copy can ever be made.
+        if ! protect_host_key_from_sandbox "$STAGE_TEMPLATE" "$STAGE/identity"; then
+            rm -rf -- "$STAGE"
             exit 1
         fi
-        chmod 700 "$TMP"
-        mv -- "$TMP" "$TEMPLATE"
-        v2_write_manifest "$IMAGE_DIR/manifest.json"
-    else
-        [ -d "$TEMPLATE" ] && [ ! -L "$TEMPLATE" ] || {
-            echo "Refusing symlink/invalid sandbox template: $TEMPLATE" >&2
+        if ! verify_protected_host_key "$STAGE/identity"; then
+            rm -rf -- "$STAGE"
             exit 1
-        }
+        fi
+        if ! SANDBOX="$STAGE_TEMPLATE" apptainer_configure; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        if ! verify_no_writable_host_key "$STAGE_TEMPLATE"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        chmod 700 "$STAGE_TEMPLATE"
+        if ! v2_write_manifest "$STAGE/manifest.json" "$GENERATION"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$STAGE_TEMPLATE"
+        v2_fsync_dir "$STAGE/identity"
+        v2_fsync_dir "$STAGE"
+        if [ -e "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+            rm -rf -- "$STAGE"
+            echo "Deployment generation appeared concurrently: $IMAGE_DIR" >&2
+            exit 75
+        fi
+        if ! mv -- "$STAGE" "$IMAGE_DIR"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$ENVIRONMENT_DIR/images"
+    elif [ -d "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
+        if [ ! -d "$TEMPLATE" ] || [ -L "$TEMPLATE" ]; then
+            echo "Incomplete deployment generation $IMAGE_DIR: missing sandbox template; refusing to reuse partial artifacts." >&2
+            exit 1
+        fi
+        if [ ! -e "$IMAGE_DIR/manifest.json" ] || [ -L "$IMAGE_DIR/manifest.json" ]; then
+            echo "Incomplete deployment generation $IMAGE_DIR: missing manifest; refusing to reuse partial artifacts." >&2
+            exit 1
+        fi
         v2_verify_manifest || {
             echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
             exit 1
         }
+        verify_protected_host_key "$IMAGE_DIR/identity" || exit 1
+        verify_no_writable_host_key "$TEMPLATE" || exit 1
+    else
+        echo "Refusing symlink/invalid generation directory: $IMAGE_DIR" >&2
+        exit 1
     fi
-    v2_lock_writable
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2
     if [ -e "$WRITABLE_SANDBOX" ] || [ -L "$WRITABLE_SANDBOX" ]; then
@@ -1879,10 +2282,16 @@ v2_fakeroot_prepare() {
             echo "Refusing symlink/invalid writable sandbox: $WRITABLE_SANDBOX" >&2
             exit 1
         }
+        verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
     else
         local TMPW="${WRITABLE_SANDBOX}.tmp.$$"
         rm -rf -- "$TMPW"
+        verify_no_writable_host_key "$TEMPLATE" || exit 1
         cp -a -- "$TEMPLATE" "$TMPW"
+        if ! verify_no_writable_host_key "$TMPW"; then
+            rm -rf -- "$TMPW"
+            exit 1
+        fi
         chmod 700 "$TMPW"
         mv -- "$TMPW" "$WRITABLE_SANDBOX"
     fi
@@ -1924,10 +2333,9 @@ v2_clean_configure() {
     }
     v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
     ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
-    ensure_safe_dir "$IMAGE_DIR" 700 || exit 2
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
     v2_lock_generation
-    local EXPECTED SOURCE_DIGEST BASE BASE_DIGEST TMP
+    local EXPECTED SOURCE_DIGEST BASE GENERATION
     EXPECTED="${IMAGE_DIGEST#sha256:}"
     SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"
     if [ "$SOURCE_DIGEST" != "$EXPECTED" ]; then
@@ -1935,42 +2343,66 @@ v2_clean_configure() {
         exit 1
     fi
     BASE="$IMAGE_DIR/base.sif"
-    if [ -e "$BASE" ] || [ -L "$BASE" ]; then
+    GENERATION="${IMAGE_DIR##*/}"
+    if [ -e "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+        [ -d "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ] || {
+            echo "Refusing symlink/invalid clean generation directory: $IMAGE_DIR" >&2
+            exit 1
+        }
+        if [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then
+            echo "Incomplete deployment generation $IMAGE_DIR: missing base.sif; refusing to reuse partial artifacts." >&2
+            exit 1
+        fi
         [ -f "$BASE" ] && [ ! -L "$BASE" ] || {
             echo "Materialized clean base is not a regular file: $BASE" >&2
             exit 1
         }
+        local BASE_DIGEST
         BASE_DIGEST="$(file_sha256_hex "$BASE")"
         if [ "$BASE_DIGEST" != "$EXPECTED" ]; then
             echo "Materialized clean base digest mismatch for $BASE: expected $EXPECTED, got $BASE_DIGEST." >&2
             exit 1
         fi
-        [ -e "$IMAGE_DIR/manifest.json" ] || {
+        if [ ! -e "$IMAGE_DIR/manifest.json" ]; then
             echo "Deployment manifest missing for existing clean base $BASE." >&2
             exit 1
-        }
+        fi
         v2_verify_manifest || {
             echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
             exit 1
         }
+        v2_clean_verify_account "$BASE"
     else
-        [ ! -e "$IMAGE_DIR/manifest.json" ] || {
-            echo "Deployment manifest exists without base.sif in $IMAGE_DIR." >&2
+        local STAGE
+        STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
+        chmod 700 "$STAGE"
+        cp -- "$CLEAN_IMAGE" "$STAGE/base.sif"
+        chmod 444 "$STAGE/base.sif"
+        if ! v2_write_manifest "$STAGE/manifest.json" "$GENERATION"; then
+            rm -rf -- "$STAGE"
             exit 1
-        }
-        TMP="$IMAGE_DIR/.base.sif.tmp.$$"
-        rm -f -- "$TMP"
-        cp -- "$CLEAN_IMAGE" "$TMP"
-        chmod 444 "$TMP"
-        mv -- "$TMP" "$BASE"
-        chmod 444 "$BASE"
-        v2_write_manifest "$IMAGE_DIR/manifest.json"
+        fi
+        if ! v2_clean_verify_account "$STAGE/base.sif"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$STAGE"
+        if [ -e "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+            rm -rf -- "$STAGE"
+            echo "Deployment generation appeared concurrently: $IMAGE_DIR" >&2
+            exit 75
+        fi
+        if ! mv -- "$STAGE" "$IMAGE_DIR"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$ENVIRONMENT_DIR/images"
+        chmod 444 "$IMAGE_DIR/base.sif"
     fi
-    v2_clean_verify_account "$BASE"
     install_authorized_key
     printf '%s\n' "$EXPECTED" > "$STATE/image.digest.tmp.$$"
     mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
-    echo "Configured clean base $BASE; digest $EXPECTED recorded." >&2
+    echo "Configured clean base $IMAGE_DIR/base.sif; digest $EXPECTED recorded." >&2
 }
 
 v2_clean_start() {
@@ -2083,6 +2515,9 @@ v2_fakeroot_start() {
     check_sandbox_arch "$WRITABLE_SANDBOX"
     local RUNTIME_DIR="$STATE/runtime"
     mkdir -p "$RUNTIME_DIR/run"
+    local HOST_IDENTITY_DIR="$IMAGE_DIR/identity"
+    verify_protected_host_key "$HOST_IDENTITY_DIR" || exit 1
+    verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
     publish_runtime_port "$RUNTIME_DIR"
     local COMMON=(--fakeroot --writable --containall --no-mount "home,cwd,hostfs,bind-paths")
     local RESOLV_BIND=()
@@ -2094,6 +2529,7 @@ v2_fakeroot_start() {
     apptainer instance start "${COMMON[@]}" \
         --bind "$HOST_HOME:/root" \
         --bind "$HOST_HOME:/home/$SSH_USER" \
+        --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
         --bind "$RUNTIME_DIR:/computemcp-runtime" \
         --bind "$RUNTIME_DIR/run:/run" \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
@@ -2126,6 +2562,9 @@ case "$RUNTIME" in
                     v2_fakeroot_prepare build
                 else
                     apptainer_build
+                    protect_host_key_from_sandbox "$SANDBOX" "$(host_identity_dir)"
+                    verify_protected_host_key "$(host_identity_dir)" || exit 1
+                    verify_no_writable_host_key "$SANDBOX" || exit 1
                     apptainer_configure
                 fi
                 ;;
@@ -2135,6 +2574,9 @@ case "$RUNTIME" in
                 elif [ "$V2_ENV" = 1 ]; then
                     v2_fakeroot_prepare configure
                 else
+                    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
+                    verify_protected_host_key "$(host_identity_dir)" || exit 1
+                    verify_no_writable_host_key "$SANDBOX" || exit 1
                     apptainer_configure
                 fi
                 ;;
@@ -2144,6 +2586,9 @@ case "$RUNTIME" in
                 elif [ "$V2_ENV" = 1 ]; then
                     v2_fakeroot_prepare configure
                 else
+                    [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
+                    verify_protected_host_key "$(host_identity_dir)" || exit 1
+                    verify_no_writable_host_key "$SANDBOX" || exit 1
                     apptainer_configure
                 fi
                 ;;
