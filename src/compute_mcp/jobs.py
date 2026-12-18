@@ -173,6 +173,33 @@ _SITE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 #: Slurm array/step/heterogeneous id suffix after the numeric job id.
 _ARRAY_OR_STEP_ID_RE = re.compile(r"^[0-9]{1,20}[_\[.].*$")
 _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
+#: Schema version supported by this reader.  Version 4 records carry locked
+#: preset provenance; older readers accept only 1..3 and fail closed on 4.
+SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({1, 2, 3, 4})
+_PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _valid_preset_selector(value: object) -> bool:
+    return isinstance(value, str) and bool(_PRESET_SELECTOR_RE.match(value))
+
+
+def _valid_preset_digest(value: object) -> bool:
+    return isinstance(value, str) and bool(_PRESET_DIGEST_RE.match(value))
+
+
+def _coerce_preset_parent_chain(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, list):
+        value = tuple(value)
+    if not isinstance(value, tuple) or any(
+        not isinstance(item, str) for item in value
+    ):
+        raise JobError("preset_parent_chain must be a tuple of strings")
+    if any(not _valid_preset_selector(item) for item in value):
+        raise JobError("preset_parent_chain contains an invalid alias")
+    return value
 
 # ---------------------------------------------------------------------------
 # Frozen rate-limit defaults and remote operation costs
@@ -689,7 +716,13 @@ class JobRecord:
     deployment_identity: dict[str, Any] = field(default_factory=dict)
     recipe_build_revision: str | None = None
     requested_selectors: dict[str, Any] = field(default_factory=dict)
-    # -- additive remediation fields (schema 1/2/3 compatible) --------------
+    # -- additive schema v4 preset provenance fields -------------------------
+    selector: str | None = None
+    preset_alias: str | None = None
+    preset_binding_digest: str | None = None
+    preset_lock_digest: str | None = None
+    preset_parent_chain: tuple[str, ...] = ()
+    # -- additive remediation fields (schema 1/2/3/4 compatible) ------------
     revision: int = 0
     scheduler_status: str | None = None
     scheduler_code: str | None = None
@@ -721,9 +754,82 @@ class JobRecord:
         if (
             isinstance(self.schema_version, bool)
             or not isinstance(self.schema_version, int)
-            or self.schema_version not in (1, 2, 3)
+            or self.schema_version not in SUPPORTED_JOB_SCHEMA_VERSIONS
         ):
             raise JobError(f"invalid schema_version: {self.schema_version!r}")
+        self.preset_parent_chain = _coerce_preset_parent_chain(
+            self.preset_parent_chain
+        )
+        if self.schema_version < 4:
+            if (
+                self.selector is not None
+                or self.preset_alias is not None
+                or self.preset_binding_digest is not None
+                or self.preset_lock_digest is not None
+                or self.preset_parent_chain
+            ):
+                raise JobError(
+                    "preset provenance fields require schema_version 4"
+                )
+        else:
+            if self.kind != "private":
+                raise JobError("schema 4 preset records must be private jobs")
+            if not _valid_preset_selector(self.selector):
+                raise JobError(
+                    "schema 4 selector must be a safe non-empty name"
+                )
+            if not _valid_preset_selector(self.preset_alias):
+                raise JobError(
+                    "schema 4 preset_alias must be a safe non-empty name"
+                )
+            if self.selector != self.preset_alias:
+                raise JobError("schema 4 selector must equal preset_alias")
+            if not _valid_preset_digest(self.preset_binding_digest):
+                raise JobError(
+                    "schema 4 preset_binding_digest must be a sha256 digest"
+                )
+            if not _valid_preset_digest(self.preset_lock_digest):
+                raise JobError(
+                    "schema 4 preset_lock_digest must be a sha256 digest"
+                )
+            if not self.preset_parent_chain:
+                raise JobError("schema 4 preset_parent_chain must not be empty")
+            if self.preset_parent_chain[-1] != self.preset_alias:
+                raise JobError(
+                    "schema 4 preset_parent_chain must end with preset_alias"
+                )
+            if len(set(self.preset_parent_chain)) != len(
+                self.preset_parent_chain
+            ):
+                raise JobError(
+                    "schema 4 preset_parent_chain must not repeat aliases"
+                )
+            if self.parameters:
+                raise JobError(
+                    "schema 4 preset records must not carry raw parameters"
+                )
+            if not isinstance(self.environment, str) or not self.environment:
+                raise JobError(
+                    "schema 4 preset record requires a managed environment"
+                )
+            if not isinstance(self.deployment_id, str) or not self.deployment_id:
+                raise JobError(
+                    "schema 4 preset record requires a deployment_id"
+                )
+            if (
+                not isinstance(self.deployment_identity, Mapping)
+                or not self.deployment_identity
+            ):
+                raise JobError(
+                    "schema 4 preset record requires a deployment_identity"
+                )
+            if (
+                not isinstance(self.recipe_build_revision, str)
+                or not self.recipe_build_revision
+            ):
+                raise JobError(
+                    "schema 4 preset record requires recipe_build_revision"
+                )
         if not isinstance(self.walltime_minutes, int) or isinstance(
             self.walltime_minutes, bool
         ) or self.walltime_minutes < 0:
@@ -871,6 +977,16 @@ class JobRecord:
                 and self.deployment_identity
                 and self.recipe_build_revision
             )
+        if complete and self.schema_version >= 4:
+            complete = bool(
+                _valid_preset_selector(self.selector)
+                and _valid_preset_selector(self.preset_alias)
+                and self.selector == self.preset_alias
+                and _valid_preset_digest(self.preset_binding_digest)
+                and _valid_preset_digest(self.preset_lock_digest)
+                and self.preset_parent_chain
+                and self.preset_parent_chain[-1] == self.preset_alias
+            )
         return complete
 
     # -- serialisation ------------------------------------------------------
@@ -933,6 +1049,11 @@ class JobRecord:
             "deployment_identity": dict(self.deployment_identity),
             "recipe_build_revision": self.recipe_build_revision,
             "requested_selectors": dict(self.requested_selectors),
+            "selector": self.selector,
+            "preset_alias": self.preset_alias,
+            "preset_binding_digest": self.preset_binding_digest,
+            "preset_lock_digest": self.preset_lock_digest,
+            "preset_parent_chain": list(self.preset_parent_chain),
             "revision": self.revision,
             "scheduler_status": self.scheduler_status,
             "scheduler_code": self.scheduler_code,
@@ -1081,6 +1202,11 @@ class JobRecord:
                 "host_key_adopted_fingerprint"
             ),
             host_key_adopted_at=payload.get("host_key_adopted_at"),
+            selector=payload.get("selector"),
+            preset_alias=payload.get("preset_alias"),
+            preset_binding_digest=payload.get("preset_binding_digest"),
+            preset_lock_digest=payload.get("preset_lock_digest"),
+            preset_parent_chain=payload.get("preset_parent_chain") or (),
             **extra,
         )
 
@@ -1955,6 +2081,275 @@ def _canonical_v2_target(snapshot: Any, target: str) -> bool:
     )
 
 
+def _preset_record_identity_valid(record: "JobRecord") -> bool:
+    """Whether a record carries complete, well-formed schema-4 provenance."""
+    if not isinstance(record, JobRecord):
+        return False
+    if record.schema_version != 4 or record.kind != "private":
+        return False
+    if not _valid_preset_selector(record.selector):
+        return False
+    if not _valid_preset_selector(record.preset_alias):
+        return False
+    if record.selector != record.preset_alias:
+        return False
+    if not _valid_preset_digest(record.preset_binding_digest):
+        return False
+    if not _valid_preset_digest(record.preset_lock_digest):
+        return False
+    chain = record.preset_parent_chain
+    if not isinstance(chain, tuple) or not chain:
+        return False
+    if any(not _valid_preset_selector(item) for item in chain):
+        return False
+    if chain[-1] != record.preset_alias or len(set(chain)) != len(chain):
+        return False
+    if record.parameters:
+        return False
+    if not record.environment or not record.deployment_id:
+        return False
+    if not record.deployment_identity or not record.recipe_build_revision:
+        return False
+    return True
+
+
+def _preset_recheck_code(
+    snapshot: Any,
+    *,
+    principal: str,
+    physical_target: str,
+    kind: str,
+    queue: str | None,
+    partition: str | None,
+    resources: Any,
+    walltime_minutes: int,
+    environment: str | None,
+    association: Any = None,
+    preset_alias: str | None = None,
+    selector: str | None = None,
+    preset_binding_digest: str | None = None,
+    preset_lock_digest: str | None = None,
+    preset_parent_chain: Sequence[str] | None = None,
+) -> str | None:
+    """Recheck one schema-4 preset job against the current frozen snapshot.
+
+    Fixed-pair aliases are authorized by their own grant plus the physical
+    anchor even when no direct queue entry exists; an explicit direct queue
+    entry for that pair still constrains it.  Open aliases need the direct
+    queue/environment grants for the selected pair.  Stored provenance must
+    match the recomputed binding; nothing here charges a second slot.
+    """
+    from .presets import make_preset_binding
+    from .slurm_policy import (
+        QueueProfile,
+        effective_queue_max_jobs,
+        effective_target_max_jobs,
+        empty_client_slurm_policy,
+        environment_granted,
+        environment_limit,
+        queue_access,
+        queue_visible,
+    )
+
+    if kind != "private":
+        return "operation_denied"
+    if not _valid_preset_selector(preset_alias) or not _valid_preset_selector(
+        selector
+    ):
+        return "operation_denied"
+    if selector != preset_alias:
+        return "plan_mismatch"
+    if not _valid_preset_digest(preset_binding_digest) or not _valid_preset_digest(
+        preset_lock_digest
+    ):
+        return "operation_denied"
+    chain = tuple(preset_parent_chain or ())
+    if (
+        not chain
+        or any(not _valid_preset_selector(item) for item in chain)
+        or chain[-1] != preset_alias
+    ):
+        return "plan_mismatch"
+    presets = getattr(snapshot, "presets", None)
+    if presets is None:
+        return "operation_denied"
+    definitions = getattr(presets, "definitions", {}) or {}
+    resolved = definitions.get(preset_alias)
+    if resolved is None:
+        return "operation_denied"
+    getter = getattr(presets, "get_grant", None)
+    if callable(getter):
+        grant = getter(principal, preset_alias)
+    else:  # pragma: no cover - structural fallback for minimal test doubles
+        grant = (getattr(presets, "grants", {}) or {}).get(
+            (principal, preset_alias)
+        )
+    if grant is None or getattr(grant, "max_jobs", 0) <= 0:
+        return "operation_denied"
+    if resolved.target != physical_target:
+        return "plan_mismatch"
+    binding = make_preset_binding(resolved)
+    if binding.binding_digest != preset_binding_digest:
+        return "plan_mismatch"
+    if binding.lock_digest != preset_lock_digest:
+        return "plan_mismatch"
+    if tuple(binding.parent_chain) != chain:
+        return "plan_mismatch"
+    cfg = snapshot.config
+    target_cfg = cfg.targets.get(physical_target)
+    client_cfg = cfg.clients.get(principal)
+    target_policy = snapshot.targets.get(physical_target)
+    if target_cfg is None or client_cfg is None or target_policy is None:
+        return "operation_denied"
+    client_policy = (
+        snapshot.clients.get(principal) or empty_client_slurm_policy()
+    )
+    access = client_policy.access.get(physical_target)
+    if access is None:
+        return "operation_denied"
+    if effective_target_max_jobs(client_policy, physical_target) <= 0:
+        return "operation_denied"
+    if queue is None or queue not in target_policy.queues:
+        return "operation_denied"
+    profile = target_policy.queues[queue]
+    if not isinstance(profile, QueueProfile):
+        return "operation_denied"
+    if (
+        not isinstance(environment, str)
+        or not environment
+        or environment not in profile.environments
+    ):
+        return "operation_denied"
+    values = _resource_values(resources)
+    if values is None:
+        return "invalid_resources"
+    fixed_pair = resolved.queue is not None and resolved.environment is not None
+    entry = queue_access(client_policy, physical_target, queue)
+    if fixed_pair:
+        if queue != resolved.queue or environment != resolved.environment:
+            return "plan_mismatch"
+        if entry is not None:
+            if not environment_granted(
+                client_policy, physical_target, queue, environment
+            ):
+                return "operation_denied"
+            if (
+                effective_queue_max_jobs(client_policy, physical_target, queue)
+                <= 0
+            ):
+                return "operation_denied"
+    else:
+        if resolved.queue is not None and queue != resolved.queue:
+            return "plan_mismatch"
+        if resolved.environment is not None and environment != resolved.environment:
+            return "plan_mismatch"
+        if entry is None or not queue_visible(
+            snapshot, principal, physical_target, queue
+        ):
+            return "operation_denied"
+        if not environment_granted(
+            client_policy, physical_target, queue, environment
+        ):
+            return "operation_denied"
+        if effective_queue_max_jobs(client_policy, physical_target, queue) <= 0:
+            return "operation_denied"
+    locks = dict(getattr(resolved, "locks", {}) or {})
+    nodes = values["nodes"]
+    if "allocation.nodes" in locks and nodes != locks["allocation.nodes"]:
+        return "plan_mismatch"
+    if "allocation.gpus-per-node" in locks:
+        if (
+            values["gpus"] % nodes != 0
+            or values["gpus"] // nodes != locks["allocation.gpus-per-node"]
+        ):
+            return "plan_mismatch"
+    if "allocation.cpus-per-node" in locks:
+        if (
+            values["cpus"] % nodes != 0
+            or values["cpus"] // nodes != locks["allocation.cpus-per-node"]
+        ):
+            return "plan_mismatch"
+    if "allocation.mem-per-node" in locks:
+        if (
+            values["memory_mib"] % nodes != 0
+            or values["memory_mib"] // nodes
+            != locks["allocation.mem-per-node"]
+        ):
+            return "plan_mismatch"
+    if "slurm.sbatch.time" in locks:
+        if walltime_minutes != locks["slurm.sbatch.time"]:
+            return "plan_mismatch"
+    if partition != profile.partition:
+        return "plan_mismatch"
+    if association is not None and association != profile.association:
+        return "plan_mismatch"
+    env_limit = environment_limit(client_policy, physical_target, environment)
+    if env_limit is not None and env_limit <= 0:
+        return "environment_quota_exceeded"
+    caps_code = _check_profile_caps(values, walltime_minutes, profile)
+    if caps_code:
+        return caps_code
+    return None
+
+
+def preset_job_record_authorized(
+    snapshot: Any,
+    record: "JobRecord",
+    *,
+    principal: str,
+    admin_control: bool = False,
+    operation: str = "use",
+) -> bool:
+    """Authorize access to a schema-4 preset job by its stored identity.
+
+    Owners keep access to their own already-persisted preset jobs after grant
+    revocation (including cleanup/stop), without needing direct queue grants.
+    A different client is denied unless explicit administrator cleanup is
+    requested by an explicit ``admin=true`` principal with physical target
+    permission.  Wildcard/allow_all never grants administration, and legacy
+    records are never inferred to be preset jobs.
+    """
+    if not _preset_record_identity_valid(record):
+        return False
+    if not isinstance(principal, str) or not principal:
+        return False
+    target_meta = record.requested_selectors.get("target")
+    if target_meta is not None and target_meta != {
+        "named": record.selector
+    }:
+        return False
+    presets = getattr(snapshot, "presets", None)
+    definitions = getattr(presets, "definitions", {}) if presets else {}
+    resolved = definitions.get(record.preset_alias)
+    if resolved is not None and resolved.target != record.target:
+        return False
+    if record.owner_client_id == principal:
+        return True
+    if not admin_control:
+        return False
+    cfg = getattr(snapshot, "config", None)
+    targets = getattr(cfg, "targets", None) or {}
+    clients = getattr(cfg, "clients", None) or {}
+    if record.target not in targets:
+        return False
+    if principal in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
+        return True
+    client_cfg = clients.get(principal)
+    if client_cfg is None or getattr(client_cfg, "admin", False) is not True:
+        return False
+    try:
+        if client_cfg.may_access(record.target):
+            return True
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+    client_policy = (getattr(snapshot, "clients", {}) or {}).get(principal)
+    if client_policy is not None and record.target in getattr(
+        client_policy, "access", {}
+    ):
+        return True
+    return False
+
+
 def _recheck_grants_for_fields(
     snapshot: Any,
     *,
@@ -1969,6 +2364,11 @@ def _recheck_grants_for_fields(
     home: str | None = None,
     association: Any = None,
     environment: str | None = None,
+    preset_alias: str | None = None,
+    selector: str | None = None,
+    preset_binding_digest: str | None = None,
+    preset_lock_digest: str | None = None,
+    preset_parent_chain: Sequence[str] | None = None,
 ) -> str | None:
     """Re-verify grants and hard caps under the durable pool guard."""
     from .slurm_policy import (
@@ -2005,6 +2405,26 @@ def _recheck_grants_for_fields(
     profiled = bool(policy.queues)
     policy_enabled = _policy_enabled_target(snapshot, target)
     canonical = getattr(snapshot, "config_version", 1) == 2 and profiled
+    if preset_alias is not None:
+        if not canonical:
+            return "operation_denied"
+        return _preset_recheck_code(
+            snapshot,
+            principal=principal,
+            physical_target=target,
+            kind=kind,
+            queue=queue,
+            partition=partition,
+            resources=resources,
+            walltime_minutes=walltime_minutes,
+            environment=environment,
+            association=association,
+            preset_alias=preset_alias,
+            selector=selector,
+            preset_binding_digest=preset_binding_digest,
+            preset_lock_digest=preset_lock_digest,
+            preset_parent_chain=preset_parent_chain,
+        )
     if canonical:
         if access is None:
             return "operation_denied"
@@ -2223,11 +2643,65 @@ def usage_report(
     client_policy = snapshot.clients.get(principal) or empty_client_slurm_policy()
     private_active = _active_private_records(records_list, principal, target)
     target_used = len(private_active)
+    presets_policy = getattr(snapshot, "presets", None)
+    has_presets = bool(
+        presets_policy is not None
+        and (
+            getattr(presets_policy, "definitions", {})
+            or getattr(presets_policy, "grants", {})
+        )
+    )
+
+    def _preset_slots() -> dict[str, Any]:
+        slots: dict[str, Any] = {}
+        if not has_presets:
+            return slots
+        granted = []
+        granted_for = getattr(presets_policy, "granted_for", None)
+        if callable(granted_for):
+            granted = list(granted_for(principal))
+        else:  # pragma: no cover - structural fallback
+            definitions = getattr(presets_policy, "definitions", {}) or {}
+            grants = getattr(presets_policy, "grants", {}) or {}
+            granted = [
+                definitions[alias]
+                for (client, alias) in sorted(grants)
+                if client == principal and alias in definitions
+            ]
+        for resolved in granted:
+            if getattr(resolved, "target", None) != target:
+                continue
+            alias = resolved.alias
+            getter = getattr(presets_policy, "get_grant", None)
+            if callable(getter):
+                grant = getter(principal, alias)
+            else:  # pragma: no cover
+                grant = (getattr(presets_policy, "grants", {}) or {}).get(
+                    (principal, alias)
+                )
+            if grant is None:
+                continue
+            used = sum(
+                1
+                for record in records_list
+                if record.schema_version == 4
+                and record.kind == "private"
+                and record.state != TERMINAL
+                and record.preset_alias == alias
+                and record.owner_client_id == principal
+            )
+            slots[alias] = {
+                "alias": alias,
+                "max_jobs": int(grant.max_jobs),
+                "used": used,
+                "remaining": max(0, int(grant.max_jobs) - used),
+            }
+        return {alias: slots[alias] for alias in sorted(slots)}
 
     def _empty(
         max_jobs: int = 0, effective: int = 0, *, used: int = 0
     ) -> dict[str, Any]:
-        return {
+        result = {
             "target": {
                 "max_jobs": int(max_jobs),
                 "effective_max_jobs": int(effective),
@@ -2237,6 +2711,9 @@ def usage_report(
             "queues": {},
             "environments": {},
         }
+        if has_presets:
+            result["preset_slots"] = {}
+        return result
 
     if target_cfg is None or client_cfg is None:
         return _empty()
@@ -2301,7 +2778,7 @@ def usage_report(
                 "used": env_used,
                 "remaining": max(0, int(limit) - env_used),
             }
-        return {
+        report = {
             "target": {
                 "max_jobs": int(access.max_jobs),
                 "effective_max_jobs": int(effective),
@@ -2311,6 +2788,9 @@ def usage_report(
             "queues": queues_report,
             "environments": environments_report,
         }
+        if has_presets:
+            report["preset_slots"] = _preset_slots()
+        return report
     # Legacy v1 target report.
     max_jobs = int(client_cfg.job_limit(target))
     queues_report = {}
@@ -2345,7 +2825,7 @@ def usage_report(
                 ),
                 "reasons": list(reasons),
             }
-    return {
+    report = {
         "target": {
             "max_jobs": max_jobs,
             "effective_max_jobs": max_jobs,
@@ -2355,6 +2835,9 @@ def usage_report(
         "queues": queues_report,
         "environments": {},
     }
+    if has_presets:
+        report["preset_slots"] = _preset_slots()
+    return report
 
 
 
@@ -2531,6 +3014,11 @@ def _immutable_record_identity(record: JobRecord) -> tuple[Any, ...]:
         record.kind,
         record.correlation_token,
         record.deployment_id,
+        record.selector,
+        record.preset_alias,
+        record.preset_binding_digest,
+        record.preset_lock_digest,
+        record.preset_parent_chain,
     )
 
 
@@ -3039,6 +3527,11 @@ class JobStore:
             "deployment_identity": dict(record.deployment_identity),
             "recipe_build_revision": record.recipe_build_revision,
             "requested_selectors": dict(record.requested_selectors),
+            "selector": record.selector,
+            "preset_alias": record.preset_alias,
+            "preset_binding_digest": record.preset_binding_digest,
+            "preset_lock_digest": record.preset_lock_digest,
+            "preset_parent_chain": list(record.preset_parent_chain),
             "updated_at": now,
         }
 
@@ -3072,6 +3565,11 @@ class JobStore:
                 "deployment_identity": dict(record.deployment_identity),
                 "recipe_build_revision": record.recipe_build_revision,
                 "requested_selectors": dict(record.requested_selectors),
+                "selector": record.selector,
+                "preset_alias": record.preset_alias,
+                "preset_binding_digest": record.preset_binding_digest,
+                "preset_lock_digest": record.preset_lock_digest,
+                "preset_parent_chain": list(record.preset_parent_chain),
                 "updated_at": now,
             }
         )
@@ -3316,6 +3814,7 @@ class JobStore:
         The returned :class:`Admission` never has a remote effect.
         """
         when = _now() if now is None else float(now)
+        from .presets import make_preset_binding
         from .slurm_policy import (
             EffectivePlan,
             PlanInput,
@@ -3357,12 +3856,73 @@ class JobStore:
             not isinstance(request_id, str)
             or not request_id.strip()
             or plan.principal != principal
-            or plan.target != target
             or plan.kind != kind
             or bool(plan.shared) != (kind == "shared")
         ):
             return Admission(ADMISSION_DENIED, code="invalid_request")
-        if not is_plan_input and _policy_enabled_target(snapshot, target):
+        presets_policy = getattr(snapshot, "presets", None)
+        known_definitions = (
+            getattr(presets_policy, "definitions", {}) or {}
+            if presets_policy is not None
+            else {}
+        )
+        plan_selector = getattr(plan, "selector", None)
+        plan_preset_alias = getattr(plan, "preset_alias", None)
+        plan_binding_digest = getattr(plan, "preset_binding_digest", None)
+        plan_lock_digest = getattr(plan, "preset_lock_digest", None)
+        raw_parent_chain = getattr(plan, "preset_parent_chain", ()) or ()
+        plan_parent_chain = (
+            tuple(raw_parent_chain)
+            if isinstance(raw_parent_chain, (tuple, list))
+            else ()
+        )
+        if plan_preset_alias is not None or target in known_definitions:
+            # Preset selector: the requested target is the alias, while the
+            # physical target and binding come only from the frozen plan.
+            if plan_preset_alias != target or plan_selector != target:
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if kind != "private" or plan.kind != "private" or bool(plan.shared):
+                return Admission(ADMISSION_DENIED, code="operation_denied")
+            if not _valid_preset_selector(plan_preset_alias):
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if not _valid_preset_digest(
+                plan_binding_digest
+            ) or not _valid_preset_digest(plan_lock_digest):
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if (
+                not plan_parent_chain
+                or any(
+                    not _valid_preset_selector(item)
+                    for item in plan_parent_chain
+                )
+                or plan_parent_chain[-1] != plan_preset_alias
+            ):
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if (
+                not isinstance(plan.target, str)
+                or not plan.target
+                or plan.target == target
+            ):
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            incoming_alias: str | None = target
+            physical_target = plan.target
+        else:
+            if (
+                plan_preset_alias is not None
+                or plan_binding_digest is not None
+                or plan_lock_digest is not None
+                or bool(plan_parent_chain)
+            ):
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if plan_selector is not None and plan_selector != target:
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            if plan.target != target:
+                return Admission(ADMISSION_DENIED, code="invalid_request")
+            incoming_alias = None
+            physical_target = target
+        if incoming_alias is not None and not is_plan_input:
+            return Admission(ADMISSION_DENIED, code="invalid_request")
+        if not is_plan_input and _policy_enabled_target(snapshot, physical_target):
             # Profiled/policy-enabled targets reject raw/nested parameters;
             # only a single typed ``set`` spelling is permitted for the legacy
             # gateway body shape.
@@ -3386,8 +3946,12 @@ class JobStore:
                         ADMISSION_DENIED, code="raw_parameters_denied"
                     )
 
-        target_policy = snapshot.targets.get(target)
-        canonical_v2 = _canonical_v2_target(snapshot, target)
+        target_policy = snapshot.targets.get(physical_target)
+        canonical_v2 = _canonical_v2_target(snapshot, physical_target)
+        if incoming_alias is not None and not (
+            getattr(snapshot, "config_version", 1) == 2 and canonical_v2
+        ):
+            return Admission(ADMISSION_DENIED, code="operation_denied")
         if canonical_v2:
             # Canonical targets reject legacy job request shapes (no typed
             # environment selector) and any preset-era marker before auth or
@@ -3414,12 +3978,62 @@ class JobStore:
         if pool_id:
             lock_cm = self.pool_lock(pool_id).hold()
         else:
-            lock_cm = self.quota_lock(principal, target)
+            lock_cm = self.quota_lock(principal, physical_target)
         with lock_cm:
             store_snapshot = self.snapshot()
             if not store_snapshot.complete:
                 return Admission(ADMISSION_DENIED, code="state_corrupt")
             records = list(store_snapshot.records)
+
+            # Alias-involved idempotency runs before replanning/charging so a
+            # matching retry returns the original record even after config
+            # changes, and a conflicting selector/binding never creates a
+            # second job or leaks the other alias.
+            matching_request_records = [
+                record
+                for record in records
+                if record.request_id == request_id
+                and record.owner_client_id == principal
+            ]
+            existing_alias_records = [
+                record
+                for record in matching_request_records
+                if record.preset_alias is not None
+                or record.schema_version >= 4
+            ]
+            if incoming_alias is not None or existing_alias_records:
+                for existing_match in matching_request_records:
+                    if (
+                        existing_match.schema_version != 4
+                        or existing_match.preset_alias is None
+                    ):
+                        return Admission(
+                            ADMISSION_CONFLICT, code="request_id_conflict"
+                        )
+                    if incoming_alias is None:
+                        return Admission(
+                            ADMISSION_CONFLICT, code="request_id_conflict"
+                        )
+                    if (
+                        existing_match.selector != incoming_alias
+                        or existing_match.preset_alias != incoming_alias
+                        or existing_match.preset_binding_digest
+                        != plan_binding_digest
+                        or existing_match.preset_lock_digest
+                        != plan_lock_digest
+                        or tuple(existing_match.preset_parent_chain)
+                        != plan_parent_chain
+                        or existing_match.target != physical_target
+                        or existing_match.intent_digest != plan.intent_digest
+                    ):
+                        return Admission(
+                            ADMISSION_CONFLICT, code="request_id_conflict"
+                        )
+                    return Admission(ADMISSION_REPLAY, record=existing_match)
+                if incoming_alias is None and existing_alias_records:
+                    return Admission(
+                        ADMISSION_CONFLICT, code="request_id_conflict"
+                    )
 
             if plan.policy_revision != snapshot.revision:
                 return Admission(ADMISSION_DENIED, code="stale_policy")
@@ -3435,11 +4049,51 @@ class JobStore:
                     return Admission(ADMISSION_DENIED, code="intent_mismatch")
                 if fresh.plan_digest != plan.plan_digest:
                     return Admission(ADMISSION_DENIED, code="plan_mismatch")
+                if incoming_alias is not None:
+                    fresh_parent_chain = tuple(
+                        getattr(fresh, "preset_parent_chain", ()) or ()
+                    )
+                    if (
+                        getattr(fresh, "selector", None) != incoming_alias
+                        or getattr(fresh, "preset_alias", None)
+                        != incoming_alias
+                        or getattr(fresh, "target", None) != physical_target
+                        or getattr(fresh, "preset_binding_digest", None)
+                        != plan_binding_digest
+                        or getattr(fresh, "preset_lock_digest", None)
+                        != plan_lock_digest
+                        or fresh_parent_chain != plan_parent_chain
+                    ):
+                        return Admission(ADMISSION_DENIED, code="plan_mismatch")
+                    resolved_definition = known_definitions.get(incoming_alias)
+                    if resolved_definition is None:
+                        return Admission(
+                            ADMISSION_DENIED, code="operation_denied"
+                        )
+                    if resolved_definition.target != physical_target:
+                        return Admission(
+                            ADMISSION_DENIED, code="plan_mismatch"
+                        )
+                    current_binding = make_preset_binding(
+                        resolved_definition
+                    )
+                    if (
+                        current_binding.binding_digest
+                        != plan_binding_digest
+                        or current_binding.lock_digest != plan_lock_digest
+                        or tuple(current_binding.parent_chain)
+                        != plan_parent_chain
+                    ):
+                        return Admission(
+                            ADMISSION_DENIED, code="plan_mismatch"
+                        )
+                elif getattr(fresh, "preset_alias", None) is not None:
+                    return Admission(ADMISSION_DENIED, code="plan_mismatch")
             else:
                 denial = _recheck_grants_for_fields(
                     snapshot,
                     principal=principal,
-                    target=target,
+                    target=physical_target,
                     kind=kind,
                     queue=plan.queue,
                     partition=plan.partition,
@@ -3459,7 +4113,7 @@ class JobStore:
                 if (
                     record.request_id == request_id
                     and record.owner_client_id == principal
-                    and record.target == target
+                    and record.target == physical_target
                 ):
                     existing = record
                     break
@@ -3607,17 +4261,19 @@ class JobStore:
             if client_policy is None:
                 client_policy = empty_client_slurm_policy()
             if canonical_v2:
+                from .presets import PRESET_QUOTA_CODE
                 from .slurm_policy import (
                     effective_queue_max_jobs,
                     environment_granted,
                     environment_limit,
+                    queue_access,
                     shared_create_granted,
                     shared_use_granted,
                 )
 
                 if kind == "shared":
                     if plan.queue is None or not shared_use_granted(
-                        client_policy, target, plan.queue
+                        client_policy, physical_target, plan.queue
                     ):
                         return Admission(
                             ADMISSION_DENIED, code="operation_denied"
@@ -3626,7 +4282,7 @@ class JobStore:
                         plan.environment is None
                         or not environment_granted(
                             client_policy,
-                            target,
+                            physical_target,
                             plan.queue,
                             plan.environment,
                         )
@@ -3635,12 +4291,58 @@ class JobStore:
                             ADMISSION_DENIED, code="operation_denied"
                         )
                     if not shared_create_granted(
-                        client_policy, target, plan.queue, client_cfg
+                        client_policy,
+                        physical_target,
+                        plan.queue,
+                        client_cfg,
                     ):
                         return Admission(
                             ADMISSION_DENIED, code="shared_create_denied"
                         )
                 else:
+                    alias_definition = (
+                        known_definitions.get(incoming_alias)
+                        if incoming_alias is not None
+                        else None
+                    )
+                    alias_grant = None
+                    if incoming_alias is not None:
+                        alias_code = _preset_recheck_code(
+                            snapshot,
+                            principal=principal,
+                            physical_target=physical_target,
+                            kind=kind,
+                            queue=plan.queue,
+                            partition=plan.partition,
+                            resources=plan.resources,
+                            walltime_minutes=plan.walltime_minutes,
+                            environment=plan.environment,
+                            association=getattr(plan, "association", None),
+                            preset_alias=incoming_alias,
+                            selector=incoming_alias,
+                            preset_binding_digest=plan_binding_digest,
+                            preset_lock_digest=plan_lock_digest,
+                            preset_parent_chain=plan_parent_chain,
+                        )
+                        if alias_code is not None:
+                            return Admission(
+                                ADMISSION_DENIED, code=alias_code
+                            )
+                        getter = getattr(
+                            presets_policy, "get_grant", None
+                        ) if presets_policy is not None else None
+                        if callable(getter):
+                            alias_grant = getter(
+                                principal, incoming_alias
+                            )
+                        elif presets_policy is not None:  # pragma: no cover
+                            alias_grant = (
+                                getattr(presets_policy, "grants", {}) or {}
+                            ).get((principal, incoming_alias))
+                        if alias_grant is None:
+                            return Admission(
+                                ADMISSION_DENIED, code="operation_denied"
+                            )
                     # Canonical tuple keys: (client, target), (client, target,
                     # queue) and (client, target, environment).  Only private
                     # active records are displayed/charged against these caps.
@@ -3660,43 +4362,82 @@ class JobStore:
                         for rec in private_active
                     )
                     target_limit = effective_target_max_jobs(
-                        client_policy, target
+                        client_policy, physical_target
                     )
-                    target_used = target_usage.get((principal, target), 0)
+                    target_used = target_usage.get(
+                        (principal, physical_target), 0
+                    )
                     if target_limit <= 0 or target_used + 1 > target_limit:
                         return Admission(
                             ADMISSION_DENIED, code="job_limit_exceeded"
                         )
                     if plan.queue is not None:
-                        queue_limit = effective_queue_max_jobs(
-                            client_policy, target, plan.queue
+                        fixed_pair = bool(
+                            alias_definition is not None
+                            and alias_definition.queue is not None
+                            and alias_definition.environment is not None
                         )
-                        queue_used = queue_usage.get(
-                            (principal, target, plan.queue), 0
+                        direct_entry = queue_access(
+                            client_policy, physical_target, plan.queue
                         )
-                        if queue_limit <= 0 or queue_used + 1 > queue_limit:
-                            return Admission(
-                                ADMISSION_DENIED, code="queue_quota_exceeded"
+                        if not (
+                            incoming_alias is not None
+                            and fixed_pair
+                            and direct_entry is None
+                        ):
+                            queue_limit = effective_queue_max_jobs(
+                                client_policy, physical_target, plan.queue
                             )
+                            queue_used = queue_usage.get(
+                                (principal, physical_target, plan.queue), 0
+                            )
+                            if queue_limit <= 0 or queue_used + 1 > queue_limit:
+                                return Admission(
+                                    ADMISSION_DENIED,
+                                    code="queue_quota_exceeded",
+                                )
                     if plan.environment is not None:
                         env_limit = environment_limit(
-                            client_policy, target, plan.environment
+                            client_policy, physical_target, plan.environment
                         )
                         if env_limit is not None:
                             env_used = environment_usage.get(
-                                (principal, target, plan.environment), 0
+                                (
+                                    principal,
+                                    physical_target,
+                                    plan.environment,
+                                ),
+                                0,
                             )
                             if env_limit <= 0 or env_used + 1 > env_limit:
                                 return Admission(
                                     ADMISSION_DENIED,
                                     code="environment_quota_exceeded",
                                 )
+                    if incoming_alias is not None:
+                        alias_used = sum(
+                            1
+                            for rec in active_records
+                            if rec.schema_version == 4
+                            and rec.kind == "private"
+                            and rec.owner_client_id == principal
+                            and rec.preset_alias == incoming_alias
+                        )
+                        if alias_grant is None:
+                            return Admission(
+                                ADMISSION_DENIED, code="operation_denied"
+                            )
+                        if alias_used + 1 > alias_grant.max_jobs:
+                            return Admission(
+                                ADMISSION_DENIED,
+                                code=PRESET_QUOTA_CODE,
+                            )
             else:
-                target_in_access = target in client_policy.access
+                target_in_access = physical_target in client_policy.access
                 target_limit_value = (
-                    effective_target_max_jobs(client_policy, target)
+                    effective_target_max_jobs(client_policy, physical_target)
                     if target_in_access
-                    else client_cfg.job_limit(target)
+                    else client_cfg.job_limit(physical_target)
                 )
                 if kind == "private":
                     limit = target_limit_value
@@ -3705,7 +4446,7 @@ class JobStore:
                         for rec in active_records
                         if rec.kind == "private"
                         and rec.owner_client_id == principal
-                        and rec.target == target
+                        and rec.target == physical_target
                     )
                     if limit == 0 or used + 1 > limit:
                         return Admission(
@@ -3722,16 +4463,16 @@ class JobStore:
                             ADMISSION_DENIED, code="operation_denied"
                         )
                 if plan.queue is not None:
-                    qlimit = client_policy.queue_limits.get(target, {}).get(
-                        plan.queue
-                    )
+                    qlimit = client_policy.queue_limits.get(
+                        physical_target, {}
+                    ).get(plan.queue)
                     if qlimit is not None:
                         used_queue = sum(
                             1
                             for rec in active_records
                             if (rec.owner_bucket or rec.owner_client_id)
                             == owner_bucket
-                            and rec.target == target
+                            and rec.target == physical_target
                             and rec.queue == plan.queue
                         )
                         if qlimit == 0 or used_queue + 1 > qlimit:
@@ -3740,12 +4481,16 @@ class JobStore:
                             )
 
             schema_version = (
-                3
-                if (
-                    getattr(snapshot, "config_version", 1) == 2
-                    or getattr(plan, "environment", None) is not None
+                4
+                if incoming_alias is not None
+                else (
+                    3
+                    if (
+                        getattr(snapshot, "config_version", 1) == 2
+                        or getattr(plan, "environment", None) is not None
+                    )
+                    else 2
                 )
-                else 2
             )
             plan_environment = getattr(plan, "environment", None)
             plan_deployment_id = getattr(plan, "deployment_id", None)
@@ -3771,8 +4516,13 @@ class JobStore:
                 }
             else:
                 requested_selectors = {}
+            if incoming_alias is not None:
+                requested_selectors = dict(requested_selectors)
+                requested_selectors["target"] = {"named": incoming_alias}
             if plan_environment is not None:
-                target_config_obj = snapshot.config.targets.get(target)
+                target_config_obj = snapshot.config.targets.get(
+                    physical_target
+                )
                 profile_obj = None
                 if target_policy is not None:
                     profile_obj = target_policy.queues.get(plan.queue)
@@ -3846,7 +4596,7 @@ class JobStore:
                 job_id=job_id,
                 request_id=request_id,
                 owner_client_id=principal,
-                target=target,
+                target=physical_target,
                 kind=kind,
                 parameters=parameters,
                 root_mode=root_mode,
@@ -3876,6 +4626,17 @@ class JobStore:
                 deployment_identity=plan_identity,
                 recipe_build_revision=plan_recipe_revision,
                 requested_selectors=requested_selectors,
+                selector=incoming_alias,
+                preset_alias=incoming_alias,
+                preset_binding_digest=(
+                    plan_binding_digest if incoming_alias is not None else None
+                ),
+                preset_lock_digest=(
+                    plan_lock_digest if incoming_alias is not None else None
+                ),
+                preset_parent_chain=(
+                    plan_parent_chain if incoming_alias is not None else ()
+                ),
             )
             if settings_factory is not None:
                 try:
@@ -4061,6 +4822,18 @@ class JobStore:
                         record=aborted,
                         code="managed_binding_incomplete",
                     )
+                if record.schema_version >= 4 and not (
+                    _preset_record_identity_valid(record)
+                ):
+                    aborted = self._abort_unsent_locked(
+                        record, "managed_binding_incomplete", when
+                    )
+                    return Admission(
+                        ADMISSION_DENIED,
+                        record=aborted,
+                        code="managed_binding_incomplete",
+                    )
+                record_is_preset = record.schema_version == 4
                 denial = _recheck_grants_for_fields(
                     snapshot,
                     principal=record.owner_client_id,
@@ -4073,6 +4846,23 @@ class JobStore:
                     root_mode=record.root_mode,
                     home=record.home,
                     environment=record.environment,
+                    preset_alias=(
+                        record.preset_alias if record_is_preset else None
+                    ),
+                    selector=record.selector if record_is_preset else None,
+                    preset_binding_digest=(
+                        record.preset_binding_digest
+                        if record_is_preset
+                        else None
+                    ),
+                    preset_lock_digest=(
+                        record.preset_lock_digest if record_is_preset else None
+                    ),
+                    preset_parent_chain=(
+                        record.preset_parent_chain
+                        if record_is_preset
+                        else None
+                    ),
                 )
                 if denial is not None:
                     aborted = self._abort_unsent_locked(record, denial, when)
@@ -5118,6 +5908,8 @@ class JobRequest:
     base_digest: str | None = None
     home: str | None = None
     settings: Mapping[str, Any] | None = None
+    selector: str | None = None
+    preset_binding_digest: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("client_id", "target", "request_id"):
@@ -5128,6 +5920,17 @@ class JobRequest:
             raise JobError(f"invalid job kind: {self.kind!r}")
         if not isinstance(self.parameters, dict):
             raise JobError("parameters must be a dict")
+        if (self.selector is None) != (self.preset_binding_digest is None):
+            raise JobError(
+                "selector and preset_binding_digest must be set together"
+            )
+        if self.selector is not None:
+            if not _valid_preset_selector(self.selector):
+                raise JobError("selector must be a safe non-empty name")
+            if not _valid_preset_digest(self.preset_binding_digest):
+                raise JobError(
+                    "preset_binding_digest must be a sha256 digest"
+                )
         try:
             json.dumps(self.parameters)
         except (TypeError, ValueError) as exc:
@@ -5143,20 +5946,28 @@ def _request_signature(
     root_mode: str | None,
     base_digest: str | None,
     home: str | None,
+    selector: str | None = None,
+    preset_binding_digest: str | None = None,
 ) -> str:
     # The owner is part of the signature even though lookups are scoped by
     # owner: it keeps a same-named request from another client from ever
     # comparing equal, so a lookup bug degrades to a conflict, not a leak.
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "target": target,
+        "owner_client_id": owner_client_id,
+        "parameters": dict(parameters),
+        "root_mode": root_mode,
+        "base_digest": base_digest,
+        "home": home,
+    }
+    # Additive preset identity keys only for preset requests; direct/legacy
+    # signatures stay byte-for-byte unchanged.
+    if selector is not None or preset_binding_digest is not None:
+        payload["selector"] = selector
+        payload["preset_binding_digest"] = preset_binding_digest
     return json.dumps(
-        {
-            "kind": kind,
-            "target": target,
-            "owner_client_id": owner_client_id,
-            "parameters": dict(parameters),
-            "root_mode": root_mode,
-            "base_digest": base_digest,
-            "home": home,
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         default=str,
@@ -5164,6 +5975,7 @@ def _request_signature(
 
 
 def _record_signature(record: JobRecord) -> str:
+    preset = record.schema_version == 4 and record.preset_alias is not None
     return _request_signature(
         kind=record.kind,
         target=record.target,
@@ -5172,6 +5984,10 @@ def _record_signature(record: JobRecord) -> str:
         root_mode=record.root_mode,
         base_digest=record.base_digest,
         home=record.home,
+        selector=record.selector if preset else None,
+        preset_binding_digest=(
+            record.preset_binding_digest if preset else None
+        ),
     )
 
 
@@ -5184,6 +6000,8 @@ def _request_signature_of(request: JobRequest) -> str:
         root_mode=request.root_mode,
         base_digest=request.base_digest,
         home=request.home,
+        selector=request.selector,
+        preset_binding_digest=request.preset_binding_digest,
     )
 
 
