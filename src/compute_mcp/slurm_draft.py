@@ -720,11 +720,52 @@ def _discovery_scope(
     return (False, parts) if parts else None
 
 
+def _reject_preset_alias_source(
+    snapshot: PolicySnapshot, principal: str, target: str
+) -> None:
+    """Drafts and raw source inspection never address a preset alias."""
+    presets = getattr(snapshot, "presets", None)
+    definitions = getattr(presets, "definitions", None)
+    if not isinstance(definitions, Mapping) or target not in definitions:
+        return
+    if target in snapshot.config.targets:
+        return
+    grants = getattr(presets, "grants", None)
+    grant = grants.get((principal, target)) if isinstance(grants, Mapping) else None
+    authorized = False
+    if grant is not None:
+        max_jobs = getattr(grant, "max_jobs", 0)
+        if (
+            not isinstance(max_jobs, bool)
+            and isinstance(max_jobs, int)
+            and max_jobs > 0
+        ):
+            try:
+                from .slurm_policy import effective_target_max_jobs
+
+                resolved = definitions[target]
+                physical = getattr(resolved, "target", None)
+                client_policy = _client_policy_for(snapshot, principal)
+                if isinstance(physical, str) and physical:
+                    authorized = (
+                        int(effective_target_max_jobs(client_policy, physical)) > 0
+                    )
+            except Exception:  # noqa: BLE001 - fail closed
+                authorized = False
+    if authorized:
+        raise PolicyDenied(
+            "presets are not supported for drafts",
+            code="operation_denied",
+        )
+    raise PolicyError("not_found", "target not found")
+
+
 def _require_source_access(
     snapshot: PolicySnapshot, principal: str, target: str
 ) -> TargetConfig:
     if not isinstance(snapshot, PolicySnapshot):
         raise _invalid("snapshot must be a PolicySnapshot")
+    _reject_preset_alias_source(snapshot, principal, target)
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise PolicyError("not_found", "target not found")
@@ -740,6 +781,7 @@ def _require_discovery_partition(
     target: str,
     partition: str,
 ) -> None:
+    _reject_preset_alias_source(snapshot, principal, target)
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise PolicyError("not_found", "target not found")
@@ -2001,12 +2043,19 @@ def _candidate_config_raw(
         parsed = tomllib.loads(fragment_text)
     except tomllib.TOMLDecodeError as exc:
         raise PolicyError("plan_invalid", "generated candidate is not valid TOML") from exc
+    if "presets" in parsed:
+        raise PlanInvalid("draft fragment must not carry preset tables")
     fragment_targets = parsed.get("targets")
     if not isinstance(fragment_targets, Mapping):
         raise PolicyError("plan_invalid", "generated candidate has no target")
     target_raw = fragment_targets.get(target_name)
     if not isinstance(target_raw, Mapping):
         raise PolicyError("plan_invalid", "generated candidate target is missing")
+    if any(
+        marker in target_raw
+        for marker in ("preset", "presets", "default-preset", "bindings")
+    ):
+        raise PlanInvalid("draft fragment must not carry preset tables")
     target = copy.deepcopy(dict(target_raw))
     slurm_raw = target.get("slurm")
     if not isinstance(slurm_raw, Mapping):
@@ -2068,12 +2117,19 @@ def _candidate_config_raw_v2(
         raise PolicyError(
             "plan_invalid", "include fragment must not carry config-version"
         )
+    if "presets" in parsed:
+        raise PlanInvalid("draft fragment must not carry preset tables")
     fragment_targets = parsed.get("targets")
     if not isinstance(fragment_targets, Mapping):
         raise PolicyError("plan_invalid", "generated candidate has no target")
     target_raw = fragment_targets.get(target_name)
     if not isinstance(target_raw, Mapping):
         raise PolicyError("plan_invalid", "generated candidate target is missing")
+    if any(
+        marker in target_raw
+        for marker in ("preset", "presets", "default-preset", "bindings")
+    ):
+        raise PlanInvalid("draft fragment must not carry preset tables")
     target = copy.deepcopy(dict(target_raw))
     queues = target.get("queues")
     if not isinstance(queues, Mapping) or queue_alias not in queues:
