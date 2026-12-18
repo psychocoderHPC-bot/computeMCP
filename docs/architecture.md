@@ -85,8 +85,12 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   site user and internal correlation comment (never exposed publicly). Old
   deployed manifests without `managed_binding_v1` fail closed without numeric
   cancel fallback. Config v2 jobs dial their frozen `container_user`/pin for direct
-  and mux rather than a current target default; pending-trust binding of an
-  existing job is an operator-only one-time API action with no HTTP/CLI route.
+  and mux rather than a current target default; a configured route policy
+  `cluster_id` must match the record's non-None `cluster` or dial and managed
+  attach fail closed with `cluster_mismatch` (HTTP 409 / refused attach; unset
+  route cluster or null record cluster allowed). Pending-trust binding of an
+  existing job is an operator-only one-time API action with no HTTP/CLI route
+  and applies the same route-cluster match (`cluster_mismatch`, no writes).
 
 ## Source-code layout
 
@@ -157,6 +161,12 @@ Host-key pinning is on by default and enforced per hop:
   retroactively bind an already-submitted pinless job, so the operator uses the
   admin/operator-only atomic `Gateway.adopt_pending_job_host_key(...)` API once
   for that exact pending deployment/generation (no HTTP/CLI/MCP exposure).
+  Adoption also requires the record's non-None `cluster` to match a configured
+  route policy `cluster_id` (`cluster_mismatch` otherwise, with no config pin
+  or record writes); per-job dial and managed attach refuse route-cluster drift
+  with `cluster_mismatch` (HTTP 409 `job ... is not ready (state
+  cluster_mismatch)`; attach refused without transport), while an unset route
+  cluster or null record cluster stays allowed.
   Fakeroot container SSH host identity lives outside writable layers in
   `<image-dir>/identity/dropbear_ed25519_host_key` (`0700` dir, `0600` key,
   bound read-only at `/computemcp-identity`); build/start fail closed if the

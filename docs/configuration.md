@@ -268,7 +268,9 @@ jobs, the resolved account and host-key pin are frozen in the deployment identit
 at admission and used to build one job-specific dial target for both direct and
 mux paths; an old job never falls back to the current target/global account or
 pin. Missing pins fail closed (`pending_trust`), identity mismatch with
-`identity_mismatch`.
+`identity_mismatch`, and configured route-cluster drift with `cluster_mismatch`
+(per-job dial 409 / refused attach; unset route cluster or null record cluster
+allowed).
 
 ### Table rows
 
@@ -365,7 +367,10 @@ one-time API `Gateway.adopt_pending_job_host_key(name, queue, environment,
 job_id, fingerprint, *, client=None)` (admin/operator client; no HTTP/CLI/MCP
 route by design) commits the pin and atomically binds that exact pending
 deployment/generation, without `scancel` and without relaxing host-key
-checking. See
+checking. Adoption also requires the record's non-None `cluster` to match a
+configured route policy `cluster_id` (`cluster_mismatch` otherwise, with no
+config pin or record writes); per-job dial and managed attach refuse
+route-cluster drift with `cluster_mismatch` (HTTP 409 / refused attach). See
 [config-v2.md](config-v2.md#6-host-key-trust-accept-new-and-operator-pins).
 
 ### SSH-agent authentication (opt-in)
@@ -1188,7 +1193,9 @@ than zero usage. Scheduler binding/accounting failure codes (`binding_mismatch`,
 `binding_not_found`, `ambiguous_binding`, `accounting_unavailable`,
 `scheduler_unavailable`, `permission_denied`, `unsupported_capability`) retain
 quota and never expose comment/correlation tokens; old helpers fail closed
-without numeric cancel fallback. The residual verify-to-cancel race is
+without numeric cancel fallback. Per-job dials on route-cluster drift fail
+closed with 409 `job ... is not ready (state cluster_mismatch)`, and managed
+attach is refused without transport. The residual verify-to-cancel race is
 documented in [slurm-managed-queues.md](slurm-managed-queues.md#531-managed-job-lifecycle-settings-attach-execptyfiles-detach).
 
 ## 24. Config v2 (queue-local environments)
@@ -1218,8 +1225,9 @@ explicit module initialization in each trusted hook stage (for example
 `source /etc/profile.d/modules.sh`, no full login environment inheritance),
 accept-new/operator pin enrollment plus the operator-only one-time
 `Gateway.adopt_pending_job_host_key(...)` pending-trust bootstrap (no
-HTTP/CLI/MCP route by design, never relaxed), frozen per-job dial
-identity/readiness (`scheduler_running`, `endpoint_published`,
+HTTP/CLI/MCP route by design, never relaxed; adoption and per-job dial/attach
+require configured route-cluster match with `cluster_mismatch` refusal),
+frozen per-job dial identity/readiness (`scheduler_running`, `endpoint_published`,
 `authenticated_ready`) and serialized revision-CAS transitions, CLI/MCP/HTTP/
 shim delta including additive `multi_node_scope` and unavailable
 `state_corrupt` reporting, migration staging/no-replace/ownership cleanup,

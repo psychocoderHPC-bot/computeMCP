@@ -423,7 +423,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   fallback. Accounting requires submit identity, valid timezone-explicit
   timestamps and ordering/bounds evidence; missing/unknown time is unavailable,
   never affirmative. `TEST_ONLY` exposes integer epoch `estimated_start` or
-  null (helper `estimate_status` parsed/absent/unparseable). Helper manifest
+  null plus validated public `estimate_status` (`parsed`/`absent`/`unparseable`;
+  legacy/malformed missing or unrecognized status normalizes to `unknown`), and
+  CLI test-only text renders `estimate_status`. Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`, with parser version
   `computemcp-slurm-ops-parser-v3` and per-scheduler `parser_versions`. The
@@ -439,8 +441,8 @@ computeMCP-slurm --target rosi sacct --job-id job-example
 - Inspect `status` and sanitized `diagnostics`, not just HTTP success; new
   managed failure codes (`binding_mismatch`, `binding_not_found`,
   `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
-  `permission_denied`, `unsupported_capability`, `state_corrupt`) retain quota
-  and never fall back to a less restricted path.
+  `permission_denied`, `unsupported_capability`, `cluster_mismatch`,
+  `state_corrupt`) retain quota and never fall back to a less restricted path.
 - Existing legacy configs are additive and unchanged. New policy tables switch
   the merged configuration to strict closed-schema validation. Old helpers and
   version-2 mux peers keep legacy relay; typed operations are explicitly
@@ -565,12 +567,18 @@ max-jobs = 2
   uses the admin/operator-only atomic one-time API
   `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
   fingerprint, *, client=None)` (no HTTP/CLI/MCP route by design) to commit the
-  config pin and bind that exact pending deployment/generation once, invalidate
-  only its cached resources without `scancel`, and reject stale/conflicting/
+  config pin and bind that exact pending deployment/generation once (requiring
+  the record's non-None `cluster` to match a configured route policy
+  `cluster_id`, otherwise `cluster_mismatch` with no writes), invalidate only
+  its cached resources without `scancel`, and reject stale/conflicting/
   terminal/stopping evidence (`stale_generation`, `binding_conflict`,
-  `not_pending`, `scheduler_id_required`). A pinless job fails closed with
-  `pending_trust`; never relax host-key checking. Sites unable to handle
-  operator pins must require pins before admission and disable pending trust.
+  `not_pending`, `scheduler_id_required`, `cluster_mismatch`). A pinless job
+  fails closed with `pending_trust`; configured route-cluster drift fails jobs
+  closed with `cluster_mismatch` at per-job dial (HTTP 409 `job ... is not
+  ready (state cluster_mismatch)`) and managed attach (refused without
+  transport), while an unset route cluster or null record cluster stays
+  allowed. Never relax host-key checking. Sites unable to handle operator pins
+  must require pins before admission and disable pending trust.
 - Job responses add `scheduler_running`, `endpoint_published`,
   `authenticated_ready` and `readiness` (`authenticated_ready` requires a
   verified dial); lifecycle transitions use record revision CAS so `stopping`
@@ -642,8 +650,11 @@ target/recipe pins. A pinless canonical job fails closed (`pending_trust`);
 enrolling a config pin afterward does not by itself bind that already-submitted
 job. The operator resolves it with the admin/operator-only atomic one-time
 `Gateway.adopt_pending_job_host_key(...)` API (no HTTP/CLI/MCP route by design)
-and never by relaxing host-key checking. Fakeroot container host identity also
-lives outside writable layers (`<image-dir>/identity/dropbear_ed25519_host_key`,
+and never by relaxing host-key checking. Adoption requires a configured route
+policy `cluster_id` to match the record's non-None `cluster` (`cluster_mismatch`,
+no writes); per-job dial and managed attach also refuse route-cluster drift
+with `cluster_mismatch` (HTTP 409 / refused attach). Fakeroot container host
+identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25519_host_key`,
 `0700`/`0600`, read-only bind at `/computemcp-identity`); see
 [docs/config-v2.md](docs/config-v2.md#6-host-key-trust-accept-new-and-operator-pins).
 

@@ -334,6 +334,12 @@ COMPUTEMCP_SBATCH_ARGS:
   when the limit is reached or set to `0`, and `-` for a target without
   private jobs. Before the job registry exists, the configured limit answers
   this field.
+- When `quota_remaining` is unavailable, non-JSON preview prints
+  `quota_remaining: unavailable code=<code>; admission blocked (fail closed until state is reconciled)`
+  (for example `state_corrupt`); the JSON schema is unchanged. Non-JSON
+  `status` prints `usage (<target>):` followed by `unavailable: true code=<code>`
+  for an unavailable usage report, and omits the usage header when there are no
+  lines.
 
 `target-shared --dry-run` and `target-sbatch --dry-run` forward their
 `--root-mode` and `--clean-home` values into the preview body through
@@ -606,17 +612,23 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   fingerprint, *, client=None)`; no HTTP/CLI/MCP route exposes it. It requires
   `accept-new` with no target pin/known_hosts, a config pin absent or equal,
   the exact current environment identity (excluding pin) and an active job
-  with a scheduler id; it commits the config pin, CAS-binds only that record
+  with a scheduler id, and when the route policy configures `cluster_id` the
+  record's non-None `cluster` must match it (`cluster_mismatch` with no config
+  pin or record writes; unset route cluster or null record cluster stays
+  allowed). It commits the config pin, CAS-binds only that record
   (binding digest/adoption marker/auth reset), invalidates only its cached
   forward/connection/sessions/files without `scancel`, and is idempotent only
-  for the same fingerprint. Stale/conflicting/terminal/stopping jobs fail
-  closed. Missing pins fail closed (`pending_trust`); never relax host-key
-  checks. Sites unable to handle operator pins must require pins before
-  admission and disable pending trust.
+  for the same fingerprint. Stale/conflicting/terminal/stopping jobs and
+  `cluster_mismatch` fail closed. Missing pins fail closed (`pending_trust`);
+  never relax host-key checks. Sites unable to handle operator pins must
+  require pins before admission and disable pending trust.
 - Per-job dial and readiness on config v2: each job dials its frozen
   `container_user` and pin for direct and mux with verification on, never a
   current target default; `pending_trust`/`identity_mismatch`/`incomplete_binding`
-  fail closed. Public job responses add `scheduler_running`,
+  and a configured route policy `cluster_id` differing from the record's
+  non-None `cluster` (`cluster_mismatch`; HTTP 409 dial, managed attach refused
+  without transport; unset route cluster or null record cluster allowed) fail
+  closed. Public job responses add `scheduler_running`,
   `endpoint_published`, `authenticated_ready` and `readiness`; scheduler
   `RUNNING` does not prove the container sshd answers. Poll/stop/reconcile/ready
   transitions are serialized by record revision CAS (`stopping` is never
@@ -639,7 +651,11 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   one validated job-store snapshot and report
   `quota_available: false` plus
   `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
-  numeric/zero capacity when incomplete; admission stays blocked. Migration
+  numeric/zero capacity when incomplete; admission stays blocked. Non-JSON
+  `status` renders `usage (<target>):` with `unavailable: true code=<code>` for
+  an unavailable usage report, and non-JSON preview renders
+  `quota_remaining: unavailable code=<code>; admission blocked (fail closed until state is reconciled)`;
+  the JSON payload shape is unchanged. Migration
   `--output` stages a unique `0600` temp file and publishes with a no-replace
   hardlink, cleans up only artifacts it created and still owns, and preserves
   an existing caller directory's mode (new dir `0700`, file `0600`).
@@ -1192,10 +1208,12 @@ use structured error bodies and `Retry-After` on 429; v2 adds
 to 503 with no numeric remaining capacity reported. Public job responses add
 `readiness` (`scheduler_running`, `endpoint_published`, `authenticated_ready`,
 `state`) and multi-node responses add `multi_node_scope`; job-scoped dials on
-a pending-trust/identity-mismatched/incomplete-binding managed job return 409
-`job ... is not ready (state ...)` until the operator resolves trust or
-configuration (no HTTP route exists for pending-trust adoption). Legacy
-payloads, status codes and unknown-job text remain unchanged. See
+a pending-trust, identity-mismatched, incomplete-binding or route-cluster-
+mismatched managed job return 409 `job ... is not ready (state ...)`
+(including `cluster_mismatch` for configured route-cluster drift, which also
+refuses managed attach without transport) until the operator resolves trust,
+cluster or configuration (no HTTP route exists for pending-trust adoption).
+Legacy payloads, status codes and unknown-job text remain unchanged. See
 [slurm-managed-queues.md](slurm-managed-queues.md#73-http-contract) and
 [config-v2.md](config-v2.md#73-http-contract).
 

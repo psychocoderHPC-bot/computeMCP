@@ -342,8 +342,11 @@ dials use that frozen account and pin with host-key verification on; they
 never fall back to the current target/global account or pin. Reload, cache
 eviction, reconnect and restart rebuild from persisted identity, so old jobs
 keep their original account/pin and new jobs use new config. A missing pin
-fails closed with `pending_trust`, and identity mismatch fails with
-`identity_mismatch`.
+fails closed with `pending_trust`, identity mismatch fails with
+`identity_mismatch`, and a configured route policy `cluster_id` differing from
+the record's non-None `cluster` fails per-job dial/attach with
+`cluster_mismatch` (HTTP 409 / refused attach; unset route cluster or null
+record cluster allowed).
 
 ### 2.4 `host_key_sha256` pinning
 
@@ -710,14 +713,20 @@ D/home/shared/                                         default shared home
   kept `host_key_sha256 = null`. The complete bootstrap for an existing job is
   the operator/admin-only atomic one-time API
   `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
-  fingerprint, *, client=None)` (no HTTP/CLI/MCP route by design): it requires
+  fingerprint, *, client=None)` (no HTTP/CLI/MCP route by design). It requires
   `accept-new` with no target pin/known_hosts, an environment pin absent or
-  equal, an active job with scheduler id and a frozen identity equal to the
-  current environment excluding the pin, commits the config pin, CAS-binds
-  that exact record (binding digest/adoption/auth reset), and invalidates only
-  that job's cached forward/connection/sessions/files without `scancel`.
-  Stale/conflicting/terminal/stopping evidence fails closed; a same-fingerprint
-  retry is idempotent. Missing pins fail closed (`pending_trust`); never use
+  equal, an active job with scheduler id, a frozen identity equal to the
+  current environment excluding the pin, and the record's non-None `cluster`
+  matching a configured route policy `cluster_id` (`cluster_mismatch`, no
+  config pin or record writes; unset route cluster or null record cluster
+  allowed). It commits the config pin, CAS-binds that exact record (binding
+  digest/adoption/auth reset), and invalidates only that job's cached
+  forward/connection/sessions/files without `scancel`. Stale/conflicting/
+  terminal/stopping evidence or `cluster_mismatch` fails closed; a
+  same-fingerprint retry is idempotent. Per-job dial and managed attach also
+  refuse configured route-cluster drift with `cluster_mismatch` (HTTP 409
+  `job ... is not ready (state cluster_mismatch)`; attach refused without
+  transport). Missing pins fail closed (`pending_trust`); never use
   `host_key_check = "off"` or relax verification. Sites unable to handle
   operator pins must require pins before admission and disable pending trust.
 - Public job responses expose three readiness phases: `scheduler_running`,
@@ -739,9 +748,9 @@ Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected
 operator-only host-identity storage and read-only bind, module initialization
 in both trusted stages, cold-cache/rebuild/interrupted publication behavior,
-shared storage visibility/locks, pending-trust operator flow, and scheduler
-output/timezone/accounting formats on the real site before enabling v2
-environments. See
+shared storage visibility/locks, pending-trust operator flow (including
+configured route-cluster match), and scheduler output/timezone/accounting
+formats on the real site before enabling v2 environments. See
 [config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes) and
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations). The
 row-by-row status matrix is `docs/acceptance-matrix.md`.

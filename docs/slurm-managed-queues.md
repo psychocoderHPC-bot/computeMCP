@@ -804,6 +804,7 @@ Example result (synthetic):
   "authorization_guaranteed": false,
   "tested_at": "2026-12-17T12:00:00Z",
   "estimated_start": null,
+  "estimate_status": "absent",
   "plan_digest": "sha256:example",
   "diagnostics": []
 }
@@ -814,10 +815,15 @@ Inspect `status`, not merely HTTP success. Statuses are `passed`, `rejected`,
 sanitized category such as `invalid_account`, `unsupported_gres`, `time_limit`
 or `invalid_partition`. Unavailable accounting, missing estimate, timeout,
 malformed or truncated output are distinct from rejection. The result's
-`estimated_start` is an integer epoch or null when unavailable; the helper
-parses the documented `to start at <timestamp>` line into `estimated_start`
-plus `estimate_status` (`parsed`, `absent` or `unparseable`), so an ignored
-estimate cannot be confused with an unavailable one. A test pass proves only
+`estimated_start` is an integer epoch or null when unavailable, and
+`estimate_status` is a validated closed enum: `parsed` requires a non-null
+integer epoch, while `absent` and `unparseable` require null. The helper
+parses the documented `to start at <timestamp>` line into that pair; legacy or
+malformed helper records missing or carrying an unrecognized status normalize
+to `unknown` (a valid epoch is preserved) rather than pretending `parsed`, and
+raw helper tokens are never echoed. CLI test-only text renders
+`estimate_status:`, so an ignored estimate cannot be confused with an
+unavailable one. A test pass proves only
 this request on this site at this time; it does not prove runtime GPU
 visibility, `srun` behavior, MPI support, payload validity or future capacity.
 No successful test returns a job id. A failed test is never retried as a real
@@ -990,7 +996,14 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   host pin for direct and mux paths with host-key checking on, verifying
   protected settings agree; it never falls back to a current target default,
   and a missing pin fails closed with `pending_trust` (identity mismatch with
-  `identity_mismatch`).
+  `identity_mismatch`). A configured route policy `cluster_id` is checked
+  against the record's non-None `cluster` before dial and managed attach: a
+  mismatch fails closed with `cluster_mismatch` (HTTP 409 `job ... is not
+  ready (state cluster_mismatch)`; managed attach is refused without a
+  transport call), while an unset route cluster or a null record cluster stays
+  allowed. Operator pending-trust adoption applies the same check before any
+  config pin or record write and raises `ManagedBindingError` code
+  `cluster_mismatch` on mismatch.
 - Managed records with a missing/incomplete frozen settings or binding fail
   closed (`incomplete_binding`/`managed_binding_missing`): no legacy stage
   attach is attempted, no duplicate submission is dispatched, and container
@@ -1655,8 +1668,9 @@ Operator-only site checklist, separate from automated tests:
   enabling tests. A pass is not evidence of runtime GPU visibility, `srun`
   behavior, payload validity or future availability. Confirm machine output is
   parsed only from stdout and stderr warnings become bounded sanitized
-  diagnostics; confirm `estimated_start`/`estimate_status` distinguish parsed,
-  absent and unparseable estimates.
+  diagnostics; confirm the public `estimated_start`/`estimate_status`
+  distinguish parsed, absent and unparseable estimates and legacy or malformed
+  records normalize to `unknown`.
 - Verify the login `prepare`/`attach`/`detach` stages against the site's shell
   environment and storage permissions: protected per-job settings under the
   shared state root, container ensure/configure before `sbatch`, `--export=NONE`
@@ -1677,11 +1691,14 @@ Operator-only site checklist, separate from automated tests:
   pin or via the gateway API), pending-trust operator-only one-time
   `adopt_pending_job_host_key` flow (including restart and stale/conflicting
   refusal; no HTTP/CLI/MCP exposure; disable pending trust where operator pin
-  handling cannot be guaranteed), deployed `bundle-manifest.json`
-  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2` and parser-version negotiation
-  (plus helper `--capabilities` as an operator diagnostic), manifest v2
-  verification, mutable-tag
+  handling cannot be guaranteed), configured route-cluster drift refused at
+  adoption (`cluster_mismatch`, no writes) and per-job dial/attach (409
+  `job ... is not ready (state cluster_mismatch)`; attach refused without
+  transport; unset route cluster or null record cluster allowed), deployed
+  `bundle-manifest.json` `environment_support`, `managed_binding_v1`,
+  `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2` and
+  parser-version negotiation (plus helper `--capabilities` as an operator
+  diagnostic), manifest v2 verification, mutable-tag
   source-identity boundary and `build-revision` rotation, generation/writable
   locks, and filesystem boundary isolation under `storage-root`/`home_base`.
 - Verify the protected fakeroot host identity boundary outside writable
@@ -1723,10 +1740,18 @@ Failure modes and unsupported cases:
   settings/binding fail closed before `sbatch`/attach/exec; inspect the job
   record, fix the target container storage root/permissions or redeploy the
   bundle, and do not delete records or resubmit silently.
+- A record whose non-None `cluster` differs from a configured route policy
+  `cluster_id` fails closed with `cluster_mismatch`: operator pending-trust
+  adoption raises `ManagedBindingError` with no config pin or record writes,
+  and per-job dial/attach returns 409 `job ... is not ready (state
+  cluster_mismatch)` with attach refused before transport. Restore the matching
+  route cluster context; an unset route cluster or null record cluster stays
+  allowed.
 - Unavailable accounting, stale cache, zero capacity and missing start estimate
-  are reported distinctly (`estimated_start` null; helper `estimate_status`
-  parsed/absent/unparseable). Stale accounting/diagnose/association rows beyond
-  TTL are unavailable. Malformed, truncated, oversized, control-character or
+  are reported distinctly (`estimated_start` null; public `estimate_status`
+  parsed/absent/unparseable, with legacy or malformed missing/unrecognized
+  status normalized to `unknown`). Stale accounting/diagnose/association rows
+  beyond TTL are unavailable. Malformed, truncated, oversized, control-character or
   mixed output fails closed with no rows and no cache poisoning. Unreadable or
   incomplete job-store state is reported as unavailable with
   `state_corrupt` — never zero usage or available slots — and blocks admission
@@ -1776,7 +1801,7 @@ summary below is a map for readers of the legacy sections.
 | Shared | fixed `shared-queue`, queue grant, `shared_create`, positive job limit | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation; no overrides/root/home/env switching |
 | Deployment paths | `<storage-root>/<target>/state/...` | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,identity,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`) |
 | Container account/root | target `container_user`/`root_mode` defaults | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init |
-| Host trust | target/container pins; accept-new writes declaration | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job — operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed |
+| Host trust | target/container pins; accept-new writes declaration | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job — operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed |
 | Packages/selectors | `--preset` compatibility flag | canonical v2 rejects preset before dispatch; legacy preset warns and forwards; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views; legacy targets reject it |
 | Freeze/persistence | schema 1/2 records | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness and binding fields; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; old records stay readable |
 | Migration/rollback | additive reload and rollback above | offline `config-migrate-environments` report/candidate; report-only default, unique staging + no-replace publish, ownership-only cleanup preserving caller dir modes, never overwrites, blocks unsafe conversions, compares plans/ACL/cost/path/trust; old config active until approval; rollback never deletes legacy dirs/old generations or restores quota over stale jobs or incomplete-scan zero usage |

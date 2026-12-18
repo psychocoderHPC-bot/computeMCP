@@ -443,7 +443,11 @@ frozen identity and record, and the route login user, route pin and all other
 route fields stay untouched. There is no fallback to the current target or
 global account/pin. A missing frozen pin fails closed with `pending_trust`; a
 mismatched frozen identity fails closed with `identity_mismatch`; an
-incomplete managed binding fails with `incomplete_binding`. Reload, cache
+incomplete managed binding fails with `incomplete_binding`; a configured route
+policy `cluster_id` that differs from the record's non-None `cluster` fails
+closed with `cluster_mismatch` (HTTP 409 `job ... is not ready (state
+cluster_mismatch)`, and managed attach is refused without a transport call).
+An unset route cluster or a null record cluster remains allowed. Reload, cache
 eviction, reconnect and restart rebuild the dial target from the persisted
 identity, so old jobs keep their original account/pin and newly submitted jobs
 use the new configuration.
@@ -604,9 +608,14 @@ change the allocation charge.
   requires exactly one unambiguous stdout acknowledgement; empty, multiple or
   conflicting ids yield `inconclusive`/`submit_ack_malformed` with no retry.
   `TEST_ONLY` parses the documented estimate into integer epoch
-  `estimated_start` (or `null`) and the helper records `estimate_status` as
-  `parsed`, `absent` or `unparseable`; an unavailable estimate is distinct from
-  an ignored one. Timeout/truncation kills the process group and exposes no
+  `estimated_start` (or `null`); the public result exposes validated
+  `estimate_status` (`parsed`, `absent` or `unparseable`) with `parsed`
+  requiring a non-null epoch and `absent`/`unparseable` requiring null. Legacy
+  or malformed helper records missing or carrying an unrecognized status
+  normalize to `unknown` (valid epoch preserved) rather than pretending
+  `parsed`, and raw helper strings are never echoed; CLI test-only text renders
+  `estimate_status:`. An unavailable estimate is distinct from an ignored one.
+  Timeout/truncation kills the process group and exposes no
   partial parseable data. The helper advertises parser version
   `computemcp-slurm-ops-parser-v3`, `parser_versions` for
   `squeue-delimited-v3`, `sacct-delimited-v2`, `squeue-binding-v2`,
@@ -663,14 +672,16 @@ trust are separate. A canonical queue-local environment owns its own
   requires a canonical v2 target with `host_key_check = "accept-new"` and no
   target pin/known_hosts, a valid `SHA256:...` fingerprint, an environment pin
   absent or equal to the fingerprint (mismatch is `binding_conflict`),
-  a record matching target/queue/environment, an active (not
-  stopping/terminal) job with a scheduler id, and a frozen deployment identity
-  equal to the current resolved environment identity excluding only the host
-  pin. Stale, conflicting or non-pending jobs fail closed with
+  a record matching target/queue/environment, the record's non-None `cluster`
+  matching a configured route policy `cluster_id` (unset route cluster or null
+  record cluster is allowed), an active (not stopping/terminal) job with a
+  scheduler id, and a frozen deployment identity equal to the current resolved
+  environment identity excluding only the host pin. Stale, conflicting or
+  non-pending jobs and route-cluster mismatch fail closed with
   `stale_generation`, `binding_conflict`, `not_pending`,
-  `scheduler_id_required`, `binding_incomplete` or `invalid_fingerprint`
-  before configuration is touched. It commits the pin through the existing
-  atomic config write-back, CAS-binds that exact record (pin,
+  `scheduler_id_required`, `binding_incomplete`, `cluster_mismatch` or
+  `invalid_fingerprint` before configuration is touched. It commits the pin
+  through the existing atomic config write-back, CAS-binds that exact record (pin,
   `deployment_binding_digest`, adoption marker/timestamp, auth reset), and
   invalidates only that job's cached forward, connection, sessions and files
   without `scancel` or touching another job or the route pin. A retry with the
@@ -795,9 +806,11 @@ identical for hidden/absent objects), `invalid_request` (400), `plan_invalid`
 unavailable store states) map to 503; admission stays blocked until state is
 reconciled. Job-scoped exec/session/file dials on a non-dialable managed job
 return 409 with `job ... is not ready (state ...)` for states such as
-`pending_trust`, `identity_mismatch` or `incomplete_binding`; a pending-trust
-prerequisite is resolved only by the operator-only API above, never by an
-agent route. Scheduler observation failures persist sanitized
+`pending_trust`, `identity_mismatch`, `incomplete_binding` or
+`cluster_mismatch` (configured route-cluster drift also refuses managed attach
+without transport); a pending-trust prerequisite is resolved only by the
+operator-only API above, never by an agent route. Scheduler observation
+failures persist sanitized
 `scheduler_status`/`scheduler_code` on the record (for example
 `binding_mismatch`, `binding_not_found`, `accounting_unavailable`,
 `scheduler_unavailable`, `permission_denied`, `unsupported_capability`) and
@@ -962,8 +975,10 @@ Behavior:
   and mux paths; an old job never falls back to a current target default, and
   a missing pin fails closed. Pending-trust binding of an existing job is an
   atomic, one-time operator/admin-only API action (`adopt_pending_job_host_key`)
-  with no HTTP/CLI/MCP exposure; no relaxed host-key mode or key copy is
-  allowed. Scheduler binding checks retain quota on uncertainty, never invoke
+  with no HTTP/CLI/MCP exposure and requires a configured route cluster to
+  match the record's non-None `cluster` (`cluster_mismatch`, no writes); no
+  relaxed host-key mode or key copy is allowed. Scheduler binding checks retain
+  quota on uncertainty, never invoke
   `scancel` on mismatch, drop comment/correlation tokens from public output,
   and accept only explicit-timezone/epoch accounting evidence. The residual
   scheduler verify-to-cancel race is documented, not assumed away.
@@ -1060,7 +1075,9 @@ Operator-only site validation, separate from repository tests:
   submit identity (`JobName`/`Comment`/`Submit`) and missing/unknown accounting
   behavior. Confirm the helper's fixed `TZ=UTC` matches how the site's Slurm
   renders zone-less local timestamps; validate captured sanitized scheduler
-  output offline before enabling. Verify `sbatch --test-only` behavior,
+  output offline before enabling. Confirm the public TEST_ONLY result exposes
+  validated `estimate_status` (`parsed`/`absent`/`unparseable`; legacy or
+  malformed records `unknown`). Verify `sbatch --test-only` behavior,
   account/QoS pairs and site-default syntax, pool coverage (every
   physical-capacity user enrolled), and that native scheduler limits agree with
   gateway accounting.
@@ -1094,7 +1111,12 @@ Operator-only site validation, separate from repository tests:
   a pinless job refuses dial (`pending_trust`); the operator-only
   `adopt_pending_job_host_key` flow binds exactly that pending
   deployment/generation once, invalidates only its resources, survives restart
-  and rejects stale/conflicting evidence. Confirm no HTTP/CLI/MCP route exposes
+  and rejects stale/conflicting evidence. Confirm pending-trust adoption and
+  per-job dial/attach enforce a configured route cluster against the record's
+  non-None `cluster`: adoption rejects `cluster_mismatch` with no writes, dial
+  returns 409 `job ... is not ready (state cluster_mismatch)` and attach is
+  refused, while an unset route cluster or null record cluster stays allowed.
+  Confirm no HTTP/CLI/MCP route exposes
   it and that sites unable to handle operator pins disable pending trust and
   require pins before admission. Confirm the residual verify-to-scancel race
   and binding/accounting failure handling (quota retained, zero cancel calls on

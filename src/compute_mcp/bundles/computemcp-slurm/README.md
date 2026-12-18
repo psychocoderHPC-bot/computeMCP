@@ -89,7 +89,9 @@ fixed interface; there is no generic `EXEC` operation.
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
-  `estimate_status` (`parsed`/`absent`/`unparseable`).
+  `estimate_status` (`parsed`/`absent`/`unparseable`); the gateway public result
+  validates this closed enum and normalizes legacy or malformed missing or
+  unrecognized status to `unknown` (preserving a valid epoch).
 * Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
   `LC_ALL=C`, `TZ=UTC`) and no shell.  The default search directories are
   `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory

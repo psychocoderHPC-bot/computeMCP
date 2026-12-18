@@ -170,8 +170,9 @@ three readiness phases: `scheduler_running`, `endpoint_published` and
 `authenticated_ready` requires a verified container dial after the endpoint is
 published. A late scheduler reply cannot revert `stopping` or publish a stale
 endpoint because poll/stop/reconcile/ready transitions are serialized by record
-revision CAS. A job with a missing pin or mismatched frozen identity fails
-closed (`pending_trust`/`identity_mismatch`); do not try to bypass it.
+revision CAS. A job with a missing pin, mismatched frozen identity or
+route-cluster drift fails closed (`pending_trust`/`identity_mismatch`/
+`cluster_mismatch`); do not try to bypass it.
 
 Job states: `submitting`, `pending`, `starting`, `ready`, `stopping`,
 `terminal`, `submission_unknown`.
@@ -344,8 +345,10 @@ Safety rules for managed Slurm:
   `unsupported_capability`) and retain quota; comment/correlation tokens are
   never exposed publicly. A documented residual verify-to-cancel race exists
   because Slurm has no atomic verify+scancel; never retry around it.
-- `TEST_ONLY` exposes integer epoch `estimated_start` or null; helper
-  `estimate_status` distinguishes parsed/absent/unparseable. Runner output
+- `TEST_ONLY` exposes integer epoch `estimated_start` or null plus validated
+  public `estimate_status` (`parsed`/`absent`/`unparseable`; legacy/malformed
+  missing or unrecognized status normalizes to `unknown`), and CLI test-only
+  text renders `estimate_status:`. Runner output
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
   helper capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` with parser version
@@ -437,7 +440,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
 - Canonical jobs dial their frozen `container_user` and host pin for direct and
   mux paths; old jobs never fall back to a current target/global account.
   Missing pins fail closed (`pending_trust`) and identity mismatch fails
-  (`identity_mismatch`/`incomplete_binding`). You cannot enroll or adopt pins;
+  (`identity_mismatch`/`incomplete_binding`). A configured route policy
+  `cluster_id` differing from the record's non-None `cluster` fails closed with
+  `cluster_mismatch` (HTTP 409 dial, refused attach; adoption raises
+  `cluster_mismatch` with no writes; unset route cluster or null record
+  cluster allowed). You cannot enroll or adopt pins;
   an operator resolves pending trust for an existing job only through the
   admin/operator-only atomic one-time gateway API
   `Gateway.adopt_pending_job_host_key(...)` (no HTTP/CLI/MCP tool by design)
@@ -476,7 +483,8 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
 - Host-key trust: a canonical environment's pin lives only on its local queue
   environment. `accept-new` writes only there under operator control; missing
   pins fail closed, and explicit operator pin enrollment (including one-time
-  pending-trust adoption via `Gateway.adopt_pending_job_host_key`) is a
+  pending-trust adoption via `Gateway.adopt_pending_job_host_key`, which also
+  requires configured route-cluster match or returns `cluster_mismatch`) is a
   gateway/operator action, not an agent action and not an HTTP/CLI/MCP tool.
   Do not relax host-key checks. Container provisioning supports multi-line compute hooks
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) separately from login
@@ -844,9 +852,10 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
 - Check route state and job state separately. A connected route can still have
   no ready job; scheduler `RUNNING` does not prove the container sshd answers.
   Use `scheduler_running`/`endpoint_published`/`authenticated_ready` to see the
-  three phases. A pending-trust/identity-mismatch job fails closed; only an
-  operator can resolve it (`Gateway.adopt_pending_job_host_key` for an existing
-  job; no HTTP/CLI/MCP tool).
+  three phases. A pending-trust/identity-mismatch/cluster-mismatch job fails
+  closed; only an operator can resolve trust or route-cluster state
+  (`Gateway.adopt_pending_job_host_key` for an existing pending-trust job; no
+  HTTP/CLI/MCP tool).
 - Use `computeMCP_file_upload`/`computeMCP_file_download` for large or binary files.
 - Check egress before installing. If the target has internet, install there
   directly. Only when it does not, download the dependencies in this container,
@@ -871,7 +880,8 @@ computeMCP_exec(target="frontier", job_id=shared["job_id"], command="nvidia-smi"
   or `unsupported`. Respect `shared-use`/`shared-create`, stub/test-only scope,
   environment limits, pending-trust drafts and `admin` boundaries; pending
   trust on an existing job is operator-only (`adopt_pending_job_host_key`, no
-  HTTP/CLI/MCP route), and `build-revision`/image/protected host identity/
+  HTTP/CLI/MCP route, requires configured route-cluster match or
+  `cluster_mismatch`), and `build-revision`/image/protected host identity/
   module-hook policy is operator-owned, never agent input. Treat unavailable
   store `state_corrupt` as unavailable, not zero usage. Never rely on legacy
   preset/environment fallbacks; legacy v1 sections above remain for legacy
