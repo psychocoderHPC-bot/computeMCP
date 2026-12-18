@@ -104,6 +104,12 @@ if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && 
     exit 2
 fi
 
+# $HOME without symlinked components: the deployment paths refuse symlinks,
+# and many sites reach home directories through one (/home -> /data/home).
+physical_home() {
+    (cd -P -- "$HOME" 2>/dev/null && pwd -P) || printf '%s\n' "$HOME"
+}
+
 expand_home_prefix() {
     local VALUE="$1"
     if [[ "$VALUE" =~ ^\$HOME(/|$) ]]; then
@@ -111,13 +117,13 @@ expand_home_prefix() {
             echo 'A configured path starts with $HOME but HOME is unset; provide an absolute path.' >&2
             exit 2
         }
-        VALUE="$HOME${VALUE#\$HOME}"
+        VALUE="$(physical_home)${VALUE#\$HOME}"
     elif [[ "$VALUE" =~ ^~(/|$) ]]; then
         [ -n "${HOME:-}" ] || {
             echo 'A configured path starts with ~ but HOME is unset; provide an absolute path.' >&2
             exit 2
         }
-        VALUE="$HOME${VALUE#\~}"
+        VALUE="$(physical_home)${VALUE#\~}"
     fi
     printf '%s\n' "$VALUE"
 }
@@ -126,7 +132,7 @@ STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"
 STORAGE_ROOT="$(expand_home_prefix "$STORAGE_ROOT")"
 if [ -z "$STORAGE_ROOT" ]; then
     if [ -n "${HOME:-}" ]; then
-        STORAGE_ROOT="$HOME/.local/share/computemcp"
+        STORAGE_ROOT="$(physical_home)/.local/share/computemcp"
     elif [ -n "${COMPUTEMCP_STATE_DIR:-}" ]; then
         STATE_PARENT="$(dirname -- "$COMPUTEMCP_STATE_DIR")"
         if [ "$(basename -- "$STATE_PARENT")" = jobs ]; then

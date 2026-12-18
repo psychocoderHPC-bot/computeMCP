@@ -1083,6 +1083,10 @@ _NODE_UNAVAILABLE_STATES = frozenset(
         "not_responding",
     }
 )
+# Suffixes sinfo appends to a node state (not responding, powered off,
+# powering up, power down pending, powering down, maintenance, reboot pending,
+# reboot issued, planned for a pending job).
+NODE_STATE_MARKERS = "*~#!%$@^-"
 _NODE_AVAILABLE_STATES = frozenset(
     {"idle", "mixed", "allocated", "alloc", "completing", "reserved", "busy"}
 )
@@ -1135,7 +1139,7 @@ def normalize_node_state(raw):
         base_text, rest = base_text.split("+", 1)
         flags.extend(part for part in re.split(r"[+,]", rest) if part)
     marker_flags = []
-    while base_text and base_text[-1] in "*~#!$^":
+    while base_text and base_text[-1] in NODE_STATE_MARKERS:
         marker_flags.append("marker_" + base_text[-1])
         base_text = base_text[:-1]
     flags.extend(marker_flags)
@@ -1145,7 +1149,7 @@ def normalize_node_state(raw):
     for flag in flags:
         if not (
             re.match(r"^[a-z0-9_]+$", flag)
-            or re.match(r"^marker_[*~#!$^]$", flag)
+            or (flag.startswith("marker_") and flag[7:] in NODE_STATE_MARKERS and len(flag) == 8)
         ):
             raise ParserError("invalid node state flag")
     unavailable = (
@@ -4067,6 +4071,25 @@ def _decode_binding_stdout(outcome, parser_version):
     return text, None
 
 
+def _binding_comment_matches(row, correlation_token, scheduler_id):
+    """Whether a row carries the correlation-token comment.
+
+    Slurm keeps job comments in accounting only with
+    ``AccountingStoreFlags=job_comment``; without it every ``sacct`` comment
+    is empty.  An empty accounting comment is accepted only for the scheduler
+    id the gateway recorded at submission, never to discover a job by name.
+    """
+    comment = row.get("comment")
+    if comment == correlation_token:
+        return True
+    return (
+        not comment
+        and row.get("source") == "sacct"
+        and scheduler_id is not None
+        and row.get("scheduler_id") == scheduler_id
+    )
+
+
 def _verify_binding_rows(
     rows,
     *,
@@ -4104,7 +4127,7 @@ def _verify_binding_rows(
         identity = (
             row.get("user") == user
             and row.get("job_name") == job_name
-            and row.get("comment") == correlation_token
+            and _binding_comment_matches(row, correlation_token, scheduler_id)
         )
         if scheduler_id is not None:
             if sid == scheduler_id:
@@ -4149,7 +4172,7 @@ def _verify_binding_rows(
         return ("fail", _binding_failure("binding_mismatch", parser_version))
     if (
         row.get("job_name") != job_name
-        or row.get("comment") != correlation_token
+        or not _binding_comment_matches(row, correlation_token, scheduler_id)
         or row.get("user") != user
     ):
         return ("fail", _binding_failure("binding_mismatch", parser_version))

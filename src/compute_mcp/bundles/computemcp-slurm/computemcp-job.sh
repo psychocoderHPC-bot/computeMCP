@@ -58,6 +58,16 @@ else
     COMPUTE_HOOK="${COMPUTEMCP_PROVISION_ENV:-}"
 fi
 if [ -n "$COMPUTE_HOOK" ]; then
+    # Site initialization lines (lmod, environment modules) read the account
+    # variables, and a managed submission runs sbatch with a minimal
+    # environment that Slurm passes on.  Fill in what is missing from the
+    # account database, as the login-node prepare step does.
+    if [ -z "${USER:-}" ]; then USER="$(id -un)"; fi
+    if [ -z "${LOGNAME:-}" ]; then LOGNAME="$USER"; fi
+    if [ -z "${HOME:-}" ]; then
+        HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+    fi
+    export USER LOGNAME HOME
     while IFS= read -r LINE; do
         [ -n "$LINE" ] || continue
         TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"

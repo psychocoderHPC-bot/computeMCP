@@ -1690,18 +1690,24 @@ def provision_argv(
     return ("bash", script, "provision" if action == "provision" else "stop")
 
 
+# Prints the remote home without symlinked components.
+HOME_COMMAND = 'cd -P -- "$HOME" && pwd -P'
+
+
 async def resolve_remote_dir(conn, path: str, run=None) -> str:
     """Expand a leading ``$HOME``/``~`` in ``path`` using the remote account.
 
     The gateway does not know the remote home directory, so it asks the login
-    node once and substitutes.  An absolute path is returned unchanged.
+    node once and substitutes its physical path: the deployment paths refuse
+    symlinked components, and sites often reach homes through one.  An
+    absolute path is returned unchanged.
     """
     if path.startswith("/"):
         return path
     if not (path == "$HOME" or path.startswith("$HOME/") or path == "~" or path.startswith("~/")):
         raise BundleError(f"deploy directory must be absolute or start with $HOME/~: {path!r}")
     run = run or _run
-    result = await run(conn, 'printf %s "$HOME"')
+    result = await run(conn, HOME_COMMAND)
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError("could not resolve the remote home directory")
     home = (getattr(result, "stdout", b"") or b"").decode(errors="replace").strip()
@@ -1798,7 +1804,7 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
             path = posixpath.join(deploy_dir, name)
             try:
                 info = await sftp.lstat(path)
-            except (FileNotFoundError, OSError):
+            except (FileNotFoundError, OSError, asyncssh.SFTPNoSuchFile):
                 info = None
             if info is not None and stat_module.S_ISLNK(info.permissions or 0):
                 raise BundleError(f"refusing to deploy through symlink: {path}")
@@ -1816,6 +1822,11 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
         await sftp.chmod(posixpath.join(deploy_dir, marker), 0o600)
 
 
+# Base64 characters per fallback command: a multiple of 4 (each chunk decodes on
+# its own) well below the 128 KiB a single exec argument may have on Linux.
+_SHELL_CHUNK = 64 * 1024
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
@@ -1825,16 +1836,24 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
         payload = base64.b64encode(data).decode("ascii")
         path = shlex.quote(posixpath.join(deploy_dir, name))
         mode = "700" if name in _EXECUTABLE else "600"
-        # Refuse a planted symlink before writing, matching the SFTP path.
-        # `> path` would otherwise follow it outside the deploy directory.
-        command = (
-            f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
-            f"printf %s {shlex.quote(payload)} | base64 -d > {path} && "
-            f"chmod {mode} {path}"
-        )
-        result = await run(conn, command)
-        if getattr(result, "exit_status", 1) != 0:
-            raise BundleError(f"could not write {name} to {deploy_dir}")
+        # The remote shell gets each command as one argument, so a large file
+        # goes in several appends.  Every chunk refuses a planted symlink,
+        # matching the SFTP path: `>`/`>>` would otherwise follow it outside
+        # the deploy directory.
+        chunks = [
+            payload[i : i + _SHELL_CHUNK] for i in range(0, len(payload), _SHELL_CHUNK)
+        ] or [""]
+        for index, chunk in enumerate(chunks):
+            redirect = ">" if index == 0 else ">>"
+            command = (
+                f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
+                f"printf %s {shlex.quote(chunk)} | base64 -d {redirect} {path}"
+            )
+            if index == len(chunks) - 1:
+                command += f" && chmod {mode} {path}"
+            result = await run(conn, command)
+            if getattr(result, "exit_status", 1) != 0:
+                raise BundleError(f"could not write {name} to {deploy_dir}")
     marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
     cleanup = (
         f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "

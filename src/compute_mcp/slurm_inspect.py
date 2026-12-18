@@ -147,6 +147,8 @@ _MAX_CURSOR_BYTES = 2048
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _QUEUE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:@+-]{1,256}$")
+# A node state suffix as the helper reports it, e.g. ``marker_-`` for ``mixed-``.
+_STATE_MARKER_RE = re.compile(r"^marker_[*~#!%$@^-]$")
 _USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 _SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _ELAPSED_RE = re.compile(r"^[0-9:-]{1,32}$")
@@ -1322,7 +1324,7 @@ def _validate_partition_records(
         for entry in flags_raw:
             text = _clean_str(entry, field="state_flag", max_len=64)
             assert text is not None
-            if not _SAFE_WORD_RE.match(text):
+            if not (_SAFE_WORD_RE.match(text) or _STATE_MARKER_RE.match(text)):
                 raise _ProjectionError("invalid state flag")
             flags.append(text)
         unavailable = _clean_bool(raw.get("unavailable"), field="unavailable")

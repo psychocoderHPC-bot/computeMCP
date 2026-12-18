@@ -104,9 +104,15 @@ queue tests to `Q.test`; see [config-v2.md](config-v2.md)):
 | `discovery` | table | Discovery partitions and fields. |
 | `tests` | table of partition policies | Physical partition TEST_ONLY policies. |
 | `queues` | table of queue profiles | Named public queue profiles. |
-| `cluster-id` / `cluster_id` | literal name | Stable operator-assigned cluster identifier. Accepted at the target root or here, not both. Required for discovery, test and pooled targets. |
+| `cluster-id` / `cluster_id` | literal name | Stable cluster identifier. It must equal the scheduler's `ClusterName` (`scontrol show config`): managed jobs pass it to `squeue`/`sacct`/`scancel` as `--clusters` and compare it with the accounting `Cluster` field. Accepted at the target root or here, not both. Required for discovery, test and pooled targets. |
 
 Targets sharing one `cluster_id` must reference the same `resource-pool`.
+
+Managed jobs derive their state and settings paths from `container.storage-root`
+on the gateway. A root starting with `$HOME` or `~` is resolved once over the
+open login route to the physical home directory (symlinked components such as
+`/home -> /data/home` resolved); a relative root, or one the route cannot
+resolve, fails closed before admission.
 Inspection alone does not require `cluster_id` at load time; discovery, tests
 and pool membership do.
 

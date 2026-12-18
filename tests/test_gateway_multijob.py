@@ -2808,3 +2808,60 @@ async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
     finally:
         await env2.gw.stop()
         await env2.harness.close()
+
+
+class _HomeConnection:
+    """A route connection that answers the remote home lookup."""
+
+    def __init__(self, home):
+        self.home = home
+        self.commands = []
+
+    async def run(self, command, **kwargs):
+        from compute_mcp.bundle import HOME_COMMAND
+
+        self.commands.append(command)
+        stdout = self.home.encode() if command == HOME_COMMAND else b""
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr=b"")
+
+
+async def test_managed_submit_expands_home_storage_root_over_the_route(tmp_path):
+    raw = managed_raw()
+    (name,) = raw["targets"]
+    raw["targets"][name]["container"]["storage-root"] = "$HOME/computemcp"
+    env = await open_managed_gateway(tmp_path, raw=raw, open_route=False)
+    connection = _HomeConnection("/data/home/agent")
+
+    async def opener(target, route, factor):
+        tunnel = ManagedTunnel(mux=env.session)
+        tunnel.connection = connection
+        return tunnel
+
+    env.gw.route_opener = opener
+    await env.gw.open_target(name)
+    try:
+        client = await managed_client(env.gw)
+        for request_id in ("home-root-1", "home-root-2"):
+            resp = await client.post(
+                f"/v1/targets/{name}/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": request_id},
+            )
+            assert resp.status < 300, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 2
+        for record in records:
+            settings = record.settings
+            assert settings["COMPUTEMCP_STORAGE_ROOT"] == "/data/home/agent/computemcp"
+            assert settings["COMPUTEMCP_STATE_DIR"].startswith(
+                f"/data/home/agent/computemcp/{name}/state/jobs/"
+            )
+            assert record.settings_path.startswith("/data/home/agent/computemcp/")
+        # One lookup per configured value, not one per job.
+        from compute_mcp.bundle import HOME_COMMAND
+
+        assert connection.commands.count(HOME_COMMAND) == 1
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()

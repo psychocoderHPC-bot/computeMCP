@@ -43,6 +43,12 @@ from compute_mcp.bundle import (
 )
 
 
+def bundle_module_home_command():
+    from compute_mcp.bundle import HOME_COMMAND
+
+    return HOME_COMMAND
+
+
 class _Result:
     def __init__(self, exit_status=0, stdout=b"", stderr=b""):
         self.exit_status = exit_status
@@ -321,7 +327,7 @@ class _HomeConn:
 
     async def run(self, command, **kwargs):
         self.commands.append(command)
-        if command == 'printf %s "$HOME"':
+        if command == bundle_module_home_command():
             return _Result(0, self.home.encode())
         if command.startswith("test -f "):
             return _Result(1)  # marker absent -> deploy
@@ -777,3 +783,89 @@ def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
     monkeypatch.setattr(bundle_module, "_read_bundle_files", without_manifest)
     with pytest.raises(BundleError, match="bundle-manifest.json"):
         load_bundle("computemcp-slurm")
+
+
+@pytest.mark.asyncio
+async def test_sftp_deploy_treats_missing_file_as_absent(tmp_path):
+    """asyncssh reports a missing path as SFTPNoSuchFile, not as an OSError."""
+    import asyncssh
+
+    target = _bundle_target(tmp_path)
+    store: dict[str, bytes] = {}
+
+    class _NoSuchFileSFTP(_FakeSFTP):
+        async def lstat(self, path):
+            raise asyncssh.SFTPNoSuchFile("No such file")
+
+    def factory(conn):
+        @contextlib.asynccontextmanager
+        async def manager():
+            yield _NoSuchFileSFTP(store)
+
+        return manager()
+
+    conn = _FakeConn(store)
+    await ensure_deployed(conn, target, sftp_factory=factory)
+    assert not any("base64 -d" in command for command in conn.commands)
+    contents = load_bundle("computemcp-slurm")
+    deploy_dir = resolve_deploy_dir(target)
+    for name, data in contents.files:
+        assert store[posixpath.join(deploy_dir, name)] == data
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_splits_large_files_into_bounded_commands():
+    """Each fallback command stays below the per-argument exec limit and the
+    chunks decode back to the original file."""
+    import re
+    import shlex
+
+    from compute_mcp import bundle as bundle_module
+
+    commands: list[str] = []
+
+    class _Conn:
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            return _Result(0)
+
+    async def fake_run(conn, command, timeout=120.0):
+        return await conn.run(command)
+
+    deploy_dir = "/scratch/agent/computemcp/bundle"
+    contents = load_bundle("computemcp-slurm")
+    big = b"#!/usr/bin/env python3\n" + bytes(range(256)) * 1200
+    contents = bundle_module.BundleContents(
+        (*contents.files, ("big.py", big)), contents.digest, contents.manifest
+    )
+    await bundle_module._deploy_shell(
+        _Conn(), deploy_dir, contents, marker_name(contents.digest), fake_run,
+    )
+    assert all(len(command.encode()) < 128 * 1024 for command in commands)
+    pattern = re.compile(r"printf %s (\S+) \| base64 -d (>>?) (\S+)")
+    written: dict[str, bytes] = {}
+    for command in commands:
+        match = pattern.search(command)
+        if not match:
+            continue
+        chunk, redirect, path = match.groups()
+        data = base64.b64decode(shlex.split(chunk)[0] if chunk != "''" else "")
+        path = shlex.split(path)[0]
+        if redirect == ">":
+            written[path] = data
+        else:
+            written[path] += data
+        assert "[ -L " in command
+    for name, data in contents.files:
+        assert written[posixpath.join(deploy_dir, name)] == data
+    assert len([c for c in commands if "big.py" in c]) > 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_remote_dir_asks_for_the_physical_home():
+    from compute_mcp.bundle import HOME_COMMAND, resolve_remote_dir
+
+    conn = _HomeConn(home="/data/home/remote")
+    assert await resolve_remote_dir(conn, "$HOME/computemcp") == "/data/home/remote/computemcp"
+    assert conn.commands == [HOME_COMMAND]
+    assert "pwd -P" in HOME_COMMAND
