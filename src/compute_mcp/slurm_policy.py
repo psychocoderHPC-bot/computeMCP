@@ -26,7 +26,20 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping, NewType
 
 from . import allocation as allocation_module
+from . import presets as presets_module
 from .allocation import ResolvedPlan
+from .presets import (
+    PRESET_LOCKED_CODE,
+    PRESET_QUOTA_CODE,
+    PresetBinding,
+    PresetDefinition,
+    PresetGrant,
+    PresetLockPath,
+    PresetRequestLockPath,
+    PresetScalar,
+    ResolvedPreset,
+    ResolvedPresetPolicy,
+)
 from .config import (
     ALLOCATION_MODES,
     ALL_VISIBLE_DISCOVERY,
@@ -828,6 +841,43 @@ class UnsupportedFeature(PolicyError):
         super().__init__("unsupported", safe_message, retry_after)
 
 
+class PresetLocked(PolicyError):
+    """A request conflicts with a locked preset value.
+
+    ``path`` is the canonical lock path and ``reason`` is ``value_conflict``,
+    ``unsupported_precision``, ``invalid_value`` or ``planner_mismatch``.  The
+    safe message names only the canonical path and never includes caller
+    values, hidden policy or other clients' bindings.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        reason: str = "value_conflict",
+        *extra: object,
+        retry_after: int | None = None,
+    ) -> None:
+        # Tolerate both PresetLocked(path, reason) and the descriptive
+        # PresetLocked("preset_locked", path, reason) form.
+        if path == PRESET_LOCKED_CODE and extra:
+            if len(extra) != 1:
+                raise TypeError("PresetLocked expects a path and reason")
+            path, reason = str(reason), str(extra[0])
+        self.path = str(path) if path else "preset"
+        self.reason = str(reason) if reason else "value_conflict"
+        super().__init__(
+            PRESET_LOCKED_CODE,
+            f"request conflicts with a locked preset value at {self.path}",
+            retry_after,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        data = super().to_dict()
+        data["path"] = self.path
+        data["reason"] = self.reason
+        return data
+
+
 def _invalid_request(message: str) -> PolicyError:
     return PolicyError("invalid_request", message)
 
@@ -1302,6 +1352,7 @@ def _compute_policy_revision(
     draft_defaults: DraftDefaults,
     pagination: PaginationPolicy,
     config_version: int = 1,
+    presets: ResolvedPresetPolicy | None = None,
 ) -> PolicyRevision:
     canonical = {
         "config_version": config_version,
@@ -1344,6 +1395,8 @@ def _compute_policy_revision(
             "cursor_max_offset": pagination.cursor_max_offset,
         },
     }
+    if presets is not None and (presets.definitions or presets.grants):
+        canonical["presets"] = presets.canonical_payload()
     return PolicyRevision(_digest(canonical))
 
 
@@ -1365,6 +1418,7 @@ class CapabilitySet:
     queue_environments: bool = False
     config_versions: tuple[int, ...] = (1, 2)
     environment_support: bool = False
+    presets: Mapping[str, object] = field(default_factory=_empty_map)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1382,6 +1436,7 @@ class CapabilitySet:
             "queue_environments": self.queue_environments,
             "config_versions": list(self.config_versions),
             "environment_support": self.environment_support,
+            "presets": _jsonable(self.presets),
         }
 
 
@@ -1395,6 +1450,9 @@ class PolicySnapshot:
     draft_defaults: DraftDefaults
     pagination: PaginationPolicy
     config_version: int = 1
+    presets: ResolvedPresetPolicy = field(
+        default_factory=ResolvedPresetPolicy.empty
+    )
 
     def capabilities(
         self,
@@ -1437,7 +1495,7 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         raise ConfigError("config_version must be an integer")
     if config_version not in (1, 2):
         raise ConfigError(f"unsupported config_version {config_version!r}")
-    revision = _compute_policy_revision(
+    base_revision = _compute_policy_revision(
         config,
         targets,
         clients,
@@ -1446,8 +1504,8 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         pagination,
         config_version,
     )
-    return PolicySnapshot(
-        revision=revision,
+    base = PolicySnapshot(
+        revision=base_revision,
         config=config,
         targets=_readonly(targets),
         clients=_readonly(clients),
@@ -1455,6 +1513,41 @@ def build_policy_snapshot(config: GatewayConfig) -> PolicySnapshot:
         draft_defaults=draft_defaults,
         pagination=pagination,
         config_version=config_version,
+        presets=ResolvedPresetPolicy.empty(),
+    )
+    raw_definitions = getattr(config, "preset_definitions", None)
+    if raw_definitions is None:
+        preset_definitions: Mapping[str, PresetDefinition] = MappingProxyType({})
+    elif isinstance(raw_definitions, Mapping):
+        preset_definitions = raw_definitions
+    else:
+        raise ConfigError("config preset_definitions must be a mapping")
+    preset_grants = presets_module.grants_from_config(config)
+    if not preset_definitions and not preset_grants:
+        return base
+    resolved_presets = presets_module.resolve_preset_policy(
+        base, preset_definitions, preset_grants
+    )
+    revision = _compute_policy_revision(
+        config,
+        targets,
+        clients,
+        pools,
+        draft_defaults,
+        pagination,
+        config_version,
+        presets=resolved_presets,
+    )
+    return PolicySnapshot(
+        revision=revision,
+        config=config,
+        targets=base.targets,
+        clients=base.clients,
+        pools=base.pools,
+        draft_defaults=draft_defaults,
+        pagination=pagination,
+        config_version=config_version,
+        presets=resolved_presets,
     )
 
 
@@ -1501,6 +1594,42 @@ class PlanInput:
     home: str | None = None
     request_id: str | None = None
     environment: str | None = None
+    # Canonical names of explicitly supplied wire fields ("queue",
+    # "environment", "walltime", "overrides.nodes", ...).  Empty means legacy
+    # programmatic callers; presence is then inferred from non-None fields and
+    # override keys.  An authoritative non-empty set keeps explicit nulls from
+    # being silently treated as omitted.
+    supplied: frozenset[str] = field(default_factory=frozenset)
+    # Optional raw supplied values for locked-path diagnostics.  Values may be
+    # None to represent an explicit JSON null; they are never hashed into plan
+    # identity except through the normalized accepted value.
+    raw_supplied: Mapping[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SelectorResolution:
+    """Result of resolving a requested selector against one frozen snapshot."""
+
+    selector: str
+    physical_target: str
+    preset_alias: str | None
+    binding: PresetBinding | None
+    grant: PresetGrant | None
+    fixed_pair: bool
+    resolved_preset: ResolvedPreset | None
+
+
+@dataclass(frozen=True)
+class PlanScope:
+    """Server-created authorization scope threaded through internal checks."""
+
+    principal: str
+    requested_selector: str
+    physical_target: str
+    preset_alias: str | None
+    preset_binding: PresetBinding | None
+    authorized_pair: tuple[str | None, str | None] | None
+    fixed_pair: bool
 
 
 @dataclass(frozen=True)
@@ -1573,6 +1702,15 @@ class EffectivePlan:
     queue_limits: Mapping[str, object] | None = field(
         default=None, repr=False, compare=False
     )
+    # Additive locked-preset identity.  All fields stay None/empty for direct
+    # requests; alias requests carry the requested selector (alias), the
+    # resolved alias, canonical explicit locks and frozen digests.
+    selector: str | None = None
+    preset_alias: str | None = None
+    preset_locks: Mapping[str, object] = field(default_factory=_empty_map)
+    preset_binding_digest: str | None = None
+    preset_lock_digest: str | None = None
+    preset_parent_chain: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1771,9 +1909,110 @@ def _client_policy_for(
     return policy
 
 
+def request_supplied_fields(request: PlanInput) -> frozenset[str]:
+    """Return the authoritative set of explicitly supplied request fields.
+
+    A non-empty ``PlanInput.supplied`` is authoritative.  An empty/frozenset
+    (legacy programmatic callers) infers presence from non-None fields and
+    override keys.  Canonical wire names are ``queue``, ``environment``,
+    ``walltime`` and ``overrides.<key>``; bare override keys are tolerated on
+    input for compatibility.
+    """
+    if not isinstance(request, PlanInput):
+        raise _invalid_request("request must be a PlanInput object")
+    raw = getattr(request, "supplied", frozenset())
+    if raw is None:
+        raw = frozenset()
+    if isinstance(raw, str) or not isinstance(
+        raw, (frozenset, set, tuple, list)
+    ):
+        raise _invalid_request("supplied fields must be a set of field names")
+    names: set[str] = set()
+    for name in raw:
+        if not isinstance(name, str) or not name:
+            raise _invalid_request("supplied fields must be non-empty strings")
+        names.add(name)
+    if names:
+        return frozenset(names)
+    inferred: set[str] = set()
+    if request.queue is not None:
+        inferred.add("queue")
+    if request.environment is not None:
+        inferred.add("environment")
+    if request.walltime is not None:
+        inferred.add("walltime")
+    if isinstance(request.overrides, Mapping):
+        for key in request.overrides:
+            if isinstance(key, str):
+                inferred.add(f"overrides.{key}")
+    return frozenset(inferred)
+
+
+_ALLOWED_SUPPLIED_NAMES = frozenset(
+    {"queue", "environment", "walltime"}
+    | {f"overrides.{key}" for key in _ALLOWED_OVERRIDE_KEYS}
+    | set(_ALLOWED_OVERRIDE_KEYS)
+)
+
+
+def _validate_supplied_metadata(request: PlanInput, supplied: frozenset[str]) -> None:
+    unknown = sorted(name for name in supplied if name not in _ALLOWED_SUPPLIED_NAMES)
+    if unknown:
+        raise _invalid_request(f"unsupported supplied field {unknown[0]!r}")
+    raw_supplied = getattr(request, "raw_supplied", None)
+    if raw_supplied is not None and not isinstance(raw_supplied, Mapping):
+        raise _invalid_request("raw_supplied must be an object")
+
+
+def _supplied_has(supplied: frozenset[str], field: str) -> bool:
+    if field in supplied:
+        return True
+    if field in _ALLOWED_OVERRIDE_KEYS and f"overrides.{field}" in supplied:
+        return True
+    return False
+
+
+def _raw_supplied_lookup(
+    raw_supplied: Mapping[str, object], *names: str
+) -> tuple[bool, object]:
+    for name in names:
+        if name in raw_supplied:
+            return True, raw_supplied[name]
+    return False, None
+
+
+def selector_state(
+    name_or_none: str | None, supplied: bool
+) -> Mapping[str, object]:
+    """Preserve selector omission vs naming and reject explicit null/wrong types."""
+    if supplied:
+        if name_or_none is None:
+            raise _invalid_request(
+                "an explicitly supplied selector must be a non-null string"
+            )
+        if not isinstance(name_or_none, str):
+            raise _invalid_request("selector must be a string")
+        return {"named": name_or_none}
+    if name_or_none is None:
+        return {"omitted": True}
+    if not isinstance(name_or_none, str):
+        raise _invalid_request("selector must be a string")
+    return {"named": name_or_none}
+
+
 def _authorize_target(
-    snapshot: PolicySnapshot, principal: str, target: str
+    snapshot: PolicySnapshot,
+    principal: str,
+    target: str,
+    *,
+    scope: PlanScope | None = None,
 ) -> tuple[ClientConfig, TargetConfig]:
+    if (
+        scope is not None
+        and scope.preset_alias is not None
+        and scope.physical_target != target
+    ):
+        raise _not_found()
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise _not_found()
@@ -1788,6 +2027,374 @@ def _authorize_target(
     if not allowed:
         raise PolicyDenied("target access denied")
     return client_config, target_config
+
+
+def _preset_anchor_for(
+    snapshot: PolicySnapshot, principal: str, target: str
+) -> tuple[object | None, int]:
+    client_policy = snapshot.clients.get(principal)
+    if client_policy is None:
+        return None, 0
+    access_map = getattr(client_policy, "access", None)
+    if not isinstance(access_map, Mapping):
+        return None, 0
+    entry = access_map.get(target)
+    if entry is None:
+        return None, 0
+    raw_max = getattr(entry, "max_jobs", 1)
+    if raw_max is None:
+        raw_max = 1
+    if (
+        isinstance(raw_max, bool)
+        or not isinstance(raw_max, int)
+        or raw_max < 0
+        or raw_max > MAX_POLICY_COUNT
+    ):
+        return entry, 0
+    return entry, raw_max
+
+
+def _preset_grant_anchor_ok(
+    snapshot: PolicySnapshot,
+    principal: str,
+    resolved: ResolvedPreset,
+    grant: PresetGrant | None,
+) -> bool:
+    if snapshot.config_version != 2:
+        return False
+    if grant is None or grant.client_id != principal or grant.alias != resolved.alias:
+        return False
+    if (
+        isinstance(grant.max_jobs, bool)
+        or not isinstance(grant.max_jobs, int)
+        or grant.max_jobs <= 0
+    ):
+        return False
+    if snapshot.config.clients.get(principal) is None:
+        return False
+    if resolved.target not in snapshot.config.targets:
+        return False
+    if resolved.target not in snapshot.targets:
+        return False
+    entry, ceiling = _preset_anchor_for(snapshot, principal, resolved.target)
+    if entry is None or ceiling <= 0 or grant.max_jobs > ceiling:
+        return False
+    return True
+
+
+def _preset_fixed_pair_authorized(
+    snapshot: PolicySnapshot,
+    principal: str,
+    resolved: ResolvedPreset,
+    grant: PresetGrant | None,
+) -> bool:
+    if not resolved.is_fixed_pair:
+        return False
+    if not _preset_grant_anchor_ok(snapshot, principal, resolved, grant):
+        return False
+    target_policy = snapshot.targets.get(resolved.target)
+    if target_policy is None:
+        return False
+    queues = getattr(target_policy, "queues", None) or {}
+    profile = queues.get(resolved.queue) if resolved.queue is not None else None
+    if not isinstance(profile, QueueProfile):
+        return False
+    environments = getattr(profile, "environments", None) or {}
+    if resolved.environment not in environments:
+        return False
+    client_policy = snapshot.clients.get(principal)
+    access_map = getattr(client_policy, "access", None)
+    if not isinstance(access_map, Mapping):
+        return False
+    access = access_map.get(resolved.target)
+    if access is None:
+        return False
+    _entry, ceiling = _preset_anchor_for(snapshot, principal, resolved.target)
+    direct_queues = getattr(access, "queues", None)
+    if isinstance(direct_queues, Mapping) and resolved.queue in direct_queues:
+        queue_entry = direct_queues[resolved.queue]
+        if queue_entry is None:
+            return False
+        envs = getattr(queue_entry, "environments", ()) or ()
+        if isinstance(envs, str) or resolved.environment not in envs:
+            return False
+        raw_max = getattr(queue_entry, "max_jobs", None)
+        if raw_max is None:
+            effective_queue_max = ceiling
+        elif (
+            isinstance(raw_max, bool)
+            or not isinstance(raw_max, int)
+            or raw_max < 0
+        ):
+            return False
+        else:
+            effective_queue_max = min(raw_max, ceiling)
+        if effective_queue_max <= 0:
+            return False
+    return True
+
+
+def _preset_open_authorized_pairs(
+    snapshot: PolicySnapshot,
+    principal: str,
+    resolved: ResolvedPreset,
+    grant: PresetGrant | None,
+) -> tuple[tuple[str, str], ...]:
+    if not _preset_grant_anchor_ok(snapshot, principal, resolved, grant):
+        return ()
+    target_policy = snapshot.targets.get(resolved.target)
+    if target_policy is None:
+        return ()
+    queues = getattr(target_policy, "queues", None) or {}
+    client_policy = snapshot.clients.get(principal)
+    access_map = getattr(client_policy, "access", None)
+    if not isinstance(access_map, Mapping):
+        return ()
+    access = access_map.get(resolved.target)
+    if access is None:
+        return ()
+    _entry, ceiling = _preset_anchor_for(snapshot, principal, resolved.target)
+    direct_queues = getattr(access, "queues", None)
+    if not isinstance(direct_queues, Mapping):
+        return ()
+    pairs: list[tuple[str, str]] = []
+    for queue_name in sorted(direct_queues, key=str):
+        if resolved.queue is not None and queue_name != resolved.queue:
+            continue
+        profile = queues.get(queue_name)
+        if not isinstance(profile, QueueProfile):
+            continue
+        queue_entry = direct_queues[queue_name]
+        if queue_entry is None:
+            continue
+        raw_max = getattr(queue_entry, "max_jobs", None)
+        if raw_max is None:
+            effective_queue_max = ceiling
+        elif (
+            isinstance(raw_max, bool)
+            or not isinstance(raw_max, int)
+            or raw_max < 0
+        ):
+            continue
+        else:
+            effective_queue_max = min(raw_max, ceiling)
+        if effective_queue_max <= 0:
+            continue
+        envs = getattr(queue_entry, "environments", ()) or ()
+        if isinstance(envs, str):
+            continue
+        profile_envs = getattr(profile, "environments", None) or {}
+        for environment_name in sorted(envs, key=str):
+            if (
+                resolved.environment is not None
+                and environment_name != resolved.environment
+            ):
+                continue
+            if environment_name not in profile_envs:
+                continue
+            pair = (queue_name, environment_name)
+            if pair not in pairs:
+                pairs.append(pair)
+    return tuple(sorted(pairs))
+
+
+def preset_pair_authorized(
+    scope: PlanScope,
+    client_policy: ClientSlurmPolicy,
+    target_policy: TargetSlurmPolicy,
+    queue: str,
+    environment: str,
+) -> bool:
+    """Whether one concrete (queue, environment) pair is authorized for an alias.
+
+    Fixed-pair aliases need the grant/anchor represented by the server-created
+    scope plus an optional direct queue-entry constraint when the client has an
+    explicit direct entry for that same queue.  Open aliases require the full
+    direct pair authorization (queue entry, environment grant, positive
+    effective queue budget) intersected with the alias locks.  This helper is
+    deliberately separate from budget lookup and never treats an absent direct
+    queue entry as denial of a fixed pair.
+    """
+    if not isinstance(scope, PlanScope) or scope.preset_alias is None:
+        return False
+    if not isinstance(queue, str) or not isinstance(environment, str):
+        return False
+    binding = scope.preset_binding
+    if binding is None:
+        return False
+    locked_queue = binding.queue
+    locked_environment = binding.environment
+    access_map = getattr(client_policy, "access", None)
+    if not isinstance(access_map, Mapping):
+        return False
+    access = access_map.get(scope.physical_target)
+    if access is None:
+        return False
+    raw_ceiling = getattr(access, "max_jobs", 1)
+    if raw_ceiling is None:
+        raw_ceiling = 1
+    if (
+        isinstance(raw_ceiling, bool)
+        or not isinstance(raw_ceiling, int)
+        or raw_ceiling <= 0
+    ):
+        return False
+    ceiling = raw_ceiling
+    policy_queues = getattr(target_policy, "queues", None) or {}
+    direct_queues = getattr(access, "queues", None)
+    if scope.fixed_pair:
+        if locked_queue is None or locked_environment is None:
+            return False
+        if queue != locked_queue or environment != locked_environment:
+            return False
+        profile = policy_queues.get(queue)
+        if not isinstance(profile, QueueProfile):
+            return False
+        env_map = getattr(profile, "environments", None) or {}
+        if environment not in env_map:
+            return False
+        if isinstance(direct_queues, Mapping) and queue in direct_queues:
+            entry = direct_queues[queue]
+            if entry is None:
+                return False
+            envs = getattr(entry, "environments", ()) or ()
+            if isinstance(envs, str) or environment not in envs:
+                return False
+            raw_max = getattr(entry, "max_jobs", None)
+            if raw_max is None:
+                effective_queue_max = ceiling
+            elif (
+                isinstance(raw_max, bool)
+                or not isinstance(raw_max, int)
+                or raw_max < 0
+            ):
+                return False
+            else:
+                effective_queue_max = min(raw_max, ceiling)
+            if effective_queue_max <= 0:
+                return False
+        return True
+    # Open pair: direct queue visibility and environment grant plus lock
+    # intersection.
+    if locked_queue is not None and queue != locked_queue:
+        return False
+    if locked_environment is not None and environment != locked_environment:
+        return False
+    if not isinstance(direct_queues, Mapping):
+        return False
+    entry = direct_queues.get(queue)
+    if entry is None:
+        return False
+    envs = getattr(entry, "environments", ()) or ()
+    if isinstance(envs, str) or environment not in envs:
+        return False
+    raw_max = getattr(entry, "max_jobs", None)
+    if raw_max is None:
+        effective_queue_max = ceiling
+    elif (
+        isinstance(raw_max, bool)
+        or not isinstance(raw_max, int)
+        or raw_max < 0
+    ):
+        return False
+    else:
+        effective_queue_max = min(raw_max, ceiling)
+    if effective_queue_max <= 0:
+        return False
+    profile = policy_queues.get(queue)
+    if not isinstance(profile, QueueProfile):
+        return False
+    env_map = getattr(profile, "environments", None) or {}
+    if environment not in env_map:
+        return False
+    return True
+
+
+def resolve_selector(
+    snapshot: PolicySnapshot,
+    principal: str,
+    selector: str,
+    *,
+    kind: str = "private",
+    mode: str = "preview",
+    operation: str = "preview",
+) -> SelectorResolution:
+    """Resolve one requested selector against a single frozen snapshot.
+
+    Physical selectors use the unchanged direct authorization.  Known preset
+    aliases require a grant, physical anchor and fixed/open pair authorization;
+    alias use is limited to private preview/submit, denied surfaces return
+    ``operation_denied`` for an authorized alias and non-enumerating
+    ``not_found`` otherwise.  Alias failure never falls back to direct access.
+    """
+    if not isinstance(snapshot, PolicySnapshot):
+        raise _invalid_request("snapshot must be a PolicySnapshot")
+    if not isinstance(principal, str) or not principal.strip():
+        raise _invalid_request("principal must be a non-empty string")
+    if not isinstance(selector, str):
+        raise _invalid_request("target must be a string")
+    presets_policy = getattr(snapshot, "presets", None)
+    definitions = (
+        getattr(presets_policy, "definitions", None)
+        if presets_policy is not None
+        else None
+    )
+    if not isinstance(definitions, Mapping):
+        definitions = {}
+    if selector not in definitions:
+        _authorize_target(snapshot, principal, selector)
+        return SelectorResolution(
+            selector=selector,
+            physical_target=selector,
+            preset_alias=None,
+            binding=None,
+            grant=None,
+            fixed_pair=False,
+            resolved_preset=None,
+        )
+    resolved = definitions[selector]
+    binding = presets_module.make_preset_binding(resolved)
+    grant = (
+        presets_policy.get_grant(principal, selector)
+        if presets_policy is not None
+        else None
+    )
+    authorized_grant_anchor = _preset_grant_anchor_ok(
+        snapshot, principal, resolved, grant
+    )
+    surface_allowed = (
+        kind == "private"
+        and mode in ("preview", "submit")
+        and operation in ("preview", "submit")
+    )
+    if not surface_allowed:
+        if authorized_grant_anchor:
+            raise PolicyDenied("operation denied")
+        raise _not_found()
+    if not authorized_grant_anchor:
+        raise _not_found()
+    target_policy = snapshot.targets.get(resolved.target)
+    if target_policy is None:
+        raise _not_found()
+    if resolved.is_fixed_pair:
+        if not _preset_fixed_pair_authorized(snapshot, principal, resolved, grant):
+            raise _not_found()
+        fixed_pair = True
+    else:
+        if not _preset_open_authorized_pairs(
+            snapshot, principal, resolved, grant
+        ):
+            raise _not_found()
+        fixed_pair = False
+    return SelectorResolution(
+        selector=selector,
+        physical_target=resolved.target,
+        preset_alias=selector,
+        binding=binding,
+        grant=grant,
+        fixed_pair=fixed_pair,
+        resolved_preset=resolved,
+    )
 
 
 def policy_enables_managed_submit(
@@ -1846,6 +2453,8 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
         raise _invalid_request("invalid target name") from exc
     if request.kind not in ("private", "shared"):
         raise _invalid_request("kind must be 'private' or 'shared'")
+    supplied = request_supplied_fields(request)
+    _validate_supplied_metadata(request, supplied)
     if request.queue is not None:
         if not isinstance(request.queue, str):
             raise _invalid_request("queue must be a string or omitted")
@@ -1853,6 +2462,8 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             validate_target_name(request.queue)
         except ConfigError as exc:
             raise _invalid_request("invalid queue alias") from exc
+    elif _supplied_has(supplied, "queue"):
+        raise _invalid_request("queue must be a string or omitted")
     if request.environment is not None:
         if not isinstance(request.environment, str):
             raise _invalid_request("environment must be a string or omitted")
@@ -1860,6 +2471,8 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             validate_target_name(request.environment)
         except ConfigError as exc:
             raise _invalid_request("invalid environment name") from exc
+    elif _supplied_has(supplied, "environment"):
+        raise _invalid_request("environment must be a string or omitted")
     walltime_minutes: int | None = None
     if request.walltime is not None:
         if not isinstance(request.walltime, str):
@@ -1870,6 +2483,8 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             )
         except ConfigError as exc:
             raise _invalid_request("invalid walltime") from exc
+    elif _supplied_has(supplied, "walltime"):
+        raise _invalid_request("walltime must be a duration string or omitted")
     if not isinstance(request.overrides, Mapping):
         raise _invalid_request("overrides must be an object")
     normalized_overrides: dict[str, object] = {}
@@ -1902,6 +2517,15 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             if not isinstance(value, str) or value not in ALLOCATION_MODES:
                 raise _invalid_request("override 'mode' is not a valid allocation mode")
             normalized_overrides[key] = value
+    for key in _ALLOWED_OVERRIDE_KEYS:
+        if key in request.overrides:
+            continue
+        if _supplied_has(supplied, key):
+            if key in ("nodes", "gpus-per-node", "cpus-per-node"):
+                raise _invalid_request(f"override {key!r} must be an integer")
+            if key == "mem-per-node":
+                raise _invalid_request("override 'mem-per-node' must be a memory quantity")
+            raise _invalid_request("override 'mode' is not a valid allocation mode")
     if request.root_mode is not None:
         if not isinstance(request.root_mode, str) or request.root_mode not in ROOT_MODES:
             raise _invalid_request("invalid root_mode")
@@ -1926,6 +2550,288 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
     }
 
 
+def _validate_alias_envelope(request: PlanInput) -> frozenset[str]:
+    """Validate identity/envelope fields before alias authorization.
+
+    Queue/environment/walltime/override *values* are validated later with
+    lock-aware normalization so an unsupported precision or explicit null on a
+    locked path becomes ``PresetLocked`` rather than a generic schema error.
+    """
+    if not isinstance(request, PlanInput):
+        raise _invalid_request("request must be a PlanInput object")
+    if not isinstance(request.principal, str) or not request.principal.strip():
+        raise _invalid_request("principal must be a non-empty string")
+    if not isinstance(request.target, str):
+        raise _invalid_request("target must be a string")
+    try:
+        validate_target_name(request.target)
+    except ConfigError as exc:
+        raise _invalid_request("invalid target name") from exc
+    if request.kind not in ("private", "shared"):
+        raise _invalid_request("kind must be 'private' or 'shared'")
+    if not isinstance(request.overrides, Mapping):
+        raise _invalid_request("overrides must be an object")
+    for key in request.overrides:
+        if not isinstance(key, str):
+            raise _invalid_request("override keys must be strings")
+        if key not in _ALLOWED_OVERRIDE_KEYS:
+            raise _invalid_request(f"unsupported override field {key!r}")
+    if request.root_mode is not None:
+        if not isinstance(request.root_mode, str) or request.root_mode not in ROOT_MODES:
+            raise _invalid_request("invalid root_mode")
+    if request.home is not None:
+        if (
+            not isinstance(request.home, str)
+            or not request.home.strip()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in request.home)
+        ):
+            raise _invalid_request("invalid home path")
+    if request.request_id is not None:
+        if (
+            not isinstance(request.request_id, str)
+            or not request.request_id.strip()
+            or len(request.request_id) > 512
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in request.request_id)
+        ):
+            raise _invalid_request("invalid request_id")
+    supplied = request_supplied_fields(request)
+    _validate_supplied_metadata(request, supplied)
+    return supplied
+
+
+def _prepare_alias_request_inputs(
+    request: PlanInput,
+    resolution: SelectorResolution,
+    supplied: frozenset[str],
+) -> tuple[PlanScope, PlanInput, dict[str, object]]:
+    resolved = resolution.resolved_preset
+    binding = resolution.binding
+    if resolved is None or binding is None:
+        raise _not_found()
+    raw_supplied = getattr(request, "raw_supplied", None)
+    if raw_supplied is None:
+        raw_supplied = {}
+    if not isinstance(raw_supplied, Mapping):
+        raise _invalid_request("raw_supplied must be an object")
+    locks = resolved.locks
+    request_locks = resolved.request_locks
+
+    def _selector_field(
+        field: str,
+        current: object,
+        lock_value: object | None,
+        invalid_message: str,
+    ) -> str | None:
+        supplied_flag = (
+            _supplied_has(supplied, field)
+            or current is not None
+            or field in raw_supplied
+        )
+        has_raw, raw_val = _raw_supplied_lookup(raw_supplied, field)
+        if current is not None and has_raw and raw_val != current and lock_value is None:
+            raise _invalid_request(f"conflicting {field} values")
+        value = raw_val if has_raw else current
+        if lock_value is not None:
+            if not supplied_flag:
+                return str(lock_value)
+            equal, _normalized, reason = allocation_module.compare_request_value_to_lock(
+                field, value, lock_value
+            )
+            if not equal:
+                raise PresetLocked(field, reason or "value_conflict")
+            if current is not None:
+                equal_current, _normalized2, reason2 = (
+                    allocation_module.compare_request_value_to_lock(
+                        field, current, lock_value
+                    )
+                )
+                if not equal_current:
+                    raise PresetLocked(field, reason2 or "value_conflict")
+            return str(lock_value)
+        if not supplied_flag:
+            return None
+        if value is None:
+            raise _invalid_request(invalid_message)
+        if not isinstance(value, str):
+            raise _invalid_request(invalid_message)
+        try:
+            validate_target_name(value)
+        except ConfigError as exc:
+            raise _invalid_request(invalid_message) from exc
+        return value
+
+    effective_queue = _selector_field(
+        "queue", request.queue, resolved.queue, "queue must be a string or omitted"
+    )
+    effective_environment = _selector_field(
+        "environment",
+        request.environment,
+        resolved.environment,
+        "environment must be a string or omitted",
+    )
+
+    walltime_lock = locks.get("slurm.sbatch.time")
+    walltime_supplied = (
+        _supplied_has(supplied, "walltime")
+        or request.walltime is not None
+        or "walltime" in raw_supplied
+    )
+    has_raw_walltime, raw_walltime = _raw_supplied_lookup(raw_supplied, "walltime")
+    walltime_value = raw_walltime if has_raw_walltime else request.walltime
+    if (
+        request.walltime is not None
+        and has_raw_walltime
+        and raw_walltime != request.walltime
+        and walltime_lock is None
+    ):
+        raise _invalid_request("conflicting walltime values")
+    walltime_minutes: int | None
+    if walltime_lock is not None:
+        if not walltime_supplied:
+            walltime_minutes = int(walltime_lock)
+        else:
+            equal, _normalized, reason = allocation_module.compare_request_value_to_lock(
+                "walltime", walltime_value, walltime_lock
+            )
+            if not equal:
+                raise PresetLocked("slurm.sbatch.time", reason or "value_conflict")
+            if request.walltime is not None:
+                equal_current, _n2, reason2 = (
+                    allocation_module.compare_request_value_to_lock(
+                        "walltime", request.walltime, walltime_lock
+                    )
+                )
+                if not equal_current:
+                    raise PresetLocked(
+                        "slurm.sbatch.time", reason2 or "value_conflict"
+                    )
+            walltime_minutes = int(walltime_lock)
+    elif not walltime_supplied:
+        walltime_minutes = None
+    else:
+        if walltime_value is None or not isinstance(walltime_value, str):
+            raise _invalid_request(
+                "walltime must be a duration string or omitted"
+            )
+        try:
+            walltime_minutes = parse_duration_minutes_exact(
+                walltime_value, where="walltime"
+            )
+        except ConfigError as exc:
+            raise _invalid_request("invalid walltime") from exc
+
+    explicit_normalized: dict[str, object] = {}
+    override_keys = sorted(
+        key
+        for key in _ALLOWED_OVERRIDE_KEYS
+        if key in request.overrides
+        or _supplied_has(supplied, key)
+        or f"overrides.{key}" in raw_supplied
+        or key in raw_supplied
+    )
+    for key in override_keys:
+        has_raw, raw_val = _raw_supplied_lookup(
+            raw_supplied, f"overrides.{key}", key
+        )
+        current_present = key in request.overrides
+        current_val = request.overrides.get(key) if current_present else None
+        primary = current_val if current_present else (raw_val if has_raw else None)
+        lock_path = presets_module.PRESET_OVERRIDE_KEY_TO_LOCK_PATH.get(key)
+        lock_value = (
+            request_locks.get(lock_path)
+            if lock_path is not None and lock_path in request_locks
+            else None
+        )
+        if lock_path is not None and lock_path in request_locks:
+            equal, normalized, reason = allocation_module.compare_request_value_to_lock(
+                key, primary, lock_value
+            )
+            if not equal:
+                raise PresetLocked(lock_path, reason or "value_conflict")
+            if current_present and has_raw:
+                equal_raw, _n2, reason_raw = (
+                    allocation_module.compare_request_value_to_lock(
+                        key, raw_val, lock_value
+                    )
+                )
+                if not equal_raw:
+                    raise PresetLocked(
+                        lock_path, reason_raw or "value_conflict"
+                    )
+            explicit_normalized[key] = normalized
+        else:
+            if current_present and has_raw and raw_val != current_val:
+                raise _invalid_request(
+                    f"conflicting override {key!r} values"
+                )
+            if key in ("nodes", "gpus-per-node", "cpus-per-node"):
+                if isinstance(primary, bool) or not isinstance(primary, int):
+                    raise _invalid_request(f"override {key!r} must be an integer")
+                if primary <= 0:
+                    raise PlanInvalid(f"override {key!r} must be positive")
+                if primary > MAX_POLICY_COUNT:
+                    raise PlanInvalid(f"override {key!r} is out of range")
+                explicit_normalized[key] = primary
+            elif key == "mem-per-node":
+                if isinstance(primary, bool) or not isinstance(primary, (int, str)):
+                    raise _invalid_request(
+                        "override 'mem-per-node' must be a memory quantity"
+                    )
+                try:
+                    parsed = parse_memory_mib_exact(
+                        primary, where="override mem-per-node"
+                    )
+                except ConfigError as exc:
+                    raise PlanInvalid(
+                        "override 'mem-per-node' is not a valid whole-MiB quantity"
+                    ) from exc
+                if parsed > MAX_POLICY_MEMORY_MIB:
+                    raise PlanInvalid("override 'mem-per-node' is out of range")
+                explicit_normalized[key] = parsed
+            else:  # mode
+                if not isinstance(primary, str) or primary not in ALLOCATION_MODES:
+                    raise _invalid_request(
+                        "override 'mode' is not a valid allocation mode"
+                    )
+                explicit_normalized[key] = primary
+
+    allocation_request_locks = dict(
+        presets_module.request_overrides_from_locks(request_locks)
+    )
+    try:
+        merged_overrides = allocation_module.merge_preset_locks_into_request(
+            explicit_normalized,
+            request_locks=allocation_request_locks,
+        )
+    except allocation_module.PresetLockMismatch as exc:
+        path = presets_module.canonical_path_for_override_key(exc.path) or exc.path
+        raise PresetLocked(path, exc.reason or "value_conflict") from exc
+    except ConfigError as exc:
+        raise PlanInvalid(str(exc)) from exc
+
+    effective_request = replace(
+        request,
+        target=resolution.physical_target,
+        queue=effective_queue,
+        environment=effective_environment,
+        overrides=MappingProxyType(dict(merged_overrides)),
+    )
+    scope = PlanScope(
+        principal=request.principal,
+        requested_selector=resolution.selector,
+        physical_target=resolution.physical_target,
+        preset_alias=resolution.preset_alias,
+        preset_binding=binding,
+        authorized_pair=(resolved.queue, resolved.environment),
+        fixed_pair=resolution.fixed_pair,
+    )
+    normalized = {
+        "walltime_minutes": walltime_minutes,
+        "overrides": dict(merged_overrides),
+    }
+    return scope, effective_request, normalized
+
+
 def _selector_for(name: str | None) -> Mapping[str, object]:
     return {"omitted": True} if name is None else {"named": name}
 
@@ -1933,10 +2839,18 @@ def _selector_for(name: str | None) -> Mapping[str, object]:
 def _requested_selectors_for(
     request: PlanInput,
 ) -> Mapping[str, object]:
+    supplied = request_supplied_fields(request)
+    queue_supplied = _supplied_has(supplied, "queue") or request.queue is not None
+    environment_supplied = (
+        _supplied_has(supplied, "environment")
+        or request.environment is not None
+    )
     return MappingProxyType(
         {
-            "queue": _selector_for(request.queue),
-            "environment": _selector_for(request.environment),
+            "queue": selector_state(request.queue, queue_supplied),
+            "environment": selector_state(
+                request.environment, environment_supplied
+            ),
         }
     )
 
@@ -1946,6 +2860,11 @@ def _intent_digest_for(
     normalized: Mapping[str, object],
     *,
     include_environment: bool = False,
+    selector: str | None = None,
+    preset_alias: str | None = None,
+    preset_binding_digest: str | None = None,
+    preset_lock_digest: str | None = None,
+    preset_parent_chain: tuple[str, ...] = (),
 ) -> str:
     payload = {
         "principal": request.principal,
@@ -1959,6 +2878,12 @@ def _intent_digest_for(
     }
     if include_environment:
         payload["environment"] = _selector_for(request.environment)
+    if preset_alias is not None:
+        payload["selector"] = selector
+        payload["preset_alias"] = preset_alias
+        payload["preset_binding_digest"] = preset_binding_digest
+        payload["preset_lock_digest"] = preset_lock_digest
+        payload["preset_parent_chain"] = list(preset_parent_chain)
     return _digest(payload)
 
 
@@ -1987,6 +2912,11 @@ def _plan_digest_for(
     root_mode: str | None = None,
     clean_image: str | None = None,
     image_digest: str | None = None,
+    selector: str | None = None,
+    preset_alias: str | None = None,
+    preset_binding_digest: str | None = None,
+    preset_lock_digest: str | None = None,
+    preset_parent_chain: tuple[str, ...] = (),
 ) -> str:
     payload = {
         "intent_digest": intent_digest,
@@ -2031,6 +2961,12 @@ def _plan_digest_for(
             "clean_image": clean_image,
             "image_digest": image_digest,
         }
+    if preset_alias is not None:
+        payload["selector"] = selector
+        payload["preset_alias"] = preset_alias
+        payload["preset_binding_digest"] = preset_binding_digest
+        payload["preset_lock_digest"] = preset_lock_digest
+        payload["preset_parent_chain"] = list(preset_parent_chain)
     return _digest(payload)
 
 
@@ -3320,6 +4256,19 @@ def queue_runnable_reasons(
     return tuple(reasons)
 
 
+def _preset_discovery_view(
+    snapshot: PolicySnapshot, principal: str, target: str
+) -> Mapping[str, object]:
+    presets_policy = getattr(snapshot, "presets", None)
+    if presets_policy is None:
+        return {}
+    try:
+        view = presets_policy.discovery_for(snapshot, principal, target)
+    except Exception:
+        return {}
+    return _jsonable(view)
+
+
 def effective_access_summary(
     snapshot: PolicySnapshot, principal: str
 ) -> Mapping[str, object]:
@@ -3468,6 +4417,9 @@ def effective_access_summary(
             ),
             "environment_limits": environment_limits,
             "queues": queue_summary,
+            "presets": _preset_discovery_view(
+                snapshot, principal, target_name
+            ),
         }
     return targets
 
@@ -4128,10 +5080,19 @@ def _capabilities_v2(
                     shared_queue,
                     client_config,
                 )
+    presets_view = _preset_discovery_view(snapshot, principal, target)
+    preset_runnable = any(
+        isinstance(entry, Mapping) and bool(entry.get("runnable"))
+        for entry in presets_view.values()
+    )
+    preset_can_submit = any(
+        isinstance(entry, Mapping) and bool(entry.get("can_submit"))
+        for entry in presets_view.values()
+    )
     operations: set[str] = set()
-    if any_runnable:
+    if any_runnable or preset_runnable:
         operations.add("preview")
-    if any_can_submit:
+    if any_can_submit or preset_can_submit:
         operations.add("submit")
     if inspect_operations:
         operations.add("inspect")
@@ -4160,6 +5121,7 @@ def _capabilities_v2(
         queue_environments=True,
         config_versions=(1, 2),
         environment_support=environment_support,
+        presets=presets_view,
     )
 
 
@@ -4828,11 +5790,54 @@ def _resolve_canonical_plan(
     target_policy: TargetSlurmPolicy,
     client_policy: ClientSlurmPolicy,
     client_config: ClientConfig,
+    *,
+    scope: PlanScope | None = None,
 ) -> tuple[dict[str, object], bool]:
     target_name = request.target
     principal = request.principal
     overrides = dict(normalized["overrides"])
     requested_minutes = normalized["walltime_minutes"]
+    is_alias_scope = scope is not None and scope.preset_alias is not None
+    if is_alias_scope and (
+        request.kind != "private" or mode not in ("preview", "submit")
+    ):
+        raise PolicyDenied("operation denied")
+    if is_alias_scope and scope.fixed_pair:
+        binding = scope.preset_binding
+        if binding is None or binding.queue is None or binding.environment is None:
+            raise _not_found()
+        queue_name = binding.queue
+        environment_name = binding.environment
+        if request.queue is not None and request.queue != queue_name:
+            raise _not_found()
+        if (
+            request.environment is not None
+            and request.environment != environment_name
+        ):
+            raise _not_found()
+        if not preset_pair_authorized(
+            scope,
+            client_policy,
+            target_policy,
+            queue_name,
+            environment_name,
+        ):
+            raise _not_found()
+        profile = target_policy.queues.get(queue_name)
+        if not isinstance(profile, QueueProfile):
+            raise _not_found()
+        environment = profile.environments.get(environment_name)
+        if environment is None:
+            raise _not_found()
+        fields = _canonical_environment_fields(
+            target_config,
+            profile,
+            environment,
+            explicit_overrides=overrides,
+            requested_minutes=requested_minutes,
+            request_root_mode=request.root_mode,
+        )
+        return fields, False
     if request.kind == "shared":
         if mode == "test":
             raise _invalid_request("shared plans cannot be scheduler-tested")
@@ -4980,6 +5985,15 @@ def _resolve_canonical_plan(
             raise PolicyDenied("default environment is not permitted")
         environment_name = default_env
         environment = queue.environments[default_env]
+    if is_alias_scope:
+        if not preset_pair_authorized(
+            scope,
+            client_policy,
+            target_policy,
+            queue_name,
+            environment_name,
+        ):
+            raise _not_found()
     if mode == "test":
         if not entry.test:
             raise PolicyDenied("scheduler testing is not permitted")
@@ -5016,41 +6030,114 @@ def resolve_effective_plan(
         raise _invalid_request("invalid plan mode")
     if not isinstance(request, PlanInput):
         raise _invalid_request("request must be a PlanInput object")
-    normalized = _validate_request_schema(request)
-    if mode == "shared_create" and request.kind != "shared":
-        raise _invalid_request("shared_create requires kind='shared'")
-    if mode == "test" and request.kind == "shared":
-        raise _invalid_request("shared plans cannot be scheduler-tested")
-
-    # Authorize the target before any resolution or default lookup.
-    client_config, target_config = _authorize_target(
-        snapshot, request.principal, request.target
+    presets_policy = getattr(snapshot, "presets", None)
+    definitions = (
+        getattr(presets_policy, "definitions", None)
+        if presets_policy is not None
+        else None
     )
-    target_policy = _target_policy_for(snapshot, request.target)
+    if not isinstance(definitions, Mapping):
+        definitions = {}
+    is_alias = (
+        isinstance(request.target, str) and request.target in definitions
+    )
+    operation = (
+        "preview"
+        if mode == "preview"
+        else ("submit" if mode == "submit" else str(mode))
+    )
+    if is_alias:
+        supplied = _validate_alias_envelope(request)
+        resolution = resolve_selector(
+            snapshot,
+            request.principal,
+            request.target,
+            kind=request.kind,
+            mode=mode,
+            operation=operation,
+        )
+        scope, effective_request, normalized = _prepare_alias_request_inputs(
+            request, resolution, supplied
+        )
+    else:
+        normalized = _validate_request_schema(request)
+        if mode == "shared_create" and request.kind != "shared":
+            raise _invalid_request("shared_create requires kind='shared'")
+        if mode == "test" and request.kind == "shared":
+            raise _invalid_request("shared plans cannot be scheduler-tested")
+        resolution = resolve_selector(
+            snapshot,
+            request.principal,
+            request.target,
+            kind=request.kind,
+            mode=mode,
+            operation=operation,
+        )
+        scope = None
+        effective_request = request
+
+    # Authorize the resolved physical target before any resolution/default.
+    client_config, target_config = _authorize_target(
+        snapshot,
+        request.principal,
+        resolution.physical_target,
+        scope=scope,
+    )
+    target_policy = _target_policy_for(snapshot, resolution.physical_target)
     client_policy = _client_policy_for(snapshot, request.principal)
     profiled = bool(target_policy.queues)
     policy_enabled = _policy_enabled(target_config, target_policy)
     canonical = snapshot.config_version == 2 and profiled
-    if not canonical and request.environment is not None:
+    if not canonical and effective_request.environment is not None:
         raise _invalid_request(
             "environment selection is not supported for this target"
         )
+    if is_alias:
+        resolved_preset = resolution.resolved_preset
+        binding = resolution.binding
+        if resolved_preset is None or binding is None:
+            raise _not_found()
+        selector_value: str | None = resolution.selector
+        preset_alias_value: str | None = resolution.preset_alias
+        preset_locks_value: Mapping[str, object] = MappingProxyType(
+            dict(resolved_preset.locks)
+        )
+        preset_binding_digest_value: str | None = binding.binding_digest
+        preset_lock_digest_value: str | None = binding.lock_digest
+        preset_parent_chain_value: tuple[str, ...] = tuple(
+            resolved_preset.parent_chain
+        )
+    else:
+        selector_value = None
+        preset_alias_value = None
+        preset_locks_value = _empty_map()
+        preset_binding_digest_value = None
+        preset_lock_digest_value = None
+        preset_parent_chain_value = ()
     overrides = dict(normalized["overrides"])
     requested_minutes = normalized["walltime_minutes"]
     intent_digest = _intent_digest_for(
-        request, normalized, include_environment=canonical
+        effective_request,
+        normalized,
+        include_environment=canonical,
+        selector=selector_value,
+        preset_alias=preset_alias_value,
+        preset_binding_digest=preset_binding_digest_value,
+        preset_lock_digest=preset_lock_digest_value,
+        preset_parent_chain=preset_parent_chain_value,
     )
 
     if canonical:
         fields, shared = _resolve_canonical_plan(
             snapshot,
-            request,
+            effective_request,
             mode,
             normalized,
             target_config,
             target_policy,
             client_policy,
             client_config,
+            scope=scope,
         )
         queue_value = fields["queue"]
         partition = fields["partition"]
@@ -5072,12 +6159,12 @@ def resolve_effective_plan(
         image_digest = fields["image_digest"]
         home_base = fields["home_base"]
         defaults_origin = fields["defaults_origin"]
-        requested_selectors = _requested_selectors_for(request)
+        requested_selectors = _requested_selectors_for(effective_request)
         queue_limits_value = fields.get("queue_limits")
     else:
         if profiled:
             queue_name: str
-            if request.kind == "shared":
+            if effective_request.kind == "shared":
                 if mode == "test":
                     raise _invalid_request(
                         "shared plans cannot be scheduler-tested"
@@ -5085,15 +6172,15 @@ def resolve_effective_plan(
                 if target_policy.shared_queue is None:
                     raise PolicyDenied("shared access is not enabled")
                 allowed = client_policy.allowed_queues.get(
-                    request.target, frozenset()
+                    effective_request.target, frozenset()
                 )
-                if request.queue is not None:
+                if effective_request.queue is not None:
                     if (
-                        request.queue not in target_policy.queues
-                        or request.queue not in allowed
+                        effective_request.queue not in target_policy.queues
+                        or effective_request.queue not in allowed
                     ):
                         raise _not_found()
-                    if request.queue != target_policy.shared_queue:
+                    if effective_request.queue != target_policy.shared_queue:
                         raise PolicyDenied(
                             "shared jobs use the fixed shared queue"
                         )
@@ -5106,7 +6193,7 @@ def resolve_effective_plan(
                         target_policy,
                         client_config,
                         client_policy,
-                        request.target,
+                        effective_request.target,
                         profiled=True,
                     ):
                         raise PolicyDenied("shared creation is not permitted")
@@ -5114,7 +6201,10 @@ def resolve_effective_plan(
                     raise _invalid_request(
                         "overrides are not permitted for shared jobs"
                     )
-                if request.root_mode is not None or request.home is not None:
+                if (
+                    effective_request.root_mode is not None
+                    or effective_request.home is not None
+                ):
                     raise _invalid_request(
                         "root/home overrides are not permitted for shared jobs"
                     )
@@ -5132,21 +6222,21 @@ def resolve_effective_plan(
                     target_policy,
                     client_config,
                     client_policy,
-                    request.target,
+                    effective_request.target,
                     profiled=True,
                 ):
                     raise PolicyDenied("shared creation is not permitted")
             else:
                 allowed = client_policy.allowed_queues.get(
-                    request.target, frozenset()
+                    effective_request.target, frozenset()
                 )
-                if request.queue is not None:
+                if effective_request.queue is not None:
                     if (
-                        request.queue not in target_policy.queues
-                        or request.queue not in allowed
+                        effective_request.queue not in target_policy.queues
+                        or effective_request.queue not in allowed
                     ):
                         raise _not_found()
-                    queue_name = request.queue
+                    queue_name = effective_request.queue
                 else:
                     default_queue = target_policy.default_queue
                     if (
@@ -5198,7 +6288,7 @@ def resolve_effective_plan(
                 _check_test_policy(
                     target_policy,
                     client_policy,
-                    request.target,
+                    effective_request.target,
                     partition=profile.partition,
                     association=profile.association,
                     node_shape=profile.node,
@@ -5216,14 +6306,17 @@ def resolve_effective_plan(
             derived = values["derived"]
             queue_value = queue_name
         else:
-            if request.queue is not None:
+            if effective_request.queue is not None:
                 raise _not_found()
-            if policy_enabled and request.kind == "shared":
+            if policy_enabled and effective_request.kind == "shared":
                 if overrides:
                     raise _invalid_request(
                         "overrides are not permitted for shared jobs"
                     )
-                if request.root_mode is not None or request.home is not None:
+                if (
+                    effective_request.root_mode is not None
+                    or effective_request.home is not None
+                ):
                     raise _invalid_request(
                         "root/home overrides are not permitted for shared jobs"
                     )
@@ -5233,7 +6326,7 @@ def resolve_effective_plan(
                         target_policy,
                         client_config,
                         client_policy,
-                        request.target,
+                        effective_request.target,
                         profiled=False,
                     ):
                         raise PolicyDenied("shared creation is not permitted")
@@ -5263,7 +6356,7 @@ def resolve_effective_plan(
                 _check_test_policy(
                     target_policy,
                     client_policy,
-                    request.target,
+                    effective_request.target,
                     partition=partition,
                     association=association,
                     node_shape=node_shape,
@@ -5283,7 +6376,7 @@ def resolve_effective_plan(
         defaults_origin = _empty_map()
         requested_selectors = _empty_map()
         queue_limits_value = None
-        shared = request.kind == "shared"
+        shared = effective_request.kind == "shared"
 
     runtime = (
         target_config.container.runtime
@@ -5294,8 +6387,8 @@ def resolve_effective_plan(
     plan_digest = _plan_digest_for(
         intent_digest=intent_digest,
         policy_revision=snapshot.revision,
-        target=request.target,
-        kind=request.kind,
+        target=effective_request.target,
+        kind=effective_request.kind,
         queue=queue_value,
         partition=partition,
         association=association,
@@ -5315,11 +6408,16 @@ def resolve_effective_plan(
         root_mode=root_mode_value,
         clean_image=clean_image,
         image_digest=image_digest,
+        selector=selector_value,
+        preset_alias=preset_alias_value,
+        preset_binding_digest=preset_binding_digest_value,
+        preset_lock_digest=preset_lock_digest_value,
+        preset_parent_chain=preset_parent_chain_value,
     )
     effective = EffectivePlan(
         principal=request.principal,
-        target=request.target,
-        kind=request.kind,
+        target=effective_request.target,
+        kind=effective_request.kind,
         queue=queue_value,
         partition=partition,
         association=association,
@@ -5356,11 +6454,19 @@ def resolve_effective_plan(
         defaults_origin=defaults_origin,
         requested_selectors=requested_selectors,
         queue_limits=queue_limits_value,
+        selector=selector_value,
+        preset_alias=preset_alias_value,
+        preset_locks=preset_locks_value,
+        preset_binding_digest=preset_binding_digest_value,
+        preset_lock_digest=preset_lock_digest_value,
+        preset_parent_chain=preset_parent_chain_value,
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
     effective = replace(effective, rendered=rendered)
     verify_rendered_plan(effective, rendered)
+    if is_alias:
+        verify_preset_locks(effective, rendered, resolution)
     return effective
 
 
@@ -5368,9 +6474,95 @@ def resolve_effective_plan(
 # Rendering and verification
 # ---------------------------------------------------------------------------
 
+def _is_sha256_digest(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("sha256:")
+        and len(value) == 71
+        and all(ch in "0123456789abcdef" for ch in value[7:])
+    )
+
+
+def _validate_effective_plan_preset_fields(plan: EffectivePlan) -> None:
+    """Validate additive preset identity fields and frozen lock digest.
+
+    Direct plans must keep all preset fields at their empty defaults.  Alias
+    plans must carry a complete selector/alias/binding identity, a canonical
+    explicit lock map whose digest recomputes exactly and a parent chain ending
+    in the selected alias.  Tampering fails closed before rendering/summary.
+    """
+    if plan.preset_alias is None:
+        if (
+            plan.selector is not None
+            or plan.preset_binding_digest is not None
+            or plan.preset_lock_digest is not None
+            or bool(plan.preset_parent_chain)
+            or (isinstance(plan.preset_locks, Mapping) and bool(plan.preset_locks))
+            or not isinstance(plan.preset_locks, Mapping)
+        ):
+            raise PlanInvalid("effective plan preset fields are inconsistent")
+        return
+    if not isinstance(plan.preset_alias, str) or not plan.preset_alias:
+        raise PlanInvalid("effective plan preset alias is not valid")
+    if plan.selector != plan.preset_alias:
+        raise PlanInvalid("effective plan selector does not match its preset alias")
+    if not _is_sha256_digest(plan.preset_binding_digest):
+        raise PlanInvalid("effective plan preset binding digest is not valid")
+    if not _is_sha256_digest(plan.preset_lock_digest):
+        raise PlanInvalid("effective plan preset lock digest is not valid")
+    if not isinstance(plan.preset_locks, Mapping):
+        raise PlanInvalid("effective plan preset locks are not valid")
+    clean_locks: dict[str, object] = {}
+    for key, value in plan.preset_locks.items():
+        if not isinstance(key, str) or key not in presets_module.PRESET_LOCK_PATHS:
+            raise PlanInvalid("effective plan preset lock path is not valid")
+        if key in ("queue", "environment"):
+            if not isinstance(value, str) or not value:
+                raise PlanInvalid("effective plan preset lock value is not valid")
+        elif key == "allocation.mode":
+            if not isinstance(value, str) or value not in ALLOCATION_MODES:
+                raise PlanInvalid("effective plan preset lock value is not valid")
+        else:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise PlanInvalid("effective plan preset lock value is not valid")
+            if key == "allocation.gpus-per-node":
+                if value < 0 or value > MAX_POLICY_COUNT:
+                    raise PlanInvalid(
+                        "effective plan preset lock value is not valid"
+                    )
+            elif key == "slurm.sbatch.time":
+                if value < 1 or value > MAX_POLICY_MINUTES:
+                    raise PlanInvalid(
+                        "effective plan preset lock value is not valid"
+                    )
+            elif key == "allocation.mem-per-node":
+                if value < 1 or value > MAX_POLICY_MEMORY_MIB:
+                    raise PlanInvalid(
+                        "effective plan preset lock value is not valid"
+                    )
+            else:
+                if value < 1 or value > MAX_POLICY_COUNT:
+                    raise PlanInvalid(
+                        "effective plan preset lock value is not valid"
+                    )
+        clean_locks[key] = value
+    if presets_module.lock_digest_for(clean_locks) != plan.preset_lock_digest:
+        raise PlanInvalid(
+            "effective plan preset lock digest does not match its locks"
+        )
+    chain = tuple(plan.preset_parent_chain or ())
+    if (
+        not chain
+        or not all(isinstance(entry, str) and entry for entry in chain)
+        or chain[-1] != plan.preset_alias
+    ):
+        raise PlanInvalid("effective plan preset provenance is not valid")
+
+
 def _reconstruct_target_and_resolved(
     plan: EffectivePlan,
 ) -> tuple[TargetConfig, ResolvedPlan]:
+    _validate_effective_plan_preset_fields(plan)
     if plan._target_config is not None and plan._resolved_plan is not None:
         return plan._target_config, plan._resolved_plan
     stages = plan.stages or MappingProxyType({})
@@ -5805,6 +6997,7 @@ def _validated_plan_render_inputs(
     if not isinstance(plan.allocation_mode, str):
         raise PlanInvalid("effective plan allocation mode is not valid")
     _validate_stage_mappings(plan.stages)
+    _validate_effective_plan_preset_fields(plan)
     expected_digest = _plan_digest_for(
         intent_digest=plan.intent_digest,
         policy_revision=plan.policy_revision,
@@ -5829,6 +7022,11 @@ def _validated_plan_render_inputs(
         root_mode=plan.root_mode,
         clean_image=plan.clean_image,
         image_digest=plan.image_digest,
+        selector=plan.selector,
+        preset_alias=plan.preset_alias,
+        preset_binding_digest=plan.preset_binding_digest,
+        preset_lock_digest=plan.preset_lock_digest,
+        preset_parent_chain=plan.preset_parent_chain,
     )
     if expected_digest != plan.plan_digest:
         raise PlanInvalid("effective plan digest does not match the plan fields")
@@ -5894,6 +7092,483 @@ def _parse_memory_option(value: str | None) -> int:
         raise PlanInvalid(
             "memory option is not a valid whole-MiB quantity"
         ) from exc
+
+
+_SCRIPT_OPTION_TO_LOCK_PATH = {
+    "nodes": "allocation.nodes",
+    "time": "slurm.sbatch.time",
+    "gres": "allocation.gpus-per-node",
+    "gpus": "allocation.gpus-per-node",
+    "gpus-per-node": "allocation.gpus-per-node",
+    "gpus-per-task": "allocation.gpus-per-node",
+    "cpus-per-task": "allocation.cpus-per-node",
+    "cpus-per-node": "allocation.cpus-per-node",
+    "cpus-per-gpu": "allocation.cpus-per-node",
+    "mem": "allocation.mem-per-node",
+    "mem-per-cpu": "allocation.mem-per-node",
+    "exclusive": "allocation.mode",
+    "partition": "queue",
+    "account": "queue",
+    "qos": "queue",
+}
+
+
+def _script_lock_path(tokens: list[str], locks: Mapping[str, object]) -> str:
+    first_known: str | None = None
+    for token in tokens:
+        name, _value = _option_name(token)
+        if not name:
+            continue
+        canonical = _canonical_opt_name(name)
+        path = _SCRIPT_OPTION_TO_LOCK_PATH.get(canonical)
+        if path is None:
+            continue
+        if path in locks:
+            return path
+        if first_known is None:
+            first_known = path
+    return first_known if first_known is not None else "target"
+
+
+def verify_preset_locks(
+    plan: EffectivePlan, rendered: RenderedPlan, resolved: object
+) -> None:
+    """Prove a final alias plan and structured argv satisfy every preset lock.
+
+    Compares the final plan fields and per-node resource shape against the
+    resolved lock map and verifies the structured sbatch/srun option vectors
+    (canonical options, no alternate GRES/CPU/memory spellings, exclusivity,
+    partition/account/qos, no test-only/script directives).  Any unprovable
+    equality fails closed with ``PresetLocked(path, "planner_mismatch")``.
+    """
+    if not isinstance(plan, EffectivePlan):
+        raise _invalid_request("plan must be an EffectivePlan")
+    if not isinstance(rendered, RenderedPlan):
+        raise _invalid_request("rendered must be a RenderedPlan")
+
+    source: object = resolved
+    if isinstance(source, SelectorResolution):
+        if source.resolved_preset is None or source.binding is None:
+            raise PresetLocked("target", "planner_mismatch")
+        source = source.binding
+    elif isinstance(source, PlanScope):
+        if source.preset_alias is None or source.preset_binding is None:
+            raise PresetLocked("target", "planner_mismatch")
+        source = source.preset_binding
+    else:
+        candidate = getattr(source, "binding", None)
+        if candidate is not None and isinstance(
+            getattr(candidate, "locks", None), Mapping
+        ):
+            source = candidate
+        else:
+            candidate = getattr(source, "preset_binding", None)
+            if candidate is not None and isinstance(
+                getattr(candidate, "locks", None), Mapping
+            ):
+                source = candidate
+
+    if isinstance(source, EffectivePlan):
+        alias = source.preset_alias
+        target = source.target
+        locks_value = source.preset_locks
+        binding_digest = source.preset_binding_digest
+        lock_digest = source.preset_lock_digest
+        parent_chain = source.preset_parent_chain
+        source_queue = None
+        source_environment = None
+    else:
+        alias = getattr(source, "alias", None)
+        target = getattr(source, "target", None)
+        locks_value = getattr(source, "locks", None)
+        binding_digest = getattr(source, "binding_digest", None)
+        lock_digest = getattr(source, "lock_digest", None)
+        parent_chain = getattr(source, "parent_chain", ())
+        source_queue = getattr(source, "queue", None)
+        source_environment = getattr(source, "environment", None)
+    if (
+        not isinstance(alias, str)
+        or not alias
+        or not isinstance(target, str)
+        or not target
+        or not isinstance(locks_value, Mapping)
+    ):
+        raise PresetLocked("target", "planner_mismatch")
+    locks = {str(key): value for key, value in locks_value.items()}
+
+    def mismatch(path: str) -> None:
+        raise PresetLocked(path, "planner_mismatch")
+
+    if plan.preset_alias != alias or plan.selector != alias:
+        mismatch("target")
+    if plan.target != target:
+        mismatch("target")
+    if binding_digest is not None and plan.preset_binding_digest != binding_digest:
+        mismatch("target")
+    if lock_digest is not None and plan.preset_lock_digest != lock_digest:
+        mismatch("target")
+    if parent_chain and tuple(plan.preset_parent_chain) != tuple(parent_chain):
+        mismatch("target")
+    if not isinstance(plan.preset_locks, Mapping) or dict(plan.preset_locks) != locks:
+        mismatch("target")
+    if getattr(rendered, "plan_digest", None) != plan.plan_digest:
+        mismatch("target")
+    if getattr(rendered, "mode", None) not in (None, "submit"):
+        mismatch("target")
+
+    queue_lock = locks.get("queue", source_queue)
+    if queue_lock is None:
+        queue_lock = source_queue
+    environment_lock = locks.get("environment", source_environment)
+    if environment_lock is None:
+        environment_lock = source_environment
+    if queue_lock is not None and plan.queue != str(queue_lock):
+        mismatch("queue")
+    if environment_lock is not None and plan.environment != str(environment_lock):
+        mismatch("environment")
+
+    nodes_lock = locks.get("allocation.nodes")
+    mode_lock = locks.get("allocation.mode")
+    gpus_lock = locks.get("allocation.gpus-per-node")
+    cpus_lock = locks.get("allocation.cpus-per-node")
+    mem_lock = locks.get("allocation.mem-per-node")
+    time_lock = locks.get("slurm.sbatch.time")
+
+    nodes = plan.resources.nodes
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+        mismatch("allocation.nodes")
+    if time_lock is not None and plan.walltime_minutes != int(time_lock):
+        mismatch("slurm.sbatch.time")
+    if mode_lock is not None and plan.allocation_mode != str(mode_lock):
+        mismatch("allocation.mode")
+    if nodes_lock is not None and nodes != int(nodes_lock):
+        mismatch("allocation.nodes")
+    if plan.resources.gpus % nodes != 0:
+        mismatch("allocation.gpus-per-node")
+    if plan.resources.cpus % nodes != 0:
+        mismatch("allocation.cpus-per-node")
+    if plan.resources.memory_mib % nodes != 0:
+        mismatch("allocation.mem-per-node")
+    per_gpus = plan.resources.gpus // nodes
+    per_cpus = plan.resources.cpus // nodes
+    per_mem = plan.resources.memory_mib // nodes
+    if gpus_lock is not None and per_gpus != int(gpus_lock):
+        mismatch("allocation.gpus-per-node")
+    if cpus_lock is not None and per_cpus != int(cpus_lock):
+        mismatch("allocation.cpus-per-node")
+    if mem_lock is not None and per_mem != int(mem_lock):
+        mismatch("allocation.mem-per-node")
+    if gpus_lock is not None and int(gpus_lock) == 0 and plan.resources.gpus != 0:
+        mismatch("allocation.gpus-per-node")
+
+    try:
+        sbatch_items = _argv_items(tuple(rendered.sbatch_argv))
+        srun_items = _argv_items(tuple(rendered.srun_argv))
+    except Exception as exc:
+        raise PresetLocked("target", "planner_mismatch") from exc
+    for items in (sbatch_items, srun_items):
+        for name, _canon, _value in items:
+            if not name:
+                mismatch("target")
+
+    def parse_int(value: str | None, what: str, path: str) -> int:
+        try:
+            return _parse_int_option(value, what=what)
+        except (PolicyError, ValueError) as exc:
+            raise PresetLocked(path, "planner_mismatch") from exc
+
+    def parse_gpu(canon: str, value: str | None, path: str) -> int:
+        try:
+            return _parse_gpu_option(canon, value)
+        except (PolicyError, ValueError) as exc:
+            raise PresetLocked(path, "planner_mismatch") from exc
+
+    def parse_mem(value: str | None, path: str) -> int:
+        try:
+            return _parse_memory_option(value)
+        except (PolicyError, ValueError, ConfigError) as exc:
+            raise PresetLocked(path, "planner_mismatch") from exc
+
+    def parse_time(value: str | None, path: str) -> int:
+        if value is None:
+            raise PresetLocked(path, "planner_mismatch")
+        try:
+            return parse_duration_minutes_exact(value, where="rendered time")
+        except ConfigError as exc:
+            raise PresetLocked(path, "planner_mismatch") from exc
+
+    # Nodes (managed rendering always emits a concrete node count).
+    node_matches = _matches(sbatch_items, "nodes")
+    if len(node_matches) != 1:
+        mismatch("allocation.nodes")
+    parsed_nodes = parse_int(node_matches[0][1], "nodes", "allocation.nodes")
+    if parsed_nodes != nodes or (
+        nodes_lock is not None and parsed_nodes != int(nodes_lock)
+    ):
+        mismatch("allocation.nodes")
+    srun_nodes = _matches(srun_items, "nodes")
+    if srun_nodes:
+        if len(srun_nodes) != 1:
+            mismatch("allocation.nodes")
+        srun_parsed_nodes = parse_int(
+            srun_nodes[0][1], "nodes", "allocation.nodes"
+        )
+        if srun_parsed_nodes != nodes or (
+            nodes_lock is not None and srun_parsed_nodes != int(nodes_lock)
+        ):
+            mismatch("allocation.nodes")
+
+    # Walltime.
+    time_matches = _matches(sbatch_items, "time")
+    if time_lock is not None:
+        if len(time_matches) != 1:
+            mismatch("slurm.sbatch.time")
+        parsed_time = parse_time(time_matches[0][1], "slurm.sbatch.time")
+        if parsed_time != int(time_lock) or parsed_time != plan.walltime_minutes:
+            mismatch("slurm.sbatch.time")
+    else:
+        if len(time_matches) > 1:
+            mismatch("slurm.sbatch.time")
+        if time_matches:
+            parsed_time = parse_time(time_matches[0][1], "slurm.sbatch.time")
+            if parsed_time != plan.walltime_minutes:
+                mismatch("slurm.sbatch.time")
+        elif plan.walltime_minutes > 0:
+            mismatch("slurm.sbatch.time")
+    if _matches(srun_items, "time"):
+        mismatch("slurm.sbatch.time")
+
+    # GPU per-node (canonical gres/gpus-per-node; reject alternate spellings).
+    gpu_names = ("gres", "gpus", "gpus-per-node", "gpus-per-task")
+    sbatch_gpus = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in gpu_names
+    ]
+    srun_gpus = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in gpu_names
+    ]
+    allowed_gpu = ("gres", "gpus-per-node")
+    if gpus_lock is not None and int(gpus_lock) == 0:
+        if sbatch_gpus or srun_gpus:
+            mismatch("allocation.gpus-per-node")
+        if plan.resources.gpus != 0:
+            mismatch("allocation.gpus-per-node")
+    elif gpus_lock is not None:
+        if len(sbatch_gpus) != 1:
+            mismatch("allocation.gpus-per-node")
+        canon, value = sbatch_gpus[0]
+        if canon not in allowed_gpu:
+            mismatch("allocation.gpus-per-node")
+        parsed_gpu = parse_gpu(canon, value, "allocation.gpus-per-node")
+        if parsed_gpu != int(gpus_lock) or parsed_gpu != per_gpus:
+            mismatch("allocation.gpus-per-node")
+        if srun_gpus:
+            if len(srun_gpus) != 1:
+                mismatch("allocation.gpus-per-node")
+            srun_canon, srun_value = srun_gpus[0]
+            if srun_canon not in allowed_gpu:
+                mismatch("allocation.gpus-per-node")
+            srun_parsed_gpu = parse_gpu(
+                srun_canon, srun_value, "allocation.gpus-per-node"
+            )
+            if srun_parsed_gpu != int(gpus_lock) or srun_parsed_gpu != per_gpus:
+                mismatch("allocation.gpus-per-node")
+    else:
+        if per_gpus == 0:
+            if sbatch_gpus or srun_gpus:
+                mismatch("allocation.gpus-per-node")
+        else:
+            if len(sbatch_gpus) != 1:
+                mismatch("allocation.gpus-per-node")
+            canon, value = sbatch_gpus[0]
+            if canon not in allowed_gpu:
+                mismatch("allocation.gpus-per-node")
+            parsed_gpu = parse_gpu(canon, value, "allocation.gpus-per-node")
+            if parsed_gpu != per_gpus:
+                mismatch("allocation.gpus-per-node")
+            if srun_gpus:
+                if len(srun_gpus) != 1:
+                    mismatch("allocation.gpus-per-node")
+                srun_canon, srun_value = srun_gpus[0]
+                if srun_canon not in allowed_gpu:
+                    mismatch("allocation.gpus-per-node")
+                srun_parsed_gpu = parse_gpu(
+                    srun_canon, srun_value, "allocation.gpus-per-node"
+                )
+                if srun_parsed_gpu != per_gpus:
+                    mismatch("allocation.gpus-per-node")
+
+    # CPU per-node.
+    cpu_names = ("cpus-per-task", "cpus-per-node", "cpus-per-gpu")
+    sbatch_cpus = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in cpu_names
+    ]
+    srun_cpus = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in cpu_names
+    ]
+    if cpus_lock is not None or per_cpus > 0:
+        if len(sbatch_cpus) != 1:
+            mismatch("allocation.cpus-per-node")
+        canon, value = sbatch_cpus[0]
+        if canon != "cpus-per-task":
+            mismatch("allocation.cpus-per-node")
+        parsed_cpu = parse_int(value, "CPU", "allocation.cpus-per-node")
+        if parsed_cpu != per_cpus or (
+            cpus_lock is not None and parsed_cpu != int(cpus_lock)
+        ):
+            mismatch("allocation.cpus-per-node")
+        if srun_cpus:
+            if len(srun_cpus) != 1:
+                mismatch("allocation.cpus-per-node")
+            srun_canon, srun_value = srun_cpus[0]
+            if srun_canon != "cpus-per-task":
+                mismatch("allocation.cpus-per-node")
+            srun_parsed_cpu = parse_int(
+                srun_value, "CPU", "allocation.cpus-per-node"
+            )
+            if srun_parsed_cpu != per_cpus or (
+                cpus_lock is not None and srun_parsed_cpu != int(cpus_lock)
+            ):
+                mismatch("allocation.cpus-per-node")
+    elif sbatch_cpus or srun_cpus:
+        mismatch("allocation.cpus-per-node")
+
+    # Memory per-node.
+    mem_names = ("mem", "mem-per-cpu")
+    sbatch_mem = [
+        (canon, value)
+        for _name, canon, value in sbatch_items
+        if canon in mem_names
+    ]
+    srun_mem = [
+        (canon, value)
+        for _name, canon, value in srun_items
+        if canon in mem_names
+    ]
+    if mem_lock is not None or per_mem > 0:
+        if len(sbatch_mem) != 1:
+            mismatch("allocation.mem-per-node")
+        canon, value = sbatch_mem[0]
+        if canon != "mem":
+            mismatch("allocation.mem-per-node")
+        parsed_mem = parse_mem(value, "allocation.mem-per-node")
+        if parsed_mem != per_mem or (
+            mem_lock is not None and parsed_mem != int(mem_lock)
+        ):
+            mismatch("allocation.mem-per-node")
+        if srun_mem:
+            if len(srun_mem) != 1:
+                mismatch("allocation.mem-per-node")
+            srun_canon, srun_value = srun_mem[0]
+            if srun_canon != "mem":
+                mismatch("allocation.mem-per-node")
+            srun_parsed_mem = parse_mem(
+                srun_value, "allocation.mem-per-node"
+            )
+            if srun_parsed_mem != per_mem or (
+                mem_lock is not None and srun_parsed_mem != int(mem_lock)
+            ):
+                mismatch("allocation.mem-per-node")
+    elif sbatch_mem or srun_mem:
+        mismatch("allocation.mem-per-node")
+
+    # Allocation mode exclusivity.
+    expected_exclusive = (
+        plan.allocation_mode == "exclusive"
+        if mode_lock is None
+        else str(mode_lock) == "exclusive"
+    )
+    sbatch_exclusive = _matches(sbatch_items, "exclusive")
+    srun_exclusive = _matches(srun_items, "exclusive")
+    if expected_exclusive:
+        if (
+            len(sbatch_exclusive) != 1
+            or sbatch_exclusive[0][1] is not None
+        ):
+            mismatch("allocation.mode")
+        if srun_exclusive and (
+            len(srun_exclusive) != 1 or srun_exclusive[0][1] is not None
+        ):
+            mismatch("allocation.mode")
+    elif sbatch_exclusive or srun_exclusive:
+        mismatch("allocation.mode")
+
+    # Queue/partition/account/qos against locked/final values.
+    queue_path = "queue" if queue_lock is not None else "target"
+    partition_expected = plan.partition or None
+    partition_matches = _matches(sbatch_items, "partition")
+    if partition_expected is None:
+        if partition_matches:
+            mismatch(queue_path)
+    elif (
+        len(partition_matches) != 1
+        or partition_matches[0][1] != partition_expected
+    ):
+        mismatch(queue_path)
+    expected_account = (
+        None
+        if plan.association.use_site_account
+        else (plan.association.account or None)
+    )
+    account_matches = _matches(sbatch_items, "account")
+    if expected_account is None:
+        if account_matches:
+            mismatch(queue_path)
+    elif (
+        len(account_matches) != 1
+        or account_matches[0][1] != expected_account
+    ):
+        mismatch(queue_path)
+    expected_qos = (
+        None
+        if plan.association.use_site_qos
+        else (plan.association.qos or None)
+    )
+    qos_matches = _matches(sbatch_items, "qos")
+    if expected_qos is None:
+        if qos_matches:
+            mismatch(queue_path)
+    elif len(qos_matches) != 1 or qos_matches[0][1] != expected_qos:
+        mismatch(queue_path)
+    if _matches(srun_items, "partition"):
+        mismatch("queue" if queue_lock is not None else "target")
+    if _matches(srun_items, "qos"):
+        mismatch("target")
+    srun_account_matches = _matches(srun_items, "account")
+    if srun_account_matches:
+        if (
+            expected_account is None
+            or len(srun_account_matches) != 1
+            or srun_account_matches[0][1] != expected_account
+        ):
+            mismatch(queue_path)
+
+    if _matches(sbatch_items, "test-only") or _matches(srun_items, "test-only"):
+        mismatch("target")
+
+    # Generated script directives must not restate or change a locked option.
+    if rendered.sbatch_script is not None:
+        if not isinstance(rendered.sbatch_script, (bytes, bytearray)):
+            mismatch("target")
+        try:
+            script_text = bytes(rendered.sbatch_script).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PresetLocked("target", "planner_mismatch") from exc
+        for line in script_text.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("#SBATCH"):
+                tokens = stripped[len("#SBATCH"):].split()
+                raise PresetLocked(
+                    _script_lock_path(tokens, locks), "planner_mismatch"
+                )
+    return None
 
 
 def _verify_rendered_against_plan(
@@ -6330,6 +8005,8 @@ def render_plan(
         raise _invalid_request("invalid render mode")
     rendered = _render_plan_impl(plan, mode)
     verify_rendered_plan(plan, rendered)
+    if plan.preset_alias is not None:
+        verify_preset_locks(plan, rendered, plan)
     return rendered
 
 
@@ -6351,6 +8028,8 @@ def bind_submit_rendering(
     _validated_binding(binding)
     rendered = _render_plan_impl(plan, "submit", binding=binding)
     verify_rendered_plan(plan, rendered)
+    if plan.preset_alias is not None:
+        verify_preset_locks(plan, rendered, plan)
     return rendered
 
 
@@ -6474,6 +8153,17 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
     )
     if plan.queue_limits is not None:
         summary["queue_limits"] = dict(_jsonable(plan.queue_limits))
+    if plan.preset_alias is not None:
+        summary.update(
+            {
+                "selector": plan.selector,
+                "physical_target": plan.target,
+                "preset": plan.preset_alias,
+                "preset_locks": dict(_jsonable(plan.preset_locks)),
+                "preset_binding_digest": plan.preset_binding_digest,
+                "preset_lock_digest": plan.preset_lock_digest,
+            }
+        )
     if plan.environment is not None or plan.deployment_id is not None:
         summary.update(
             {

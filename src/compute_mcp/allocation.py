@@ -34,12 +34,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from .config import (
     ALLOCATION_MODES,
     MAPPING_VOCABULARY,
+    MAX_POLICY_COUNT,
+    MAX_POLICY_MEMORY_MIB,
     MAX_POLICY_MINUTES,
     MULTI_NODE_MODES,
     ConfigError,
@@ -48,6 +51,7 @@ from .config import (
     TargetConfig,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
+    validate_target_name,
 )
 
 #: Option names that belong to the provisioning helper, not to resource
@@ -637,6 +641,248 @@ def merge_plan_defaults(
         origins=MappingProxyType(ordered_origins),
         cleared=tuple(cleared),
     )
+
+
+# ---------------------------------------------------------------------------
+# Locked preset request lock injection and comparison
+# ---------------------------------------------------------------------------
+
+
+class PresetLockMismatch(ValueError):
+    """Explicit request value differs from a locked preset request value.
+
+    ``path`` is the canonical display path (for example
+    ``allocation.gpus-per-node``); ``reason`` is ``value_conflict``,
+    ``unsupported_precision`` or ``invalid_value``.  The message names only
+    the canonical path: caller values and hidden policy are never included.
+    """
+
+    def __init__(self, path: str, reason: str = "value_conflict") -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(
+            f"request conflicts with a locked preset value at {path}"
+        )
+
+
+_REQUEST_LOCK_KEY_TO_PATH: Mapping[str, str] = MappingProxyType(
+    {
+        "nodes": "allocation.nodes",
+        "mode": "allocation.mode",
+        "gpus-per-node": "allocation.gpus-per-node",
+        "cpus-per-node": "allocation.cpus-per-node",
+        "mem-per-node": "allocation.mem-per-node",
+        "walltime": "slurm.sbatch.time",
+        "queue": "queue",
+        "environment": "environment",
+    }
+)
+
+
+def _canonical_lock_path_for_key(key: str) -> str:
+    if key in _REQUEST_LOCK_KEY_TO_PATH:
+        return _REQUEST_LOCK_KEY_TO_PATH[key]
+    if key in (
+        "allocation.nodes",
+        "allocation.mode",
+        "allocation.gpus-per-node",
+        "allocation.cpus-per-node",
+        "allocation.mem-per-node",
+        "slurm.sbatch.time",
+        "queue",
+        "environment",
+    ):
+        return key
+    raise ValueError(f"unknown preset lock key {key!r}")
+
+
+def _zero_memory_string(value: str) -> bool:
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)", value.strip())
+    if match is None:
+        return False
+    try:
+        return Decimal(match.group(1)) == 0
+    except InvalidOperation:  # pragma: no cover - regex guards syntax
+        return False
+
+
+def compare_request_value_to_lock(
+    key: str, supplied: object, lock_value: object
+) -> tuple[bool, object, str]:
+    """Compare one explicitly supplied request value to a canonical lock.
+
+    Returns ``(equal, normalized_value, reason)``.  ``reason`` is ``""`` on
+    equality and otherwise ``value_conflict``, ``unsupported_precision`` or
+    ``invalid_value``.  Precision is never rounded into equality: fractional
+    or sub-minute/sub-MiB values, floats and booleans report
+    ``unsupported_precision``; null/containers report ``invalid_value``.
+    ``key`` accepts allocation override keys (``nodes``, ``mode``,
+    ``gpus-per-node``, ``cpus-per-node``, ``mem-per-node``, ``walltime``) and
+    canonical lock paths.  ``gpus-per-node = 0`` is a valid normalized value
+    when the lock is zero.
+    """
+    canonical = _canonical_lock_path_for_key(str(key))
+    if supplied is None or isinstance(
+        supplied, (list, tuple, dict, set, frozenset)
+    ):
+        return (False, None, "invalid_value")
+    if isinstance(supplied, bool) or isinstance(supplied, float):
+        return (False, None, "unsupported_precision")
+
+    normalized: object
+    if canonical in (
+        "allocation.nodes",
+        "allocation.cpus-per-node",
+        "allocation.gpus-per-node",
+    ):
+        if not isinstance(supplied, int):
+            return (False, None, "invalid_value")
+        if canonical == "allocation.gpus-per-node":
+            if supplied < 0:
+                return (False, None, "invalid_value")
+            if supplied > MAX_POLICY_COUNT:
+                return (False, supplied, "value_conflict")
+            normalized = supplied
+        else:
+            if supplied <= 0:
+                # Zero/smaller counts conflict with the locked value rather
+                # than being rounded or ignored.
+                return (False, supplied, "value_conflict")
+            if supplied > MAX_POLICY_COUNT:
+                return (False, supplied, "value_conflict")
+            normalized = supplied
+    elif canonical == "allocation.mem-per-node":
+        if isinstance(supplied, int):
+            if supplied <= 0:
+                return (False, supplied, "value_conflict")
+            if supplied > MAX_POLICY_MEMORY_MIB:
+                return (False, supplied, "value_conflict")
+            normalized = supplied
+        elif isinstance(supplied, str):
+            try:
+                normalized = parse_memory_mib_exact(
+                    supplied, where="locked mem-per-node"
+                )
+            except ConfigError as exc:
+                message = str(exc).lower()
+                if "without rounding" in message or "precision" in message:
+                    return (False, None, "unsupported_precision")
+                if "at least 1 mib" in message:
+                    if _zero_memory_string(supplied):
+                        return (False, supplied, "value_conflict")
+                    return (False, None, "unsupported_precision")
+                return (False, None, "invalid_value")
+        else:
+            return (False, None, "invalid_value")
+    elif canonical == "allocation.mode":
+        if not isinstance(supplied, str):
+            return (False, None, "invalid_value")
+        normalized = supplied
+    elif canonical == "slurm.sbatch.time":
+        if not isinstance(supplied, str):
+            return (False, None, "invalid_value")
+        try:
+            normalized = parse_duration_minutes_exact(
+                supplied, where="locked walltime"
+            )
+        except ConfigError as exc:
+            message = str(exc).lower()
+            if (
+                "without rounding" in message
+                or "whole minutes" in message
+                or "precision" in message
+            ):
+                return (False, None, "unsupported_precision")
+            if "positive bounded duration" in message:
+                return (False, supplied, "value_conflict")
+            return (False, None, "invalid_value")
+    elif canonical in ("queue", "environment"):
+        if not isinstance(supplied, str):
+            return (False, None, "invalid_value")
+        try:
+            normalized = validate_target_name(supplied)
+        except ConfigError:
+            return (False, None, "invalid_value")
+    else:  # pragma: no cover - guarded by _canonical_lock_path_for_key
+        return (False, None, "invalid_value")
+
+    if normalized == lock_value:
+        return (True, normalized, "")
+    return (False, normalized, "value_conflict")
+
+
+def merge_preset_locks_into_request(
+    explicit_overrides: Mapping[str, object],
+    *,
+    request_locks: Mapping[str, object],
+) -> dict[str, object]:
+    """Merge explicit preset request locks into explicit request overrides.
+
+    Caller-supplied values are compared against the locks after native
+    normalization without rounding; an explicitly supplied equal value is
+    accepted once and a different/unsupported value raises
+    :class:`PresetLockMismatch` with the canonical lock path.  Locks are then
+    injected as the explicit request layer returned to the planner, before
+    queue/environment defaults, resource derivation and full-node clearing.
+    The inputs are never mutated and queue/environment defaults are untouched.
+
+    A zero ``gpus-per-node`` lock is represented by the existing planner's
+    CPU-only derivation path: an explicit equal zero is accepted but no
+    zero override is forwarded to ``compute_plan`` (which preserves strict
+    positivity), and the final plan is checked separately for zero GPUs.
+    """
+    if not isinstance(explicit_overrides, Mapping):
+        raise ConfigError("explicit overrides must be a mapping")
+    if not isinstance(request_locks, Mapping):
+        raise ConfigError("preset request locks must be a mapping")
+
+    normalized_locks: dict[str, object] = {}
+    for key, value in request_locks.items():
+        if not isinstance(key, str) or key not in OVERRIDE_KEYS:
+            path = (
+                _canonical_lock_path_for_key(key)
+                if key in _REQUEST_LOCK_KEY_TO_PATH
+                else str(key)
+            )
+            raise PresetLockMismatch(path, "invalid_value")
+        canonical = _canonical_lock_path_for_key(key)
+        # Validate the canonical lock value shape without coercing caller data.
+        if value is None or isinstance(
+            value, (bool, float, list, tuple, dict, set, frozenset)
+        ):
+            raise PresetLockMismatch(canonical, "invalid_value")
+        normalized_locks[key] = value
+
+    result: dict[str, object] = {}
+    for key, value in explicit_overrides.items():
+        if key not in OVERRIDE_KEYS:
+            raise ConfigError(
+                f"unknown --set key {key!r}; valid keys: {', '.join(OVERRIDE_KEYS)}"
+            )
+        if key in normalized_locks:
+            lock_value = normalized_locks[key]
+            equal, normalized, reason = compare_request_value_to_lock(
+                key, value, lock_value
+            )
+            if not equal:
+                raise PresetLockMismatch(
+                    _canonical_lock_path_for_key(key),
+                    reason or "value_conflict",
+                )
+            if key == "gpus-per-node" and int(lock_value) == 0:
+                continue
+            result[key] = normalized
+        else:
+            result[key] = _normalize_plan_value(key, value, where="--set")
+
+    for key in OVERRIDE_KEYS:
+        if key not in normalized_locks:
+            continue
+        lock_value = normalized_locks[key]
+        if key == "gpus-per-node" and int(lock_value) == 0:
+            continue
+        result[key] = lock_value
+    return result
 
 
 def compute_plan(
