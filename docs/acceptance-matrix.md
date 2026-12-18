@@ -1,6 +1,6 @@
 # Acceptance matrix — computeMCP native Slurm extension
 
-Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final R3 remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088`; final branch-head docs commit `a88a7a40496f470f09e29a1505adc3ce82932cc2`; base `038151ec481913c471556b248d0fe43c4937ab23`; **56 commits, 123 files**; earlier F2 validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, 43 commits / 115 files) · Validation date: 2026-12-18 (UTC for R3; phase-1/F2 2026-12-17). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
+Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final R3 remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088`; docs commits `a88a7a40496f470f09e29a1505adc3ce82932cc2` and final branch-head `f1f9099d47caf961a8656ddaa7ea2cae7b7566f9`; base `038151ec481913c471556b248d0fe43c4937ab23`; **58 commits, 123 files** from base; earlier F2 validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, 43 commits / 115 files) · Validation date: 2026-12-18 (UTC for R3; phase-1/F2 2026-12-17). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
 
 This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Phase-1 final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
 
@@ -507,10 +507,12 @@ collection; later R-F2A/R-F2B/R-F2C additions and the final suite at
 Review source: `computeMCP-PR-52-review.md` (2026-12-18). Product remediation head
 remains `5fbee406f340211ba1a6208fdac4f9aa336dd088` (`c69f37a..5fbee40`: findings 01-12 from
 W1A/W1B/W1C/W2A/W2B/W3A/cfg, W4B integration/e2e acceptance, cfg `a4c7c6d`, docs `5379f71`,
-tests `90e78c3`, and DEF-1 fix `5fbee40`); final branch-head docs commit is
-`a88a7a40496f470f09e29a1505adc3ce82932cc2` (docs-only matrix recording on the
-product-identical tree; a subsequent matrix2 documentation record does not change product or
-tests). Legacy 32-ID and QE01-QE23 rows above are retained; this section records the
+tests `90e78c3`, and DEF-1 fix `5fbee40`); docs commit
+`a88a7a40496f470f09e29a1505adc3ce82932cc2` records R3 final validation on the
+product-identical tree and final branch-head
+`f1f9099d47caf961a8656ddaa7ea2cae7b7566f9` incorporates the R3 rerun, remote `hal` and
+matrix2 documentation evidence without changing product or tests. Legacy 32-ID and QE01-QE23
+rows above are retained; this section records the
 remediation mapping and validation.
 
 ## Validation at final remediation head 5fbee40 (L3-R3, seeded `venv-l3-r3a`)
@@ -578,9 +580,9 @@ remediation mapping and validation.
   loaded legacy targets (`artifacts/r3/l3/config-loader-probe.log`).
 - Range diff-checks and attribution: `git diff --check 038151e..HEAD` and
   `git diff --check c69f37a..HEAD` both exit 0
-  (`artifacts/r3/l3/diff-check-attribution.log`). All **57/57** commits in
-  `038151e..a88a7a4` (56 product commits through `5fbee40` plus the docs commit
-  `a88a7a4`) have author and committer `René Widera <r.widera@hzdr.de>` and
+  (`artifacts/r3/l3/diff-check-attribution.log`). All **58/58** commits in
+  `038151e..f1f9099` (56 product commits through `5fbee40` plus docs commits
+  `a88a7a4` and `f1f9099`) have author and committer `René Widera <r.widera@hzdr.de>` and
   exactly one last-line trailer
   `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>`
   with no trailing blank line. Worktree clean (`git status --porcelain` empty).
@@ -651,9 +653,10 @@ remediation mapping and validation.
   operator-only identity and that agent workloads cannot read or mutate it. Sites unable to
   guarantee protected storage/bind must disable fakeroot writable container provisioning;
   clean mode uses the immutable SIF identity.
-- Module initialization is site-specific: the example's bare `module load` is rejected when
-  `module` is not a shell function; operators must supply their trusted initialization line
-  (for example `source /etc/profile.d/modules.sh && module load ...`). The full login
+- Module initialization is site-specific: a bare `module load` is rejected when `module` is
+  not a shell function (the helpers fail closed); the shipped examples include a trusted
+  initialization line (`source /etc/profile.d/modules.sh`) before `module load`, and
+  operators must supply their site's equivalent in each trusted hook stage. The full login
   environment is not inherited as a workaround.
 - Pending-trust first-pin enrollment for an already-submitted job uses the operator-only local
   `Gateway.adopt_pending_job_host_key(...)` API (admin/operator client, atomic one-time bind,

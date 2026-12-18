@@ -35,7 +35,7 @@ provision_timeout = 960.0
 source = "computemcp-container"
 # deploy-dir = "/scratch/USER/computemcp/bundle"
 # auto-deploy = true
-# provision-env = ["module load apptainer"]
+# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 
 # Node capacities. Illustrative numbers for a mid-sized GPU cluster, not
 # current verified hardware of any specific installation.

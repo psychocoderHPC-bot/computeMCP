@@ -370,7 +370,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # source = "computemcp-container"
 # # deploy-dir = "/scratch/USER/computemcp/bundle"
 # # auto-deploy = true
-# # provision-env = ["module load apptainer", "source /etc/profile.d/spack.sh"]
+# # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer", "source /etc/profile.d/spack.sh"]
 #
 # # Allocatable resources of one compute node (descriptions, not constraints;
 # # all fields are optional).  cpus are Slurm CPUs under the site/SMT policy,
@@ -567,7 +567,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # source = "computemcp-container"
 # deploy-dir = "/scratch/USER/computemcp/bundle"
 # auto-deploy = true
-# provision-env = ["module load apptainer", "source /etc/profile.d/spack.sh"]
+# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer", "source /etc/profile.d/spack.sh"]
 #
 # [targets.X.container]
 # runtime = "apptainer"
