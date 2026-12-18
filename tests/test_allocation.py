@@ -198,8 +198,18 @@ def test_cpu_proportional_uses_default_cpus_without_capacity():
     assert plan.defaults_used is True
 
 
-def test_multi_node_uses_full_by_default():
+def test_legacy_target_rejects_multi_node_without_explicit_max_nodes():
+    """An unchanged legacy target keeps the single-node safety ceiling."""
     target = make_target(node=ROSI_NODE)
+    for nodes in (2, 5000):
+        with pytest.raises(ConfigError, match="exceed max-nodes = 1"):
+            compute_plan(target, {"nodes": nodes})
+
+
+def test_multi_node_uses_full_by_default():
+    target = make_target(
+        node=ROSI_NODE, alloc=AllocationConfig(max_nodes=2)
+    )
     plan = compute_plan(target, {"nodes": 2})
     assert plan.mode == "full"
     assert plan.nodes == 2
@@ -210,7 +220,8 @@ def test_multi_node_uses_full_by_default():
 
 def test_multi_node_accepts_exclusive_configured_policy():
     target = make_target(
-        node=ROSI_NODE, alloc=AllocationConfig(multi_node="exclusive")
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="exclusive", max_nodes=2),
     )
     plan = compute_plan(target, {"nodes": 2})
     assert plan.mode == "exclusive"
@@ -225,7 +236,10 @@ def test_multi_node_only_full_and_exclusive():
 
 
 def test_multi_node_rejects_partial_quantity_override():
-    target = make_target(node=ROSI_NODE, alloc=AllocationConfig(multi_node="full"))
+    target = make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
+    )
     for override in ({"gpus-per-node": 2}, {"cpus-per-node": 12}):
         with pytest.raises(ConfigError, match="conflicts with the multi-node"):
             compute_plan(target, {"nodes": 2, **override})
@@ -241,7 +255,8 @@ def test_multi_node_rejects_explicit_partial_mode():
     and an operator must not get a proportional plan they did not ask for
     while requesting two nodes."""
     target = make_target(
-        node=ROSI_NODE, alloc=AllocationConfig(multi_node="full")
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
     )
     for bad in ("gpu-proportional", "cpu-proportional"):
         with pytest.raises(
@@ -255,7 +270,8 @@ def test_multi_node_honors_explicit_exclusive_mode():
     a different multi-node policy: exclusive intent (and hence the
     --exclusive flag) must reach the plan and the mappings."""
     target = make_target(
-        node=ROSI_NODE, alloc=AllocationConfig(multi_node="full")
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
     )
     plan = compute_plan(target, {"nodes": 2, "mode": "exclusive"})
     assert plan.mode == "exclusive"
@@ -269,7 +285,8 @@ def test_multi_node_honors_explicit_exclusive_mode():
 
 def test_multi_node_honors_explicit_full_mode():
     target = make_target(
-        node=ROSI_NODE, alloc=AllocationConfig(multi_node="exclusive")
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="exclusive", max_nodes=2),
     )
     plan = compute_plan(target, {"nodes": 2, "mode": "full"})
     assert plan.mode == "full"
@@ -285,6 +302,13 @@ def test_max_nodes_ceiling_enforced():
     compute_plan(target, {"nodes": 2})
     with pytest.raises(ConfigError, match="exceed max-nodes"):
         compute_plan(target, {"nodes": 3})
+    # The absolute protocol ceiling still rejects one above the helper bound.
+    unlimited = make_target(
+        node=ROSI_NODE, alloc=AllocationConfig(max_nodes=100000)
+    )
+    compute_plan(unlimited, {"nodes": 2})
+    with pytest.raises(ConfigError, match="supported maximum of 100000"):
+        compute_plan(unlimited, {"nodes": 100001})
 
 
 def test_capacity_ceiling_rejects_request_above_capacity():
@@ -475,7 +499,8 @@ def test_no_slurm_block_never_conflicts():
 
 def test_multi_node_full_rejects_memory_override():
     target = make_target(
-        node=ROSI_NODE, alloc=AllocationConfig(multi_node="full")
+        node=ROSI_NODE,
+        alloc=AllocationConfig(multi_node="full", max_nodes=2),
     )
     with pytest.raises(ConfigError, match="conflicts with the multi-node"):
         compute_plan(target, {"nodes": 2, "mem-per-node": "100G"})

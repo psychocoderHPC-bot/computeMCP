@@ -706,16 +706,26 @@ def build_provision_env(target: TargetConfig, plan, sbatch_args, srun_args) -> d
     argument per newline with no trailing newline; an empty string means an
     empty argument list.  The two stages are rendered independently and never
     copied between each other.  Numeric per-node fields become an empty string
-    when the plan has no value; ``COMPUTEMCP_NODES``, ``COMPUTEMCP_EXCLUSIVE``
-    and ``COMPUTEMCP_MODE`` are always concrete.
+    when the plan has no value; ``COMPUTEMCP_NODES``, ``COMPUTEMCP_MAX_NODES``,
+    ``COMPUTEMCP_EXCLUSIVE`` and ``COMPUTEMCP_MODE`` are always concrete.
+    ``COMPUTEMCP_MAX_NODES`` carries the target's configured node ceiling and
+    defaults to the legacy single-node ceiling of 1.
     """
     def _num(value) -> str:
         return "" if value is None else str(value)
 
+    allocation = getattr(target, "allocation", None)
+    configured_max_nodes = (
+        allocation.max_nodes if allocation is not None else None
+    )
+    max_nodes = (
+        configured_max_nodes if configured_max_nodes is not None else 1
+    )
     env = {
         "COMPUTEMCP_SBATCH_ARGS": "\n".join(sbatch_args),
         "COMPUTEMCP_SRUN_ARGS": "\n".join(srun_args),
         "COMPUTEMCP_NODES": str(plan.nodes),
+        "COMPUTEMCP_MAX_NODES": str(max_nodes),
         "COMPUTEMCP_CPUS_PER_NODE": _num(plan.cpus_per_node),
         "COMPUTEMCP_GPUS_PER_NODE": _num(plan.gpus_per_node),
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": _num(plan.memory_per_node_mib),

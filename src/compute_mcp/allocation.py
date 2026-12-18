@@ -58,6 +58,9 @@ PROTOCOL_OPTIONS = ("parsable", "quiet", "wrap")
 #: ``--set`` keys accepted by :func:`compute_plan`.
 OVERRIDE_KEYS = ("nodes", "gpus-per-node", "cpus-per-node", "mem-per-node", "mode")
 
+#: Absolute node-count ceiling shared with the typed helper and provisioner.
+MAX_ALLOCATION_NODES = 100000
+
 #: Default keys merged by :func:`merge_plan_defaults`.  Walltime is resolved
 #: separately by the policy layer; a ``walltime`` entry in a defaults mapping
 #: is validated and origin-tracked but never forwarded as a ``--set`` override.
@@ -657,7 +660,10 @@ def compute_plan(
       count (initially CPU-only targets).
     - ``full``/``exclusive``: the complete configured per-node capacities, with
       the exclusivity intent only for ``exclusive``.
-    - ``max-nodes`` bounds the requested node count.
+    - ``max-nodes`` bounds the requested node count.  Without it a target
+      keeps the legacy single-node ceiling of 1; named queue profiles supply
+      their own effective bound.
+    - ``MAX_ALLOCATION_NODES`` is the absolute ceiling for every target.
     """
     allocation = target.allocation
     node = target.node
@@ -686,8 +692,24 @@ def compute_plan(
         nodes = parsed["nodes"]
     else:
         nodes = 1  # one node is the default
-    max_nodes = allocation.max_nodes if allocation is not None else None
-    if max_nodes is not None and nodes > max_nodes:
+    if nodes > MAX_ALLOCATION_NODES:
+        raise ConfigError(
+            f"target {target.name!r}: requested {nodes} nodes exceed "
+            f"the supported maximum of {MAX_ALLOCATION_NODES}"
+        )
+    configured_max_nodes = (
+        allocation.max_nodes if allocation is not None else None
+    )
+    max_nodes = (
+        configured_max_nodes if configured_max_nodes is not None else 1
+    )
+    if nodes > max_nodes:
+        if configured_max_nodes is None:
+            raise ConfigError(
+                f"target {target.name!r}: requested {nodes} nodes exceed "
+                f"max-nodes = 1; multi-node allocation requires "
+                f"allocation.max-nodes or a queue profile"
+            )
         raise ConfigError(
             f"target {target.name!r}: requested {nodes} nodes exceed "
             f"max-nodes = {max_nodes}"

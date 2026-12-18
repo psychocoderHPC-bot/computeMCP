@@ -1665,6 +1665,7 @@ def _load_slurm_config(
     node: NodeConfig | None = None,
     allocation: AllocationConfig | None = None,
     strict: bool = False,
+    target_policy_enabled: bool = False,
 ) -> SlurmConfig | None:
     """Split the per-target ``[slurm]`` table into stages and policy."""
     if value is None:
@@ -1694,7 +1695,11 @@ def _load_slurm_config(
         name, "srun", value.get("srun"), value.get("srun-map")
     )
     policy_enabled = bool(present_new)
-    if (strict or policy_enabled) and (sbatch_stage or srun_stage):
+    # Managed-stage restrictions belong to a target that itself opted into
+    # policy configuration, never to a legacy target merely because another
+    # target made the merged file strict.
+    managed_stage = policy_enabled or target_policy_enabled
+    if managed_stage and (sbatch_stage or srun_stage):
         if sbatch_stage is not None:
             _validate_policy_stage_controls(
                 sbatch_stage.options,
@@ -2366,6 +2371,7 @@ _STRICT_TARGET_KEYS = frozenset(
         "idle_stop",
         "cluster_id",
         "cluster-id",
+        "proxy_jump",
     }
 )
 
@@ -2519,6 +2525,7 @@ def _load_target(
         node=node,
         allocation=allocation,
         strict=strict,
+        target_policy_enabled=any(key in value for key in NEW_TARGET_KEYS),
     )
     if slurm is not None and slurm.cluster_id is not None:
         if target_cluster_id is not None:

@@ -181,6 +181,7 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_CORRELATION_TOKEN",
         "COMPUTEMCP_SBATCH_ARGS",
         "COMPUTEMCP_NODES",
+        "COMPUTEMCP_MAX_NODES",
         "COMPUTEMCP_EXCLUSIVE",
         "COMPUTEMCP_MODE",
         "COMPUTEMCP_CONTAINER_CPUS",
@@ -3252,6 +3253,9 @@ def _validate_submit_settings_match(options, settings, fields):
     nodes = _require_option_int(options, "nodes")
     if _expected_int("COMPUTEMCP_NODES") != nodes:
         raise RequestRejected("constraint_mismatch")
+    if "COMPUTEMCP_MAX_NODES" in settings:
+        if nodes > _expected_int("COMPUTEMCP_MAX_NODES"):
+            raise RequestRejected("constraint_mismatch")
     cpu_names = [name for name in CPU_SBATCH_OPTIONS if name in options]
     if len(cpu_names) != 1:
         raise RequestRejected("constraint_mismatch")

@@ -3478,6 +3478,7 @@ def test_build_provision_env_exact_contract():
     env = build_provision_env(target, plan, sbatch, srun)
     assert env["COMPUTEMCP_SYSTEM"] == "hal"
     assert env["COMPUTEMCP_NODES"] == "1"
+    assert env["COMPUTEMCP_MAX_NODES"] == "1"
     assert env["COMPUTEMCP_CPUS_PER_NODE"] == "12"
     assert env["COMPUTEMCP_GPUS_PER_NODE"] == "2"
     assert env["COMPUTEMCP_MEMORY_PER_NODE_MIB"] == "189000"
@@ -3495,6 +3496,23 @@ def test_build_provision_env_exact_contract():
     assert env["COMPUTEMCP_BUILD_LOCATION"] == "login"
     # The container hop dials this account; the helper creates/AllowUsers it.
     assert env["COMPUTEMCP_SSH_USER"] == "ubuntu"
+
+
+def test_build_provision_env_carries_explicit_max_nodes():
+    from compute_mcp.allocation import compute_plan, render_args
+    from compute_mcp.config import AllocationConfig
+    from compute_mcp.gateway import build_provision_env
+
+    target = _allocation_target(
+        allocation=AllocationConfig(
+            single_node="gpu-proportional", max_nodes=4
+        )
+    )
+    plan = compute_plan(target, {"nodes": 2})
+    sbatch, srun = render_args(target, plan)
+    env = build_provision_env(target, plan, sbatch, srun)
+    assert env["COMPUTEMCP_NODES"] == "2"
+    assert env["COMPUTEMCP_MAX_NODES"] == "4"
 
 
 def test_build_provision_env_emits_container_user_override():

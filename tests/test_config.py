@@ -260,6 +260,32 @@ def test_proxy_jump_rejected_for_direct():
         parse_config(raw)
 
 
+def test_proxy_jump_accepted_under_strict_v1_policy():
+    raw = _policy_raw()
+    target = raw["targets"]["rosi"]
+    target["transport"] = "tunnel"
+    target["ssh_targets"] = ["rosi"]
+    target["proxy_jump"] = "rosi5"
+    cfg = parse_config(raw)
+    assert cfg.targets["rosi"].transport.proxy_jump == "rosi5"
+    # The closed schema still rejects genuinely unknown target keys.
+    raw = _policy_raw()
+    target = raw["targets"]["rosi"]
+    target["transport"] = "tunnel"
+    target["ssh_targets"] = ["rosi"]
+    target["proxy_jump"] = "rosi5"
+    target["unknown_target_key"] = 1
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
+
+
+def test_proxy_jump_direct_rejected_under_strict_v1_policy():
+    raw = _policy_raw()
+    raw["targets"]["rosi"]["proxy_jump"] = "rosi5"
+    with pytest.raises(ConfigError, match="proxy_jump"):
+        parse_config(raw)
+
+
 def test_provision_command_parsed():
     cfg = parse_config(base_raw(provision_command=["/bin/prov.sh", "--x"]))
     assert cfg.targets["hal"].provision_command == ("/bin/prov.sh", "--x")
@@ -1876,6 +1902,53 @@ def test_c01_policy_opt_in_switches_root_target_client_and_slurm_to_strict():
     # Duplicate legacy alias spellings are rejected once policy is enabled.
     raw = _policy_raw(target_overrides={"root_mode": "clean", "root-mode": "clean"})
     with pytest.raises(ConfigError, match="alias"):
+        parse_config(raw)
+
+
+def _mixed_legacy_policy_raw(stage_option):
+    raw = _policy_raw()
+    raw["targets"]["legacy"] = {
+        "transport": "direct",
+        "user": "agent",
+        "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+        "slurm": {
+            "sbatch": {"partition": "gpu", **stage_option},
+            "srun": {"ntasks-per-node": 1},
+        },
+    }
+    return raw
+
+
+@pytest.mark.parametrize(
+    "stage_option",
+    [
+        {"export": "NONE"},
+        {"reservation": "maintenance"},
+        {"time": "1-12"},
+    ],
+)
+def test_legacy_stage_syntax_survives_mixed_strict_config(stage_option):
+    cfg = parse_config(_mixed_legacy_policy_raw(stage_option))
+    legacy = cfg.targets["legacy"]
+    assert legacy.slurm is not None
+    for key, value in stage_option.items():
+        assert legacy.slurm.sbatch.options[key] == value
+    # The policy target in the same file still loads.
+    assert cfg.targets["rosi"].slurm_policy is not None
+
+
+@pytest.mark.parametrize(
+    "stage_option",
+    [
+        {"export": "NONE"},
+        {"reservation": "maintenance"},
+        {"time": "1-12"},
+    ],
+)
+def test_policy_target_still_enforces_managed_stage_controls(stage_option):
+    raw = _policy_raw()
+    raw["targets"]["rosi"]["slurm"]["sbatch"].update(stage_option)
+    with pytest.raises(ConfigError, match="not permitted|time must be"):
         parse_config(raw)
 
 

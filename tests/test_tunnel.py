@@ -9,7 +9,13 @@ import socket
 
 import pytest
 
-from compute_mcp.config import BundleConfig, SSHConfig, TargetConfig, TransportConfig
+from compute_mcp.config import (
+    BundleConfig,
+    SSHConfig,
+    TargetConfig,
+    TransportConfig,
+    parse_config,
+)
 from compute_mcp.ssh_backend import SSHError, make_factor_prompter
 from compute_mcp.tunnel import (
     JobRouteTunnel,
@@ -485,6 +491,69 @@ async def test_open_for_route_without_proxy_jump_is_single_hop(monkeypatch):
     try:
         assert dialed == ["hal"]
         assert resolved == ["hal"]
+    finally:
+        await tunnel.stop()
+
+
+@pytest.mark.parametrize("schema", ["strict-v1", "v2"])
+async def test_connect_uses_proxy_jump_from_strict_and_v2_configs(
+    schema, monkeypatch
+):
+    host_pin = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+    if schema == "strict-v1":
+        raw = {
+            "resource_pools": {},
+            "clients": {"alpaca": {"token": "secret", "targets": ["hal"]}},
+            "targets": {
+                "hal": {
+                    "ssh_targets": ["hal"],
+                    "user": "agent",
+                    "host_key_sha256": host_pin,
+                    "proxy_jump": "jump_alias",
+                }
+            },
+        }
+    else:
+        raw = {
+            "config-version": 2,
+            "clients": {
+                "alpaca": {"token": "secret", "access": {"hal": {}}}
+            },
+            "targets": {
+                "hal": {
+                    "ssh_targets": ["hal"],
+                    "user": "agent",
+                    "host_key_sha256": host_pin,
+                    "proxy_jump": "jump_alias",
+                }
+            },
+        }
+    target = parse_config(raw).targets["hal"]
+    routes = {"hal": _hop("hal"), "jump_alias": _hop("jump_alias")}
+    resolved = []
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        resolved.append(alias)
+        return routes[alias]
+
+    dialed = []
+
+    async def fake_dial_hop(info, **kwargs):
+        dialed.append(info["alias"])
+        return _FakeConn((info["hostname"], info["port"]))
+
+    async def fake_probe(host, port, timeout=8.0):
+        return True
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel._dial_hop", fake_dial_hop)
+    monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+
+    mgr = TunnelManager(SSHConfig(internal_port_min=31760, internal_port_max=31770))
+    tunnel = await mgr.open_for_route(target, "hal", 31760)
+    try:
+        assert dialed == ["jump_alias", "hal"]
+        assert set(resolved) == {"hal", "jump_alias"}
     finally:
         await tunnel.stop()
 

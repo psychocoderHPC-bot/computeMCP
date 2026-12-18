@@ -668,12 +668,23 @@ fi
 
 # --- Validation -------------------------------------------------------------
 # The gateway validates policy node caps; repeat a strict positive bound here
-# before any scheduler call so a malformed environment fails closed.  A
-# multi-node allocation keeps the existing provisioning lifecycle: the
-# container and relay run on the first allocated node; per-node container steps
-# and system MPI remain deferred.
+# before any scheduler call so a malformed environment fails closed.  Legacy
+# targets without an explicit node ceiling stay at one node; only an explicit
+# allocation.max-nodes (or a queue profile's effective bound) is passed as
+# COMPUTEMCP_MAX_NODES.  Multi-node allocation keeps the existing provisioning
+# lifecycle: the container and relay run on the first allocated node;
+# per-node container steps and system MPI remain deferred.
+MAX_NODES="${COMPUTEMCP_MAX_NODES:-1}"
 if ! [[ "$NODES" =~ ^[1-9][0-9]{0,5}$ ]] || (( NODES > 100000 )); then
     echo "Invalid node count: $NODES (expected 1..100000)" >&2
+    exit 2
+fi
+if ! [[ "$MAX_NODES" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "Invalid maximum node count: $MAX_NODES (expected a positive integer)" >&2
+    exit 2
+fi
+if (( NODES > MAX_NODES )); then
+    echo "Invalid node count: $NODES (exceeds configured maximum $MAX_NODES)" >&2
     exit 2
 fi
 for VALUE in "$CONTAINER_PORT" "$SSH_WAIT_SECONDS" "$PORT" "$WAIT_SECONDS"; do

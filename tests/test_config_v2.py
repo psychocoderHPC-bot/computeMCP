@@ -2530,3 +2530,27 @@ def test_v2_build_revision_validation_fail_closed_and_absent_default():
     ] = "r1"
     with pytest.raises(ConfigError, match="use 'build-revision'"):
         parse_config(raw)
+
+
+def test_proxy_jump_allowed_in_v2_canonical_and_direct_rejected():
+    raw = _v2_raw()
+    raw["targets"]["site"]["proxy_jump"] = "rosi5"
+    config = parse_config(raw)
+    transport = config.targets["site"].transport
+    assert transport.kind == "tunnel"
+    assert transport.proxy_jump == "rosi5"
+
+    # A genuinely unknown target key stays closed-schema in v2.
+    raw = _v2_raw()
+    raw["targets"]["site"]["proxy_jump"] = "rosi5"
+    raw["targets"]["site"]["unknown_target_key"] = 1
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(raw)
+
+    # Direct transport still rejects a proxy jump in v2.
+    raw = _v2_raw()
+    raw["targets"]["site"]["proxy_jump"] = "rosi5"
+    raw["targets"]["site"]["transport"] = "direct"
+    raw["targets"]["site"]["ssh_targets"] = []
+    with pytest.raises(ConfigError, match="proxy_jump"):
+        parse_config(raw)
