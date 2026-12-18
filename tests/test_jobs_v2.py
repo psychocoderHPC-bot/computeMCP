@@ -3,11 +3,10 @@
 # SPDX-License-Identifier: ISC
 """Canonical config-v2 jobs, quota, usage, replay and shared accounting tests.
 
-Covers the J1F acceptance parts: schema-3 job records, access-tree derived
-target/queue/environment caps, sanitized ``usage_report``, v2 shared vs
-private displayed accounting, QE06, QE13, QE21 and QE22 quota behaviour.
-All fixtures are synthetic; no live scheduler or network is touched, and
-correctness never relies on sleeps.
+Covers schema-3 job records, access-tree derived target/queue/environment caps,
+sanitized ``usage_report``, v2 shared vs private displayed accounting, and
+quota behaviour. All fixtures are synthetic; no live scheduler or network is
+touched, and correctness never relies on sleeps.
 """
 
 from __future__ import annotations
@@ -2284,7 +2283,7 @@ def test_qe22_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
 def test_multiline_compute_provision_env_allowed_and_non_allowlisted_newline_rejected(
     tmp_path,
 ):
-    """Defect 1: config v2 multi-line compute hooks survive admission/dispatch."""
+    """Config v2 multi-line compute hooks survive admission/dispatch."""
     _cfg, snapshot = snapshot_for(v2_raw())
     manager, scheduler, store = make_manager(tmp_path / "multiline")
 
@@ -2350,11 +2349,11 @@ def test_multiline_compute_provision_env_allowed_and_non_allowlisted_newline_rej
 
 
 # ---------------------------------------------------------------------------
-# Remediation 07/11: pending pin binding, readiness phases, store snapshot
+# Pending pin binding, readiness phases and store snapshot
 # ---------------------------------------------------------------------------
 
 
-def test_remediation_07_identity_binding_digest_revision_and_one_time_flag(tmp_path):
+def test_identity_binding_digest_revision_and_one_time_flag(tmp_path):
     identity = {
         "target": "site",
         "queue": "q1",
@@ -2555,7 +2554,7 @@ def test_remediation_07_identity_binding_digest_revision_and_one_time_flag(tmp_p
     assert jobs.job_readiness(endpoint).scheduler_running is False
 
 
-def test_remediation_11_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition(
+def test_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition(
     tmp_path, monkeypatch
 ):
     raw = v2_raw()

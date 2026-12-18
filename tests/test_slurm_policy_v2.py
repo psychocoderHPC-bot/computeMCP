@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Queue-local environment policy v2 acceptance tests (P1F).
+"""Queue-local environment policy v2 and resolver tests.
 
-Test names carry the follow-up acceptance ID (QE01-QE05, QE14, QE19-QE23)
-for the policy, selection, precedence, access, stub and capability portions.
-Config parsing (C1F), allocation helpers (A1F), jobs (J1F) and end-to-end
-interfaces are covered by their owning nodes; these tests exercise the frozen
-policy types and the pure resolver only (no scheduler, network or RPC).
+Covers policy types, selection, precedence, access, stubs and capabilities via
+the pure resolver only (no scheduler, network or RPC). Config parsing,
+allocation helpers, jobs and end-to-end interfaces are covered by their own
+test modules.
 """
 
 from __future__ import annotations
@@ -857,7 +856,7 @@ def test_qe03_example_e_table_cpu_only_caps_full_node_conflicts_no_remote(
         with pytest.raises(PolicyError):
             _plan(snapshot, queue="gpu-v100", **bad)
 
-    # The max-nodes check in the A1F merge helper is translated at the
+    # The max-nodes check in the allocation merge helper is translated at the
     # resolver boundary instead of leaking a raw ConfigError.
     with pytest.raises(PlanInvalid) as excinfo:
         _plan(snapshot, queue="gpu-v100", overrides={"nodes": 3})
@@ -2115,7 +2114,7 @@ def test_qe23_fixture_roundtrip_capability_immutability_and_legacy_parser():
     assert "submit" in legacy_payload["operations"]
     assert legacy_payload["queue_profiles"] == {}
     # Legacy v1 grants still resolve and reject an environment selector rather
-    # than silently ignoring it (v2-only parser strictness is owned by C1F).
+    # than silently ignoring it (v2 parser strictness is covered by config tests).
     legacy_plan = resolve_effective_plan(
         legacy_snapshot,
         PlanInput(principal="legacy", target="legacy"),
@@ -2136,10 +2135,10 @@ def test_qe23_fixture_roundtrip_capability_immutability_and_legacy_parser():
     assert excinfo.value.code == "invalid_request"
 
 
-# -- Finding 10: versioned build manifest / generation identity -------------
+# -- Versioned build manifest / generation identity -------------------------
 
 
-def test_remediation_10_login_build_depends_on_login_setup_compute_runtime_edit_does_not():
+def test_login_build_depends_on_login_setup_compute_runtime_edit_does_not():
     _cfg, _snapshot, target = _fixture()
     policy = _complete_policy()
     profile = policy.queues["gpu-v100"]
@@ -2183,7 +2182,7 @@ def test_remediation_10_login_build_depends_on_login_setup_compute_runtime_edit_
     )
 
 
-def test_remediation_10_compute_build_depends_on_compute_setup_login_edit_does_not():
+def test_compute_build_depends_on_compute_setup_login_edit_does_not():
     _cfg, _snapshot, target = _fixture()
     policy = _complete_policy()
     profile = policy.queues["gpu-v100"]
@@ -2241,7 +2240,7 @@ def test_remediation_10_compute_build_depends_on_compute_setup_login_edit_does_n
     ) != manifest["build_setup_digest"]
 
 
-def test_remediation_10_build_revision_rotates_mutable_tag_and_digest_pin_is_verified():
+def test_build_revision_rotates_mutable_tag_and_digest_pin_is_verified():
     _cfg, _snapshot, target = _fixture()
     policy = _complete_policy()
     profile = policy.queues["gpu-v100"]

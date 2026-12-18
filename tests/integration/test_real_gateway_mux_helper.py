@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""TST-1: one combined Gateway HTTP + real mux + real ops helper test.
+"""Combined Gateway HTTP + real mux + real ops helper integration test.
 
 This integration test drives real Gateway HTTP routes through the real
 bundled ``computemcp-mux.py`` subprocess and the real bundled
 ``computemcp-slurm-ops.py`` helper against the stateful FakeSlurm scheduler.
 It covers:
 
-* a slow (>15 s) login ``prepare`` during SUBMIT proving JOB-5 timeout
+* a slow (>15 s) login ``prepare`` during SUBMIT proving timeout
   propagation end-to-end (gateway provision_timeout -> mux -> helper);
 * real-shaped squeue/sinfo rows (partition list, pipe in job name,
   node-state suffixes, parenthesized GRES, one malformed row among good

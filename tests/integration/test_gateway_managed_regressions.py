@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3 remediation gateway regressions through HTTP, CLI and MCP.
+"""Managed gateway regressions through HTTP, CLI and MCP.
 
-Covers finding 01 (exact managed identity across two targets + terminal
-history/restart), 03 (known-ID binding verification and zero-cancel on
-mismatch), 06 (deterministic poll/stop/attach barriers at the gateway) and 08
-(timezone/unknown/cancelled-before-start accounting parity between lifecycle and
-inspection).  Finding 11's CLI/MCP unavailable surface is checked as well.
+Covers exact managed identity across two targets with terminal history and
+restart, known-ID binding verification and zero-cancel on mismatch,
+deterministic poll/stop/attach barriers at the gateway, timezone, unknown and
+cancelled-before-start accounting parity between lifecycle and inspection, and
+the CLI/MCP unavailable surface.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import pytest
 
 import i1_helpers as H
 import qe_helpers as Q
-import r3_helpers as R
+import managed_regression_helpers as R
 from compute_mcp import jobs as jobcore
 
 
@@ -36,7 +36,7 @@ async def _wait_event(event: asyncio.Event) -> None:
 
 
 @pytest.mark.parametrize("order", ["forward", "reversed"])
-async def test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart(
+async def test_two_targets_terminal_history_http_cli_mcp_restart(
     tmp_path, order
 ):
     raw = R.two_target_raw(tmp_path, pool_limit=8)
@@ -171,7 +171,7 @@ async def test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart(
         await env2.gw.stop()
 
 
-async def test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match(
+async def test_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match(
     tmp_path,
 ):
     raw = R.managed_raw(tmp_path, pool_limit=2)
@@ -340,7 +340,7 @@ async def test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_c
         await env.gw.stop()
 
 
-async def test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact(
+async def test_barrier_poll_stop_terminal_attach_no_revert_counters_exact(
     tmp_path,
 ):
     raw = R.managed_raw(tmp_path, pool_limit=3)
@@ -533,7 +533,7 @@ def _offset_iso(ts: float, hours: int) -> str:
     return datetime.fromtimestamp(ts, tz=tz).isoformat()
 
 
-async def test_remediation_08_timezone_unknown_cancelled_before_start_lifecycle_inspection_parity(
+async def test_timezone_unknown_cancelled_before_start_lifecycle_inspection_parity(
     tmp_path, monkeypatch
 ):
     raw = R.managed_raw(tmp_path, pool_limit=20)
@@ -663,7 +663,7 @@ async def test_remediation_08_timezone_unknown_cancelled_before_start_lifecycle_
         await env.gw.stop()
 
 
-async def test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked(
+async def test_cli_mcp_preview_status_unavailable_admission_blocked(
     tmp_path,
 ):
     raw = Q.v2_raw()

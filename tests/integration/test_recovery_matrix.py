@@ -416,7 +416,7 @@ async def test_q03_managed_recovery_mismatch_and_ambiguity_fail_closed(
 
 
 @pytest.mark.parametrize("observation_path", ["squeue", "sacct"])
-async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
+async def test_real_helper_binding_recovery_squeue_and_sacct(
     tmp_path, fake_slurm_env, observation_path
 ):
     fake_slurm = fake_slurm_env
@@ -459,7 +459,7 @@ async def test_r11_real_helper_binding_recovery_squeue_and_sacct(
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=H.auth(H.A_TOKEN),
-                json={"queue": "short", "request_id": "r11-real-helper"},
+                json={"queue": "short", "request_id": "real-helper"},
             )
             assert resp.status >= 500, (resp.status, await resp.text())
             gw.jobs._phase_hook = None

@@ -825,7 +825,7 @@ async def test_qe21_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero(
         await restarted.gw.stop()
 
 
-async def test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked(
+async def test_preview_status_unavailable_not_zero_usage_and_admission_blocked(
     tmp_path, monkeypatch
 ):
     import threading

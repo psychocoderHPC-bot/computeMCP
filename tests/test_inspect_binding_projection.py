@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3 remediation regressions for inspection binding, projection and timing.
+"""Inspection binding, projection and timing regression tests.
 
-Covers review findings 03/04/05/08 at the inspection boundary using the real
-helper parsers for formatted rows, the offline FakeSlurm renderer and stub
-transports only.  No live scheduler, SSH login or credentials are used.
+Exercises the inspection boundary using the real helper parsers for formatted
+rows, the offline FakeSlurm renderer and stub transports only. No live
+scheduler, SSH login or credentials are used.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _helper_module():
         / "computemcp-slurm-ops.py"
     )
     spec = importlib.util.spec_from_file_location(
-        "computemcp_slurm_ops_r3_inspect", str(path)
+        "computemcp_slurm_ops_inspect_binding", str(path)
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -73,7 +73,7 @@ def _fake_slurm_module():
         / "fake_slurm.py"
     )
     spec = importlib.util.spec_from_file_location(
-        "fake_slurm_r3_inspect", str(path)
+        "fake_slurm_inspect_binding", str(path)
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -133,7 +133,7 @@ async def _service_with_rows(tmp_path, rows):
 # ---------------------------------------------------------------------------
 
 
-async def test_r3_03_jobs_inventory_binding_identity_comment_and_redaction(
+async def test_jobs_inventory_binding_identity_comment_and_redaction(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "jobs", [])
@@ -143,7 +143,7 @@ async def test_r3_03_jobs_inventory_binding_identity_comment_and_redaction(
         slurm_job_id="500",
         partition="gpu",
         queue="long",
-        request_id="r3-jobs-binding",
+        request_id="inspect-jobs-binding",
     )
     row = base.managed_job(rec)
 
@@ -244,7 +244,7 @@ async def test_r3_03_jobs_inventory_binding_identity_comment_and_redaction(
     assert "foreign-job" not in json.dumps(mixed.to_dict())
 
 
-async def test_r3_08_accounting_identity_timezone_dst_unknown_and_parity(
+async def test_accounting_identity_timezone_dst_unknown_and_parity(
     tmp_path,
 ):
     helper = _helper_module()
@@ -261,7 +261,7 @@ async def test_r3_08_accounting_identity_timezone_dst_unknown_and_parity(
         state="terminal",
         created_at=base_created,
         terminal_at=terminal,
-        request_id="r3-acct-main",
+        request_id="inspect-acct-main",
     )
 
     async def project(row):
@@ -327,7 +327,7 @@ async def test_r3_08_accounting_identity_timezone_dst_unknown_and_parity(
         state="terminal",
         created_at=_epoch("2024-03-10T06:28:00Z"),
         terminal_at=_epoch("2024-03-10T07:40:00Z"),
-        request_id="r3-acct-dst",
+        request_id="inspect-acct-dst",
     )
     dst_now = _epoch("2024-03-10T07:45:00Z")
     dst_row = helper.parse_sacct_rows(
@@ -478,7 +478,7 @@ async def test_r3_08_accounting_identity_timezone_dst_unknown_and_parity(
 # ---------------------------------------------------------------------------
 
 
-async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
+async def test_projection_real_helper_rows_nodelist_states_and_arrays(
     tmp_path,
 ):
     helper = _helper_module()
@@ -491,7 +491,7 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
             slurm_job_id=sid,
             partition="gpu",
             queue="long",
-            request_id=f"r3-proj-{sid}",
+            request_id=f"inspect-proj-{sid}",
         )
         for sid in ("10001", "10002", "10003")
     }
@@ -617,7 +617,7 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
         slurm_job_id="500",
         partition="gpu",
         queue="long",
-        request_id="r3-proj-diag",
+        request_id="inspect-proj-diag",
     )
 
     async def diagnose(rows):
@@ -674,7 +674,7 @@ async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
 # ---------------------------------------------------------------------------
 
 
-async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
+async def test_state_normalization_and_diagnose_accounting_outputs(
     tmp_path,
 ):
     env = await _service_with_rows(tmp_path / "states", [])
@@ -684,7 +684,7 @@ async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
         slurm_job_id="500",
         partition="gpu",
         queue="long",
-        request_id="r3-state-diag",
+        request_id="inspect-state-diag",
     )
 
     async def diagnose(row):
@@ -756,7 +756,7 @@ async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
         partition="gpu",
         queue="long",
         state="terminal",
-        request_id="r3-state-acct",
+        request_id="inspect-state-acct",
     )
     for raw_state, expected_state in (
         ("DEADLINE", "DEADLINE"),
@@ -833,7 +833,7 @@ async def test_slm1_gateway_jobs_isolates_bad_rows_and_fails_closed_on_spoof(
         slurm_job_id="500",
         partition="gpu",
         queue="long",
-        request_id="r6-slm1-iso",
+        request_id="slm1-iso",
     )
     good = base.managed_job(rec)
 

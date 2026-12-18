@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3 remediation regressions through the real bundled helper and FakeSlurm.
+"""Helper and gateway regressions through the real bundled helper and FakeSlurm.
 
-Findings 04 (real squeue rows/nodelist/arrays + attach), 05 (missing-ID
-accounting fallback, state normalization, requeue/unavailable, release once)
-and 12 (stdout/stderr separation, ack ambiguity, estimate, timeout) are
-exercised through the real Gateway HTTP routes and real shell-helper parser
-against the stateful FakeSlurm scheduler; no live cluster is contacted.
+Real squeue rows, nodelists, arrays and attach; missing-ID accounting fallback,
+state normalization, requeue/unavailable and release once; stdout/stderr
+separation, ack ambiguity, estimate and timeout are exercised through the real
+Gateway HTTP routes and real shell-helper parser against the stateful FakeSlurm
+scheduler; no live cluster is contacted.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def _squeue_row(
     )
 
 
-async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_attach(
+async def test_real_helper_rows_projection_arrays_and_managed_attach(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -239,7 +239,7 @@ async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_att
         await env.gw.stop()
 
 
-async def test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot(
+async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -400,7 +400,7 @@ async def test_remediation_05_real_helper_missing_id_sacct_fallback_states_reque
         await env.gw.stop()
 
 
-async def test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout(
+async def test_real_helper_stdout_stderr_separation_ack_estimate_timeout(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -515,7 +515,7 @@ async def test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_
         await env.gw.stop()
 
 
-async def test_remediation_12_test_only_estimate_gateway_propagation(
+async def test_test_only_estimate_gateway_propagation(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -556,7 +556,7 @@ async def test_remediation_12_test_only_estimate_gateway_propagation(
         await env.gw.stop()
 
 
-async def test_r3_a1_test_only_estimate_status_gateway_http_cli(
+async def test_test_only_estimate_status_gateway_http_cli(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -677,7 +677,7 @@ async def test_r3_a1_test_only_estimate_status_gateway_http_cli(
         await env.gw.stop()
 
 
-async def test_remediation_12_submit_timeout_is_unknown_single_invocation(
+async def test_submit_timeout_is_unknown_single_invocation(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env

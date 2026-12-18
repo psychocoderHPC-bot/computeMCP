@@ -380,45 +380,7 @@ async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         assert "--environment" in view_help.stdout, view
 
     # Existing documentation contract fixture still loads through the real
-    # loader, and the acceptance matrix documents both legacy and QE IDs.
+    # loader.
     example_cfg = load_config(REPO / "config.example.toml")
     assert example_cfg.clients and example_cfg.targets
     assert example_cfg.policy_snapshot is not None
-    matrix = (REPO / "docs" / "acceptance-matrix.md").read_text(encoding="utf-8")
-    for qe in (f"QE{i:02d}" for i in range(1, 24)):
-        assert qe in matrix, qe
-    for legacy_id in (
-        "C01",
-        "C02",
-        "C03",
-        "C04",
-        "C05",
-        "P01",
-        "P02",
-        "P03",
-        "P04",
-        "P05",
-        "Q01",
-        "Q02",
-        "Q03",
-        "Q04",
-        "Q05",
-        "Q06",
-        "I01",
-        "I02",
-        "I03",
-        "I04",
-        "D01",
-        "D02",
-        "D03",
-        "D04",
-        "D05",
-        "T01",
-        "T02",
-        "T03",
-        "T04",
-        "E01",
-        "E02",
-        "E03",
-    ):
-        assert legacy_id in matrix, legacy_id

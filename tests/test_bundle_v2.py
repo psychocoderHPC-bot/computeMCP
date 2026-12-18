@@ -483,7 +483,7 @@ def test_qe07_same_recipe_pin_rotation_stale_generation_and_transport_payload(
     assert identity_old["host_key_sha256"] == PIN_A
     assert environment_host_key_pin(target, "q1", "dev") == PIN_A
 
-    # Rotating the pin (through the C1F queue-local write-back API) changes the
+    # Rotating the pin (through the queue-local write-back API) changes the
     # deployment identity/digest but not the recipe build generation or paths.
     # Use a fresh config with accept-new and no existing local pin so the API
     # can commit the first pin to the declaring queue-local table only.
@@ -860,10 +860,10 @@ def test_qe16_two_container_accounts_route_unchanged_and_mismatch_rejected(
         )
 
 
-# -- Finding 10: build manifest v2 / running job original generation --------
+# -- Build manifest v2 / running job original generation --------------------
 
 
-def test_remediation_10_manifest_v2_fields_and_mutable_tag_no_false_verification(
+def test_manifest_v2_fields_and_mutable_tag_no_false_verification(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)

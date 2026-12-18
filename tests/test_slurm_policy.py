@@ -2,11 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Frozen Slurm policy resolver, rendering and scoping tests.
-
-Test names carry the acceptance ID from the implementation guide so the PR's
-acceptance matrix can point at concrete evidence.
-"""
+"""Frozen Slurm policy resolver, rendering and scoping tests."""
 
 from __future__ import annotations
 
@@ -1493,7 +1489,7 @@ def test_policy_snapshot_and_types_are_immutable():
         snap.clients["A"].allowed_queues["rosi"] = frozenset()  # type: ignore[index]
 
 
-# -- F2: legacy v1 preservation for additive policy v2 -----------------------
+# -- Legacy v1 preservation for additive policy v2 ---------------------------
 
 def test_f2_legacy_v1_environment_selector_rejected_and_capability_additive():
     from compute_mcp.slurm_policy import (

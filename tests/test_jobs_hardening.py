@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Adversarial regression tests for the four T2b audit findings.
+"""Adversarial regression tests for four core invariants.
 
 Each test is written against the public core API only (no gateway, no
 ``tests/fakes``) and carries its own minimal scheduler so it stays runnable on
@@ -706,7 +706,7 @@ def test_q01_pool_lock_is_released_before_scheduler_network_wait(tmp_path):
     assert observed["submission_status"] == "submitting"
 
 
-def test_r13_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
+def test_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     raw = base_managed_raw()
     raw["clients"]["admin"] = {
         "token": "token-admin",
@@ -768,7 +768,7 @@ def test_r13_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     assert len(manager.store.scan()) == 1
 
 
-def test_r13_operator_cleanup_bucket_unchanged(tmp_path):
+def test_operator_cleanup_bucket_unchanged(tmp_path):
     cfg, snapshot = snapshot_for(base_managed_raw())
     assert jobs._owner_bucket_for(snapshot, "operator", "private") == (
         jobs.OPERATOR_BUCKET
@@ -839,7 +839,7 @@ def test_usage_report_legacy_target_private_counts_and_hidden_queues(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Remediation 06: revision CAS and state-transition serialization
+# Revision CAS and state-transition serialization
 # ---------------------------------------------------------------------------
 
 
@@ -855,7 +855,7 @@ def _hardening_manager(root, scheduler, *, default_limit=2):
 
 
 @pytest.mark.asyncio
-async def test_remediation_06_poll_vs_stop_cas_preserves_stopping_and_terminal_precedence(
+async def test_poll_vs_stop_cas_preserves_stopping_and_terminal_precedence(
     tmp_path,
 ):
     class DelayedScheduler:
@@ -921,7 +921,7 @@ async def test_remediation_06_poll_vs_stop_cas_preserves_stopping_and_terminal_p
 
 
 @pytest.mark.asyncio
-async def test_remediation_06_poll_vs_terminal_reconciliation_stale_reply_no_revert(
+async def test_poll_vs_terminal_reconciliation_stale_reply_no_revert(
     tmp_path,
 ):
     class TwoCallScheduler:
@@ -971,7 +971,7 @@ async def test_remediation_06_poll_vs_terminal_reconciliation_stale_reply_no_rev
 
 
 @pytest.mark.asyncio
-async def test_remediation_06_attach_vs_stop_generation_fence_and_no_stale_endpoint(
+async def test_attach_vs_stop_generation_fence_and_no_stale_endpoint(
     tmp_path,
 ):
     scheduler = ManagedScheduler()
@@ -1082,7 +1082,7 @@ def _cas_worker(state_root, job_id, start_event, done_event, result_queue):
     done_event.set()
 
 
-def test_remediation_06_cross_process_mutate_record_compare_and_set(tmp_path):
+def test_cross_process_mutate_record_compare_and_set(tmp_path):
     root = tmp_path / "state"
     store = JobStore(root)
     record = JobRecord(

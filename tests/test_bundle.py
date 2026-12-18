@@ -820,7 +820,7 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     ) in store
 
 
-def test_remediation_wire_manifest_capabilities_and_parser_versions_defaults():
+def test_wire_manifest_capabilities_and_parser_versions_defaults():
     from compute_mcp.bundle import CapabilitySet, load_bundle_manifest
 
     manifest = load_bundle_manifest("computemcp-slurm")

@@ -2500,7 +2500,7 @@ def test_apptainer_configure_rejects_cross_name_ambiguity(tmp_path):
     """A pre-added account matching the login user plus the base ``ubuntu``
     account are cross-name-ambiguous and must be rejected cleanly.
 
-    Regression: the idempotency fix (commit 3d1f52d) accepts the requested user
+    Regression: the idempotency fix accepts the requested user
     account as a candidate so a re-run of an already-renamed sandbox succeeds.
     That same branch makes a *pristine* sandbox with both ``ubuntu`` (uid 1000)
     and a pre-existing ``agent`` (uid 1001) ambiguous: two candidates.  The
@@ -3743,7 +3743,7 @@ def test_submit_emits_correlation_comment_and_recovers_lost_id(
 ):
     """submit persists and emits a --comment token; observe recovers a lost id.
 
-    The audit's crash window is between sbatch acceptance and
+    The crash window is between sbatch acceptance and
     ``state/jobid`` persistence.  The token is written before sbatch, so
     removing the id file (the crash) still lets observe find the job through
     the scheduler comment.
@@ -4118,10 +4118,10 @@ def test_submit_applies_provision_env_bootstrap(tmp_path, stubs, fake_slurm_env)
 
 # --- Portability and prerequisite regressions ------------------------------
 #
-# R1/R2 review findings on the bundle: Python 3.8 compatibility of the embedded
-# helpers, the missing Apptainer account on bare base images, the Apptainer
-# prerequisite probe, the Slurm+Docker published-port bug, stale re-submit
-# state, the digest pin, and the relay argv guard.
+# Bundle portability and prerequisite regressions: Python 3.8 compatibility of
+# the embedded helpers, the missing Apptainer account on bare base images, the
+# Apptainer prerequisite probe, the Slurm+Docker published-port bug, stale
+# re-submit state, the digest pin, and the relay argv guard.
 
 
 def test_embedded_container_python_is_python38_compatible():
@@ -4521,7 +4521,7 @@ def test_slurm_docker_port_zero_uses_published_host_port(tmp_path, stubs):
         teardown()
 
 
-# --- Fixed typed helper compatibility (S3a) --------------------------------
+# --- Fixed typed helper compatibility ---------------------------------------
 #
 # The typed helper is additive: the legacy shell helper and its stage names
 # above stay untouched.  These checks pin the fixed-path/fixed-argv contract

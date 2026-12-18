@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R4-D regressions: deployed-manifest capability and parser-version gates."""
+"""Deployed-manifest capability and parser-version gate tests."""
 
 from __future__ import annotations
 

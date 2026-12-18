@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Shared offline fixtures for the R3 remediation integration regressions.
+"""Shared offline fixtures for the managed gateway integration regressions.
 
 The transport double models the typed helper contract (complete binding rows,
 known-ID binding verification, capability advertisement) and lets tests inject

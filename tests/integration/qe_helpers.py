@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Shared fixtures and local harnesses for the F2 QE01-QE23 acceptance suite.
+"""Shared fixtures and local harnesses for the config-v2 integration/e2e tests.
 
 Everything here is synthetic and offline: temporary config trees, token files,
 in-process aiohttp TestServer gateways, fake typed Slurm transports and helpers
@@ -1331,14 +1331,14 @@ def assert_no_secrets(
 
 
 def deployment_support():
-    """Return the D1F shell/fake-runtime harness module."""
+    """Return the shell/fake-runtime harness module."""
     import test_environment_deployment as module
 
     return module
 
 
 def bundle_fixture_support():
-    """Return the D1F config/target fixture builder module."""
+    """Return the config/target fixture builder module."""
     import test_bundle_v2 as module
 
     return module

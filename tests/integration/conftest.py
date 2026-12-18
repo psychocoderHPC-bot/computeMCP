@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Fixtures for the I1 integration acceptance suite.
+"""Fixtures for the integration test suite.
 
-All core helpers live in ``i1_helpers.py``; the global F1 fixtures
+All core helpers live in ``i1_helpers.py``; the global fixtures
 (``fake_slurm_env``, ``fake_clock``, ``file_barrier``, ``mux_harness``,
 ``recording_helper``) are provided by ``tests/conftest.py``.
 """

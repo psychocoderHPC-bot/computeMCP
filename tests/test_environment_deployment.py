@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Queue-local environment deployment acceptance tests (D1F).
+"""Queue-local environment deployment tests.
 
 Exercises the real shipped shell helpers and typed helper against fake
 container/scheduler harnesses and temporary roots.  Covers QE07 (isolated

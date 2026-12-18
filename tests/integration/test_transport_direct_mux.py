@@ -255,7 +255,8 @@ async def test_t01_real_helper_test_only_constraints_effective_plan(
 ):
     """T01 real bundled helper TEST_ONLY accepts effective proportional argv.
 
-    R9 fixed the helper constraint check; the dedicated TEST_ONLY path passes
+    The helper constraint check enforces the effective plan; the dedicated
+    TEST_ONLY path passes
     with zero real submissions and records exactly one --test-only sbatch.
     """
 

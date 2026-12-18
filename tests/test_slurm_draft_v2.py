@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Config v2 draft, stub draft, test-only and installer acceptance tests (D2F).
+"""Config v2 draft, stub draft, test-only and installer tests.
 
 Named acceptance coverage for QE09, QE19 and QE20 draft/stub/test-only/installer
 portions.  Everything is offline: fake transport, recording helper, temporary

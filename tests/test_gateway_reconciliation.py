@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3 gateway remediation regressions (findings 01/03/05/06/07)."""
+"""Managed gateway reconciliation and terminal-state regression tests."""
 
 from __future__ import annotations
 
@@ -240,7 +240,7 @@ def _submit(client, target, request_id):
 
 
 @pytest.mark.parametrize("order", ["forward", "reversed"])
-async def test_remediation_01_http_query_reconcile_cancel_exact_job_identity_restart(
+async def test_http_query_reconcile_cancel_exact_job_identity_restart(
     tmp_path, order
 ):
     raw = _two_target_raw()
@@ -347,7 +347,7 @@ async def test_remediation_01_http_query_reconcile_cancel_exact_job_identity_res
         await gw2.stop()
 
 
-async def test_remediation_03_mismatched_recycled_duplicate_binding_and_cancel(
+async def test_mismatched_recycled_duplicate_binding_and_cancel(
     tmp_path,
 ):
     raw = _two_target_raw(pool_limit=2)
@@ -614,7 +614,7 @@ async def test_binding_recovery_forwards_configured_accounting_lookback(tmp_path
         await gw.stop()
 
 
-async def test_remediation_05_terminal_states_unavailable_codes_release_once_next_slot(
+async def test_terminal_states_unavailable_codes_release_once_next_slot(
     tmp_path,
 ):
     raw = _two_target_raw(pool_limit=1)
@@ -740,7 +740,7 @@ async def test_remediation_05_terminal_states_unavailable_codes_release_once_nex
         await gw.stop()
 
 
-async def test_remediation_06_poll_stop_attach_barriers_never_revert_or_publish(
+async def test_poll_stop_attach_barriers_never_revert_or_publish(
     tmp_path,
 ):
     raw = _two_target_raw(pool_limit=3)
@@ -904,7 +904,7 @@ async def test_remediation_06_poll_stop_attach_barriers_never_revert_or_publish(
         await gw.stop()
 
 
-async def test_remediation_03_old_helper_capability_fails_closed_without_numeric_cancel(
+async def test_old_helper_capability_fails_closed_without_numeric_cancel(
     tmp_path,
 ):
     raw = _two_target_raw(pool_limit=2)

@@ -418,7 +418,7 @@ async def test_upload_tree_forwards_job_id(tmp_path):
     )
 
 
-# -- new Slurm interface tools (S5a) ------------------------------------------
+# -- new Slurm interface tools -------------------------------------------------
 
 async def test_slurm_tools_registered_with_closed_schemas():
     from compute_mcp.mcp_server import build_server
@@ -777,7 +777,7 @@ async def test_status_passthrough_includes_slurm_capabilities():
     assert body["slurm_capabilities"]["queue_profiles"] == ["short"]
 
 
-# -- CLI help surface (R14 GAP-3) ---------------------------------------------
+# -- CLI help surface ---------------------------------------------------------
 
 def test_mcp_cli_help_lists_tools_and_rejects_unknown_args(capsys):
     from compute_mcp import mcp_server

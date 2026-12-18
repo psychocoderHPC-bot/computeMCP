@@ -1042,7 +1042,7 @@ async def test_target_connect_keeps_2fa_and_open_supports_job_commands(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# L2: managed Slurm gateway integration (policy resolver, routes, audit)
+# Managed Slurm gateway integration (policy resolver, routes, audit)
 # ---------------------------------------------------------------------------
 import copy  # noqa: E402
 import json  # noqa: E402
@@ -1988,7 +1988,7 @@ async def test_d03_unsupported_site_never_falls_back_and_direct_mux_v3(tmp_path)
             await env.harness.close()
 
 
-async def test_r8_console_operator_identity_configured_admin_and_no_widening(
+async def test_console_operator_identity_configured_admin_and_no_widening(
     tmp_path,
 ):
     env = await open_managed_gateway(tmp_path)
@@ -2031,7 +2031,7 @@ async def test_r8_console_operator_identity_configured_admin_and_no_widening(
         await env2.harness.close()
 
 
-def test_r8_operator_client_fallback_uses_operator_principal(tmp_path):
+def test_operator_client_fallback_uses_operator_principal(tmp_path):
     targets = {"frontier": _target()}
     cfg = GatewayConfig(
         server=ServerConfig(),
@@ -2051,14 +2051,14 @@ def test_r8_operator_client_fallback_uses_operator_principal(tmp_path):
     assert gw._operator_client().is_admin is True
 
 
-async def test_r8_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
+async def test_managed_job_refuses_legacy_attach_and_keeps_charge(tmp_path):
     env = await open_managed_gateway(tmp_path)
     try:
         client = await managed_client(env.gw)
         resp = await client.post(
             "/v1/targets/rosi/sbatch",
             headers=auth("tok-a"),
-            json={"queue": "short", "request_id": "r8-attach-guard"},
+            json={"queue": "short", "request_id": "attach-guard"},
         )
         assert resp.status == 200, await resp.text()
         job_id = (await resp.json())["job_id"]
@@ -2189,7 +2189,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
         await env.harness.close()
 
 
-async def test_r9_incomplete_managed_binding_fails_closed_without_duplicate_submit(
+async def test_incomplete_managed_binding_fails_closed_without_duplicate_submit(
     tmp_path,
 ):
     from compute_mcp import jobs as jobs_mod
@@ -2304,7 +2304,7 @@ async def test_r9_incomplete_managed_binding_fails_closed_without_duplicate_subm
         await env.harness.close()
 
 
-async def test_r9_managed_submit_without_settings_source_fails_closed(tmp_path):
+async def test_managed_submit_without_settings_source_fails_closed(tmp_path):
     raw = managed_raw()
     raw["targets"]["rosi"]["container"].pop("storage-root")
     env = await open_managed_gateway(tmp_path, raw=raw)
@@ -2330,13 +2330,13 @@ async def test_r9_managed_submit_without_settings_source_fails_closed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R11 (DEF-1): managed submission uncertainty recovery by stable token binding
+# Managed submission uncertainty recovery by stable token binding
 # ---------------------------------------------------------------------------
 
-R11_BINDING_ID = "55555"
+BINDING_SCHEDULER_ID = "55555"
 
 
-def _r11_binding_row(record, *, scheduler_id=R11_BINDING_ID, state="PENDING",
+def _binding_row(record, *, scheduler_id=BINDING_SCHEDULER_ID, state="PENDING",
                      partition="gpu-debug", job_name=None, comment=None,
                      user="agent", managed_job_id=None):
     return {
@@ -2351,7 +2351,7 @@ def _r11_binding_row(record, *, scheduler_id=R11_BINDING_ID, state="PENDING",
     }
 
 
-def _r11_observe_binding_requests(helper, record):
+def _observe_binding_requests(helper, record):
     return [
         req
         for req in helper.requests
@@ -2363,13 +2363,13 @@ def _r11_observe_binding_requests(helper, record):
     ]
 
 
-async def _r11_crash_managed_submit(
+async def _crash_managed_submit(
     tmp_path, *, mode, phase, state_name="state"
 ):
     raw = managed_raw()
     raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
     env = await open_managed_gateway(tmp_path, raw=raw, mode=mode)
-    request_id = f"r11-{phase}"
+    request_id = f"recovery-{phase}"
     try:
         client = await managed_client(env.gw)
         env.gw._ensure_jobs()
@@ -2407,10 +2407,10 @@ async def _r11_crash_managed_submit(
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
 @pytest.mark.parametrize("phase", ["after_accept", "lost_reply"])
-async def test_r11_managed_recovery_by_binding_direct_and_mux(
+async def test_managed_recovery_by_binding_direct_and_mux(
     tmp_path, mode, phase
 ):
-    raw, crashed, request_id = await _r11_crash_managed_submit(
+    raw, crashed, request_id = await _crash_managed_submit(
         tmp_path, mode=mode, phase=phase
     )
     env2 = await open_managed_gateway(
@@ -2427,7 +2427,7 @@ async def test_r11_managed_recovery_by_binding_direct_and_mux(
             code="accepted",
             records=[
                 {
-                    "scheduler_id": R11_BINDING_ID,
+                    "scheduler_id": BINDING_SCHEDULER_ID,
                     "cluster": "testcluster",
                     "managed_job_id": crashed.job_id,
                 }
@@ -2437,16 +2437,16 @@ async def test_r11_managed_recovery_by_binding_direct_and_mux(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_r11_binding_row(crashed)],
+            records=[_binding_row(crashed)],
         )
         await env2.gw.open_target("rosi")
         recovered = env2.gw.job_store.load_record(crashed.job_id)
-        assert recovered.slurm_job_id == R11_BINDING_ID
+        assert recovered.slurm_job_id == BINDING_SCHEDULER_ID
         assert recovered.state == jobs.PENDING
         assert recovered.charged is True
         assert recovered.uncertainty_code is None
         assert env2.helper.submission_requests == 0
-        binding_requests = _r11_observe_binding_requests(env2.helper, crashed)
+        binding_requests = _observe_binding_requests(env2.helper, crashed)
         assert len(binding_requests) == 1
         assert env2.helper.submission_requests == 0
 
@@ -2461,7 +2461,7 @@ async def test_r11_managed_recovery_by_binding_direct_and_mux(
             assert resp.status == 200, await resp.text()
             body = await resp.json()
             assert body["job_id"] == crashed.job_id
-            assert body["slurm_job_id"] == R11_BINDING_ID
+            assert body["slurm_job_id"] == BINDING_SCHEDULER_ID
         finally:
             await client.close()
         assert env2.helper.submission_requests == 0
@@ -2480,7 +2480,7 @@ async def test_r11_managed_recovery_by_binding_direct_and_mux(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_r11_binding_row(crashed, state="COMPLETED")],
+            records=[_binding_row(crashed, state="COMPLETED")],
         )
         await env2.gw.poll_jobs_once()
         terminal = env2.gw.job_store.load_record(crashed.job_id)
@@ -2496,10 +2496,10 @@ async def test_r11_managed_recovery_by_binding_direct_and_mux(
         await env2.harness.close()
 
 
-async def test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit(
+async def test_no_match_ambiguity_and_retry_keep_charge_without_submit(
     tmp_path,
 ):
-    raw, crashed, _request_id = await _r11_crash_managed_submit(
+    raw, crashed, _request_id = await _crash_managed_submit(
         tmp_path, mode="direct", phase="after_accept"
     )
     env2 = await open_managed_gateway(
@@ -2532,8 +2532,8 @@ async def test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit(
             status="ok",
             code="ok",
             records=[
-                _r11_binding_row(crashed, scheduler_id="55555"),
-                _r11_binding_row(crashed, scheduler_id="55556", state="RUNNING"),
+                _binding_row(crashed, scheduler_id="55555"),
+                _binding_row(crashed, scheduler_id="55556", state="RUNNING"),
             ],
         )
         await env2.gw.poll_jobs_once()
@@ -2548,11 +2548,11 @@ async def test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_r11_binding_row(crashed)],
+            records=[_binding_row(crashed)],
         )
         await env2.gw.poll_jobs_once()
         recovered = env2.gw.job_store.load_record(crashed.job_id)
-        assert recovered.slurm_job_id == R11_BINDING_ID
+        assert recovered.slurm_job_id == BINDING_SCHEDULER_ID
         assert recovered.state == jobs.PENDING
         assert recovered.charged is True
         assert env2.helper.submission_requests == 0
@@ -2570,10 +2570,10 @@ async def test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit(
         {"user": ""},
     ],
 )
-async def test_r11_mismatched_binding_evidence_never_binds_scheduler_id(
+async def test_mismatched_binding_evidence_never_binds_scheduler_id(
     tmp_path, overrides
 ):
-    raw, crashed, _request_id = await _r11_crash_managed_submit(
+    raw, crashed, _request_id = await _crash_managed_submit(
         tmp_path, mode="direct", phase="after_accept"
     )
     env2 = await open_managed_gateway(
@@ -2584,7 +2584,7 @@ async def test_r11_mismatched_binding_evidence_never_binds_scheduler_id(
         configure_helper=False,
     )
     try:
-        bad = _r11_binding_row(crashed, **overrides)
+        bad = _binding_row(crashed, **overrides)
         env2.helper.set_result(
             "OBSERVE", status="ok", code="ok", records=[bad]
         )
@@ -2599,14 +2599,14 @@ async def test_r11_mismatched_binding_evidence_never_binds_scheduler_id(
         await env2.harness.close()
 
 
-async def test_r11_legacy_find_by_token_path_unchanged(tmp_path):
+async def test_legacy_find_by_token_path_unchanged(tmp_path):
     provisioner = FakeProvisioner()
     provisioner.tokens["cmcp-legacy"] = "4242"
     gw = make_gateway(tmp_path, provisioner=provisioner)
     gw._ensure_jobs()
     record = jobs.JobRecord(
         job_id=jobs.new_job_id(),
-        request_id="r11-legacy",
+        request_id="legacy-token",
         owner_client_id="agent",
         target="frontier",
         kind="private",
@@ -2618,11 +2618,11 @@ async def test_r11_legacy_find_by_token_path_unchanged(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R13: restart re-dispatch revalidates the durable managed binding
+# Restart re-dispatch revalidates the durable managed binding
 # ---------------------------------------------------------------------------
 
 
-async def _r13_authorized_managed_record(
+async def _authorized_managed_record(
     tmp_path, *, state_name, request_id, queue=None, overrides=None
 ):
     from compute_mcp.slurm_policy import resolve_effective_plan
@@ -2680,7 +2680,7 @@ async def _r13_authorized_managed_record(
         await env.harness.close()
 
 
-async def _r13_replay_does_not_resubmit(tmp_path, env, *,
+async def _replay_does_not_resubmit(tmp_path, env, *,
                                         request_id, queue=None, overrides=None):
     from compute_mcp.slurm_policy import resolve_effective_plan
 
@@ -2714,14 +2714,14 @@ async def _r13_replay_does_not_resubmit(tmp_path, env, *,
     ],
     ids=["default-queue", "explicit-overrides"],
 )
-async def test_r13_restart_redispatch_allows_revalidated_durable_binding(
+async def test_restart_redispatch_allows_revalidated_durable_binding(
     tmp_path, request_kwargs
 ):
     state_name = "state-valid-" + (
         "default" if request_kwargs["queue"] is None else "overrides"
     )
-    request_id = "r13-valid-" + state_name
-    record = await _r13_authorized_managed_record(
+    request_id = "binding-valid-" + state_name
+    record = await _authorized_managed_record(
         tmp_path, state_name=state_name, request_id=request_id, **request_kwargs
     )
     env2 = await open_managed_gateway(
@@ -2729,7 +2729,7 @@ async def test_r13_restart_redispatch_allows_revalidated_durable_binding(
     )
     try:
         # A restart replay must never dispatch on its own.
-        replay = await _r13_replay_does_not_resubmit(
+        replay = await _replay_does_not_resubmit(
             tmp_path,
             env2,
             request_id=request_id,
@@ -2746,7 +2746,7 @@ async def test_r13_restart_redispatch_allows_revalidated_durable_binding(
         assert result.split(";", 1)[0] == "55555"
         assert env2.helper.submission_requests == 1
         # A second replay still does not submit again.
-        replay2 = await _r13_replay_does_not_resubmit(
+        replay2 = await _replay_does_not_resubmit(
             tmp_path,
             env2,
             request_id=request_id,
@@ -2760,12 +2760,12 @@ async def test_r13_restart_redispatch_allows_revalidated_durable_binding(
 
 
 @pytest.mark.parametrize("tamper", ["tampered_argv", "incomplete_binding"])
-async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
+async def test_restart_redispatch_rejects_tampered_or_incomplete_binding(
     tmp_path, tamper
 ):
     state_name = f"state-{tamper}"
-    request_id = f"r13-{tamper}"
-    record = await _r13_authorized_managed_record(
+    request_id = f"binding-{tamper}"
+    record = await _authorized_managed_record(
         tmp_path,
         state_name=state_name,
         request_id=request_id,
@@ -2793,7 +2793,7 @@ async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
         tmp_path, state_name=state_name, open_route=False
     )
     try:
-        replay = await _r13_replay_does_not_resubmit(
+        replay = await _replay_does_not_resubmit(
             tmp_path, env2, request_id=request_id
         )
         assert replay.job_id == record.job_id
@@ -2813,9 +2813,9 @@ async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
 
 
 # ---------------------------------------------------------------------------
-# R5-A: non-canonical/v1 route cluster drift fails closed on dial/exec/attach
+# Non-canonical/v1 route cluster drift fails closed on dial/exec/attach
 # ---------------------------------------------------------------------------
-async def test_r5a_v1_route_cluster_drift_fails_closed_on_dial_and_exec(
+async def test_v1_route_cluster_drift_fails_closed_on_dial_and_exec(
     tmp_path, monkeypatch
 ):
     provisioner = FakeProvisioner()
@@ -3298,7 +3298,7 @@ def test_read_only_policy_split_managed_gates_and_cluster_identity():
     ) is False
 
 
-# R6 JOB-2/JOB-4/JOB-9 regressions
+# Managed intent reservation, cancellation and replay regressions
 # ---------------------------------------------------------------------------
 
 
@@ -3367,7 +3367,7 @@ async def test_job2_reserved_intent_cancel_and_replay_are_terminal_not_409(
 async def test_job2_operator_release_endpoint_guards_and_records_evidence(
     tmp_path,
 ):
-    raw, crashed, request_id = await _r11_crash_managed_submit(
+    raw, crashed, request_id = await _crash_managed_submit(
         tmp_path, mode="direct", phase="lost_reply"
     )
     env2 = await open_managed_gateway(
@@ -3448,7 +3448,7 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
 
     # A fresh binding check refuses release when a scheduler match exists.
     bound_root = tmp_path / "bound"
-    raw_b, crashed_b, _ = await _r11_crash_managed_submit(
+    raw_b, crashed_b, _ = await _crash_managed_submit(
         bound_root, mode="direct", phase="lost_reply"
     )
     env3 = await open_managed_gateway(
@@ -3463,7 +3463,7 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_r11_binding_row(crashed_b)],
+            records=[_binding_row(crashed_b)],
         )
         http = await managed_client(env3.gw)
         try:
@@ -3479,7 +3479,7 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
             assert refused.status == 409, await refused.text()
             assert (await refused.json())["code"] == "conflict"
             bounded = env3.gw.job_store.load_record(crashed_b.job_id)
-            assert bounded.slurm_job_id == R11_BINDING_ID
+            assert bounded.slurm_job_id == BINDING_SCHEDULER_ID
             assert bounded.state == jobs.PENDING
             assert bounded.charged is True
             assert env3.helper.submission_requests == 0
@@ -3541,7 +3541,7 @@ async def test_job4_uncertain_submit_wakes_monitor_for_lone_no_id_record(
 async def test_job4_lone_no_id_unknown_record_monitor_reconciles_without_other_jobs(
     tmp_path,
 ):
-    raw, crashed, _request_id = await _r11_crash_managed_submit(
+    raw, crashed, _request_id = await _crash_managed_submit(
         tmp_path, mode="direct", phase="lost_reply"
     )
     env2 = await open_managed_gateway(
@@ -3556,7 +3556,7 @@ async def test_job4_lone_no_id_unknown_record_monitor_reconciles_without_other_j
             "OBSERVE",
             status="ok",
             code="ok",
-            records=[_r11_binding_row(crashed)],
+            records=[_binding_row(crashed)],
         )
         gw = env2.gw
         gw._ensure_jobs()
@@ -3587,7 +3587,7 @@ async def test_job4_lone_no_id_unknown_record_monitor_reconciles_without_other_j
                 break
             await asyncio.sleep(0.01)
         assert current.state == jobs.PENDING
-        assert current.slurm_job_id == R11_BINDING_ID
+        assert current.slurm_job_id == BINDING_SCHEDULER_ID
         assert current.charged is True
         assert env2.helper.submission_requests == 0
         assert [item.job_id for item in gw.job_store.scan()] == [
@@ -3648,12 +3648,12 @@ async def test_job9_signal_or_unknown_sbatch_is_uncertain_and_reconciles(
                 "OBSERVE",
                 status="ok",
                 code="ok",
-                records=[_r11_binding_row(record)],
+                records=[_binding_row(record)],
             )
             await env.gw.poll_jobs_once()
             recovered = env.gw.job_store.load_record(record.job_id)
             assert recovered.state == jobs.PENDING
-            assert recovered.slurm_job_id == R11_BINDING_ID
+            assert recovered.slurm_job_id == BINDING_SCHEDULER_ID
             assert recovered.charged is True
             assert env.helper.submission_requests == 1
         finally:

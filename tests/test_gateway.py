@@ -2600,7 +2600,7 @@ async def test_http_factor_not_echoed_on_warning(monkeypatch):
 
 
 # ============================================================================
-# F1: real tunnel errors vs InteractiveAuthRequired; awaiting_factor lifecycle
+# Real tunnel errors vs InteractiveAuthRequired; awaiting_factor lifecycle
 # ============================================================================
 
 async def test_open_container_conn_reraises_real_tunnel_error(monkeypatch):
@@ -2652,7 +2652,7 @@ async def test_open_container_conn_maps_to_interactive_when_awaiting(monkeypatch
 
 
 async def test_http_exec_surfaces_real_dial_error_not_2fa(monkeypatch):
-    """F1 regression: a connected interactive target whose container hop fails
+    """Regression: a connected interactive target whose container hop fails
     must return the real dial error (502), never the misleading 2FA 503."""
     from compute_mcp.ssh_backend import SSHError
 
@@ -2787,7 +2787,7 @@ async def test_awaiting_factor_set_on_skip_cleared_on_success_and_stop(monkeypat
 
 
 # ============================================================================
-# F2: reconnect task dedup / cancellation / obsolete runtime
+# Reconnect task dedup / cancellation / obsolete runtime
 # ============================================================================
 
 def _non_interactive_tunnel_gateway(**overrides):
@@ -4874,7 +4874,7 @@ async def test_console_open_accepts_2fa_and_job_commands_reject_it(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# L2: legacy C01 regression, enrollment grant wiring, audit (E03)
+# Legacy C01 regression, enrollment grant wiring, audit (E03)
 # ---------------------------------------------------------------------------
 async def test_c01_legacy_target_routes_payloads_and_preview_unchanged():
     gw = make_gateway()
@@ -5177,7 +5177,7 @@ async def test_e03_audit_records_success_rejection_timeout_malformed_rate_limit(
 
 
 # ---------------------------------------------------------------------------
-# F2 legacy regression: v1/unprofiled routes keep old contracts
+# Legacy regression: v1/unprofiled routes keep old contracts
 # ---------------------------------------------------------------------------
 
 

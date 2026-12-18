@@ -2540,7 +2540,7 @@ async def test_gateway_v2_rate_limit_preserves_retry_after_header(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# R-F2A: explicit v2 admin identity and accept-new queue-local pin write-back
+# Explicit v2 admin identity and accept-new queue-local pin write-back
 # ---------------------------------------------------------------------------
 
 

@@ -1193,7 +1193,7 @@ def test_normalize_gateway_error_collapses_job_not_found():
     assert _normalize_gateway_error(quota) == quota
 
 
-# -- new Slurm interface commands (S5a) --------------------------------------
+# -- new Slurm interface commands ---------------------------------------------
 
 def _subparser_help(command: str) -> str:
     parser = build_parser()

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Installer artifact preview/apply/recovery tests (S4b, D05).
+"""Installer artifact preview/apply/recovery tests (D05).
 
 All operations run against per-test temporary roots; nothing touches a live
 configuration, ACL, scheduler or gateway reload.  Every test asserts that

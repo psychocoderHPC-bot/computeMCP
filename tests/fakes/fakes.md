@@ -1,15 +1,15 @@
-# Shared fake Slurm and transport fixtures (F1)
+# Shared fake Slurm and transport fixtures
 
 Pure test infrastructure for the native Slurm extension. Nothing in
 `tests/fakes/` talks to a real scheduler, SSH login node, network host or
 cluster. Every fixture is per-test (`tmp_path`), deterministic and safe for
 parallel pytest workers.
 
-## Fixture provenance and remaining site gap
+## Fixture source and remaining site gap
 
-These fixtures are hand-built from documented Slurm CLI behavior and review
-checklists; no sanitized captured per-site `sinfo`/`squeue`/`sacct` output is
-shipped. The fake now models the reviewed real quirks: unknown/purged
+These fixtures are hand-built from documented Slurm CLI behavior; no sanitized
+captured per-site `sinfo`/`squeue`/`sacct` output is shipped. The fake models
+the documented real quirks: unknown/purged
 `squeue -j` exits nonzero with `slurm_load_jobs error: Invalid job id
 specified` (use `set_squeue_missing_job_mode("empty")` for the legacy
 empty-success variant), node-state suffixes such as `idle%`/`mixed@`/`mixed-`,

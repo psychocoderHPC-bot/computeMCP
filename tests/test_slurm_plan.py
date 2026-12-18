@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Allocation/plan rendering acceptance tests (S1b).
+"""Allocation/plan rendering acceptance tests.
 
 Test names carry acceptance IDs from the implementation guide: C04, C05,
 P01 and the plan-side halves of P04/P05.  All tests are pure/offline: no

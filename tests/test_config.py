@@ -1961,7 +1961,7 @@ def test_names_with_a_dot_survive_loading(tmp_path):
     assert config.clients["one"].job_limit("host.a") == 2
 
 
-# -- Slurm policy migration / strictness / acceptance IDs (S1a) --------------
+# -- Slurm policy migration / strictness / acceptance IDs ---------------------
 
 def _policy_target(**slurm_overrides):
     slurm = {

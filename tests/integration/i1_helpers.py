@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Shared helpers for the I1 integration/e2e acceptance suite.
+"""Shared helpers for the integration/e2e test suite.
 
 No live scheduler, SSH login node, network host or production configuration is
 contacted.  Every helper works inside a per-test temporary directory.
@@ -515,7 +515,7 @@ def managed_binding_row(
 ) -> dict:
     """Build a canonical scheduler row proving a persisted managed binding.
 
-    The defaults mirror the R11 helper unit-separated squeue binding
+    The defaults mirror the helper unit-separated squeue binding
     projection and the persisted record's partition/job id/token.  Callers
     mutate or pass overrides for negative fail-closed coverage.
     """
@@ -637,7 +637,7 @@ def managed_helper_results(
 # CR2-capable fake helper/harness (ADD ATTACH/DETACH without editing fakes)
 # ---------------------------------------------------------------------------
 
-_R9_CAPABILITIES = (
+_LIFECYCLE_CAPABILITIES = (
     "INSPECT",
     "TEST_ONLY",
     "SUBMIT",
@@ -648,14 +648,14 @@ _R9_CAPABILITIES = (
 )
 
 
-class R9RecordingSlurmHelper(RecordingSlurmHelper):
+class LifecycleRecordingSlurmHelper(RecordingSlurmHelper):
     """Recording helper that also accepts CR2 ``ATTACH``/``DETACH`` ops."""
 
     def __init__(
         self,
         *,
         protocol: int = 3,
-        capabilities=_R9_CAPABILITIES,
+        capabilities=_LIFECYCLE_CAPABILITIES,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -704,7 +704,7 @@ class R9RecordingSlurmHelper(RecordingSlurmHelper):
         return raw, response, [], False
 
 
-async def _r9_lifecycle_request(
+async def _lifecycle_request(
     session,
     op_name: str,
     payload: Mapping[str, Any] | None,
@@ -763,7 +763,7 @@ class R9MuxSession(_fake_ops.MuxSession):
     ) -> dict[str, Any]:
         op_name = str(op).upper()
         if op_name in ("ATTACH", "DETACH"):
-            return await _r9_lifecycle_request(
+            return await _lifecycle_request(
                 self,
                 op_name,
                 payload,
@@ -786,7 +786,7 @@ class R9DirectSession(_fake_ops.DirectSession):
     ) -> dict[str, Any]:
         op_name = str(op).upper()
         if op_name in ("ATTACH", "DETACH"):
-            return await _r9_lifecycle_request(
+            return await _lifecycle_request(
                 self,
                 op_name,
                 payload,
@@ -812,9 +812,9 @@ class R9MuxTestHarness(MuxTestHarness):
     ) -> None:
         auto_root = root is None
         if auto_root:
-            root = tempfile.mkdtemp(prefix="cm-r9-mux-harness-")
+            root = tempfile.mkdtemp(prefix="cm-mux-harness-")
         root_path = Path(root)
-        helper = R9RecordingSlurmHelper(
+        helper = LifecycleRecordingSlurmHelper(
             protocol=protocol,
             root=root_path / "helper",
             clock=clock,
@@ -1448,7 +1448,7 @@ class StubSlurmTransport:
 
 
 def make_clean_tools(tmp_path: Path, fake_slurm) -> Path:
-    """Write clean tool wrappers that run the F1 fake Slurm commands.
+    """Write clean tool wrappers that run the fake Slurm commands.
 
     The managed helper is executed with a strict clean environment
     (PATH/LANG/LC_ALL/COMPUTEMCP_SLURM_TOOLS_DIR only).  The wrappers supply the

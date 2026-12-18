@@ -4,11 +4,9 @@
 # SPDX-License-Identifier: ISC
 """Scoped Slurm inspection, inventory and diagnostics tests.
 
-Test names carry the acceptance ID from the implementation guide (I01-I04,
-P03, D01) so the acceptance matrix can point at concrete evidence.  All tests
-use a local stub transport with the frozen request/result field names and the
-shared deterministic ``FakeClock``; nothing talks to SSH, a scheduler or a
-live cluster.
+All tests use a local stub transport with the frozen request/result field names
+and the shared deterministic ``FakeClock``; nothing talks to SSH, a scheduler
+or a live cluster.
 """
 
 from __future__ import annotations
@@ -1904,7 +1902,7 @@ async def test_p03_jobs_accounting_diagnose_and_cursor_isolation(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_r8_inspection_injected_clock_and_target_config_transport(tmp_path):
+async def test_inspection_injected_clock_and_target_config_transport(tmp_path):
     """Deterministic clock and TargetConfig (custom bundle) at transport."""
     clock = FakeClock(start=EPOCH)
     raw = copy.deepcopy(base_raw())
@@ -1937,7 +1935,7 @@ async def test_r8_inspection_injected_clock_and_target_config_transport(tmp_path
         job_store=store,
         rate_limiter=limiter,
         request_factory=request_factory,
-        cursor_secret=b"r8-clock-secret",
+        cursor_secret=b"clock-secret",
         clock=clock.now,
     )
     # No explicit now: the injected clock supplies request time and cache TTL.
@@ -2353,7 +2351,7 @@ async def test_legacy_v1_inspection_payload_unchanged_and_environment_filter_rej
     assert len(env.transport.calls) == calls
 
 
-async def test_r4d_inspection_requires_capability_and_parser_version(tmp_path):
+async def test_inspection_requires_capability_and_parser_version(tmp_path):
     class ParserCapTransport(StubTransport):
         def __init__(self, *, parser, advertised, separator=True):
             super().__init__(

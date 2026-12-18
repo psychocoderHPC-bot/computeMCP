@@ -1361,7 +1361,7 @@ def _cmd_squeue(state_dir, argv):
         jobs = sorted(state["jobs"].values(), key=lambda job: job.get("id", 0))
 
     # Real Slurm rejects an unknown/purged ``-j`` id with a bounded nonzero
-    # error instead of an empty success.  Older R6 fixtures can opt into the
+    # error instead of an empty success.  Fixtures can opt into the
     # historical empty-success behavior with squeue_missing_job_mode="empty".
     if selected_jobs is not None and missing_mode == "error":
         known_ids = {str(job.get("id")) for job in jobs}

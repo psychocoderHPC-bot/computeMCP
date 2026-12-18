@@ -679,7 +679,7 @@ async def test_v2_gateway_with_v3_helper_negotiates_legacy_only():
 
 
 # ---------------------------------------------------------------------------
-# Protocol 3: typed operations on the existing single channel (R4)
+# Protocol 3: typed operations on the existing single channel
 # ---------------------------------------------------------------------------
 
 

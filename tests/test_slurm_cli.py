@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""CLI, MCP, gateway HTTP and computeMCP-slurm shim interface tests (S5a).
+"""CLI, MCP, gateway HTTP and computeMCP-slurm shim interface tests.
 
 All tests use an in-process fake gateway and fake scheduler executables under
 ``tmp_path``.  No live cluster, SSH login node, network host or production
@@ -702,7 +702,7 @@ def test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell(
 # ---------------------------------------------------------------------------
 
 
-def test_r8_shim_symlink_argv0_infers_view_and_rejects_native_names(
+def test_shim_symlink_argv0_infers_view_and_rejects_native_names(
     tmp_path, monkeypatch, capsys
 ):
     seen = []

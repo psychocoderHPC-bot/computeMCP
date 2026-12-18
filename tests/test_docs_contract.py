@@ -843,14 +843,10 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "site checklist",
         "unsupported/deferred",
         "site-dependent checks are fake-tested only",
-        "qe01",
-        "qe23",
         "multi-line",
         "no http route or `gatewayctl` subcommand",
     ):
         assert phrase in lower, f"docs/config-v2.md omits {phrase}"
-    for qe in range(1, 24):
-        assert f"qe{qe:02d}" in lower, f"docs/config-v2.md omits QE{qe:02d}"
 
     skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
     skill_lower = skill.lower()
@@ -874,7 +870,7 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "hidden/absent names",
     ):
         assert phrase in skill_lower, f"skill omits {phrase}"
-    # Required legacy v1 skill sections and commands remain for QE12/QE15.
+    # Required legacy v1 skill sections and commands remain documented.
     for legacy in (
         "slurm_capabilities",
         "gpus-per-node",
@@ -914,7 +910,6 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "security boundary",
         "site checklist",
         "unsupported/deferred",
-        "qe01-qe23",
         "multi-line",
     ):
         assert phrase in example_lower, f"config.example.toml omits v2 note {phrase}"
@@ -936,7 +931,6 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "config-migrate-environments",
         "environment-limits",
         "admin = true",
-        "QE01-QE23",
         "rollback",
         "security",
     ):
@@ -944,19 +938,9 @@ def test_config_v2_docs_and_skill_cover_required_topics():
 
 
 # ---------------------------------------------------------------------------
-# PR #52 review remediation: build manifest v2, helper capabilities, pending
-# trust API, readiness/unavailable reporting and docs/skill sync
+# Build manifest v2, helper capabilities, pending-trust API,
+# readiness/unavailable reporting and docs/skill sync
 # ---------------------------------------------------------------------------
-
-REMEDIATION_DOCS = (
-    V2_DOC,
-    REPO / "docs" / "slurm-managed-queues.md",
-    REPO / "docs" / "provisioning.md",
-    REPO / "docs" / "operations.md",
-    REPO / "docs" / "architecture.md",
-    REPO / "docs" / "configuration.md",
-    REPO / "docs" / "troubleshooting.md",
-)
 
 
 def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
@@ -1078,7 +1062,12 @@ def test_pending_trust_adoption_is_operator_api_only():
         assert term in gateway_source
 
 
-def test_remediation_docs_cover_binding_readiness_and_release_checks():
+def test_docs_cover_binding_readiness_and_release_checks():
+    manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
+    parser_versions = (
+        manifest["parser_version"],
+        *manifest["parser_versions"].values(),
+    )
     config_v2 = V2_DOC.read_text()
     config_lower = config_v2.lower()
     for phrase in (
@@ -1117,19 +1106,17 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         "managed_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
-        "computemcp-slurm-ops-parser-v3",
-        "squeue-delimited-v3",
-        "sacct-delimited-v2",
-        "squeue-binding-v2",
-        "sacct-binding-v2",
         "profile.d/modules.sh",
         "multi_node_scope",
         "first allocated node only",
         "no-replace",
-        "docs/acceptance-matrix.md",
         "tz=utc",
     ):
         assert phrase in config_lower, f"docs/config-v2.md omits {phrase}"
+    for version in parser_versions:
+        assert version.lower() in config_lower, (
+            f"docs/config-v2.md omits parser version {version}"
+        )
 
     managed = (REPO / "docs" / "slurm-managed-queues.md").read_text().lower()
     for phrase in (
@@ -1145,7 +1132,6 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         "state_corrupt",
         "adopt_pending_job_host_key",
         "dropbear_ed25519_host_key",
-        "computemcp-slurm-ops-parser-v3",
         "tz=utc",
         "no-replace",
         "multi_node_scope",
@@ -1158,6 +1144,10 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         "profile.d/modules.sh",
     ):
         assert phrase in managed, f"slurm-managed-queues.md omits {phrase}"
+    for version in parser_versions:
+        assert version.lower() in managed, (
+            f"slurm-managed-queues.md omits parser version {version}"
+        )
 
     for path, phrases in {
         REPO / "README.md": (
@@ -1172,7 +1162,6 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
             "multi_node_scope",
             "dropbear_ed25519_host_key",
             "profile.d/modules.sh",
-            "docs/acceptance-matrix.md",
         ),
         REPO / "CHANGELOG.md": (
             "adopt_pending_job_host_key",
@@ -1191,7 +1180,6 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
             "profile.d/modules.sh",
             "state_corrupt",
             "multi_node_scope",
-            "docs/acceptance-matrix.md",
         ),
         REPO / "skills" / "computeMCP" / "SKILL.md": (
             "scheduler_running",
@@ -1247,7 +1235,6 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
             "multi_node_scope",
             "state_corrupt",
             "managed_binding_v1",
-            "docs/acceptance-matrix.md",
         ),
         REPO / "docs" / "troubleshooting.md": (
             "pending_trust",
@@ -1264,3 +1251,47 @@ def test_remediation_docs_cover_binding_readiness_and_release_checks():
         lower = path.read_text().lower()
         for phrase in phrases:
             assert phrase in lower, f"{path.name} omits {phrase}"
+
+
+# ---------------------------------------------------------------------------
+# Tracked docs/examples/config hygiene
+# ---------------------------------------------------------------------------
+
+_REVIEW_LEFTOVER_PATTERNS = (
+    r"review[- ]remediation",
+    r"/tmp/alpaka",
+    r"acceptance-matrix",
+    r"\bPR\s*#52\b",
+    r"\bDEF-\d+\b",
+    r"\bcm-slurm-\d+\b",
+    r"\bQE\d{2}\b",
+    r"\bfindings?\s+(?:0[1-9]|1[0-2])\b",
+    r"\bR[3-6]\b",
+    r"\bR-F2[A-Z]?\b",
+)
+_COMMIT_SHA_PATTERN = r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])"
+
+
+def test_no_review_process_leftovers_in_docs_examples_and_config():
+    paths = [
+        REPO / "README.md",
+        REPO / "CHANGELOG.md",
+        *sorted((REPO / "docs").glob("*.md")),
+        REPO / "skills" / "computeMCP" / "SKILL.md",
+        REPO / "config.example.toml",
+        REPO / "examples" / "README.md",
+        *sorted((REPO / "examples").glob("*.toml")),
+    ]
+    for path in paths:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            where = f"{path.relative_to(REPO)}:{line_no}"
+            for pattern in _REVIEW_LEFTOVER_PATTERNS:
+                assert not re.search(pattern, line, re.IGNORECASE), (
+                    f"{where}: review-process leftover matching {pattern!r}: {line.strip()}"
+                )
+            assert not re.search(_COMMIT_SHA_PATTERN, line), (
+                f"{where}: internal commit SHA in tracked doc/config: {line.strip()}"
+            )

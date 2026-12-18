@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Direct and single-channel typed Slurm transport tests (S3b).
+"""Direct and single-channel typed Slurm transport tests.
 
 Acceptance coverage: T01 (fixed helper argv/clean env/stdin, no shell), T02
 (direct and MaxSessions=1 mux with live PTY, inspect/test/submit/observe/
@@ -906,7 +906,7 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
     assert rendered.renderer_revision == manifest.renderer_revision
 
     request = TestOnlyRequest(
-        request_id="r5-aligned-test-only",
+        request_id="aligned-test-only",
         op="TEST_ONLY",
         plan_digest=rendered.plan_digest,
         renderer_revision=rendered.renderer_revision,
@@ -1362,7 +1362,7 @@ async def test_i04_transport_maps_timeout_and_no_cache_across_clients():
 
 
 # ---------------------------------------------------------------------------
-# Site-default account/QoS propagation and validation (R6)
+# Site-default account/QoS propagation and validation
 # ---------------------------------------------------------------------------
 
 
@@ -2018,7 +2018,7 @@ async def test_t03_transport_client_v2_mux_peer_returns_unsupported_no_frames():
 
 
 # ---------------------------------------------------------------------------
-# Real bundled mux helper + RouteMuxTransport end-to-end (R4)
+# Real bundled mux helper + RouteMuxTransport end-to-end
 # ---------------------------------------------------------------------------
 
 
@@ -2819,7 +2819,7 @@ async def test_cr2_v2_session_attach_detach_unsupported_without_commands():
 
 
 # ---------------------------------------------------------------------------
-# R11 (DEF-1): token/binding-based OBSERVE for managed recovery
+# Token/binding-based OBSERVE for managed recovery
 # ---------------------------------------------------------------------------
 
 BINDING_RECORD = {
@@ -2834,7 +2834,7 @@ BINDING_RECORD = {
 }
 
 
-async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
+async def test_observe_binding_direct_payload_is_additive_protocol1():
     captured: list[dict] = []
 
     async def fake_runner(
@@ -2859,7 +2859,7 @@ async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
     )
     result = await client.observe_binding(
         target,
-        request_id="r11-direct",
+        request_id="observe-direct",
         managed_job_id="job-1",
         correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
@@ -2869,7 +2869,7 @@ async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
     payload = captured[-1]
     assert payload == {
         "protocol_version": 1,
-        "request_id": "r11-direct",
+        "request_id": "observe-direct",
         "op": "OBSERVE",
         "plan_digest": PLAN_DIGEST,
         "managed_job_id": "job-1",
@@ -2881,19 +2881,19 @@ async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
     captured.clear()
     via_job = await client.observe_job(
         target,
-        request_id="r11-direct-job",
+        request_id="observe-direct-job",
         managed_job_id="job-1",
         scheduler_id=None,
         plan_digest=PLAN_DIGEST,
         correlation_token="tok-abc123",
     )
     assert via_job.status == "ok"
-    assert captured[-1]["request_id"] == "r11-direct-job"
+    assert captured[-1]["request_id"] == "observe-direct-job"
     assert captured[-1]["scheduler_id"] is None
     assert captured[-1]["correlation_token"] == "tok-abc123"
 
 
-async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
+async def test_observe_binding_accounting_lookback_payload_and_validation():
     captured: list[dict] = []
 
     async def fake_runner(
@@ -2918,7 +2918,7 @@ async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
     )
     result = await client.observe_binding(
         target,
-        request_id="r11-lookback",
+        request_id="observe-lookback",
         managed_job_id="job-1",
         correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
@@ -2931,7 +2931,7 @@ async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
     for value in (0, -1, True, "3600", 30 * 24 * 60 * 60 + 1):
         rejected = await client.observe_binding(
             target,
-            request_id="r11-bad-lookback",
+            request_id="observe-bad-lookback",
             managed_job_id="job-1",
             correlation_token="tok-abc123",
             accounting_lookback_seconds=value,
@@ -2942,7 +2942,7 @@ async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
     wrong_op = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="r11-lookback-submit",
+            request_id="observe-lookback-submit",
             op="SUBMIT",
             accounting_lookback_seconds=3600,
             sbatch_argv=SUBMIT_ARGV,
@@ -2958,7 +2958,7 @@ async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
     cancel = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="r11-lookback-cancel",
+            request_id="observe-lookback-cancel",
             op="CANCEL",
             managed_job_id="job-1",
             scheduler_id="55555",
@@ -2972,7 +2972,7 @@ async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
     assert len(captured) == before
 
 
-async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
+async def test_observe_binding_mux_stream_carries_token_and_returns_row():
     mux_a, mux_b = await _socket_mux_pair()
     seen: list[tuple[str, str, dict]] = []
 
@@ -3008,7 +3008,7 @@ async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
         client = SlurmOpsTransport(target, mux=mux_a)
         result = await client.observe_binding(
             target,
-            request_id="r11-mux",
+            request_id="observe-mux",
             managed_job_id="job-1",
             correlation_token="tok-abc123",
             plan_digest=PLAN_DIGEST,
@@ -3016,7 +3016,7 @@ async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
         assert result.status == "ok", result
         assert result.records[0]["scheduler_id"] == "55555"
         assert [(kind, rid) for kind, rid, _ in seen] == [
-            ("OBSERVE", "r11-mux")
+            ("OBSERVE", "observe-mux")
         ]
         payload = seen[0][2]
         assert payload["protocol_version"] == 1
@@ -3032,7 +3032,7 @@ async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
             await server
 
 
-async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
+async def test_observe_binding_rejects_missing_binding_and_v2_peer():
     target = _target(Path("/tmp"))
     session = _RecordingSession()
     client = SlurmOpsTransport("rosi", session=session)
@@ -3040,7 +3040,7 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
     missing = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="r11-missing",
+            request_id="observe-missing",
             op="OBSERVE",
             managed_job_id="job-1",
             scheduler_id=None,
@@ -3052,7 +3052,7 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
     malformed = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="r11-bad-token",
+            request_id="observe-bad-token",
             op="OBSERVE",
             managed_job_id="job-1",
             scheduler_id=None,
@@ -3064,7 +3064,7 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
     cancel_missing = await client.lifecycle(
         target,
         LifecycleRequest(
-            request_id="r11-cancel-missing",
+            request_id="observe-cancel-missing",
             op="CANCEL",
             managed_job_id="job-1",
             scheduler_id=None,
@@ -3077,14 +3077,14 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
 
     ok = await client.observe_binding(
         target,
-        request_id="r11-session",
+        request_id="observe-session",
         managed_job_id="job-1",
         correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
     )
     assert ok.status == "ok"
     op, payload, rid = session.requests[-1]
-    assert (op, rid) == ("OBSERVE", "r11-session")
+    assert (op, rid) == ("OBSERVE", "observe-session")
     assert payload["scheduler_id"] is None
     assert payload["correlation_token"] == "tok-abc123"
     assert payload["managed_job_id"] == "job-1"
@@ -3093,7 +3093,7 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
     old_client = SlurmOpsTransport("rosi", session=old_session)
     unsupported = await old_client.observe_binding(
         target,
-        request_id="r11-v2",
+        request_id="observe-v2",
         managed_job_id="job-1",
         correlation_token="tok-abc123",
         plan_digest=PLAN_DIGEST,
@@ -3104,7 +3104,7 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
 
 
 # ---------------------------------------------------------------------------
-# R3 remediation wire/transport regressions (findings 03/04/05/08/12)
+# Wire/transport binding, capability, state and accounting regressions
 # ---------------------------------------------------------------------------
 
 
@@ -3129,7 +3129,7 @@ def _wire_response(
     ).encode("utf-8")
 
 
-async def test_remediation_03_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
+async def test_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
     tmp_path,
 ):
     captured: list[dict] = []
@@ -3275,7 +3275,7 @@ async def test_remediation_03_transport_observe_cancel_binding_fields_and_legacy
     assert old_session.requests == []
 
 
-async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
+async def test_transport_capabilities_and_v2_nodelist_rows(
     tmp_path,
 ):
     manifest = load_bundle_manifest("computemcp-slurm")
@@ -3340,7 +3340,7 @@ async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
     assert result.records[0]["normalized_state"] == "RUNNING"
 
 
-async def test_remediation_05_08_transport_codes_state_and_accounting_fields(
+async def test_transport_codes_state_and_accounting_fields(
     tmp_path,
 ):
     responses = {
@@ -3445,7 +3445,7 @@ def _inspect_request_by_kind(request_id: str, kind: str, scheduler_id: str):
     )
 
 
-async def test_remediation_12_transport_estimate_diagnostics_and_stdout_only_ack(
+async def test_transport_estimate_diagnostics_and_stdout_only_ack(
     tmp_path,
 ):
     responses = {

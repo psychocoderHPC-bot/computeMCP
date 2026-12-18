@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Offline config v1 -> v2 migration tests (F2 M1F).
+"""Offline config v1 -> v2 migration tests.
 
-Acceptance mapping: QE10, QE11, QE22 and the migration portions of QE23,
-plus default report-only and output-directory safety.  Everything uses
-synthetic fixtures in ``tmp_path`` and the real loaders; no live cluster,
-network, key generation, hook or reload is touched.
+Covers migration of legacy configs, default report-only behavior and
+output-directory safety. Everything uses synthetic fixtures in ``tmp_path`` and
+the real loaders; no live cluster, network, key generation, hook or reload is
+touched.
 """
 
 from __future__ import annotations
@@ -919,7 +919,7 @@ def test_non_slurm_docker_target_and_resource_limits_preserved(tmp_path: Path):
     assert ci.slurm_policy.access["docker"].max_jobs == 3
 
 
-# -- Finding 09: migration writer race/ownership ---------------------------
+# -- Migration writer race/ownership ---------------------------------------
 
 
 def test_concurrent_migration_writers_publish_exactly_once(

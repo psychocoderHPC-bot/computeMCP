@@ -891,7 +891,7 @@ def test_c01_legacy_records_gain_empty_schema3_fields_without_relabel(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Remediation 01/05/06 helpers: scheduler identity, state normalization, revision
+# Scheduler identity, state normalization and revision helpers
 # ---------------------------------------------------------------------------
 
 

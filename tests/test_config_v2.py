@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Config v2 (queue-local environments) loader acceptance tests (C1F).
+"""Config v2 (queue-local environments) loader tests.
 
-Config-level acceptance coverage for QE01, QE02, QE05, QE15, QE22 and QE23:
-entry-only version dispatch, strict closed v2 schema, include merging,
+Covers entry-only version dispatch, strict closed v2 schema, include merging,
 queue-local environment/recipe precedence, client access trees, discovery
-stubs, pin write-back and legacy parser compatibility.  Everything is offline
+stubs, pin write-back and legacy parser compatibility. Everything is offline
 and uses synthetic fixture values only.
 """
 
@@ -60,220 +59,11 @@ CLEAN_IMAGE = "/scratch/operator/prepared/benchmark.sif"
 IMAGE_DIGEST = "sha256:" + "0123456789abcdef" * 4
 
 
-# The complete v2 example from the follow-up design.  The planning workspace
-# file is used when present; the embedded copy keeps the test repository
-# self-contained.
-COMPLETE_V2_EXAMPLE = """\
-# Proposed computeMCP v2. Synthetic fixture, NOT a working site configuration.
-# Replace SSH aliases, pins, images, modules, accounts, paths and hardware.
-# Provide tokens separately. Never install this example over an existing file.
-config-version = 2
-
-[auth]
-token_file = "/etc/computemcp/tokens.toml"
-
-# Physical cluster budget, shared by every target pointing to this cluster.
-[resource_pools.rosi-site]
-max-active-jobs = 8
-max-total-nodes = 8
-max-total-gpus = 32
-max-total-cpus = 768
-max-total-memory = "8192000M"
-max-submissions-per-minute = 10
-max-inspections-per-minute = 30
-max-tests-per-minute = 4
-
-# Physical partition budget, shared even across logical aliases.
-[resource_pools.rosi-site.partitions.gpu-v100-int]
-max-active-jobs = 4
-max-total-nodes = 4
-max-total-gpus = 16
-
-# One login and one deployment service. No per-queue SSH credentials.
-[targets.rosi]
-ssh_targets = ["rosi"]
-user = "site-login"
-container_user = "ubuntu"
-client_key = "/home/operator/.ssh/computemcp"
-route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
-host_key_check = "on"
-job_transport = "mux"
-home_base = "/scratch/operator/homes"
-root_mode = "fakeroot"
-auto_connect = false
-
-[targets.rosi.bundle]
-source = "computemcp-container"
-provision-env = ["module load apptainer"]
-
-[targets.rosi.container]
-runtime = "apptainer"
-storage-root = "/scratch/operator/computemcp"
-image = "docker://ubuntu:24.04"
-gpus = ["nvidia"]
-build-location = "login"
-
-[targets.rosi.allocation]
-single-node = "gpu-proportional"
-multi-node = "full"
-max-nodes = 2
-
-[targets.rosi.slurm]
-resource-pool = "rosi-site"
-default-queue = "gpu-v100"
-
-[targets.rosi.slurm.inspect]
-operations = ["partitions", "jobs", "accounting", "diagnose"]
-fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-timeout-seconds = 10
-max-output-bytes = 262144
-cache-seconds = 30
-
-[targets.rosi.slurm.sbatch]
-ntasks-per-node = 1
-
-[targets.rosi.slurm.sbatch-map]
-nodes = "nodes"
-gpus-per-node = "gres"
-cpus-per-node = "cpus-per-task"
-memory-per-node = "mem"
-exclusive = "exclusive"
-
-[targets.rosi.slurm.srun]
-ntasks-per-node = 1
-cpu-bind = "none"
-
-[targets.rosi.slurm.srun-map]
-nodes = "nodes"
-cpus-per-node = "cpus-per-task"
-
-# Reusable recipe, not an independent authorization or deployment.
-[targets.rosi.environments.development]
-image = "docker://ubuntu:24.04"
-gpus = ["nvidia"]
-container_user = "developer"
-build-location = "login"
-
-# Full runnable queue: purchasing limits, physical node and two environments.
-[targets.rosi.queues.gpu-v100]
-partition = "gpu-v100-int"
-account = "project123"
-qos = "normal"
-default-environment = "development"
-default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
-
-[targets.rosi.queues.gpu-v100.node]
-cpus = 48
-gpus = 4
-memory = "300000M"
-
-[targets.rosi.queues.gpu-v100.provision-env]
-login = ["module load apptainer"]
-compute = ["module load apptainer", "module load openmpi/4.1"]
-
-[targets.rosi.queues.gpu-v100.environments.development]
-architecture = "x86_64"
-root_mode = "fakeroot"
-host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-gpus-per-node = 1
-walltime = "02:00:00"
-
-[targets.rosi.queues.gpu-v100.environments.benchmark]
-architecture = "x86_64"
-container_user = "runner"
-root_mode = "clean"
-clean-image = "/scratch/operator/prepared/benchmark.sif"
-image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-host_key_sha256 = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
-gpus-per-node = 4
-walltime = "06:00:00"
-
-# The same recipe deployed separately on a different physical partition.
-[targets.rosi.queues.gpu-h100]
-partition = "gpu-h100"
-account = "project123"
-qos = "normal"
-default-environment = "development"
-default-time = "00:30:00"
-max-time = "04:00:00"
-max-nodes = 1
-max-gpus-per-node = 8
-max-cpus-per-node = 128
-max-mem-per-node = "1024000M"
-
-[targets.rosi.queues.gpu-h100.node]
-cpus = 128
-gpus = 8
-memory = "1024000M"
-
-[targets.rosi.queues.gpu-h100.environments.development]
-architecture = "x86_64"
-build-location = "compute"
-host_key_sha256 = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"
-gpus-per-node = 2
-walltime = "01:00:00"
-
-# Hardware unknown: inspect only, alias equals the Slurm partition.
-[targets.rosi.queues.cpu-new]
-
-# Hardware unknown: inspect and optionally validate a bounded draft, never submit.
-[targets.rosi.queues.next]
-partition = "gpu-next"
-
-[targets.rosi.queues.next.test]
-pairs = [{account = "project123", qos = "normal"}]
-max-nodes = 1
-max-gpus-per-node = 1
-max-cpus-per-node = 16
-max-mem-per-node = "64000M"
-max-time = "00:10:00"
-max-attempts-per-draft = 5
-min-interval-seconds = 15
-
-# Client policy: all grants and job limits for a target are together.
-[clients.alpaka]
-label = "Alpaka development"
-
-[clients.alpaka.access.rosi]
-max-jobs = 2
-
-[clients.alpaka.access.rosi.queues.gpu-v100]
-environments = ["development", "benchmark"]
-max-jobs = 2
-
-[clients.alpaka.access.rosi.queues.gpu-h100]
-environments = ["development"]
-max-jobs = 1
-
-# Empty grant: inspect this queue only.
-[clients.alpaka.access.rosi.queues.cpu-new]
-
-[clients.alpaka.access.rosi.queues.next]
-test = true
-associations = true
-
-[clients.restricted]
-label = "Development only"
-
-[clients.restricted.access.rosi]
-max-jobs = 1
-
-[clients.restricted.access.rosi.queues.gpu-v100]
-environments = ["development"]
-max-jobs = 1
-"""
+V2_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "config-v2.example.toml"
 
 
 def _example_toml() -> str:
-    source = Path("/workspace/computeMCP-config-v2.example.toml")
-    if source.exists():
-        return source.read_text()
-    return COMPLETE_V2_EXAMPLE
+    return V2_EXAMPLE.read_text(encoding="utf-8")
 
 
 def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricted", "newci")) -> Path:
@@ -288,17 +78,12 @@ def _write_tokens(tmp_path: Path, names: tuple[str, ...] = ("alpaka", "restricte
 def _load_example(tmp_path: Path):
     tokens = _write_tokens(tmp_path)
     return load_config(
-        _example_path(tmp_path), token_file=str(tokens)
+        _example_path(), token_file=str(tokens)
     )
 
 
-def _example_path(tmp_path: Path) -> Path:
-    source = Path("/workspace/computeMCP-config-v2.example.toml")
-    if source.exists():
-        return source
-    path = tmp_path / "config-v2-example.toml"
-    path.write_text(COMPLETE_V2_EXAMPLE)
-    return path
+def _example_path() -> Path:
+    return V2_EXAMPLE
 
 
 def _example_copy(tmp_path: Path) -> Path:
@@ -1481,7 +1266,7 @@ def test_qe22_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp
 
 def test_qe23_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tmp_path: Path):
     tokens = _write_tokens(tmp_path)
-    example_path = _example_path(tmp_path)
+    example_path = _example_path()
     config = load_config(example_path, token_file=str(tokens))
     snapshot = config.policy_snapshot
     assert config.config_version == 2
@@ -1499,9 +1284,11 @@ def test_qe23_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tm
     assert set(policy.queues["gpu-h100"].environments) == {"development"}
     assert policy.queues["gpu-v100"].default_environment == "development"
     assert policy.queues["gpu-v100"].provision_env.login == (
+        "source /etc/profile.d/modules.sh",
         "module load apptainer",
     )
     assert policy.queues["gpu-v100"].provision_env.compute == (
+        "source /etc/profile.d/modules.sh",
         "module load apptainer",
         "module load openmpi/4.1",
     )
@@ -1658,7 +1445,7 @@ def test_qe23_complete_v2_roundtrip_append_reload_mixed_acl_stub_typos_legacy(tm
     assert legacy.clients and legacy.targets
 
 
-# -- C1F config/API additions -----------------------------------------------
+# -- Config/API additions ---------------------------------------------------
 
 
 def test_v2_recipe_precedence_no_synthetic_targets_and_target_pin_not_inherited():
@@ -1733,7 +1520,7 @@ def test_v2_recipe_precedence_no_synthetic_targets_and_target_pin_not_inherited(
 
 
 def test_v2_allocation_defaults_validation_clean_artifacts_and_gpu_clearing():
-    # A1F layer validation rejects inconsistent multi-node partial defaults.
+    # Allocation layer validation rejects inconsistent multi-node partial defaults.
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].update(
         {"nodes": 2, "gpus-per-node": 1}
@@ -2041,7 +1828,7 @@ def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_pat
 
 
 def test_v2_pin_queue_environment_host_key_writeback_and_rejections(tmp_path: Path):
-    text = COMPLETE_V2_EXAMPLE
+    text = _example_toml()
     text = text.replace('token_file = "/etc/computemcp/tokens.toml"\n', "")
     text = text.replace(
         'host_key_check = "on"', 'host_key_check = "accept-new"'

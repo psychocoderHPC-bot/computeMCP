@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""End-to-end managed lifecycle on real Gateway HTTP with F1 direct/mux harness.
+"""End-to-end managed lifecycle on real Gateway HTTP with direct/mux harness.
 
 Acceptance IDs: T02, T03, D04.
 """

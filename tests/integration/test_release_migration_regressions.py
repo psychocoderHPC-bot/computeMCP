@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3 release-check and migration regressions through gateway/CLI/MCP/shell.
+"""Release-check and migration regressions through gateway/CLI/MCP/shell.
 
-Covers finding 10 (build manifest v2/generation inputs, running job original
-image, atomic generation publication, protected host key, module preflight),
-finding 09 (two-writer migration ownership and mode preservation via CLI/API)
-and the multi-node admission wording across CLI/MCP.
+Covers build manifest v2 and generation inputs, running job original image,
+atomic generation publication, protected host key, module preflight,
+two-writer migration ownership and mode preservation via CLI/API, and the
+multi-node admission wording across CLI/MCP.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ async def _run_migrate_cli(*args: str):
     return await H.run_process(argv, timeout=30.0)
 
 
-async def test_remediation_10_build_stage_generation_runtime_rules_preview_http_cli_mcp(
+async def test_build_stage_generation_runtime_rules_preview_http_cli_mcp(
     tmp_path,
 ):
     root = tmp_path / "cfg"
@@ -263,7 +263,7 @@ async def test_remediation_10_build_stage_generation_runtime_rules_preview_http_
         await env2.gw.stop()
 
 
-def test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module(
+def test_release_real_shell_manifest_v2_host_key_interrupted_module(
     tmp_path,
 ):
     root = tmp_path / "shell"
@@ -568,7 +568,7 @@ async def test_release_multi_node_scope_wording_cli_mcp(tmp_path):
         await env.gw.stop()
 
 
-async def test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved(
+async def test_migration_cli_modes_and_two_writer_candidate_preserved(
     tmp_path, monkeypatch
 ):
     raw = Q.v1_managed_raw()

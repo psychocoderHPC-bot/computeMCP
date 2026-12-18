@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R9 CR2 managed-lifecycle alignment for the I1 acceptance suite.
+"""Managed-lifecycle alignment for the integration test suite.
 
 Covers the managed canonical binding, typed SUBMIT/ATTACH/DETACH over direct
 and mux sessions, job-scoped exec/PTY/files on a real in-process container,
@@ -148,7 +148,7 @@ class _LegacySpy:
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
-async def test_r10_managed_submit_attach_exec_pty_files_detach_cancel(
+async def test_managed_submit_attach_exec_pty_files_detach_cancel(
     tmp_path, mode
 ):
     container = await _start_container(tmp_path, {"/greet.txt": b"hello"})
@@ -176,7 +176,7 @@ async def test_r10_managed_submit_attach_exec_pty_files_detach_cancel(
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=headers,
-                json={"queue": "short", "request_id": f"r10-{mode}"},
+                json={"queue": "short", "request_id": f"lifecycle-{mode}"},
             )
             assert resp.status == 200, await resp.text()
             job = await resp.json()
@@ -376,7 +376,7 @@ async def test_r10_managed_submit_attach_exec_pty_files_detach_cancel(
         await container.server.wait_closed()
 
 
-async def test_r10_real_helper_submit_prepare_settings_attach_files_detach_cancel(
+async def test_real_helper_submit_prepare_settings_attach_files_detach_cancel(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -448,7 +448,7 @@ async def test_r10_real_helper_submit_prepare_settings_attach_files_detach_cance
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=headers,
-                json={"queue": "short", "request_id": "r10-real"},
+                json={"queue": "short", "request_id": "lifecycle-real"},
             )
             assert resp.status == 200, await resp.text()
             job = await resp.json()
@@ -575,7 +575,7 @@ async def test_r10_real_helper_submit_prepare_settings_attach_files_detach_cance
         await container.server.wait_closed()
 
 
-async def test_r10_real_helper_insecure_settings_rejected_without_sbatch(
+async def test_real_helper_insecure_settings_rejected_without_sbatch(
     tmp_path, fake_slurm_env
 ):
     fake_slurm = fake_slurm_env
@@ -619,7 +619,7 @@ async def test_r10_real_helper_insecure_settings_rejected_without_sbatch(
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
                 headers=H.auth(H.A_TOKEN),
-                json={"queue": "short", "request_id": "r10-insecure"},
+                json={"queue": "short", "request_id": "lifecycle-insecure"},
             )
             assert resp.status == 502, await resp.text()
             assert "settings_insecure" in await resp.text()
@@ -637,7 +637,7 @@ async def test_r10_real_helper_insecure_settings_rejected_without_sbatch(
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
-async def test_r10_managed_restart_reattaches_via_persisted_binding(
+async def test_managed_restart_reattaches_via_persisted_binding(
     tmp_path, mode
 ):
     raw = H.managed_raw(tmp_path)
@@ -661,7 +661,7 @@ async def test_r10_managed_restart_reattaches_via_persisted_binding(
                 headers=H.auth(H.A_TOKEN),
                 json={
                     "queue": "short",
-                    "request_id": f"r10-restart-{mode}",
+                    "request_id": f"lifecycle-restart-{mode}",
                 },
             )
             assert resp.status == 200, await resp.text()
@@ -735,7 +735,7 @@ async def test_r10_managed_restart_reattaches_via_persisted_binding(
         await env2.harness.close()
 
 
-async def test_r10_incomplete_binding_and_missing_settings_fail_closed(
+async def test_incomplete_binding_and_missing_settings_fail_closed(
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
@@ -875,7 +875,7 @@ async def test_r10_incomplete_binding_and_missing_settings_fail_closed(
             await bad_env.harness.close()
 
 
-async def test_r10_manifest_and_capabilities_expose_attach_detach(tmp_path):
+async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
     manifest = load_bundle_manifest("computemcp-slurm")
     assert manifest.bundle_revision == 1
     assert manifest.helper_protocol == 1

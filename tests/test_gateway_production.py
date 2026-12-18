@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: ISC
 """Production gateway construction, bundle stages and job-selection wiring.
 
-These tests exercise the paths the independent audit flagged: a durable state
-root, the real T8 bundle-stage adapter, the cross-process shared-job lock, the
+These tests exercise a durable state root, the real bundle-stage adapter, the
+cross-process shared-job lock, the
 approval quota round-trip, 2FA forwarding, preview fields and clean-home
 validation.  A fake stage runner replaces SSH/cluster execution; every other
 piece is the production object graph built by ``build_production_gateway``.
@@ -835,7 +835,7 @@ async def test_error_middleware_surfaces_mux_open_error():
 
 
 # ---------------------------------------------------------------------------
-# L2: rate limits, reload atomicity, restart replay (managed Slurm gateway)
+# Rate limits, reload atomicity, restart replay (managed Slurm gateway)
 # ---------------------------------------------------------------------------
 import copy  # noqa: E402
 import json  # noqa: E402

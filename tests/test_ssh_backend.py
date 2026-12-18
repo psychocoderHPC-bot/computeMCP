@@ -1274,7 +1274,7 @@ async def test_mux_handshake_failure_names_what_the_helper_printed():
 
 
 # ---------------------------------------------------------------------------
-# Fixed typed helper invocation (S3b)
+# Fixed typed helper invocation
 # ---------------------------------------------------------------------------
 
 

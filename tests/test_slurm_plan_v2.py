@@ -1,18 +1,16 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""F2 allocation/render acceptance tests for queue-local environments.
+"""Allocation/render tests for queue-local environments.
 
-These tests exercise the frozen A1F surface (``merge_plan_defaults``,
-``validate_environment_defaults``) together with the existing single renderer
+These tests exercise ``merge_plan_defaults`` and
+``validate_environment_defaults`` together with the existing single renderer
 (``allocation.compute_plan`` / ``render_args``) and the policy renderer for
-equivalent legacy plans.  The lightweight queue/environment/profile dataclasses
-below mirror the frozen P1F v2 policy types so QE03 scenarios are verified at
-the allocation interface independent of the v2 config parser.
+equivalent legacy plans. The lightweight queue/environment/profile dataclasses
+below mirror the v2 policy types so queue-limit scenarios are verified at the
+allocation interface independent of the v2 config parser.
 
-Acceptance mapping: QE03 (Example E plan table, CPU-only queue, over-cap
-override, full-node conflicts and rejection before remote submission);
-C04/C05 legacy renderer parity is asserted through the real ``parse_config`` /
+Legacy renderer parity is asserted through the real ``parse_config`` /
 ``resolve_effective_plan`` / ``verify_rendered_plan`` path.
 """
 
@@ -54,7 +52,7 @@ from compute_mcp.slurm_policy import (
 
 
 # ---------------------------------------------------------------------------
-# Lightweight stubs mirroring the frozen P1F v2 queue/environment types
+# Lightweight stubs mirroring the v2 queue/environment types
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -214,7 +212,7 @@ def resolve_stub_plan(
     overrides: Mapping[str, Any] | None = None,
     walltime: str | None = None,
 ) -> StubPlan:
-    """Mirror the frozen P1F canonical allocation path for one request."""
+    """Mirror the canonical v2 allocation path for one request."""
     env_name = environment if environment is not None else queue.default_environment
     env = queue.environments.get(env_name)
     if env is None:

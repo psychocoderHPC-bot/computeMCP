@@ -4,13 +4,12 @@
 # SPDX-License-Identifier: ISC
 """Config v2 interfaces: CLI/MCP/shim selectors, migration and approvals.
 
-Acceptance mapping: QE12 (legacy compatibility, canonical preset rejection,
-unsupported gateway fail-closed), QE14 (CLI/HTTP/MCP parity and documented
-help), migration CLI report-only/output/json/exit-status/no-overwrite coverage,
-config v2 access approval flags/JSON, environment/override validation and shim
-environment filtering.  Everything runs against in-process fake gateways or a
-real gateway with a fake Slurm transport; no live cluster or network host is
-contacted.
+Covers legacy compatibility, canonical preset rejection, unsupported gateway
+fail-closed behavior, CLI/HTTP/MCP parity and documented help, migration CLI
+report-only/output/json/exit-status/no-overwrite coverage, config v2 access
+approval flags/JSON, environment/override validation and shim environment
+filtering. Everything runs against in-process fake gateways or a real gateway
+with a fake Slurm transport; no live cluster or network host is contacted.
 """
 
 from __future__ import annotations
@@ -765,7 +764,7 @@ def test_config_migrate_environments_report_only_output_json_and_exit_statuses(
     assert "secret-a" not in json.dumps(report)
     assert entry.read_bytes() == before
 
-    # --output writes a new private directory/candidate via the M1F safe write.
+    # --output writes a new private directory/candidate via the safe write helper.
     out_dir = tmp_path / "migrated"
     rc = control_mod.main(
         [
@@ -1634,7 +1633,7 @@ def test_release_multi_node_scope_rendering_helper_and_cli_outputs(capsys):
 
 
 # ---------------------------------------------------------------------------
-# R7 Task F: preset selector/presence/error-path surfaces
+# Preset selector/presence/error-path surfaces
 # ---------------------------------------------------------------------------
 
 

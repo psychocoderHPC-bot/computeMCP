@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R3-W3A regression tests for finding 10 and the release checks.
+"""Build manifest and release-check regression tests.
 
 Covers the versioned build manifest/generation identity, atomic generation
 publication, protected Dropbear host identity, module initialization preflight,
@@ -75,7 +75,7 @@ def _key_paths(layout):
     )
 
 
-def test_remediation_10_login_build_manifest_v2_second_client_rebuild_and_old_generation(
+def test_login_build_manifest_v2_second_client_rebuild_and_old_generation(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -198,7 +198,7 @@ def test_remediation_10_login_build_manifest_v2_second_client_rebuild_and_old_ge
     ]
 
 
-def test_remediation_release_container_host_key_outside_writable_sandbox_and_fail_closed(
+def test_release_container_host_key_outside_writable_sandbox_and_fail_closed(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)
@@ -273,7 +273,7 @@ def test_remediation_release_container_host_key_outside_writable_sandbox_and_fai
     identity_dir.chmod(0o700)
 
 
-def test_remediation_release_module_setup_preflight_and_explicit_init(
+def test_release_module_setup_preflight_and_explicit_init(
     tmp_path, monkeypatch
 ):
     path, config, target = _load(
@@ -362,7 +362,7 @@ def test_remediation_release_module_setup_preflight_and_explicit_init(
     assert "compute" in job_failed.stderr
 
 
-def test_remediation_release_compute_cold_cache_second_client_home_and_interrupted(
+def test_release_compute_cold_cache_second_client_home_and_interrupted(
     tmp_path,
 ):
     path, config, target = _load(tmp_path)

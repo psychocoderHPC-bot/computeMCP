@@ -569,7 +569,7 @@ async def test_write_after_close_raises():
 
 
 # ---------------------------------------------------------------------------
-# Protocol 3: typed operations on the existing channel (S3b)
+# Protocol 3: typed operations on the existing channel
 # ---------------------------------------------------------------------------
 
 

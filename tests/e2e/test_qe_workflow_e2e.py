@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""F2 end-to-end workflow: config -> HTTP/CLI/MCP -> submit -> shell deploy.
+"""End-to-end config v2 workflow: config -> HTTP/CLI/MCP -> submit -> shell deploy.
 
 Builds a real temporary config tree, runs the real Gateway behind an in-process
 aiohttp TestServer, drives preview/test/submit through gatewayctl, MCP and

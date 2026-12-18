@@ -4,7 +4,7 @@
 """QE07/QE08/QE16/QE17/QE18 deployment path, account, root and home tests.
 
 Combines the real config loader, a real Gateway TestServer (HTTP, gatewayctl
-MCP surfaces), the D1F direct/mux managed transport harness and the shipped
+MCP surfaces), the direct/mux managed transport harness and the shipped
 shell helpers executed against fake apptainer/module/sbatch executables under
 temporary roots.  Nothing contacts a real SSH host, scheduler or container
 runtime.
@@ -1772,12 +1772,12 @@ async def test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurren
 
 
 # ---------------------------------------------------------------------------
-# R3 remediation: finding 02 + 07
+# Job dial target, pending pin binding and route-cluster drift
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
-async def test_remediation_02_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect(
+async def test_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect(
     tmp_path, monkeypatch, mode
 ):
     path, cfg, _target, tokens = _fixture(tmp_path / "cfg")
@@ -2037,7 +2037,7 @@ async def test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mu
         await env.gw.stop()
 
 
-async def test_remediation_07_pending_pin_binding_exact_generation_stale_conflict_rejected(
+async def test_pending_pin_binding_exact_generation_stale_conflict_rejected(
     tmp_path,
 ):
     path, cfg, _target, tokens = _fixture(
@@ -2157,7 +2157,7 @@ async def test_remediation_07_pending_pin_binding_exact_generation_stale_conflic
         await env.gw.stop()
 
 
-async def test_remediation_pending_adoption_rejects_stale_record_cluster_without_writes(
+async def test_pending_adoption_rejects_stale_record_cluster_without_writes(
     tmp_path,
 ):
     path, _cfg, _target, tokens = _fixture(
@@ -2236,7 +2236,7 @@ async def test_remediation_pending_adoption_rejects_stale_record_cluster_without
 
 
 @pytest.mark.parametrize("frozen_cluster", ["testcluster", None])
-async def test_remediation_pending_adoption_matching_or_absent_record_cluster_succeeds(
+async def test_pending_adoption_matching_or_absent_record_cluster_succeeds(
     tmp_path, frozen_cluster
 ):
     path, _cfg, _target, tokens = _fixture(
@@ -2317,7 +2317,7 @@ async def test_remediation_pending_adoption_matching_or_absent_record_cluster_su
         await env.gw.stop()
 
 
-async def test_remediation_pending_adoption_route_cluster_stale_and_conflict_intact(
+async def test_pending_adoption_route_cluster_stale_and_conflict_intact(
     tmp_path,
 ):
     path, _cfg, _target, tokens = _fixture(
@@ -2414,7 +2414,7 @@ async def test_remediation_pending_adoption_route_cluster_stale_and_conflict_int
         await env.gw.stop()
 
 
-async def test_remediation_route_cluster_drift_fails_closed_on_dial_and_attach(
+async def test_route_cluster_drift_fails_closed_on_dial_and_attach(
     tmp_path,
 ):
     path, _cfg, _target, tokens = _fixture(

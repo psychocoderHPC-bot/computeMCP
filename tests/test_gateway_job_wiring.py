@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Gateway wiring of the mux transport and job-scoped services (T6c).
+"""Gateway wiring of the mux transport and job-scoped services.
 
 An in-process asyncssh login server counts the actual outer channels and
 authentications.  Each Slurm job is a separate in-process asyncssh container
@@ -1021,7 +1021,7 @@ async def test_docker_legacy_path_is_unchanged(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# R9: managed Slurm lifecycle (submit -> settings -> attach -> exec/PTY/files
+# Managed Slurm lifecycle (submit -> settings -> attach -> exec/PTY/files
 # -> detach -> cancel -> restart/reattach) with the real typed helper
 # ---------------------------------------------------------------------------
 import base64  # noqa: E402
@@ -1368,7 +1368,7 @@ async def _close_managed_fixture(h):
         await asyncio.wait_for(h.container.wait_closed(), 5)
 
 
-async def test_r9_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
+async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
     async with contextlib.AsyncExitStack() as stack:
         h = await _managed_fixture(tmp_path, monkeypatch)
         stack.push_async_callback(_close_managed_fixture, h)
@@ -1566,7 +1566,7 @@ async def test_r9_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
         assert len(_read_jsonl(h.real_log)) == 1
 
 
-async def test_r9_managed_restart_reattaches_ready_job_via_binding(
+async def test_managed_restart_reattaches_ready_job_via_binding(
     tmp_path, monkeypatch
 ):
     h = await _managed_fixture(tmp_path, monkeypatch)

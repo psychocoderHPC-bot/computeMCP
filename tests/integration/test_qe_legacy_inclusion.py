@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""QE15/QE23 legacy inclusion: old loader, Docker, shared jobs and matrix.
+"""Legacy inclusion: old loader, Docker, shared jobs and regression coverage.
 
 Confirms the versionless v1 loader, dotted environment expansion, legacy pins,
 idle policy/home isolation, Docker runtime and shared-job reuse are unchanged,
-and that the acceptance matrix retains the phase-1 IDs alongside QE01-QE23.
+and that representative legacy regression tests remain present.
 """
 
 from __future__ import annotations
@@ -266,7 +266,7 @@ shared_create = { rosi = true }
     assert legacy_cfg.clients["alpaka"].job_limit("rosi") == 2
 
 
-def test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact():
+def test_legacy_parser_and_regression_coverage_intact():
     # Representative old configs still load through the versionless parser.
     legacy_raws = (
         Q.v1_managed_raw(),
@@ -307,48 +307,7 @@ def test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact():
     with pytest.raises(ConfigError):
         parse_config(mixed)
 
-    # The legacy 32-ID matrix remains mapped alongside QE01-QE23.
-    matrix = (REPO / "docs" / "acceptance-matrix.md").read_text(
-        encoding="utf-8"
-    )
-    legacy_ids = (
-        "C01",
-        "C02",
-        "C03",
-        "C04",
-        "C05",
-        "P01",
-        "P02",
-        "P03",
-        "P04",
-        "P05",
-        "Q01",
-        "Q02",
-        "Q03",
-        "Q04",
-        "Q05",
-        "Q06",
-        "I01",
-        "I02",
-        "I03",
-        "I04",
-        "D01",
-        "D02",
-        "D03",
-        "D04",
-        "D05",
-        "T01",
-        "T02",
-        "T03",
-        "T04",
-        "E01",
-        "E02",
-        "E03",
-    )
-    for legacy_id in legacy_ids:
-        assert legacy_id in matrix, legacy_id
-    for qe in (f"QE{i:02d}" for i in range(1, 24)):
-        assert qe in matrix, qe
+    # Representative legacy regression tests remain present.
     legacy_test = (
         REPO / "tests" / "integration" / "test_legacy_regression.py"
     ).read_text(encoding="utf-8")

@@ -2709,7 +2709,7 @@ def test_test_only_never_prepares_or_requires_settings(scheduler):
 
 
 # ---------------------------------------------------------------------------
-# R3 remediation regressions (findings 03/04/05/08/12)
+# Scheduler binding, parsing, accounting and transport regressions
 # ---------------------------------------------------------------------------
 
 
@@ -2722,7 +2722,7 @@ def _load_helper_module():
     return module
 
 
-def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays(
+def test_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays(
     scheduler,
 ):
     rows = (
@@ -2798,7 +2798,7 @@ def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running
             module.validate_slurm_nodelist(bad)
 
 
-def test_r4_c_squeue_comment_schema_is_bounded_and_versioned():
+def test_squeue_comment_schema_is_bounded_and_versioned():
     module = _load_helper_module()
     assert module.SQUEUE_PARSER == "squeue-delimited-v4"
     assert module.PARSER_VERSIONS["squeue"] == "squeue-delimited-v4"
@@ -2831,7 +2831,7 @@ def test_r4_c_squeue_comment_schema_is_bounded_and_versioned():
             module.parse_squeue_rows(bad.format(user=USER))
 
 
-def test_r4_c_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
+def test_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
     scheduler.set_behavior(
         "squeue",
         stdout=(
@@ -2860,7 +2860,7 @@ def test_r4_c_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
     assert diag["records"][0]["scheduler_id"] == "55555"
 
 
-def test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
+def test_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
     scheduler,
 ):
     terminal_sacct = (
@@ -3001,7 +3001,7 @@ def test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_cod
     assert module.scheduler_state_class(None) == "unknown"
 
 
-def test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
+def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     scheduler,
 ):
     canonical_row = (
@@ -3124,7 +3124,7 @@ def test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_un
         assert module.normalize_scheduler_timestamp(unknown) is None
 
 
-def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch(
+def test_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch(
     scheduler,
 ):
     good_sacct = (
@@ -3258,7 +3258,7 @@ def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_
     assert scheduler.invocations() == []
 
 
-def test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch(
+def test_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch(
     scheduler,
 ):
     request = submit_request()
@@ -3324,7 +3324,7 @@ def test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_no
     assert len(scheduler.invocations("sbatch")) == 1
 
 
-def test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry(
+def test_inspection_warning_success_and_malformed_ack_no_retry(
     scheduler,
 ):
     scheduler.set_behavior(
@@ -3356,7 +3356,7 @@ def test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry(
     assert len(scheduler.invocations("sbatch")) == 1
 
 
-def test_remediation_12_test_only_estimate_parsed_absent_unparseable_and_diagnostics(
+def test_test_only_estimate_parsed_absent_unparseable_and_diagnostics(
     scheduler,
 ):
     import datetime
@@ -3520,12 +3520,9 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
     for helper in LEGACY_FILES + ("computemcp-slurm-ops.py",):
         assert base + helper in names, (helper, sorted(names))
     if base + "bundle-manifest.json" not in names:
-        # pyproject.toml is owned by S5a; the existing package-data glob ships
-        # *.py automatically, while the JSON manifest needs
-        # "computemcp-slurm/*.json" added there (reported for S3a handoff).
+        # The package-data globs must ship the helper scripts and JSON manifest.
         pytest.xfail(
-            "pyproject.toml package-data needs computemcp-slurm/*.json "
-            "(S5a-owned)"
+            "pyproject.toml package-data needs computemcp-slurm/*.json"
         )
     assert base + "bundle-manifest.json" in names
 

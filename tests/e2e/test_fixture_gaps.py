@@ -1,23 +1,21 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Fixture-matrix gaps: non-Slurm open, job authorization, SFTP/PTY, clean root.
+"""Non-Slurm open, job authorization, SFTP/PTY and clean-root coverage.
 
-Each test fills one audit gap that the existing suite did not cover with the
-real gateway stack:
+Exercises the real gateway stack for:
 
-* #3  a non-Slurm direct target: ``target-open`` starts no container/job and a
-      private submit returns an actionable 400;
-* #4  job-id authorization on exec, every file operation and PTY creation:
-      a foreign id and an unknown id are indistinguishable;
-* #10 a 100 MiB SFTP transfer verifies by SHA-256 while a PTY on another job
-      stays responsive;
-* #14 two clean jobs get distinct writable runtime directories, the base digest
-      is recorded, and fakeroot vs clean settings stay isolated.
+* a non-Slurm direct target: ``target-open`` starts no container/job and a
+  private submit returns an actionable 400;
+* job-id authorization on exec, every file operation and PTY creation: a
+  foreign id and an unknown id are indistinguishable;
+* a 100 MiB SFTP transfer verifies by SHA-256 while a PTY on another job stays
+  responsive;
+* two clean jobs get distinct writable runtime directories, the base digest is
+  recorded, and fakeroot vs clean settings stay isolated.
 
-The alternate-login relay rebuild (#8) and cross-node shared-root locks (#12)
-cannot be reproduced on one loopback host and are recorded as unverified in the
-task report.
+The alternate-login relay rebuild and cross-node shared-root locks cannot be
+reproduced on one loopback host.
 """
 
 from __future__ import annotations
@@ -76,7 +74,7 @@ async def _ready(gateway, harness, record):
 
 
 # ---------------------------------------------------------------------------
-# #3 non-Slurm direct target
+# Non-Slurm direct target
 # ---------------------------------------------------------------------------
 async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
     target = TargetConfig(
@@ -139,7 +137,7 @@ async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# #4 job-id authorization: foreign == unknown on every job-scoped route
+# Job-id authorization: foreign == unknown on every job-scoped route
 # ---------------------------------------------------------------------------
 async def test_job_id_authorization_foreign_equals_unknown(
     e2e_harness, e2e_gateway_factory, tmp_path
@@ -233,7 +231,7 @@ async def test_job_id_authorization_foreign_equals_unknown(
 
 
 # ---------------------------------------------------------------------------
-# #10 large SFTP transfer while another job's PTY is live
+# Large SFTP transfer while another job's PTY is live
 # ---------------------------------------------------------------------------
 async def test_large_transfer_hashes_and_pty_survives(
     e2e_harness, e2e_gateway_factory, tmp_path
@@ -313,7 +311,7 @@ async def test_large_transfer_hashes_and_pty_survives(
 
 
 # ---------------------------------------------------------------------------
-# #14 clean vs fakeroot isolation and recorded digest
+# Clean vs fakeroot isolation and recorded digest
 # ---------------------------------------------------------------------------
 async def test_clean_jobs_have_isolated_runtime_and_digest(tmp_path):
     from tests.e2e.conftest import _RouteTunnel  # local import keeps conftest lean

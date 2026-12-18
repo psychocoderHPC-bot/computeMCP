@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Draft, discovery, TEST_ONLY orchestration and redaction tests (S4b).
+"""Draft, discovery, TEST_ONLY orchestration and redaction tests.
 
 Test names carry the acceptance IDs D01-D05, I02 and the E01/E02 preconditions.
 All tests use the deterministic fake clock / recording helper fixtures and a
@@ -1687,7 +1687,7 @@ async def test_draft_store_bounds_revisions_expiry_ownership_permissions(tmp_pat
     assert_no_job_records(env_bounds.store)
 
 
-async def test_r8_public_owner_and_operator_export_api(tmp_path):
+async def test_public_owner_and_operator_export_api(tmp_path):
     """Gateway/operator paths use public owner/export methods, not _store."""
     env = make_env(tmp_path)
     draft = await create_default_draft(env)
@@ -1891,7 +1891,7 @@ async def test_legacy_v1_draft_artifacts_and_selector_behavior_unchanged(tmp_pat
     assert_no_job_records(env.store)
 
 
-def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
+def test_estimated_start_epoch_bounds_and_warning_diagnostics():
     def sanitize(
         value,
         *,
@@ -1998,7 +1998,7 @@ def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
     assert "test-only wrapper notice" not in json.dumps(payload)
 
 
-def test_r3_fix2_scheduler_test_result_estimated_start_bound():
+def test_scheduler_test_result_estimated_start_bound():
     for invalid in (
         True,
         False,
@@ -2076,7 +2076,7 @@ def test_r3_fix2_scheduler_test_result_estimated_start_bound():
             )
 
 
-async def test_r3_fix2_test_only_estimate_reaches_scheduler_test_result(tmp_path):
+async def test_test_only_estimate_reaches_scheduler_test_result(tmp_path):
     env = make_env(tmp_path)
     expected_epoch = 1797508800
     env.helper.set_result(

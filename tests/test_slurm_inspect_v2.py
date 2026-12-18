@@ -8,7 +8,7 @@ QE14 (filtered inventory), QE19 and QE20: access-tree authorization, stub
 visibility, environment selection/defaults, physical partition filtering,
 duplicate-alias ambiguity, cache/cursor isolation and sanitized metadata.
 Everything is offline and uses StubTransport/FakeClock with configs loaded
-through the real C1F v2 parser.
+through the real v2 parser.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ ALL_PARTITIONS = (
 
 
 # ---------------------------------------------------------------------------
-# C1F config fixture
+# Config v2 fixture
 # ---------------------------------------------------------------------------
 
 
@@ -526,7 +526,7 @@ def make_job_record(owner, *, request_id, queue, partition, environment, sid):
         updated_at=EPOCH,
         submitted_at=EPOCH,
     )
-    record.environment = environment  # additive F2 identity (J1F field later)
+    record.environment = environment  # additive environment identity
     return record
 
 
@@ -1443,7 +1443,7 @@ async def test_qe14_inventory_parity_equal_filtered_inventory_across_entry_shape
         "development"
     }
 
-    # Inventory metadata mirrors P1F capability defaults/flags for the same
+    # Inventory metadata mirrors v2 capability defaults/flags for the same
     # normalized fixture (no divergent per-entry calculations).
     caps = snap.capabilities("alpaka", "rosi")
     for alias, queue_meta in single["queue_metadata"].items():
@@ -1687,7 +1687,7 @@ async def test_qe20_stub_test_grant_missing_pair_hidden_association_activation_n
     assert meta["can_submit"] is False
     assert meta["can_submit"] == caps_next["can_submit"]
 
-    # Alignment with the P1F synthetic stub test probe: test-only render with
+    # Alignment with the synthetic stub test probe: test-only render with
     # policy bounds only, no environment/deployment/allocation.
     probe = _plan(snap, "alpaka", queue="next", mode="test")
     assert probe.rendered.mode == "test_only"
@@ -1851,7 +1851,7 @@ async def test_qe20_stub_test_grant_missing_pair_hidden_association_activation_n
         assert denied.value.code == "operation_denied"
     assert env_no_fields.transport.calls == []
 
-    # Missing approved test pair fails closed in the P1F synthetic probe; the
+    # Missing approved test pair fails closed in the synthetic probe; the
     # inspection service never performs a test/submit/allocation.
     stub = policy.queues["next"]
     assert stub.test is not None

@@ -1429,7 +1429,7 @@ def test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset(
     assert len(_active_records(store)) == 1
 
 
-def test_r11_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
+def test_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
     class FlakyTokenScheduler(FakeScheduler):
         def __init__(self) -> None:
             super().__init__()
@@ -1444,7 +1444,7 @@ def test_r11_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
     manager, scheduler, store, _quota = build(tmp_path, scheduler)
     scheduler.accept_then_raise = RuntimeError("lost reply after accept")
     with pytest.raises(SubmissionUncertain):
-        asyncio.run(manager.submit(request("r11-retry-binding")))
+        asyncio.run(manager.submit(request("retry-binding")))
     record = store.scan()[0]
     assert record.state == jobs.SUBMISSION_UNKNOWN
     assert record.slurm_job_id is None
@@ -1519,7 +1519,7 @@ def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
 
 
 # ---------------------------------------------------------------------------
-# Remediation 05: cancelled suffixes, supported terminal states, requeue,
+# Cancelled suffixes, supported terminal states, requeue,
 # delayed accounting and release exactly once
 # ---------------------------------------------------------------------------
 
@@ -1535,7 +1535,7 @@ class _ObservationScheduler(ManagedScheduler):
         return super().query(record_or_slurm_job_id)
 
 
-def test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_release_once(
+def test_terminal_state_fixtures_requeue_delayed_accounting_release_once(
     tmp_path,
 ):
     raw = _single_limit_raw()
