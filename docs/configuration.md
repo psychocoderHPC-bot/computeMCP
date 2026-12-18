@@ -966,9 +966,11 @@ shared-home mount. `target-shared` requires an already open route
 idempotency key; reusing it with different settings is rejected). It requires
 an already open route (`target-open` first) and never opens a connection.
 On a canonical config v2 target, managed submission also requires the target's
-`[bundle]` and `[container]` `storage-root`, and its deployed-manifest
-capability checks read that manifest over the live route, so a disconnected
-target fails closed before any submission. Omitting `--queue`, `--environment`
+`[bundle]` and `[container]` `storage-root`. The gateway checks for an open
+route first, so a disconnected target fails closed with `route_closed`
+(HTTP 409) before capability checks or any submission; once the route is open,
+deployed-manifest capability checks read that manifest over the live route and
+fail closed before submission. Omitting `--queue`, `--environment`
 and `--walltime` keeps the base legacy payload; `--dry-run` calls only the
 preview route. A config v2 locked-preset
 alias is passed as the existing `target` positional argument on private

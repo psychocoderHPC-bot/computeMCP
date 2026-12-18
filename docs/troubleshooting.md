@@ -82,10 +82,11 @@ existing live connection and never start a new login. If the connection is
 gone, use `target-open` (multi-job route) or `target-connect` (legacy target),
 with `--2fa` when required. Legacy job commands fail with
 `requires a live route connection; run 'target-open <target> first'` until
-the route is open. Canonical config v2 target capability checks read the
-deployed manifest over the live route and fail closed until it is open;
-`target-sbatch` additionally requires the target's bundle and container
-`storage-root`.
+the route is open. Canonical config v2 `target-shared` and `target-sbatch`
+requests check for a live route first and fail closed with `route_closed`
+(HTTP 409) until it is open; once open, capability checks read the deployed
+manifest over the live route and fail closed before dispatch. `target-sbatch`
+additionally requires the target's bundle and container `storage-root`.
 
 ## Managed Slurm queues, inspection and validation
 
