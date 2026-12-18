@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import asyncssh
@@ -51,6 +52,15 @@ pytestmark = pytest.mark.skipif(
     not hasattr(asyncssh, "listen") or not hasattr(asyncssh, "SSHServer"),
     reason="asyncssh server support unavailable",
 )
+
+_BUNDLE_MANIFEST_BYTES = (
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "compute_mcp"
+    / "bundles"
+    / "computemcp-slurm"
+    / "bundle-manifest.json"
+).read_bytes()
 
 CONNECT_TIMEOUT = 15.0
 FINGERPRINT = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
@@ -254,6 +264,21 @@ class _LoginSession(asyncssh.SSHServerSession):
             # The route confirms the bundle's marker before it starts the
             # helper, so the helper always matches the gateway's protocol.
             self.state["bundle_checks"] = self.state.get("bundle_checks", 0) + 1
+            self._chan.exit(0)
+            return
+        if (
+            self._command.startswith("cat ")
+            and self._command.endswith("bundle-manifest.json'")
+        ) or (
+            self._command.startswith("cat ")
+            and self._command.endswith("bundle-manifest.json")
+        ):
+            # The route reads the deployed manifest to verify capability and
+            # parser gates before the single mux channel starts.
+            self.state["manifest_reads"] = (
+                self.state.get("manifest_reads", 0) + 1
+            )
+            self._chan.write(_BUNDLE_MANIFEST_BYTES)
             self._chan.exit(0)
             return
         # Any other command is an unexpected extra outer channel; answer it so
@@ -1002,7 +1027,6 @@ import base64  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
-from pathlib import Path  # noqa: E402
 
 from compute_mcp.bundle import SlurmOpsTransport  # noqa: E402
 from compute_mcp.config import parse_config  # noqa: E402

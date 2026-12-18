@@ -1043,10 +1043,13 @@ class QETransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
+                "sinfo": "sinfo-delimited-v1",
                 "squeue": "squeue-delimited-v3",
                 "sacct": "sacct-delimited-v2",
+                "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v2",
                 "sacct_binding": "sacct-binding-v2",
+                "sbatch": "sbatch-delimited-v1",
             },
         }
 
@@ -1071,12 +1074,20 @@ class QETransport:
                 )
         elif kind == "own_associations":
             records = list(self.association_rows)
+        parser = {
+            "partitions": "sinfo-delimited-v1",
+            "discover_partitions": "sinfo-delimited-v1",
+            "jobs": "squeue-delimited-v3",
+            "diagnose": "squeue-delimited-v3",
+            "accounting": "sacct-delimited-v2",
+            "own_associations": "sacctmgr-delimited-v1",
+        }.get(kind, "computemcp-slurm-ops-parser-v3")
         return SimpleNamespace(
             status="ok",
             code="ok",
             records=tuple(records),
             observed_at=OBSERVED_AT,
-            parser_version="fake-v2",
+            parser_version=parser,
             remote_cost=1,
         )
 
@@ -1096,7 +1107,7 @@ class QETransport:
                 }
             ],
             observed_at=OBSERVED_AT,
-            parser_version="fake-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -1130,7 +1141,7 @@ class QETransport:
                 }
             ],
             observed_at=OBSERVED_AT,
-            parser_version="fake-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=0,
         )
 
@@ -1147,7 +1158,7 @@ class QETransport:
                 }
             ],
             observed_at=OBSERVED_AT,
-            parser_version="fake-v2",
+            parser_version="computemcp-provision-attach-v1",
             remote_cost=0,
         )
 
@@ -1155,7 +1166,8 @@ class QETransport:
         self.detach_calls.append(dict(kwargs))
         return SimpleNamespace(
             status="ok", code="detached", records=(),
-            observed_at=OBSERVED_AT, parser_version="fake-v2", remote_cost=0,
+            observed_at=OBSERVED_AT,
+            parser_version="computemcp-provision-detach-v1", remote_cost=0,
         )
 
     async def observe_job(self, target, **kwargs):
@@ -1178,14 +1190,15 @@ class QETransport:
             records = (row,)
         return SimpleNamespace(
             status="ok", code="ok", records=records,
-            observed_at=OBSERVED_AT, parser_version="fake-v2", remote_cost=1,
+            observed_at=OBSERVED_AT,
+            parser_version="squeue-binding-v2", remote_cost=1,
         )
 
     async def cancel_job(self, target, **kwargs):
         self.cancel_calls.append(dict(kwargs))
         return SimpleNamespace(
             status="ok", code="cancel_requested", records=(),
-            observed_at=OBSERVED_AT, parser_version="fake-v2", remote_cost=1,
+            observed_at=OBSERVED_AT, parser_version="scancel-v1", remote_cost=1,
         )
 
 

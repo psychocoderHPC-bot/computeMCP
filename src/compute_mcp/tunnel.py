@@ -859,6 +859,7 @@ class JobRouteTunnel:
     generation: int = 0
     provisioned_endpoint: tuple[str, int] | None = None
     deploy_dir: str | None = None
+    deployed_manifest: object | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1247,6 +1248,7 @@ class TunnelManager:
         try:
             provisioned: tuple[str, int] | None = None
             deploy_dir: str | None = None
+            deployed_manifest: object | None = None
             if provision and (target.provision_command or target.bundle):
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
@@ -1263,10 +1265,28 @@ class TunnelManager:
                         target, route, connection
                     )
                     helper_argv = mux_helper_argv(target, deploy_dir)
+                if deploy_dir:
+                    # Read the actually deployed manifest before a
+                    # MaxSessions=1 mux channel occupies the route, so
+                    # capability/parser gates reflect the remote bundle rather
+                    # than the local package.
+                    with contextlib.suppress(Exception):
+                        deployed_manifest = (
+                            await bundle_module.read_deployed_manifest(
+                                connection, deploy_dir
+                            )
+                        )
                 mux_transport = RouteMuxTransport(
                     connection, helper_argv, limits=limits
                 )
                 await mux_transport.start()
+            if direct_jobs and deploy_dir:
+                with contextlib.suppress(Exception):
+                    deployed_manifest = (
+                        await bundle_module.read_deployed_manifest(
+                            connection, deploy_dir
+                        )
+                    )
         except Exception:
             if owns_connection:
                 await _close_connection(connection)
@@ -1285,6 +1305,7 @@ class TunnelManager:
                 generation=int(generation),
                 provisioned_endpoint=provisioned,
                 deploy_dir=deploy_dir,
+                deployed_manifest=deployed_manifest,
                 _allocate_port=lambda: allocate_loopback_port(
                     self.ssh, self._reserved
                 ),
@@ -1303,6 +1324,7 @@ class TunnelManager:
             generation=int(generation),
             provisioned_endpoint=provisioned,
             deploy_dir=deploy_dir,
+            deployed_manifest=deployed_manifest,
         )
 
     async def _deploy_bundle(

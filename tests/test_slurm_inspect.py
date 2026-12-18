@@ -1912,6 +1912,7 @@ async def test_r8_inspection_injected_clock_and_target_config_transport(tmp_path
                 operations=frozenset({"INSPECT"}),
                 inspect_operations=frozenset({"partitions"}),
                 available=True,
+                stdout_stderr_separated=True,
             )
 
     def handler(target, request):
@@ -2340,3 +2341,65 @@ async def test_legacy_v1_inspection_payload_unchanged_and_environment_filter_rej
         )
     assert module_exc.value.code == "invalid_request"
     assert len(env.transport.calls) == calls
+
+
+async def test_r4d_inspection_requires_capability_and_parser_version(tmp_path):
+    class ParserCapTransport(StubTransport):
+        def __init__(self, *, parser, advertised, separator=True):
+            super().__init__(
+                lambda t, r: result(
+                    [node_record("gpu-debug", "n1")], parser_version=parser
+                )
+            )
+            self.advertised = advertised
+            self.separator = separator
+
+        def capabilities(self, target):
+            return SimpleNamespace(
+                operations=frozenset({"INSPECT"}),
+                inspect_operations=frozenset({"partitions"}),
+                available=True,
+                stdout_stderr_separated=self.separator,
+                parser_versions=self.advertised,
+            )
+
+    snap = snapshot_for()
+
+    def make_service(transport):
+        return SlurmInspectionService(
+            transport=transport,
+            job_store=JobStore(tmp_path / "r4d-state"),
+            rate_limiter=RateLimiter(tmp_path / "r4d-state", snap),
+            request_factory=request_factory,
+            cursor_secret=b"r4d-secret",
+        )
+
+    advertised = {"sinfo": "sinfo-delimited-v1"}
+    good = ParserCapTransport(
+        parser="sinfo-delimited-v1", advertised=advertised
+    )
+    page = await make_service(good).inspect(
+        snap, "A", "rosi", "partitions", queue="short", now=EPOCH
+    )
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+
+    wrong = ParserCapTransport(
+        parser="sinfo-delimited-v0", advertised=advertised
+    )
+    page = await make_service(wrong).inspect(
+        snap, "A", "rosi", "partitions", queue="short", now=EPOCH
+    )
+    assert page.unavailable is True
+    assert page.rows == ()
+
+    missing_sep = ParserCapTransport(
+        parser="sinfo-delimited-v1",
+        advertised=advertised,
+        separator=False,
+    )
+    page = await make_service(missing_sep).inspect(
+        snap, "A", "rosi", "partitions", queue="short", now=EPOCH
+    )
+    assert page.unavailable is True
+    assert missing_sep.calls == []

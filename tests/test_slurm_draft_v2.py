@@ -390,6 +390,10 @@ class StubTransport:
             capabilities=frozenset({"INSPECT", "TEST_ONLY"}),
             inspect_operations=frozenset({"partitions"}),
             available=True,
+            environment_support=True,
+            stdout_stderr_separated=True,
+            test_only_estimate=True,
+            build_manifest_v2=True,
         )
 
     async def test_only(self, target, request):
@@ -1023,6 +1027,8 @@ async def test_qe20_promotion_to_runnable_grants_no_submission_and_unsupported_s
             inspect_operations=frozenset({"partitions"}),
             available=True,
             environment_support=False,
+            stdout_stderr_separated=True,
+            test_only_estimate=True,
         ),
     )
     before = unsupported_env.helper.test_only_requests

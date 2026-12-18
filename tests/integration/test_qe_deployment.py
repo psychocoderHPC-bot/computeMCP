@@ -113,7 +113,7 @@ class _BindingQETransport(Q.QETransport):
                 code="ok",
                 records=(),
                 observed_at=Q.OBSERVED_AT,
-                parser_version="fake-v2",
+                parser_version="squeue-binding-v2",
                 remote_cost=0,
             )
         return SimpleNamespace(
@@ -132,7 +132,7 @@ class _BindingQETransport(Q.QETransport):
                 },
             ),
             observed_at=Q.OBSERVED_AT,
-            parser_version="fake-v2",
+            parser_version="squeue-binding-v2",
             remote_cost=0,
         )
 

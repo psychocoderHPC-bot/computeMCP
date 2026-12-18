@@ -81,6 +81,9 @@ class ScriptedManagedTransport:
             "mux_protocol": 1,
             "environment_support": True,
             "managed_binding_v1": self.managed_binding_v1,
+            "stdout_stderr_separated": True,
+            "test_only_estimate": True,
+            "build_manifest_v2": True,
         }
 
     def _name(self, target):

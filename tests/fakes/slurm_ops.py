@@ -740,7 +740,32 @@ def _read_json(path, default):
         return default
 
 
-def _base(request_id, op):
+def _parser_for(op, request):
+    if not isinstance(request, dict):
+        return "computemcp-slurm-ops-parser-v3"
+    if op == "INSPECT":
+        return {
+            "partitions": "sinfo-delimited-v1",
+            "discover_partitions": "sinfo-delimited-v1",
+            "jobs": "squeue-delimited-v3",
+            "diagnose": "squeue-delimited-v3",
+            "accounting": "sacct-delimited-v2",
+            "own_associations": "sacctmgr-delimited-v1",
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v3")
+    if op in ("TEST_ONLY", "SUBMIT"):
+        return "sbatch-delimited-v1"
+    if op == "OBSERVE":
+        return "squeue-binding-v2"
+    if op == "CANCEL":
+        return "scancel-v1"
+    if op == "ATTACH":
+        return "computemcp-provision-attach-v1"
+    if op == "DETACH":
+        return "computemcp-provision-detach-v1"
+    return "computemcp-slurm-ops-parser-v3"
+
+
+def _base(request_id, op, request=None):
     return {
         "protocol": 1,
         "request_id": request_id,
@@ -749,7 +774,7 @@ def _base(request_id, op):
         "code": "",
         "records": [],
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "parser_version": "fake-1",
+        "parser_version": _parser_for(op, request),
         "remote_cost": 0,
     }
 
@@ -810,7 +835,7 @@ def main():
     payload_b64 = result.get("payload_b64")
     payload = base64.b64decode(payload_b64) if isinstance(payload_b64, str) and payload_b64 else b""
 
-    response = _base(request_id, op)
+    response = _base(request_id, op, request)
     executed_submission = False
     raw_output = None
     process_exit = 0
@@ -884,6 +909,31 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 '''
+
+
+def _parser_version_for(op, request):
+    if not isinstance(request, Mapping):
+        return "computemcp-slurm-ops-parser-v3"
+    if op == "INSPECT":
+        return {
+            "partitions": "sinfo-delimited-v1",
+            "discover_partitions": "sinfo-delimited-v1",
+            "jobs": "squeue-delimited-v3",
+            "diagnose": "squeue-delimited-v3",
+            "accounting": "sacct-delimited-v2",
+            "own_associations": "sacctmgr-delimited-v1",
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v3")
+    if op in ("TEST_ONLY", "SUBMIT"):
+        return "sbatch-delimited-v1"
+    if op == "OBSERVE":
+        return "squeue-binding-v2"
+    if op == "CANCEL":
+        return "scancel-v1"
+    if op == "ATTACH":
+        return "computemcp-provision-attach-v1"
+    if op == "DETACH":
+        return "computemcp-provision-detach-v1"
+    return "computemcp-slurm-ops-parser-v3"
 
 
 class RecordingSlurmHelper:
@@ -1221,7 +1271,7 @@ class RecordingSlurmHelper:
             "code": "",
             "records": [],
             "observed_at": self.clock.iso(),
-            "parser_version": "fake-1",
+            "parser_version": _parser_version_for(op, request),
             "remote_cost": 0,
         }
         status = str(result.get("status", "ok"))

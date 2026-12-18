@@ -4356,8 +4356,21 @@ def _sanitize_diagnostics(
 
 
 def _map_remote_result(
-    result: object, *, plan_digest: str, now: float
+    result: object,
+    *,
+    plan_digest: str,
+    now: float,
+    expected_parser_version: str | None = None,
 ) -> SchedulerTestResult:
+    if expected_parser_version is not None:
+        parser_version = _json_attr(result, "parser_version", None)
+        if parser_version != expected_parser_version:
+            return _test_result_from_code(
+                status="unsupported",
+                plan_digest=plan_digest,
+                now=now,
+                code="unsupported_capability",
+            )
     status_raw = _json_attr(result, "status", None)
     status = status_raw if isinstance(status_raw, str) else "inconclusive"
     diagnostics, estimated_start, estimate_status = _sanitize_diagnostics(
@@ -4426,47 +4439,61 @@ async def _capability_allows_test_async(
     target: object,
     *,
     require_environment_support: bool = False,
-) -> bool:
-    fn = getattr(transport, "capabilities", None)
+) -> tuple[bool, str | None]:
+    fn = getattr(transport, "deployed_capabilities", None)
     if not callable(fn):
-        return True
+        fn = getattr(transport, "capabilities", None)
+    if not callable(fn):
+        return True, None
     try:
         caps = fn(target)
         if inspectlib.isawaitable(caps):
             caps = await asyncio.wait_for(caps, timeout=5.0)
     except Exception:
-        return False
+        return False, None
     if caps is None:
-        return False
-    available = _json_attr(caps, "available", True)
+        return False, None
+    available = _json_attr(caps, "available", None)
     if available is False:
-        return False
+        return False, None
     ops_ok = False
     if isinstance(caps, (list, tuple, set, frozenset)):
         try:
             values = set(caps)
         except TypeError:
-            return False
+            return False, None
         ops_ok = "TEST_ONLY" in values or "test" in values
-    else:
-        for attr in ("operations", "capabilities"):
-            candidate = _json_attr(caps, attr, None)
-            if candidate is None:
-                continue
-            try:
-                values = set(candidate)
-            except TypeError:
-                continue
-            if "TEST_ONLY" in values or "test" in values:
-                ops_ok = True
-                break
+        return ops_ok, None
+    for attr in ("operations", "capabilities"):
+        candidate = _json_attr(caps, attr, None)
+        if candidate is None:
+            continue
+        try:
+            values = set(candidate)
+        except TypeError:
+            continue
+        if "TEST_ONLY" in values or "test" in values:
+            ops_ok = True
+            break
     if not ops_ok:
-        return False
+        return False, None
+    # Typed TEST_ONLY depends on stdout/stderr separation and the documented
+    # estimate parser; require explicit True from a capability-advertising helper.
+    if _json_attr(caps, "stdout_stderr_separated", False) is not True:
+        return False, None
+    if _json_attr(caps, "test_only_estimate", False) is not True:
+        return False, None
     if require_environment_support:
-        env_support = _json_attr(caps, "environment_support", None)
-        if env_support is False:
-            return False
-    return True
+        if _json_attr(caps, "environment_support", False) is not True:
+            return False, None
+    parser_versions = _json_attr(caps, "parser_versions", None)
+    expected_parser: str | None = None
+    if isinstance(parser_versions, Mapping) and parser_versions:
+        value = parser_versions.get("sbatch")
+        if not isinstance(value, str) or not value:
+            return False, None
+        expected_parser = value
+    return True, expected_parser
 
 
 def validate_sbatch_test_request(body: object) -> dict[str, object]:
@@ -6213,11 +6240,12 @@ class SlurmDraftService:
                 now=when,
                 code="operator_action_required",
             )
-        if not await _capability_allows_test_async(
+        allowed, expected_parser = await _capability_allows_test_async(
             transport,
             target_config,
             require_environment_support=bool(is_v2 and plan.environment is not None),
-        ):
+        )
+        if not allowed:
             self._invalidate_success(
                 draft_id,
                 revision,
@@ -6343,7 +6371,10 @@ class SlurmDraftService:
             grace=grace,
         )
         mapped = _map_remote_result(
-            raw_result, plan_digest=plan.plan_digest, now=when
+            raw_result,
+            plan_digest=plan.plan_digest,
+            now=when,
+            expected_parser_version=expected_parser,
         )
         if mapped.status == "passed":
             try:
@@ -6484,11 +6515,12 @@ class SlurmDraftService:
                 now=when,
                 code="operator_action_required",
             )
-        if not await _capability_allows_test_async(
+        allowed, expected_parser = await _capability_allows_test_async(
             transport,
             target_config,
             require_environment_support=bool(is_v2 and plan.environment is not None),
-        ):
+        )
+        if not allowed:
             return _test_result_from_code(
                 status="unsupported",
                 plan_digest=plan.plan_digest,
@@ -6575,7 +6607,10 @@ class SlurmDraftService:
             grace=grace,
         )
         return _map_remote_result(
-            raw_result, plan_digest=plan.plan_digest, now=when
+            raw_result,
+            plan_digest=plan.plan_digest,
+            now=when,
+            expected_parser_version=expected_parser,
         )
 
     def render_installer_artifacts(

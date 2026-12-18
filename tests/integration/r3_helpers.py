@@ -22,13 +22,19 @@ from compute_mcp.config import load_config
 OBSERVED_AT = "2023-11-14T22:13:20Z"
 
 
-def result(status: str = "ok", code: str = "ok", records=()):
+def result(
+    status: str = "ok",
+    code: str = "ok",
+    records=(),
+    *,
+    parser_version: str = "squeue-binding-v2",
+):
     return SimpleNamespace(
         status=status,
         code=code,
         records=tuple(records),
         observed_at=OBSERVED_AT,
-        parser_version="fake-v2",
+        parser_version=parser_version,
         remote_cost=0,
     )
 
@@ -130,10 +136,13 @@ class ScriptedManagedTransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
+                "sinfo": "sinfo-delimited-v1",
                 "squeue": "squeue-delimited-v3",
                 "sacct": "sacct-delimited-v2",
+                "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v2",
                 "sacct_binding": "sacct-binding-v2",
+                "sbatch": "sbatch-delimited-v1",
             },
         }
 
@@ -146,7 +155,15 @@ class ScriptedManagedTransport:
         self.inspect_calls.append((name, request))
         kind = getattr(request, "kind", None) or getattr(request, "op", None)
         records = list(self.inspect_records.get(kind, ()))
-        return result("ok", "ok", records)
+        parser = {
+            "partitions": "sinfo-delimited-v1",
+            "discover_partitions": "sinfo-delimited-v1",
+            "jobs": "squeue-delimited-v3",
+            "diagnose": "squeue-delimited-v3",
+            "accounting": "sacct-delimited-v2",
+            "own_associations": "sacctmgr-delimited-v1",
+        }.get(kind, "computemcp-slurm-ops-parser-v3")
+        return result("ok", "ok", records, parser_version=parser)
 
     async def test_only(self, target, request, *, timeout=None):
         return result(
@@ -162,6 +179,7 @@ class ScriptedManagedTransport:
                     "estimate_status": "absent",
                 }
             ],
+            parser_version="sbatch-delimited-v1",
         )
 
     async def submit_plan(self, target, plan, **kwargs):
@@ -176,7 +194,9 @@ class ScriptedManagedTransport:
             or "testcluster",
             "managed_job_id": kwargs.get("managed_job_id"),
         }
-        return result("ok", "accepted", [record])
+        return result(
+            "ok", "accepted", [record], parser_version="sbatch-delimited-v1"
+        )
 
     async def attach_job(self, target, **kwargs):
         self.calls.append(("ATTACH", self._name(target), dict(kwargs)))
@@ -196,11 +216,14 @@ class ScriptedManagedTransport:
                     "container_endpoint": "127.0.0.1:4101",
                 }
             ],
+            parser_version="computemcp-provision-attach-v1",
         )
 
     async def detach_job(self, target, **kwargs):
         self.calls.append(("DETACH", self._name(target), dict(kwargs)))
-        return result("ok", "detached", ())
+        return result(
+            "ok", "detached", (), parser_version="computemcp-provision-detach-v1"
+        )
 
     async def observe_job(self, target, **kwargs):
         name = self._name(target)
@@ -212,7 +235,10 @@ class ScriptedManagedTransport:
             return value
         state = self.states.get(name, "PENDING")
         return result(
-            "ok", "ok", [binding_row(target, kwargs, state=state)]
+            "ok",
+            "ok",
+            [binding_row(target, kwargs, state=state)],
+            parser_version="squeue-binding-v2",
         )
 
     async def cancel_job(self, target, **kwargs):
@@ -233,7 +259,10 @@ class ScriptedManagedTransport:
             return result("rejected", "missing_required_filter", ())
         self.scancel_calls.append((name, str(kwargs["scheduler_id"])))
         return result(
-            "ok", "cancel_requested", [{"scheduler_id": kwargs["scheduler_id"]}]
+            "ok",
+            "cancel_requested",
+            [{"scheduler_id": kwargs["scheduler_id"]}],
+            parser_version="scancel-v1",
         )
 
     def ops(self, op: str, target: str | None = None) -> list[dict]:

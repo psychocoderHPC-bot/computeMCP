@@ -942,8 +942,9 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   return sanitized fail-closed codes (`binding_mismatch`,
   `binding_not_found`, `ambiguous_binding`, `accounting_unavailable`,
   `scheduler_unavailable`, `permission_denied`) with no state transition or
-  quota release; a helper reporting `managed_binding_v1 = false`/missing is
-  `unsupported_capability`. When the id was lost after scheduler acceptance
+  quota release; a deployed manifest reporting `managed_binding_v1 = false`/
+  missing is `unsupported_capability`. When the id was lost after scheduler
+  acceptance
   but before acknowledgment, `OBSERVE` accepts the gateway-generated managed
   binding (`managed_job_id` and `correlation_token`) and queries only the
   authenticated user's jobs with fixed user-scoped squeue then bounded sacct
@@ -1399,11 +1400,17 @@ a denied managed request.
   `test_only_estimate` and `build_manifest_v2`). The manifest and helper join
   the bundle content digest, so an upgraded bundle is redeployed only when its
   marker differs. Deploy stays in operator bundle management, not implicit
-  discovery. Known-ID managed observe/cancel requires `managed_binding_v1` and
-  fails closed without numeric fallback on an old helper; build generation
-  requires `build_manifest_v2` and manifest format version 2, while old frozen
-  settings without the `COMPUTEMCP_BUILD_*` keys remain v1 compatible for
-  old-job reattach and mixed/partial sets fail closed.
+  discovery. The gateway verifies the deployed `bundle-manifest.json` over the
+  route connection (local shipped manifest only for in-process adapters),
+  rejects a deployed `parser_version`/`parser_versions` mismatch, and checks
+  response `parser_version` for inspection, `TEST_ONLY` and managed `OBSERVE`;
+  helper `--capabilities` remains an operator diagnostic. Known-ID managed
+  observe/cancel requires `managed_binding_v1` and fails closed without numeric
+  fallback on an old deployed manifest; typed inspection/TEST_ONLY require
+  `stdout_stderr_separated` (and `test_only_estimate` for TEST_ONLY); build
+  generation requires `build_manifest_v2` and manifest format version 2, while
+  old frozen settings without the `COMPUTEMCP_BUILD_*` keys remain v1 compatible
+  for old-job reattach and mixed/partial sets fail closed.
 - Host-key verification stays enforced for target and container hops. Drafts
   never acquire host keys, build images or start containers. A draft can be
   scheduler-tested while its container SSH identity remains explicitly pending
@@ -1536,17 +1543,19 @@ Compatibility and rejected changes:
   target-default stage; the gateway never falls back to the legacy shell attach
   for a profiled/pooled managed record. Version-1 records remain unchanged;
   version-2 records without a complete binding fail closed on attach and
-  submission. Managed known-ID observe/cancel requires the helper capability
-  `managed_binding_v1` and binding fields (`partition`, `cluster`,
-  `site_user`); a helper reporting `false`/missing returns
+  submission. Managed known-ID observe/cancel requires the deployed manifest
+  capability `managed_binding_v1` and binding fields (`partition`, `cluster`,
+  `site_user`); a manifest reporting `false`/missing returns
   `unsupported_capability` with zero numeric cancel fallback. Inspector and
   lifecycle consume the v2 row schema (`normalized_state`/`state_class`,
   separate `reason`/`nodelist`, canonical `start`/`end`/`submit`, `job_name`,
-  `comment`, `cluster`); old helpers with an older parser/capability fail
-  closed on managed paths rather than guessing. Build manifest v2 compatibility
-  is gated by `build_manifest_v2`; old frozen settings without all three
-  `COMPUTEMCP_BUILD_*` keys remain legacy v1 manifest compatible for old-job
-  reattach, mixed/partial sets fail closed, and new builds require version 2.
+  `comment`, `cluster`) and reject a response whose `parser_version` differs
+  from the deployed/expected `parser_versions`; old deployed manifests with an
+  older parser/capability fail closed on managed paths rather than guessing.
+  Build manifest v2 compatibility is gated by `build_manifest_v2`; old frozen
+  settings without all three `COMPUTEMCP_BUILD_*` keys remain legacy v1 manifest
+  compatible for old-job reattach, mixed/partial sets fail closed, and new
+  builds require version 2.
 - Existing job records are schema version 1; new records emit version 2 (and
   canonical config v2 records schema 3) with additive fields. Version-1 records
   load with defaults, count against legacy target quota and are never
@@ -1668,9 +1677,11 @@ Operator-only site checklist, separate from automated tests:
   pin or via the gateway API), pending-trust operator-only one-time
   `adopt_pending_job_host_key` flow (including restart and stale/conflicting
   refusal; no HTTP/CLI/MCP exposure; disable pending trust where operator pin
-  handling cannot be guaranteed), helper/manifest `environment_support`,
-  `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
-  `build_manifest_v2` negotiation, manifest v2 verification, mutable-tag
+  handling cannot be guaranteed), deployed `bundle-manifest.json`
+  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate` and `build_manifest_v2` and parser-version negotiation
+  (plus helper `--capabilities` as an operator diagnostic), manifest v2
+  verification, mutable-tag
   source-identity boundary and `build-revision` rotation, generation/writable
   locks, and filesystem boundary isolation under `storage-root`/`home_base`.
 - Verify the protected fakeroot host identity boundary outside writable

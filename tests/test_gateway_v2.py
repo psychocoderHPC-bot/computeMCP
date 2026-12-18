@@ -175,6 +175,10 @@ class FakeTransport:
             "min_helper_protocol": 1,
             "mux_protocol": 1,
             "environment_support": self.env_support,
+            "managed_binding_v1": True,
+            "stdout_stderr_separated": True,
+            "test_only_estimate": True,
+            "build_manifest_v2": True,
         }
 
     async def inspect(self, target, request, *, timeout=None):

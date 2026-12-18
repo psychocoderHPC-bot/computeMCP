@@ -110,9 +110,11 @@ fixed interface; there is no generic `EXEC` operation.
   `test_only_estimate` and `build_manifest_v2` advertise optional helper
   behavior; `bundle_revision`,
   `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
-  gateways and v1 targets remain compatible.  A gateway requiring any of these
-  capabilities rejects a manifest/helper without them instead of falling back
-  to legacy behavior.
+  gateways and v1 targets remain compatible.  The gateway verifies the deployed
+  `bundle-manifest.json` over the route connection and rejects an operation
+  whose required capability or parser version is missing/false or mismatched
+  instead of falling back to legacy behavior; `--capabilities` is an operator
+  diagnostic, not a gateway runtime probe.
 
 ## Queue-local environment deployments (config v2)
 

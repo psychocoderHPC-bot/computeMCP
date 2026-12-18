@@ -412,8 +412,9 @@ targets keep the bundle adapter's `find_by_token` recovery with its existing
 window. A unique match moves the record to `pending` and keeps the slot;
 zero/multiple/ambiguous/mismatched evidence keeps it uncertain. Token/comment
 values are never returned in public results or logs. Managed known-ID
-observe/cancel requires helper capability `managed_binding_v1`; an old helper
-fails closed with `unsupported_capability` and no numeric cancel fallback.
+observe/cancel requires deployed manifest capability `managed_binding_v1`; an
+old deployed manifest fails closed with `unsupported_capability` and no numeric
+cancel fallback.
 
 Operator action when a job stays uncertain:
 
@@ -626,7 +627,7 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   architecture and canonical source identity; mutable OCI tags are verified
   false. Generations stage under `.staging-<generation>.XXXXXX` and publish
   atomically to `images/<generation>`, old generations stay for running jobs,
-  and helper capability `build_manifest_v2` gates new builds. Fakeroot Dropbear
+  and deployed manifest capability `build_manifest_v2` gates new builds. Fakeroot Dropbear
   host identity lives outside writable layers at
   `<image-dir>/identity/dropbear_ed25519_host_key` (`0700` dir, `0600` key),
   bound read-only at `/computemcp-identity`; build/start fail closed if unsafe

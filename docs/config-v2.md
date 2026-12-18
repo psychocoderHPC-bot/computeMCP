@@ -612,7 +612,13 @@ change the allocation charge.
   `squeue-delimited-v3`, `sacct-delimited-v2`, `squeue-binding-v2`,
   `sacct-binding-v2` (plus `sinfo`, `sacctmgr` and `sbatch` versions) and the
   additive capabilities `managed_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2`.
+  `test_only_estimate` and `build_manifest_v2`. The gateway reads and validates
+  the deployed `bundle-manifest.json` over the route connection (or uses the
+  local shipped manifest only for in-process adapters), rejects a deployed
+  parser contract that differs from its shipped `parser_version`/
+  `parser_versions`, and enforces the relevant capability and response
+  `parser_version` per typed operation instead of probing helper
+  `--capabilities` at runtime.
 
 ## 6. Host-key trust: accept-new and operator pins
 
@@ -899,14 +905,15 @@ Behavior:
   login or fallback). Upgrading the gateway before helpers is safe in
   compatibility mode; enable v2 only after compatible helper/manifest
   preflight.
-- Managed known-ID observation/cancellation additionally requires the helper
-  capability `managed_binding_v1`; a helper reporting `false`/missing fails
-  closed (`unsupported_capability`, zero `scancel` calls) with no numeric
-  fallback. Build generation compatibility uses `build_manifest_v2`: frozen
-  legacy settings without all three `COMPUTEMCP_BUILD_*` keys remain v1
-  manifest compatible for old-job reattach; new builds require manifest version
-  2, mixed/partial build settings fail closed, and helper protocol 1, renderer
-  `computemcp-slurm-renderer-v1` and bundle revision 1 are unchanged.
+- Managed known-ID observation/cancellation additionally requires the
+  deployed bundle-manifest capability `managed_binding_v1`; a manifest reporting
+  `false`/missing fails closed (`unsupported_capability`, zero `scancel` calls)
+  with no numeric fallback. Build generation compatibility uses
+  `build_manifest_v2`: frozen legacy settings without all three
+  `COMPUTEMCP_BUILD_*` keys remain v1 manifest compatible for old-job reattach;
+  new builds require manifest version 2, mixed/partial build settings fail
+  closed, and helper protocol 1, renderer `computemcp-slurm-renderer-v1` and
+  bundle revision 1 are unchanged.
 - Legacy v1 single-container and legacy target paths keep their previous dial,
   state and accounting behavior; new serialized CAS/readiness/binding checks
   apply to durable managed jobs and canonical v2 jobs without relabeling old
@@ -1057,12 +1064,15 @@ Operator-only site validation, separate from repository tests:
   account/QoS pairs and site-default syntax, pool coverage (every
   physical-capacity user enrolled), and that native scheduler limits agree with
   gateway accounting.
-- Verify helper/manifest negotiation for `environment_support`,
-  `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
-  `build_manifest_v2`, parser versions, protected settings and manifest v2
-  verification, clean SIF/account verification, generation and writable locks,
-  and that a second concurrent writer is refused or serialized. Confirm an old
-  helper fails closed for managed known-ID observe/cancel and new builds.
+- Verify deployed `bundle-manifest.json` capability and parser negotiation
+  (and helper `--capabilities` as an operator diagnostic) for
+  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate` and `build_manifest_v2`, `parser_version`/
+  `parser_versions`, protected settings and manifest v2 verification, clean
+  SIF/account verification, generation and writable locks, and that a second
+  concurrent writer is refused or serialized. Confirm an old deployed manifest
+  fails closed for typed inspection/TEST_ONLY, managed known-ID observe/cancel
+  and new builds.
 - Verify module initialization in both trusted stages: hooks run in
   non-interactive Bash with a minimal environment, so each stage that calls
   `module` must first run its explicit site initialization line (for example

@@ -366,6 +366,10 @@ class StubTransport:
                 capabilities=ops,
                 inspect_operations=frozenset({"partitions"}),
                 available=available,
+                environment_support=True,
+                stdout_stderr_separated=True,
+                test_only_estimate=True,
+                build_manifest_v2=True,
             )
         ops = frozenset({"INSPECT", "TEST_ONLY"})
         return SimpleNamespace(
@@ -373,6 +377,10 @@ class StubTransport:
             capabilities=ops,
             inspect_operations=frozenset({"partitions"}),
             available=True,
+            environment_support=True,
+            stdout_stderr_separated=True,
+            test_only_estimate=True,
+            build_manifest_v2=True,
         )
 
     async def test_only(self, target, request):

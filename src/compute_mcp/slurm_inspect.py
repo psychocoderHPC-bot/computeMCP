@@ -2124,6 +2124,16 @@ _VALID_REMOTE_STATUSES = frozenset(
     }
 )
 
+#: Inspection kinds map to the helper's per-scheduler parser_versions keys.
+_INSPECT_PARSER_KEYS = {
+    "partitions": "sinfo",
+    "discover_partitions": "sinfo",
+    "jobs": "squeue",
+    "diagnose": "squeue",
+    "accounting": "sacct",
+    "own_associations": "sacctmgr",
+}
+
 
 def _positive_int(value: object, default: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -2598,16 +2608,25 @@ class SlurmInspectionService:
 
     # -- transport ----------------------------------------------------------
 
+    @staticmethod
+    def _capability_attr(caps: object, name: str, default=None):
+        if isinstance(caps, Mapping):
+            return caps.get(name, default)
+        return getattr(caps, name, default)
+
     async def _capability_allows(
         self,
         transport: object,
         target: object,
         kind: str,
         timeout_s: int,
-    ) -> bool:
-        fn = getattr(transport, "capabilities", None)
+    ) -> tuple[bool, Mapping[str, str]]:
+        """Return (inspection allowed, advertised parser_versions)."""
+        fn = getattr(transport, "deployed_capabilities", None)
         if not callable(fn):
-            return True
+            fn = getattr(transport, "capabilities", None)
+        if not callable(fn):
+            return True, {}
         try:
             caps = fn(target)
             if inspectlib.isawaitable(caps):
@@ -2615,17 +2634,28 @@ class SlurmInspectionService:
                     caps, timeout=max(1.0, min(float(timeout_s), 10.0))
                 )
         except Exception:
-            return False
+            return False, {}
         if caps is None:
-            return False
-        if isinstance(caps, Mapping):
-            ops = caps.get("operations")
-            inspect_ops = caps.get("inspect_operations")
-            raw_caps = caps.get("capabilities")
-        else:
-            ops = getattr(caps, "operations", None)
-            inspect_ops = getattr(caps, "inspect_operations", None)
-            raw_caps = getattr(caps, "capabilities", None)
+            return False, {}
+        if isinstance(caps, (list, tuple, set, frozenset)):
+            try:
+                values = set(caps)
+            except TypeError:
+                return False, {}
+            allowed = "INSPECT" in values or kind in values
+            return allowed, {}
+        available = self._capability_attr(caps, "available", None)
+        if available is False:
+            return False, {}
+        # Typed inspection parses machine records only from stdout and
+        # separates stderr diagnostics; a helper expected to advertise this
+        # capability must explicitly report True.
+        if self._capability_attr(caps, "stdout_stderr_separated", False) is not True:
+            return False, {}
+        ops = self._capability_attr(caps, "operations", None)
+        inspect_ops = self._capability_attr(caps, "inspect_operations", None)
+        raw_caps = self._capability_attr(caps, "capabilities", None)
+        allowed = False
         for candidate in (ops, raw_caps):
             if candidate is None:
                 continue
@@ -2634,24 +2664,32 @@ class SlurmInspectionService:
             except TypeError:
                 continue
             if "INSPECT" in values or "inspect" in values:
-                return True
-        if inspect_ops is not None:
+                allowed = True
+                break
+        if not allowed and inspect_ops is not None:
             try:
-                return kind in set(inspect_ops)
+                allowed = kind in set(inspect_ops)
             except TypeError:
-                return False
-        if ops is not None:
+                allowed = False
+        if not allowed and ops is not None:
             try:
-                return kind in set(ops)
+                allowed = kind in set(ops)
             except TypeError:
-                return False
-        if isinstance(caps, (list, tuple, set, frozenset)):
-            try:
-                values = set(caps)
-            except TypeError:
-                return False
-            return "INSPECT" in values or kind in values
-        return False
+                allowed = False
+        if not allowed:
+            return False, {}
+        parser_versions_raw = self._capability_attr(
+            caps, "parser_versions", None
+        )
+        if isinstance(parser_versions_raw, Mapping):
+            parser_versions = {
+                str(key): str(value)
+                for key, value in parser_versions_raw.items()
+                if isinstance(key, str) and isinstance(value, str) and value
+            }
+        else:
+            parser_versions = {}
+        return True, parser_versions
 
     async def _invoke_transport(
         self,
@@ -2738,12 +2776,21 @@ class SlurmInspectionService:
             if prepared.target_config is not None
             else prepared.target
         )
-        if not await self._capability_allows(
+        allowed, parser_versions = await self._capability_allows(
             transport,
             transport_target,
             prepared.helper_kind,
             prepared.timeout_s,
-        ):
+        )
+        if not allowed:
+            return None
+        expected_parser_key = _INSPECT_PARSER_KEYS.get(prepared.helper_kind)
+        expected_parser_version = (
+            parser_versions.get(expected_parser_key)
+            if parser_versions and expected_parser_key
+            else None
+        )
+        if parser_versions and not expected_parser_version:
             return None
         self._consume_rate(prepared, snapshot, when)
         try:
@@ -2795,6 +2842,8 @@ class SlurmInspectionService:
             return None
         parser_version = _rget(result, "parser_version", None)
         if parser_version is not None and not isinstance(parser_version, str):
+            return None
+        if expected_parser_version is not None and parser_version != expected_parser_version:
             return None
         try:
             observed_at = _validate_observed_at(

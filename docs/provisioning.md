@@ -136,13 +136,20 @@ protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
 additive capabilities `environment_support`, `managed_binding_v1`,
 `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; it
 participates in the bundle content digest so an upgraded bundle is redeployed
-on the next connect. Mux mode carries typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
-`OBSERVE` and `CANCEL` streams on the existing single channel; a version-2
-peer keeps legacy relay and reports typed operations as unsupported. The
-helper drains stdout/stderr concurrently under one byte/time budget, parses
-machine records only from stdout and sanitizes stderr into bounded diagnostics;
-an old helper without `managed_binding_v1` fails managed known-ID
-observe/cancel closed without numeric cancel fallback. The gateway's state root
+on the next connect. The gateway reads the deployed `bundle-manifest.json` over
+the route connection and applies operation-specific capability/parser gates
+(`managed_binding_v1` for managed known-ID observe/cancel,
+`stdout_stderr_separated` for typed inspection/TEST_ONLY/managed results,
+`test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds, and
+`parser_version`/`parser_versions` plus response parser versions where
+applicable); helper `--capabilities` remains an operator diagnostic. Mux mode
+carries typed `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE` and `CANCEL` streams
+on the existing single channel; a version-2 peer keeps legacy relay and reports
+typed operations as unsupported. The helper drains stdout/stderr concurrently
+under one byte/time budget, parses machine records only from stdout and
+sanitizes stderr into bounded diagnostics; an old deployed manifest without
+`managed_binding_v1` fails managed known-ID observe/cancel closed without
+numeric cancel fallback. The gateway's state root
 needs no storage shared with the login node; see
 [operations.md](operations.md).
 
@@ -722,10 +729,11 @@ D/home/shared/                                         default shared home
   locks are not held across scheduler RPCs.
 - Run staging/draft validation without building, running hooks or acquiring
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
-  build images, start containers or submit jobs. If the helper/manifest lacks
-  `environment_support` (or `managed_binding_v1` for managed known-ID
-  observe/cancel), canonical actions fail closed with `unsupported` /
-  `unsupported_capability` and no numeric/legacy fallback.
+  build images, start containers or submit jobs. If the deployed manifest lacks
+  `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
+  `build_manifest_v2` or `managed_binding_v1` (for managed known-ID
+  observe/cancel) as required by the operation, canonical actions fail closed
+  with `unsupported` / `unsupported_capability` and no numeric/legacy fallback.
 
 Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected

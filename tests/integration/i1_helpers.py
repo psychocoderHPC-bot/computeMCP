@@ -674,7 +674,11 @@ class R9RecordingSlurmHelper(RecordingSlurmHelper):
             "code": "",
             "records": [],
             "observed_at": self.clock.iso(),
-            "parser_version": "fake-1",
+            "parser_version": (
+                "computemcp-provision-attach-v1"
+                if op == "ATTACH"
+                else "computemcp-provision-detach-v1"
+            ),
             "remote_cost": 0,
         }
         supported = self.protocol >= 3 and op in self.capabilities
@@ -1130,10 +1134,13 @@ class StubSlurmTransport:
             "test_only_estimate": True,
             "build_manifest_v2": True,
             "parser_versions": {
+                "sinfo": "sinfo-delimited-v1",
                 "squeue": "squeue-delimited-v3",
                 "sacct": "sacct-delimited-v2",
+                "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v2",
                 "sacct_binding": "sacct-binding-v2",
+                "sbatch": "sbatch-delimited-v1",
             },
         }
 
@@ -1171,7 +1178,7 @@ class StubSlurmTransport:
                 },
             ),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -1214,7 +1221,7 @@ class StubSlurmTransport:
                 },
             ),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -1254,7 +1261,7 @@ class StubSlurmTransport:
             code="ok",
             records=(row,),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="squeue-binding-v2",
             remote_cost=1,
         )
 
@@ -1298,7 +1305,7 @@ class StubSlurmTransport:
                 },
             ),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="scancel-v1",
             remote_cost=1,
         )
 
@@ -1338,7 +1345,7 @@ class StubSlurmTransport:
                 },
             ),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="computemcp-provision-attach-v1",
             remote_cost=1,
         )
 
@@ -1372,17 +1379,26 @@ class StubSlurmTransport:
                 {"managed_job_id": managed_job_id, "detached": True},
             ),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version="computemcp-provision-detach-v1",
             remote_cost=1,
         )
 
     async def inspect(self, target, request, *, timeout=None):
+        kind = getattr(request, "kind", None) or getattr(request, "op", None)
+        parser = {
+            "partitions": "sinfo-delimited-v1",
+            "discover_partitions": "sinfo-delimited-v1",
+            "jobs": "squeue-delimited-v3",
+            "diagnose": "squeue-delimited-v3",
+            "accounting": "sacct-delimited-v2",
+            "own_associations": "sacctmgr-delimited-v1",
+        }.get(kind, "computemcp-slurm-ops-parser-v3")
         return RemoteResult(
             status="ok",
             code="ok",
             records=(),
             observed_at="2023-11-14T22:13:20Z",
-            parser_version="stub-1",
+            parser_version=parser,
             remote_cost=1,
         )
 

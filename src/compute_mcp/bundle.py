@@ -22,6 +22,7 @@ import binascii
 import contextlib
 import hashlib
 import importlib.resources
+import inspect
 import json
 import logging
 import os
@@ -1318,11 +1319,7 @@ def _read_bundle_files(source: str) -> tuple[list[str], dict[str, bytes]]:
     return names, data_by_name
 
 
-def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes]) -> BundleManifest:
-    raw_bytes = data_by_name.get(MANIFEST_NAME)
-    if raw_bytes is None:
-        raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
-
+def _decode_manifest_json(source: str, raw_bytes: bytes) -> dict[str, Any]:
     def _reject_duplicates(pairs):
         result = {}
         for key, value in pairs:
@@ -1346,6 +1343,15 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
         raise BundleError(f"bundle {source!r} manifest is invalid: {exc}") from exc
     if not isinstance(raw, dict):
         raise BundleError(f"bundle {source!r} manifest is not a JSON object")
+    return raw
+
+
+def _parse_manifest_mapping(
+    source: str,
+    raw: dict[str, Any],
+    *,
+    names: list[str] | None = None,
+) -> BundleManifest:
     required = (
         "bundle",
         "bundle_revision",
@@ -1405,7 +1411,7 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
             f"bundle {source!r} manifest helper {helper!r} is not "
             f"{SLURM_OPS_HELPER!r}"
         )
-    if helper not in names:
+    if names is not None and helper not in names:
         raise BundleError(
             f"bundle {source!r} declares helper {helper!r} but does not ship it"
         )
@@ -1436,18 +1442,23 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
             f"bundle {source!r} manifest inspect_kinds contain duplicates"
         )
     declared_files = _string_tuple("files")
-    if set(declared_files) != set(names):
+    if len(set(declared_files)) != len(declared_files):
         raise BundleError(
-            f"bundle {source!r} manifest files do not match the shipped bundle: "
-            f"declared={sorted(declared_files)!r} actual={sorted(names)!r}"
+            f"bundle {source!r} manifest files contain duplicates"
         )
-    for legacy in LEGACY_BUNDLE_FILES:
-        if legacy not in names:
+    if names is not None:
+        if set(declared_files) != set(names):
             raise BundleError(
-                f"bundle {source!r} is missing legacy helper {legacy!r}"
+                f"bundle {source!r} manifest files do not match the shipped bundle: "
+                f"declared={sorted(declared_files)!r} actual={sorted(names)!r}"
             )
-    if MANIFEST_NAME not in names:
-        raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
+        for legacy in LEGACY_BUNDLE_FILES:
+            if legacy not in names:
+                raise BundleError(
+                    f"bundle {source!r} is missing legacy helper {legacy!r}"
+                )
+        if MANIFEST_NAME not in names:
+            raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
     legacy_actions = (
         _string_tuple("legacy_actions") if "legacy_actions" in raw else ()
     )
@@ -1529,6 +1540,73 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
         build_manifest_v2=build_manifest_v2,
         parser_versions=parser_versions,
     )
+
+
+def _parse_manifest(
+    source: str, names: list[str], data_by_name: dict[str, bytes]
+) -> BundleManifest:
+    raw_bytes = data_by_name.get(MANIFEST_NAME)
+    if raw_bytes is None:
+        raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
+    raw = _decode_manifest_json(source, raw_bytes)
+    return _parse_manifest_mapping(source, raw, names=names)
+
+
+def _parse_deployed_manifest(source: str, raw_bytes: bytes) -> BundleManifest:
+    """Validate a deployed ``bundle-manifest.json`` without package pairing."""
+    raw = _decode_manifest_json(source, raw_bytes)
+    return _parse_manifest_mapping(source, raw)
+
+
+async def read_deployed_manifest(
+    conn,
+    deploy_dir: str,
+    *,
+    run=None,
+    source: str = "computemcp-deployed",
+) -> BundleManifest:
+    """Read and validate ``bundle-manifest.json`` from a deployed bundle.
+
+    Uses the same fixed route connection as bundle deployment (one bounded
+    ``cat`` of the validated manifest path).  A missing, malformed or
+    oversized manifest raises :class:`BundleError`; callers fail closed for
+    required helper capabilities.
+    """
+    if (
+        not isinstance(deploy_dir, str)
+        or not deploy_dir
+        or not deploy_dir.startswith("/")
+        or any(ch in deploy_dir for ch in ("\x00", "\n", "\r"))
+    ):
+        raise BundleError(
+            f"helper deploy directory must be absolute: {deploy_dir!r}"
+        )
+    path = posixpath.join(deploy_dir, MANIFEST_NAME)
+    runner = run or _run
+    try:
+        result = await runner(conn, f"cat {shlex.quote(path)}")
+    except BundleError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - transport failure
+        raise BundleError(
+            f"could not read deployed manifest {path!r}: {exc}"
+        ) from exc
+    exit_status = getattr(result, "exit_status", 1)
+    if exit_status != 0:
+        raise BundleError(
+            f"deployed manifest {path!r} is unavailable "
+            f"(exit status {exit_status})"
+        )
+    data = getattr(result, "stdout", b"") or b""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    else:
+        data = bytes(data)
+    if not data or len(data) > MAX_HELPER_RESPONSE_BYTES:
+        raise BundleError(
+            f"deployed manifest {path!r} is empty or oversized"
+        )
+    return _parse_deployed_manifest(source, data)
 
 
 def load_bundle(source: str) -> "BundleContents":
@@ -2876,6 +2954,9 @@ class TransportClient:
         max_response_bytes: int = MAX_HELPER_RESPONSE_BYTES,
         max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
         manifest: BundleManifest | None = None,
+        deployed_manifest=None,
+        deployed_manifest_provider=None,
+        deployed_manifest_reader=None,
         request_id_factory=None,
     ) -> None:
         self._target = target
@@ -2887,6 +2968,10 @@ class TransportClient:
         self._session = session
         self._session_provider = session_provider
         self._deploy_dir = deploy_dir
+        self._deployed_manifest = deployed_manifest
+        self._deployed_manifest_provider = deployed_manifest_provider
+        self._deployed_manifest_reader = deployed_manifest_reader
+        self._deployed_manifest_cache: dict[tuple[str, str, int], object] = {}
         self._helper_runner = helper_runner
         self._helper_env = dict(helper_env) if helper_env else None
         self._tools_dir = tools_dir
@@ -3000,28 +3085,14 @@ class TransportClient:
 
     # -- capabilities ----------------------------------------------------
 
-    def capabilities(self, target=None) -> CapabilitySet:
-        """Return the transport/helper capability view for *target*.
-
-        This is a local view (shipped manifest + negotiated mux/session state);
-        it performs no remote command and opens no session.  The returned
-        object is also awaitable for async callers.
-        """
-        target = self._resolve_target(target)
-        name = self._target_name(target)
-        try:
-            manifest = self._get_manifest(target)
-        except BundleError:
-            return CapabilitySet(
-                target=name,
-                available=False,
-                reason="operator_action_required",
-            )
-        try:
-            contents = load_bundle(self._bundle_source(target))
-            digest = contents.digest
-        except BundleError:
-            digest = None
+    def _capability_set(
+        self,
+        target,
+        name: str,
+        manifest: BundleManifest,
+        *,
+        digest: str | None,
+    ) -> CapabilitySet:
         base = dict(
             target=name,
             inspect_kinds=frozenset(manifest.inspect_kinds),
@@ -3144,6 +3215,227 @@ class TransportClient:
             operations=frozenset(manifest.operations),
             available=True,
         )
+
+    def capabilities(self, target=None) -> CapabilitySet:
+        """Return the transport/helper capability view for *target*.
+
+        This is a local view (shipped manifest + negotiated mux/session state);
+        it performs no remote command and opens no session.  The returned
+        object is also awaitable for async callers.  Gateways that require
+        deployed-helper verification use :meth:`deployed_capabilities`.
+        """
+        target = self._resolve_target(target)
+        name = self._target_name(target)
+        try:
+            manifest = self._get_manifest(target)
+        except BundleError:
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="operator_action_required",
+            )
+        try:
+            contents = load_bundle(self._bundle_source(target))
+            digest = contents.digest
+        except BundleError:
+            digest = None
+        return self._capability_set(target, name, manifest, digest=digest)
+
+    @staticmethod
+    def _coerce_manifest_value(value, source: str) -> BundleManifest | None:
+        if value is None:
+            return None
+        if isinstance(value, BundleManifest):
+            return value
+        if isinstance(value, Mapping):
+            return _parse_manifest_mapping(source, dict(value))
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return _parse_deployed_manifest(source, bytes(value))
+        raise BundleError(f"unsupported deployed manifest value for {source!r}")
+
+    def _injected_adapter(self) -> bool:
+        # In-process/test adapters own the helper directly (session/mux double
+        # or injected runner) and may not have a remote connection abstraction.
+        return (
+            self._helper_runner is not None
+            or self._session is not None
+            or self._session_provider is not None
+            or self._mux is not None
+        )
+
+    async def _resolve_deployed_manifest(
+        self, target, deploy_dir: str
+    ) -> tuple[BundleManifest | None, bool]:
+        """Return (manifest, authoritative).
+
+        ``authoritative`` is True when a deployed manifest was actually read
+        (or its absence was a real read failure); False means an injected
+        adapter without any readable deployed bundle defers to the local view.
+        """
+        source = "computemcp-deployed"
+        if self._deployed_manifest is not None:
+            value = self._deployed_manifest
+            if callable(value) and not isinstance(value, (BundleManifest, Mapping, bytes, str)):
+                value = value(target)
+                if inspect.isawaitable(value):
+                    value = await value
+            return self._coerce_manifest_value(value, source), True
+        provider = self._deployed_manifest_provider
+        if callable(provider):
+            try:
+                value = provider(target)
+                if inspect.isawaitable(value):
+                    value = await value
+            except Exception:  # noqa: BLE001
+                value = None
+            if value is not None:
+                return self._coerce_manifest_value(value, source), True
+        reader = self._deployed_manifest_reader
+        if callable(reader):
+            try:
+                value = reader(target, deploy_dir)
+            except TypeError:
+                value = reader(deploy_dir)
+            if inspect.isawaitable(value):
+                value = await value
+            if value is not None:
+                return self._coerce_manifest_value(value, source), True
+        connection = self._resolve_connection(target)
+        # An injected in-process runner/session may use a local deploy dir as
+        # its helper root; never use a local filesystem fallback for the
+        # default remote transport (helper_runner is unset there).
+        if self._injected_adapter():
+            manifest_path = posixpath.join(deploy_dir, MANIFEST_NAME)
+            try:
+                with open(manifest_path, "rb") as handle:
+                    data = handle.read(MAX_HELPER_RESPONSE_BYTES + 1)
+            except OSError:
+                data = None
+            if data is not None:
+                if len(data) > MAX_HELPER_RESPONSE_BYTES:
+                    raise BundleError(
+                        f"deployed manifest {manifest_path!r} is oversized"
+                    )
+                return _parse_deployed_manifest(source, data), True
+            if os.path.isdir(deploy_dir):
+                raise BundleError(
+                    f"deployed manifest {manifest_path!r} is missing"
+                )
+            if connection is not None:
+                return await self._read_remote_manifest(
+                    target, connection, deploy_dir
+                ), True
+            return None, False
+        if connection is None:
+            raise BundleError("no live route connection to read deployed manifest")
+        return await self._read_remote_manifest(
+            target, connection, deploy_dir
+        ), True
+
+    async def _read_remote_manifest(
+        self, target, connection, deploy_dir: str
+    ) -> BundleManifest:
+        name = self._target_name(target)
+        key = (name, deploy_dir, id(connection))
+        cached = self._deployed_manifest_cache.get(key)
+        if isinstance(cached, BundleManifest):
+            return cached
+        if isinstance(cached, Exception):
+            raise cached
+        try:
+            manifest = await read_deployed_manifest(connection, deploy_dir)
+        except Exception as exc:  # noqa: BLE001 - cached read failure
+            self._deployed_manifest_cache[key] = (
+                exc if isinstance(exc, BundleError) else BundleError(str(exc))
+            )
+            raise
+        self._deployed_manifest_cache[key] = manifest
+        return manifest
+
+    async def deployed_capabilities(self, target=None) -> CapabilitySet:
+        """Capability view verified from the deployed bundle manifest.
+
+        Unlike :meth:`capabilities` (local shipped manifest only), this reads
+        ``bundle-manifest.json`` from the resolved deploy directory through the
+        live route connection (or an explicitly injected provider/reader) and
+        rejects a deployed parser/protocol contract that differs from the
+        gateway's shipped contract.  Injected in-process adapters without a
+        readable deployed bundle defer to the local capability view.
+        """
+        target = self._resolve_target(target)
+        name = self._target_name(target)
+        deploy_dir_raw = self._resolve_deploy_dir(target)
+        if not deploy_dir_raw or not str(deploy_dir_raw).startswith("/"):
+            if self._injected_adapter():
+                return self.capabilities(target)
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        deploy_dir = str(deploy_dir_raw)
+        try:
+            manifest, authoritative = await self._resolve_deployed_manifest(
+                target, deploy_dir
+            )
+        except Exception:  # noqa: BLE001 - fail closed unverified helper
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        if manifest is None:
+            if not authoritative and self._injected_adapter():
+                return self.capabilities(target)
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        try:
+            local_manifest = self._get_manifest(target)
+        except BundleError:
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        parser_mismatch = (
+            manifest.parser_version != local_manifest.parser_version
+            or dict(manifest.parser_versions)
+            != dict(local_manifest.parser_versions)
+        )
+        view = self._capability_set(target, name, manifest, digest=None)
+        if parser_mismatch:
+            return CapabilitySet(
+                target=view.target,
+                operations=frozenset(),
+                inspect_kinds=view.inspect_kinds,
+                helper_protocol=view.helper_protocol,
+                min_helper_protocol=view.min_helper_protocol,
+                renderer_revision=view.renderer_revision,
+                parser_version=view.parser_version,
+                bundle_revision=view.bundle_revision,
+                bundle_digest=view.bundle_digest,
+                available=False,
+                reason="unsupported_capability",
+                protocol=view.protocol,
+                mux_protocol=view.mux_protocol,
+                helper=view.helper,
+                environment_support=view.environment_support,
+                managed_binding_v1=view.managed_binding_v1,
+                stdout_stderr_separated=view.stdout_stderr_separated,
+                test_only_estimate=view.test_only_estimate,
+                build_manifest_v2=view.build_manifest_v2,
+                parser_versions=dict(view.parser_versions),
+            )
+        return view
 
     # -- public operations ----------------------------------------------
 

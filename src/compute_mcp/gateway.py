@@ -2039,6 +2039,7 @@ class Gateway:
                 connection_provider=self._slurm_route_connection,
                 mux_provider=self._slurm_route_mux,
                 deploy_dir=self._slurm_deploy_dir,
+                deployed_manifest_provider=self._slurm_deployed_manifest,
             )
             self._default_slurm_transport = transport
         return transport
@@ -2084,6 +2085,13 @@ class Gateway:
             except BundleError:
                 return None
         return None
+
+    def _slurm_deployed_manifest(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        if tunnel is None:
+            return None
+        return getattr(tunnel, "deployed_manifest", None)
 
     def _ensure_slurm_services(self):
         self._ensure_jobs()
@@ -3102,8 +3110,16 @@ class Gateway:
         if getattr(plan, "environment", None) is not None:
             try:
                 await self._require_environment_support(record.target, plan)
+                if self._settings_require_build_manifest_v2(record.settings):
+                    await self._require_build_manifest_support(
+                        record.target, plan
+                    )
             except PolicyError as exc:
                 raise jobcore.SchedulerRejected("operator_action_required") from exc
+        try:
+            await self._require_stdout_stderr_capability(record.target)
+        except PolicyError as exc:
+            raise jobcore.SchedulerRejected("operator_action_required") from exc
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None:
             raise jobcore.SchedulerRejected("not_found")
@@ -3225,6 +3241,10 @@ class Gateway:
                 "job %s: refusing managed attach: cluster_mismatch",
                 record.job_id,
             )
+            return None
+        try:
+            await self._require_stdout_stderr_capability(record.target)
+        except PolicyError:
             return None
         transport = self._slurm_transport()
         timeout_s = self._managed_timeout_seconds(target_cfg)
@@ -3388,17 +3408,31 @@ class Gateway:
             return False
         return str(getattr(outcome, "status", "")) == "ok"
 
+    @staticmethod
+    def _helper_supports(helper: Mapping[str, Any], key: str) -> bool:
+        """Require an available helper explicitly advertising *key* as True."""
+        return helper.get("available") is True and helper.get(key) is True
+
     async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
-        """Whether the helper advertises the verified binding wire contract."""
+        """Whether the deployed helper explicitly advertises binding v1."""
         helper = await self._transport_capability_dict(target_cfg)
-        declared = helper.get("managed_binding_v1")
-        # Real transports always materialize this additive manifest capability
-        # as a bool (False for an old helper manifest).  Lightweight in-process
-        # transport doubles that predate the field omit the key; treat only an
-        # explicit False as unsupported so old deployed helpers fail closed.
-        if declared is None:
-            return True
-        return bool(declared)
+        return self._helper_supports(helper, "managed_binding_v1")
+
+    @staticmethod
+    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
+        parser_versions = helper.get("parser_versions")
+        if not isinstance(parser_versions, Mapping) or not parser_versions:
+            return None
+        squeue = parser_versions.get("squeue_binding")
+        sacct = parser_versions.get("sacct_binding")
+        if (
+            not isinstance(squeue, str)
+            or not squeue
+            or not isinstance(sacct, str)
+            or not sacct
+        ):
+            return frozenset()
+        return frozenset({squeue, sacct})
 
     def _managed_expectation(
         self,
@@ -3580,6 +3614,14 @@ class Gateway:
             return None
         if str(getattr(outcome, "status", "")) != "ok":
             return None
+        helper = await self._transport_capability_dict(target_cfg)
+        expected_parsers = self._binding_parser_versions(helper)
+        if expected_parsers is not None:
+            parser_version = str(
+                getattr(outcome, "parser_version", "") or ""
+            )
+            if parser_version not in expected_parsers:
+                return None
         if not record.slurm_job_id:
             # Recovery binds a previously unknown scheduler id; accounting
             # bounds still apply to a terminal sacct row.
@@ -3667,6 +3709,18 @@ class Gateway:
                 status=status or "unavailable",
                 code=code or status or "unavailable",
             )
+        helper = await self._transport_capability_dict(target_cfg)
+        expected_parsers = self._binding_parser_versions(helper)
+        if expected_parsers is not None:
+            parser_version = str(
+                getattr(outcome, "parser_version", "") or ""
+            )
+            if parser_version not in expected_parsers:
+                return jobcore.SchedulerObservation(
+                    state=None,
+                    status="unavailable",
+                    code="unsupported_capability",
+                )
         records = getattr(outcome, "records", ()) or ()
         evidence, failure_code = self._verify_managed_observe_rows(
             record, expectation, records
@@ -7265,6 +7319,8 @@ class Gateway:
                     snapshot, plan_input, mode="shared_create"
                 )
                 await self._require_environment_support(name, plan)
+                await self._require_build_manifest_support(name, plan)
+                await self._require_stdout_stderr_capability(name)
                 key = self._managed_plan_key(
                     target=name,
                     principal=client.client_id,
@@ -7451,6 +7507,8 @@ class Gateway:
         snapshot = self._policy_snapshot()
         plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
         await self._require_environment_support(name, plan)
+        await self._require_build_manifest_support(name, plan)
+        await self._require_stdout_stderr_capability(name)
         try:
             self._require_live_route(name, "target-sbatch")
         except TunnelError as exc:
@@ -7818,10 +7876,18 @@ class Gateway:
             "min_helper_protocol": 1,
             "mux_protocol": None,
             "environment_support": False,
+            "managed_binding_v1": False,
+            "stdout_stderr_separated": False,
+            "test_only_estimate": False,
+            "build_manifest_v2": False,
+            "parser_version": "",
+            "parser_versions": {},
         }
         try:
             transport = self._slurm_transport()
-            fn = getattr(transport, "capabilities", None)
+            fn = getattr(transport, "deployed_capabilities", None)
+            if not callable(fn):
+                fn = getattr(transport, "capabilities", None)
             if not callable(fn):
                 return fallback
             caps = fn(target)
@@ -7861,6 +7927,22 @@ class Gateway:
                 "environment_support": bool(
                     getattr(caps, "environment_support", False)
                 ),
+                "managed_binding_v1": getattr(caps, "managed_binding_v1", False)
+                is True,
+                "stdout_stderr_separated": getattr(
+                    caps, "stdout_stderr_separated", False
+                )
+                is True,
+                "test_only_estimate": getattr(caps, "test_only_estimate", False)
+                is True,
+                "build_manifest_v2": getattr(caps, "build_manifest_v2", False)
+                is True,
+                "parser_version": getattr(caps, "parser_version", ""),
+                "renderer_revision": getattr(caps, "renderer_revision", ""),
+                "bundle_revision": getattr(caps, "bundle_revision", ""),
+                "parser_versions": dict(
+                    getattr(caps, "parser_versions", {}) or {}
+                ),
             }
         ops = raw.get("operations") or raw.get("capabilities") or ()
         if isinstance(ops, str):
@@ -7884,6 +7966,12 @@ class Gateway:
             raw["environment_support"] = bool(
                 getattr(caps, "environment_support", False)
             )
+        parser_versions = raw.get("parser_versions")
+        raw["parser_versions"] = (
+            {str(k): str(v) for k, v in parser_versions.items()}
+            if isinstance(parser_versions, Mapping)
+            else {}
+        )
         return raw
 
     async def _require_environment_support(
@@ -7896,12 +7984,58 @@ class Gateway:
         if target is None:
             return
         helper = await self._transport_capability_dict(target)
-        if not bool(helper.get("environment_support")):
+        if not self._helper_supports(helper, "environment_support"):
             raise PolicyError(
                 "unsupported",
                 "target helper does not support queue-local environments; "
                 "update the installed helper before starting environment jobs",
             )
+
+    async def _require_build_manifest_support(
+        self, name: str, plan: Any
+    ) -> None:
+        """Reject a new canonical build when the helper lacks manifest v2."""
+        if getattr(plan, "environment", None) is None:
+            return
+        target = self.config.targets.get(name)
+        if target is None:
+            return
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "build_manifest_v2"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support build manifest v2; "
+                "update the installed helper before starting new builds",
+            )
+
+    async def _require_stdout_stderr_capability(self, name: str) -> None:
+        """Require explicit stdout/stderr separation for typed outcomes."""
+        target = self.config.targets.get(name)
+        if target is None:
+            return
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "stdout_stderr_separated"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support stdout/stderr separation; "
+                "update the installed helper before managed results",
+            )
+
+    @staticmethod
+    def _settings_require_build_manifest_v2(
+        settings: Mapping[str, Any] | None,
+    ) -> bool:
+        if not isinstance(settings, Mapping):
+            return False
+        keys = (
+            "COMPUTEMCP_BUILD_REVISION",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+        )
+        return all(
+            isinstance(settings.get(key), str) and bool(settings.get(key))
+            for key in keys
+        )
 
     async def _capabilities_payload(
         self, client: Client, name: str

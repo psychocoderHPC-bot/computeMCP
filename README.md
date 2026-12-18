@@ -272,8 +272,9 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   partition, canonical `computemcp-<job_id>` name, authenticated site user and
   durable comment/token internally). Mismatched, ambiguous or recycled rows
   retain the charge and refuse cancellation; comment/correlation tokens never
-  appear in public responses. Helpers without `managed_binding_v1` fail closed
-  without numeric cancel fallback. A residual scheduler verify-to-cancel race
+  appear in public responses. Deployed manifests without `managed_binding_v1`
+  fail closed without numeric cancel fallback. A residual scheduler
+  verify-to-cancel race
   remains because Slurm has no atomic verify+scancel.
 - Poll/stop/reconcile/ready publication share a durable record revision CAS:
   late scheduler replies cannot revert `stopping`, terminal is absorbing,
@@ -425,7 +426,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   null (helper `estimate_status` parsed/absent/unparseable). Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`, with parser version
-  `computemcp-slurm-ops-parser-v3` and per-scheduler `parser_versions`.
+  `computemcp-slurm-ops-parser-v3` and per-scheduler `parser_versions`. The
+  gateway verifies these values from the deployed `bundle-manifest.json` (and
+  response `parser_version` where applicable) rather than probing helper
+  `--capabilities` at runtime.
 - Preview/status derive availability and usage from one validated job-store
   snapshot; missing/malformed/unreadable records report `unavailable` with
   `state_corrupt` and no numeric/zero capacity counters, while admission stays
