@@ -2364,3 +2364,169 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
         }
     ).clients["a"]
     assert v1_admin.allow_all is True and v1_admin.admin is False
+
+
+def test_v2_build_revision_recipe_local_precedence_and_manifest_identity():
+    from compute_mcp.slurm_policy import (
+        build_manifest_inputs_for,
+        load_policy_snapshot,
+        recipe_build_revision_for,
+    )
+
+    # Absent build-revision keeps the historical default and identity.
+    config0 = parse_config(_v2_raw())
+    snapshot0 = load_policy_snapshot(config0)
+    profile0 = snapshot0.targets["site"].queues["q1"]
+    baseline_env = profile0.environments["dev"]
+    assert baseline_env.build_revision == "0"
+    assert "build_revision" not in baseline_env.defaults_origin
+    baseline_manifest = build_manifest_inputs_for(
+        config0.targets["site"], profile0, "dev"
+    )
+    assert baseline_manifest["build_revision"] == "0"
+    baseline_revision = recipe_build_revision_for(
+        config0.targets["site"], profile0, "dev"
+    )
+
+    # Target recipe build-revision parses and flows through the policy snapshot
+    # into the resolved environment and build manifest inputs.
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {
+        "dev": {
+            "image": "docker://example.invalid/recipe:1",
+            "build-revision": "recipe-rev.1:tag",
+        }
+    }
+    config = parse_config(raw)
+    recipe = config.targets["site"].environment_recipes["dev"]
+    assert recipe == EnvironmentRecipe(
+        image="docker://example.invalid/recipe:1",
+        build_revision="recipe-rev.1:tag",
+    )
+    snapshot = load_policy_snapshot(config)
+    profile = snapshot.targets["site"].queues["q1"]
+    env = profile.environments["dev"]
+    assert env.build_revision == "recipe-rev.1:tag"
+    assert env.defaults_origin["build_revision"] == "recipe"
+    recipe_manifest = build_manifest_inputs_for(
+        config.targets["site"], profile, "dev"
+    )
+    assert recipe_manifest["build_revision"] == "recipe-rev.1:tag"
+    recipe_revision = recipe_build_revision_for(
+        config.targets["site"], profile, "dev"
+    )
+    assert recipe_revision != baseline_revision
+
+    # Local queue entry overrides the same-named recipe and reaches the build
+    # manifest identity.
+    raw_local = copy.deepcopy(raw)
+    raw_local["targets"]["site"]["queues"]["q1"]["environments"]["dev"][
+        "build-revision"
+    ] = "local-rebuild:2026"
+    config_local = parse_config(raw_local)
+    snapshot_local = load_policy_snapshot(config_local)
+    profile_local = snapshot_local.targets["site"].queues["q1"]
+    env_local = profile_local.environments["dev"]
+    assert env_local.build_revision == "local-rebuild:2026"
+    assert env_local.defaults_origin["build_revision"] == "local"
+    local_manifest = build_manifest_inputs_for(
+        config_local.targets["site"], profile_local, "dev"
+    )
+    assert local_manifest["build_revision"] == "local-rebuild:2026"
+    local_revision = recipe_build_revision_for(
+        config_local.targets["site"], profile_local, "dev"
+    )
+    assert local_revision not in (baseline_revision, recipe_revision)
+
+    # A local build-revision alone also overrides the default "0".
+    raw_local_only = _v2_raw()
+    raw_local_only["targets"]["site"]["queues"]["q1"]["environments"]["dev"][
+        "build-revision"
+    ] = "local-only"
+    config_local_only = parse_config(raw_local_only)
+    env_local_only = (
+        load_policy_snapshot(config_local_only)
+        .targets["site"]
+        .queues["q1"]
+        .environments["dev"]
+    )
+    assert env_local_only.build_revision == "local-only"
+    assert env_local_only.defaults_origin["build_revision"] == "local"
+
+
+def test_v2_build_revision_validation_fail_closed_and_absent_default():
+    from compute_mcp.slurm_policy import load_policy_snapshot
+
+    assert EnvironmentRecipe().build_revision is None
+    for token in ("0", "rebuild-2026-12", "a.b_c:d-1", "A" * 128):
+        assert EnvironmentRecipe(build_revision=token).build_revision == token
+    for bad in (
+        "",
+        "-leading",
+        " leading",
+        "trailing ",
+        "bad/token",
+        "bad;token",
+        "bad\ttoken",
+        "bad\ntoken",
+        "x" * 129,
+        "tök",
+        7,
+        True,
+        ["rev"],
+    ):
+        with pytest.raises(ConfigError, match="build-revision"):
+            EnvironmentRecipe(build_revision=bad)
+
+    for bad in (
+        "",
+        "bad token",
+        "bad/slash",
+        "bad\n",
+        "x" * 129,
+        7,
+        True,
+        ["rev"],
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["environments"] = {
+            "dev": {"build-revision": bad}
+        }
+        with pytest.raises(ConfigError, match="build-revision"):
+            parse_config(raw)
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][
+            "build-revision"
+        ] = bad
+        with pytest.raises(ConfigError, match="build-revision"):
+            parse_config(raw)
+
+    # Local explicit null is rejected; a None recipe value stays unset.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][
+        "build-revision"
+    ] = None
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {"dev": {"build-revision": None}}
+    config = parse_config(raw)
+    assert config.targets["site"].environment_recipes["dev"].build_revision is None
+    assert (
+        load_policy_snapshot(config)
+        .targets["site"].queues["q1"].environments["dev"]
+        .build_revision
+        == "0"
+    )
+
+    # The underscore spelling is rejected with the canonical key hint.
+    raw = _v2_raw()
+    raw["targets"]["site"]["environments"] = {"dev": {"build_revision": "r1"}}
+    with pytest.raises(ConfigError, match="use 'build-revision'"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"][
+        "build_revision"
+    ] = "r1"
+    with pytest.raises(ConfigError, match="use 'build-revision'"):
+        parse_config(raw)

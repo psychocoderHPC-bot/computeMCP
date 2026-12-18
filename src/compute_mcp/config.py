@@ -430,6 +430,7 @@ ROOT_MODES = ("fakeroot", "clean")
 _V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_V2_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _V2_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _V2_GPU_VENDORS = frozenset({"nvidia", "amd", "intel"})
 
@@ -733,6 +734,18 @@ def _validate_v2_build_location(value: object, *, what: str) -> str:
     return normalized
 
 
+def _validate_v2_build_revision(value: object, *, what: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not _V2_BUILD_REVISION_RE.fullmatch(value)
+    ):
+        raise ConfigError(
+            f"{what} must be a safe non-empty token matching "
+            "'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}'"
+        )
+    return value
+
+
 def _validate_v2_container_user(value: object, *, what: str) -> str:
     if (
         not isinstance(value, str)
@@ -765,6 +778,7 @@ class EnvironmentRecipe:
     root_mode: str | None = None
     clean_image: str | None = None
     image_digest: str | None = None
+    build_revision: str | None = None
 
     def __post_init__(self) -> None:
         if self.image is not None:
@@ -812,6 +826,11 @@ class EnvironmentRecipe:
                 raise ConfigError(
                     "environment recipe image-digest must look like 'sha256:<64 hex>'"
                 )
+        if self.build_revision is not None:
+            _validate_v2_build_revision(
+                self.build_revision,
+                what="environment recipe build-revision",
+            )
 
 
 def _validate_slurm_mapping(
@@ -3844,6 +3863,7 @@ _RECIPE_V2_KEYS = frozenset(
         "root_mode",
         "clean-image",
         "image-digest",
+        "build-revision",
     }
 )
 _RECIPE_V2_HINTS = {
@@ -3863,6 +3883,7 @@ _RECIPE_V2_HINTS = {
     "build_location": "use 'build-location'",
     "clean_image": "use 'clean-image'",
     "image_digest": "use 'image-digest'",
+    "build_revision": "use 'build-revision'",
     "container-user": "use 'container_user'",
     "root-mode": "use 'root_mode'",
 }
@@ -3896,6 +3917,7 @@ def _load_environment_recipes_v2(
             ("root_mode", "root_mode"),
             ("clean-image", "clean_image"),
             ("image-digest", "image_digest"),
+            ("build-revision", "build_revision"),
         ):
             if key in table:
                 kwargs[target_key] = table[key]
@@ -3918,6 +3940,7 @@ _V2_LOCAL_ENV_KEYS = frozenset(
         "root_mode",
         "clean-image",
         "image-digest",
+        "build-revision",
         "nodes",
         "gpus-per-node",
         "cpus-per-node",
@@ -3954,6 +3977,7 @@ _V2_LOCAL_ENV_HINTS = {
     "build_location": "use 'build-location'",
     "clean_image": "use 'clean-image'",
     "image_digest": "use 'image-digest'",
+    "build_revision": "use 'build-revision'",
     "container-user": "use 'container_user'",
     "root-mode": "use 'root_mode'",
     "host-key-sha256": "use 'host_key_sha256'",
@@ -4312,6 +4336,11 @@ def _load_queues_v2(
                 env_table, _V2_LOCAL_ENV_KEYS, env_where, _V2_LOCAL_ENV_HINTS
             )
             try:
+                if "build-revision" in env_table:
+                    _validate_v2_build_revision(
+                        env_table["build-revision"],
+                        what="build-revision",
+                    )
                 env_obj = resolve_queue_environment(
                     env_name,
                     container=container,
