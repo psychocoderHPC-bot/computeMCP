@@ -2127,6 +2127,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
         )
         assert resp.status == 200, await resp.text()
         job = await resp.json()
+        record = env.gw.job_store.load_record(job["job_id"])
         env.helper.set_result(
             "INSPECT",
             status="ok",
@@ -2137,7 +2138,10 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
                     "scheduler_id": "55555",
                     "state": "PENDING",
                     "partition": "gpu-debug",
-                    "job_name": "job",
+                    "job_name": f"computemcp-{record.job_id}",
+                    "managed_job_id": record.job_id,
+                    "comment": record.correlation_token,
+                    "cluster": "testcluster",
                     "user": "agent",
                     "cpus": 1,
                     "nodes": 1,
@@ -2161,6 +2165,7 @@ async def test_l2_diagnose_http_owned_job_projection_and_foreign_isolation(tmp_p
         assert body["reason"] == "Resources"
         assert body["suggestion"]
         assert "SECRET" not in json.dumps(body)
+        assert record.correlation_token not in json.dumps(body)
         # Foreign/unknown ids produce identical 404s and no remote call.
         before = len(env.helper.requests)
         resp = await client.post(
