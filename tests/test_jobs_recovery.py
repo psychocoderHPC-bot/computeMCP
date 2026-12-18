@@ -1552,7 +1552,7 @@ def test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_relea
         )
 
     for index, state_text in enumerate(
-        ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL")
+        ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL", "REVOKED")
     ):
         req = next_request(f"term-{index}")
         plan = resolve_effective_plan(snapshot, req, mode="submit")

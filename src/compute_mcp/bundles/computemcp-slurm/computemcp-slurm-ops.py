@@ -342,6 +342,7 @@ SCHEDULER_TERMINAL_STATES = frozenset(
         "OUT_OF_MEMORY",
         "BOOT_FAIL",
         "DEADLINE",
+        "REVOKED",
     }
 )
 SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})

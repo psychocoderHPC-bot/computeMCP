@@ -380,6 +380,7 @@ def test_accounting_evidence_matches_unknown_not_affirmative_and_bounds():
     )
     evidence_cancelled = verify_managed_binding_row(expected, cancelled)
     assert accounting_cancelled_before_start("CANCELLED by 1000") is True
+    assert accounting_cancelled_before_start("REVOKED") is True
     assert accounting_evidence_matches(
         record, evidence_cancelled, cancelled, expected=expected
     )

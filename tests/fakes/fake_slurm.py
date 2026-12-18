@@ -102,6 +102,7 @@ TERMINAL_STATES = frozenset(
         "OUT_OF_MEMORY",
         "BOOT_FAIL",
         "DEADLINE",
+        "REVOKED",
     }
 )
 ACTIVE_STATES = frozenset({"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"})
@@ -120,6 +121,7 @@ KNOWN_STATES = frozenset(
         "OUT_OF_MEMORY",
         "BOOT_FAIL",
         "DEADLINE",
+        "REVOKED",
     }
 )
 
@@ -137,6 +139,7 @@ SHORT_STATES = {
     "OUT_OF_MEMORY": "OOM",
     "BOOT_FAIL": "BF",
     "DEADLINE": "DL",
+    "REVOKED": "RV",
 }
 
 SQUEUE_LABELS = {

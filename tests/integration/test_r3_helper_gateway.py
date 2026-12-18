@@ -276,7 +276,7 @@ async def test_remediation_05_real_helper_missing_id_sacct_fallback_states_reque
             # CANCELLED by UID / DEADLINE / BOOT_FAIL all release exactly once
             # and the next submission claims the freed slot.
             for index, raw_state in enumerate(
-                ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL")
+                ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL", "REVOKED")
             ):
                 fake_slurm.set_command_behavior(
                     "squeue",

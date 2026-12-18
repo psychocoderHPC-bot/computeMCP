@@ -702,6 +702,8 @@ async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
         "CANCELED+": "CANCELLED",
         "DEADLINE": "DEADLINE",
         "BOOT_FAIL": "BOOT_FAIL",
+        "REVOKED": "REVOKED",
+        "revoked by 1000": "REVOKED",
         "FAILED": "FAILED",
         "TIMEOUT": "TIMEOUT",
         "NODE_FAIL": "NODE_FAIL",
@@ -759,6 +761,7 @@ async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
     for raw_state, expected_state in (
         ("DEADLINE", "DEADLINE"),
         ("BOOT_FAIL", "BOOT_FAIL"),
+        ("REVOKED", "REVOKED"),
         ("CANCELLED by 1000", "CANCELLED"),
         ("CANCELED+", "CANCELLED"),
     ):

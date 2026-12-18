@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -306,6 +307,12 @@ with open(tmp, "w", encoding="utf-8") as handle:
 os.replace(tmp, path)
 if isinstance(request_id, str) and request_id.startswith("hang"):
     time.sleep(30)
+if isinstance(request_id, str) and request_id.startswith("delay"):
+    try:
+        delay = float(request_id[len("delay"):].split("-", 1)[0])
+    except ValueError:
+        delay = 0.0
+    time.sleep(delay)
 if isinstance(request_id, str) and request_id.startswith("slow"):
     sys.path.insert(0, TESTS_DIR)
     from fakes.slurm_ops import Barrier
@@ -1086,6 +1093,8 @@ async def test_typed_timeout_and_response_oversize_fail_closed_isolated(tmp_path
     bundle2, helper2, root2 = make_stub_bundle(tmp_path, "timeout")
     module = load_helper_module(helper2)
     module.TYPED_DEFAULT_TIMEOUT = 0.2
+    module.TYPED_LIFECYCLE_DEFAULT_TIMEOUT = 0.2
+    module.TYPED_TIMEOUT_GRACE = 0.1
     module.TYPED_KILL_GRACE = 0.5
     left, right = socket.socketpair()
     left.setblocking(False)
@@ -1117,6 +1126,31 @@ async def test_typed_timeout_and_response_oversize_fail_closed_isolated(tmp_path
             timeout=TIMEOUT,
         )
         assert json.loads(good)["status"] == "ok"
+
+        # Missing or invalid timeout_s on managed lifecycle operations falls
+        # back to the bounded lifecycle default, still kills the child and
+        # returns a protocol-valid timeout result.
+        for op, rid, extra in (
+            ("SUBMIT", "hang-submit-missing", {}),
+            ("DETACH", "hang-detach-invalid", {"timeout_s": 0}),
+        ):
+            raw = await mux.typed_request(
+                op,
+                rid,
+                stub_payload(op, rid, **extra),
+                timeout=5.0,
+            )
+            result = json.loads(raw)
+            assert result["status"] == "timeout", (op, result)
+            assert result["code"] == "timeout"
+            timed_calls = [
+                call
+                for call in read_stub_calls(root2)
+                if call["request_id"] == rid
+            ]
+            assert len(timed_calls) == 1
+            assert await wait_pid_gone(timed_calls[0]["pid"])
+            await mux.ping(TIMEOUT)
     finally:
         await mux.close()
         try:
@@ -1125,6 +1159,108 @@ async def test_typed_timeout_and_response_oversize_fail_closed_isolated(tmp_path
             run_task.cancel()
             await asyncio.gather(run_task, return_exceptions=True)
         await helper_obj.close()
+
+
+async def test_typed_request_honors_timeout_s_beyond_15s_for_all_ops(tmp_path):
+    """SUBMIT/ATTACH/DETACH/INSPECT with a >15 s stub are not cut at 15 s."""
+    bundle, helper, root = make_stub_bundle(tmp_path, "long-timeout")
+    proc, mux = await spawn_helper(helper)
+    try:
+        requests = [
+            ("SUBMIT", "delay17-submit", 900),
+            ("ATTACH", "delay17-attach", 900),
+            ("DETACH", "delay17-detach", 900),
+            ("INSPECT", "delay17-inspect", 120),
+        ]
+        started = time.monotonic()
+        raw_results = await asyncio.gather(
+            *[
+                mux.typed_request(
+                    op,
+                    request_id,
+                    stub_payload(op, request_id, timeout_s=timeout_s),
+                    timeout=40.0,
+                )
+                for op, request_id, timeout_s in requests
+            ]
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed >= 16.5
+        for raw, (op, request_id, _timeout_s) in zip(raw_results, requests):
+            result = json.loads(raw)
+            assert result["status"] == "ok", (op, result)
+            assert result["code"] == "stub_ok"
+            assert result["records"][0] == {
+                "op": op,
+                "request_id": request_id,
+            }
+        calls = read_stub_calls(root)
+        assert sorted(call["request_id"] for call in calls) == sorted(
+            request_id for _op, request_id, _timeout_s in requests
+        )
+        for call in calls:
+            assert await wait_pid_gone(call["pid"])
+        await mux.ping(TIMEOUT)
+        assert mux.stats.protocol_errors == 0
+    finally:
+        await stop_helper(proc, mux)
+
+
+_ABSENT_TIMEOUT = object()
+
+
+@pytest.mark.parametrize(
+    "op,timeout_s,expected",
+    [
+        # Valid integer timeout_s is honored for every typed operation.
+        ("SUBMIT", 17, 22.0),
+        ("ATTACH", 900, 905.0),
+        ("DETACH", 1, 6.0),
+        ("INSPECT", 10, 15.0),
+        ("INSPECT", 120, 125.0),
+        ("INSPECT", 7200, 7205.0),
+        ("TEST_ONLY", 17, 22.0),
+        ("OBSERVE", 30, 35.0),
+        ("CANCEL", 30, 35.0),
+        ("SUBMIT", 7200, 7205.0),
+        # Missing/invalid timeout uses the helper's per-operation default.
+        ("SUBMIT", _ABSENT_TIMEOUT, 905.0),
+        ("ATTACH", _ABSENT_TIMEOUT, 905.0),
+        ("DETACH", _ABSENT_TIMEOUT, 905.0),
+        ("SUBMIT", None, 905.0),
+        ("ATTACH", 0, 905.0),
+        ("DETACH", -1, 905.0),
+        ("SUBMIT", True, 905.0),
+        ("SUBMIT", 17.0, 905.0),
+        ("SUBMIT", "17", 905.0),
+        ("SUBMIT", 7201, 905.0),
+        ("INSPECT", _ABSENT_TIMEOUT, 15.0),
+        ("INSPECT", None, 15.0),
+        ("INSPECT", 0, 15.0),
+        ("INSPECT", 7201, 15.0),
+        ("INSPECT", True, 15.0),
+        ("TEST_ONLY", _ABSENT_TIMEOUT, 15.0),
+        ("TEST_ONLY", None, 15.0),
+        ("TEST_ONLY", "17", 15.0),
+        ("OBSERVE", _ABSENT_TIMEOUT, 15.0),
+        ("OBSERVE", 0, 15.0),
+        ("CANCEL", _ABSENT_TIMEOUT, 15.0),
+        ("CANCEL", True, 15.0),
+    ],
+)
+def test_request_timeout_per_operation_defaults_and_bounds(op, timeout_s, expected):
+    module = load_helper_module()
+    body = {"protocol_version": 1, "request_id": "rid", "op": op}
+    if timeout_s is not _ABSENT_TIMEOUT:
+        body["timeout_s"] = timeout_s
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    assert module._request_timeout(payload) == expected
+
+
+def test_request_timeout_malformed_payload_uses_transport_default():
+    module = load_helper_module()
+    assert module._request_timeout(b"not json") == module.TYPED_DEFAULT_TIMEOUT
+    assert module._request_timeout(b"[]") == module.TYPED_DEFAULT_TIMEOUT
 
 
 def test_bundled_mux_helper_is_python38_v3_and_in_bundle():

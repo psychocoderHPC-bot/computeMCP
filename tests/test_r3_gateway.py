@@ -503,6 +503,57 @@ async def test_remediation_03_mismatched_recycled_duplicate_binding_and_cancel(
         await gw.stop()
 
 
+async def test_managed_lifecycle_forwards_provision_timeout_above_15s_to_transport(
+    tmp_path,
+):
+    raw = _two_target_raw()
+    raw["targets"]["rosi"]["provision_timeout"] = 17.0
+    transport = ScriptedManagedTransport()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    try:
+        client = await _client(gw)
+        try:
+            resp = await _submit(client, "rosi", "timeout-17")
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            record = gw.job_store.load_record(job_id)
+            submit_kwargs = transport.ops("SUBMIT", "rosi")[-1]
+            assert submit_kwargs["timeout_s"] == 17
+            assert submit_kwargs["timeout"] == 27.0
+
+            transport.observe_result = lambda target, kwargs: _result(
+                "ok",
+                "ok",
+                [
+                    _binding_row(
+                        target,
+                        kwargs,
+                        state="RUNNING",
+                        scheduler_id=record.slurm_job_id,
+                        job_name=f"computemcp-{record.job_id}",
+                        comment=record.correlation_token,
+                    )
+                ],
+            )
+            await gw.poll_jobs_once()
+            assert gw.job_store.load_record(job_id).state == jobs.READY
+            attach_kwargs = transport.ops("ATTACH", "rosi")[-1]
+            assert attach_kwargs["timeout_s"] == 17
+            assert attach_kwargs["timeout"] == 27.0
+
+            detached = await client.post(
+                f"/v1/jobs/{job_id}/detach", headers=_auth()
+            )
+            assert detached.status == 200, await detached.text()
+            detach_kwargs = transport.ops("DETACH", "rosi")[-1]
+            assert detach_kwargs["timeout_s"] == 17
+            assert detach_kwargs["timeout"] == 27.0
+        finally:
+            await client.close()
+    finally:
+        await gw.stop()
+
+
 async def test_remediation_05_terminal_states_unavailable_codes_release_once_next_slot(
     tmp_path,
 ):
@@ -520,10 +571,17 @@ async def test_remediation_05_terminal_states_unavailable_codes_release_once_nex
             assert resp.status == 200, await resp.text()
             record = gw.job_store.load_record(job["job_id"])
 
-            # CANCELLED by UID, DEADLINE, BOOT_FAIL all terminate and release
-            # exactly once, freeing the single pool slot for the next submit.
+            # CANCELLED by UID, DEADLINE, BOOT_FAIL, REVOKED (including
+            # mixed case/spacing) all terminate and release exactly once,
+            # freeing the single pool slot for the next submit.
             for index, raw_state in enumerate(
-                ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL")
+                (
+                    "CANCELLED by 1000",
+                    "DEADLINE",
+                    "BOOT_FAIL",
+                    "REVOKED",
+                    "  revoked  ",
+                )
             ):
                 transport.observe_result = lambda target, kwargs, s=raw_state: _result(
                     "ok",

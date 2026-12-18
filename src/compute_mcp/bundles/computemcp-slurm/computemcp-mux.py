@@ -63,11 +63,13 @@ MAX_TYPED_REQUEST_BYTES = 65536
 MAX_TYPED_RESPONSE_BYTES = 256 * 1024
 MAX_TYPED_STDERR_BYTES = 16 * 1024
 TYPED_DEFAULT_TIMEOUT = 15.0
+TYPED_LIFECYCLE_DEFAULT_TIMEOUT = 900.0
 TYPED_TIMEOUT_GRACE = 5.0
 TYPED_MAX_REQUEST_TIMEOUT = 7200.0
 TYPED_MAX_TIMEOUT = 7205.0
 TYPED_KILL_GRACE = 2.0
 MAX_TYPED_STREAMS = 32
+TYPED_LIFECYCLE_OPERATIONS = frozenset(("SUBMIT", "ATTACH", "DETACH"))
 
 HEADER = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER.size
@@ -227,12 +229,31 @@ def _request_operation(data):
 
 
 def _request_timeout(data):
+    """Return the helper wall-clock bound for one typed request.
+
+    A validated integer ``timeout_s`` is honored for every typed operation
+    that carries it, bounded by the transport maximum plus grace.  When it is
+    absent or invalid the operation's safe default applies: managed lifecycle
+    requests default to the 900 s provision budget, all other operations to
+    the bounded 15 s transport default.
+    """
     obj = _parse_request_object_loose(data)
-    if obj is not None and obj.get("op") == "INSPECT":
+    op = obj.get("op") if obj is not None else None
+    if op in TYPED_LIFECYCLE_OPERATIONS:
+        default_timeout = min(
+            TYPED_MAX_TIMEOUT,
+            TYPED_LIFECYCLE_DEFAULT_TIMEOUT + TYPED_TIMEOUT_GRACE,
+        )
+    else:
+        default_timeout = TYPED_DEFAULT_TIMEOUT
+    if obj is not None:
         timeout_s = obj.get("timeout_s")
-        if type(timeout_s) is int and 1 <= timeout_s <= TYPED_MAX_REQUEST_TIMEOUT:
+        if (
+            type(timeout_s) is int
+            and 1 <= timeout_s <= TYPED_MAX_REQUEST_TIMEOUT
+        ):
             return min(TYPED_MAX_TIMEOUT, float(timeout_s) + TYPED_TIMEOUT_GRACE)
-    return TYPED_DEFAULT_TIMEOUT
+    return default_timeout
 
 
 def build_helper_environment():

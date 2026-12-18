@@ -142,6 +142,7 @@ SCHEDULER_TERMINAL_STATES = frozenset(
         "OUT_OF_MEMORY",
         "BOOT_FAIL",
         "DEADLINE",
+        "REVOKED",
     }
 )
 SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})
@@ -1482,7 +1483,7 @@ def parse_scheduler_timestamp(value: object) -> float | None:
 
 def accounting_cancelled_before_start(state: object) -> bool:
     """Whether *state* is a definitive cancellation that may lack a start."""
-    return normalize_scheduler_state(state) == "CANCELLED"
+    return normalize_scheduler_state(state) in {"CANCELLED", "REVOKED"}
 
 
 def accounting_timestamp_order(

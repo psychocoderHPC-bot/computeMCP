@@ -2924,6 +2924,9 @@ def test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_cod
     assert module.normalize_scheduler_state("CANCELLED+") == "CANCELLED"
     assert module.scheduler_state_is_terminal("DEADLINE") is True
     assert module.scheduler_state_is_terminal("BOOT_FAIL") is True
+    assert module.scheduler_state_is_terminal("REVOKED") is True
+    assert module.normalize_scheduler_state("  revoked  ") == "REVOKED"
+    assert module.scheduler_state_is_terminal("Revoked by 1000") is True
     assert module.scheduler_state_is_terminal("CANCELLED by 1000") is True
     for nonterminal in ("REQUEUED", "REQUEUE_HOLD", "SUSPENDED", "STOPPED"):
         assert module.scheduler_state_is_terminal(nonterminal) is False
