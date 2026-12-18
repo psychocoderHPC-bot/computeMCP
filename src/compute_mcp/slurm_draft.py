@@ -193,6 +193,11 @@ _DEFAULT_INCLUDE_DIR = "systems"
 # range (0 = 1970-01-01T00:00:00Z, max = 2038-01-19T03:14:07Z).  Larger values
 # are rejected rather than clamped so malformed helper output fails closed.
 _MAX_ESTIMATED_START_EPOCH = 2**31 - 1
+# Closed estimate-status vocabulary.  Helper records emit parsed/absent/
+# unparseable; ``unknown`` marks legacy results missing the field or a
+# malformed/unrecognized token, never a silently guessed ``parsed``.
+EstimateStatus = Literal["parsed", "absent", "unparseable", "unknown"]
+_ESTIMATE_STATUS_VALUES = ("parsed", "absent", "unparseable", "unknown")
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +346,7 @@ class SchedulerTestResult:
     plan_digest: str
     diagnostics: tuple[Mapping[str, str], ...] = ()
     estimated_start: int | None = None
+    estimate_status: EstimateStatus = "unknown"
     submitted: Literal[False] = False
     resources_allocated: Literal[False] = False
     authorization_guaranteed: Literal[False] = False
@@ -366,6 +372,16 @@ class SchedulerTestResult:
             raise ValueError(
                 "estimated_start must be a non-negative 32-bit epoch integer or None"
             )
+        if self.estimate_status not in _ESTIMATE_STATUS_VALUES:
+            raise ValueError("invalid estimate_status")
+        if self.estimate_status == "parsed" and self.estimated_start is None:
+            raise ValueError("parsed estimate_status requires estimated_start")
+        if self.estimate_status in ("absent", "unparseable") and (
+            self.estimated_start is not None
+        ):
+            raise ValueError(
+                f"{self.estimate_status} estimate_status requires estimated_start=None"
+            )
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -376,6 +392,7 @@ class SchedulerTestResult:
             "authorization_guaranteed": False,
             "tested_at": self.tested_at,
             "estimated_start": self.estimated_start,
+            "estimate_status": self.estimate_status,
             "plan_digest": self.plan_digest,
             "diagnostics": [dict(entry) for entry in self.diagnostics],
         }
@@ -4255,9 +4272,33 @@ def _classify_diagnostic(value: object) -> str | None:
     return None
 
 
+def _normalize_estimate_status(value: object) -> EstimateStatus:
+    """Return a closed estimate-status token; never echo untrusted text."""
+    if isinstance(value, str) and value in _ESTIMATE_STATUS_VALUES:
+        return value  # type: ignore[return-value]
+    return "unknown"
+
+
+def _normalize_estimate_pair(
+    record: Mapping[str, object],
+) -> tuple[int | None, EstimateStatus]:
+    """Normalize one test record's estimate epoch and status consistently."""
+    epoch = _normalize_estimated_start(record.get("estimated_start"))
+    status = _normalize_estimate_status(record.get("estimate_status"))
+    if status == "parsed":
+        if epoch is None:
+            return None, "unparseable"
+        return epoch, "parsed"
+    if status in ("absent", "unparseable"):
+        return None, status
+    # ``unknown`` covers legacy records missing the field (the validated epoch
+    # may still be preserved) and unrecognized/malformed status tokens.
+    return epoch, "unknown"
+
+
 def _sanitize_diagnostics(
     result: object, *, plan_digest: str
-) -> tuple[tuple[Mapping[str, str], ...], int | None]:
+) -> tuple[tuple[Mapping[str, str], ...], int | None, EstimateStatus]:
     code_raw = _json_attr(result, "code", "")
     code_token = _safe_token(code_raw, default="")
     code = (
@@ -4269,15 +4310,23 @@ def _sanitize_diagnostics(
     if code and code not in ("ok", "test_passed"):
         entries.append({"code": code})
     estimated_start: int | None = None
+    estimate_status: EstimateStatus = "unknown"
+    estimate_candidate: tuple[int | None, EstimateStatus] | None = None
+    estimate_captured = False
     records = _json_attr(result, "records", ())
     if isinstance(records, (list, tuple)):
         for record in list(records)[:8]:
             if not isinstance(record, Mapping):
                 continue
-            if estimated_start is None:
-                estimated_start = _normalize_estimated_start(
-                    record.get("estimated_start")
-                )
+            if not estimate_captured and (
+                "estimated_start" in record or "estimate_status" in record
+            ):
+                pair = _normalize_estimate_pair(record)
+                if estimate_candidate is None:
+                    estimate_candidate = pair
+                if pair[0] is not None or pair[1] != "unknown":
+                    estimated_start, estimate_status = pair
+                    estimate_captured = True
             if record.get("submitted") is True:
                 entries.append({"code": "test_only_submitted_claim"})
             diagnostics_raw = record.get("diagnostics")
@@ -4293,6 +4342,8 @@ def _sanitize_diagnostics(
                 and exit_status != 0
             ):
                 entries.append({"exit_status": str(exit_status)})
+    if not estimate_captured and estimate_candidate is not None:
+        estimated_start, estimate_status = estimate_candidate
     seen: set[tuple[tuple[str, str], ...]] = set()
     unique: list[Mapping[str, str]] = []
     for entry in entries:
@@ -4301,7 +4352,7 @@ def _sanitize_diagnostics(
             continue
         seen.add(key)
         unique.append(MappingProxyType(entry))
-    return tuple(unique), estimated_start
+    return tuple(unique), estimated_start, estimate_status
 
 
 def _map_remote_result(
@@ -4309,7 +4360,7 @@ def _map_remote_result(
 ) -> SchedulerTestResult:
     status_raw = _json_attr(result, "status", None)
     status = status_raw if isinstance(status_raw, str) else "inconclusive"
-    diagnostics, estimated_start = _sanitize_diagnostics(
+    diagnostics, estimated_start, estimate_status = _sanitize_diagnostics(
         result, plan_digest=plan_digest
     )
     if status == "ok":
@@ -4331,6 +4382,7 @@ def _map_remote_result(
         plan_digest=plan_digest,
         diagnostics=diagnostics,
         estimated_start=estimated_start,
+        estimate_status=estimate_status,
     )
 
 
@@ -4346,6 +4398,8 @@ def _test_result_evidence(result: SchedulerTestResult) -> dict[str, object]:
         "policy_valid": bool(result.policy_valid),
         "tested_at": result.tested_at,
         "plan_digest": result.plan_digest,
+        "estimated_start": result.estimated_start,
+        "estimate_status": result.estimate_status,
         "code": reason_code,
         "diagnostics": [dict(entry) for entry in result.diagnostics],
     }

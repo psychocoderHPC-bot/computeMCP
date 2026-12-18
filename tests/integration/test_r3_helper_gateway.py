@@ -551,6 +551,127 @@ async def test_remediation_12_test_only_estimate_gateway_propagation(
         await env.gw.stop()
 
 
+async def test_r3_a1_test_only_estimate_status_gateway_http_cli(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    env = await _setup(tmp_path / "env", fake_slurm)
+    try:
+        raw = env.raw
+        test_policy = raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"]
+        test_policy["min-interval-seconds"] = 0
+        test_policy["max-attempts-per-draft"] = 20
+        H.write_config(env.config_path, raw)
+        await env.gw.apply_config(load_config(env.config_path))
+        expected_epoch = int(
+            datetime.datetime(
+                2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+            ).timestamp()
+        )
+        cases = (
+            (
+                "parsed",
+                "sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+                "sbatch: warning: RAW_STDERR_TOKEN_DF4\n",
+                expected_epoch,
+                "RAW_STDERR_TOKEN_DF4",
+            ),
+            (
+                "absent",
+                "sbatch: Job validation passed (test-only)\n",
+                "",
+                None,
+                None,
+            ),
+            (
+                "unparseable",
+                "sbatch: Job 4242 to start at RAW_UNPARSEABLE_TOKEN_9f3\n",
+                "",
+                None,
+                "RAW_UNPARSEABLE_TOKEN_9f3",
+            ),
+        )
+        async with H.running_client(env.gw) as client:
+            base = H.server_url(client)
+            for status, stdout, stderr, epoch, raw_token in cases:
+                fake_slurm.set_command_behavior(
+                    "sbatch",
+                    mode="raw",
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=0,
+                )
+                tested = await client.post(
+                    "/v1/targets/rosi/sbatch-test",
+                    headers=H.auth(H.A_TOKEN),
+                    json={"queue": "short"},
+                )
+                assert tested.status == 200, (status, await tested.text())
+                body = await tested.json()
+                assert body["status"] == "passed", status
+                assert body["estimated_start"] == epoch, status
+                assert body["estimate_status"] == status
+                serialized = json.dumps(body)
+                if raw_token is not None:
+                    assert raw_token not in serialized
+
+                cli_json = await H.run_gatewayctl(
+                    base,
+                    H.A_TOKEN,
+                    env.config_path,
+                    "--json",
+                    "target-sbatch-test",
+                    "rosi",
+                    "--queue",
+                    "short",
+                )
+                assert cli_json.returncode == 0, (status, cli_json.stderr)
+                cli_body = json.loads(cli_json.stdout)
+                assert cli_body["estimated_start"] == epoch, status
+                assert cli_body["estimate_status"] == status
+                if raw_token is not None:
+                    assert raw_token not in cli_json.stdout
+                    assert raw_token not in cli_json.stderr
+
+                cli_text = await H.run_gatewayctl(
+                    base,
+                    H.A_TOKEN,
+                    env.config_path,
+                    "target-sbatch-test",
+                    "rosi",
+                    "--queue",
+                    "short",
+                )
+                assert cli_text.returncode == 0, (status, cli_text.stderr)
+                assert "status: passed" in cli_text.stdout
+                assert (
+                    f"estimate_status: {status}" in cli_text.stdout
+                ), cli_text.stdout
+                expected_rendered = (
+                    str(epoch) if epoch is not None else "-"
+                )
+                assert (
+                    f"estimated_start: {expected_rendered}"
+                    in cli_text.stdout
+                ), cli_text.stdout
+                if raw_token is not None:
+                    assert raw_token not in cli_text.stdout
+                    assert raw_token not in cli_text.stderr
+
+                if status == "parsed":
+                    mcp_body = await H.mcp_call(
+                        base,
+                        H.A_TOKEN,
+                        "computeMCP_job_test",
+                        {"target": "rosi", "queue": "short"},
+                    )
+                    assert mcp_body["estimated_start"] == epoch
+                    assert mcp_body["estimate_status"] == "parsed"
+            assert env.gw.job_store.scan() == []
+    finally:
+        await env.gw.stop()
+
+
 async def test_remediation_12_submit_timeout_is_unknown_single_invocation(
     tmp_path, fake_slurm_env
 ):

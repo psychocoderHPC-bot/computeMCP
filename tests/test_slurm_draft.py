@@ -1874,15 +1874,24 @@ async def test_legacy_v1_draft_artifacts_and_selector_behavior_unchanged(tmp_pat
 
 
 def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
-    def sanitize(value, *, estimate_status="parsed", diagnostics=()):
+    def sanitize(
+        value,
+        *,
+        estimate_status="parsed",
+        diagnostics=(),
+        include_status=True,
+        include_start=True,
+    ):
         record = {
             "submitted": False,
             "test_only": True,
             "exit_status": 0,
             "diagnostics": list(diagnostics),
-            "estimated_start": value,
-            "estimate_status": estimate_status,
         }
+        if include_start:
+            record["estimated_start"] = value
+        if include_status:
+            record["estimate_status"] = estimate_status
         result = SimpleNamespace(
             status="ok",
             code="test_passed",
@@ -1893,14 +1902,16 @@ def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
         )
 
     # Realistic current-era epoch is preserved, not rejected or clamped.
-    entries, estimate = sanitize(1797508800)
+    entries, estimate, status = sanitize(1797508800)
     assert estimate == 1797508800
+    assert status == "parsed"
     assert entries == ()
 
     # Inclusive documented 32-bit epoch boundaries are preserved.
-    assert sanitize(0)[1] == 0
-    assert sanitize(_MAX_ESTIMATED_START_EPOCH)[1] == (
-        _MAX_ESTIMATED_START_EPOCH
+    assert sanitize(0)[1:] == (0, "parsed")
+    assert sanitize(_MAX_ESTIMATED_START_EPOCH)[1:] == (
+        _MAX_ESTIMATED_START_EPOCH,
+        "parsed",
     )
 
     # Booleans, negatives, non-integers and overflowing epochs fail closed.
@@ -1915,17 +1926,44 @@ def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
         "1797508800",
         [1797508800],
     ):
-        entries, estimate = sanitize(invalid)
+        entries, estimate, status = sanitize(invalid)
         assert estimate is None
+        assert status == "unparseable"
         assert entries == ()
 
-    # Absent/unparseable estimate statuses never fabricate an epoch.
-    assert sanitize(None, estimate_status="absent") == ((), None)
-    assert sanitize(None, estimate_status="unparseable") == ((), None)
+    # Absent/unparseable estimate statuses never fabricate an epoch and keep
+    # their distinct propagation token.
+    assert sanitize(None, estimate_status="absent") == (
+        (),
+        None,
+        "absent",
+    )
+    assert sanitize(None, estimate_status="unparseable") == (
+        (),
+        None,
+        "unparseable",
+    )
+    # Legacy records missing the field normalize to explicit unknown rather
+    # than silently pretending the estimate was parsed.
+    assert sanitize(1797508800, include_status=False) == (
+        (),
+        1797508800,
+        "unknown",
+    )
+    assert sanitize(None, include_start=False, include_status=False) == (
+        (),
+        None,
+        "unknown",
+    )
+    # Unrecognized status strings never leak into sanitized output.
+    bogus = "parsed\nraw-untrusted-token"
+    entries, estimate, status = sanitize(None, estimate_status=bogus)
+    assert (entries, estimate, status) == ((), None, "unknown")
+    assert "raw-untrusted-token" not in json.dumps([entries, estimate, status])
 
     # Sanitized stderr warnings become stable category codes without leaking
     # raw scheduler text; estimate and diagnostic semantics stay intact.
-    entries, estimate = sanitize(
+    entries, estimate, status = sanitize(
         1797508800,
         diagnostics=(
             "sbatch: warning: test-only wrapper notice",
@@ -1933,6 +1971,7 @@ def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
         ),
     )
     assert estimate == 1797508800
+    assert status == "parsed"
     payload = [dict(entry) for entry in entries]
     assert payload == [
         {"code": "scheduler_warning"},
@@ -1967,7 +2006,56 @@ def test_r3_fix2_scheduler_test_result_estimated_start_bound():
             estimated_start=valid,
         )
         assert result.to_dict()["estimated_start"] == valid
+        assert result.estimate_status == "unknown"
+        assert result.to_dict()["estimate_status"] == "unknown"
         assert result.tested_at == OBSERVED
+
+    # Validated estimate_status accepts the closed vocabulary and rejects
+    # inconsistent combinations or arbitrary text.
+    parsed = SchedulerTestResult(
+        status="passed",
+        policy_valid=True,
+        tested_at=OBSERVED,
+        plan_digest="sha256:" + "0" * 64,
+        estimated_start=1797508800,
+        estimate_status="parsed",
+    )
+    assert parsed.to_dict()["estimate_status"] == "parsed"
+    for valid_status in ("absent", "unparseable"):
+        result = SchedulerTestResult(
+            status="passed",
+            policy_valid=True,
+            tested_at=OBSERVED,
+            plan_digest="sha256:" + "0" * 64,
+            estimate_status=valid_status,
+        )
+        assert result.to_dict()["estimate_status"] == valid_status
+        with pytest.raises(ValueError):
+            SchedulerTestResult(
+                status="passed",
+                policy_valid=True,
+                tested_at=OBSERVED,
+                plan_digest="sha256:" + "0" * 64,
+                estimated_start=1,
+                estimate_status=valid_status,
+            )
+    with pytest.raises(ValueError):
+        SchedulerTestResult(
+            status="passed",
+            policy_valid=True,
+            tested_at=OBSERVED,
+            plan_digest="sha256:" + "0" * 64,
+            estimate_status="parsed",
+        )
+    for invalid_status in ("", "maybe", "parsed\nRAW", "PARSED", 1):
+        with pytest.raises(ValueError):
+            SchedulerTestResult(
+                status="passed",
+                policy_valid=True,
+                tested_at=OBSERVED,
+                plan_digest="sha256:" + "0" * 64,
+                estimate_status=invalid_status,
+            )
 
 
 async def test_r3_fix2_test_only_estimate_reaches_scheduler_test_result(tmp_path):
@@ -1993,9 +2081,11 @@ async def test_r3_fix2_test_only_estimate_reaches_scheduler_test_result(tmp_path
     )
     assert result.status == "passed"
     assert result.estimated_start == expected_epoch
+    assert result.estimate_status == "parsed"
     assert result.tested_at == OBSERVED
     payload = result.to_dict()
     assert payload["estimated_start"] == expected_epoch
+    assert payload["estimate_status"] == "parsed"
     assert payload["diagnostics"] == [{"code": "scheduler_warning"}]
     assert "test-only wrapper notice" not in json.dumps(payload)
     assert env.helper.real_submissions == 0

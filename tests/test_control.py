@@ -836,6 +836,32 @@ async def test_control_preview_renders_design_fields(monkeypatch, capsys):
     assert 'quota_available: {"available": 1, "limit": 2}' in out
 
 
+async def test_control_preview_renders_fail_closed_quota_unavailable(
+    monkeypatch, capsys
+):
+    preview = {
+        "target": "rosi",
+        "connected": False,
+        "quota_available": False,
+        "quota_remaining": {
+            "unavailable": True,
+            "code": "state_corrupt",
+        },
+        "usage": {"unavailable": True, "code": "state_corrupt"},
+        "planned": {"plan": {}},
+    }
+    await _run_control(
+        monkeypatch,
+        ["target-sbatch", "rosi", "--dry-run"],
+        preview,
+    )
+    out = capsys.readouterr().out
+    assert "quota_available: false" in out
+    assert "quota_remaining: unavailable code=state_corrupt" in out
+    assert "admission blocked (fail closed until state is reconciled)" in out
+    assert '{"code": "state_corrupt", "unavailable": true}' in out
+
+
 async def test_control_preview_missing_design_fields_is_not_invented(
     monkeypatch, capsys
 ):

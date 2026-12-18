@@ -2063,6 +2063,13 @@ def _emit_preview(args, body: dict) -> None:
         body, "quota_available", "private_quota_available", "quota"
     )
     print(f"  quota_available: {_preview_display(quota)}")
+    quota_remaining = _preview_lookup(body, "quota_remaining")
+    if isinstance(quota_remaining, dict) and quota_remaining.get("unavailable"):
+        code = _display_text(quota_remaining.get("code")) or "unavailable"
+        print(
+            f"  quota_remaining: unavailable code={code}; "
+            "admission blocked (fail closed until state is reconciled)"
+        )
     for label, keys in (
         ("environment", ("environment",)),
         ("deployment_id", ("deployment_id",)),
@@ -2154,10 +2161,20 @@ def _rights_lines(summary: object, *, indent: str = "") -> list[str]:
     return lines
 
 
+def _display_text(value: object) -> str:
+    text = "" if value is None else str(value)
+    return "".join(
+        ch if 32 <= ord(ch) < 127 else " " for ch in text
+    ).strip()
+
+
 def _usage_lines(usage: object, *, indent: str = "") -> list[str]:
     """Render a sanitized ``usage_report`` summary."""
     if not isinstance(usage, dict):
         return []
+    if usage.get("unavailable"):
+        code = _display_text(usage.get("code")) or "unavailable"
+        return [f"{indent}unavailable: true code={code}"]
     lines: list[str] = []
     target = usage.get("target") or {}
     if isinstance(target, dict) and target:
@@ -2228,9 +2245,11 @@ def _emit_status(args, body: dict) -> None:
                 print(line)
         usage = t.get("usage")
         if isinstance(usage, dict) and usage:
-            print(f"usage ({t['name']}):")
-            for line in _usage_lines(usage, indent="  "):
-                print(line)
+            lines = _usage_lines(usage, indent="  ")
+            if lines:
+                print(f"usage ({t['name']}):")
+                for line in lines:
+                    print(line)
 
 
 def _render_enrollments(body: dict) -> str:

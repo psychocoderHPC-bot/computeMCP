@@ -693,6 +693,7 @@ def render_test_result(body: Mapping[str, object]) -> str:
         f"tested_at: {_sanitize_cell(body.get('tested_at'))}",
         f"plan_digest: {_sanitize_cell(body.get('plan_digest'))}",
         f"estimated_start: {_sanitize_cell(body.get('estimated_start'))}",
+        f"estimate_status: {_sanitize_cell(body.get('estimate_status'))}",
         f"submitted: {_sanitize_cell(body.get('submitted'))}",
         f"resources_allocated: {_sanitize_cell(body.get('resources_allocated'))}",
     ]

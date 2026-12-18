@@ -727,6 +727,42 @@ async def test_remediation_11_cli_mcp_preview_status_unavailable_admission_block
                     "unavailable": True,
                     "code": "state_corrupt",
                 }
+                # Non-JSON CLI status/preview surface the unavailable reason
+                # and fail-closed admission instead of dangling empty blocks.
+                status_text = await H.run_gatewayctl(
+                    base,
+                    "token-alpaka",
+                    written.config_path,
+                    "status",
+                )
+                assert status_text.returncode == 0, status_text.stderr
+                assert "usage (rosi):" in status_text.stdout
+                assert (
+                    "unavailable: true code=state_corrupt"
+                    in status_text.stdout
+                )
+                preview_text = await H.run_gatewayctl(
+                    base,
+                    "token-alpaka",
+                    written.config_path,
+                    "target-sbatch",
+                    "rosi",
+                    "--queue",
+                    "gpu-v100",
+                    "--environment",
+                    "development",
+                    "--dry-run",
+                )
+                assert preview_text.returncode == 0, preview_text.stderr
+                assert "quota_available: false" in preview_text.stdout
+                assert (
+                    "quota_remaining: unavailable code=state_corrupt"
+                    in preview_text.stdout
+                )
+                assert (
+                    "admission blocked (fail closed until state is reconciled)"
+                    in preview_text.stdout
+                )
                 # MCP preview/status return the same unavailable shape.
                 mcp_status = await H.mcp_call(
                     base,

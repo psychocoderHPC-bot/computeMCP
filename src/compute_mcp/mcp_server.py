@@ -957,7 +957,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         selector with `environment`) and unknown fields are rejected locally
         and at the gateway. The response reports `status`
         (`passed`/`rejected`/`inconclusive`/`unsupported`), `tested_at`,
-        `plan_digest` and sanitized `diagnostics`; `submitted`,
+        `estimated_start` (epoch or null) and `estimate_status`
+        (`parsed`/`absent`/`unparseable`/`unknown`), `plan_digest` and
+        sanitized `diagnostics`; `submitted`,
         `resources_allocated` and `authorization_guaranteed` are always false
         and no job id is ever returned. A successful check is not a
         submission grant; call computeMCP_job_preview/start separately under

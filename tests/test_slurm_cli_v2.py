@@ -1122,6 +1122,31 @@ def test_control_effective_rights_and_status_output_is_sanitized(capsys):
     control_mod._emit_status(argparse.Namespace(json=False), legacy_status)
     assert len(capsys.readouterr().out.splitlines()) == 2
 
+    unavailable_status = {
+        "targets": [
+            {
+                "name": "rosi",
+                "state": "connected",
+                "active_route": "rosi",
+                "local_port": 2222,
+                "sharing": "unknown",
+                "node_info": [],
+                "agent": [],
+                "clients": 1,
+                "usage": {
+                    "unavailable": True,
+                    "code": "state_corrupt",
+                },
+            }
+        ]
+    }
+    control_mod._emit_status(
+        argparse.Namespace(json=False), unavailable_status
+    )
+    out = capsys.readouterr().out
+    assert "usage (rosi):" in out
+    assert "unavailable: true code=state_corrupt" in out
+
 
 # ---------------------------------------------------------------------------
 # Environment/override selector validation and unknown-field rejection
