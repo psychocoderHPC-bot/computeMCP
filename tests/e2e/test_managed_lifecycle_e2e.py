@@ -9,6 +9,7 @@ Acceptance IDs: T02, T03, D04.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -62,17 +63,33 @@ async def test_t02_direct_and_maxsessions1_mux_managed_lifecycle_live_pty_discon
                 status="ok",
                 code="ok",
                 records=[
-                    {
-                        "scheduler_id": "55555",
-                        "state": "RUNNING",
-                        "partition": "gpu-debug",
-                    }
+                    H.managed_binding_row(
+                        record,
+                        scheduler_id=record.slurm_job_id,
+                        state="RUNNING",
+                        partition=record.partition,
+                    )
                 ],
             )
             await env.gw.poll_jobs_once()
             ready = env.gw.job_store.load_record(job_id)
             assert ready.state == "ready"
             assert ready.charged is True
+            # Additive readiness phases are exposed on the public job and keep
+            # internal correlation/token material out of responses.
+            status_resp = await client.get(
+                f"/v1/jobs/{job_id}", headers=headers
+            )
+            assert status_resp.status == 200, await status_resp.text()
+            public_job = await status_resp.json()
+            assert public_job["state"] == "ready"
+            assert public_job["scheduler_running"] is True
+            assert public_job["endpoint_published"] is True
+            assert public_job["authenticated_ready"] is False
+            assert public_job["readiness"]["endpoint_published"] is True
+            status_text = json.dumps(public_job)
+            assert ready.correlation_token not in status_text
+            assert "comment" not in status_text
             # Live PTY traffic on the separate container route.
             await env.harness.open_route("container")
             pty = await env.harness.open_pty(route="container")

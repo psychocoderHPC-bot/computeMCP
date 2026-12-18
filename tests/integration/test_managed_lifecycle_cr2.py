@@ -171,18 +171,6 @@ async def test_r10_managed_submit_attach_exec_pty_files_detach_cancel(
                 }
             ],
         )
-        env.helper.set_result(
-            "OBSERVE",
-            status="ok",
-            code="ok",
-            records=[
-                {
-                    "scheduler_id": "55555",
-                    "state": "RUNNING",
-                    "partition": "gpu-debug",
-                }
-            ],
-        )
         async with H.running_client(env.gw) as client:
             headers = H.auth(H.A_TOKEN)
             resp = await client.post(
@@ -213,6 +201,19 @@ async def test_r10_managed_submit_attach_exec_pty_files_detach_cancel(
             assert "--parsable" in record.rendered_sbatch_argv
             assert "--test-only" not in record.rendered_sbatch_argv
 
+            env.helper.set_result(
+                "OBSERVE",
+                status="ok",
+                code="ok",
+                records=[
+                    H.managed_binding_row(
+                        record,
+                        scheduler_id=record.slurm_job_id,
+                        state="RUNNING",
+                        partition=record.partition,
+                    )
+                ],
+            )
             await env.gw.poll_jobs_once()
             ready = env.gw.job_store.load_record(job_id)
             assert ready.state == jobs_mod.READY
@@ -386,7 +387,10 @@ async def test_r10_real_helper_submit_prepare_settings_attach_files_detach_cance
     raw = _container_raw(
         tmp_path, container, storage_root=tmp_path / "store"
     )
+    import getpass
+
     target = raw["targets"]["rosi"]
+    target["user"] = getpass.getuser()
     target["bundle"]["deploy-dir"] = str(bundle_dir)
     target["job_transport"] = "direct"
     cfg = parse_config(raw)
@@ -651,18 +655,6 @@ async def test_r10_managed_restart_reattaches_via_persisted_binding(
     settings = None
     generation = None
     try:
-        env.helper.set_result(
-            "OBSERVE",
-            status="ok",
-            code="ok",
-            records=[
-                {
-                    "scheduler_id": "55555",
-                    "state": "RUNNING",
-                    "partition": "gpu-debug",
-                }
-            ],
-        )
         async with H.running_client(env.gw) as client:
             resp = await client.post(
                 "/v1/targets/rosi/sbatch",
@@ -674,6 +666,20 @@ async def test_r10_managed_restart_reattaches_via_persisted_binding(
             )
             assert resp.status == 200, await resp.text()
             job_id = (await resp.json())["job_id"]
+        submitted_record = env.gw.job_store.load_record(job_id)
+        env.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[
+                H.managed_binding_row(
+                    submitted_record,
+                    scheduler_id=submitted_record.slurm_job_id,
+                    state="RUNNING",
+                    partition=submitted_record.partition,
+                )
+            ],
+        )
         await env.gw.poll_jobs_once()
         ready = env.gw.job_store.load_record(job_id)
         assert ready.state == jobs_mod.READY

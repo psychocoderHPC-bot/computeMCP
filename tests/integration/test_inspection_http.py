@@ -423,7 +423,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 records=[
                     {
                         "scheduler_id": "500",
-                        "cluster": "rosi-cluster",
+                        "cluster": "testcluster",
                         "managed_job_id": "job-x",
                     }
                 ],
@@ -442,7 +442,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 records=[
                     {
                         "scheduler_id": "501",
-                        "cluster": "rosi-cluster",
+                        "cluster": "testcluster",
                         "managed_job_id": "job-x",
                     }
                 ],

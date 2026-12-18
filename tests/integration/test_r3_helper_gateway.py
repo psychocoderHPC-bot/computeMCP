@@ -1,0 +1,585 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""R3 remediation regressions through the real bundled helper and FakeSlurm.
+
+Findings 04 (real squeue rows/nodelist/arrays + attach), 05 (missing-ID
+accounting fallback, state normalization, requeue/unavailable, release once)
+and 12 (stdout/stderr separation, ack ambiguity, estimate, timeout) are
+exercised through the real Gateway HTTP routes and real shell-helper parser
+against the stateful FakeSlurm scheduler; no live cluster is contacted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import getpass
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import i1_helpers as H
+from compute_mcp import jobs as jobcore
+from compute_mcp.bundle import SlurmOpsTransport
+from compute_mcp.config import load_config
+from compute_mcp.gateway import Gateway
+
+SINFO_OUTPUT = (
+    "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
+    "gpu-node2|gpu-debug|up|00:30:00|1|allocated|24|64000|gpu:a100:1|gpu\n"
+)
+
+
+async def _setup(root: Path, fake_slurm, *, mutate=None, tools_dir=None):
+    root.mkdir(parents=True, exist_ok=True)
+    H.default_fake_slurm_partitions(fake_slurm)
+    if tools_dir is None:
+        tools_dir = H.make_clean_tools(root, fake_slurm)
+    bundle_dir = H.make_managed_bundle_with_stub(root)
+    raw = H.managed_raw(root / "storage")
+    raw["clients"]["A"]["job_limits"]["rosi"] = 8
+    raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 8
+    raw["resource_pools"]["rosi-pool"]["max-submissions-per-minute"] = 100
+    raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 50
+    target = raw["targets"]["rosi"]
+    target["user"] = getpass.getuser()
+    target["cluster_id"] = "testcluster"
+    target["bundle"]["deploy-dir"] = str(bundle_dir)
+    target["job_transport"] = "direct"
+    if mutate is not None:
+        mutate(raw)
+    config_path = root / "config.toml"
+    H.write_config(config_path, raw)
+    cfg = load_config(config_path)
+    runner = H.LocalHelperRunner(cwd=bundle_dir)
+    transport = SlurmOpsTransport(
+        cfg.targets["rosi"],
+        helper_runner=runner,
+        deploy_dir=str(bundle_dir),
+        tools_dir=str(tools_dir),
+        timeout=30.0,
+    )
+    gw = Gateway(
+        cfg,
+        state_root=root / "state",
+        slurm_transport=transport,
+        job_poll_interval=3600.0,
+        job_poll_steady_interval=3600.0,
+    )
+
+    async def opener(target_cfg, route, factor=None, generation=0):
+        return H.ManagedTunnel(
+            mux=None, route=route, deploy_dir=str(bundle_dir)
+        )
+
+    gw.route_opener = opener
+    await gw.open_target("rosi")
+    gw._job_last_cycle = gw._job_clock() + 10**6
+    return SimpleNamespace(
+        gw=gw,
+        cfg=cfg,
+        raw=raw,
+        config_path=config_path,
+        bundle_dir=bundle_dir,
+        tools_dir=tools_dir,
+        runner=runner,
+        root=root,
+    )
+
+
+async def _submit_http(client, request_id: str, queue: str = "short"):
+    return await client.post(
+        "/v1/targets/rosi/sbatch",
+        headers=H.auth(H.A_TOKEN),
+        json={"queue": queue, "request_id": request_id},
+    )
+
+
+def _sbatch_records(fake_slurm, *, real: bool):
+    return [
+        rec
+        for rec in fake_slurm.records("sbatch")
+        if rec.test_only != real
+    ]
+
+
+def _binding_line(record, state: str) -> str:
+    return (
+        f"{record.slurm_job_id}|{state}|{record.partition}|"
+        f"computemcp-{record.job_id}|{getpass.getuser()}|"
+        f"{record.correlation_token}\n"
+    )
+
+
+def _squeue_row(sid, state, reason, nodelist, start, name, user, partition):
+    return (
+        f"{sid}|{state}|{partition}|{name}|{user}|4|2|0:05|{reason}|"
+        f"{nodelist}|{start}"
+    )
+
+
+async def test_remediation_04_real_helper_rows_projection_arrays_and_managed_attach(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    env = await _setup(tmp_path / "env", fake_slurm)
+    try:
+        async with H.running_client(env.gw) as client:
+            job_ids = []
+            for index in range(3):
+                resp = await _submit_http(client, f"proj-{index}")
+                assert resp.status == 200, await resp.text()
+                job_ids.append((await resp.json())["job_id"])
+            records = [
+                env.gw.job_store.load_record(job_id)
+                for job_id in job_ids
+            ]
+            user = getpass.getuser()
+            lines = [
+                _squeue_row(
+                    records[0].slurm_job_id,
+                    "PENDING",
+                    "(Resources)",
+                    "",
+                    "2026-12-18T12:00:00",
+                    f"computemcp-{records[0].job_id}",
+                    user,
+                    records[0].partition,
+                ),
+                _squeue_row(
+                    records[1].slurm_job_id,
+                    "RUNNING",
+                    "None",
+                    "gpu[01-02,06]",
+                    "2026-12-18T12:00:00",
+                    f"computemcp-{records[1].job_id}",
+                    user,
+                    records[1].partition,
+                ),
+                _squeue_row(
+                    records[2].slurm_job_id,
+                    "COMPLETING",
+                    "None",
+                    "gpu[01-02],gpu06",
+                    "N/A",
+                    f"computemcp-{records[2].job_id}",
+                    user,
+                    records[2].partition,
+                ),
+                # Unrelated array rows owned by the same site user must not
+                # break parsing/projection or leak as managed records.
+                f"999001_1|RUNNING|{records[0].partition}|other-array|{user}|"
+                "1|1|0:01|None|gpu01|Unknown",
+                f"999001_[1-9]|PENDING|{records[0].partition}|array-job|{user}|"
+                "1|1|0:00|(Priority)||Unknown",
+            ]
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout="\n".join(lines) + "\n",
+                stderr="",
+                exit_code=0,
+            )
+            resp = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=H.auth(H.A_TOKEN),
+                json={"operation": "jobs"},
+            )
+            assert resp.status == 200, await resp.text()
+            page = await resp.json()
+            assert page["unavailable"] is False
+            rows = {row["scheduler_id"]: row for row in page["rows"]}
+            sids = [record.slurm_job_id for record in records]
+            assert sorted(rows) == sorted(sids)
+            pending = rows[records[0].slurm_job_id]
+            assert pending["managed_job_id"] == records[0].job_id
+            assert pending["state"] == "PENDING"
+            assert pending["reason"] == "Resources"
+            assert pending["nodelist"] is None
+            assert pending["estimated_start"] == "2026-12-18T12:00:00Z"
+            running = rows[records[1].slurm_job_id]
+            assert running["state"] == "RUNNING"
+            assert running["nodelist"] == "gpu[01-02,06]"
+            completing = rows[records[2].slurm_job_id]
+            assert completing["state"] == "COMPLETING"
+            assert completing["nodelist"] == "gpu[01-02],gpu06"
+            dumped = json.dumps(page)
+            for record in records:
+                assert record.correlation_token not in dumped
+                assert "other-array" not in dumped
+                assert "array-job" not in dumped
+
+            # The managed job progresses through real-helper OBSERVE (binding
+            # projection) to typed ATTACH/readiness.
+            fake_slurm.clear_command_behavior("squeue")
+            target_sid = records[1].slurm_job_id
+            result = fake_slurm.run("slurmctl", "set-state", target_sid, "RUNNING")
+            assert result.returncode == 0, result.stderr
+            await env.gw.poll_jobs_once()
+            ready = env.gw.job_store.load_record(records[1].job_id)
+            assert ready.state == jobcore.READY
+            assert ready.charged is True
+            assert ready.node == "127.0.0.1"
+            assert ready.relay_endpoint == "127.0.0.1:43210"
+            assert ready.container_endpoint.endswith(":43210")
+            ops = [
+                json.loads(call["stdin"]).get("op")
+                for call in env.runner.calls
+            ]
+            assert "OBSERVE" in ops and "ATTACH" in ops
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+
+    def limit_one(raw):
+        raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
+        raw["clients"]["A"]["job_limits"]["rosi"] = 2
+
+    env = await _setup(tmp_path / "env", fake_slurm, mutate=limit_one)
+    tools_dir = env.tools_dir
+    try:
+        async with H.running_client(env.gw) as client:
+            resp = await _submit_http(client, "state-0")
+            assert resp.status == 200, await resp.text()
+            record = env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            )
+
+            # REQUEUED stays charged and blocks the single slot.
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout=_binding_line(record, "REQUEUED"),
+                stderr="",
+                exit_code=0,
+            )
+            await env.gw.poll_jobs_once()
+            requeued = env.gw.job_store.load_record(record.job_id)
+            assert requeued.state != jobcore.TERMINAL
+            assert requeued.charged is True
+            denied = await _submit_http(client, "blocked-requeue")
+            assert denied.status == 409
+
+            # CANCELLED by UID / DEADLINE / BOOT_FAIL all release exactly once
+            # and the next submission claims the freed slot.
+            for index, raw_state in enumerate(
+                ("CANCELLED by 1000", "DEADLINE", "BOOT_FAIL")
+            ):
+                fake_slurm.set_command_behavior(
+                    "squeue",
+                    mode="raw",
+                    stdout=_binding_line(record, raw_state),
+                    stderr="",
+                    exit_code=0,
+                )
+                await env.gw.poll_jobs_once()
+                done = env.gw.job_store.load_record(record.job_id)
+                assert done.state == jobcore.TERMINAL, raw_state
+                assert done.charged is False
+                assert env.gw.quota.counted("A", "rosi") == 0
+                await env.gw.poll_jobs_once()
+                assert env.gw.job_store.load_record(record.job_id).charged is False
+                resp = await _submit_http(client, f"state-{index + 1}")
+                assert resp.status == 200, await resp.text()
+                record = env.gw.job_store.load_record(
+                    (await resp.json())["job_id"]
+                )
+
+            # Controller failure is unavailable, distinct from a terminal state;
+            # charge retained and the slot stays blocked.
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout="",
+                stderr="slurm_load_jobs error: Socket timed out on send/recv operation\n",
+                exit_code=1,
+            )
+            await env.gw.poll_jobs_once()
+            held = env.gw.job_store.load_record(record.job_id)
+            assert held.state != jobcore.TERMINAL
+            assert held.charged is True
+            assert held.scheduler_status == "unavailable"
+            assert held.scheduler_code == "scheduler_unavailable"
+            denied = await _submit_http(client, "blocked-controller")
+            assert denied.status == 409
+
+            # Purged/missing-ID squeue response falls back to bounded sacct;
+            # an empty accounting result is delayed evidence, not terminal.
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout="",
+                stderr="slurm_load_jobs error: Invalid job id specified\n",
+                exit_code=1,
+            )
+            fake_slurm.set_command_behavior(
+                "sacct", mode="raw", stdout="", stderr="", exit_code=0
+            )
+            await env.gw.poll_jobs_once()
+            delayed = env.gw.job_store.load_record(record.job_id)
+            assert delayed.state != jobcore.TERMINAL
+            assert delayed.charged is True
+            assert delayed.scheduler_status in ("inconclusive", "unavailable")
+            assert delayed.scheduler_code in (
+                "binding_not_found",
+                "accounting_unavailable",
+            )
+            denied = await _submit_http(client, "blocked-delayed")
+            assert denied.status == 409
+
+            # Cancellation by UID through squeue releases once, then the next
+            # job claims the slot.
+            fake_slurm.clear_command_behavior("sacct")
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout=_binding_line(record, "CANCELLED by 1000"),
+                stderr="",
+                exit_code=0,
+            )
+            await env.gw.poll_jobs_once()
+            terminal = env.gw.job_store.load_record(record.job_id)
+            assert terminal.state == jobcore.TERMINAL
+            assert terminal.charged is False
+            resp = await _submit_http(client, "state-fallback")
+            assert resp.status == 200, await resp.text()
+            record = env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            )
+
+            # Missing-ID nonzero -> bounded sacct fallback for a purged job.
+            sid = record.slurm_job_id
+            set_state = fake_slurm.run("slurmctl", "set-state", sid, "CANCELLED")
+            assert set_state.returncode == 0, set_state.stderr
+            fake_slurm.set_command_behavior(
+                "squeue",
+                mode="raw",
+                stdout="",
+                stderr="slurm_load_jobs error: Invalid job id specified\n",
+                exit_code=1,
+            )
+            sacct_before = len(fake_slurm.records("sacct"))
+            result = fake_slurm.run(
+                "slurmctl", "set-state", sid, "CANCELLED"
+            )
+            assert result.returncode == 0
+            await env.gw.poll_jobs_once()
+            purged = env.gw.job_store.load_record(record.job_id)
+            assert purged.state == jobcore.TERMINAL, purged.scheduler_code
+            assert purged.charged is False
+            sacct_calls = fake_slurm.records("sacct")[sacct_before:]
+            assert any(
+                "JobID,State,Partition,Account,User,JobName,Comment,Cluster,Submit,Start,End"
+                in " ".join(rec.argv)
+                for rec in sacct_calls
+            ), [rec.argv for rec in sacct_calls]
+            resp = await _submit_http(client, "after-purged")
+            assert resp.status == 200, await resp.text()
+            assert env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            ).charged is True
+            ops = [
+                json.loads(call["stdin"]).get("op")
+                for call in env.runner.calls
+            ]
+            assert "CANCEL" not in ops
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    tools_dir = H.make_clean_tools(tmp_path / "tools", fake_slurm)
+    env = await _setup(
+        tmp_path / "env", fake_slurm, tools_dir=tools_dir
+    )
+    try:
+        async with H.running_client(env.gw) as client:
+            # Warnings on stderr before and after exactly one valid stdout id
+            # never turn a successful submission into an unknown outcome.
+            real_before = len(_sbatch_records(fake_slurm, real=True))
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="raw",
+                stdout="55555;testcluster\n",
+                stderr=(
+                    "sbatch: warning: site wrapper pre\n"
+                    "55556;not-an-ack\n"
+                    "sbatch: warning: site wrapper post\n"
+                ),
+                exit_code=0,
+            )
+            resp = await _submit_http(client, "ack-good")
+            assert resp.status == 200, await resp.text()
+            record = env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            )
+            assert record.slurm_job_id == "55555"
+            assert record.cluster == "testcluster"
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+
+            # Multiple stdout ids are conflicting -> inconclusive/unknown, no
+            # retry, exactly one sbatch invocation.
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="raw",
+                stdout="55556;testcluster\n55557;testcluster\n",
+                stderr="sbatch: warning: noisy wrapper\n",
+                exit_code=0,
+            )
+            real_before = len(_sbatch_records(fake_slurm, real=True))
+            multi = await _submit_http(client, "ack-multi")
+            assert multi.status == 503, await multi.text()
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+            multi_record = next(
+                rec
+                for rec in env.gw.job_store.scan()
+                if rec.request_id == "ack-multi"
+            )
+            assert multi_record.state == jobcore.SUBMISSION_UNKNOWN
+            assert multi_record.charged is True
+            # Replaying the same request id returns the uncertain record and
+            # never invokes sbatch again.
+            replay = await _submit_http(client, "ack-multi")
+            assert replay.status == 200, await replay.text()
+            assert (await replay.json())["job_id"] == multi_record.job_id
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+
+            # Non-parsable stdout ack is inconclusive, not a retry trigger.
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="raw",
+                stdout="Submitted batch job 55558\n",
+                stderr="sbatch: warning: harmless\n",
+                exit_code=0,
+            )
+            real_before = len(_sbatch_records(fake_slurm, real=True))
+            malformed = await _submit_http(client, "ack-malformed")
+            assert malformed.status == 503, await malformed.text()
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+
+            # Noisy stderr under backpressure is drained concurrently with the
+            # valid stdout ack and a single sbatch invocation.
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="huge_stderr",
+                stdout="55559;testcluster\n",
+                size=100000,
+                exit_code=0,
+            )
+            real_before = len(_sbatch_records(fake_slurm, real=True))
+            noisy = await _submit_http(client, "ack-noisy")
+            assert noisy.status == 200, await noisy.text()
+            noisy_record = env.gw.job_store.load_record(
+                (await noisy.json())["job_id"]
+            )
+            assert noisy_record.slurm_job_id == "55559"
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+
+            # Successful inspection with a stderr warning still parses stdout.
+            fake_slurm.set_command_behavior(
+                "sinfo",
+                mode="raw",
+                stdout=SINFO_OUTPUT,
+                stderr="sinfo: warning: site wrapper notice\n",
+                exit_code=0,
+            )
+            sinfo_before = len(fake_slurm.records("sinfo"))
+            inspect = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=H.auth(H.A_TOKEN),
+                json={"operation": "partitions"},
+            )
+            assert inspect.status == 200, await inspect.text()
+            inspect_body = await inspect.json()
+            assert inspect_body["unavailable"] is False
+            assert inspect_body["rows"]
+            assert len(fake_slurm.records("sinfo")) == sinfo_before + 1
+
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_12_test_only_estimate_gateway_propagation(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    env = await _setup(tmp_path / "env", fake_slurm)
+    try:
+        async with H.running_client(env.gw) as client:
+            raw = env.raw
+            raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"][
+                "min-interval-seconds"
+            ] = 0
+            H.write_config(env.config_path, raw)
+            await env.gw.apply_config(load_config(env.config_path))
+            expected_epoch = int(
+                datetime.datetime(
+                    2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+                ).timestamp()
+            )
+            fake_slurm.set_command_behavior(
+                "sbatch",
+                mode="raw",
+                stdout="sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+                stderr="sbatch: warning: test-only wrapper notice\n",
+                exit_code=0,
+            )
+            tested = await client.post(
+                "/v1/targets/rosi/sbatch-test",
+                headers=H.auth(H.A_TOKEN),
+                json={"queue": "short"},
+            )
+            assert tested.status == 200, await tested.text()
+            test_body = await tested.json()
+            assert test_body["status"] == "passed"
+            assert test_body["submitted"] is False
+            assert test_body["estimated_start"] == expected_epoch
+            assert test_body["diagnostics"]
+            assert "test-only wrapper notice" not in json.dumps(test_body)
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_12_submit_timeout_is_unknown_single_invocation(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    tools_dir = H.make_clean_tools(tmp_path / "tools", fake_slurm)
+
+    timeout_env = await _setup(
+        tmp_path / "timeout",
+        fake_slurm,
+        tools_dir=tools_dir,
+    )
+    try:
+        async with H.running_client(timeout_env.gw) as client:
+            # The helper kills the sbatch process group after its bounded
+            # timeout (10 s); one invocation is logged before the hang.
+            fake_slurm.set_command_behavior(
+                "sbatch", mode="hang", delay=12, exit_code=0
+            )
+            real_before = len(_sbatch_records(fake_slurm, real=True))
+            timed = await _submit_http(client, "ack-timeout")
+            assert timed.status == 503, await timed.text()
+            assert "submission outcome unknown" in await timed.text()
+            assert len(_sbatch_records(fake_slurm, real=True)) == real_before + 1
+            record = next(
+                rec
+                for rec in timeout_env.gw.job_store.scan()
+                if rec.request_id == "ack-timeout"
+            )
+            assert record.state == jobcore.SUBMISSION_UNKNOWN
+            assert record.charged is True
+    finally:
+        await timeout_env.gw.stop()

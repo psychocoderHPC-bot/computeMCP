@@ -4,6 +4,8 @@ Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R1
 
 This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Phase-1 final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
 
+R3 remediation (2026-12-18): independent review findings 01-12 (identity/SSH, scheduler binding/parsing/recovery, serialized state transitions, migration ownership, build manifest v2/release checks) are implemented at integrated head `a4c7c6dae3318dcb22b78c0af12c7c19ef6ad0cd` and covered by the R3 acceptance refresh appended below; legacy 32-ID and QE01-QE23 rows are retained.
+
 F2 adds config v2 queue-local environments (QE01-QE23), the docs/config-example/skill/docs-contract sweep (`5e1569c`), G1F interface defect fixes by R-F2A (`1b045bf`), the QE integration/e2e suite (`be23619`), the leading-dash enrollment-id fix by R-F2B (`2111c0d`), R-F2C review polish (`a385f1e`) and EOF cleanup (`f4fe633`). F2 independent review verdicts: R1a **APPROVE** with two LOW fail-closed observations; R1b **PASS** with three polish nits fixed by R-F2C (`a385f1e`). Final integrated validation at `f4fe633` re-ran the full suite, integration/e2e at `be23619`, docs-contract and range diff-checks with all passing.
 
 ## Environment and validation runs
@@ -115,25 +117,35 @@ Final L3 verification at `543a8c5` (2026-12-17) covered the 1826-test collection
 ### Q03
 
 - **Pass condition:** Kill process before persistence, after durable intent, after scheduler acceptance and before acknowledgment; no uncharged submit or automatic duplicate; ambiguous state retains cost.
+- **R3 unit evidence:** `tests/test_managed_binding_helpers.py`; `tests/test_r3_gateway.py::test_remediation_01_http_query_reconcile_cancel_exact_job_identity_restart[forward/reversed]`; `tests/test_r3_gateway.py::test_remediation_03_mismatched_recycled_duplicate_binding_and_cancel`; `tests/test_r3_gateway.py::test_remediation_03_old_helper_capability_fails_closed_without_numeric_cancel`; `tests/test_jobs_recovery.py::test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_release_once`
 - **Unit evidence:** `tests/test_jobs_recovery.py::test_q03_crash_before_persistence_is_safe_to_retry`; `tests/test_jobs_recovery.py::test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_authorize_before_submit_never_redispatches`; `tests/test_jobs_recovery.py::test_q03_crash_after_scheduler_accept_before_ack_recovers_by_identity`; `tests/test_jobs_recovery.py::test_r11_reconcile_job_retries_binding_lookup_without_resubmit`; `tests/test_gateway_multijob.py::test_r11_managed_recovery_by_binding_direct_and_mux`; `tests/test_gateway_multijob.py::test_r11_no_match_ambiguity_and_retry_keep_charge_without_submit`; `tests/test_gateway_multijob.py::test_r11_mismatched_binding_evidence_never_binds_scheduler_id`; `tests/test_slurm_helper.py::test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query`; `tests/test_slurm_helper.py::test_observe_binding_falls_back_to_bounded_own_user_sacct`; `tests/test_slurm_helper.py::test_observe_binding_zero_or_mismatched_matches_are_inconclusive`; `tests/test_slurm_helper.py::test_observe_binding_multiple_matches_fail_closed`; `tests/test_slurm_helper.py::test_observe_binding_validates_token_and_job_id_formats`; `tests/test_slurm_helper.py::test_observe_binding_scheduler_failure_is_unavailable_not_guessed`; `tests/test_slurm_transport.py::test_r11_observe_binding_direct_payload_is_additive_protocol1`; `tests/test_slurm_transport.py::test_r11_observe_binding_mux_stream_carries_token_and_returns_row`; `tests/test_slurm_transport.py::test_r11_observe_binding_rejects_missing_binding_and_v2_peer`; `tests/e2e/test_crash_matrix.py::test_submission_window_recovers_without_resubmit`; `tests/e2e/test_crash_matrix.py::test_ready_window_restores_endpoints_without_resubmit`
+- **R3 integration evidence:** `tests/integration/test_r3_gateway_matrix.py::test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart[forward/reversed]`; `tests/integration/test_r3_gateway_matrix.py::test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match`
 - **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q03_managed_crash_windows_before_persist_after_intent_after_accept_before_ack (direct/mux; all four phases pass; after_accept recovers slurm_job_id 55555, retains charge, no duplicate submit)`; `tests/integration/test_recovery_matrix.py::test_q03_managed_recovery_mismatch_and_ambiguity_fail_closed (mismatched_partition, wrong_comment, missing_comment, wrong_job_name, missing_job_name, invalid_user, conflicting_user, multiple_rows, conflicting_state)`; `tests/integration/test_recovery_matrix.py::test_r11_real_helper_binding_recovery_squeue_and_sacct (squeue, sacct)`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_incomplete_binding_and_missing_settings_fail_closed`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_real_helper_insecure_settings_rejected_without_sbatch`
 - **Result on this branch:** **PASSED**
+- **R3 note:** known-ID query/reconcile/cancel resolve the exact managed record (target/cluster/id/name/comment/token); same numeric ID across two live targets plus older terminal history and reversed restart order never cross-dispatches. Mismatched/duplicate/stale-accounting rows retain charge with zero cancel; old helpers without `managed_binding_v1` fail closed without numeric fallback. Residual query-to-`scancel` TOCTOU is documented.
 - **Defect:** DEF-1 (`artifacts/i1/defects.md`) fixed by R11 (`b6dacca`) and R12 fixture alignment. Gateway recovery verifies the persisted partition, canonical `computemcp-<job_id>` or managed job id, correlation-token comment, consistent user and a unique scheduler id; mismatched, missing, conflicting or multiple rows fail closed retaining the full charge with no binding, no resubmit and no cancel. R9 fixed DEF-2/DEF-3 and R10 aligned fixtures/hooks; incomplete binding/settings still fail closed (409/422) with zero legacy attach or duplicate submit.
 
 ### Q04
 
 - **Pass condition:** Pending, running, suspended, requeued, cancelled, detached, accounting delay, terminal repeated twice; full charge through uncertainty, one release only on authoritative evidence.
+- **R3 unit evidence:** `tests/test_jobs_recovery.py::test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_release_once`; `tests/test_r3_gateway.py::test_remediation_05_terminal_states_unavailable_codes_release_once_next_slot`; `tests/test_r3_gateway.py::test_remediation_06_poll_stop_attach_barriers_never_revert_or_publish`; `tests/test_jobs_hardening.py::test_remediation_06_*`; `tests/test_slurm_helper.py::test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct`; `tests/test_slurm_helper.py::test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch`
 - **Unit evidence:** `tests/test_jobs_recovery.py::test_q04_suspended_requeued_detached_delayed_and_terminal_charge_once`; `tests/test_jobs_hardening.py::test_counted_state_holds_the_slot_until_a_definitive_release`; `tests/test_jobs_hardening.py::test_cancelling_holds_the_slot_until_terminal_is_confirmed`; `tests/test_jobs_hardening.py::test_route_loss_restart_and_unknown_reply_never_release`
+- **R3 integration evidence:** `tests/integration/test_r3_helper_gateway.py::test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot`; `tests/integration/test_r3_gateway_matrix.py::test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact`
 - **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q04_pending_running_suspended_requeued_cancelled_detached_delay_terminal_twice`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_submit_attach_exec_pty_files_detach_cancel`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_managed_restart_reattaches_via_persisted_binding`
 - **Result on this branch:** **PASSED**
 - **R9/R10 note:** typed `ATTACH`/`DETACH`, attach-on-poll readiness and explicit detach keep the full charge without `scancel`; terminal observation releases once.
+- **R3 note:** purged missing-ID squeue nonzero falls back to bounded sacct; `CANCELLED by <uid>`, `DEADLINE`, `BOOT_FAIL`, requeue, delayed accounting and controller failure stay charged until definitive evidence; release happens once and the next slot is claimable. Deterministic poll/stop/attach/terminal barriers never revert cancellation or publish stale endpoints.
 
 ### Q05
 
 - **Pass condition:** Corrupt snapshot, disk full, old live records, concurrent reload lowering caps; fail closed for new work; reconcile or drain legacy jobs; no hidden quota reset.
+- **R3 unit evidence:** `tests/test_jobs_v2.py::test_remediation_11_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition`
 - **Unit evidence:** `tests/test_jobs_recovery.py::test_q05_corrupt_snapshot_fails_closed_but_reconcile_and_drain_work`; `tests/test_jobs_recovery.py::test_q05_disk_full_and_write_failure_fail_closed_without_charge`; `tests/test_jobs_recovery.py::test_q05_legacy_active_record_on_pool_target_fails_closed_until_drained`; `tests/test_jobs_recovery.py::test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset`; `tests/test_gateway.py::test_reload_malformed_keeps_old_config`; `tests/test_quota_config.py::test_c03_invalid_reload_fails_closed_atomically`
+- **R3 integration evidence:** `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked`; `tests/integration/test_r3_gateway_matrix.py::test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked`
 - **Integration/e2e evidence:** `tests/integration/test_recovery_matrix.py::test_q05_corrupt_snapshot_disk_full_legacy_live_record_reload_lowering_caps`
 - **Result on this branch:** **PASSED**
+
+- **R3 note:** missing/malformed/unreadable records produce `state_corrupt` unavailable shapes for preview/status (HTTP/CLI/MCP) with no numeric zero counters; admission stays blocked until reconciled. Concurrent terminal transition yields one coherent snapshot.
 
 ### Q06
 
@@ -159,9 +171,13 @@ Final L3 verification at `543a8c5` (2026-12-17) covered the 1826-test collection
 ### I03
 
 - **Pass condition:** Recycled job ID, same UID, private accounting, missing start estimate and unknown reason; verified bindings only, diagnostics do not imply start or cancellation.
+- **R3 unit evidence:** `tests/test_r3_inspect.py::test_r3_03_jobs_inventory_binding_identity_comment_and_redaction`; `tests/test_r3_inspect.py::test_r3_08_accounting_identity_timezone_dst_unknown_and_parity`; `tests/test_r3_inspect.py::test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays`; `tests/test_r3_inspect.py::test_r3_05_state_normalization_and_diagnose_accounting_outputs`; `tests/test_slurm_helper.py::test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays`; `tests/test_slurm_helper.py::test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes`; `tests/test_slurm_helper.py::test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch`
 - **Unit evidence:** `tests/test_slurm_inspect.py::test_i03_accounting_recycled_ids_and_verified_bindings`; `tests/test_slurm_inspect.py::test_i03_same_uid_jobs_and_private_rows_are_isolated`; `tests/test_slurm_inspect.py::test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action`; `tests/test_slurm_helper.py::test_inspect_diagnose_requires_scheduler_id_and_uses_squeue_only`; `tests/test_slurm_helper.py::test_inspect_accounting_requires_binding_and_filters_own_user`
+- **R3 integration evidence:** `tests/integration/test_r3_gateway_matrix.py::test_remediation_08_timezone_unknown_cancelled_before_start_lifecycle_inspection_parity`; `tests/integration/test_r3_helper_gateway.py::test_remediation_04_real_helper_rows_projection_arrays_and_managed_attach`
 - **Integration/e2e evidence:** `tests/integration/test_inspection_http.py::test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unknown_reason_http`
 - **Result on this branch:** **PASSED**
+
+- **R3 note:** real formatted squeue rows include separate reason/node-list fields (multi-node ranges/commas, `RUNNING`/`COMPLETING`) and unrelated arrays are excluded; shared binding verification rejects mismatched name/comment/user/partition/cluster and stale accounting. Non-UTC explicit offsets, DST-boundary unit fixtures, zone-less/unknown timestamps, reused IDs and cancelled-before-start give matching lifecycle/inspection decisions; public projections drop comments/tokens.
 
 ### I04
 
@@ -325,22 +341,22 @@ per-test temporary roots; no live cluster, network host or secret is used.
 | QE04 | `tests/integration/test_qe_access_isolation.py::test_qe04_two_users_inherited_dotted_wildcard_cache_pagination_no_disclosure` | PASSED |
 | QE05 | `tests/integration/test_qe_config_env.py::test_qe05_privileged_local_keys_injected_params_mixed_schema_atomic_reload` | PASSED |
 | QE06 | `tests/integration/test_qe_lifecycle_quota.py::test_qe06_concurrent_envs_last_queue_slot_one_dispatch_bucket_after_restart` | PASSED |
-| QE07 | `tests/integration/test_qe_deployment.py::test_qe07_same_recipe_two_queues_pin_rotation_generation_reattach_direct_mux[direct]` and `[mux]` (fake typed transport on direct/mux managed route; isolated env dirs, pin rotation, stale generation, frozen reattach, no duplicate submit) | PASSED |
-| QE08 | `tests/integration/test_qe_deployment.py::test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hooks` | PASSED |
+| QE07 | `tests/integration/test_qe_deployment.py::test_qe07_same_recipe_two_queues_pin_rotation_generation_reattach_direct_mux[direct]` and `[mux]` (fake typed transport on direct/mux managed route; isolated env dirs, pin rotation, stale generation, frozen reattach, no duplicate submit); `tests/integration/test_r3_release_matrix.py::test_remediation_10_build_stage_generation_runtime_rules_preview_http_cli_mcp`; `tests/test_r3_build.py::test_remediation_10_login_build_manifest_v2_second_client_rebuild_and_old_generation` | PASSED |
+| QE08 | `tests/integration/test_qe_deployment.py::test_qe08_login_compute_hooks_build_paths_preview_test_never_runs_hooks`; `tests/integration/test_r3_release_matrix.py::test_remediation_10_build_stage_generation_runtime_rules_preview_http_cli_mcp`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` | PASSED |
 | QE09 | `tests/integration/test_qe_stubs.py::test_qe09_discoverable_non_submittable_draft_canonical_pending_trust_no_install_grants` | PASSED |
-| QE10 | `tests/integration/test_qe_migration.py::test_qe10_offline_migration_single_binding_include_grants_preserves_effective_no_live_writes` | PASSED |
+| QE10 | `tests/integration/test_qe_migration.py::test_qe10_offline_migration_single_binding_include_grants_preserves_effective_no_live_writes`; `tests/integration/test_r3_release_matrix.py::test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved`; `tests/test_slurm_migrate.py::test_concurrent_migration_writers_publish_exactly_once`, `test_migration_permission_failure_preserves_modes_and_cleans_staging`, `test_migration_short_write_failure_cleans_staging_and_preserves_modes`, `test_migration_validation_failure_removes_only_owned_candidate` | PASSED |
 | QE11 | `tests/integration/test_qe_migration.py::test_qe11_multi_preset_single_deployment_implicit_base_unresolved_blocking` | PASSED |
 | QE12 | `tests/integration/test_qe_migration.py::test_qe12_legacy_cli_mcp_preset_canonical_unsupported_gateway_explicit_failure` | PASSED |
-| QE13 | `tests/integration/test_qe_lifecycle_quota.py::test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback`; `test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach` | PASSED |
-| QE14 | `tests/integration/test_qe_parity.py::test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; `tests/test_slurm_cli_v2.py::test_qe14_*` | PASSED |
+| QE13 | `tests/integration/test_qe_lifecycle_quota.py::test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback`; `test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; R3 remediation: `tests/integration/test_r3_gateway_matrix.py::test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart[forward/reversed]`, `test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match`, `test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact`, `test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked`; `tests/integration/test_r3_helper_gateway.py::test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot`, `test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout`, `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked` | PASSED (R3 test-only estimate propagation exposed `R3-W4B-DEF-1`, see R3 section) |
+| QE14 | `tests/integration/test_qe_parity.py::test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; `tests/test_slurm_cli_v2.py::test_qe14_*`; multi-node wording: `tests/integration/test_r3_release_matrix.py::test_release_multi_node_scope_wording_cli_mcp` | PASSED |
 | QE15 | `tests/integration/test_qe_legacy_inclusion.py::test_qe15_legacy_loader_unprofiled_environment_docker_shared_unchanged`; legacy 32-ID suite (`tests/integration/test_legacy_regression.py`, 87 existing integration/e2e tests) | PASSED |
-| QE16 | `tests/integration/test_qe_deployment.py::test_qe16_container_account_precedence_two_accounts_route_unchanged_fail_closed` | PASSED |
+| QE16 | `tests/integration/test_qe_deployment.py::test_qe16_container_account_precedence_two_accounts_route_unchanged_fail_closed`; `tests/integration/test_qe_deployment.py::test_remediation_02_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect`; `tests/integration/test_qe_deployment.py::test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart`; `tests/integration/test_qe_deployment.py::test_remediation_07_pending_pin_binding_exact_generation_stale_conflict_rejected` | PASSED |
 | QE17 | `tests/integration/test_qe_deployment.py::test_qe17_home_base_clean_home_shared_clean_home_traversal_rebuild` | PASSED |
-| QE18 | `tests/integration/test_qe_deployment.py::test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurrency`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach` | PASSED |
+| QE18 | `tests/integration/test_qe_deployment.py::test_qe18_clean_fakeroot_override_digest_immutable_isolation_concurrency`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module`; `tests/test_r3_build.py::test_remediation_release_container_host_key_outside_writable_sandbox_and_fail_closed`, `test_remediation_release_module_setup_preflight_and_explicit_init`, `test_remediation_release_compute_cold_cache_second_client_home_and_interrupted` | PASSED (fake Apptainer only) |
 | QE19 | `tests/integration/test_qe_stubs.py::test_qe19_empty_stub_with_without_client_entry_no_allocation_test_implicit_env` | PASSED |
 | QE20 | `tests/integration/test_qe_stubs.py::test_qe20_stub_test_grant_missing_pair_hidden_assoc_activation_no_submit_grant` | PASSED |
 | QE21 | `tests/integration/test_qe_lifecycle_quota.py::test_qe21_race_v100_envs_h100_caps_restart_lower_caps_inherit_zero` | PASSED |
-| QE22 | `tests/integration/test_qe_migration.py::test_qe22_split_includes_credentials_legacy_quotas_dotted_wildcard_aliases_unpriced` | PASSED |
+| QE22 | `tests/integration/test_qe_migration.py::test_qe22_split_includes_credentials_legacy_quotas_dotted_wildcard_aliases_unpriced`; `tests/integration/test_r3_release_matrix.py::test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved`; `tests/test_slurm_migrate.py::test_concurrent_migration_writers_publish_exactly_once` | PASSED |
 | QE23 | `tests/integration/test_qe_config_env.py::test_qe23_complete_v2_loader_approval_ui_cli_reload_mixed_acl_stub_typo_legacy`; `tests/integration/test_qe_legacy_inclusion.py::test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact` | PASSED |
 
 Additional focused unit evidence on the F2 branch: `tests/test_config_v2.py`,
@@ -482,3 +498,104 @@ collection; later R-F2A/R-F2B/R-F2C additions and the final suite at
   no live cluster/Slurm contact) and the serialized `pytest -q tests/integration
   tests/e2e` run at `be23619` (phase-1 L3 wheel/clean-venv packaging evidence
   and remote `hal` run at `543a8c5` are retained above).
+
+
+---
+
+# R3 remediation acceptance refresh (review findings 01-12 + release checks)
+
+Review source: `computeMCP-PR-52-review.md` (2026-12-18). Integrated remediation head:
+`a4c7c6dae3318dcb22b78c0af12c7c19ef6ad0cd` (findings 01-12 from W1A/W1B/W1C/W2A/W2B/W3A/cfg,
+then W4B integration/e2e acceptance on branch `impl/r3-w4b-acceptance`). Legacy 32-ID and
+QE01-QE23 rows above are retained; this section records the remediation mapping and validation.
+
+## Validation at this remediation head (W4B, seeded `venv-w4b`)
+
+- Seed: `python3 -m venv /tmp/alpaka-orchestration/cm-slurm-20261217/venv-w4b`;
+  `pip install -e '.[test]' setuptools wheel` (clean seeded environment; platform Linux,
+  Python 3.12.3).
+- Serialized integration/e2e (`pytest -q tests/integration tests/e2e`, no concurrent pytest):
+  **134 passed, 1 failed** in 242.37 s (log `artifacts/r3/w4b/integration-e2e-final.log`).
+  The single failure is the new integration regression
+  `tests/integration/test_r3_helper_gateway.py::test_remediation_12_test_only_estimate_gateway_propagation`
+  and exposes product defect **R3-W4B-DEF-1** (not a fixture mismatch): the gateway drops a
+  valid current-era test-only `estimated_start` (`None` instead of `1797508800`) because
+  `src/compute_mcp/slurm_draft.py:4255-4261` only accepts `0 <= candidate <= 10**9`; details in
+  `artifacts/r3/w4b/defects.md`. The helper unit regression for the same field passes.
+- Docs contract at this head: `pytest -q tests/test_docs_contract.py` -> **16 passed** in 11.34 s
+  (`artifacts/r3/w4b/docs-contract.log`).
+- Focused R3/remediation unit selection at this head (`tests/test_r3_gateway.py`,
+  `test_r3_inspect.py`, `test_r3_build.py`, `test_managed_binding_helpers.py`,
+  `test_slurm_migrate.py`, `test_slurm_helper.py`, `test_slurm_transport.py`):
+  **232 passed** in 101.14 s (`artifacts/r3/w4b/focused-unit-r3.log`). Earlier worker focused
+  unit logs (W1A 347 + 31, W1C 322, W2A focused/integration, W2B 273, W3A 582 + 50, cfg 299)
+  are retained under `artifacts/r3/`; the final full-suite number will be refreshed by lead/V1
+  after R3-W4B-DEF-1 is fixed.
+- Baseline before W4B fixture updates: **112 passed, 8 failed** (8 failures were integration/
+  e2e fixtures still emitting incomplete OBSERVE rows or a route/cluster mismatch, fixed
+  test-side without weakening assertions). After fixture updates the baseline files pass.
+
+## Review findings 01-12 mapping
+
+| Finding | Unit evidence (selected) | Integration/e2e evidence through gateway (TestServer/CLI/MCP or real helper) | Result |
+|---|---|---|---|
+| 01 exact managed ID through query/cancel/reconcile | `tests/test_r3_gateway.py::test_remediation_01_http_query_reconcile_cancel_exact_job_identity_restart[forward/reversed]` | `tests/integration/test_r3_gateway_matrix.py::test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart[forward/reversed]` (two live targets + older terminal record same numeric ID; HTTP GET, MCP/CLI `job-status`, reconcile, HTTP cancel only hit second transport; other job/charges unchanged; reversed creation order/restart) | PASSED |
+| 02 dial frozen container account/pin | W2A gateway/ssh focused tests; `tests/test_gateway_v2.py::test_qe16_qe18_gateway_account_precedence_clean_fakeroot_and_reattach` | `tests/integration/test_qe_deployment.py::test_remediation_02_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect` (captures final SSH connector username/pin for dev/benchmark direct+mux, cache eviction/reconnect, reload old/new, restart) | PASSED |
+| 03 known-ID binding verification | `tests/test_r3_gateway.py::test_remediation_03_mismatched_recycled_duplicate_binding_and_cancel`; `...old_helper_capability...`; `tests/test_slurm_helper.py::test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch`; `tests/test_slurm_transport.py::test_remediation_03_transport_observe_cancel_binding_fields_and_legacy_fail_closed` | `tests/integration/test_r3_gateway_matrix.py::test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match` (same id/user/partition foreign name/comment, duplicate contradictory rows, stale accounting -> no metadata/terminal/release and zero cancel; positive matching cancel; old helper fail-closed) | PASSED |
+| 04 real node lists/arrays | `tests/test_slurm_helper.py::test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays`; `tests/test_r3_inspect.py::test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays`; `tests/test_slurm_transport.py::test_remediation_04_transport_capabilities_and_v2_nodelist_rows` | `tests/integration/test_r3_helper_gateway.py::test_remediation_04_real_helper_rows_projection_arrays_and_managed_attach` (real helper -> projection -> gateway HTTP `jobs` with pending reason, `gpu[01-02,06]`, `COMPLETING`, `gpu[01-02],gpu06`, unrelated arrays; managed job progresses through OBSERVE to ATTACH/READY) | PASSED |
+| 05 purged/cancelled/requeue accounting | `tests/test_slurm_helper.py::test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct`; `tests/test_jobs_recovery.py::test_remediation_05_terminal_state_fixtures_requeue_delayed_accounting_release_once`; `tests/test_r3_gateway.py::test_remediation_05_terminal_states_unavailable_codes_release_once_next_slot` | `tests/integration/test_r3_helper_gateway.py::test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot` (missing-ID squeue nonzero -> sacct fallback; `CANCELLED by 1000`/`DEADLINE`/`BOOT_FAIL`, requeue, delayed accounting, controller failure; release once, next slot claims, no scancel) | PASSED |
+| 06 serialized transitions | `tests/test_jobs_hardening.py::test_remediation_06_*`; `tests/test_r3_gateway.py::test_remediation_06_poll_stop_attach_barriers_never_revert_or_publish` | `tests/integration/test_r3_gateway_matrix.py::test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact` (deterministic barriers over HTTP status/cancel; poll-vs-stop, attach-vs-stop, poll-vs-terminal; cancellation never reverts, no stale endpoint, usage counters exact) | PASSED |
+| 07 pending-trust bootstrap | `tests/test_jobs_v2.py::test_remediation_07_identity_binding_digest_revision_and_one_time_flag` | `tests/integration/test_qe_deployment.py::test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart`; `test_remediation_07_pending_pin_binding_exact_generation_stale_conflict_rejected` (refused pending-trust, operator bind fingerprint, same job dials without resubmit, direct+mux, restart, stale/conflicting generation, admin-only local API) | PASSED |
+| 08 timezone/accounting evidence | `tests/test_r3_inspect.py::test_r3_08_accounting_identity_timezone_dst_unknown_and_parity`; `tests/test_slurm_helper.py::test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes`; `tests/test_managed_binding_helpers.py::test_parse_scheduler_timestamp_explicit_timezone_epoch_and_dst` | `tests/integration/test_r3_gateway_matrix.py::test_remediation_08_timezone_unknown_cancelled_before_start_lifecycle_inspection_parity` (non-UTC offsets, cancelled-before-start, Unknown/zone-less times, reused-ID foreign comment; lifecycle vs inspection parity; DST boundary in unit helpers) | PASSED |
+| 09 migration writer ownership | `tests/test_slurm_migrate.py::test_concurrent_migration_writers_publish_exactly_once`; `test_migration_permission_failure_preserves_modes_and_cleans_staging`; `test_migration_short_write_failure_cleans_staging_and_preserves_modes`; `test_migration_validation_failure_removes_only_owned_candidate` | `tests/integration/test_r3_release_matrix.py::test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved` (CLI existing-dir mode preservation + 0600 candidate; synchronized two-writer API race: one success, winner bytes intact, loser owns nothing, dir/input modes unchanged) | PASSED |
+| 10 build manifest/generation | `tests/test_r3_build.py::test_remediation_10_login_build_manifest_v2_second_client_rebuild_and_old_generation`, `test_remediation_release_*`; `tests/test_slurm_policy_v2.py::test_remediation_10_*`; `tests/test_bundle_v2.py::test_remediation_10_manifest_v2_fields_and_mutable_tag_no_false_verification` | `tests/integration/test_r3_release_matrix.py::test_remediation_10_build_stage_generation_runtime_rules_preview_http_cli_mcp`; `test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` (login vs compute selected setup generation, runtime-only hooks, running job original image, manifest v2 fields/capability, protected host key bind/fail-closed, interrupted staging, module preflight login+compute) | PASSED (fake Apptainer/shell tools) |
+| 11 snapshot unavailable | `tests/test_jobs_v2.py::test_remediation_11_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition` | `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked`; `tests/integration/test_r3_gateway_matrix.py::test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked` (missing/malformed/unreadable -> HTTP/CLI/MCP preview/status `unavailable` not zero; admission blocked; coherent concurrent terminal snapshot) | PASSED |
+| 12 stdout/stderr separation/ack/estimate | `tests/test_slurm_helper.py::test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch`, `test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry`, `test_remediation_12_test_only_estimate_parsed_absent_unparseable_and_diagnostics`; `tests/test_slurm_transport.py::test_remediation_12_transport_estimate_diagnostics_and_stdout_only_ack` | `tests/integration/test_r3_helper_gateway.py::test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout` (warnings before/after id, multiple ids, malformed ack, noisy stderr, inspection warning, single sbatch/count/no retry); `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `test_remediation_12_test_only_estimate_gateway_propagation` | **FAILED** only `test_remediation_12_test_only_estimate_gateway_propagation` -> product defect R3-W4B-DEF-1 (`slurm_draft.py` 10**9 cap drops current-era estimate; see `artifacts/r3/w4b/defects.md`); all other finding-12 tests PASSED |
+
+## Additional release checks
+
+| Check | Evidence | Result / boundary |
+|---|---|---|
+| Writable container identity / host key protection | `tests/test_r3_build.py::test_remediation_release_container_host_key_outside_writable_sandbox_and_fail_closed`, `test_remediation_release_compute_cold_cache_second_client_home_and_interrupted`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` | PASSED against fake Apptainer: key generated per generation outside template/writable sandbox (`<image_dir>/identity`, 0700/0600), bind `:/computemcp-identity:ro`, sandbox copy/wrong mode/symlink/broad dir fail closed. Real Apptainer mount/mode enforcement remains operator canary. |
+| Module setup in non-interactive trusted stages | `tests/test_r3_build.py::test_remediation_release_module_setup_preflight_and_explicit_init`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` | PASSED: bare `module` without initialized function fails closed before build/start in login prepare and compute `job.sh`, with actionable site-init guidance; explicit init fixture passes. Site init line remains operator-documented. |
+| Pin/image lifecycle, cold compute build, home/account, interrupted publication | `tests/test_r3_build.py::test_remediation_release_compute_cold_cache_second_client_home_and_interrupted`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` | PASSED (fake runtime): cold compute-node build, second client reuse, non-root home usable, interrupted `.staging-*` ignored/not reused, incomplete generation/v1 manifest fail closed, old generation retained. Real Apptainer/SIF/account checks remain operator canary. |
+| Operational scope: multi-node admission vs first-node launch | `tests/integration/test_r3_release_matrix.py::test_release_multi_node_scope_wording_cli_mcp`; `tests/test_control.py::test_release_multi_node_scope_in_preview_and_submit_confirmation`; `tests/test_mcp_server.py::test_release_multi_node_scope_in_mcp_preview_and_start`; `tests/test_slurm_cli_v2.py::test_release_multi_node_scope_rendering_helper_and_cli_outputs` | PASSED: CLI preview/job-status and MCP preview/start report "reserves N nodes; container and relay launch on first allocated node only"; single-node output unchanged. |
+| Fixture/contract alignment | This branch updates `tests/integration/i1_helpers.py`, `qe_helpers.py`, `test_managed_lifecycle_cr2.py`, `test_managed_lifecycle_e2e.py`, `test_inspection_http.py` for complete binding rows, `managed_binding_v1`/v2 parser capabilities, test-only estimate/diagnostics fields, readiness fields and cluster alignment | PASSED (8 baseline integration/e2e fixture failures fixed without weakening assertions) |
+
+## Site assumptions, operator checks and honest limitations
+
+- No live Slurm, SSH login, site accounting, credentials, GPU or Apptainer runtime was used.
+  Exact site missing-job stderr/exit codes, `sacct` timezone/format behavior, site `squeue`
+  `%r`/`%N` wrapper output and accounting visibility still require captured sanitized
+  scheduler fixtures from a supported site; only after explicit operator approval run a
+  bounded canary covering bootstrap, first SSH connection, multi-node state reporting,
+  cancellation, accounting and recovery with all counters returning to baseline.
+- Writable-container host-key protection and `--bind :ro`/Dropbear runtime path were exercised
+  only with fake Apptainer/shell helpers; a controlled deployment must verify the 0700/0600
+  operator-only identity and that agent workloads cannot read or mutate it. Sites unable to
+  guarantee protected storage/bind must disable fakeroot writable container provisioning;
+  clean mode uses the immutable SIF identity.
+- Module initialization is site-specific: the example's bare `module load` is rejected when
+  `module` is not a shell function; operators must supply their trusted initialization line
+  (for example `source /etc/profile.d/modules.sh && module load ...`). The full login
+  environment is not inherited as a workaround.
+- Pending-trust first-pin enrollment for an already-submitted job uses the operator-only local
+  `Gateway.adopt_pending_job_host_key(...)` API (admin/operator client, atomic one-time bind,
+  config pin write, job-cache invalidation without `scancel`, stale/conflicting generation
+  rejected); no agent HTTP/CLI route exposes it. Readiness exposes scheduler-running,
+  endpoint-published and authenticated-ready phases separately.
+- Residual TOCTOU: the helper verifies one unique binding row as close to `scancel` as Slurm
+  permits, but Slurm has no atomic verify+scancel token; numeric IDs could be recycled between
+  query and cancel. Review the site's cancellation/accounting behavior during canary.
+- Build inputs are hashed in versioned manifest v2 with explicit `build-revision` for mutable
+  tags; `source_identity_verified=false` for mutable OCI tags is intentional and does not claim
+  content verification. `build-revision` is accepted in v2 TOML recipes/local environments by
+  the cfg commit at this head.
+- R3-W4B-DEF-1 remains an open product defect at this head: gateway draft sanitization caps
+  `estimated_start` at `10**9`, so current-era parsed estimates are reported as `None`; the
+  integrated test remains failing to prove it until lead dispatches rework. All other new
+  integration/e2e regressions pass.
+- Fixed port 31000 (`tests/test_tunnel.py`) requires serialized pytest runs; the container
+  also had an unrelated leftover process from an earlier W3A pytest temp dir at validation
+  time, while integration/e2e files do not bind fixed ports. Full-suite final counts will be
+  refreshed by lead/V1 on a clean seeded environment after defect rework.

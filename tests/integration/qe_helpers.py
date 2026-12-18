@@ -1038,6 +1038,16 @@ class QETransport:
             "min_helper_protocol": 1,
             "mux_protocol": 1,
             "environment_support": self.env_support,
+            "managed_binding_v1": True,
+            "stdout_stderr_separated": True,
+            "test_only_estimate": True,
+            "build_manifest_v2": True,
+            "parser_versions": {
+                "squeue": "squeue-delimited-v2",
+                "sacct": "sacct-delimited-v2",
+                "squeue_binding": "squeue-binding-v2",
+                "sacct_binding": "sacct-binding-v2",
+            },
         }
 
     async def inspect(self, target, request, *, timeout=None):
@@ -1081,6 +1091,8 @@ class QETransport:
                     "test_only": True,
                     "exit_status": 0,
                     "diagnostics": [],
+                    "estimated_start": None,
+                    "estimate_status": "absent",
                 }
             ],
             observed_at=OBSERVED_AT,
@@ -1149,16 +1161,21 @@ class QETransport:
     async def observe_job(self, target, **kwargs):
         self.observe_calls.append(dict(kwargs))
         scheduler_id = kwargs.get("scheduler_id")
-        records = (
-            ()
-            if scheduler_id is None
-            else (
-                {
-                    "scheduler_id": str(scheduler_id),
-                    "state": "PENDING",
-                },
-            )
-        )
+        records: tuple[dict, ...] = ()
+        if scheduler_id is not None:
+            row = {
+                "source": "squeue",
+                "scheduler_id": str(scheduler_id),
+                "state": getattr(self, "observe_state", "PENDING"),
+                "partition": kwargs.get("partition"),
+                "job_name": "computemcp-" + str(kwargs.get("managed_job_id")),
+                "comment": kwargs.get("correlation_token"),
+                "user": kwargs.get("site_user"),
+                "managed_job_id": kwargs.get("managed_job_id"),
+            }
+            if kwargs.get("cluster") is not None:
+                row["cluster"] = kwargs["cluster"]
+            records = (row,)
         return SimpleNamespace(
             status="ok", code="ok", records=records,
             observed_at=OBSERVED_AT, parser_version="fake-v2", remote_cost=1,

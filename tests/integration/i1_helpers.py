@@ -123,7 +123,7 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                 "ssh_targets": ["rosi"],
                 "user": "agent",
                 "client_key": "/tmp/does-not-exist-key",
-                "cluster_id": "rosi-cluster",
+                "cluster_id": "testcluster",
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -563,6 +563,8 @@ def managed_helper_results(
                 "test_only": True,
                 "exit_status": 0 if test_status == "ok" else 1,
                 "diagnostics": [],
+                "estimated_start": None,
+                "estimate_status": "absent",
             }
         ],
     )
@@ -588,6 +590,10 @@ def managed_helper_results(
                 "scheduler_id": "55555",
                 "state": "PENDING",
                 "partition": "gpu-debug",
+                "job_name": "computemcp-job-x",
+                "comment": "cmcp-placeholder",
+                "user": "agent",
+                "managed_job_id": "job-x",
             }
         ],
     )
@@ -1119,6 +1125,16 @@ class StubSlurmTransport:
             "helper_protocol": 1,
             "min_helper_protocol": 1,
             "mux_protocol": 3,
+            "managed_binding_v1": True,
+            "stdout_stderr_separated": True,
+            "test_only_estimate": True,
+            "build_manifest_v2": True,
+            "parser_versions": {
+                "squeue": "squeue-delimited-v2",
+                "sacct": "sacct-delimited-v2",
+                "squeue_binding": "squeue-binding-v2",
+                "sacct_binding": "sacct-binding-v2",
+            },
         }
 
     def _append(self, payload: Mapping[str, Any]) -> None:
@@ -1150,6 +1166,8 @@ class StubSlurmTransport:
                     "test_only": True,
                     "exit_status": 0,
                     "diagnostics": [],
+                    "estimated_start": None,
+                    "estimate_status": "absent",
                 },
             ),
             observed_at="2023-11-14T22:13:20Z",
@@ -1208,19 +1226,33 @@ class StubSlurmTransport:
         managed_job_id=None,
         scheduler_id=None,
         plan_digest=None,
+        correlation_token=None,
+        partition=None,
+        cluster=None,
+        site_user=None,
         timeout=None,
     ):
         self.observed += 1
+        row = {
+            "source": "squeue",
+            "scheduler_id": scheduler_id or self.scheduler_id,
+            "state": self.state,
+            "partition": partition or "gpu",
+            "job_name": (
+                "computemcp-" + str(managed_job_id)
+                if managed_job_id is not None
+                else None
+            ),
+            "comment": correlation_token,
+            "user": site_user or getattr(target, "user", None),
+            "managed_job_id": managed_job_id,
+        }
+        if cluster is not None:
+            row["cluster"] = cluster
         return RemoteResult(
             status="ok",
             code="ok",
-            records=(
-                {
-                    "scheduler_id": scheduler_id or self.scheduler_id,
-                    "state": self.state,
-                    "partition": "gpu",
-                },
-            ),
+            records=(row,),
             observed_at="2023-11-14T22:13:20Z",
             parser_version="stub-1",
             remote_cost=1,
@@ -1234,8 +1266,27 @@ class StubSlurmTransport:
         managed_job_id=None,
         scheduler_id=None,
         plan_digest=None,
+        correlation_token=None,
+        partition=None,
+        cluster=None,
+        site_user=None,
         timeout=None,
     ):
+        required = (
+            managed_job_id,
+            correlation_token,
+            partition,
+            scheduler_id,
+        )
+        if any(not value for value in required):
+            return RemoteResult(
+                status="rejected",
+                code="missing_required_filter",
+                records=(),
+                observed_at="2023-11-14T22:13:20Z",
+                parser_version="stub-1",
+                remote_cost=1,
+            )
         self.cancels += 1
         return RemoteResult(
             status="ok",
@@ -1350,12 +1401,20 @@ class StubSlurmTransport:
                 request_id=request.request_id,
                 managed_job_id=request.managed_job_id,
                 scheduler_id=request.scheduler_id,
+                correlation_token=request.correlation_token,
+                partition=request.partition,
+                cluster=request.cluster,
+                site_user=request.site_user,
             )
         return await self.cancel_job(
             target,
             request_id=request.request_id,
             managed_job_id=request.managed_job_id,
             scheduler_id=request.scheduler_id,
+            correlation_token=request.correlation_token,
+            partition=request.partition,
+            cluster=request.cluster,
+            site_user=request.site_user,
         )
 
 
