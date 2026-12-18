@@ -1,10 +1,10 @@
 # Acceptance matrix — computeMCP native Slurm extension
 
-Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`; base `038151ec481913c471556b248d0fe43c4937ab23`; **43 commits, 115 files**) · Validation date: 2026-12-17 (UTC). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
+Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final R3 remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088`; base `038151ec481913c471556b248d0fe43c4937ab23`; **56 commits, 123 files**; earlier F2 validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, 43 commits / 115 files) · Validation date: 2026-12-18 (UTC for R3; phase-1/F2 2026-12-17). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
 
 This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Phase-1 final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
 
-R3 remediation (2026-12-18): independent review findings 01-12 (identity/SSH, scheduler binding/parsing/recovery, serialized state transitions, migration ownership, build manifest v2/release checks) are implemented at integrated head `a4c7c6dae3318dcb22b78c0af12c7c19ef6ad0cd` and covered by the R3 acceptance refresh appended below; legacy 32-ID and QE01-QE23 rows are retained.
+R3 remediation (2026-12-18): independent review findings 01-12 (identity/SSH, scheduler binding/parsing/recovery, serialized state transitions, migration ownership, build manifest v2/release checks) are implemented in `c69f37a..5fbee40` and validated at final remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088` (11 commits / 74 files after reviewed head `c69f37a`; DEF-1 fixed at `5fbee40`) and covered by the R3 acceptance refresh appended below; R3 re-reviews are RV-A APPROVE and RV-B APPROVE WITH FIXES with documented non-blocking residuals; legacy 32-ID and QE01-QE23 rows are retained.
 
 F2 adds config v2 queue-local environments (QE01-QE23), the docs/config-example/skill/docs-contract sweep (`5e1569c`), G1F interface defect fixes by R-F2A (`1b045bf`), the QE integration/e2e suite (`be23619`), the leading-dash enrollment-id fix by R-F2B (`2111c0d`), R-F2C review polish (`a385f1e`) and EOF cleanup (`f4fe633`). F2 independent review verdicts: R1a **APPROVE** with two LOW fail-closed observations; R1b **PASS** with three polish nits fixed by R-F2C (`a385f1e`). Final integrated validation at `f4fe633` re-ran the full suite, integration/e2e at `be23619`, docs-contract and range diff-checks with all passing.
 
@@ -252,7 +252,7 @@ Final L3 verification at `543a8c5` (2026-12-17) covered the 1826-test collection
 - **Unit evidence:** `tests/test_bundle.py::test_t04_bundle_ships_typed_helper_manifest_revision_and_modes`; `tests/test_bundle.py::test_t04_load_bundle_rejects_missing_or_mismatched_manifest`; `tests/test_slurm_transport.py::test_t04_bundle_manifest_revision_and_fixed_helper_path`; `tests/test_slurm_transport.py::test_t04_manifest_validation_rejects_revision_and_file_mismatch`; `tests/test_slurm_transport.py::test_t04_bundled_mux_helper_is_v3_python38_and_in_manifest`; `tests/test_slurm_cli.py::test_t04_wheel_entry_points_manifest_package_data_and_help`; `tests/test_slurm_cli.py::test_t04_console_scripts_help_non_empty`; `tests/test_slurm_cli.py::test_t04_mcp_help_entry_point_unknown_args_fail_clearly`; `tests/test_mcp_server.py::test_mcp_cli_help_lists_tools_and_rejects_unknown_args`; `tests/test_mcp_server.py::test_mcp_help_lists_every_registered_tool`; `tests/test_mcp_server.py::test_mcp_main_runs_stdio_serving_when_no_help_requested`; `tests/test_slurm_helper.py::test_bundle_manifest_matches_helper_capabilities_and_files`; `tests/test_slurm_helper.py::test_bundle_loader_includes_helper_and_manifest_with_legacy_files`; `tests/test_slurm_helper.py::test_built_wheel_ships_typed_helper_and_manifest`; `tests/test_bundle.py::test_package_data_ships_mux_helper_in_built_wheel`
 - **Integration/e2e evidence:** `tests/e2e/test_wheel_install_smoke.py::test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_revision`; `tests/integration/test_managed_lifecycle_cr2.py::test_r10_manifest_and_capabilities_expose_attach_detach`
 - **Result on this branch:** **PASSED**
-- **R9/R10/R14 note:** bundle manifest revision 1 declares `ATTACH`/`DETACH` (remote cost 1 each); installed wheel and gateway capabilities expose both. R14 added `computeMCP-mcp` argparse help/unknown-arg handling and verified all five console scripts exit 0 with non-empty `--help` output (including the MCP bridge's stdio description and tool list) while the normal stdio serving path is unchanged.
+- **R9/R10/R14 note:** bundle manifest revision 1 declares `ATTACH`/`DETACH` (remote cost 1 each); installed wheel and gateway capabilities expose both. R14 added `computeMCP-mcp` argparse help/unknown-arg handling and verified all five console scripts exit 0 with non-empty `--help` output (including the MCP bridge's stdio description and tool list) while the normal stdio serving path is unchanged. L3-R3 final clean-wheel validation at `5fbee40`: `python -m pip wheel --no-deps . -w dist` built `computemcp_gateway-0.2.0-py3-none-any.whl` (641053 bytes, sha256 `424ce0c33b629c46f46910f91fcae8d9e986af91e651d7fc256499d1679b5419`); clean install into fresh seeded `venv-l3-r3b` passed `pip check`, all five console scripts exited 0 with non-empty help (gateway 2226, mcp 1026, gatewayctl 3895, handshake 1427, slurm 1000 bytes), specified packaging tests 2 passed (29.80 s) plus 4 T04 packaging-data tests passed, and the installed manifest ships v2 capability/build fields (`parser_version=computemcp-slurm-ops-parser-v2`, `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`, `parser_versions`).
 
 ### E01
 
@@ -347,7 +347,7 @@ per-test temporary roots; no live cluster, network host or secret is used.
 | QE10 | `tests/integration/test_qe_migration.py::test_qe10_offline_migration_single_binding_include_grants_preserves_effective_no_live_writes`; `tests/integration/test_r3_release_matrix.py::test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved`; `tests/test_slurm_migrate.py::test_concurrent_migration_writers_publish_exactly_once`, `test_migration_permission_failure_preserves_modes_and_cleans_staging`, `test_migration_short_write_failure_cleans_staging_and_preserves_modes`, `test_migration_validation_failure_removes_only_owned_candidate` | PASSED |
 | QE11 | `tests/integration/test_qe_migration.py::test_qe11_multi_preset_single_deployment_implicit_base_unresolved_blocking` | PASSED |
 | QE12 | `tests/integration/test_qe_migration.py::test_qe12_legacy_cli_mcp_preset_canonical_unsupported_gateway_explicit_failure` | PASSED |
-| QE13 | `tests/integration/test_qe_lifecycle_quota.py::test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback`; `test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; R3 remediation: `tests/integration/test_r3_gateway_matrix.py::test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart[forward/reversed]`, `test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match`, `test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact`, `test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked`; `tests/integration/test_r3_helper_gateway.py::test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot`, `test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout`, `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked` | PASSED (R3 test-only estimate propagation exposed `R3-W4B-DEF-1`, see R3 section) |
+| QE13 | `tests/integration/test_qe_lifecycle_quota.py::test_qe13_replay_reload_lost_ack_revoked_cleanup_and_rollback`; `test_qe13_pending_preupgrade_migration_unsupported_history_and_cleanup`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; R3 remediation: `tests/integration/test_r3_gateway_matrix.py::test_remediation_01_two_targets_terminal_history_http_cli_mcp_restart[forward/reversed]`, `test_remediation_03_binding_mismatch_duplicate_stale_accounting_zero_cancel_positive_match`, `test_remediation_06_barrier_poll_stop_terminal_attach_no_revert_counters_exact`, `test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked`; `tests/integration/test_r3_helper_gateway.py::test_remediation_05_real_helper_missing_id_sacct_fallback_states_requeue_failure_release_next_slot`, `test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout`, `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked` | PASSED (R3-W4B-DEF-1 exposed at `a4c7c6d` and fixed at `5fbee40`; integration test passes, see R3 section) |
 | QE14 | `tests/integration/test_qe_parity.py::test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs`; `tests/e2e/test_qe_workflow_e2e.py::test_qe_workflow_config_http_cli_mcp_submit_shell_deploy_reattach`; `tests/test_slurm_cli_v2.py::test_qe14_*`; multi-node wording: `tests/integration/test_r3_release_matrix.py::test_release_multi_node_scope_wording_cli_mcp` | PASSED |
 | QE15 | `tests/integration/test_qe_legacy_inclusion.py::test_qe15_legacy_loader_unprofiled_environment_docker_shared_unchanged`; legacy 32-ID suite (`tests/integration/test_legacy_regression.py`, 87 existing integration/e2e tests) | PASSED |
 | QE16 | `tests/integration/test_qe_deployment.py::test_qe16_container_account_precedence_two_accounts_route_unchanged_fail_closed`; `tests/integration/test_qe_deployment.py::test_remediation_02_job_dial_target_captures_final_ssh_username_direct_mux_reload_evict_reconnect`; `tests/integration/test_qe_deployment.py::test_qe16_pending_trust_job_refused_then_operator_binds_once_direct_mux_restart`; `tests/integration/test_qe_deployment.py::test_remediation_07_pending_pin_binding_exact_generation_stale_conflict_rejected` | PASSED |
@@ -504,36 +504,85 @@ collection; later R-F2A/R-F2B/R-F2C additions and the final suite at
 
 # R3 remediation acceptance refresh (review findings 01-12 + release checks)
 
-Review source: `computeMCP-PR-52-review.md` (2026-12-18). Integrated remediation head:
-`a4c7c6dae3318dcb22b78c0af12c7c19ef6ad0cd` (findings 01-12 from W1A/W1B/W1C/W2A/W2B/W3A/cfg,
-then W4B integration/e2e acceptance on branch `impl/r3-w4b-acceptance`). Legacy 32-ID and
-QE01-QE23 rows above are retained; this section records the remediation mapping and validation.
+Review source: `computeMCP-PR-52-review.md` (2026-12-18). Final remediation head:
+`5fbee406f340211ba1a6208fdac4f9aa336dd088` (`c69f37a..5fbee40`: findings 01-12 from
+W1A/W1B/W1C/W2A/W2B/W3A/cfg, W4B integration/e2e acceptance, cfg `a4c7c6d`, docs `5379f71`,
+tests `90e78c3`, and DEF-1 fix `5fbee40`). Legacy 32-ID and QE01-QE23 rows above are
+retained; this section records the remediation mapping and validation.
 
-## Validation at this remediation head (W4B, seeded `venv-w4b`)
+## Validation at final remediation head 5fbee40 (L3-R3, seeded `venv-l3-r3a`)
 
-- Seed: `python3 -m venv /tmp/alpaka-orchestration/cm-slurm-20261217/venv-w4b`;
-  `pip install -e '.[test]' setuptools wheel` (clean seeded environment; platform Linux,
-  Python 3.12.3).
-- Serialized integration/e2e (`pytest -q tests/integration tests/e2e`, no concurrent pytest):
-  **134 passed, 1 failed** in 242.37 s (log `artifacts/r3/w4b/integration-e2e-final.log`).
-  The single failure is the new integration regression
-  `tests/integration/test_r3_helper_gateway.py::test_remediation_12_test_only_estimate_gateway_propagation`
-  and exposes product defect **R3-W4B-DEF-1** (not a fixture mismatch): the gateway drops a
-  valid current-era test-only `estimated_start` (`None` instead of `1797508800`) because
-  `src/compute_mcp/slurm_draft.py:4255-4261` only accepts `0 <= candidate <= 10**9`; details in
-  `artifacts/r3/w4b/defects.md`. The helper unit regression for the same field passes.
-- Docs contract at this head: `pytest -q tests/test_docs_contract.py` -> **16 passed** in 11.34 s
-  (`artifacts/r3/w4b/docs-contract.log`).
-- Focused R3/remediation unit selection at this head (`tests/test_r3_gateway.py`,
-  `test_r3_inspect.py`, `test_r3_build.py`, `test_managed_binding_helpers.py`,
-  `test_slurm_migrate.py`, `test_slurm_helper.py`, `test_slurm_transport.py`):
-  **232 passed** in 101.14 s (`artifacts/r3/w4b/focused-unit-r3.log`). Earlier worker focused
-  unit logs (W1A 347 + 31, W1C 322, W2A focused/integration, W2B 273, W3A 582 + 50, cfg 299)
-  are retained under `artifacts/r3/`; the final full-suite number will be refreshed by lead/V1
-  after R3-W4B-DEF-1 is fixed.
-- Baseline before W4B fixture updates: **112 passed, 8 failed** (8 failures were integration/
-  e2e fixtures still emitting incomplete OBSERVE rows or a route/cluster mismatch, fixed
-  test-side without weakening assertions). After fixture updates the baseline files pass.
+- Environment: Linux x86_64, CPython 3.12.3, fresh seeded venv
+  `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-l3-r3a`
+  (`python3 -m venv`; `pip install --upgrade pip setuptools wheel` -> pip 26.3.1,
+  setuptools 84.2.1, wheel 0.48.0; `pip install -e '.[test]'`; pytest 9.2.0,
+  pytest-asyncio 1.5.0, asyncssh 2.24.2, aiohttp 3.14.5, tomlkit 0.15.3; `pip check`:
+  No broken requirements found). No other local pytest active; all pytest runs serialized.
+- Full suite (`python -m pytest -q -rs`, serialized): **2240 passed, 1 failed,
+  0 skipped, 0 xfailed** in 815.39 s (wall 819.48 s; `artifacts/r3/l3/full-suite.log`).
+  The single failure was
+  `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
+  (`assert len(calls) == 1` got 0: load-sensitive timing flake where the 0.2 s in-process
+  helper timeout fires before the stub call-log write). Re-run in isolation passed 6/6
+  (single + 5x; `artifacts/r3/l3/mux-timeout-rerun.log`) and the whole file passed 26/26.
+  Reported without hiding; no unresolved product failure.
+- Integration/e2e at `5fbee40` (`pytest -q -rs tests/integration tests/e2e`) ->
+  **135 passed, 0 failed, 0 skipped** in 246.76 s (wall 249.90 s;
+  `artifacts/r3/l3/integration-e2e.log`). All QE01-QE23 and R3 HTTP/CLI/MCP/helper
+  regressions pass, including DEF-1's
+  `tests/integration/test_r3_helper_gateway.py::test_remediation_12_test_only_estimate_gateway_propagation`.
+- T04 clean-wheel at `5fbee40`: `python -m pip wheel --no-deps . -w dist` built
+  `computemcp_gateway-0.2.0-py3-none-any.whl` (641053 bytes, sha256
+  `424ce0c33b629c46f46910f91fcae8d9e986af91e651d7fc256499d1679b5419`;
+  `artifacts/r3/l3/wheel-build.log`). Fresh venv
+  `/tmp/alpaka-orchestration/cm-slurm-20261217/venv-l3-r3b` (pip 26.3.1, setuptools 84.2.1,
+  wheel 0.48.0) installed the built wheel with third-party dependencies resolved from the
+  container pip cache/index and pytest/pytest-asyncio (`artifacts/r3/l3/clean-install.log`);
+  `pip check`: No broken requirements found; `compute_mcp` resolves to
+  `venv-l3-r3b/lib/python3.12/site-packages/compute_mcp/__init__.py` (not the source tree).
+  All five console scripts exit 0 with non-empty help: `computeMCP-gateway` 2226 B,
+  `computeMCP-mcp` 1026 B, `computeMCP-gatewayctl` 3895 B,
+  `computeMCP-handshake` 1427 B, `computeMCP-slurm` 1000 B (`artifacts/r3/l3/help/`).
+  Specified packaging tests (`tests/e2e/test_wheel_install_smoke.py` and
+  `tests/test_slurm_helper.py::test_built_wheel_ships_typed_helper_and_manifest`):
+  **2 passed** in 29.80 s (wall 32.74 s); additional T04 packaging-data tests
+  (`test_package_data_ships_mux_helper_in_built_wheel`,
+  `test_t04_wheel_entry_points_manifest_package_data_and_help`,
+  `test_t04_bundle_ships_typed_helper_manifest_revision_and_modes`,
+  `test_remediation_10_manifest_v2_fields_and_mutable_tag_no_false_verification`):
+  **4 passed** in 4.56 s (`artifacts/r3/l3/packaging-tests.log`). Installed
+  `bundle-manifest.json` ships `bundle_revision=1`, `helper_protocol=1`,
+  `renderer_revision=computemcp-slurm-renderer-v1`,
+  `parser_version=computemcp-slurm-ops-parser-v2`, `operations` incl. `ATTACH`/`DETACH`,
+  capability flags `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate`, `build_manifest_v2`, and `parser_versions` (squeue/sacct/binding
+  v2); build manifest v2 records `build_manifest_version`, `source_identity_verified`,
+  `recipe_build_revision` and `build_revision` with `source_identity_verified=false` for
+  mutable tags.
+- Docs/config checks at `5fbee40`: `pytest -q tests/test_docs_contract.py` ->
+  **19 passed** in 9.88 s (`artifacts/r3/l3/docs-contract.log`; includes real-loader
+  `test_config_v2_example_loads_with_real_loader`, documented TOML/JSON snippet parsing,
+  CLI/MCP/skill sync and internal-link resolution). Explicit probe
+  `load_config("examples/config-v2.example.toml", token_file=...)` loaded v2 schema
+  (`config_version=2`, policy target `rosi`) and `load_config("config.example.toml")`
+  loaded legacy targets (`artifacts/r3/l3/config-loader-probe.log`).
+- Range diff-checks and attribution: `git diff --check 038151e..HEAD` and
+  `git diff --check c69f37a..HEAD` both exit 0
+  (`artifacts/r3/l3/diff-check-attribution.log`). All **56/56** commits in
+  `038151e..5fbee40` have author and committer `René Widera <r.widera@hzdr.de>` and
+  exactly one last-line trailer
+  `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>`
+  with no trailing blank line. Worktree clean (`git status --porcelain` empty).
+  Secret/debris scan over the tracked tree and added lines: no high-signal secrets,
+  private keys, embedded-credential URLs or credential assignments; no tracked build
+  directories, virtualenvs, logs, `.pyc` files or oversized binaries (only historical
+  validation records mention `/tmp/...` paths) (`artifacts/r3/l3/secret-debris-scan.log`).
+- Earlier W4B validation at `a4c7c6d` (seeded `venv-w4b`, retained as history):
+  integration/e2e **134 passed, 1 failed** in 242.37 s; the failure was
+  `test_remediation_12_test_only_estimate_gateway_propagation`, exposing R3-W4B-DEF-1
+  (fixed at `5fbee40`); docs-contract **16 passed**; focused R3 unit selection
+  **232 passed**. Baseline before W4B fixture updates was **112 passed, 8 failed** (all
+  integration/e2e fixture mismatches, fixed test-side without weakening assertions).
 
 ## Review findings 01-12 mapping
 
@@ -550,7 +599,7 @@ QE01-QE23 rows above are retained; this section records the remediation mapping 
 | 09 migration writer ownership | `tests/test_slurm_migrate.py::test_concurrent_migration_writers_publish_exactly_once`; `test_migration_permission_failure_preserves_modes_and_cleans_staging`; `test_migration_short_write_failure_cleans_staging_and_preserves_modes`; `test_migration_validation_failure_removes_only_owned_candidate` | `tests/integration/test_r3_release_matrix.py::test_remediation_09_migration_cli_modes_and_two_writer_candidate_preserved` (CLI existing-dir mode preservation + 0600 candidate; synchronized two-writer API race: one success, winner bytes intact, loser owns nothing, dir/input modes unchanged) | PASSED |
 | 10 build manifest/generation | `tests/test_r3_build.py::test_remediation_10_login_build_manifest_v2_second_client_rebuild_and_old_generation`, `test_remediation_release_*`; `tests/test_slurm_policy_v2.py::test_remediation_10_*`; `tests/test_bundle_v2.py::test_remediation_10_manifest_v2_fields_and_mutable_tag_no_false_verification` | `tests/integration/test_r3_release_matrix.py::test_remediation_10_build_stage_generation_runtime_rules_preview_http_cli_mcp`; `test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` (login vs compute selected setup generation, runtime-only hooks, running job original image, manifest v2 fields/capability, protected host key bind/fail-closed, interrupted staging, module preflight login+compute) | PASSED (fake Apptainer/shell tools) |
 | 11 snapshot unavailable | `tests/test_jobs_v2.py::test_remediation_11_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_transition` | `tests/integration/test_qe_lifecycle_quota.py::test_remediation_11_preview_status_unavailable_not_zero_usage_and_admission_blocked`; `tests/integration/test_r3_gateway_matrix.py::test_remediation_11_cli_mcp_preview_status_unavailable_admission_blocked` (missing/malformed/unreadable -> HTTP/CLI/MCP preview/status `unavailable` not zero; admission blocked; coherent concurrent terminal snapshot) | PASSED |
-| 12 stdout/stderr separation/ack/estimate | `tests/test_slurm_helper.py::test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch`, `test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry`, `test_remediation_12_test_only_estimate_parsed_absent_unparseable_and_diagnostics`; `tests/test_slurm_transport.py::test_remediation_12_transport_estimate_diagnostics_and_stdout_only_ack` | `tests/integration/test_r3_helper_gateway.py::test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout` (warnings before/after id, multiple ids, malformed ack, noisy stderr, inspection warning, single sbatch/count/no retry); `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `test_remediation_12_test_only_estimate_gateway_propagation` | **FAILED** only `test_remediation_12_test_only_estimate_gateway_propagation` -> product defect R3-W4B-DEF-1 (`slurm_draft.py` 10**9 cap drops current-era estimate; see `artifacts/r3/w4b/defects.md`); all other finding-12 tests PASSED |
+| 12 stdout/stderr separation/ack/estimate | `tests/test_slurm_helper.py::test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch`, `test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry`, `test_remediation_12_test_only_estimate_parsed_absent_unparseable_and_diagnostics`; `tests/test_slurm_transport.py::test_remediation_12_transport_estimate_diagnostics_and_stdout_only_ack` | `tests/integration/test_r3_helper_gateway.py::test_remediation_12_real_helper_stdout_stderr_separation_ack_estimate_timeout` (warnings before/after id, multiple ids, malformed ack, noisy stderr, inspection warning, single sbatch/count/no retry); `test_remediation_12_submit_timeout_is_unknown_single_invocation`; `test_remediation_12_test_only_estimate_gateway_propagation` | PASSED at `5fbee40`: `test_remediation_12_test_only_estimate_gateway_propagation` exposed R3-W4B-DEF-1 at `a4c7c6d` (`slurm_draft.py` 10**9 cap dropped the current-era estimate; see `artifacts/r3/w4b/defects.md`) and passes after the `5fbee40` fix; all other finding-12 tests PASSED |
 
 ## Additional release checks
 
@@ -561,6 +610,22 @@ QE01-QE23 rows above are retained; this section records the remediation mapping 
 | Pin/image lifecycle, cold compute build, home/account, interrupted publication | `tests/test_r3_build.py::test_remediation_release_compute_cold_cache_second_client_home_and_interrupted`; `tests/integration/test_r3_release_matrix.py::test_remediation_release_real_shell_manifest_v2_host_key_interrupted_module` | PASSED (fake runtime): cold compute-node build, second client reuse, non-root home usable, interrupted `.staging-*` ignored/not reused, incomplete generation/v1 manifest fail closed, old generation retained. Real Apptainer/SIF/account checks remain operator canary. |
 | Operational scope: multi-node admission vs first-node launch | `tests/integration/test_r3_release_matrix.py::test_release_multi_node_scope_wording_cli_mcp`; `tests/test_control.py::test_release_multi_node_scope_in_preview_and_submit_confirmation`; `tests/test_mcp_server.py::test_release_multi_node_scope_in_mcp_preview_and_start`; `tests/test_slurm_cli_v2.py::test_release_multi_node_scope_rendering_helper_and_cli_outputs` | PASSED: CLI preview/job-status and MCP preview/start report "reserves N nodes; container and relay launch on first allocated node only"; single-node output unchanged. |
 | Fixture/contract alignment | This branch updates `tests/integration/i1_helpers.py`, `qe_helpers.py`, `test_managed_lifecycle_cr2.py`, `test_managed_lifecycle_e2e.py`, `test_inspection_http.py` for complete binding rows, `managed_binding_v1`/v2 parser capabilities, test-only estimate/diagnostics fields, readiness fields and cluster alignment | PASSED (8 baseline integration/e2e fixture failures fixed without weakening assertions) |
+
+## R3 re-review verdicts
+
+- **R3-RV-A: APPROVE.**
+- **R3-RV-B: APPROVE WITH FIXES.** Accepted non-blocking, documented residuals:
+  - Inherent Slurm verify-to-`scancel` TOCTOU: the helper verifies one unique binding row
+    as close to cancel as Slurm permits; numeric IDs can be recycled between query and
+    cancel because Slurm has no atomic verify-and-cancel token. Documented in
+    `docs/slurm-managed-queues.md`; site canary must review cancellation/accounting.
+  - Multi-node admission reserves/charges N nodes while container and relay launch on the
+    first allocated node only; disclosed in CLI/MCP wording and docs.
+  - Pre-existing LOW `recipe_build_revision_for` fallback swallow remains recorded;
+    canonical environments delegate to the shared builder and the fallback emits the same
+    v2 payload.
+- R3-W4B-DEF-1 was found by W4B at `a4c7c6d` and fixed at `5fbee40`; no other remediation
+  defects remain open.
 
 ## Site assumptions, operator checks and honest limitations
 
@@ -591,11 +656,15 @@ QE01-QE23 rows above are retained; this section records the remediation mapping 
   tags; `source_identity_verified=false` for mutable OCI tags is intentional and does not claim
   content verification. `build-revision` is accepted in v2 TOML recipes/local environments by
   the cfg commit at this head.
-- R3-W4B-DEF-1 remains an open product defect at this head: gateway draft sanitization caps
-  `estimated_start` at `10**9`, so current-era parsed estimates are reported as `None`; the
-  integrated test remains failing to prove it until lead dispatches rework. All other new
-  integration/e2e regressions pass.
-- Fixed port 31000 (`tests/test_tunnel.py`) requires serialized pytest runs; the container
-  also had an unrelated leftover process from an earlier W3A pytest temp dir at validation
-  time, while integration/e2e files do not bind fixed ports. Full-suite final counts will be
-  refreshed by lead/V1 on a clean seeded environment after defect rework.
+- R3-W4B-DEF-1 (exposed at `a4c7c6d`, fixed at `5fbee40`): the gateway draft sanitizer
+  accepts the full non-negative epoch range for `estimated_start`, so current-era parsed
+  estimates are preserved; `test_remediation_12_test_only_estimate_gateway_propagation`
+  passes at `5fbee40`. No remediation defects remain open; accepted non-blocking residuals
+  are listed under "R3 re-review verdicts".
+- Fixed port 31000 (`tests/test_tunnel.py`) requires serialized pytest runs. At validation
+  time the container had an unrelated leftover stub process from an earlier W3A pytest temp
+  dir (port 48293, not 31000); the fresh-clone full suite ran serialized with port 31000
+  free. L3-R3 observed one load-sensitive timing flake in
+  `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
+  (stub call log not yet written when the 0.2 s in-process timeout fired); it passed 6/6 in
+  isolation and 26/26 as a file.
