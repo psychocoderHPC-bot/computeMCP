@@ -795,9 +795,7 @@ def test_q03_crash_before_persistence_is_safe_to_retry(tmp_path):
     assert len(store.scan()) == 1
 
 
-def test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches(
-    tmp_path,
-):
+def test_q03_crash_after_durable_intent_releases_reserved_charge(tmp_path):
     raw = _single_limit_raw()
     exitcode, state, sched_path = _run_crash(
         tmp_path, "after_intent", raw, "after-intent"
@@ -811,6 +809,7 @@ def test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches(
     assert record.charged is True
     assert record.intent_digest is not None
     assert record.scheduler_binding == record.correlation_token
+    assert store.load_submission(record.job_id)["dispatch_state"] == "reserved"
     assert PersistentScheduler(str(sched_path)).submissions == 0
 
     cfg = parse_config(raw)
@@ -822,30 +821,222 @@ def test_q03_crash_after_durable_intent_holds_charge_and_never_auto_dispatches(
     )
     report = asyncio.run(manager.reconcile_all())
     recovered = store.load_record(record.job_id)
-    assert recovered.state == jobs.SUBMISSION_UNKNOWN
-    assert recovered.charged is True
-    assert recovered.uncertainty_code == "reconcile_no_scheduler_record"
-    assert report.uncertain == 1
+    assert recovered.state == jobs.TERMINAL
+    assert recovered.charged is False
+    assert recovered.terminal_reason == "dispatch_aborted: reconcile_unsent_intent"
+    assert recovered.uncertainty_code is None
+    assert store.load_terminal(record.job_id)["aborted_before_dispatch"] is True
+    assert report.terminal == 1
     assert scheduler.submissions == 0
 
+    # Replay returns the released terminal record (never a dead unknown) and
+    # cancellation is idempotent; no scheduler call happens.
     request = PlanInput(
         principal="A", target="rosi", queue="short", request_id="after-intent"
     )
     plan = resolve_effective_plan(snapshot, request, mode="submit")
     replay = asyncio.run(manager.submit_managed(plan, request, snapshot))
     assert replay.job_id == record.job_id
-    assert replay.state == jobs.SUBMISSION_UNKNOWN
+    assert replay.state == jobs.TERMINAL
+    stopped = asyncio.run(manager.stop(record.job_id))
+    assert stopped.state == jobs.TERMINAL
     assert scheduler.submissions == 0
 
-    # The held charge blocks new work in the single-slot pool.
+    # The released slot fits new work in the single-slot pool.
     other = PlanInput(
         principal="A", target="rosi", queue="short", request_id="other-req"
     )
     other_plan = resolve_effective_plan(snapshot, other, mode="submit")
-    with pytest.raises(AdmissionDenied) as excinfo:
-        asyncio.run(manager.submit_managed(other_plan, other, snapshot))
-    assert excinfo.value.code == "pool_quota_exceeded"
-    assert scheduler.submissions == 0
+    admitted = asyncio.run(manager.submit_managed(other_plan, other, snapshot))
+    assert admitted.state == jobs.PENDING
+    assert admitted.charged is True
+    assert scheduler.submissions == 1
+
+
+def test_job2_authorize_dispatch_storage_failure_releases_reserved_intent(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="auth-enospc"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    real_update = store._update_submission
+    calls = {"count": 0}
+
+    def flaky_update(record, *, now, **updates):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_update(record, now=now, **updates)
+
+    monkeypatch.setattr(store, "_update_submission", flaky_update)
+    with pytest.raises(OSError):
+        asyncio.run(manager.submit_managed(plan, request, snapshot))
+    _job = store.scan()[0]
+    released = store.load_record(_job.job_id)
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+    terminal = store.load_terminal(_job.job_id)
+    assert terminal["aborted_before_dispatch"] is True
+    assert terminal["code"] == "dispatch_preparation_failed"
+    assert scheduler.submit_calls == 0
+    assert store.load_submission(_job.job_id)["dispatch_state"] == "aborted"
+    replay = asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert replay.job_id == _job.job_id
+    assert replay.state == jobs.TERMINAL
+    assert asyncio.run(manager.stop(_job.job_id)).state == jobs.TERMINAL
+    assert scheduler.submit_calls == 0
+
+
+def test_job2_authorize_dispatch_lock_timeout_releases_reserved_intent(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="auth-lock"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+
+    def fail_authorize(*_args, **_kwargs):
+        raise jobs.LockTimeout("/tmp/job.lock", 10.0)
+
+    monkeypatch.setattr(store, "authorize_dispatch", fail_authorize)
+    with pytest.raises(jobs.LockTimeout):
+        asyncio.run(manager.submit_managed(plan, request, snapshot))
+    record = store.scan()[0]
+    released = store.load_record(record.job_id)
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+    assert store.load_terminal(record.job_id)["aborted_before_dispatch"] is True
+    assert scheduler.submit_calls == 0
+
+
+def test_job2_operator_release_requires_proof_records_evidence_and_never_double_releases(
+    tmp_path,
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+
+    class UncertainScheduler(ManagedScheduler):
+        def submit(self, record):
+            self.submit_calls += 1
+            raise RuntimeError("lost reply after possible acceptance")
+
+    uncertain_scheduler = UncertainScheduler()
+    manager = JobManager(
+        store, uncertain_scheduler, QuotaManager({}, default_limit=100)
+    )
+    request = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="op-release"
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    with pytest.raises(SubmissionUncertain):
+        asyncio.run(manager.submit_managed(plan, request, snapshot))
+    record = store.scan()[0]
+    assert record.state == jobs.SUBMISSION_UNKNOWN
+    assert record.charged is True
+    assert record.slurm_job_id is None
+
+    with pytest.raises(jobs.JobError):
+        store.operator_release(
+            record.job_id, reason="operator checked", operator="admin"
+        )
+    with pytest.raises(jobs.JobError):
+        store.operator_release(
+            record.job_id,
+            reason="operator checked",
+            operator="admin",
+            confirmed_absent=True,
+        )
+    released = store.operator_release(
+        record.job_id,
+        reason="squeue/sacct show no job",
+        operator="admin",
+        scheduler_evidence="squeue -u agent: no row; sacct -S now-1days: no row",
+        confirmed_absent=True,
+        now=500.0,
+    )
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+    assert released.terminal_reason == "operator_released_absent"
+    terminal = store.load_terminal(record.job_id)
+    assert terminal["operator_released"] is True
+    assert terminal["operator"] == "admin"
+    assert terminal["release_reason"] == "squeue/sacct show no job"
+    assert "no row" in terminal["scheduler_evidence"]
+    submission = store.load_submission(record.job_id)
+    assert submission["status"] == "released"
+    assert submission["dispatch_state"] == "released"
+    assert submission["release_reason"] == "squeue/sacct show no job"
+    # Repeated release is idempotent and never resubmits/re-charges.
+    again = store.operator_release(
+        record.job_id,
+        reason="repeat",
+        operator="admin",
+        scheduler_evidence="repeat",
+        confirmed_absent=True,
+        now=501.0,
+    )
+    assert again.state == jobs.TERMINAL
+    assert again.charged is False
+    assert uncertain_scheduler.submit_calls == 1
+
+    # A proven-unsent intent releases without scheduler evidence and records
+    # the operator path.
+    unsent_req = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="op-unsent"
+    )
+    unsent_plan = resolve_effective_plan(snapshot, unsent_req, mode="submit")
+    admission = store.reserve_intent(
+        snapshot, unsent_req, unsent_plan, now=600.0
+    )
+    assert admission.status == "reserved"
+    unsent_released = store.operator_release(
+        admission.record.job_id,
+        reason="reserved intent abandoned",
+        operator="admin",
+        now=601.0,
+    )
+    assert unsent_released.state == jobs.TERMINAL
+    assert unsent_released.charged is False
+    assert store.load_terminal(admission.record.job_id)["operator_released"] is True
+    assert store.load_terminal(admission.record.job_id)["unsent_before_dispatch"] is True
+    assert (
+        store.load_submission(admission.record.job_id)["abort_code"]
+        == "operator_released_unsent"
+    )
+
+    # A record with a scheduler id is never operator-released.
+    live_sched = ManagedScheduler()
+    live_manager = JobManager(
+        store, live_sched, QuotaManager({}, default_limit=100)
+    )
+    live_req = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="op-live"
+    )
+    live_plan = resolve_effective_plan(snapshot, live_req, mode="submit")
+    live_record = asyncio.run(
+        live_manager.submit_managed(live_plan, live_req, snapshot)
+    )
+    with pytest.raises(jobs.JobError):
+        store.operator_release(
+            live_record.job_id,
+            reason="should refuse",
+            operator="admin",
+            scheduler_evidence="fake",
+            confirmed_absent=True,
+        )
 
 
 def test_q03_crash_after_authorize_before_submit_never_redispatches(tmp_path):

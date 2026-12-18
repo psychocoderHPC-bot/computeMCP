@@ -597,6 +597,8 @@ def test_parser_accepts_job_surface_commands():
         ["job-status", "J7"],
         ["job-wait", "J7", "--timeout", "5"],
         ["job-stop", "J7"],
+        ["job-release", "J7", "--reason", "operator checked",
+         "--scheduler-evidence", "squeue: no row", "--confirm-absent"],
         ["approve", "req", "--job-limit", "frontier=2"],
     ):
         args = parser.parse_args(base + argv)
@@ -990,6 +992,47 @@ async def test_control_job_status_wait_stop_paths(monkeypatch):
 
     calls, _ = await _run_control(monkeypatch, ["job-stop", "J7"], JOB)
     assert calls == [("POST", "/v1/jobs/J7/cancel", None)]
+
+
+async def test_control_job_release_sends_reason_evidence_and_confirmation(
+    monkeypatch,
+):
+    calls, _ = await _run_control(
+        monkeypatch,
+        [
+            "job-release",
+            "J7",
+            "--reason",
+            "scheduler confirmed absent",
+            "--scheduler-evidence",
+            "squeue -u agent: no row",
+            "--confirm-absent",
+        ],
+        JOB,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/jobs/J7/release",
+            {
+                "reason": "scheduler confirmed absent",
+                "confirm_absent": True,
+                "scheduler_evidence": "squeue -u agent: no row",
+            },
+        )
+    ]
+    calls, _ = await _run_control(
+        monkeypatch,
+        ["job-release", "J7", "--reason", "reserved intent"],
+        JOB,
+    )
+    assert calls == [
+        (
+            "POST",
+            "/v1/jobs/J7/release",
+            {"reason": "reserved intent", "confirm_absent": False},
+        )
+    ]
 
 
 async def test_control_json_output_is_raw(monkeypatch, capsys):

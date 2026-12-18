@@ -25,6 +25,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -111,6 +112,9 @@ def main():
     delay = cfg.get("delay", 0)
     if delay:
         time.sleep(delay)
+    if cfg.get("signal"):
+        os.kill(os.getpid(), int(cfg["signal"]))
+        time.sleep(1)
     if cfg.get("stdout_repeat"):
         chunk = cfg.get("stdout_char", "x") * 1024
         total = int(cfg["stdout_repeat"])
@@ -196,6 +200,14 @@ if [ -e __FAIL__ ]; then
   echo "injected prepare failure" >&2
   exit 7
 fi
+if [ -e __PREPARE_SLEEP__ ]; then
+  sleep "$(cat __PREPARE_SLEEP__)"
+  exit 7
+fi
+if [ -e __PREPARE_TRUNC__ ]; then
+  head -c 300000 /dev/zero | tr '\0' 'x' >&2
+  exit 7
+fi
 if [ "$ACTION" = prepare ]; then
   STATE="${COMPUTEMCP_STATE_DIR:?}"
   SYSTEM="${COMPUTEMCP_SYSTEM:?}"
@@ -222,6 +234,10 @@ fi
 exit 0
 """.replace("__LOG__", repr(log)).replace(
             "__FAIL__", repr(str(self.root / "prepare_fail"))
+        ).replace(
+            "__PREPARE_SLEEP__", repr(str(self.root / "prepare_sleep"))
+        ).replace(
+            "__PREPARE_TRUNC__", repr(str(self.root / "prepare_trunc"))
         )
         path = self.bundle_dir / "computemcp-provision.sh"
         path.write_text(script, encoding="utf-8")
@@ -1304,7 +1320,7 @@ def test_test_only_diagnostics_strip_control_characters(scheduler):
     scheduler.set_behavior(
         "sbatch",
         stdout="",
-        stderr="bad \x1b[31maccount\x07 name\n",
+        stderr="sbatch: error: Invalid account \x1b[31mname\x07\n",
         exit_code=1,
     )
     _proc, result = scheduler.call(make_test_only_request())
@@ -1717,6 +1733,66 @@ def test_submit_scheduler_rejection_is_rejected(scheduler):
     assert result["code"] == "scheduler_rejected"
     assert result["records"][0]["exit_status"] == 1
     assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_job9_signal_and_unknown_nonzero_sbatch_are_uncertain(scheduler):
+    request = submit_request()
+
+    # A signaled sbatch may have created the job before its reply was lost.
+    scheduler.set_behavior("sbatch", signal=int(signal.SIGKILL))
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+    assert result["records"][0]["exit_status"] < 0
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Non-zero with empty/unrecognised diagnostics is not proven rejection.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="", stderr="wrapper exited unexpectedly\n", exit_code=3
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # A possible acknowledgement on stdout keeps a non-zero exit ambiguous.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr="sbatch: error: Invalid partition\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # Transport/controller failures are ambiguous even with a known pattern.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: error: Batch job submission failed: "
+            "Socket timed out on send/recv operation\n"
+        ),
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # Only a recognised validation rejection stays definitively rejected.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr="sbatch: error: Batch job submission failed: queue is full\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
 
 
 @pytest.mark.parametrize(
@@ -2386,6 +2462,30 @@ def test_submit_prepare_failure_never_invokes_sbatch(scheduler):
     assert result["records"][0]["exit_status"] == 7
     assert scheduler.invocations() == []
     assert not Path(request["settings_path"]).exists()
+
+
+def test_job9_prepare_timeout_and_truncated_are_definitive_rejections(scheduler):
+    # A prepare timeout happens before sbatch: no scheduler job can exist, so
+    # it is a definitive rejected/released outcome, not an uncertainty.
+    (scheduler.root / "prepare_sleep").write_text("5")
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request(timeout_s=1)
+    _proc, result = scheduler.call(request, timeout=20)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "timeout"
+    assert scheduler.invocations("sbatch") == []
+    assert not Path(request["settings_path"]).exists()
+    (scheduler.root / "prepare_sleep").unlink()
+
+    # Prepare stdout/stderr truncation also proves sbatch never ran.
+    (scheduler.root / "prepare_trunc").write_text("1")
+    _proc, result = scheduler.call(submit_request(), timeout=20)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "truncated"
+    assert scheduler.invocations("sbatch") == []
+    (scheduler.root / "prepare_trunc").unlink()
 
 
 @pytest.mark.parametrize(

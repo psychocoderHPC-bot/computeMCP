@@ -3107,33 +3107,191 @@ class JobStore:
             raise
 
     def _abort_unsent_locked(
-        self, record: JobRecord, code: str, now: float
+        self,
+        record: JobRecord,
+        code: str,
+        now: float,
+        *,
+        submission_extra: Mapping[str, Any] | None = None,
+        terminal_extra: Mapping[str, Any] | None = None,
     ) -> JobRecord:
         reason = f"dispatch_aborted: {code}"
         transition(record, TERMINAL, reason=reason, now=now)
         record.charged = False
         record.uncertainty_code = None
-        self._update_submission(
-            record,
-            now=now,
-            status="aborted",
-            dispatch_state="aborted",
-            abort_code=code,
-        )
-        self.save_terminal(
-            record.job_id,
-            {
-                "state": record.state,
-                "reason": record.terminal_reason,
-                "aborted_before_dispatch": True,
-                "code": code,
-                "at": record.terminal_at,
-                "authoritative": True,
-            },
-        )
+        updates: dict[str, Any] = {
+            "status": "aborted",
+            "dispatch_state": "aborted",
+            "abort_code": code,
+        }
+        if submission_extra:
+            updates.update(submission_extra)
+        self._update_submission(record, now=now, **updates)
+        terminal_payload: dict[str, Any] = {
+            "state": record.state,
+            "reason": record.terminal_reason,
+            "aborted_before_dispatch": True,
+            "code": code,
+            "at": record.terminal_at,
+            "authoritative": True,
+        }
+        if terminal_extra:
+            terminal_payload.update(terminal_extra)
+        self.save_terminal(record.job_id, terminal_payload)
         record.revision += 1
         self.save_record(record)
         return record
+
+    def abort_unsent_intent(
+        self,
+        job_id: str,
+        code: str = "dispatch_aborted",
+        *,
+        now: float | None = None,
+        dispatch_token: str | None = None,
+    ) -> JobRecord:
+        """Abort and release a durable intent only if it was never dispatched.
+
+        Re-checks the submission marker under the record guard so a concurrent
+        authorization or scheduler acknowledgement can never be overwritten.
+        A record that is not a proven-unsent intent is returned unchanged.
+        """
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                return record
+            if record.slurm_job_id or record.state not in (
+                SUBMITTING,
+                SUBMISSION_UNKNOWN,
+            ):
+                return record
+            submission = self.load_submission(job_id)
+            if not _submission_is_unsent(submission):
+                return record
+            if (
+                dispatch_token is not None
+                and isinstance(submission, Mapping)
+                and submission.get("dispatch_token") != dispatch_token
+            ):
+                return record
+            return self._abort_unsent_locked(record, code, when)
+
+    def operator_release(
+        self,
+        job_id: str,
+        *,
+        reason: str,
+        operator: str,
+        scheduler_evidence: str | None = None,
+        confirmed_absent: bool = False,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Operator-only terminal release of a proven-unsent/confirmed-absent job.
+
+        Never applies to a record with a scheduler id.  An unsent intent
+        (``dispatch_state=reserved``) is released directly; a genuinely stuck
+        ``submission_unknown`` record additionally requires an explicit
+        operator confirmation plus scheduler evidence.  The reason, operator
+        and evidence are recorded in the terminal and submission payloads.
+        """
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1024:
+            raise JobError("operator release requires a bounded non-empty reason")
+        if "\x00" in reason or "\r" in reason:
+            raise JobError("operator release reason contains a forbidden character")
+        clean_reason = reason.strip()
+        if not isinstance(operator, str) or not operator.strip() or len(operator) > 128:
+            raise JobError("operator release requires a valid operator")
+        clean_operator = operator.strip()
+        if scheduler_evidence is None:
+            clean_evidence = ""
+        else:
+            if not isinstance(scheduler_evidence, str) or len(scheduler_evidence) > 2048:
+                raise JobError("operator release evidence is invalid or too large")
+            if "\x00" in scheduler_evidence or "\r" in scheduler_evidence:
+                raise JobError("operator release evidence contains a forbidden character")
+            clean_evidence = scheduler_evidence.strip()
+        if not isinstance(confirmed_absent, bool):
+            raise JobError("confirmed_absent must be a boolean")
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL:
+                return record
+            if record.slurm_job_id:
+                raise JobError(
+                    "job has a scheduler id; reconcile or cancel instead"
+                )
+            persisted = self.load_scheduler(job_id)
+            if persisted is not None and _valid_slurm_id(
+                persisted.get("slurm_job_id")
+            ):
+                raise JobError(
+                    "job has a persisted scheduler id; reconcile instead"
+                )
+            if record.state not in (SUBMITTING, SUBMISSION_UNKNOWN):
+                raise JobError(
+                    "only unsent or submission_unknown records can be released"
+                )
+            submission = self.load_submission(job_id)
+            unsent = _submission_is_unsent(submission)
+            if not unsent:
+                if not confirmed_absent:
+                    raise JobError(
+                        "operator release requires confirmed scheduler absence"
+                    )
+                if not clean_evidence:
+                    raise JobError(
+                        "operator release requires scheduler evidence"
+                    )
+            extra = {
+                "operator_released": True,
+                "operator": clean_operator,
+                "release_reason": clean_reason,
+                "scheduler_evidence": clean_evidence,
+                "confirmed_absent": bool(confirmed_absent or unsent),
+                "unsent_before_dispatch": unsent,
+            }
+            if unsent:
+                return self._abort_unsent_locked(
+                    record,
+                    "operator_released_unsent",
+                    when,
+                    submission_extra=extra,
+                    terminal_extra=extra,
+                )
+            transition(
+                record,
+                TERMINAL,
+                reason="operator_released_absent",
+                now=when,
+            )
+            record.charged = False
+            record.uncertainty_code = None
+            self._update_submission(
+                record,
+                now=when,
+                status="released",
+                dispatch_state="released",
+                **extra,
+            )
+            terminal_payload = {
+                "state": record.state,
+                "reason": record.terminal_reason,
+                "scheduler_state": record.scheduler_state,
+                "slurm_job_id": record.slurm_job_id,
+                "at": record.terminal_at,
+                "authoritative": True,
+                **extra,
+            }
+            self.save_terminal(record.job_id, terminal_payload)
+            record.revision += 1
+            self.save_record(record)
+            return record
 
     def reserve_intent(
         self,
@@ -3851,81 +4009,98 @@ class JobStore:
             outer = self.load_record(job_id)
         except JobNotFound:
             return Admission(ADMISSION_DENIED, code="job_not_found")
-        with self._record_guard(outer):
-            record = self.load_record(job_id)
-            if not isinstance(dispatch_token, str) or not dispatch_token:
+        try:
+            with self._record_guard(outer):
+                record = self.load_record(job_id)
+                if not isinstance(dispatch_token, str) or not dispatch_token:
+                    return Admission(
+                        ADMISSION_DENIED,
+                        record=record,
+                        code="invalid_dispatch_token",
+                    )
+                submission = self.load_submission(job_id) or {}
+                if submission.get("dispatch_token") != dispatch_token:
+                    return Admission(
+                        ADMISSION_DENIED,
+                        record=record,
+                        code="invalid_dispatch_token",
+                    )
+                if record.state == TERMINAL:
+                    return Admission(
+                        ADMISSION_DENIED, record=record, code="job_terminal"
+                    )
+                status = submission.get("status")
+                if record.state != SUBMITTING or status != "intent":
+                    return Admission(
+                        ADMISSION_DENIED, record=record, code="already_dispatched"
+                    )
+                if record.policy_revision != snapshot.revision:
+                    aborted = self._abort_unsent_locked(
+                        record, "stale_policy", when
+                    )
+                    return Admission(
+                        ADMISSION_DENIED, record=aborted, code="stale_policy"
+                    )
+                if record.schema_version >= 3 and (
+                    not record.environment
+                    or not record.deployment_id
+                    or not record.deployment_identity
+                    or not record.recipe_build_revision
+                ):
+                    aborted = self._abort_unsent_locked(
+                        record, "managed_binding_incomplete", when
+                    )
+                    return Admission(
+                        ADMISSION_DENIED,
+                        record=aborted,
+                        code="managed_binding_incomplete",
+                    )
+                denial = _recheck_grants_for_fields(
+                    snapshot,
+                    principal=record.owner_client_id,
+                    target=record.target,
+                    kind=record.kind,
+                    queue=record.queue,
+                    partition=record.partition,
+                    resources=record.resources,
+                    walltime_minutes=record.walltime_minutes,
+                    root_mode=record.root_mode,
+                    home=record.home,
+                    environment=record.environment,
+                )
+                if denial is not None:
+                    aborted = self._abort_unsent_locked(record, denial, when)
+                    return Admission(ADMISSION_DENIED, record=aborted, code=denial)
+                # Persist the authorization marker before releasing the guard so a
+                # crash after this point can never be retried as a new dispatch.
+                self._update_submission(
+                    record,
+                    now=when,
+                    status="submitting",
+                    dispatch_state="submitting",
+                    authorized_at=when,
+                )
+                record.updated_at = when
+                record.uncertainty_code = None
+                record.revision += 1
+                self.save_record(record)
                 return Admission(
-                    ADMISSION_DENIED, record=record, code="invalid_dispatch_token"
+                    ADMISSION_RESERVED,
+                    record=record,
+                    dispatch_token=dispatch_token,
                 )
-            submission = self.load_submission(job_id) or {}
-            if submission.get("dispatch_token") != dispatch_token:
-                return Admission(
-                    ADMISSION_DENIED, record=record, code="invalid_dispatch_token"
+        except Exception:
+            # Guard acquisition/dispatch-preparation failed before the
+            # submitting marker was durably written.  Release a reserved intent
+            # exactly once; a record already marked submitting stays ambiguous.
+            with contextlib.suppress(Exception):
+                self.abort_unsent_intent(
+                    job_id,
+                    "dispatch_preparation_failed",
+                    now=when,
+                    dispatch_token=dispatch_token,
                 )
-            if record.state == TERMINAL:
-                return Admission(
-                    ADMISSION_DENIED, record=record, code="job_terminal"
-                )
-            status = submission.get("status")
-            if record.state != SUBMITTING or status != "intent":
-                return Admission(
-                    ADMISSION_DENIED, record=record, code="already_dispatched"
-                )
-            if record.policy_revision != snapshot.revision:
-                aborted = self._abort_unsent_locked(
-                    record, "stale_policy", when
-                )
-                return Admission(
-                    ADMISSION_DENIED, record=aborted, code="stale_policy"
-                )
-            if record.schema_version >= 3 and (
-                not record.environment
-                or not record.deployment_id
-                or not record.deployment_identity
-                or not record.recipe_build_revision
-            ):
-                aborted = self._abort_unsent_locked(
-                    record, "managed_binding_incomplete", when
-                )
-                return Admission(
-                    ADMISSION_DENIED,
-                    record=aborted,
-                    code="managed_binding_incomplete",
-                )
-            denial = _recheck_grants_for_fields(
-                snapshot,
-                principal=record.owner_client_id,
-                target=record.target,
-                kind=record.kind,
-                queue=record.queue,
-                partition=record.partition,
-                resources=record.resources,
-                walltime_minutes=record.walltime_minutes,
-                root_mode=record.root_mode,
-                home=record.home,
-                environment=record.environment,
-            )
-            if denial is not None:
-                aborted = self._abort_unsent_locked(record, denial, when)
-                return Admission(ADMISSION_DENIED, record=aborted, code=denial)
-            # Persist the authorization marker before releasing the guard so a
-            # crash after this point can never be retried as a new dispatch.
-            self._update_submission(
-                record,
-                now=when,
-                status="submitting",
-                dispatch_state="submitting",
-                authorized_at=when,
-            )
-            record.updated_at = when
-            record.uncertainty_code = None
-            record.revision += 1
-            self.save_record(record)
-            return Admission(
-                ADMISSION_RESERVED,
-                record=record,
-                dispatch_token=dispatch_token,
-            )
+            raise
 
     def record_ack(
         self,
@@ -4902,6 +5077,28 @@ def _valid_slurm_id(value: str | None) -> bool:
     return bool(value) and bool(re.match(r"^[0-9]+$", str(value)))
 
 
+def _submission_is_unsent(submission: Mapping[str, Any] | None) -> bool:
+    """Whether a durable submission proves that ``sbatch`` was never called.
+
+    Managed intents are persisted as ``status=intent``/``dispatch_state=reserved``.
+    Only :meth:`JobStore.authorize_dispatch` advances the marker to
+    ``submitting`` before any scheduler I/O, so a reserved (or already aborted)
+    submission can be released safely without a scheduler lookup.  Legacy
+    records carry no dispatch marker and are never classified as proven unsent.
+    """
+    if not isinstance(submission, Mapping):
+        return False
+    if submission.get("authorized_at") is not None:
+        return False
+    status = submission.get("status")
+    dispatch_state = submission.get("dispatch_state")
+    if dispatch_state == "reserved" and status == "intent":
+        return True
+    if dispatch_state == "aborted" and status in ("aborted", "intent"):
+        return True
+    return False
+
+
 @dataclass
 class JobRequest:
     """One caller submission; ``request_id`` makes it idempotent."""
@@ -5367,9 +5564,19 @@ class JobManager:
             raise AdmissionDenied(admission.code or "admission_denied")
         record = admission.record
         token = admission.dispatch_token or ""
-        decision = self.store.authorize_dispatch(
-            record.job_id, token, snapshot, now=self._now()
-        )
+        try:
+            decision = self.store.authorize_dispatch(
+                record.job_id, token, snapshot, now=self._now()
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.store.abort_unsent_intent(
+                    record.job_id,
+                    "dispatch_preparation_failed",
+                    now=self._now(),
+                    dispatch_token=token,
+                )
+            raise
         if decision.status != ADMISSION_RESERVED:
             raise AdmissionDenied(
                 decision.code or "dispatch_denied",
@@ -5856,6 +6063,13 @@ class JobManager:
         if loaded.state == TERMINAL:
             return loaded
         when = self._now()
+        if loaded.state in (SUBMITTING, SUBMISSION_UNKNOWN) and not loaded.slurm_job_id:
+            aborted = self.store.abort_unsent_intent(
+                job_id, "cancelled_before_dispatch", now=when
+            )
+            if aborted.state == TERMINAL:
+                await self.quota.release(job_id, definitive=True)
+                return aborted
 
         def mutate(current: JobRecord) -> JobRecord | None:
             if current.state == TERMINAL:
@@ -5882,6 +6096,27 @@ class JobManager:
             await self.quota.mark(job_id, record.state)
         if record.slurm_job_id:
             await self._cancel_scheduler(record)
+        return record
+
+    async def operator_release(
+        self,
+        job_id: str,
+        *,
+        reason: str,
+        operator: str,
+        scheduler_evidence: str | None = None,
+        confirmed_absent: bool = False,
+    ) -> JobRecord:
+        """Operator-only release of a proven-unsent/confirmed-absent record."""
+        record = self.store.operator_release(
+            job_id,
+            reason=reason,
+            operator=operator,
+            scheduler_evidence=scheduler_evidence,
+            confirmed_absent=confirmed_absent,
+            now=self._now(),
+        )
+        await self.quota.release(record.job_id, definitive=True)
         return record
 
     async def shutdown(self) -> list[JobRecord]:
@@ -5986,6 +6221,15 @@ class JobManager:
                 # still occupies its slot; leave it for an operator.
                 report.uncertain += 1
                 return
+            if _submission_is_unsent(self.store.load_submission(record.job_id)):
+                aborted = self.store.abort_unsent_intent(
+                    record.job_id, "reconcile_unsent_intent", now=self._now()
+                )
+                if aborted.state == TERMINAL:
+                    await self.quota.release(aborted.job_id, definitive=True)
+                    report.terminal += 1
+                    return
+                record = aborted
             binding = record.scheduler_binding or record.correlation_token
             found = await self._find_by_token_async(binding)
             if not found:

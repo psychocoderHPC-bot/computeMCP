@@ -2675,6 +2675,39 @@ def parse_test_only_estimate(stdout_text):
     return values[0], "parsed"
 
 
+#: A non-zero sbatch exit proves the scheduler refused the job only when its
+#: diagnostics name a validation/admission rejection.  Transport, controller,
+#: timeout and any unknown error stays inconclusive so the gateway reconciles
+#: by binding instead of releasing a possibly-created allocation.
+_SBATCH_AMBIGUOUS_DIAGNOSTIC_RE = re.compile(
+    r"(?i)(?:timed?\s*out|timeout|socket|connection|connect|network|"
+    r"transport|unreachable|slurm_load|controller|rm\s+failed|"
+    r"unable\s+to|try\s+again|temporar|interrupt|signal|killed|"
+    r"lost|unknown\s+error|internal\s+error)"
+)
+_SBATCH_REJECTION_DIAGNOSTIC_RE = re.compile(
+    r"(?i)(?:invalid\s+(?:account|partition|qos|gres|gpu|gpus|memory|mem|"
+    r"cpu|cpus|time|constraint|node|nodes|feature|licen[cs]e|reservation|"
+    r"dependency|job|option|value|request)|"
+    r"no\s+job\s+script\s+or\s+--wrap|"
+    r"queue\s+is\s+full|"
+    r"(?:requested\s+)?time\s+limit|"
+    r"exceeds?\s+[^\n]*limit|"
+    r"submit/allocate\s+failed:\s*invalid\s+)"
+)
+
+
+def _sbatch_stderr_proves_rejection(outcome):
+    if outcome.returncode is None or outcome.returncode <= 0:
+        return False
+    text = _bounded_text(outcome.stderr, 4096)
+    if not text.strip():
+        return False
+    if _SBATCH_AMBIGUOUS_DIAGNOSTIC_RE.search(text):
+        return False
+    return _SBATCH_REJECTION_DIAGNOSTIC_RE.search(text) is not None
+
+
 def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, success_records):
     cost = 1
     if outcome.status == "timeout":
@@ -2720,6 +2753,20 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
     }
     if mode == "submit":
         record.pop("submitted", None)
+    # A signal, non-zero exit with a possible acknowledgement on stdout, or an
+    # unrecognised diagnostic is inconclusive: the scheduler may have created
+    # the job before its reply was lost.  Only a proven rejection is terminal.
+    if text.strip() or not _sbatch_stderr_proves_rejection(outcome):
+        return make_result(
+            "inconclusive",
+            "submit_outcome_uncertain"
+            if mode == "submit"
+            else "test_outcome_uncertain",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=SBATCH_PARSER,
+            remote_cost=cost,
+        )
     return make_result(
         "rejected",
         "scheduler_rejected",
@@ -3705,28 +3752,25 @@ def _handle_submit(obj, fields):
     )
     if outcome.status == "ok" and outcome.returncode == 0:
         pass
-    elif outcome.status == "ok":
+    else:
+        # prepare runs before sbatch: every pre-dispatch failure (including
+        # timeout/truncated/exec_error) proves no scheduler job was created and
+        # is therefore a definitive rejection that releases the reservation.
+        record = {
+            "exit_status": outcome.returncode,
+            "diagnostics": _outcome_diagnostics(
+                outcome, include_stdout=True, limit=10
+            ),
+        }
+        if outcome.status != "ok":
+            record["status"] = outcome.status
         return make_result(
             "rejected",
             "prepare_failed",
-            records=[
-                {
-                    "exit_status": outcome.returncode,
-                    "diagnostics": _outcome_diagnostics(
-                        outcome, include_stdout=True, limit=10
-                    ),
-                }
-            ],
+            records=[record],
             observed_at=utc_now(),
             parser_version="computemcp-provision-prepare-v1",
             remote_cost=1,
-        )
-    else:
-        return _provision_failure_result(
-            outcome,
-            "computemcp-provision-prepare-v1",
-            "prepare_failed",
-            cost=1,
         )
     if _is_v2_settings(settings):
         build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")

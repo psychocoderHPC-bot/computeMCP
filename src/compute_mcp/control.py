@@ -1127,6 +1127,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("job_id")
 
     p = sub.add_parser(
+        "job-release",
+        help="operator-only release of a proven-unsent or confirmed-absent stuck job",
+    )
+    p.add_argument("job_id")
+    p.add_argument(
+        "--reason", required=True, metavar="TEXT",
+        help="audit reason for the release (recorded on the job)",
+    )
+    p.add_argument(
+        "--scheduler-evidence", default=None, metavar="TEXT",
+        help="scheduler proof of absence (required for submission_unknown; "
+        "e.g. squeue/sacct command output summary)",
+    )
+    p.add_argument(
+        "--confirm-absent", action="store_true",
+        help="explicitly confirm the scheduler has no record of this job "
+        "(required for submission_unknown)",
+    )
+
+    p = sub.add_parser(
         "job-diagnose",
         help="diagnose an owned managed job from projected scheduler state",
     )
@@ -1697,6 +1717,19 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.job_request(
                 "POST",
                 f"/v1/jobs/{urllib.parse.quote(args.job_id)}/cancel",
+            )
+            _emit_job(args, body)
+        elif cmd == "job-release":
+            payload: dict = {
+                "reason": args.reason,
+                "confirm_absent": bool(args.confirm_absent),
+            }
+            if args.scheduler_evidence is not None:
+                payload["scheduler_evidence"] = args.scheduler_evidence
+            body = await control.job_request(
+                "POST",
+                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/release",
+                json_body=payload,
             )
             _emit_job(args, body)
         elif cmd == "job-diagnose":

@@ -381,6 +381,8 @@ def _audit_request(
         "policy_revision",
         "job_id",
         "retry_after",
+        "reason",
+        "operator",
     ):
         value = extra.get(key)
         if value is None:
@@ -2218,6 +2220,18 @@ class Gateway:
         return (
             getattr(record, "plan_digest", None) is not None
             and getattr(record, "policy_revision", None) is not None
+        )
+
+    def _record_needs_binding_reconcile(
+        self, record: "jobcore.JobRecord"
+    ) -> bool:
+        return (
+            not record.slurm_job_id
+            and record.state in (
+                jobcore.SUBMITTING,
+                jobcore.SUBMISSION_UNKNOWN,
+            )
+            and self._record_is_managed(record)
         )
 
     def _record_target_is_managed(self, name: str) -> bool:
@@ -4783,7 +4797,15 @@ class Gateway:
             return None
         has_active = False
         for record in self.job_store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not record.slurm_job_id:
+                # A lone managed record whose submission outcome is still
+                # unknown must keep the monitor scheduled.  Use the steady
+                # interval so binding retries never busy-loop or bypass the
+                # rate limiter while still reconciling without another job.
+                if self._record_needs_binding_reconcile(record):
+                    has_active = True
                 continue
             has_active = True
             if record.state in _JOB_FAST_POLL_STATES:
@@ -4852,10 +4874,7 @@ class Gateway:
             if record.state == jobcore.TERMINAL:
                 continue
             if not record.slurm_job_id:
-                if self._record_is_managed(record) and record.state in (
-                    jobcore.SUBMITTING,
-                    jobcore.SUBMISSION_UNKNOWN,
-                ):
+                if self._record_needs_binding_reconcile(record):
                     with contextlib.suppress(Exception):
                         await manager.reconcile_job(record.job_id)
                 continue
@@ -7357,6 +7376,9 @@ class Gateway:
                         "request_id_conflict",
                         "request id was reused with different parameters",
                     ) from exc
+                except jobcore.SubmissionUncertain:
+                    self._wake_job_monitor()
+                    raise
                 except jobcore.SubmissionRejected as exc:
                     cause = exc.cause
                     if isinstance(cause, jobcore.SchedulerRejected):
@@ -7474,7 +7496,11 @@ class Gateway:
                     root_mode=effective_root,
                     home=home,
                 )
-                record = await manager.submit(request)
+                try:
+                    record = await manager.submit(request)
+                except jobcore.SubmissionUncertain:
+                    self._wake_job_monitor()
+                    raise
                 self._wake_job_monitor()
                 result = self.public_status(name)
                 result["job"] = _public_job(record)
@@ -7550,6 +7576,9 @@ class Gateway:
                 "request_id_conflict",
                 "request id was reused with different parameters",
             ) from exc
+        except jobcore.SubmissionUncertain:
+            self._wake_job_monitor()
+            raise
         except jobcore.SubmissionRejected as exc:
             cause = exc.cause
             if isinstance(cause, jobcore.SchedulerRejected):
@@ -7643,7 +7672,11 @@ class Gateway:
             root_mode=root_mode or target.root_mode,
             home=home,
         )
-        record = await manager.submit(request)
+        try:
+            record = await manager.submit(request)
+        except jobcore.SubmissionUncertain:
+            self._wake_job_monitor()
+            raise
         self._wake_job_monitor()
         return _public_job(record)
 
@@ -9157,6 +9190,128 @@ class Gateway:
         job_id = request.match_info["job_id"]
         return web.json_response(await self.detach_job(client, job_id))
 
+    async def h_release_job(self, request: web.Request) -> web.Response:
+        """Operator-only release of a proven-unsent or confirmed-absent job.
+
+        Refuses any record with a scheduler id, runs a fresh binding check for
+        submission-unknown records, requires explicit operator confirmation and
+        scheduler evidence, and records the reason/operator/evidence in both
+        the terminal payload and the structured audit log.
+        """
+        client = self._auth(request)
+        client.require_admin()
+        job_id = request.match_info["job_id"]
+        self._begin_audit(request, client, None, "job-release")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body, {"reason", "scheduler_evidence", "confirm_absent"}
+        )
+        reason = body.get("reason")
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > 1024
+            or "\x00" in reason
+            or "\r" in reason
+        ):
+            raise PolicyError(
+                "invalid_request",
+                "operator release requires a bounded non-empty reason",
+            )
+        evidence = body.get("scheduler_evidence")
+        if evidence is not None and (
+            not isinstance(evidence, str)
+            or len(evidence) > 2048
+            or "\x00" in evidence
+            or "\r" in evidence
+        ):
+            raise PolicyError(
+                "invalid_request", "invalid scheduler_evidence"
+            )
+        confirm_absent = body.get("confirm_absent", False)
+        if not isinstance(confirm_absent, bool):
+            raise PolicyError(
+                "invalid_request", "confirm_absent must be a boolean"
+            )
+        manager = self._ensure_jobs()
+        store = manager.store
+        record = store.try_load_record(str(job_id))
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        if record.state == jobcore.TERMINAL:
+            return web.json_response(_public_job(record))
+        if record.slurm_job_id:
+            raise PolicyError(
+                "conflict",
+                "job has a scheduler id; reconcile or cancel instead",
+            )
+        persisted = store.load_scheduler(record.job_id)
+        if persisted is not None and jobcore._valid_slurm_id(
+            persisted.get("slurm_job_id")
+        ):
+            raise PolicyError(
+                "conflict",
+                "job has a persisted scheduler id; reconcile instead",
+            )
+        submission = store.load_submission(record.job_id)
+        if not jobcore._submission_is_unsent(submission):
+            if not confirm_absent:
+                raise PolicyError(
+                    "invalid_request",
+                    "operator release requires confirm_absent=true",
+                )
+            if not isinstance(evidence, str) or not evidence.strip():
+                raise PolicyError(
+                    "invalid_request",
+                    "operator release requires scheduler_evidence",
+                )
+            # Fresh binding check: never release a record that can be bound.
+            await manager.reconcile_job(record.job_id)
+            record = store.load_record(record.job_id)
+            if record.state == jobcore.TERMINAL:
+                self._wake_job_monitor()
+                return web.json_response(_public_job(record))
+            if record.slurm_job_id:
+                raise PolicyError(
+                    "conflict",
+                    "scheduler binding found; reconcile instead of releasing",
+                )
+            persisted = store.load_scheduler(record.job_id)
+            if persisted is not None and jobcore._valid_slurm_id(
+                persisted.get("slurm_job_id")
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "scheduler binding found; reconcile instead of releasing",
+                )
+            if record.state not in (
+                jobcore.SUBMITTING,
+                jobcore.SUBMISSION_UNKNOWN,
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "record is not an unsent or uncertain submission",
+                )
+        released = await manager.operator_release(
+            record.job_id,
+            reason=reason,
+            operator=client.client_id,
+            scheduler_evidence=evidence,
+            confirmed_absent=confirm_absent,
+        )
+        self._wake_job_monitor()
+        self._audit_success(
+            request,
+            outcome="success",
+            code="released",
+            job_id=released.job_id,
+            reason=reason.strip(),
+            operator=client.client_id,
+        )
+        return web.json_response(_public_job(released))
+
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         body = await request.json()
@@ -10106,6 +10261,7 @@ class Gateway:
         router.add_get("/v1/jobs/{job_id}", self.h_get_job)
         router.add_post("/v1/jobs/{job_id}/cancel", self.h_cancel_job)
         router.add_post("/v1/jobs/{job_id}/detach", self.h_detach_job)
+        router.add_post("/v1/jobs/{job_id}/release", self.h_release_job)
         router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)

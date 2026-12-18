@@ -3295,3 +3295,463 @@ def test_read_only_policy_split_managed_gates_and_cluster_identity():
     assert Gateway._route_cluster_mismatch(
         SimpleNamespace(cluster="cl-only"), cluster_target
     ) is False
+
+
+# R6 JOB-2/JOB-4/JOB-9 regressions
+# ---------------------------------------------------------------------------
+
+
+async def test_job2_reserved_intent_cancel_and_replay_are_terminal_not_409(
+    tmp_path,
+):
+    from compute_mcp.slurm_policy import resolve_effective_plan
+
+    env = await open_managed_gateway(tmp_path)
+    try:
+        gw = env.gw
+        auth_client = gw.auth.authenticate_bearer("Bearer tok-a")
+        http = await managed_client(gw)
+        try:
+            plan_input = gw._managed_plan_input(
+                "rosi",
+                auth_client,
+                kind="private",
+                queue="short",
+                request_id="unsent-cancel",
+            )
+            snapshot = gw._policy_snapshot()
+            plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+            manager = gw._ensure_jobs()
+            admission = manager.store.reserve_intent(
+                snapshot,
+                plan_input,
+                plan,
+                now=manager._now(),
+                settings_factory=gw._managed_settings_factory,
+            )
+            assert admission.status == "reserved"
+            job_id = admission.record.job_id
+            resp = await http.post(
+                f"/v1/jobs/{job_id}/cancel", headers=auth("tok-a")
+            )
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert body["state"] == "terminal"
+            assert (
+                body["terminal_reason"]
+                == "dispatch_aborted: cancelled_before_dispatch"
+            )
+            record = gw.job_store.load_record(job_id)
+            assert record.charged is False
+            assert env.helper.submission_requests == 0
+
+            replay = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "unsent-cancel"},
+            )
+            assert replay.status == 200, await replay.text()
+            replayed = await replay.json()
+            assert replayed["job_id"] == job_id
+            assert replayed["state"] == "terminal"
+            assert env.helper.submission_requests == 0
+            assert len(gw.job_store.scan()) == 1
+        finally:
+            await http.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_job2_operator_release_endpoint_guards_and_records_evidence(
+    tmp_path,
+):
+    raw, crashed, request_id = await _r11_crash_managed_submit(
+        tmp_path, mode="direct", phase="lost_reply"
+    )
+    env2 = await open_managed_gateway(
+        tmp_path,
+        raw=raw,
+        mode="direct",
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        env2.helper.set_result(
+            "OBSERVE",
+            status="inconclusive",
+            code="binding_not_found",
+            records=[],
+        )
+        await env2.gw.open_target("rosi")
+        http = await managed_client(env2.gw)
+        try:
+            denied = await http.post(
+                f"/v1/jobs/{crashed.job_id}/release",
+                headers=auth("tok-a"),
+                json={"reason": "not admin"},
+            )
+            assert denied.status == 403
+            missing = await http.post(
+                f"/v1/jobs/{crashed.job_id}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "operator checked"},
+            )
+            assert missing.status == 400
+            assert (await missing.json())["code"] == "invalid_request"
+            no_evidence = await http.post(
+                f"/v1/jobs/{crashed.job_id}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "operator checked", "confirm_absent": True},
+            )
+            assert no_evidence.status == 400
+            assert (await no_evidence.json())["code"] == "invalid_request"
+
+            released = await http.post(
+                f"/v1/jobs/{crashed.job_id}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "operator verified absent",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "squeue -u agent: no row; sacct: empty",
+                },
+            )
+            assert released.status == 200, await released.text()
+            body = await released.json()
+            assert body["state"] == "terminal"
+            assert body["terminal_reason"] == "operator_released_absent"
+            record = env2.gw.job_store.load_record(crashed.job_id)
+            assert record.charged is False
+            terminal = env2.gw.job_store.load_terminal(crashed.job_id)
+            assert terminal["operator_released"] is True
+            assert terminal["operator"] == "admin"
+            assert terminal["release_reason"] == "operator verified absent"
+            assert "no row" in terminal["scheduler_evidence"]
+            assert env2.helper.submission_requests == 0
+
+            replay = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": request_id},
+            )
+            assert replay.status == 200, await replay.text()
+            replayed = await replay.json()
+            assert replayed["job_id"] == crashed.job_id
+            assert replayed["state"] == "terminal"
+            assert env2.helper.submission_requests == 0
+        finally:
+            await http.close()
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+    # A fresh binding check refuses release when a scheduler match exists.
+    bound_root = tmp_path / "bound"
+    raw_b, crashed_b, _ = await _r11_crash_managed_submit(
+        bound_root, mode="direct", phase="lost_reply"
+    )
+    env3 = await open_managed_gateway(
+        bound_root,
+        raw=raw_b,
+        mode="direct",
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        env3.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_r11_binding_row(crashed_b)],
+        )
+        http = await managed_client(env3.gw)
+        try:
+            refused = await http.post(
+                f"/v1/jobs/{crashed_b.job_id}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "operator claims absent",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "claimed empty",
+                },
+            )
+            assert refused.status == 409, await refused.text()
+            assert (await refused.json())["code"] == "conflict"
+            bounded = env3.gw.job_store.load_record(crashed_b.job_id)
+            assert bounded.slurm_job_id == R11_BINDING_ID
+            assert bounded.state == jobs.PENDING
+            assert bounded.charged is True
+            assert env3.helper.submission_requests == 0
+        finally:
+            await http.close()
+    finally:
+        await env3.gw.stop()
+        await env3.harness.close()
+
+
+async def test_job4_uncertain_submit_wakes_monitor_for_lone_no_id_record(
+    tmp_path,
+):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        gw = env.gw
+        gw._ensure_jobs()
+        recoveries = []
+        original = gw._managed_recover_binding
+
+        async def tracking(record):
+            recoveries.append(record.job_id)
+            return None
+
+        gw._managed_recover_binding = tracking
+        env.helper.set_result(
+            "SUBMIT", status="timeout", code="timeout", records=[]
+        )
+        gw._start_job_monitor()
+        await asyncio.sleep(0.05)
+        http = await managed_client(gw)
+        try:
+            resp = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "lone-wake"},
+            )
+            assert resp.status == 503, await resp.text()
+        finally:
+            await http.close()
+        record = gw.job_store.scan()[0]
+        assert record.state == jobs.SUBMISSION_UNKNOWN
+        assert record.slurm_job_id is None
+        assert record.charged is True
+        for _ in range(100):
+            if recoveries:
+                break
+            await asyncio.sleep(0.01)
+        assert recoveries == [record.job_id]
+        assert env.helper.submission_requests == 1
+        assert [item.job_id for item in gw.job_store.scan()] == [record.job_id]
+        assert gw._job_poll_interval() == gw.job_poll_steady_interval
+        assert original is not None
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_job4_lone_no_id_unknown_record_monitor_reconciles_without_other_jobs(
+    tmp_path,
+):
+    raw, crashed, _request_id = await _r11_crash_managed_submit(
+        tmp_path, mode="direct", phase="lost_reply"
+    )
+    env2 = await open_managed_gateway(
+        tmp_path,
+        raw=raw,
+        mode="direct",
+        open_route=False,
+        configure_helper=False,
+    )
+    try:
+        env2.helper.set_result(
+            "OBSERVE",
+            status="ok",
+            code="ok",
+            records=[_r11_binding_row(crashed)],
+        )
+        gw = env2.gw
+        gw._ensure_jobs()
+        current = gw.job_store.load_record(crashed.job_id)
+        assert current.state == jobs.SUBMISSION_UNKNOWN
+        assert current.slurm_job_id is None
+        assert gw._job_poll_interval() == gw.job_poll_steady_interval
+        original_clock = gw._job_clock
+        clock = {"now": 1000.0}
+        gw._job_clock = lambda: clock["now"]
+        gw._job_last_cycle = None
+        assert gw._next_job_poll_delay() == 0.0
+        gw._job_last_cycle = 1000.0
+        assert gw._next_job_poll_delay() == pytest.approx(
+            gw.job_poll_steady_interval
+        )
+        clock["now"] = 1001.0
+        assert gw._next_job_poll_delay() == pytest.approx(
+            gw.job_poll_steady_interval - 1.0
+        )
+        gw._job_clock = original_clock
+        gw._job_last_cycle = None
+
+        gw._start_job_monitor()
+        for _ in range(100):
+            current = gw.job_store.load_record(crashed.job_id)
+            if current.state == jobs.PENDING:
+                break
+            await asyncio.sleep(0.01)
+        assert current.state == jobs.PENDING
+        assert current.slurm_job_id == R11_BINDING_ID
+        assert current.charged is True
+        assert env2.helper.submission_requests == 0
+        assert [item.job_id for item in gw.job_store.scan()] == [
+            crashed.job_id
+        ]
+    finally:
+        await env2.gw.stop()
+        await env2.harness.close()
+
+
+async def test_job9_signal_or_unknown_sbatch_is_uncertain_and_reconciles(
+    tmp_path,
+):
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        env.helper.set_result(
+            "SUBMIT",
+            status="inconclusive",
+            code="submit_outcome_uncertain",
+            records=[
+                {
+                    "test_only": False,
+                    "exit_status": -9,
+                    "plan_digest": "sha256:" + "a" * 64,
+                    "renderer_revision": "computemcp-slurm-renderer-v1",
+                    "diagnostics": [],
+                }
+            ],
+        )
+        http = await managed_client(env.gw)
+        try:
+            resp = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "uncertain-signal"},
+            )
+            assert resp.status == 503, await resp.text()
+            record = next(
+                item
+                for item in env.gw.job_store.scan()
+                if item.request_id == "uncertain-signal"
+            )
+            assert record.state == jobs.SUBMISSION_UNKNOWN
+            assert record.slurm_job_id is None
+            assert record.charged is True
+            assert env.helper.submission_requests == 1
+            blocked = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "after-uncertain"},
+            )
+            assert blocked.status == 409, await blocked.text()
+            assert env.helper.submission_requests == 1
+
+            env.helper.set_result(
+                "OBSERVE",
+                status="ok",
+                code="ok",
+                records=[_r11_binding_row(record)],
+            )
+            await env.gw.poll_jobs_once()
+            recovered = env.gw.job_store.load_record(record.job_id)
+            assert recovered.state == jobs.PENDING
+            assert recovered.slurm_job_id == R11_BINDING_ID
+            assert recovered.charged is True
+            assert env.helper.submission_requests == 1
+        finally:
+            await http.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_job9_proven_rejection_and_prepare_failure_release_once(
+    tmp_path,
+):
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-active-jobs"] = 1
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        http = await managed_client(env.gw)
+        try:
+            for code, reason in (
+                ("scheduler_rejected", "scheduler_rejected"),
+                ("prepare_failed", "prepare_failed"),
+            ):
+                request_id = f"reject-{code}"
+                env.helper.set_result(
+                    "SUBMIT",
+                    status="rejected",
+                    code=code,
+                    records=[
+                        {
+                            "exit_status": 1,
+                            "plan_digest": "sha256:" + "a" * 64,
+                            "renderer_revision": "computemcp-slurm-renderer-v1",
+                            "diagnostics": [
+                                "sbatch: error: Invalid partition"
+                                if code == "scheduler_rejected"
+                                else "injected prepare failure"
+                            ],
+                        }
+                    ],
+                )
+                before = env.helper.submission_requests
+                resp = await http.post(
+                    "/v1/targets/rosi/sbatch",
+                    headers=auth("tok-a"),
+                    json={"queue": "short", "request_id": request_id},
+                )
+                assert resp.status == 502, await resp.text()
+                record = next(
+                    item
+                    for item in env.gw.job_store.scan()
+                    if item.request_id == request_id
+                )
+                assert record.state == jobs.TERMINAL
+                assert record.charged is False
+                assert reason in record.terminal_reason
+                terminal = env.gw.job_store.load_terminal(record.job_id)
+                assert terminal["rejected"] is True
+                assert env.helper.submission_requests == before + 1
+
+                # Replay returns the terminal record and never resubmits.
+                replay = await http.post(
+                    "/v1/targets/rosi/sbatch",
+                    headers=auth("tok-a"),
+                    json={"queue": "short", "request_id": request_id},
+                )
+                assert replay.status == 200, await replay.text()
+                assert (await replay.json())["state"] == "terminal"
+                assert env.helper.submission_requests == before + 1
+
+            # The released single slot is reusable (no double charge/release).
+            env.helper.set_result(
+                "SUBMIT",
+                status="ok",
+                code="submitted",
+                records=[
+                    {
+                        "scheduler_id": "77777",
+                        "cluster": "testcluster",
+                        "managed_job_id": "job-x",
+                    }
+                ],
+            )
+            resp = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "after-rejection"},
+            )
+            assert resp.status == 200, await resp.text()
+            live = env.gw.job_store.load_record((await resp.json())["job_id"])
+            assert live.state == jobs.PENDING
+            assert live.charged is True
+            active = [
+                item
+                for item in env.gw.job_store.scan()
+                if item.state != jobs.TERMINAL and item.charged
+            ]
+            assert [item.job_id for item in active] == [live.job_id]
+        finally:
+            await http.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
