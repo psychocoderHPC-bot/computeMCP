@@ -4380,18 +4380,30 @@ class SlurmDraftService:
                             acct = validate_literal_name(
                                 acct_raw, what="account name"
                             )
-                            qos = validate_literal_name(qos_raw, what="qos name")
                         except ConfigError:
                             continue
-                        if (
-                            test_policy is not None
-                            and not _association_allowed_by_test_policy(
-                                test_policy,
-                                Association(acct, False, qos, False),
-                            )
-                        ):
-                            continue
-                        pairs.add((acct, qos))
+                        # sacctmgr reports an association's QOS set as a
+                        # comma-separated list; select only literal entries
+                        # admitted by the test policy, never the joined string.
+                        for qos_item in qos_raw.split(","):
+                            qos_text = qos_item.strip()
+                            if not qos_text:
+                                continue
+                            try:
+                                qos = validate_literal_name(
+                                    qos_text, what="qos name"
+                                )
+                            except ConfigError:
+                                continue
+                            if (
+                                test_policy is not None
+                                and not _association_allowed_by_test_policy(
+                                    test_policy,
+                                    Association(acct, False, qos, False),
+                                )
+                            ):
+                                continue
+                            pairs.add((acct, qos))
                 if pairs:
                     candidates = sorted(pairs)
                     provenance = (

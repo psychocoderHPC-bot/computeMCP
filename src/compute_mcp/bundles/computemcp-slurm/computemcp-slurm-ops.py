@@ -1108,19 +1108,32 @@ _NODE_UNAVAILABLE_STATES = frozenset(
         "maint",
         "maintenance",
         "unknown",
-        "planned",
         "future",
+        "power_down",
+        "power_up",
         "powered_down",
         "powering_down",
+        "powering_up",
         "reboot",
         "reboot_requested",
+        "reboot_issued",
         "boot",
         "blocked",
         "not_responding",
     }
 )
 _NODE_AVAILABLE_STATES = frozenset(
-    {"idle", "mixed", "allocated", "alloc", "completing", "reserved", "busy"}
+    {
+        "idle",
+        "mixed",
+        "allocated",
+        "alloc",
+        "completing",
+        "reserved",
+        "busy",
+        "planned",
+        "degraded",
+    }
 )
 _NODE_STATE_ALIASES = {
     "idle": "idle",
@@ -1139,40 +1152,71 @@ _NODE_STATE_ALIASES = {
     "fail": "failing",
     "failing": "failing",
     "failed": "failing",
+    "failg": "failing",
     "maint": "maint",
     "maintenance": "maint",
     "resv": "reserved",
     "reserved": "reserved",
     "unk": "unknown",
     "unknown": "unknown",
+    "plnd": "planned",
     "planned": "planned",
     "future": "future",
-    "pow_dn": "powered_down",
+    "futr": "future",
+    "deg": "degraded",
+    "degraded": "degraded",
+    "pow_dn": "power_down",
+    "power_down": "power_down",
+    "pow_up": "power_up",
+    "power_up": "power_up",
+    "powered_dn": "powered_down",
     "powered_down": "powered_down",
     "pow_dl": "powering_down",
+    "powring_dn": "powering_down",
     "powering_down": "powering_down",
+    "powering_up": "powering_up",
     "reboot": "reboot",
+    "reboot_requested": "reboot_requested",
+    "reboot_issued": "reboot_issued",
     "boot": "boot",
     "blocked": "blocked",
+    "block": "blocked",
     "busy": "busy",
 }
 
 
 #: Documented Slurm sinfo/squeue node-state suffixes mapped to bounded,
 #: projection-safe flag words (the wire schema allows no '*', '~', etc.).
+#: Slurm's node_states/sinfo table: '*' not responding, '~' powered off,
+#: '#' powering up, '!' pending power down, '%' powering down,
+#: '$' maintenance reservation, '@' pending reboot, '^' reboot issued,
+#: '-' backfill planned, '?' degraded TRES.  Planned and degraded nodes
+#: remain schedulable capacity and are not marked unavailable.
 _NODE_STATE_SUFFIX_FLAGS = {
     "*": "not_responding",
-    "~": "power_save",
+    "~": "powered_off",
     "#": "powering_up",
-    "!": "powering_down",
+    "!": "pending_power_down",
+    "%": "powering_down",
     "$": "maintenance",
-    "@": "pending_power_down",
-    "^": "pending_reboot",
+    "@": "pending_reboot",
+    "^": "reboot_issued",
     "-": "planned",
-    "%": "stale",
+    "?": "degraded",
 }
 _NODE_STATE_MARKER_CHARS = "".join(_NODE_STATE_SUFFIX_FLAGS)
-_NODE_STATE_UNAVAILABLE_FLAGS = frozenset(_NODE_STATE_SUFFIX_FLAGS.values())
+_NODE_STATE_UNAVAILABLE_FLAGS = frozenset(
+    {
+        "not_responding",
+        "powered_off",
+        "powering_up",
+        "pending_power_down",
+        "powering_down",
+        "maintenance",
+        "pending_reboot",
+        "reboot_issued",
+    }
+)
 
 
 def _strip_node_state_segment(segment, *, is_base):
@@ -1206,6 +1250,13 @@ def normalize_node_state(raw):
         raise ParserError("invalid node state")
     base_text = text.lower()
     segments = base_text.split("+")
+    # Slurm emits ALLOCATED+ / ALLOC+ for an allocated node with completing
+    # jobs.  Accept exactly one empty trailing segment as the completing flag
+    # before suffix stripping and alias lookup; other empty segments remain
+    # malformed.
+    trailing_completing = len(segments) > 1 and segments[-1] == ""
+    if trailing_completing:
+        segments.pop()
     base_text, marker_flags = _strip_node_state_segment(
         segments[0], is_base=True
     )
@@ -1214,6 +1265,8 @@ def normalize_node_state(raw):
         flag, markers = _strip_node_state_segment(segment, is_base=False)
         flags.append(flag)
         flags.extend(markers)
+    if trailing_completing:
+        flags.append("completing")
     if len(flags) > 16:
         raise ParserError("too many node state flags")
     state = _NODE_STATE_ALIASES.get(base_text, base_text)
@@ -1222,7 +1275,6 @@ def normalize_node_state(raw):
         or state not in _NODE_AVAILABLE_STATES
         or any(
             flag in _NODE_UNAVAILABLE_STATES
-            or flag in ("drain", "draining", "drained", "down", "fail")
             or flag in _NODE_STATE_UNAVAILABLE_FLAGS
             for flag in flags
         )
@@ -1419,74 +1471,103 @@ def _split_delimited_fields(line, delimiter, expected, label):
     return fields
 
 
-def parse_sinfo_rows(text):
+def _parse_sinfo_row(line):
+    fields = line.split("|")
+    if len(fields) != 10:
+        raise ParserError("sinfo row has %d fields" % len(fields))
+    (
+        node_raw,
+        partition_raw,
+        avail_raw,
+        limit_raw,
+        nodes_raw,
+        state_raw,
+        cpus_raw,
+        memory_raw,
+        gres_raw,
+        features_raw,
+    ) = fields
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+        raise ParserError("control character in sinfo row")
+    partition = _validate_partition_field(
+        partition_raw, "partition name", strip_star=True
+    )
+    node = node_raw.strip()
+    if not node or not _SAFE_WORD_RE.match(node):
+        raise ParserError("invalid node name")
+    partition_state, partition_unavailable = normalize_partition_state(
+        avail_raw
+    )
+    time_limit, time_unlimited = parse_partition_time_limit(limit_raw)
+    # ``sinfo -N`` reports the per-row node count (always 1), never the
+    # partition total; validate the field but derive the partition node count
+    # from the distinct node rows below.
+    _parse_nonnegative_int(nodes_raw.strip(), "partition nodes")
+    state, flags, unavailable = normalize_node_state(state_raw)
+    cpus = _parse_positive_int(cpus_raw.strip(), "cpus")
+    memory_text = memory_raw.strip()
+    if memory_text == "":
+        memory_mib = None
+    else:
+        memory_mib = _parse_nonnegative_int(memory_text, "memory")
+    gres_text, gpus, gpu_count = parse_gres(gres_raw)
+    features = parse_features(features_raw)
+    return {
+        "partition": partition,
+        "node": node,
+        "state": state,
+        "state_flags": flags,
+        "unavailable": unavailable,
+        "cpus": cpus,
+        "memory_mib": memory_mib,
+        "gres": gres_text,
+        "gpus": gpus,
+        "gpu_count": gpu_count,
+        "features": features,
+        "partition_state": partition_state,
+        "partition_unavailable": partition_unavailable,
+        "partition_time_limit_minutes": time_limit,
+        "partition_time_limit_unlimited": time_unlimited,
+        "partition_node_count": 0,
+    }
+
+
+def parse_sinfo_rows(text, *, warnings=None):
+    """Parse fixed ``sinfo -N`` rows with bounded per-row isolation.
+
+    Malformed rows are skipped with a warning, but an all-malformed page,
+    too many malformed rows, or conflicting duplicates still fail closed.
+    """
     rows = []
     seen = {}
-    for line in _split_records(text):
-        fields = line.split("|")
-        if len(fields) != 10:
-            raise ParserError("sinfo row has %d fields" % len(fields))
-        (
-            node_raw,
-            partition_raw,
-            avail_raw,
-            limit_raw,
-            nodes_raw,
-            state_raw,
-            cpus_raw,
-            memory_raw,
-            gres_raw,
-            features_raw,
-        ) = fields
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-            raise ParserError("control character in sinfo row")
-        partition = _validate_partition_field(
-            partition_raw, "partition name", strip_star=True
-        )
-        node = node_raw.strip()
-        if not node or not _SAFE_WORD_RE.match(node):
-            raise ParserError("invalid node name")
-        partition_state, partition_unavailable = normalize_partition_state(
-            avail_raw
-        )
-        time_limit, time_unlimited = parse_partition_time_limit(limit_raw)
-        node_count = _parse_nonnegative_int(
-            nodes_raw.strip(), "partition nodes"
-        )
-        state, flags, unavailable = normalize_node_state(state_raw)
-        cpus = _parse_positive_int(cpus_raw.strip(), "cpus")
-        memory_text = memory_raw.strip()
-        if memory_text == "":
-            memory_mib = None
-        else:
-            memory_mib = _parse_nonnegative_int(memory_text, "memory")
-        gres_text, gpus, gpu_count = parse_gres(gres_raw)
-        features = parse_features(features_raw)
-        row = {
-            "partition": partition,
-            "node": node,
-            "state": state,
-            "state_flags": flags,
-            "unavailable": unavailable,
-            "cpus": cpus,
-            "memory_mib": memory_mib,
-            "gres": gres_text,
-            "gpus": gpus,
-            "gpu_count": gpu_count,
-            "features": features,
-            "partition_state": partition_state,
-            "partition_unavailable": partition_unavailable,
-            "partition_time_limit_minutes": time_limit,
-            "partition_time_limit_unlimited": time_unlimited,
-            "partition_node_count": node_count,
-        }
-        key = (partition, node)
-        if key in seen:
-            if seen[key] != row:
+    skipped = 0
+    for index, line in enumerate(_split_records_isolated(text), 1):
+        try:
+            row = _parse_sinfo_row(line)
+        except ParserError:
+            skipped += 1
+            if skipped > MAX_ROW_SKIPS:
+                raise ParserError("too many malformed sinfo rows")
+            if warnings is not None and len(warnings) < MAX_ROW_WARNINGS:
+                warnings.append("skipped_malformed_sinfo_row_%d" % index)
+            continue
+        key = (row["partition"], row["node"])
+        previous = seen.get(key)
+        if previous is not None:
+            if previous != row:
                 raise ParserError("conflicting duplicate node row")
             continue
         seen[key] = row
         rows.append(row)
+    if skipped and not rows:
+        raise ParserError("no valid sinfo rows")
+    # ``-N`` emits one row per node-partition pair, so distinct nodes per
+    # partition give the partition node count that non-``-N`` %D reports.
+    partition_nodes = {}
+    for row in rows:
+        partition_nodes.setdefault(row["partition"], set()).add(row["node"])
+    for row in rows:
+        row["partition_node_count"] = len(partition_nodes[row["partition"]])
     return rows
 
 
@@ -1887,16 +1968,22 @@ def parse_sacctmgr_rows(text):
         if default_text and not _IDENT_RE.match(default_text):
             raise ParserError("invalid association default qos")
         max_text = max_nodes_raw.strip()
-        max_unlimited = False
-        if max_text in ("", "(null)", "None"):
-            max_nodes = None
-        elif max_text.lower() in ("unlimited", "infinite", "-1"):
+        if max_text.lower() in (
+            "",
+            "(null)",
+            "none",
+            "unlimited",
+            "infinite",
+            "-1",
+        ):
+            # sacctmgr prints an empty MaxNodes for unlimited associations.
             max_nodes = None
             max_unlimited = True
         else:
             max_nodes = _parse_nonnegative_int(
                 max_text, "association max nodes"
             )
+            max_unlimited = False
         rows.append(
             {
                 "source": "sacctmgr",
@@ -2587,7 +2674,7 @@ def handle_inspect(obj):
     warnings = []
     try:
         if kind in ("partitions", "discover_partitions"):
-            rows = parse_sinfo_rows(text)
+            rows = parse_sinfo_rows(text, warnings=warnings)
             if filters["partition"] is not None:
                 rows = [
                     row

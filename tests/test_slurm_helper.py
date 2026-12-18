@@ -803,7 +803,7 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert first["partition_unavailable"] is False
     assert first["partition_time_limit_minutes"] == 60
     assert first["partition_time_limit_unlimited"] is False
-    assert first["partition_node_count"] == 2
+    assert first["partition_node_count"] == 3
     drained = rows[1]
     assert drained["state"] == "mixed"
     assert "drain" in drained["state_flags"]
@@ -3617,24 +3617,57 @@ def test_slm2_node_state_suffixes_gres_parentheses_and_projection_parity(
         "gpu",
         "nvlink(foo,bar)",
     ]
-    for raw_state, state, flag in (
-        ("idle%", "idle", "stale"),
-        ("mixed@", "mixed", "pending_power_down"),
-        ("mixed-", "mixed", "planned"),
-        ("down*", "down", "not_responding"),
+    for raw_state, state, flag, expect_unavailable in (
+        ("idle*", "idle", "not_responding", True),
+        ("idle~", "idle", "powered_off", True),
+        ("idle#", "idle", "powering_up", True),
+        ("idle!", "idle", "pending_power_down", True),
+        ("idle%", "idle", "powering_down", True),
+        ("idle$", "idle", "maintenance", True),
+        ("idle@", "idle", "pending_reboot", True),
+        ("idle^", "idle", "reboot_issued", True),
+        ("mixed-", "mixed", "planned", False),
+        ("mixed?", "mixed", "degraded", False),
+        ("down?", "down", "degraded", True),
+        ("allocated+", "allocated", "completing", False),
+        ("ALLOC+", "allocated", "completing", False),
+        ("mixed+drain", "mixed", "drain", True),
     ):
         parsed_state, flags, unavailable = module.normalize_node_state(
             raw_state
         )
         assert parsed_state == state
         assert flag in flags
-        assert unavailable is True
+        assert unavailable is expect_unavailable
+    for raw_state, state in (
+        ("PLANNED", "planned"),
+        ("PLND", "planned"),
+        ("DEGRADED", "degraded"),
+        ("DEG", "degraded"),
+    ):
+        parsed_state, flags, unavailable = module.normalize_node_state(
+            raw_state
+        )
+        assert parsed_state == state
+        assert flags == []
+        assert unavailable is False
+    for malformed in (
+        "ALLOCATED++",
+        "+",
+        "++",
+        "+allocated",
+        "",
+        "   ",
+    ):
+        with pytest.raises(module.ParserError):
+            module.normalize_node_state(malformed)
 
     sinfo = (
         "n1|gpu|up|01:00:00|1|idle%|96|256000|gpu:a100:4(S:0,2)|gpu\n"
         "n2|gpu|up|01:00:00|1|mixed@|96|256000|gpu:a100:4(S:0,2)|gpu\n"
         "n3|gpu|up|01:00:00|1|mixed-|96|256000|gpu:a100:4(S:0,2)|gpu\n"
         "n4|gpu|up|01:00:00|1|down*|96|256000|(null)|gpu\n"
+        "n5|gpu|up|01:00:00|1|ALLOCATED+|96|256000|(null)|gpu\n"
     )
     scheduler.set_behavior("sinfo", stdout=sinfo, exit_code=0)
     _proc, result = scheduler.call(
@@ -3643,14 +3676,96 @@ def test_slm2_node_state_suffixes_gres_parentheses_and_projection_parity(
     assert result["status"] == "ok", result
     assert result["parser_version"] == "sinfo-delimited-v2"
     by_node = {row["node"]: row for row in result["records"]}
-    assert by_node["n1"]["state_flags"] == ["stale"]
-    assert by_node["n2"]["state_flags"] == ["pending_power_down"]
+    assert by_node["n1"]["state_flags"] == ["powering_down"]
+    assert by_node["n1"]["unavailable"] is True
+    assert by_node["n2"]["state_flags"] == ["pending_reboot"]
+    assert by_node["n2"]["unavailable"] is True
     assert by_node["n3"]["state_flags"] == ["planned"]
+    assert by_node["n3"]["unavailable"] is False
     assert by_node["n4"]["state_flags"] == ["not_responding"]
+    assert by_node["n4"]["unavailable"] is True
+    assert by_node["n5"]["state"] == "allocated"
+    assert by_node["n5"]["state_flags"] == ["completing"]
+    assert by_node["n5"]["unavailable"] is False
+    assert by_node["n1"]["partition_node_count"] == 5
     assert by_node["n1"]["gpus"] == [{"type": "a100", "count": 4}]
     assert by_node["n1"]["gres"] == "gpu:a100:4(S:0,2)"
 
     from compute_mcp.slurm_inspect import _validate_partition_records
 
     projected = _validate_partition_records(result["records"])
-    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4"]
+    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4", "n5"]
+    assert projected[0].state_flags == ("powering_down",)
+    assert projected[2].unavailable is False
+    assert projected[3].state_flags == ("not_responding",)
+
+
+def test_sinfo_allocated_plus_row_isolation_and_partition_node_counts(
+    scheduler,
+):
+    module = _load_helper_module()
+    stdout = (
+        "n1|gpu|up|01:00:00|1|ALLOCATED+|96|256000||gpu\n"
+        "bad-row\n"
+        "n2|gpu|up|01:00:00|1|ALLOC+|96|256000||gpu\n"
+        "n3|cpu|up|01:00:00|1|idle|64|128000||\n"
+    )
+    rows = module.parse_sinfo_rows(stdout)
+    by_node = {row["node"]: row for row in rows}
+    assert by_node["n1"]["state"] == "allocated"
+    assert by_node["n1"]["state_flags"] == ["completing"]
+    assert by_node["n1"]["unavailable"] is False
+    assert by_node["n1"]["partition_node_count"] == 2
+    assert by_node["n2"]["state_flags"] == ["completing"]
+    assert by_node["n2"]["partition_node_count"] == 2
+    assert by_node["n3"]["partition_node_count"] == 1
+
+    scheduler.set_behavior("sinfo", stdout=stdout, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("discover_partitions"))
+    assert result["status"] == "ok", result
+    assert result["warnings"] == ["skipped_malformed_sinfo_row_2"]
+    by_node = {row["node"]: row for row in result["records"]}
+    assert by_node["n1"]["state"] == "allocated"
+    assert by_node["n1"]["state_flags"] == ["completing"]
+    assert by_node["n1"]["partition_node_count"] == 2
+    assert by_node["n2"]["partition_node_count"] == 2
+    assert by_node["n3"]["partition_node_count"] == 1
+
+    warnings = []
+    with pytest.raises(module.ParserError):
+        module.parse_sinfo_rows("bad\nworse\n", warnings=warnings)
+    assert warnings == [
+        "skipped_malformed_sinfo_row_1",
+        "skipped_malformed_sinfo_row_2",
+    ]
+    valid = "n1|gpu|up|01:00:00|1|idle|96|256000||\n"
+    with pytest.raises(module.ParserError):
+        module.parse_sinfo_rows(
+            valid + "n1|gpu|up|01:00:00|1|mixed|96|256000||\n"
+        )
+
+
+def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
+    scheduler,
+):
+    stdout = (
+        "{user}|proj|gpu-long|normal,debug|normal|\n"
+        "{user}|proj2|gpu-long|normal|normal|(null)\n"
+        "{user}|proj3|gpu-long|normal|normal|unlimited\n"
+        "{user}|proj4|gpu-long|normal|normal|0\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacctmgr", stdout=stdout, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("own_associations", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    by_account = {row["account"]: row for row in result["records"]}
+    assert set(by_account) == {"proj", "proj2", "proj3", "proj4"}
+    assert by_account["proj"]["qos"] == "normal,debug"
+    assert by_account["proj"]["max_nodes"] is None
+    assert by_account["proj"]["max_nodes_unlimited"] is True
+    for account in ("proj2", "proj3"):
+        assert by_account[account]["max_nodes"] is None
+        assert by_account[account]["max_nodes_unlimited"] is True
+    assert by_account["proj4"]["max_nodes"] == 0
+    assert by_account["proj4"]["max_nodes_unlimited"] is False

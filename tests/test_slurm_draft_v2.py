@@ -1883,3 +1883,55 @@ async def test_presets_installer_root_roundtrip_when_config_loader_supports_pres
     assert after.count("[clients.alpaka.presets.rosi-short]") == 1
     loaded = load_config(config_path)
     assert "rosi-v100" in loaded.targets
+
+
+# ---------------------------------------------------------------------------
+# R12 parser/draft: multi-QOS association selection and unlimited MaxNodes
+# ---------------------------------------------------------------------------
+
+
+async def test_v2_draft_selects_policy_allowed_qos_from_multi_qos_association(
+    tmp_path,
+):
+    assoc = {
+        "source": "sacctmgr",
+        "user": "alice",
+        "account": "project123",
+        "partition": "gpu-next",
+        "qos": "normal,debug",
+        "default_qos": "normal",
+        "max_nodes": None,
+        "max_nodes_unlimited": True,
+    }
+
+    def handler(target, request):
+        if request.kind == "discover_partitions":
+            return result(
+                [node_record("gpu-next", **PARTITION_NODES["gpu-next"])]
+            )
+        if request.kind == "own_associations":
+            return result([assoc])
+        return result([])
+
+    env = make_v2_env(tmp_path, handler=handler)
+    snapshot = replace_next_stub_test(
+        env.snapshot,
+        pairs=(("project123", "normal"), ("project999", "debug")),
+    )
+    draft = await env.service.create(
+        snapshot,
+        "alpaka",
+        "rosi",
+        "next",
+        "rosi-next",
+        now=env.clock.now(),
+    )
+    assert "ambiguous_association" not in draft.unresolved
+    assert "missing_association" not in draft.unresolved
+    report = draft.artifacts.report
+    assert (
+        "observed own-associations intersected with approved policy"
+        in report
+    )
+    assert "association=project123/normal" in report
+    assert "association=project123/debug" not in report

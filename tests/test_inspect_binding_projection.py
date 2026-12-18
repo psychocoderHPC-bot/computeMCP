@@ -1132,11 +1132,16 @@ async def test_slm2_helper_node_state_suffixes_and_gres_projection_parity(
     )
     rows = helper.parse_sinfo_rows(lines)
     by_node = {row["node"]: row for row in rows}
-    assert by_node["n1"]["state_flags"] == ["stale"]
-    assert by_node["n2"]["state_flags"] == ["pending_power_down"]
+    assert by_node["n1"]["state_flags"] == ["powering_down"]
+    assert by_node["n1"]["unavailable"] is True
+    assert by_node["n2"]["state_flags"] == ["pending_reboot"]
+    assert by_node["n2"]["unavailable"] is True
     assert by_node["n3"]["state_flags"] == ["planned"]
+    assert by_node["n3"]["unavailable"] is False
     assert by_node["n4"]["state_flags"] == ["not_responding"]
+    assert by_node["n4"]["unavailable"] is True
     assert by_node["n1"]["gpus"] == [{"type": "a100", "count": 4}]
+    assert all(row["partition_node_count"] == 4 for row in rows)
     projected = _validate_partition_records(rows)
     assert [row.node for row in projected] == ["n1", "n2", "n3", "n4"]
     assert projected[0].gpus[0].type == "a100"
@@ -1154,6 +1159,117 @@ async def test_slm2_helper_node_state_suffixes_and_gres_projection_parity(
     assert page.unavailable is False
     assert len(page.rows) == 1
     assert page.rows[0]["partition"] == "gpu"
-    assert page.rows[0]["unavailable_nodes"] == 4
+    assert page.rows[0]["unavailable_nodes"] == 3
+    assert page.rows[0]["mixed_nodes"] == 1
     assert page.rows[0]["total_nodes"] == 4
     assert page.rows[0]["total_gpus"] == 12
+    assert page.rows[0]["configured_node_count"] == 4
+
+
+async def test_slm2_all_node_state_suffixes_projection_and_capacity_parity(
+    tmp_path,
+):
+    helper = _helper_module()
+    from compute_mcp.slurm_inspect import _validate_partition_records
+
+    cases = (
+        ("idle*", "idle", "not_responding", True),
+        ("idle~", "idle", "powered_off", True),
+        ("idle#", "idle", "powering_up", True),
+        ("idle!", "idle", "pending_power_down", True),
+        ("idle%", "idle", "powering_down", True),
+        ("idle$", "idle", "maintenance", True),
+        ("idle@", "idle", "pending_reboot", True),
+        ("idle^", "idle", "reboot_issued", True),
+        ("mixed-", "mixed", "planned", False),
+        ("mixed?", "mixed", "degraded", False),
+    )
+    lines = []
+    expected = {}
+    for index, (raw_state, state, flag, unavailable) in enumerate(
+        cases, 1
+    ):
+        node = f"n{index}"
+        lines.append(
+            f"{node}|gpu|up|01:00:00|1|{raw_state}|96|256000||gpu"
+        )
+        expected[node] = (state, flag, unavailable)
+    rows = helper.parse_sinfo_rows("\n".join(lines))
+    assert all(row["partition_node_count"] == len(cases) for row in rows)
+    projected = _validate_partition_records(rows)
+    by_node = {row.node: row for row in projected}
+    for node, (state, flag, unavailable) in expected.items():
+        row = by_node[node]
+        assert row.state == state
+        assert row.state_flags == (flag,)
+        assert row.unavailable is unavailable
+
+    env = await _service_with_rows(tmp_path / "slm-suffix", rows)
+    page = await env.service.inspect(
+        env.snapshot,
+        "A",
+        "rosi",
+        "partitions",
+        queue="long",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    summary = page.rows[0]
+    assert summary["partition"] == "gpu"
+    assert summary["total_nodes"] == len(cases)
+    assert summary["unavailable_nodes"] == 8
+    assert summary["mixed_nodes"] == 2
+    assert summary["idle_nodes"] == 0
+    assert summary["configured_node_count"] == len(cases)
+    assert page.zero_capacity is False
+
+
+async def test_slm2_allocated_plus_and_planned_nodes_keep_capacity(
+    tmp_path,
+):
+    helper = _helper_module()
+    from compute_mcp.slurm_inspect import _validate_partition_records
+
+    lines = "\n".join(
+        [
+            "n1|gpu|up|01:00:00|1|ALLOCATED+|96|256000||gpu",
+            "n2|gpu|up|01:00:00|1|ALLOC+|96|256000||gpu",
+            "n3|gpu|up|01:00:00|1|PLANNED|96|256000||gpu",
+            "n4|gpu|up|01:00:00|1|MIXED-|96|256000||gpu",
+        ]
+    )
+    rows = helper.parse_sinfo_rows(lines)
+    by_node = {row["node"]: row for row in rows}
+    assert by_node["n1"]["state"] == "allocated"
+    assert by_node["n1"]["state_flags"] == ["completing"]
+    assert by_node["n1"]["unavailable"] is False
+    assert by_node["n2"]["state"] == "allocated"
+    assert by_node["n2"]["state_flags"] == ["completing"]
+    assert by_node["n2"]["unavailable"] is False
+    assert by_node["n3"]["state"] == "planned"
+    assert by_node["n3"]["unavailable"] is False
+    assert by_node["n4"]["state"] == "mixed"
+    assert by_node["n4"]["state_flags"] == ["planned"]
+    assert by_node["n4"]["unavailable"] is False
+    assert all(row["partition_node_count"] == 4 for row in rows)
+    projected = _validate_partition_records(rows)
+    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4"]
+
+    env = await _service_with_rows(tmp_path / "slm-alloc-plus", rows)
+    page = await env.service.inspect(
+        env.snapshot,
+        "A",
+        "rosi",
+        "partitions",
+        queue="long",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    assert page.zero_capacity is False
+    summary = page.rows[0]
+    assert summary["allocated_nodes"] == 2
+    assert summary["idle_nodes"] == 1
+    assert summary["mixed_nodes"] == 1
+    assert summary["unavailable_nodes"] == 0
+    assert summary["total_nodes"] == 4
+    assert summary["configured_node_count"] == 4

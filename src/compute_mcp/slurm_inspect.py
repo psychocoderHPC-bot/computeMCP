@@ -1518,7 +1518,10 @@ def _aggregate_partitions(
                 unknown += 1
             elif effective_unavailable:
                 unavailable += 1
-            elif node.state == "idle":
+            elif node.state in ("idle", "planned", "degraded"):
+                # Slurm renders IDLE nodes with the backfill planned flag as
+                # PLANNED and IDLE with degraded TRES as DEGRADED; both keep
+                # usable capacity instead of becoming unavailable.
                 idle += 1
             elif node.state == "mixed":
                 mixed += 1
