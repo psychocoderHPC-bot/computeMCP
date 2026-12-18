@@ -77,7 +77,7 @@ path):
 | Private key | `~/.ssh/computemcp_container` |
 | Container host-key fingerprint | `accept-new` if you trust the first connection, or supply a verified `SHA256:...` pin |
 | Should the gateway build and start this container? | **Yes** - the gateway deploys and runs the bundle |
-| Bundle deploy directory / container runtime / storage / image | accept defaults (`docker`, `$HOME/computemcp`, `ubuntu:24.04`) |
+| Development container / runtime / storage root / base image / GPU vendors | **Yes**; accept defaults (`apptainer`, `$HOME/computemcp`, `docker://ubuntu:24.04`, blank for CPU-only). The bundle deploy-directory prompt is skipped because the storage root is set |
 
 For a Slurm target the wizard also asks **Job transport** (default `direct`;
 choose `mux` when the login node allows one channel per connection, such as

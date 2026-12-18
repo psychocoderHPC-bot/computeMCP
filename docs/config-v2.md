@@ -1138,7 +1138,9 @@ trust are separate. A canonical queue-local environment owns its own
   `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
   fingerprint, *, client=None)`; no HTTP route, CLI subcommand or MCP tool
   exposes it by design (`client=None` is the local operator path; otherwise
-  `client.is_admin` or the reserved operator principal is required). It
+  `client.is_admin` must be true, with no operator-id bypass: a configured
+  client using the reserved `operator` id qualifies only when
+  `admin = true`). It
   requires a canonical v2 target with `host_key_check = "accept-new"` and no
   target pin/known_hosts, a valid `SHA256:...` fingerprint, an environment pin
   absent or equal to the fingerprint (mismatch is `binding_conflict`),
@@ -1614,7 +1616,12 @@ Operator-only site validation, separate from repository tests:
   accounting behavior. Enable `AccountingStoreFlags=job_comment` so `sacct`
   exposes the `Comment` binding column, confirm the helper's fixed `TZ=UTC`
   matches how the site renders zone-less local timestamps, and validate captured
-  sanitized scheduler output offline before enabling. Tune
+  sanitized scheduler output offline before enabling. Note that `sacct` and
+  `sacct`-binding rows remain pipe-delimited: `parse_sacct_rows` requires
+  exactly 12 fields and `parse_sacct_binding_rows` exactly 11, so a literal `|`
+  in a job name, comment or other field fails closed as `parser_error`
+  (inconclusive, no rows) for the whole page, while squeue/squeue-binding rows
+  use parser v4 `0x1F` isolation. Tune
   `slurm.inspect.accounting-lookback-seconds` (default 86400, maximum 2592000)
   only as needed; jobs outside the window fail closed as `binding_not_found`.
   Confirm the public TEST_ONLY result exposes validated `estimate_status`

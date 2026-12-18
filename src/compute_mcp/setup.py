@@ -3796,7 +3796,7 @@ def collect_target(
         resource_pool = wizard.ask(
             "Resource pool",
             description="existing [resource_pools.<name>] table for this target "
-            "(new names get a default pool from --bootstrap)",
+            "(new names get a default pool from --bootstrap or add-target)",
             default=pool_default,
             validator=validate_pool,
         )

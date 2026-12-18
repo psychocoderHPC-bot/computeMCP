@@ -1891,7 +1891,9 @@ Operator-only site checklist, separate from automated tests:
   compressed hostlists (comma groups and bracket ranges), bounded comma
   partition lists, node-state suffixes such as `idle%`/`mixed@`/`down*`, GRES
   entries with commas inside parentheses such as `gpu:a100:4(S:0,2)`, pipes in
-  job names/comments, isolated malformed ordinary rows with bounded warnings,
+  job names/comments (squeue safe via `0x1F`; `sacct`/binding rows remain
+  pipe-delimited and fail closed), isolated malformed ordinary rows with
+  bounded warnings,
   unrelated array/step rows, cancellation suffixes (`CANCELLED by <uid>`,
   `CANCELED`, `DEADLINE`, `BOOT_FAIL`, `REVOKED`), purged-job missing-id stderr,
   `sacct` `JobName`/`Comment`/`Submit` presence, missing/`Unknown` times,
@@ -1992,6 +1994,13 @@ queue or grant.
 
 Failure modes and unsupported cases:
 
+- `sacct -P` accounting and binding-recovery rows remain pipe-delimited:
+  `parse_sacct_rows` requires exactly 12 fields and
+  `parse_sacct_binding_rows` exactly 11, so a literal `|` in a job name,
+  comment or other field fails closed as `parser_error` (inconclusive, no
+  rows) for the whole page; squeue and squeue-binding rows use parser v4
+  `0x1F` row isolation instead. Sites whose own-user job names or comments
+  contain `|` cannot use the affected accounting queries.
 - Missing route, missing helper, old helper or version-2 peer, missing capability
   (`environment_support`, `managed_binding_v1`, `build_manifest_v2`),
   unsupported site feature or renderer mismatch: explicit unavailable or
