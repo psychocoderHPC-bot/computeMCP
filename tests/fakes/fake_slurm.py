@@ -1334,6 +1334,12 @@ def _cmd_squeue(state_dir, argv):
     states_arg = _last(options, "states") or _last(options, "state")
     name = _last(options, "name")
     partition = _last(options, "partition")
+    config = _config_for(state_dir)
+    missing_mode = str(
+        config.get("squeue_missing_job_mode", "error") or "error"
+    ).lower()
+    if missing_mode not in ("error", "empty"):
+        missing_mode = "error"
 
     selected_states = None
     if states_arg:
@@ -1353,6 +1359,26 @@ def _cmd_squeue(state_dir, argv):
 
     with _snapshot(state_dir) as state:
         jobs = sorted(state["jobs"].values(), key=lambda job: job.get("id", 0))
+
+    # Real Slurm rejects an unknown/purged ``-j`` id with a bounded nonzero
+    # error instead of an empty success.  Older R6 fixtures can opt into the
+    # historical empty-success behavior with squeue_missing_job_mode="empty".
+    if selected_jobs is not None and missing_mode == "error":
+        known_ids = {str(job.get("id")) for job in jobs}
+        if any(job_id not in known_ids for job_id in selected_jobs):
+            sys.stderr.write(
+                "slurm_load_jobs error: Invalid job id specified\n"
+            )
+            _append_log(
+                state_dir,
+                "squeue",
+                argv,
+                result="error",
+                exit_code=1,
+                error="invalid job id specified",
+                requested=sorted(selected_jobs),
+            )
+            return 1
 
     rows = []
     for job in jobs:
@@ -1772,7 +1798,21 @@ def _sacct_steps(rows, allocations_only):
     return output
 
 
-def _sacct_json(rows):
+def _sacct_time_value(value, timestamp_mode):
+    text = str(value)
+    if timestamp_mode == "zoneless" and text.endswith("Z"):
+        return text[:-1]
+    return text
+
+
+def _sacct_value(row, field, timestamp_mode):
+    value = _sacct_field(row, field)
+    if str(field).strip().lower() in ("submit", "start", "end"):
+        return _sacct_time_value(value, timestamp_mode)
+    return value
+
+
+def _sacct_json(rows, timestamp_mode="utc"):
     jobs = []
     for row in rows:
         job_id = _sacct_field(row, "JobID")
@@ -1797,9 +1837,15 @@ def _sacct_json(rows):
             "nodes": _sacct_field(row, "NodeList"),
             "node_list": _sacct_field(row, "NodeList"),
             "exit_code": _sacct_field(row, "ExitCode"),
-            "submit": _sacct_field(row, "Submit"),
-            "start": _sacct_field(row, "Start"),
-            "end": _sacct_field(row, "End"),
+            "submit": _sacct_time_value(
+                _sacct_field(row, "Submit"), timestamp_mode
+            ),
+            "start": _sacct_time_value(
+                _sacct_field(row, "Start"), timestamp_mode
+            ),
+            "end": _sacct_time_value(
+                _sacct_field(row, "End"), timestamp_mode
+            ),
             "elapsed": _sacct_field(row, "Elapsed"),
             "alloc_cpus": _sacct_field(row, "AllocCPUS"),
             "alloc_gpus": _sacct_field(row, "AllocGPUS"),
@@ -1858,6 +1904,11 @@ def _cmd_sacct(state_dir, argv):
         _last(options, "X", False)
     )
     json_mode = _as_bool(_last(options, "json", False))
+    timestamp_mode = str(
+        config.get("sacct_timestamp_mode", "utc") or "utc"
+    ).lower()
+    if timestamp_mode not in ("utc", "zoneless"):
+        timestamp_mode = "utc"
     fmt = _last(options, "format") or _last(options, "output")
     delimiter = _last(options, "delimiter")
     if delimiter is None:
@@ -1911,7 +1962,9 @@ def _cmd_sacct(state_dir, argv):
         selected.append(row)
 
     if json_mode:
-        payload = json.dumps(_sacct_json(selected), sort_keys=True)
+        payload = json.dumps(
+            _sacct_json(selected, timestamp_mode), sort_keys=True
+        )
         sys.stdout.write(payload + "\n")
     else:
         fields = (
@@ -1923,7 +1976,10 @@ def _cmd_sacct(state_dir, argv):
         if not noheader:
             lines.append(delimiter.join(fields))
         for row in selected:
-            values = [str(_sacct_field(row, field)) for field in fields]
+            values = [
+                str(_sacct_value(row, field, timestamp_mode))
+                for field in fields
+            ]
             line = delimiter.join(values)
             if parsable and not parsable2:
                 line += delimiter

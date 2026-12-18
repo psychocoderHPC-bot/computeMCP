@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .config import (
     ALL_VISIBLE_DISCOVERY,
+    DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -1092,6 +1093,9 @@ def _v2_source_policy_payload(
             "timeout_seconds": target_policy.inspect.timeout_seconds,
             "max_output_bytes": target_policy.inspect.max_output_bytes,
             "cache_seconds": target_policy.inspect.cache_seconds,
+            "accounting_lookback_seconds": (
+                target_policy.inspect.accounting_lookback_seconds
+            ),
         }
     recipes: dict[str, object] = {}
     for recipe_name, recipe in sorted(
@@ -3036,6 +3040,13 @@ def _v2_candidate_render_context(
             "max-output-bytes": source_policy.inspect.max_output_bytes,
             "cache-seconds": source_policy.inspect.cache_seconds,
         }
+        if (
+            source_policy.inspect.accounting_lookback_seconds
+            != DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
+        ):
+            inspect_table["accounting-lookback-seconds"] = (
+                source_policy.inspect.accounting_lookback_seconds
+            )
         annotations.append("inherited inspect policy from source target")
     if source_recipe is not None:
         annotations.append(
@@ -3991,6 +4002,13 @@ def _build_candidate_render_context(
             "max-output-bytes": source_policy.inspect.max_output_bytes,
             "cache-seconds": source_policy.inspect.cache_seconds,
         }
+        if (
+            source_policy.inspect.accounting_lookback_seconds
+            != DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
+        ):
+            inspect_table["accounting-lookback-seconds"] = (
+                source_policy.inspect.accounting_lookback_seconds
+            )
         annotations.append("inherited inspect policy from source target")
 
     queue_table: list[tuple[str, object]] = [("partition", partition)]

@@ -31,9 +31,11 @@ from .config import (
     ALLOCATION_MODES,
     ALL_VISIBLE_DISCOVERY,
     CONTAINER_USER_RE,
+    DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     DEFAULT_JOB_LIMIT,
     DISCOVERY_FIELDS,
     MAPPING_VOCABULARY,
+    MAX_ACCOUNTING_LOOKBACK_SECONDS,
     MAX_CHARGED_RESOURCE,
     MAX_POLICY_COUNT,
     MAX_POLICY_MEMORY_MIB,
@@ -516,6 +518,24 @@ class InspectionPolicy:
     max_output_bytes: int
     cache_seconds: int
     fields: frozenset[str] = frozenset()
+    # Own-user sacct binding-recovery lookback window (seconds).  The default
+    # preserves the historical one-day query; sites must enable
+    # AccountingStoreFlags=job_comment so sacct exposes the Comment column and
+    # confirm TZ=UTC matches local zone-less sacct timestamps via canary.
+    accounting_lookback_seconds: int = DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.accounting_lookback_seconds, bool)
+            or not isinstance(self.accounting_lookback_seconds, int)
+            or not 1
+            <= self.accounting_lookback_seconds
+            <= MAX_ACCOUNTING_LOOKBACK_SECONDS
+        ):
+            raise ConfigError(
+                "inspection accounting lookback must be an integer in "
+                f"1..{MAX_ACCOUNTING_LOOKBACK_SECONDS} seconds"
+            )
 
 
 @dataclass(frozen=True)
@@ -1179,6 +1199,9 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
             "max_output_bytes": policy.inspect.max_output_bytes,
             "cache_seconds": policy.inspect.cache_seconds,
             "fields": sorted(policy.inspect.fields),
+            "accounting_lookback_seconds": (
+                policy.inspect.accounting_lookback_seconds
+            ),
         }
     discovery = None
     if policy.discovery is not None:

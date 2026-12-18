@@ -2893,6 +2893,85 @@ async def test_r11_observe_binding_direct_payload_is_additive_protocol1():
     assert captured[-1]["correlation_token"] == "tok-abc123"
 
 
+async def test_r11_observe_binding_accounting_lookback_payload_and_validation():
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        captured.append(payload)
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(
+                code="ok",
+                records=[BINDING_RECORD],
+                parser_version="squeue-binding-v3",
+                remote_cost=1,
+            ),
+            stderr=b"",
+        )
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target, helper_runner=fake_runner, deploy_dir="/scratch/agent/bundle"
+    )
+    result = await client.observe_binding(
+        target,
+        request_id="r11-lookback",
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        plan_digest=PLAN_DIGEST,
+        accounting_lookback_seconds=3600,
+    )
+    assert result.status == "ok", result
+    assert captured[-1]["accounting_lookback_seconds"] == 3600
+
+    before = len(captured)
+    for value in (0, -1, True, "3600", 30 * 24 * 60 * 60 + 1):
+        rejected = await client.observe_binding(
+            target,
+            request_id="r11-bad-lookback",
+            managed_job_id="job-1",
+            correlation_token="tok-abc123",
+            accounting_lookback_seconds=value,
+        )
+        assert rejected.status == "rejected"
+        assert rejected.code == "invalid_accounting_lookback"
+    # The additive OBSERVE field is not accepted on SUBMIT/CANCEL.
+    wrong_op = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="r11-lookback-submit",
+            op="SUBMIT",
+            accounting_lookback_seconds=3600,
+            sbatch_argv=SUBMIT_ARGV,
+            sbatch_script=TRUSTED_SCRIPT,
+            renderer_revision=RENDERER_REVISION,
+            constraints=TEST_CONSTRAINTS,
+            settings=MANAGED_SETTINGS,
+            settings_path=SETTINGS_PATH,
+        ),
+    )
+    assert wrong_op.status == "rejected"
+    assert wrong_op.code == "unknown_field"
+    cancel = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="r11-lookback-cancel",
+            op="CANCEL",
+            managed_job_id="job-1",
+            scheduler_id="55555",
+            correlation_token="tok-abc123",
+            partition="gpu-debug",
+            accounting_lookback_seconds=3600,
+        ),
+    )
+    assert cancel.status == "rejected"
+    assert cancel.code == "unknown_field"
+    assert len(captured) == before
+
+
 async def test_r11_observe_binding_mux_stream_carries_token_and_returns_row():
     mux_a, mux_b = await _socket_mux_pair()
     seen: list[tuple[str, str, dict]] = []

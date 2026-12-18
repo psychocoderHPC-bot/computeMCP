@@ -50,6 +50,11 @@ MAX_POLICY_COUNT = 2**31 - 1
 MAX_POLICY_MEMORY_MIB = 2**63 - 1
 MAX_POLICY_MINUTES = 2**31 - 1
 MAX_CHARGED_RESOURCE = 2**63 - 1
+# Binding recovery's own-user sacct fallback is bounded.  Sites can widen the
+# default one-day window (up to 30 days) when accounting retains older rows;
+# rows outside the window fail closed as inconclusive/missing evidence.
+DEFAULT_ACCOUNTING_LOOKBACK_SECONDS = 24 * 60 * 60
+MAX_ACCOUNTING_LOOKBACK_SECONDS = 30 * 24 * 60 * 60
 
 ALL_VISIBLE_DISCOVERY = "@all-visible"
 INSPECT_OPERATIONS = frozenset({"partitions", "jobs", "accounting", "diagnose"})
@@ -1105,6 +1110,15 @@ def _strip_reserved_stage(stage: SlurmStageConfig | None) -> SlurmStageConfig:
     )
 
 
+def _validate_accounting_lookback(value: object, where: str) -> int:
+    parsed = _validate_positive_int(value, where)
+    if parsed > MAX_ACCOUNTING_LOOKBACK_SECONDS:
+        raise ConfigError(
+            f"{where} must be <= {MAX_ACCOUNTING_LOOKBACK_SECONDS} seconds"
+        )
+    return parsed
+
+
 def _load_inspect_policy(name: str, raw: object) -> "InspectionPolicy":
     from .slurm_policy import InspectionPolicy
 
@@ -1113,7 +1127,13 @@ def _load_inspect_policy(name: str, raw: object) -> "InspectionPolicy":
         raise ConfigError(f"[{where}] must be a table")
     _reject_unknown_keys(
         raw,
-        {"operations", "timeout-seconds", "max-output-bytes", "cache-seconds"},
+        {
+            "operations",
+            "timeout-seconds",
+            "max-output-bytes",
+            "cache-seconds",
+            "accounting-lookback-seconds",
+        },
         where,
     )
     if "operations" not in raw:
@@ -1142,11 +1162,19 @@ def _load_inspect_policy(name: str, raw: object) -> "InspectionPolicy":
     cache = _validate_positive_int(
         cache_raw, f"{where}.cache-seconds", allow_zero=True
     )
+    lookback = _validate_accounting_lookback(
+        raw.get(
+            "accounting-lookback-seconds",
+            DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+        ),
+        f"{where}.accounting-lookback-seconds",
+    )
     return InspectionPolicy(
         operations=frozenset(operations),
         timeout_seconds=timeout,
         max_output_bytes=max_output,
         cache_seconds=cache,
+        accounting_lookback_seconds=lookback,
     )
 
 
@@ -3739,13 +3767,21 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
         raise ConfigError(f"[{where}] must be a table")
     _reject_unknown_keys_hinted(
         raw,
-        {"operations", "fields", "timeout-seconds", "max-output-bytes", "cache-seconds"},
+        {
+            "operations",
+            "fields",
+            "timeout-seconds",
+            "max-output-bytes",
+            "cache-seconds",
+            "accounting-lookback-seconds",
+        },
         where,
         {
             "partitions": "config v2 migration: use discovery stubs/queues instead of a physical partition list",
             "timeout_seconds": "use 'timeout-seconds'",
             "max_output_bytes": "use 'max-output-bytes'",
             "cache_seconds": "use 'cache-seconds'",
+            "accounting_lookback_seconds": "use 'accounting-lookback-seconds'",
         },
     )
     if "operations" not in raw:
@@ -3785,12 +3821,20 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
     cache = _validate_positive_int(
         raw.get("cache-seconds", 30), f"{where}.cache-seconds", allow_zero=True
     )
+    lookback = _validate_accounting_lookback(
+        raw.get(
+            "accounting-lookback-seconds",
+            DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+        ),
+        f"{where}.accounting-lookback-seconds",
+    )
     return InspectionPolicy(
         operations=frozenset(operations),
         timeout_seconds=timeout,
         max_output_bytes=max_output,
         cache_seconds=cache,
         fields=frozenset(fields),
+        accounting_lookback_seconds=lookback,
     )
 
 

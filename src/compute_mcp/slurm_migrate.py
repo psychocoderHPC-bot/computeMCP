@@ -1020,6 +1020,7 @@ def _materialize_target(
                 "timeout-seconds",
                 "max-output-bytes",
                 "cache-seconds",
+                "accounting-lookback-seconds",
             ):
                 if key in raw_inspect:
                     inspect_raw[key] = copy.deepcopy(raw_inspect[key])

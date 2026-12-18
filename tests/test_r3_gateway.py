@@ -554,6 +554,66 @@ async def test_managed_lifecycle_forwards_provision_timeout_above_15s_to_transpo
         await gw.stop()
 
 
+async def test_binding_recovery_forwards_configured_accounting_lookback(tmp_path):
+    raw = _two_target_raw(pool_limit=2)
+    raw["targets"]["rosi"]["slurm"]["inspect"][
+        "accounting-lookback-seconds"
+    ] = 3600
+    transport = ScriptedManagedTransport()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    try:
+        client = await _client(gw)
+        try:
+            def hook(name, record):
+                if name == "after_submit_accept":
+                    raise RuntimeError("simulated crash after accept")
+
+            gw.jobs._phase_hook = hook
+            resp = await _submit(client, "rosi", "lookback-crash")
+            assert resp.status >= 500, (resp.status, await resp.text())
+            gw.jobs._phase_hook = None
+            crashed = gw.job_store.scan()[0]
+            assert crashed.slurm_job_id is None
+
+            transport.observe_result = lambda target, kwargs: _result(
+                "ok",
+                "ok",
+                [
+                    _binding_row(
+                        target,
+                        kwargs,
+                        state="PENDING",
+                        job_name=f"computemcp-{crashed.job_id}",
+                        comment=crashed.correlation_token,
+                    )
+                ],
+            )
+            await gw.jobs.reconcile_job(crashed.job_id)
+            recovered = gw.job_store.load_record(crashed.job_id)
+            assert recovered.slurm_job_id == "42"
+            assert recovered.state == jobs.PENDING
+            binding_observes = [
+                kwargs
+                for kwargs in transport.ops("OBSERVE", "rosi")
+                if kwargs.get("scheduler_id") is None
+            ]
+            assert binding_observes
+            assert all(
+                kwargs.get("accounting_lookback_seconds") == 3600
+                for kwargs in binding_observes
+            )
+            # Known-id observation does not carry the binding lookback field.
+            assert all(
+                "accounting_lookback_seconds" not in kwargs
+                for kwargs in transport.ops("OBSERVE", "rosi")
+                if kwargs.get("scheduler_id") is not None
+            )
+        finally:
+            await client.close()
+    finally:
+        await gw.stop()
+
+
 async def test_remediation_05_terminal_states_unavailable_codes_release_once_next_slot(
     tmp_path,
 ):

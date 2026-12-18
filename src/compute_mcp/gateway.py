@@ -53,6 +53,7 @@ from .bundle import (
 )
 from .config import (
     ALLOCATION_MODES,
+    DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -3543,6 +3544,32 @@ class Gateway:
             fields["cluster"] = expectation.cluster
         return fields
 
+    @staticmethod
+    def _accounting_lookback_fields(
+        target_cfg: TargetConfig,
+    ) -> dict[str, Any]:
+        """Return the additive binding-recovery lookback field when widened.
+
+        The default one-day query is omitted from the wire payload so the
+        protocol-1 observe shape stays unchanged.  A widened window requires
+        the deployed helper's matching schema and AccountingStoreFlags=
+        job_comment so sacct exposes the Comment binding column.
+        """
+        slurm = getattr(target_cfg, "slurm", None)
+        inspect_policy = getattr(slurm, "inspect", None)
+        value = getattr(
+            inspect_policy,
+            "accounting_lookback_seconds",
+            DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+        )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value == DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
+        ):
+            return {}
+        return {"accounting_lookback_seconds": value}
+
     async def _managed_recover_binding(
         self, record: "jobcore.JobRecord"
     ) -> str | None:
@@ -3582,6 +3609,7 @@ class Gateway:
         transport = self._slurm_transport()
         request_id = "observe-binding-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
+        fields.update(self._accounting_lookback_fields(target_cfg))
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):

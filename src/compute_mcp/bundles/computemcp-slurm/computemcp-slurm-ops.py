@@ -128,7 +128,13 @@ SACCT_FORMAT = (
 SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
 # Fixed binding-recovery projections: own user only, no caller-supplied job
 # id or filter. The managed binding is verified through the canonical job
-# name and correlation-token comment produced by SUBMIT.
+# name and correlation-token comment produced by SUBMIT.  Site prerequisite:
+# Slurm accounting must store job comments (AccountingStoreFlags=job_comment,
+# e.g. accounting_store_flags=job_comment in slurm.conf) so the sacct
+# Comment column carries the correlation token; without it sacct cannot
+# verify the binding and recovery fails closed.  Operators must also confirm
+# via canary that the site's Slurm renders zone-less sacct timestamps in UTC
+# under the helper's fixed TZ=UTC environment.
 SQUEUE_BINDING_FORMAT = SQUEUE_DELIMITER.join(
     ("%i", "%T", "%P", "%j", "%u", "%k")
 )
@@ -136,6 +142,8 @@ SACCT_BINDING_FORMAT = (
     "JobID,State,Partition,Account,User,JobName,Comment,Cluster,Submit,Start,End"
 )
 SACCT_BINDING_STARTTIME = "now-1days"
+DEFAULT_ACCOUNTING_LOOKBACK_SECONDS = 24 * 60 * 60
+MAX_ACCOUNTING_LOOKBACK_SECONDS = 30 * 24 * 60 * 60
 BINDING_JOB_NAME_PREFIX = "computemcp-"
 
 SINFO_PARSER = "sinfo-delimited-v2"
@@ -428,7 +436,10 @@ def normalize_scheduler_timestamp(raw):
     standard timestamps are therefore explicitly interpreted at this boundary
     as UTC.  Explicit offsets/Z and numeric epoch seconds are accepted and
     converted to UTC.  Missing, ``Unknown`` and unparseable values return None
-    so accounting evidence remains unknown rather than affirmative.
+    so accounting evidence remains unknown rather than affirmative.  The
+    gateway only accepts explicit-zone/epoch accounting evidence; an operator
+    canary must still confirm that the pilot site's sacct renders zone-less
+    local timestamps in UTC when run under TZ=UTC before enabling recovery.
     """
     if raw is None or isinstance(raw, bool):
         return None
@@ -1990,7 +2001,14 @@ def install_signal_handlers():
 
 
 def build_clean_environment():
-    """Return the fixed child environment allowlist."""
+    """Return the fixed child environment allowlist.
+
+    Scheduler children always run with ``TZ=UTC``.  Sites must validate with
+    a bounded operator canary that local/zone-less ``sacct`` timestamps are
+    rendered in UTC under this environment (the gateway rejects zone-less
+    accounting evidence; the helper interprets zone-less helper output as
+    UTC only at this documented boundary).
+    """
     tools_dir = os.environ.get(TOOLS_DIR_ENV)
     if tools_dir is not None:
         if (
@@ -3110,6 +3128,26 @@ def _validate_lifecycle_timeout(request):
     return timeout_s
 
 
+def _validate_accounting_lookback(value):
+    if (
+        not _is_int(value)
+        or not 1 <= value <= MAX_ACCOUNTING_LOOKBACK_SECONDS
+    ):
+        raise RequestRejected("invalid_accounting_lookback")
+    return value
+
+
+def _binding_starttime(seconds):
+    """Render a bounded Slurm relative starttime for the lookback window."""
+    if seconds % 86400 == 0:
+        return "now-%ddays" % (seconds // 86400)
+    if seconds % 3600 == 0:
+        return "now-%dhours" % (seconds // 3600)
+    if seconds % 60 == 0:
+        return "now-%dminutes" % (seconds // 60)
+    return "now-%dseconds" % seconds
+
+
 def _is_v2_settings(settings):
     for key in _V2_IDENTITY_KEYS:
         if key in settings:
@@ -3862,6 +3900,11 @@ def _lifecycle_common(obj):
     if rounded is not None:
         if not _is_int(rounded) or not 1 <= rounded <= 525600:
             raise RequestRejected("invalid_rounded_walltime")
+    accounting_lookback_seconds = None
+    if "accounting_lookback_seconds" in obj:
+        accounting_lookback_seconds = _validate_accounting_lookback(
+            obj.get("accounting_lookback_seconds")
+        )
     return {
         "plan_digest": plan_digest,
         "managed_job_id": managed_job_id,
@@ -3871,6 +3914,7 @@ def _lifecycle_common(obj):
         "partition": partition,
         "cluster": cluster,
         "site_user": site_user,
+        "accounting_lookback_seconds": accounting_lookback_seconds,
     }
 
 
@@ -4491,14 +4535,24 @@ def _sacct_known_id_argv(user, scheduler_id):
     ]
 
 
-def _sacct_recovery_argv(user):
+def _sacct_recovery_argv(user, accounting_lookback_seconds=None):
+    if accounting_lookback_seconds in (
+        None,
+        DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+    ):
+        starttime = SACCT_BINDING_STARTTIME
+    else:
+        seconds = _validate_accounting_lookback(
+            accounting_lookback_seconds
+        )
+        starttime = _binding_starttime(seconds)
     return [
         "-X",
         "-n",
         "-P",
         "-u",
         user,
-        "--starttime=" + SACCT_BINDING_STARTTIME,
+        "--starttime=" + starttime,
         "--format=" + SACCT_BINDING_FORMAT,
     ]
 
@@ -4634,6 +4688,7 @@ def _observe_by_binding(
     expected_partition=None,
     expected_cluster=None,
     current_user=None,
+    accounting_lookback_seconds=None,
 ):
     """Recover an accepted managed job by its stable gateway binding.
 
@@ -4641,7 +4696,11 @@ def _observe_by_binding(
     argv templates (no caller-supplied id or filter), bounded output and the
     default timeout.  A unique canonical job-name/comment match is required;
     unrelated valid array/step rows are ignored while matching array rows or
-    duplicates fail closed.
+    duplicates fail closed.  The own-user sacct fallback window is bounded to
+    the configured accounting lookback (default one day); expired/purged jobs
+    outside the window fail closed as inconclusive ``binding_not_found``.
+    Site prerequisite: AccountingStoreFlags=job_comment so sacct exposes the
+    Comment/token binding column.
     """
     user = current_user if current_user is not None else _current_user()
     job_name = _binding_expected_job_name(managed_job_id)
@@ -4710,7 +4769,7 @@ def _observe_by_binding(
     # same fixed binding supplies the scheduler id without widening scope.
     outcome = run_fixed_command(
         "sacct",
-        _sacct_recovery_argv(user),
+        _sacct_recovery_argv(user, accounting_lookback_seconds),
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
@@ -4777,6 +4836,7 @@ def _handle_observe(obj, fields):
         "partition",
         "cluster",
         "site_user",
+        "accounting_lookback_seconds",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
@@ -4794,6 +4854,9 @@ def _handle_observe(obj, fields):
             expected_partition=fields["partition"],
             expected_cluster=fields["cluster"],
             current_user=user,
+            accounting_lookback_seconds=fields[
+                "accounting_lookback_seconds"
+            ],
         )
     if (
         managed_job_id is None
@@ -4919,6 +4982,7 @@ def handle_lifecycle(obj):
         "rounded_walltime_minutes",
     }
     binding_extra = {"partition", "cluster", "site_user"}
+    observe_extra = {"accounting_lookback_seconds"}
     submit_extra = {
         "sbatch_argv",
         "sbatch_script",
@@ -4932,7 +4996,9 @@ def handle_lifecycle(obj):
         allowed = common | submit_extra | managed_extra
     elif op in ("ATTACH", "DETACH"):
         allowed = common | managed_extra
-    elif op in ("OBSERVE", "CANCEL"):
+    elif op == "OBSERVE":
+        allowed = common | binding_extra | observe_extra
+    elif op == "CANCEL":
         allowed = common | binding_extra
     else:
         allowed = common

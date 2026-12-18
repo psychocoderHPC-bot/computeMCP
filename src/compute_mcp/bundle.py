@@ -2083,6 +2083,9 @@ class LifecycleRequest:
     partition: str | None = None
     cluster: str | None = None
     site_user: str | None = None
+    # Additive OBSERVE binding-recovery lookback (seconds); omitted when the
+    # operator keeps the historical one-day default.
+    accounting_lookback_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2470,6 +2473,7 @@ _MANAGED_SETTINGS_MULTILINE = frozenset(
 )
 _MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 _LIFECYCLE_MAX_TIMEOUT = 7200
+_ACCOUNTING_LOOKBACK_MAX = 30 * 24 * 60 * 60
 
 
 def _validate_managed_path_bundle(value: object, code: str) -> str:
@@ -2562,6 +2566,18 @@ def _validate_lifecycle_timeout(value: object) -> int | None:
     return value
 
 
+def _validate_accounting_lookback(value: object) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= _ACCOUNTING_LOOKBACK_MAX
+    ):
+        raise _RequestRejected("invalid_accounting_lookback")
+    return value
+
+
 def _argv_option_values(argv: list[str], name: str) -> list[str | None]:
     found: list[str | None] = []
     for arg in argv:
@@ -2617,6 +2633,9 @@ def _build_lifecycle_payload(
     site_user_extra = _validate_optional_ident(
         request.site_user, _USER_RE, "invalid_site_user"
     )
+    accounting_lookback_seconds = _validate_accounting_lookback(
+        request.accounting_lookback_seconds
+    )
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if (
@@ -2626,6 +2645,8 @@ def _build_lifecycle_payload(
             or request.settings_path is not None
             or timeout_s is not None
         ):
+            raise _RequestRejected("unknown_field")
+        if op != "OBSERVE" and accounting_lookback_seconds is not None:
             raise _RequestRejected("unknown_field")
         if op == "OBSERVE":
             if scheduler_id is None and (
@@ -2657,11 +2678,16 @@ def _build_lifecycle_payload(
             payload["cluster"] = cluster_extra
         if site_user_extra is not None:
             payload["site_user"] = site_user_extra
+        if accounting_lookback_seconds is not None:
+            payload["accounting_lookback_seconds"] = (
+                accounting_lookback_seconds
+            )
         return payload
     if (
         partition_extra is not None
         or cluster_extra is not None
         or site_user_extra is not None
+        or accounting_lookback_seconds is not None
     ):
         raise _RequestRejected("unknown_field")
     if request.sbatch_argv is not None or request.sbatch_script is not None:
@@ -3619,6 +3645,9 @@ class TransportClient:
                 partition=request.get("partition"),
                 cluster=request.get("cluster"),
                 site_user=request.get("site_user"),
+                accounting_lookback_seconds=request.get(
+                    "accounting_lookback_seconds"
+                ),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")
@@ -4343,6 +4372,7 @@ class SlurmOpsTransport(TransportClient):
         partition: str | None = None,
         cluster: str | None = None,
         site_user: str | None = None,
+        accounting_lookback_seconds: int | None = None,
         timeout=None,
     ) -> RemoteResult:
         request = LifecycleRequest(
@@ -4355,6 +4385,7 @@ class SlurmOpsTransport(TransportClient):
             partition=partition,
             cluster=cluster,
             site_user=site_user,
+            accounting_lookback_seconds=accounting_lookback_seconds,
         )
         return await self.lifecycle(target, request, timeout=timeout)
 
@@ -4369,6 +4400,7 @@ class SlurmOpsTransport(TransportClient):
         partition: str | None = None,
         cluster: str | None = None,
         site_user: str | None = None,
+        accounting_lookback_seconds: int | None = None,
         timeout=None,
     ) -> RemoteResult:
         """OBSERVE a managed job by its stable binding when the id is unknown."""
@@ -4382,6 +4414,7 @@ class SlurmOpsTransport(TransportClient):
             partition=partition,
             cluster=cluster,
             site_user=site_user,
+            accounting_lookback_seconds=accounting_lookback_seconds,
             timeout=timeout,
         )
 

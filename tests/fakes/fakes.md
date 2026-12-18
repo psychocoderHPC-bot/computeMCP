@@ -5,6 +5,21 @@ Pure test infrastructure for the native Slurm extension. Nothing in
 cluster. Every fixture is per-test (`tmp_path`), deterministic and safe for
 parallel pytest workers.
 
+## Fixture provenance and remaining site gap
+
+These fixtures are hand-built from documented Slurm CLI behavior and review
+checklists; no sanitized captured per-site `sinfo`/`squeue`/`sacct` output is
+shipped. The fake now models the reviewed real quirks: unknown/purged
+`squeue -j` exits nonzero with `slurm_load_jobs error: Invalid job id
+specified` (use `set_squeue_missing_job_mode("empty")` for the legacy
+empty-success variant), node-state suffixes such as `idle%`/`mixed@`/`mixed-`,
+parenthesized GRES (`gpu:a100:4(S:0,2)`), comma-separated partition lists and
+`|` in job names. `set_sacct_timestamp_mode("zoneless")` models zone-less
+local-time accounting output under the helper's fixed `TZ=UTC` environment;
+the default stays UTC `Z` for existing tests. Captured cluster fixtures and
+the real-site TZ/`AccountingStoreFlags=job_comment` operator canary remain a
+site-deployment gap and must not be claimed as tested here.
+
 ## Imports and fixtures
 
 Classes live in `tests/fakes/slurm_ops.py` (plus the standalone executable
@@ -357,6 +372,10 @@ work_dir, estimated_start, ...}]}`.
 `"malformed"` writes unparseable JSON bytes; `"truncated"` writes `123|RUN`
 without newline. Per-command behavior modes (`malformed`, `truncated`,
 `control`, `huge_stderr`, `hang`, ...) can also inject raw/oversized output.
+
+`set_sacct_timestamp_mode("zoneless")` strips the UTC `Z` suffix from
+`Submit`/`Start`/`End` in delimited and `--json` output to model a site whose
+Slurm renders zone-less local timestamps. The default `"utc"` keeps `Z`.
 
 ### `sacctmgr` semantics (read-only associations)
 

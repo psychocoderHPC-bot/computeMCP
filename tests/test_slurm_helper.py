@@ -2179,6 +2179,72 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
     assert scheduler.invocations("scancel") == []
 
 
+@pytest.mark.parametrize(
+    "seconds,expected",
+    [
+        (60, "now-1minutes"),
+        (90, "now-90seconds"),
+        (3600, "now-1hours"),
+        (7200, "now-2hours"),
+        (86400, "now-1days"),
+        (172800, "now-2days"),
+        (30 * 24 * 60 * 60, "now-30days"),
+    ],
+)
+def test_observe_binding_accounting_lookback_window_rendered_and_bounded(
+    scheduler, seconds, expected
+):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout="", exit_code=0)
+    request = _observe_binding_request(accounting_lookback_seconds=seconds)
+    _proc, result = scheduler.call(request)
+    # Zero rows, including expired/purged jobs outside the configured window,
+    # fail closed as inconclusive missing evidence without state guesses.
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        USER,
+        "--starttime=" + expected,
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+
+
+@pytest.mark.parametrize(
+    "bad", [0, -1, True, "3600", 1.5, None, 30 * 24 * 60 * 60 + 1]
+)
+def test_observe_binding_accounting_lookback_rejects_invalid_values(
+    scheduler, bad
+):
+    request = _observe_binding_request(accounting_lookback_seconds=bad)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (bad, result)
+    assert result["code"] == "invalid_accounting_lookback"
+    assert scheduler.invocations() == []
+
+
+def test_cancel_rejects_accounting_lookback_field_as_unknown(scheduler):
+    request = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        accounting_lookback_seconds=3600,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected"
+    assert result["code"] == "unknown_field"
+    assert scheduler.invocations() == []
+
+
 def test_observe_binding_zero_or_mismatched_matches_are_inconclusive(scheduler):
     scheduler.set_behavior("squeue", stdout="", exit_code=0)
     mismatched = (

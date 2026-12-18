@@ -2791,6 +2791,44 @@ def test_c01_legacy_parser_rejects_v2_markers_without_version():
         parse_config(raw)
 
 
+def test_c03_inspect_accounting_lookback_default_validated_and_bounded():
+    def policy(raw):
+        snapshot = parse_config(raw).policy_snapshot
+        assert snapshot is not None
+        return snapshot.targets["rosi"].inspect
+
+    raw = _policy_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"] = {"operations": ["jobs"]}
+    assert policy(raw).accounting_lookback_seconds == 86400
+    raw = _policy_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"] = {
+        "operations": ["jobs"],
+        "accounting-lookback-seconds": 3600,
+    }
+    assert policy(raw).accounting_lookback_seconds == 3600
+    raw = _policy_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"] = {
+        "operations": ["jobs"],
+        "accounting-lookback-seconds": 30 * 24 * 60 * 60,
+    }
+    assert policy(raw).accounting_lookback_seconds == 30 * 24 * 60 * 60
+    for bad in (
+        0,
+        -1,
+        True,
+        "3600",
+        1.5,
+        30 * 24 * 60 * 60 + 1,
+    ):
+        raw = _policy_raw()
+        raw["targets"]["rosi"]["slurm"]["inspect"] = {
+            "operations": ["jobs"],
+            "accounting-lookback-seconds": bad,
+        }
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+
 def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
     included = tmp_path / "included.toml"
     included.write_text("config-version = 2\n")

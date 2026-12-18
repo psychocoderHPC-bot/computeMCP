@@ -343,3 +343,129 @@ def test_scancel_unknown_job_errors(fake_slurm_env):
     proc = env.run("scancel", "999")
     assert proc.returncode == 1
     assert "Invalid job id" in proc.stderr
+
+
+def test_squeue_unknown_job_errors_and_legacy_empty_variant(fake_slurm_env):
+    """Real squeue rejects an unknown/purged -j id with bounded nonzero stderr."""
+    env = fake_slurm_env
+    proc = env.run("squeue", "--noheader", "--jobs", "999")
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert "slurm_load_jobs error: Invalid job id specified" in proc.stderr
+    entries = [e for e in env.read_log() if e.get("command") == "squeue"]
+    assert entries[-1]["exit_code"] == 1
+    assert entries[-1]["result"] == "error"
+
+    # Dedicated fixture variant preserves the legacy empty-success behavior.
+    env.set_squeue_missing_job_mode("empty")
+    legacy = env.run("squeue", "--noheader", "--jobs", "999")
+    assert legacy.returncode == 0
+    assert legacy.stdout == ""
+    assert legacy.stderr == ""
+
+
+def test_fake_real_quirks_node_suffixes_gres_partition_list_and_pipe(
+    fake_slurm_env, tmp_path
+):
+    """Fake rows model real sinfo/squeue shapes without claiming captures."""
+    env = fake_slurm_env
+    env.add_partition(
+        "gpu",
+        nodes=[
+            {
+                "name": "n1",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "idle%",
+                "gpus": 4,
+                "gpu_type": "a100",
+                "gres": "gpu:a100:4(S:0,2)",
+                "features": ["gpu"],
+            },
+            {
+                "name": "n2",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "mixed@",
+                "gpus": 4,
+                "gpu_type": "a100",
+                "gres": "gpu:a100:4(S:0,2)",
+                "features": ["gpu"],
+            },
+            {
+                "name": "n3",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "mixed-",
+                "gpus": 0,
+                "features": ["gpu"],
+            },
+        ],
+        max_time_minutes=60,
+    )
+    sinfo = env.run(
+        "sinfo",
+        "-h",
+        "-N",
+        "-o",
+        "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
+    )
+    assert sinfo.returncode == 0, sinfo.stderr
+    lines = sinfo.stdout.splitlines()
+    assert (
+        "n1|gpu|up|01:00:00|1|idle%|96|256000|"
+        "gpu:a100:4(S:0,2)|gpu" in lines
+    )
+    assert (
+        "n2|gpu|up|01:00:00|1|mixed@|96|256000|"
+        "gpu:a100:4(S:0,2)|gpu" in lines
+    )
+    assert "n3|gpu|up|01:00:00|1|mixed-|96|256000||gpu" in lines
+
+    submitted = env.submit(
+        _script(tmp_path),
+        "--partition",
+        "gpu,cpu",
+        "--job-name",
+        "name|with|pipes",
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    queued = env.run("squeue", "-h", "-o", "%i\x1f%T\x1f%P\x1f%j")
+    assert queued.returncode == 0, queued.stderr
+    fields = queued.stdout.strip().split("\x1f")
+    assert len(fields) == 4
+    assert fields[1:] == ["PENDING", "gpu,cpu", "name|with|pipes"]
+
+
+def test_sacct_zoneless_timestamp_mode_optional_fixture(fake_slurm_env):
+    """Zoneless mode models site-local Slurm rendering under helper TZ=UTC."""
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "500",
+                "State": "COMPLETED",
+                "User": "agent",
+                "JobName": "computemcp-job-1",
+                "Comment": "tok-abc123",
+                "Submit": "2026-12-17T11:59:00Z",
+                "Start": "2026-12-17T12:00:00Z",
+                "End": "2026-12-17T12:10:00Z",
+            }
+        ]
+    )
+    utc = env.run("sacct", "-X", "-n", "-P", "-o", "Submit,Start,End")
+    assert utc.returncode == 0, utc.stderr
+    assert utc.stdout == (
+        "2026-12-17T11:59:00Z|2026-12-17T12:00:00Z|2026-12-17T12:10:00Z\n"
+    )
+
+    env.set_sacct_timestamp_mode("zoneless")
+    local = env.run("sacct", "-X", "-n", "-P", "-o", "Submit,Start,End")
+    assert local.returncode == 0, local.stderr
+    assert local.stdout == (
+        "2026-12-17T11:59:00|2026-12-17T12:00:00|2026-12-17T12:10:00\n"
+    )
+    as_json = env.run("sacct", "--json")
+    payload = json.loads(as_json.stdout)
+    assert payload["jobs"][0]["submit"] == "2026-12-17T11:59:00"

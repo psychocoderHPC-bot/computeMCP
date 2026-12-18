@@ -2575,6 +2575,29 @@ def test_v2_build_revision_validation_fail_closed_and_absent_default():
         parse_config(raw)
 
 
+def test_v2_inspect_accounting_lookback_default_validated_and_bounded():
+    raw = _v2_raw()
+    snapshot = parse_config(raw).policy_snapshot
+    assert (
+        snapshot.targets["site"].inspect.accounting_lookback_seconds == 86400
+    )
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"][
+        "accounting-lookback-seconds"
+    ] = 7200
+    snapshot = parse_config(raw).policy_snapshot
+    assert (
+        snapshot.targets["site"].inspect.accounting_lookback_seconds == 7200
+    )
+    for bad in (0, -1, True, "7200", 30 * 24 * 60 * 60 + 1):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"]["inspect"][
+            "accounting-lookback-seconds"
+        ] = bad
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+
+
 def test_proxy_jump_allowed_in_v2_canonical_and_direct_rejected():
     raw = _v2_raw()
     raw["targets"]["site"]["proxy_jump"] = "rosi5"
