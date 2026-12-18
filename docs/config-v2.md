@@ -881,11 +881,15 @@ credentials.
 Queue `provision-env` login and compute lists are independently resolved per
 stage; `COMPUTEMCP_PROVISION_ENV` carries login hooks and the multi-line
 `COMPUTEMCP_COMPUTE_PROVISION_ENV` carries compute hooks. Environments cannot
-inject host code, and previews/inspection/drafts never run either hook. Hooks
-run in non-interactive Bash with a minimal environment. If a hook line starts
-with `module` and `type -t module` is undefined, the provision/job preflight
-fails closed with an actionable error naming the stage and the required
-explicit trusted site initialization line (for example
+inject host code, and previews/inspection/drafts never run either hook. The
+login stage applies its hook once at helper startup before Slurm/prerequisite
+tool detection and explicitly for `attach`/`shell` actions (a guard prevents a
+second evaluation in the same process), so a hook can supply module-only tools
+on `PATH`; the compute stage applies its hook in the batch job. Hooks run in
+non-interactive Bash with a minimal environment. If a hook line starts with
+`module` and `type -t module` is undefined, the provision/job preflight fails
+closed with an actionable error naming the stage and the required explicit
+trusted site initialization line (for example
 `source /etc/profile.d/modules.sh`) before `module load`. Earlier hook lines
 can define the function; the full login environment is never inherited.
 
@@ -943,24 +947,48 @@ change the allocation charge.
   at most 512 bytes, 64 groups, 64 range items and 18-digit range endpoints;
   never expanded), bounded comma-separated partition lists (at most 16 entries),
   array/step id syntax (`42_1`, `42_[1-9]`, `42_[1-9,12-14]`, `42.batch`,
-  `42_1.0`, `42+1`) and documented node-state suffixes (for example `*`, `~`,
-  `#`, `!`, `$`, `@`, `^`, `-`, `%`) mapped to projection-safe flag words. GRES
-  and feature entries split only on top-level commas so commas inside
-  parentheses such as `gpu:a100:4(S:0,2)` stay intact. Malformed ordinary job
-  and binding rows are isolated and skipped with bounded warnings (at most 64
-  skips and 10 warnings, and an all-invalid page fails); any malformed row,
-  array/step row or conflicting row that mentions a managed name/id/token or
-  managed identity remains fail-closed.
-- **States:** state normalization takes the leading token, strips `+`, maps
-  `CANCELED` to `CANCELLED`, ignores ` by <uid>` and parenthetical suffixes;
-  terminal states are `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`,
+  `42_1.0`, `42+1`) and documented node-state suffixes mapped to
+  projection-safe flag words as listed below. GRES and feature entries split
+  only on top-level commas so commas inside parentheses such as
+  `gpu:a100:4(S:0,2)` stay intact. Malformed ordinary job and binding rows are
+  isolated and skipped with bounded warnings (at most 64 skips and 10 warnings,
+  and an all-invalid page fails); any malformed row, array/step row or
+  conflicting row that mentions a managed name/id/token or managed identity
+  remains fail-closed.
+- **Sinfo inventory and node states:** `sinfo -N` accepts one trailing empty
+  `+` segment (`ALLOCATED+`/`ALLOC+` completing flag); other empty or interior
+  `+` segments are malformed. Malformed ordinary sinfo rows are isolated with
+  bounded warnings (at most 64 skipped rows and 10 warnings); an all-malformed
+  page, more than 64 malformed rows or conflicting duplicate node rows fail
+  closed (identical duplicates deduplicate). `configured_node_count`
+  (`partition_node_count`) is computed per partition from distinct accepted
+  node rows; the per-row `%D` field is validated but ignored. Documented
+  node-state suffixes map to projection-safe flags: `*` not_responding, `~`
+  powered_off, `#` powering_up, `!` pending_power_down, `%` powering_down, `$`
+  maintenance, `@` pending_reboot, `^` reboot_issued, `-` planned and `?`
+  degraded. Planned and degraded nodes remain available capacity (counted with
+  idle), while the other suffix flags mark the node unavailable; compact base
+  aliases (`mix`, `alloc`, `comp`, `drng`, `drnd`, `maint`, `resv`, `plnd`,
+  `futr`, `deg`, `pow_dn`, `pow_up`, `pow_dl`, `failg`, `block` and similar)
+  normalize to their full state names.
+- **Association rows:** `own_associations` QoS values may be comma-separated
+  sets; draft/association selection validates each literal entry and
+  intersects each with the approved test policy, never the joined string.
+  Blank, `(null)`, `none`, `unlimited`, `infinite` and `-1` `MaxNodes` values
+  normalize to `max_nodes = null` with `max_nodes_unlimited = true`. Parser
+  version strings remain `sinfo-delimited-v2` and `sacctmgr-delimited-v1`.
+- **States:** state normalization takes the leading token, strips trailing
+  `+`, maps `CANCELED` to `CANCELLED`, ignores ` by <uid>` and parenthetical
+  suffixes; terminal states are `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`,
   `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and
   `REVOKED`; pending are `PENDING`/`CONFIGURING`; running are
-  `RUNNING`/`COMPLETING`; `REQUEUED`, `SUSPENDED` and unknown states stay
-  charged until definitive evidence. Only the recognized bounded missing-job
-  response triggers a bounded own-user sacct fallback; outage, permission
-  failure and ambiguous/missing accounting stay distinct and never become
-  terminal. Binding recovery uses
+  `RUNNING`/`COMPLETING`; requeue variants (`REQUEUED`, `REQUEUE_HOLD`,
+  `REQUEUE_FED`), `SUSPENDED`, `STOPPED`, `RESIZING`, `SIGNALING`, `STAGE_OUT`,
+  `SPECIAL_EXIT`, `POWER_UP_NODE`, `RESV_DEL_HOLD`, `CANCELLING` and unknown
+  states stay charged until definitive evidence. Only the recognized bounded
+  missing-job response triggers a bounded own-user sacct fallback; outage,
+  permission failure and ambiguous/missing accounting stay distinct and never
+  become terminal. Binding recovery uses
   `targets.<name>.slurm.inspect.accounting-lookback-seconds` (integer 1 to
   2592000, default 86400 preserving `now-1days`); the gateway forwards the
   additive OBSERVE field only when widened, and jobs outside the window fail
@@ -1436,7 +1464,10 @@ Authoring checklist:
   `reservation`, unsupported `slurm.sbatch` option names outside the
   provisioning helper allowlist, exact whole-minute stage time values) applies
   to config v2 targets with canonical queue stages, not to base legacy
-  targets.
+  targets. A total `ntasks` value is divided by the allocated node count and
+  must divide evenly to one task per node; `ntasks-per-node` is already a
+  per-node count and must be `1` when `cpus-per-node` maps to
+  `cpus-per-task`.
 - `proxy_jump` is accepted in the config v2 target schema for tunnel transport
   and rejected for direct transport. `native_access` is strict and defaults to
   `false`; explicit opt-in is required as described in
@@ -1511,8 +1542,16 @@ Authoring checklist:
   and accept only explicit-timezone/epoch accounting evidence. The residual
   scheduler verify-to-cancel race is documented, not assumed away.
 - Hook execution uses a minimal non-interactive Bash environment and never
-  inherits the login environment. A bare `module` without explicit trusted
-  initialization fails closed before build/submit/start.
+  inherits the login environment. The login hook applies once at helper startup
+  before Slurm/prerequisite detection and for `attach`/`shell`; a bare `module`
+  without explicit trusted initialization fails closed before prerequisite
+  checks/build/submit/start. Optional gateway Slurm helper settings
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` with alias
+  `COMPUTEMCP_SLURM_HELPER_PATH`, `COMPUTEMCP_SLURM_CONF`) are process
+  environment only; they compose the helper `PATH` (tools dir, site dirs,
+  `/usr/local/bin:/usr/bin:/bin`), derive `HOME` from the account database, map
+  `COMPUTEMCP_SLURM_CONF` to child `SLURM_CONF`, and keep inherited `SLURM_*`
+  stripped.
 - Preview/status and inspection derive capacity from one validated store
   snapshot; unreadable state reports `unavailable` with `state_corrupt` and no
   numeric remaining capacity rather than zero usage. Runner output separates
@@ -1544,7 +1583,7 @@ Authoring checklist:
 | Native host access | `native_access` strict boolean default `false`; bare targets without container, bundle or provision_command reject load; requires no container/bundle/provision_command; rejected for all Slurm targets |
 | Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin |
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
-| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed |
+| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1` (version strings unchanged); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
 | Job record schema | New canonical records persist schema 3 with frozen environment/deployment identity; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers; legacy schema 1/2 records remain readable and are never relabeled. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest` and one-time host-key adoption marker/timestamp |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
@@ -1614,13 +1653,20 @@ Operator-only site validation, separate from repository tests:
   sandbox paths and shared storage.
 - Verify scheduler `sinfo`/`squeue`/`sacct`/`sacctmgr` output formats and site
   wrappers, including parser v4 (`0x1F` squeue/squeue-binding delimiter), pending
-  reasons, multi-node hostlist ranges, bounded comma partition lists, node-state
-  suffixes such as `idle%`/`mixed@`/`down*`, GRES entries with commas inside
-  parentheses, pipe characters in job names/comments, malformed-row isolation
-  warnings, unrelated array/step rows, terminal suffixes (`CANCELLED by <uid>`,
-  `CANCELED`, `DEADLINE`, `BOOT_FAIL`, `REVOKED`), purged-job missing-id stderr,
-  `sacct` submit identity (`JobName`/`Comment`/`Submit`) and missing/unknown
-  accounting behavior. Enable `AccountingStoreFlags=job_comment` so `sacct`
+  reasons, multi-node hostlist ranges, bounded comma partition lists,
+  `ALLOCATED+`/`ALLOC+` and the node-state suffix vocabulary (`*` not
+  responding, `~` powered off, `#` powering up, `!` pending power down, `%`
+  powering down, `$` maintenance, `@` pending reboot, `^` reboot issued, `-`
+  planned, `?` degraded; planned and degraded remain available; compact base
+  aliases), `sinfo -N` malformed-row isolation (64 skips/10 warnings,
+  all-malformed/over-limit/conflicting duplicates fail closed) and distinct-row
+  `configured_node_count`, comma-separated `own_associations` QoS policy
+  intersection and blank/`unlimited` `MaxNodes`, GRES entries with commas
+  inside parentheses, pipe characters in job names/comments, malformed-row
+  isolation warnings, unrelated array/step rows, terminal suffixes
+  (`CANCELLED by <uid>`, `CANCELED`, `DEADLINE`, `BOOT_FAIL`, `REVOKED`),
+  purged-job missing-id stderr, `sacct` submit identity
+  (`JobName`/`Comment`/`Submit`) and missing/unknown accounting behavior. Enable `AccountingStoreFlags=job_comment` so `sacct`
   exposes the `Comment` binding column, confirm the helper's fixed `TZ=UTC`
   matches how the site renders zone-less local timestamps, and validate captured
   sanitized scheduler output offline before enabling. Note that `sacct` and
@@ -1649,9 +1695,16 @@ Operator-only site validation, separate from repository tests:
 - Verify module initialization in both trusted stages: hooks run in
   non-interactive Bash with a minimal environment, so each stage that calls
   `module` must first run its explicit site initialization line (for example
-  `source /etc/profile.d/modules.sh`). Test a fixture where `module` is not
-  pre-defined and confirm the fail-closed message before build/submit; do not
-  inherit the full login environment as a workaround.
+  `source /etc/profile.d/modules.sh`). The login hook applies once at helper
+  startup before Slurm/prerequisite tool detection and explicitly for
+  `attach`/`shell`, so a module-only site can supply `sbatch`, `srun`, `python3`
+  and `flock`; the compute hook applies in the batch job. Test a fixture where
+  `module` is not pre-defined and confirm the fail-closed message before
+  prerequisite checks/build/submit; do not inherit the full login environment as
+  a workaround. Also verify gateway helper environment wiring
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
+  `COMPUTEMCP_SLURM_CONF`), `HOME` derivation from the account database, and
+  stripped inherited `SLURM_*`.
 - Verify the protected host identity boundary on a controlled deployment:
   `<image-dir>/identity/dropbear_ed25519_host_key` is operator-owned regular
   `0600` in a `0700` directory outside templates/writable sandboxes, bound

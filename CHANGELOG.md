@@ -206,6 +206,18 @@ semantic versioning.
 
 ### Changed and compatibility notes
 
+- Managed config v2 `slurm.sbatch` stages now accept only the provisioning
+  helper allocation allowlist: unsupported names such as `requeue`,
+  `mail-type` and `chdir` fail at config load, preview and plan, while base
+  legacy non-policy `sbatch` syntax remains permissive. A total `ntasks` is
+  divided by the allocated node count and must divide evenly to one task per
+  node; `ntasks-per-node` is a per-node count. The managed Slurm parser emits
+  corrected node-state flags, availability and partition counts under the
+  unchanged `sinfo-delimited-v2` and `sacctmgr-delimited-v1` version strings:
+  planned and degraded nodes remain available capacity, `sinfo -N` node counts
+  derive from distinct accepted rows, and blank or unlimited `MaxNodes` reports
+  `max_nodes = null` with `max_nodes_unlimited = true`. Consumers that relied
+  on the old suffix labels or per-row `%D` counts should update expectations.
 - Config v2 is required for all managed Slurm policy and never mixed:
   entry-only `config-version = 2`; a versionless file with any v1 policy key or
   v2-only marker fails closed naming `config-version = 2`. Base legacy
@@ -416,6 +428,37 @@ semantic versioning.
 
 ### Fixed
 
+- Slurm inventory parsing accepts `ALLOCATED+`/`ALLOC+` completing states,
+  maps node-state suffixes per Slurm's table (`*` not_responding, `~`
+  powered_off, `#` powering_up, `!` pending_power_down, `%` powering_down, `$`
+  maintenance, `@` pending_reboot, `^` reboot_issued, `-` planned, `?`
+  degraded) with compact base aliases, and counts planned/degraded nodes as
+  available capacity. Malformed `sinfo -N` rows are isolated with bounded
+  limits (at most 64 skips and 10 warnings) while all-malformed, over-limit and
+  conflicting duplicate pages fail closed; partition node counts derive from
+  distinct accepted rows, and `own_associations` splits comma-separated QoS
+  lists and intersects each literal entry with the test policy.
+- Managed Slurm helper environment and transport: the gateway wires
+  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
+  `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` into direct and
+  mux helper launches, composes scheduler `PATH` from trusted tools/site
+  directories plus fixed system directories, derives `HOME` from the account
+  database, exports `SLURM_CONF`, and strips inherited `SLURM_*`. Batch and
+  container scripts append missing fixed system directories to `PATH`, and the
+  batch script recovers a stripped `HOME`. Login provision hooks run once
+  before Slurm/prerequisite detection and for `attach`/`shell`. `TEST_ONLY`
+  parses estimates from sanitized stdout and stderr combined and rejects any
+  completed non-zero test-only exit instead of treating it as inconclusive.
+- Federation cluster scoping and legacy job states: scancel, sacct recovery,
+  relay and shell `srun` carry the tracked `--clusters=<cluster>`, the attach
+  reuse key includes it, and legacy observe/provision distinguish state-query
+  failures as `unavailable` (never terminal) while requeue, signal, stage,
+  reservation-hold, suspend, canceling, power-up, `SPECIAL_EXIT` and unknown
+  states stay non-terminal.
+- Managed sbatch option and task-layout validation rejects unsupported option
+  names at config load, preview and plan verification, and computes effective
+  tasks per node from a total `ntasks` divided by the node count with
+  divisibility and one-task-per-node enforcement.
 - Scheduler query/cancel no longer reselect a job by non-unique numeric id;
   exact managed record identity and binding evidence are required. Config v2
   direct/mux dials use the frozen `container_user` instead of a route/target

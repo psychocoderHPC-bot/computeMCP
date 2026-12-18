@@ -353,15 +353,25 @@ Safety rules for managed Slurm:
   `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED` are terminal.
 - `TEST_ONLY` exposes integer epoch `estimated_start` or null plus validated
   public `estimate_status` (`parsed`/`absent`/`unparseable`; legacy/malformed
-  missing or unrecognized status normalizes to `unknown`), and CLI test-only
-  text renders `estimate_status:`. Runner output separates machine stdout from
-  bounded sanitized stderr `diagnostics`, and helper capabilities add
-  `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate`,
-  `build_manifest_v2` and parser v4 (`computemcp-slurm-ops-parser-v4`) with
-  per-scheduler `parser_versions`. Parser v4 uses unit-separated (`0x1F`)
-  squeue rows, isolates malformed ordinary rows with bounded warnings while
-  managed rows fail closed, accepts bounded partition lists and documented
-  node-state suffixes, and splits GRES only outside parentheses. Mux honors
+  missing or unrecognized status normalizes to `unknown`), parses the estimate
+  from sanitized stdout+stderr and treats any completed non-zero test-only exit
+  as rejected; CLI test-only text renders `estimate_status:`. Runner output
+  separates machine stdout from bounded sanitized stderr `diagnostics`, and
+  helper capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate`, `build_manifest_v2` and parser v4
+  (`computemcp-slurm-ops-parser-v4`) with per-scheduler `parser_versions`.
+  Parser v4 uses unit-separated (`0x1F`) squeue rows, isolates malformed
+  ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
+  over-limit and conflicting duplicate pages fail closed) while managed rows
+  fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
+  documented node-state suffixes (`*` not responding, `~` powered off, `#`
+  powering up, `!` pending power down, `%` powering down, `$` maintenance, `@`
+  pending reboot, `^` reboot issued, `-` planned, `?` degraded; planned and
+  degraded remain available; compact base aliases), derives `sinfo -N`
+  partition counts from distinct accepted rows via `configured_node_count`,
+  splits GRES only outside parentheses, and matches comma-separated
+  `own_associations` QoS entries per literal policy intersection (blank
+  `MaxNodes` unlimited). Parser version strings remain unchanged. Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
   accounting time or out-of-window/zone-less evidence is unavailable, never
@@ -472,9 +482,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   architecture, canonical source identity where mutable OCI tags are verified
   false, and `build-revision`); capability `build_manifest_v2` gates new builds
   and old generations remain for running jobs. Hook module initialization is
-  operator policy: trusted login/compute hooks must initialize the module
-  system explicitly (for example `source /etc/profile.d/modules.sh`) before
-  `module load`; never inherit the full login environment. Fakeroot container
+  operator policy: login hooks apply once at helper startup before
+  Slurm/prerequisite detection and for `attach`/`shell`, trusted
+  login/compute hooks must initialize the module system explicitly (for example
+  `source /etc/profile.d/modules.sh`) before `module load`, and the full login
+  environment is never inherited. Fakeroot container
   host identity lives outside writable layers in an operator-only `0700`/`0600`
   directory containing `dropbear_ed25519_host_key`, bound read-only at
   `/computemcp-identity`; you must not access or
@@ -507,7 +519,11 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   Do not relax host-key checks. Container provisioning supports multi-line compute hooks
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) separately from login
   hooks; agents never supply or inject hook lines, and hooks must use explicit
-  trusted module-system initialization (no full login environment).
+  trusted module-system initialization (no full login environment). Login hooks
+  apply once before Slurm/prerequisite detection and for `attach`/`shell`;
+  optional gateway helper environment (`COMPUTEMCP_SLURM_TOOLS_DIR`,
+  `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
+  `COMPUTEMCP_SLURM_CONF`) is operator process configuration, not agent input.
 - Base legacy non-policy behavior above remains for legacy targets; config v2
   is required for all managed Slurm policy and there is no migration tool.
   Read [docs/config-v2.md](../../docs/config-v2.md) for the full v2 schema,

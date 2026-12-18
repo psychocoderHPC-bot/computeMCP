@@ -38,7 +38,10 @@ fixed interface; there is no generic `EXEC` operation.
   `--export`, `--get-user-env`, arrays, dependencies, reservations, license and
   plugin flags, `#SBATCH` lines in the script) and the renderer revision before
   invoking fixed `sbatch` with the script on stdin.  A failed test never falls
-  back to a submission.  `SUBMIT` additionally requires the additive
+  back to a submission.  The helper's allowed `sbatch` option names match the
+  config v2 managed-stage allowlist; unsupported names (for example `requeue`,
+  `mail-type`, `chdir`) are rejected as `forbidden_option`.  `SUBMIT`
+  additionally requires the additive
   `sbatch_argv`/`sbatch_script` fields, `--parsable`, a matching
   `--comment=<correlation_token>`, the exact allowlisted per-job `settings`
   mapping, `settings_path` and `renderer_revision`.  It verifies the script is
@@ -48,8 +51,10 @@ fixed interface; there is no generic `EXEC` operation.
   settings file; any prepare/settings/binding failure is rejected without
   calling `sbatch`.  `ATTACH` and `DETACH` require the same frozen settings:
   `ATTACH` verifies the protected settings file and runs the fixed login
-  `attach` stage without replaying hooks or rebuilding the container, returning
-  node/relay/container endpoints; `DETACH` stops the relay only.  `OBSERVE`
+  `attach` stage (which applies the configured login hook once for this helper
+  invocation, guarded against a second evaluation in the same process) without
+  rebuilding the container, returning node/relay/container endpoints; `DETACH`
+  stops the relay only.  `OBSERVE`
   uses fixed `squeue` with a `sacct` fallback; when `scheduler_id` is unknown it
   accepts the gateway-generated managed binding (`managed_job_id` plus
   `correlation_token`) and queries only the authenticated user's jobs with
@@ -75,14 +80,41 @@ fixed interface; there is no generic `EXEC` operation.
   `jobs`/`diagnose` and binding-recovery rows.  `sinfo-delimited-v2` and
   `sacct-delimited-v3` cover inventory and accounting, `sacctmgr-delimited-v1`
   covers association inventory and `sbatch-delimited-v1` covers submission
-  acknowledgment parsing.  State normalization maps leading tokens,
-  strips `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`, with
-  terminal states `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`,
-  `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE`; requeue/suspend and
-  unknown states stay non-terminal.  Accounting rows include
-  `Submit,JobName,Comment` (binding rows include `Cluster`) and normalize
-  timestamps with explicit `Z`/offsets or numeric epochs to canonical UTC ISO
-  with preserved fractional precision; missing/unparseable times remain null.
+  acknowledgment parsing.  Job state normalization maps leading tokens,
+  strips trailing `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`,
+  with terminal states `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`,
+  `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and
+  `REVOKED`; requeue, signal, stage, reservation-hold, suspend, canceling,
+  power-up, `SPECIAL_EXIT` and unknown states stay non-terminal.  Accounting
+  rows include `Submit,JobName,Comment` (binding rows include `Cluster`) and
+  normalize timestamps with explicit `Z`/offsets or numeric epochs to canonical
+  UTC ISO with preserved fractional precision; missing/unparseable times remain
+  null.
+* `sinfo -N` inventory parsing and association rows:
+  - accepts a single trailing empty `+` segment (`ALLOCATED+`/`ALLOC+`
+    completing flag); other empty or interior `+` segments are malformed;
+  - isolates malformed ordinary rows with bounded warnings (at most 64 skipped
+    rows and 10 warnings); an all-malformed page, more than 64 malformed rows or
+    conflicting duplicate node rows fail closed (identical duplicates
+    deduplicate);
+  - computes `partition_node_count` per partition from distinct accepted node
+    rows and validates but ignores the per-row `%D` field; a skipped row can
+    temporarily undercount a partition;
+  - maps node-state suffixes to projection-safe flags: `*` not_responding,
+    `~` powered_off, `#` powering_up, `!` pending_power_down, `%` powering_down,
+    `$` maintenance, `@` pending_reboot, `^` reboot_issued, `-` planned and
+    `?` degraded.  Planned and degraded remain available capacity; the other
+    suffix flags mark the node unavailable.  Compact base aliases (`mix`,
+    `alloc`, `comp`, `drng`, `drnd`, `maint`, `resv`, `plnd`, `futr`, `deg`,
+    `pow_dn`, `pow_up`, `pow_dl`, `failg`, `block` and similar) normalize to
+    their full state names;
+  - accepts comma-separated `sacctmgr` QoS lists as separate literal entries
+    for draft/test-policy selection (each entry validated and intersected,
+    never the joined string), and normalizes blank, `(null)`, `none`,
+    `unlimited`, `infinite` and `-1` `MaxNodes` values to `max_nodes = null`
+    with `max_nodes_unlimited = true`.
+  Parser version strings remain `sinfo-delimited-v2` and
+  `sacctmgr-delimited-v1`.
 * `OBSERVE` with a known scheduler id treats only squeue's bounded single-id
   invalid-job response as a purged job and performs bounded own-user `sacct`
   accounting lookup; controller outage (`scheduler_unavailable`), permission
@@ -92,14 +124,27 @@ fixed interface; there is no generic `EXEC` operation.
 * `TEST_ONLY` never requires settings or creates submission side effects.
   Successful test-only records carry `diagnostics` from sanitized stderr plus
   `estimated_start` (integer epoch or null) and
-  `estimate_status` (`parsed`/`absent`/`unparseable`); the gateway public result
-  validates this closed enum and normalizes legacy or malformed missing or
-  unrecognized status to `unknown` (preserving a valid epoch).
-* Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
-  `LC_ALL=C`, `TZ=UTC`) and no shell.  The default search directories are
-  `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory
-  `COMPUTEMCP_SLURM_TOOLS_DIR` to replace them.  Inherited `SLURM_*`,
-  `SBATCH_*`, loader and shell startup variables are stripped.
+  `estimate_status` (`parsed`/`absent`/`unparseable`); the estimate line is
+  parsed from sanitized stdout and stderr combined (Slurm 22.05/23.02/24.05
+  write it to stderr) with ANSI CSI sequences stripped.  The gateway public
+  result validates this closed enum and normalizes legacy or malformed missing
+  or unrecognized status to `unknown` (preserving a valid epoch).  Any completed
+  non-zero test-only exit that is not a timeout or exec error is a definitive
+  `rejected`/`scheduler_rejected`, even with an unfamiliar site diagnostic.
+* Each scheduler child runs with a fixed clean environment (`PATH`, `HOME`,
+  `LANG=C`, `LC_ALL=C`, `TZ=UTC`, optional `SLURM_CONF`) and no shell.  The
+  helper composes `PATH` from `COMPUTEMCP_SLURM_TOOLS_DIR` (one checked trusted
+  absolute directory, first), `COMPUTEMCP_SLURM_PATH` (checked colon-separated
+  trusted absolute site directories), then `/usr/local/bin:/usr/bin:/bin`,
+  deduplicated.  `HOME` is derived from the helper account's `passwd` entry and
+  never inherited.  `COMPUTEMCP_SLURM_CONF` (one checked absolute file path) is
+  exported to scheduler children as `SLURM_CONF`; inherited `SLURM_*`,
+  `SBATCH_*`, loader and shell startup variables are stripped.  Invalid
+  tools/site/conf settings fail closed as `tool_path_invalid`.  The gateway
+  reads these variables from its own process environment (no TOML fields),
+  accepts `COMPUTEMCP_SLURM_HELPER_PATH` as an alias for
+  `COMPUTEMCP_SLURM_PATH`, and wires them into direct helper launches and the
+  persistent mux helper.
 * stdout and stderr are drained concurrently under one shared byte budget and
   wall-clock deadline; the whole child process group is terminated on timeout,
   truncation or cancellation.  Machine records are parsed from stdout only;
@@ -269,6 +314,16 @@ The Apptainer configure step uses `python3` on the login node, so Python 3
 remains a login node requirement even though the argument bridge itself is pure
 Bash.  Compute nodes need the same runtime and `python3`.
 
+`computemcp-provision.sh` applies `COMPUTEMCP_PROVISION_ENV` once at startup
+before Slurm/prerequisite tool detection, and explicitly before the `attach`
+and `shell` actions (a guard prevents a second evaluation in the same process),
+so a login hook can put module-only `sbatch`, `srun`, `python3` and `flock` on
+`PATH`.  `computemcp-job.sh` and `computemcp-container.sh` append
+`/usr/local/bin`, `/usr/bin` and `/bin` to `PATH` only when missing;
+`computemcp-job.sh` recovers `HOME` from the account database when a
+restrictive export policy strips it, while `computemcp-container.sh` keeps the
+caller's `HOME` behavior.
+
 ### Apptainer prerequisites
 
 `computemcp-container.sh` probes Apptainer before `build`/`configure`/`start`
@@ -379,6 +434,15 @@ helper parses both with `mapfile -t` into Bash arrays and never uses `eval` or
 unquoted expansion.  `sbatch` and `srun` stay separate stages: the helper never
 copies submission options into the job step.
 
+Separately, the gateway reads optional Slurm helper settings from its own
+process environment and wires them into the typed helper and mux (no TOML
+field): `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
+`COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF`.  The helper
+composes scheduler `PATH` from those trusted directories plus
+`/usr/local/bin:/usr/bin:/bin`, derives `HOME` from the account `passwd` entry,
+exports `COMPUTEMCP_SLURM_CONF` to children as `SLURM_CONF`, and strips
+inherited `SLURM_*`.
+
 ## Storage layout
 
 By default the helper uses
@@ -442,20 +506,34 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   or generated) and passes it as `--comment=<token>`, so a crash between
   acceptance and id persistence is recoverable.
 * `observe` reads `squeue` and the job's readiness file and prints
-  `STATE pending|starting|ready|terminal` without blocking.  It falls back to
-  `sacct` when `squeue` no longer shows the id; a purged or unknown id is
-  `terminal` so a quota slot cannot stick.
+  `STATE pending|starting|ready|terminal` without blocking, plus
+  `STATE unavailable` when a scheduler state query fails (never terminal).
+  It falls back to `sacct` when `squeue` no longer shows the id; only a proven
+  absent row from successful queries (or a tracked id with no `sacct` installed
+  after a successful empty `squeue`) is `terminal` so a quota slot cannot
+  stick.  Requeue, signal, stage, reservation-hold, suspend, canceling,
+  power-up, `SPECIAL_EXIT` and unknown native states map to `starting`, so a
+  transient state or future Slurm token never releases quota.
 * `attach` polls until the job publishes readiness, starts (or reuses) this
   job's login-node relay, verifies the endpoint and prints
-  `ENDPOINT 127.0.0.1:<port>`.  If the persisted id was lost, `observe`,
-  `attach` and `cancel` recover it from the token via `squeue`/`sacct`
-  comments before doing anything else.
-* `cancel` runs an explicit `scancel` for the tracked job and stops its relay.
+  `ENDPOINT 127.0.0.1:<port>`.  It applies the login provision hook once before
+  dependency checks, refuses `unavailable` or unknown scheduler state, and
+  scopes squeue, accounting and relay `srun` with
+  `--clusters=<tracked cluster>` when `sbatch --parsable` returned one; the
+  relay start key includes the tracked cluster.  If the persisted id was lost,
+  `observe`, `attach` and `cancel` recover it from the token via
+  `squeue`/`sacct` comments before doing anything else.
+* `cancel` runs an explicit `scancel` for the tracked job, scoped with
+  `--clusters=<tracked cluster>` when known, and stops its relay.
 * `detach` / `teardown` stop only the relay.  They never call `scancel`; the
   Slurm job and its durable files keep running.
 * `provision` is the legacy synchronous `submit` + `attach` used by the current
-  gateway.  `stop`/`close` stop a direct container and detach (never cancel) a
-  Slurm job.
+  gateway.  Reuse accepts only a tracked `PENDING`, `RUNNING` or `CONFIGURING`
+  job; a state-query failure refuses reuse and resubmission, while proven
+  absence resubmits.  `stop`/`close` stop a direct container and detach (never
+  cancel) a Slurm job.
+* `shell` applies the login provision hook once before locating `srun` and
+  passes `--clusters=<tracked cluster>` when known.
 
 The job id can be passed as the second argument or in `COMPUTEMCP_JOB_ID`; it
 is an opaque computeMCP identity, not the numeric Slurm id.  Each job gets a
@@ -539,14 +617,16 @@ start survives `--export=NONE` or a custom export policy.  The settings file
 carries the resolved absolute paths and the site hooks
 `COMPUTEMCP_PROVISION_ENV` / `COMPUTEMCP_COMPUTE_PROVISION_ENV` (one
 `source`/`module load` line per newline).  The helper applies the login lines
-on the login node before the first Python/runtime operation and the batch
-script applies the compute lines on the compute node, where the login-node
-module environment does not propagate.  Each stage runs in non-interactive
-Bash with a minimal environment; if a hook line invokes `module` before the
-module system is initialized in that shell, it fails closed with an actionable
-message naming the required explicit site initialization line (for example
-`source /etc/profile.d/modules.sh`).  The batch script uses no PTY, and the
-relay's `srun --connect` steps use no PTY either.
+once at startup before Slurm/prerequisite tool detection and explicitly for
+`attach`/`shell` actions (the guard prevents duplicate evaluation in one
+process), and the batch script applies the compute lines on the compute node,
+where the login-node module environment does not propagate.  Each stage runs in
+non-interactive Bash with a minimal environment; if a hook line invokes
+`module` before the module system is initialized in that shell, it fails
+closed with an actionable message naming the required explicit site
+initialization line (for example `source /etc/profile.d/modules.sh`).  The
+batch script uses no PTY, and the relay's `srun --connect` steps use no PTY
+either.
 
 ## Relay port allocation
 

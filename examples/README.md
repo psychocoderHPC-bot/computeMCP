@@ -110,7 +110,13 @@ The fixture demonstrates explicit module-system initialization in login/compute
 hooks, a recipe `build-revision` overridden locally for the development
 environment, nested queue `[limits]` tables, commented optional keys with
 short docs hints, and comments for the protected fakeroot host-identity
-boundary, pending-trust operator adoption and readiness fields. All shipped TOML examples set explicit target provisioning
+boundary, pending-trust operator adoption and readiness fields. Login hooks run
+once at helper startup before Slurm/prerequisite detection and for
+`attach`/`shell`; managed `sbatch` keys are limited to the provisioning helper
+allowlist and a total `ntasks` must divide evenly by the node count. Optional
+Slurm helper wiring (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` or
+`COMPUTEMCP_SLURM_HELPER_PATH`, `COMPUTEMCP_SLURM_CONF`) is gateway process
+environment only, not TOML. All shipped TOML examples set explicit target provisioning
 (container/bundle or manual provision command); a non-Slurm native host needs
 the explicit `native_access = true` opt-in and runs unsandboxed as the
 non-root `container_user`. Site-dependent checks are fake-tested only.

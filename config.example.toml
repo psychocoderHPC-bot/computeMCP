@@ -47,6 +47,16 @@
 # COMPUTEMCP_STATE_DIR, then <config-dir>/state. There is no temporary fallback.
 # The root is local to the gateway; Slurm jobs keep their cluster-side state
 # under <storage-root>/<target>/state/jobs/<job_id>/ on the cluster.
+#
+# Optional managed Slurm helper environment (gateway process environment, not
+# TOML keys): COMPUTEMCP_SLURM_TOOLS_DIR (one existing absolute tools
+# directory), COMPUTEMCP_SLURM_PATH (colon-separated existing absolute site
+# directories; COMPUTEMCP_SLURM_HELPER_PATH is accepted as an alias) and
+# COMPUTEMCP_SLURM_CONF (absolute slurm.conf exported to scheduler children as
+# SLURM_CONF). The helper composes PATH = tools dir, site dirs,
+# /usr/local/bin:/usr/bin:/bin, derives HOME from the account passwd entry, and
+# keeps inherited SLURM_* stripped. Invalid/missing configured paths fail
+# closed as tool_path_invalid.
 [server]
 # Bind address. On the host that Terok/Podman reaches via
 # host.containers.internal this is typically the host-side gateway address
@@ -374,10 +384,12 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # # and defaults to <container.storage-root>/bundle.  auto-deploy = true
 # # (default) uploads when the content marker differs; set it to false to pin
 # # the copy already deployed on the login node, even after a gateway upgrade.
-# # provision-env is an optional array of shell lines run on the remote before
-# # the container runtime is used (once on the login/route node before build and
-# # again inside the container-start path on the job node); an empty array is a
-# # no-op.  With a bundle block, provision_command is not required.
+# # provision-env is an optional array of shell lines run in non-interactive
+# # Bash with a minimal environment. Login lines apply once at helper startup
+# # before Slurm/prerequisite tool detection and for attach/shell actions, so
+# # they can put module-provided tools on PATH; compute lines apply inside the
+# # container-start path on the job node. An empty array is a no-op. With a
+# # bundle block, provision_command is not required.
 # [targets.myTargetHost-slurm.bundle]
 # source = "computemcp-container"
 # # deploy-dir = "/scratch/USER/computemcp/bundle"
@@ -407,7 +419,11 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # # Manual submission options.  Keys are Slurm option names without leading --;
 # # values are a string/integer (rendered --key=value), a boolean (true emits
 # # --key, false omits) or an array (repeated --key=value).  Protocol options
-# # the helper owns (parsable, quiet, wrap) are rejected here.
+# # the helper owns (parsable, quiet, wrap) are rejected here.  Managed config
+# # v2 sbatch stages accept only the provisioning helper allocation allowlist;
+# # unsupported names (requeue, mail-type, chdir, ...) fail load/preview/plan,
+# # while base legacy non-policy targets keep open-ended names.  A total ntasks
+# # is divided by the node count and must divide evenly to one task per node.
 # # The dedicated `account` key is the scheduler account passed as
 # # `sbatch -A`/`--account`; an empty string or an omitted key emits no
 # # --account argument at all.
@@ -418,6 +434,7 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # mem = "100G"           # fixed memory; when a manual option is present the
 #                        # memory-per-node mapping is refused (conflict error)
 # ntasks-per-node = 1    # = 1 so the cpus-per-task mapping below is valid
+#                        # (a total ntasks must divide evenly by node count)
 #
 # # Calculated values -> scheduler options.  Keys are the calculated fields
 # # (nodes, gpus-per-node, cpus-per-node, memory-per-node, exclusive) and the
@@ -542,8 +559,8 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # helper skips sbatch/srun, builds or reuses the container on the route node,
 # and starts it there.  There is no node/allocation/slurm block, and
 # provision_command is not required: a [targets.X.bundle] block supplies the
-# provisioning path.  provision-env runs the site setup before the runtime is
-# used.
+# provisioning path.  provision-env login lines run the site setup once at
+# helper startup before Slurm/prerequisite detection and for attach/shell.
 # ---------------------------------------------------------------------------
 # [targets.myTargetHost-docker]
 # ssh_targets = ["myTargetHost-docker"]  # a plain SSH route, no scheduler
@@ -681,8 +698,10 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #
 # [targets.myTargetHost-v2.bundle]
 # source = "computemcp-container"
-# # Hooks run in non-interactive Bash with a minimal environment. Initialize the
-# # site module system explicitly in each trusted stage; a bare `module` fails
+# # Hooks run in non-interactive Bash with a minimal environment. Login hooks
+# # apply once at helper startup before Slurm/prerequisite detection and for
+# # attach/shell; compute hooks apply in the batch job. Initialize the site
+# # module system explicitly in each trusted stage; a bare `module` fails
 # # closed. Never inherit the full login environment.
 # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 #
@@ -1026,8 +1045,12 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   parser version is computemcp-slurm-ops-parser-v4 with parser_versions for
 #   sinfo-delimited-v2, squeue-delimited-v4, sacct-delimited-v3,
 #   sacctmgr-delimited-v1, squeue-binding-v3, sacct-binding-v3 and
-#   sbatch-delimited-v1; scheduler
-#   children run with fixed TZ=UTC and stdout/stderr are drained separately. Roll back by freezing
+#   sbatch-delimited-v1 (version strings unchanged despite corrected node-state
+#   suffix flags, sinfo partition counts, comma-QoS associations and blank
+#   MaxNodes normalization); scheduler
+#   children run with fixed TZ=UTC (estimate lines parsed from sanitized
+#   stdout+stderr, completed nonzero test-only exits rejected) and
+#   stdout/stderr are drained separately. Roll back by freezing
 #   new admissions/probes, reconciling/draining active jobs, then restoring
 #   compatible config/clients; never restore a stale quota snapshot over live
 #   allocations, never delete job state/deployment directories, and keep the

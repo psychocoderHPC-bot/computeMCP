@@ -89,6 +89,16 @@ Then run `systemctl --user daemon-reload` and
 A gateway configuration reload does not apply unit changes. Do not change the
 ownership or permissions of system SSH configuration files to work around this.
 
+Optional managed Slurm helper wiring is read from the gateway process
+environment, not TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`
+(alias `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` for direct
+helper and mux launches. The helper composes scheduler `PATH` (tools directory,
+site directories, `/usr/local/bin:/usr/bin:/bin`), derives `HOME` from the
+account database, maps `COMPUTEMCP_SLURM_CONF` to child `SLURM_CONF`, and keeps
+inherited `SLURM_*` stripped. Under systemd set these in the unit environment
+or an `EnvironmentFile`; see
+[configuration.md section 17](configuration.md#17-environment-variables).
+
 ### SSH agents under systemd
 
 The shipped user service is agent-neutral: it neither starts an SSH agent nor
@@ -316,6 +326,15 @@ the response can be `pending`; it does not promise that container SSH answers
 immediately. The response reports `state` and `route_state` for the route and
 `job_state` (with the nested `job`) for the shared job. On a non-Slurm Docker
 target `target-connect` keeps its old ready-container behavior.
+
+Legacy bundle stages report `pending`, `starting`, `ready` and `terminal`;
+`observe` also reports `STATE unavailable` when a squeue or accounting state
+query fails, which is never treated as terminal. Requeue, signal, stage,
+reservation-hold, suspend, canceling, power-up, `SPECIAL_EXIT` and unknown
+native states stay `starting`, and a tracked `provision` reuse refuses on query
+errors instead of resubmitting. When `sbatch --parsable` returns a federation
+cluster, legacy observe/cancel and shell `srun` carry
+`--clusters=<cluster>` and the relay receives the tracked cluster.
 
 A `--dry-run` on `target-open`, `target-shared`, `target-sbatch`,
 `target-connect`, or `target-refresh` renders the allocation and exits. It does
@@ -1317,9 +1336,12 @@ shield:
   apply to every alias job.
 - Scheduler row parsing uses unit-separated projection rows with bounded
   per-row isolation: malformed ordinary rows are skipped with bounded warnings
-  while managed identities fail closed; partition lists, node-state suffixes
-  and depth-aware GRES parsing are bounded. Mux honors validated `timeout_s`
-  for every typed operation.
+  while managed identities fail closed; all-malformed/over-limit pages and
+  conflicting duplicates fail closed; partition lists, node-state suffixes,
+  `ALLOCATED+`/`ALLOC+`, depth-aware GRES parsing and distinct-row `sinfo -N`
+  partition counts are bounded. Planned and degraded node-state suffixes remain
+  available capacity; the remaining suffix flags mark nodes unavailable. Mux
+  honors validated `timeout_s` for every typed operation.
 - Operator job release is admin-only, audited with operator, reason and
   scheduler evidence, refuses records with a scheduler id, and runs a fresh
   binding check before releasing a confirmed-absent `submission_unknown` record.

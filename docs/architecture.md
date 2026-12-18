@@ -110,7 +110,12 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `--test-only` validation and managed lifecycle calls use the fixed
   `computemcp-slurm-ops.py` helper (or mux protocol v3 typed streams) with
   typed JSON, fixed executable paths, fixed scheduler templates, a clean
-  environment (`TZ=UTC`) and bounded output/timeouts. The runner drains stdout
+  environment (`TZ=UTC`) and bounded output/timeouts. Optional gateway-process
+  `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
+  `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF` prepend trusted
+  tool/site directories to helper and scheduler `PATH`, derive `HOME` from the
+  account database, map the explicit conf to `SLURM_CONF`, and keep inherited
+  `SLURM_*` stripped. The runner drains stdout
   and stderr concurrently, parses machine records only from stdout and
   sanitizes stderr into bounded diagnostics; there is no generic remote shell
   operation for agent input and no fallback from a test to a live submission.
@@ -121,9 +126,15 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   deployed manifests without `managed_binding_v1` or parser v4 fail closed
   without numeric cancel fallback. Scheduler output is parsed from
   unit-separated (`0x1F`) projections with bounded per-row isolation (ordinary
-  malformed rows skipped with bounded warnings; managed rows fail closed),
-  bounded comma-separated partition lists, documented node-state suffixes and
-  depth-aware GRES splitting. Mux honors validated `timeout_s` for every typed
+  malformed rows skipped with bounded warnings; all-malformed/over-limit pages
+  and conflicting duplicates fail closed; managed rows fail closed), bounded
+  comma-separated partition lists, `ALLOCATED+`/`ALLOC+`, documented node-state
+  suffixes (planned and degraded remain available capacity), depth-aware GRES
+  splitting, distinct-row `sinfo -N` partition counts, and comma-QoS
+  `own_associations` with blank `MaxNodes` unlimited. The legacy bundle
+  `observe` reports `unavailable` on query failures (never terminal), keeps
+  requeue/signal/stage/resv/unknown states non-terminal, and threads a tracked
+  federation cluster through observe, cancel, relay and shell `srun`. Mux honors validated `timeout_s` for every typed
   operation (managed lifecycle requests default to 900 s, all other operations
   to the bounded 15 s transport default when omitted). Config v2 jobs dial
   their frozen `container_user`/pin for direct

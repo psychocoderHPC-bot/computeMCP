@@ -833,7 +833,7 @@ without `client_key` or `client_public_key` is a load error.
 | `source` | required (when this block is present) | string | Bundle identifier shipped in the `compute_mcp.bundles` package. Both names resolve to the same directory and digest. | `"computemcp-container"` (canonical) or `"computemcp-slurm"` (legacy alias) | required |
 | `deploy-dir` | optional (conditionally mandatory if `container.storage-root` is not set) | string | Remote directory on shared storage where the bundle is deployed. Must be absolute or start with `$HOME`/`~` (the remote helper expands `~`/`$HOME`). | e.g. `"/scratch/aaa/computemcp/bundle"`, `"$HOME/computemcp/bundle"` | not set → derived from `container.storage-root` + `/bundle` |
 | `auto-deploy` | optional | bool | Upload the bundle when the remote hash marker differs. `false` pins the existing copy and logs a warning when the marker is absent. | `true` / `false` | `true` |
-| `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote **before** the container runtime is used. Non-empty; no NUL or carriage return. Hooks run in non-interactive Bash with a minimal environment. If a line begins with `module` while the module system is undefined, the helper fails closed before build/submit/start with an actionable message naming the stage; add an explicit trusted site initialization line first (for example `source /etc/profile.d/modules.sh`). The full login environment is never inherited. In config v2 the queue `provision-env` table separates `login` and `compute` lists and only the selected build stage's hooks feed the build manifest setup digest. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
+| `provision-env` | optional (requires `transport = "tunnel"`) | array of strings | Shell lines executed on the remote in non-interactive Bash with a minimal environment. The login stage applies `COMPUTEMCP_PROVISION_ENV` once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; the job stage applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` on the compute node. Non-empty; no NUL or carriage return. If a line begins with `module` while the module system is undefined, the helper fails closed before prerequisite checks/build/submit with an actionable message naming the stage; add an explicit trusted site initialization line first (for example `source /etc/profile.d/modules.sh`). The full login environment is never inherited. In config v2 the queue `provision-env` table separates `login` and `compute` lists and only the selected build stage's hooks feed the build manifest setup digest. | e.g. `["export CUDA_HOME=/usr/local/cuda-12.4"]` | `()` (no hooks) |
 
 Unknown keys under `[targets.<name>.bundle]` are a load error. When the bundle
 is present, `COMPUTEMCP_SSH_PUBLIC_KEY` (from `client_public_key` or `client_key`) and
@@ -1111,6 +1111,21 @@ binary fallback.
 | `COMPUTEMCP_SSH_USER` | operator (exported on the gateway host) | gateway dial path | Alternate login account inside the container when `container_user` is not set in the target (system/global resolution). For canonical config v2 managed jobs, the frozen deployment-identity `container_user` and pin drive the per-job dial and never fall back to this global default. Emits into the provisioner contract (see below) only when a container or bundle block is present. |
 | `COMPUTEMCP_STATE_DIR` | operator (exported on the gateway host) | gateway job registry | Durable job state root. Resolution order: `--state-dir`, this variable, then `<config-dir>/state`. There is no temporary fallback; without one of the three the gateway fails at startup with `no durable job state root`. Job records live under `<state_root>/jobs/<job_id>/`. The root is local to the gateway; the cluster keeps its job state under `<storage-root>/<target>/state/jobs/<job_id>/`. |
 | `COMPUTEMCP_SETUP_ANSWERS` | operator | setup wizard | Path to an ordered JSON or TOML answers file for deterministic non-interactive `--bootstrap --non-interactive` runs (bare JSON array or object with `answers` array; booleans become `y`/`n`). |
+| `COMPUTEMCP_SLURM_TOOLS_DIR` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | One trusted absolute directory whose scheduler tools (`sbatch`, `squeue`, `sacct`, `sacctmgr`, `scancel`, `srun`) are prepended to the helper/scheduler `PATH` before site directories and `/usr/local/bin:/usr/bin:/bin`. Must exist on the helper host; invalid or missing paths fail closed (`tool_path_invalid`/unavailable). Environment-only, no TOML key. |
+| `COMPUTEMCP_SLURM_PATH` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional colon-separated absolute trusted site directories placed after `COMPUTEMCP_SLURM_TOOLS_DIR` and before the fixed system directories, deduplicated. Entries must exist; invalid paths fail closed. The gateway accepts `COMPUTEMCP_SLURM_HELPER_PATH` as an alias when `COMPUTEMCP_SLURM_PATH` is unset. Environment-only, no TOML key. |
+| `COMPUTEMCP_SLURM_CONF` | operator (gateway process environment) | gateway transport, mux and typed Slurm helper | Optional absolute `slurm.conf` path exported to scheduler children as `SLURM_CONF`. Inherited `SLURM_CONF` and all other inherited `SLURM_*` variables stay stripped. Invalid paths fail closed. Environment-only, no TOML key. |
+
+Note on managed Slurm helper environment wiring: these three variables are read
+from the gateway process environment (for example via the systemd unit
+environment) and wired into direct helper launches and the persistent mux
+helper; there are no TOML fields. The helper composes scheduler `PATH` from
+`COMPUTEMCP_SLURM_TOOLS_DIR`, then `COMPUTEMCP_SLURM_PATH`, then
+`/usr/local/bin:/usr/bin:/bin` (deduplicated), derives `HOME` from the helper
+account's `passwd` entry (never inherited), keeps `LANG`/`LC_ALL` as `C` and
+`TZ=UTC`, and exports only the explicit `COMPUTEMCP_SLURM_CONF` value as
+`SLURM_CONF`. The legacy `computemcp-job.sh` and `computemcp-container.sh`
+append missing fixed system directories to `PATH`, and `computemcp-job.sh`
+recovers a stripped `HOME` from the account database.
 
 Note on `COMPUTEMCP_SSH_USER`: it is both an operator-side env variable (read
 by the gateway when resolving `container_user`) **and** a value emitted by the
@@ -1187,8 +1202,10 @@ the frozen deployment identity: `COMPUTEMCP_QUEUE`, `COMPUTEMCP_ENVIRONMENT`,
 container account), `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
 `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
 `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
-`COMPUTEMCP_BUILD_HELPER_REVISION`, `COMPUTEMCP_PROVISION_ENV` (login hooks)
-and `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line allowed).
+`COMPUTEMCP_BUILD_HELPER_REVISION`, `COMPUTEMCP_PROVISION_ENV` (login hooks,
+applied once at helper startup before Slurm/prerequisite detection and for
+`attach`/`shell`) and `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks;
+multi-line allowed).
 These values are protected infrastructure details and are never returned raw
 to agents; previews blank protected paths/hooks. The three build keys must be
 present together for manifest v2 builds (old frozen settings without them stay

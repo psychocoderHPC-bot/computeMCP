@@ -84,11 +84,24 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | `source` | string | `computemcp-container` or legacy alias `computemcp-slurm`. Both map to the same shipped directory. |
 | `deploy-dir` | string | Remote absolute directory on shared storage. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
-| `provision-env` | list of strings | Each entry is one shell line, run before the container runtime is used: once on the login node before the build, and again inside the container-start path on the job node. Hooks execute in non-interactive Bash with a minimal environment; if a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before build/start with an actionable message; the full login environment is never inherited. |
+| `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
 `docker`). Compute nodes need the same runtime and `python3`.
+
+Optional Slurm helper environment is configured on the gateway process, not in
+TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
+`COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF`. The gateway wires
+them into direct helper launches and the persistent mux helper. Scheduler child
+`PATH` is the tools directory, then site directories, then
+`/usr/local/bin:/usr/bin:/bin` (deduplicated); `HOME` is derived from the helper
+account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is exported as `SLURM_CONF`;
+inherited `SLURM_*` variables stay stripped. Invalid or missing configured
+paths fail closed as `tool_path_invalid`. The batch script and container
+dispatcher append missing fixed system directories to `PATH`; the batch script
+recovers a stripped `HOME` from the account database. See
+[configuration.md section 17](configuration.md#17-environment-variables).
 
 ### 1.3 What the helper does
 
@@ -125,6 +138,21 @@ direct-tcpip forward on the shared route connection; a login node that allows
 only one channel per connection uses the optional `job_transport = "mux"`,
 where a login-node `computemcp-mux.py` multiplexes those per-job relays over
 the single outer channel.
+
+Legacy `observe` reports `STATE pending|starting|ready|terminal`, plus
+`STATE unavailable` when a squeue or accounting state query fails (never
+terminal). Requeue, signal, stage, reservation-hold, suspend, canceling,
+power-up, `SPECIAL_EXIT` and unknown native states stay `starting` so a
+transient state or future Slurm token never releases quota; only a proven
+absent row from successful queries (or no `sacct` installed after a successful
+empty `squeue`) is terminal. Legacy `provision` reuses only a tracked
+`PENDING`/`RUNNING`/`CONFIGURING` job, refuses reuse and resubmission on a state
+query failure, and resubmits on proven absence. When `sbatch --parsable`
+returns a federation cluster, legacy observe/cancel (`--clusters=<cluster>`),
+accounting, relay and shell `srun` all carry the tracked cluster
+(`computemcp-relay.py` accepts `--cluster`/`--clusters`); the attach reuse key
+includes it. Login hooks run once at helper startup before Slurm/prerequisite
+detection and for `attach`/`shell`.
 
 The bundle ships the legacy helpers (`computemcp-provision.sh`,
 `computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`,
@@ -211,8 +239,14 @@ cluster. Their full semantics are documented in
 - `[targets.X.node]` - per-node capacity (`cpus`, `gpus`, `memory`).
 - `[targets.X.allocation]` - mode and defaults
   (`single-node`, `multi-node`, `default-cpus`, `max-nodes`).
-- `[targets.X.slurm.sbatch]` / `.srun` - free-form manual scheduler options
-  plus `account`.
+- `[targets.X.slurm.sbatch]` / `.srun` - manual scheduler options plus
+  `account`. Managed config v2 `sbatch` stages accept only the provisioning
+  helper allocation allowlist (valid names such as `requeue`, `mail-type` and
+  `chdir` fail load/preview/plan), while `srun` and base legacy non-policy
+  `sbatch` keep free-form option names. A total `ntasks` is divided by the node
+  count and must divide evenly to one task per node when `cpus-per-node` maps
+  to `cpus-per-task`; see
+  [configuration.md](configuration.md#11-slurm-stages-sbatch-srun-and-their-maps).
 - `[targets.X.slurm.sbatch.mapping]` / `.srun.mapping` (preferred) or the
   legacy `[targets.X.slurm.sbatch-map]` / `.srun-map` for mappings from the
   gateway-computed plan to scheduler flags. Both spellings merge per key, and
@@ -543,7 +577,7 @@ array.
 | --- | --- |
 | `COMPUTEMCP_SSH_USER` | The account the container sshd must allow (see [section 2.3](#23-route-user-vs-in-container-container_user)). Emitted whenever a `[container]` or `[bundle]` block exists. |
 | `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key from `client_public_key` or derived from `client_key`. Emitted only for a `[bundle]` target with a public key. Manual targets do not get it. |
-| `COMPUTEMCP_PROVISION_ENV` | `provision-env` lines joined with a single newline. Empty tuple → empty string (helper no-ops). |
+| `COMPUTEMCP_PROVISION_ENV` | `provision-env` lines joined with a single newline. Empty tuple → empty string (helper no-ops). Applied once at helper startup before Slurm/prerequisite detection and explicitly for `attach`/`shell`. |
 
 ### 3.5 `sbatch` / `srun` stage separation in practice
 
@@ -724,11 +758,14 @@ D/home/shared/                                         default shared home
   hooks) and `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line
   allowed). Login and compute hooks are independently resolved from the queue
   `provision-env` table and execute in non-interactive Bash with a minimal
-  environment. A hook line that begins with `module` while `type -t module` is
-  undefined fails closed before build/submit/start with an actionable message
-  naming the stage and an explicit trusted init line (for example
-  `source /etc/profile.d/modules.sh`); earlier hook lines can define the
-  function and the full login environment is never inherited. Only the selected
+  environment. Login hooks apply once at helper startup before Slurm and
+  prerequisite tool detection and explicitly for `attach`/`shell` actions;
+  compute hooks apply in the batch job. A hook line that begins with `module`
+  while `type -t module` is undefined fails closed before prerequisite
+  checks/build/submit/start with an actionable message naming the stage and an
+  explicit trusted init line (for example `source /etc/profile.d/modules.sh`);
+  earlier hook lines can define the function and the full login environment is
+  never inherited. Only the selected
   build stage's hooks feed the build manifest v2 setup digest. Environments
   cannot inject host code. Previews blank protected paths and hooks; they never
   expose pins, storage/home roots, clean-image paths or credentials.
@@ -834,11 +871,17 @@ D/home/shared/                                         default shared home
 Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected
 operator-only host-identity storage and read-only bind, module initialization
-in both trusted stages, cold-cache/rebuild/interrupted publication behavior,
-shared storage visibility/locks, pending-trust operator flow (including
-configured route-cluster match), `AccountingStoreFlags=job_comment` and
-zone-less `sacct` `TZ=UTC` behavior, parser v4 row/partition/node-state/GRES
-formats, and scheduler output/timezone/accounting formats on the real site
+in both trusted stages (login hooks once before Slurm/prerequisite detection
+and for `attach`/`shell`), cold-cache/rebuild/interrupted publication behavior,
+shared storage visibility/locks, pending-trust operator flow (including route
+cluster match), gateway helper environment wiring
+(`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
+`COMPUTEMCP_SLURM_CONF`), `HOME` derivation and stripped inherited `SLURM_*`,
+`AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
+parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
+corrected suffix flags with planned and degraded capacity, sinfo row isolation
+bounds and distinct-row node counts, comma-QoS associations and blank
+`MaxNodes`), and scheduler output/timezone/accounting formats on the real site
 before enabling v2 environments. See
 [config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes) and
 [config-v2.md](config-v2.md#13-site-checklist-and-limitations).

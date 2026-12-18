@@ -322,6 +322,16 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   gateway can run on a workstation. On the cluster each job keeps its state
   under `<storage-root>/<target>/state/jobs/<job_id>/`. There is no temporary
   fallback.
+- Optional Slurm helper wiring is read from the gateway process environment
+  (no TOML field): `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (alias
+  `COMPUTEMCP_SLURM_HELPER_PATH`) and `COMPUTEMCP_SLURM_CONF`. The helper
+  composes scheduler `PATH` from the tools directory, site directories and
+  `/usr/local/bin:/usr/bin:/bin`, derives `HOME` from the account database,
+  exports `SLURM_CONF`, and strips inherited `SLURM_*`. Legacy `observe`
+  reports `STATE unavailable` on query failures (never terminal), and requeue,
+  signal, stage, reservation-hold and unknown states remain non-terminal; when
+  `sbatch --parsable` returns a federation cluster, legacy observe/cancel,
+  relay and shell `srun` carry `--clusters=<cluster>`.
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, and `computeMCP_job_stop`.
@@ -436,14 +446,24 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   parses machine records only from stdout and sanitizes stderr into bounded
   diagnostics. Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
-  malformed ordinary rows with bounded skip warnings while managed rows fail
-  closed, accepts bounded comma-separated partition lists and documented
-  node-state suffixes, and splits GRES/features only outside parentheses.
-  Scheduler rows accept bounded Slurm host lists and ignore unrelated
-  array/step rows; state normalization handles `CANCELLED by <uid>`,
-  `CANCELED`, `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED`,
-  requeue/unknown (charge retained), and a recognized purged-job response
-  triggers only a bounded own-user accounting fallback. Accounting requires
+  malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
+  all-malformed/over-limit pages and conflicting duplicates fail closed) while
+  managed rows fail closed, accepts bounded comma-separated partition lists
+  and documented node-state suffixes, and splits GRES/features only outside
+  parentheses. `sinfo -N` accepts `ALLOCATED+`/`ALLOC+`, derives partition node
+  counts from distinct accepted rows, and maps suffixes as `*` not responding,
+  `~` powered off, `#` powering up, `!` pending power down, `%` powering down,
+  `$` maintenance, `@` pending reboot, `^` reboot issued, `-` planned and `?`
+  degraded, with planned/degraded available and compact base aliases.
+  `own_associations` comma-separated QoS sets are matched literals per policy
+  intersection and blank/unlimited `MaxNodes` normalize to unlimited; parser
+  version strings `sinfo-delimited-v2` and `sacctmgr-delimited-v1` stay
+  unchanged. Scheduler rows accept bounded Slurm host lists and ignore
+  unrelated array/step rows; state normalization handles `CANCELLED by <uid>`,
+  `CANCELED`, `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED`; requeue,
+  signal, stage, reservation-hold, suspend, canceling and unknown states retain
+  the charge, and a recognized purged-job response triggers only a bounded
+  own-user accounting fallback. Accounting requires
   submit identity, valid timezone-explicit timestamps and ordering/bounds
   evidence; missing/unknown time is unavailable, never affirmative. Binding
   recovery uses configurable `accounting-lookback-seconds` (default 86400,
@@ -452,8 +472,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   inconclusive (`binding_not_found`/`accounting_unavailable`).
   `TEST_ONLY` exposes integer epoch `estimated_start` or
   null plus validated public `estimate_status` (`parsed`/`absent`/`unparseable`;
-  legacy/malformed missing or unrecognized status normalizes to `unknown`), and
-  CLI test-only text renders `estimate_status`. Helper manifest
+  legacy/malformed missing or unrecognized status normalizes to `unknown`),
+  parses the estimate from sanitized stdout and stderr combined, and treats any
+  completed non-zero test-only exit as rejected; CLI test-only text renders
+  `estimate_status`. Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`, with parser version
   `computemcp-slurm-ops-parser-v4` and per-scheduler `parser_versions`
@@ -578,6 +600,12 @@ max-jobs = 2
   imply admin, bootstrap creates the operator with `admin = true`, enrollment
   cannot elevate admin, existing v1 operators must add `admin = true`, and
   admin never widens target/queue/environment access or limits.
+- Managed config v2 `sbatch` stages accept only the provisioning helper
+  allocation allowlist; unsupported names such as `requeue`, `mail-type` and
+  `chdir` fail load, preview and plan (base legacy non-policy targets keep
+  permissive syntax). A total `ntasks` is divided by the allocated node count
+  and must divide evenly to one task per node; `ntasks-per-node` is a per-node
+  count.
 - Queue limits are `[targets.<T>.queues.<Q>.limits]`: mandatory `nodes` and
   `time`, optional per-node `gpus-per-node`/`cpus-per-node`/`mem-per-node`
   derived independently from node shape when omitted. Omission tracks hardware
@@ -643,9 +671,11 @@ max-jobs = 2
   for running jobs, and capability `build_manifest_v2` gates new builds while
   old frozen settings without the three `COMPUTEMCP_BUILD_*` keys remain v1
   compatible for old-job reattach. Hooks run in minimal non-interactive Bash:
-  initialize the module system explicitly in each trusted stage (for example
-  `source /etc/profile.d/modules.sh`) before `module load`; a bare `module`
-  fails closed and the full login environment is never inherited.
+  login hooks apply once at helper startup before Slurm/prerequisite tool
+  detection and for `attach`/`shell`; initialize the module system explicitly
+  in each trusted stage (for example `source /etc/profile.d/modules.sh`) before
+  `module load`; a bare `module` fails closed and the full login environment is
+  never inherited.
 - Pending-trust bootstrap for an existing job: enrolling a pin does not bind a
   job whose frozen identity captured `host_key_sha256 = null`. The operator
   uses the admin/operator-only atomic one-time API

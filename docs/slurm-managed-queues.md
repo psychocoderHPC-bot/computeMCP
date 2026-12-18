@@ -706,14 +706,18 @@ use a closed operation enum:
 | `accounting` | owned `job_id` | `inspect.operations` includes `accounting` | Selected fields for one owned job after binding and accounting-evidence checks: `managed_job_id`, `scheduler_id`, canonical `state`, `partition`, `account`, `elapsed`, `exit_code`, `start`, `end` (canonical UTC ISO with `Z` or null). |
 | `diagnose` | owned `job_id` | `inspect.operations` includes `diagnose` | `job_id`, `state`, `reason`, `estimated_start`, `observed_at`, `suggestion`, `unavailable`, `stale`. |
 | `discover_partitions` | optional physical `partition` | discovery scope intersection | Same partition and node-shape projection as `partitions`, restricted to authorized discovery partitions. Remote cost is 2. |
-| `own_associations` | optional physical `partition` | discovery scope plus `own-associations` field | `account`, `partition`, `qos`, `default_qos`, `max_nodes`, `max_nodes_unlimited`. Multiple rows are retained; no billing default is guessed. |
+| `own_associations` | optional physical `partition` | discovery scope plus `own-associations` field | `account`, `partition`, `qos`, `default_qos`, `max_nodes`, `max_nodes_unlimited`. `qos` may be a comma-separated set from `sacctmgr`; blank/unlimited `MaxNodes` normalize to null plus `max_nodes_unlimited = true`. Multiple rows are retained; no billing default is guessed. |
 
-Rows are deduplicated by node identity within a partition. Unavailable state
-precedes idle; unknown state is its own bucket. Missing memory stays null rather
-than becoming unlimited. `total_cpus`, `total_gpus` and `total_memory_mib`
-aggregate observed shapes without multiplying a representative node by the
-partition count. Overlapping partitions are not additive. Idle capacity does
-not guarantee schedulability.
+Rows are deduplicated by node identity within a partition. Planned and degraded
+nodes count as idle available capacity; unavailable state precedes idle; unknown
+state is its own bucket. `configured_node_count` is the distinct accepted node
+count observed for the partition from `sinfo -N` rows; the per-row `%D` field is
+validated but ignored. A skipped malformed row is absent from that count, so a
+bounded-warning page can undercount a partition until a clean query. Missing
+memory stays null rather than becoming unlimited. `total_cpus`, `total_gpus` and
+`total_memory_mib` aggregate observed shapes without multiplying a
+representative node by the partition count. Overlapping partitions are not
+additive. Idle capacity does not guarantee schedulability.
 
 Responses carry `observed_at`, `stale`, `unavailable`, `zero_capacity`,
 `next_cursor` and `policy_revision`. Unavailable accounting, stale data and
@@ -746,24 +750,45 @@ Binding and row rules for inspection:
   with bounded warnings (at most 64 skipped rows and 10 warnings, and an
   all-invalid page fails). Any malformed row, array/step row or conflicting row
   that mentions a managed name, id or token still fails closed.
+- `sinfo -N` ordinary rows use the same bounded isolation: at most 64 skipped
+  malformed rows and 10 warnings; an all-malformed page, more than 64 malformed
+  rows or conflicting duplicate node rows fail closed, while identical duplicate
+  rows deduplicate. `ALLOCATED+`/`ALLOC+` is accepted as the completing flag
+  (one trailing empty `+` segment); other empty or interior `+` segments are
+  malformed. `partition_node_count` (surfaced as `configured_node_count`) is
+  computed from distinct accepted node rows per partition; the per-row `%D`
+  field is validated but not trusted.
 - State normalization is shared with lifecycle handling: leading token,
   trailing `+` stripped, `CANCELED` → `CANCELLED`, ` by <uid>` and
   parenthetical suffixes ignored; terminal states include `COMPLETED`,
   `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`, `PREEMPTED`,
-  `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and `REVOKED`; `REQUEUED`,
-  `SUSPENDED` and unknown remain non-terminal. Pending reasons and nodelists
-  are separate fields: a pending reason is bounded sanitized text, and a node
-  list accepts bounded real Slurm hostlist syntax (comma groups and bracketed
-  numeric ranges/items/strides, at most 512 bytes, 64 groups, 64 range items
-  and 18-digit endpoints; never expanded). Partitions accept bounded
-  comma-separated Slurm partition lists (at most 16 entries). Documented
-  node-state suffixes (such as `*`, `~`, `#`, `!`, `$`, `@`, `^`, `-`, `%`)
-  map to projection-safe flag words. GRES and feature entries split only on
+  `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and `REVOKED`; requeue variants
+  (`REQUEUED`, `REQUEUE_HOLD`, `REQUEUE_FED`), `SUSPENDED`, `STOPPED`,
+  `RESIZING`, `SIGNALING`, `STAGE_OUT`, `SPECIAL_EXIT`, `POWER_UP_NODE`,
+  `RESV_DEL_HOLD`, `CANCELLING` and unknown remain non-terminal. Pending
+  reasons and nodelists are separate fields: a pending reason is bounded
+  sanitized text, and a node list accepts bounded real Slurm hostlist syntax
+  (comma groups and bracketed numeric ranges/items/strides, at most 512 bytes,
+  64 groups, 64 range items and 18-digit endpoints; never expanded). Partitions
+  accept bounded comma-separated Slurm partition lists (at most 16 entries).
+  Documented node-state suffixes map to projection-safe flag words: `*`
+  not_responding, `~` powered_off, `#` powering_up, `!` pending_power_down,
+  `%` powering_down, `$` maintenance, `@` pending_reboot, `^` reboot_issued,
+  `-` planned and `?` degraded. Planned and degraded suffixes remain available
+  capacity; the other suffix flags mark the node unavailable. Compact base
+  aliases (`mix`, `alloc`, `comp`, `drng`, `drnd`, `maint`, `resv`, `plnd`,
+  `futr`, `deg`, `pow_dn`, `pow_up`, `pow_dl`, `failg`, `block` and similar)
+  normalize to their full state names. GRES and feature entries split only on
   top-level commas so commas inside parentheses such as
   `gpu:a100:4(S:0,2)` stay intact. Unrelated valid array/step rows (`42_1`,
   `42_[1-9]`, `42_[1-9,12-14]`, `42.batch`, `42_1.0`, `42+1`) are excluded
   from output; a malformed row or an array/step row that mentions the managed
   name/token fails closed.
+- `own_associations` accepts comma-separated `sacctmgr` QoS sets as separate
+  literal entries: draft/association selection validates each entry and
+  intersects each with the approved test policy, never the joined string.
+  Blank, `(null)`, `none`, `unlimited`, `infinite` and `-1` `MaxNodes` values
+  normalize to `max_nodes = null` with `max_nodes_unlimited = true`.
 - Accounting evidence is timezone-correct and fail-closed: the helper runs
   scheduler children with fixed `TZ=UTC` and emits canonical UTC ISO timestamps
   with explicit `Z` and preserved fractional precision (or null for
@@ -931,12 +956,16 @@ malformed or truncated output are distinct from rejection. The result's
 `estimated_start` is an integer epoch or null when unavailable, and
 `estimate_status` is a validated closed enum: `parsed` requires a non-null
 integer epoch, while `absent` and `unparseable` require null. The helper
-parses the documented `to start at <timestamp>` line into that pair; legacy or
-malformed helper records missing or carrying an unrecognized status normalize
-to `unknown` (a valid epoch is preserved) rather than pretending `parsed`, and
-raw helper tokens are never echoed. CLI test-only text renders
-`estimate_status:`, so an ignored estimate cannot be confused with an
-unavailable one. A test pass proves only
+parses the documented `to start at <timestamp>` line from sanitized stdout and
+stderr combined (Slurm 22.05/23.02/24.05 write it to stderr), stripping ANSI
+CSI sequences; legacy or malformed helper records missing or carrying an
+unrecognized status normalize to `unknown` (a valid epoch is preserved) rather
+than pretending `parsed`, and raw helper tokens are never echoed. Any completed
+non-zero test-only exit that is not a timeout or exec error is a definitive
+`rejected`/`scheduler_rejected`, even when the site diagnostic is unfamiliar;
+timeouts, truncation and exec errors remain distinct non-rejection outcomes.
+CLI test-only text renders `estimate_status:`, so an ignored estimate cannot be
+confused with an unavailable one. A test pass proves only
 this request on this site at this time; it does not prove runtime GPU
 visibility, `srun` behavior, MPI support, payload validity or future capacity.
 No successful test returns a job id. A failed test is never retried as a real
@@ -1034,9 +1063,10 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   `revision`, readiness/auth and binding fields described below.
 - The trusted typed helper validates the rendered argv, the bound script and
   the exact settings allowlist/path consistency, then runs the fixed login-side
-  `computemcp-provision.sh prepare` stage (operator login hooks, ensure/build
-  container, durable job state, protected `srun-<system>.settings`) **before**
-  invoking fixed `sbatch`. A prepare or settings failure rejects the submission
+  `computemcp-provision.sh prepare` stage (operator login hooks applied once
+  before Slurm/prerequisite detection, ensure/build container, durable job
+  state, protected `srun-<system>.settings`) **before** invoking fixed
+  `sbatch`. A prepare or settings failure rejects the submission
   without calling `sbatch`, so an allocation can never exist without the
   settings needed to start its container. `TEST_ONLY` never requires or creates
   settings, never runs `prepare`, and never allocates.
@@ -1051,15 +1081,17 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   parseable output. `ATTACH` requires the frozen settings and
   an existing protected settings file with the matching job header; it writes
   the authoritative scheduler id into the job state and runs the fixed login
-  `attach` stage (start/reuse relay) without replaying hooks or rebuilding the
-  container, returning node/relay/container endpoints. `DETACH` stops the login
+  `attach` stage (start/reuse relay; applies the configured login hook once for
+  this helper invocation) without rebuilding the container, returning
+  node/relay/container endpoints. `DETACH` stops the login
   relay and never calls `scancel`. `OBSERVE` with a known scheduler id requires the
   gateway's expected managed binding (`managed_job_id`, `correlation_token`,
   expected `partition`, `cluster` when known and authenticated `site_user`) and
   the helper capability `managed_binding_v1`; the helper queries fixed
-  squeue/sacct projection templates and verifies one unique row (plain decimal
-  id, partition, cluster, canonical `computemcp-<job_id>` name, comment/token
-  and authenticated site user). Squeue rows use the parser v4 `0x1F` delimiter;
+  squeue/sacct projection templates (scoping squeue, accounting fallback and
+  `scancel` with `--clusters=<cluster>` when a cluster is known) and verifies
+  one unique row (plain decimal id, partition, cluster, canonical
+  `computemcp-<job_id>` name, comment/token and authenticated site user). Squeue rows use the parser v4 `0x1F` delimiter;
   malformed ordinary rows are isolated with bounded warnings while managed
   identities stay fail-closed. If squeue returns the recognized bounded
   missing-job response, the helper performs a bounded own-user `sacct` fallback
@@ -1546,10 +1578,20 @@ request.
 
 - Direct mode invokes only the fixed helper path
   `<deploy-dir>/computemcp-slurm-ops.py` with fixed argv, typed JSON on stdin,
-  bounded output and a clean environment (`PATH=/usr/local/bin:/usr/bin:/bin`,
-  `LANG=C`, `LC_ALL=C`, `TZ=UTC`, plus an operator-approved single tools
-  directory). Inherited `SLURM_*`, `SBATCH_*`, shell startup hooks and loader
-  overrides are stripped. Scheduler projections use the parser v4 `0x1F`
+  bounded output and a clean environment (`LANG=C`, `LC_ALL=C`, `TZ=UTC`,
+  composed `PATH`, `HOME` from the account database, optional `SLURM_CONF`).
+  The helper composes `PATH` from `COMPUTEMCP_SLURM_TOOLS_DIR` (one checked
+  trusted absolute directory, first), `COMPUTEMCP_SLURM_PATH` (checked
+  colon-separated trusted absolute site directories), then
+  `/usr/local/bin:/usr/bin:/bin`, deduplicated. `COMPUTEMCP_SLURM_CONF` (one
+  checked absolute slurm.conf path) is exported to scheduler children as
+  `SLURM_CONF`; inherited `SLURM_*`, `SBATCH_*`, shell startup hooks and loader
+  overrides are stripped, and invalid path settings fail closed as
+  `tool_path_invalid`/unavailable. The gateway reads these variables from its
+  own process environment (no TOML fields), accepts
+  `COMPUTEMCP_SLURM_HELPER_PATH` as an alias for `COMPUTEMCP_SLURM_PATH`, and
+  wires them into the direct helper and persistent mux helper. Scheduler
+  projections use the parser v4 `0x1F`
   delimiter for squeue and squeue-binding rows, isolate malformed ordinary rows
   with bounded warnings, accept bounded comma partition lists, node-state
   suffixes and depth-aware GRES/feature lists, and keep managed rows
@@ -1623,9 +1665,10 @@ request.
   closed on a key in a writable layer, unsafe modes/ownership, symlinks,
   overlap with writable roots or unprotected storage. Clean mode uses the
   operator-prepared immutable SIF identity. Module hooks run in minimal
-  non-interactive Bash; a bare `module` without explicit trusted initialization
-  fails closed before build/submit/start, and the full login environment is
-  never inherited.
+  non-interactive Bash; login hooks apply once at helper startup before
+  Slurm/prerequisite detection and for `attach`/`shell`, and a bare `module`
+  without explicit trusted initialization fails closed before prerequisite
+  checks/build/submit/start. The full login environment is never inherited.
 
 ### 9.3 Isolation gates
 
@@ -1684,7 +1727,7 @@ Before enabling a site, verify that:
 | Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
 | Managed job binding | Schema-v2 (canonical schema-3 v2) `jobs/<job_id>/job.json` carries frozen rendered argv/script digest, `settings`, `settings_path`, correlation token and scheduler binding, plus additive `revision`, readiness/auth and binding fields; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script |
-| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1`; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; `TZ=UTC` fixed for scheduler children; binding recovery lookback `accounting-lookback-seconds` default 86400 (range 1..2592000) |
+| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1` (version strings unchanged); nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; binding recovery lookback `accounting-lookback-seconds` default 86400 (range 1..2592000) |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default 900 s, other operations 15 s; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Accounting prerequisites | `AccountingStoreFlags=job_comment` required so `sacct` exposes `Comment`; operator canary must confirm fixed `TZ=UTC` matches zone-less local `sacct` timestamps; lookback setting `targets.<name>.slurm.inspect.accounting-lookback-seconds` |
 | Legacy private job default | 1 private job per authorized target unless `job_limits` overrides |
@@ -1770,11 +1813,14 @@ Compatibility and rejected changes:
   from the deployed/expected `parser_versions`; old deployed manifests with an
   older parser/capability fail closed on managed paths rather than guessing.
   The shipped helper parser contract is v4 (`0x1F` squeue delimiter, isolated
-  ordinary rows, partition lists, node-state suffixes and depth-aware
-  GRES/features) with `parser_versions` `sinfo-delimited-v2`,
-  `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`,
-  `squeue-binding-v3`, `sacct-binding-v3` and `sbatch-delimited-v1`; a
-  mismatched deployed parser contract fails closed. Build manifest v2
+  ordinary rows, partition lists, corrected node-state suffixes with planned
+  and degraded capacity, depth-aware GRES/features, distinct-row `sinfo -N`
+  partition counts, comma-QoS and blank-`MaxNodes` association normalization)
+  with `parser_versions` `sinfo-delimited-v2`, `squeue-delimited-v4`,
+  `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`,
+  `sacct-binding-v3` and `sbatch-delimited-v1`; version strings are unchanged
+  while corrected flag labels and counts are emitted. A mismatched deployed
+  parser contract fails closed. Build manifest v2
   compatibility is gated by `build_manifest_v2`; old frozen settings without
   all three `COMPUTEMCP_BUILD_*` keys remain legacy v1 manifest compatible for
   old-job reattach, mixed/partial sets fail closed, and new builds require
@@ -1896,9 +1942,16 @@ Operator-only site checklist, separate from automated tests:
   parser behavior on the installed Slurm version and any site wrappers:
   parser v4 `0x1F` squeue/squeue-binding delimiters, pending reasons, multi-node
   compressed hostlists (comma groups and bracket ranges), bounded comma
-  partition lists, node-state suffixes such as `idle%`/`mixed@`/`down*`, GRES
-  entries with commas inside parentheses such as `gpu:a100:4(S:0,2)`, pipes in
-  job names/comments (squeue safe via `0x1F`; `sacct`/binding rows remain
+  partition lists, `ALLOCATED+`/`ALLOC+` and the node-state suffix vocabulary
+  (`*` not responding, `~` powered off, `#` powering up, `!` pending power
+  down, `%` powering down, `$` maintenance, `@` pending reboot, `^` reboot
+  issued, `-` planned, `?` degraded; planned and degraded remain available;
+  compact base aliases), `sinfo -N` row isolation (64 skips/10 warnings;
+  all-malformed/over-limit/conflicting duplicates fail closed) and
+  distinct-row `configured_node_count`, comma-separated `own_associations` QoS
+  policy intersection and blank/`unlimited` `MaxNodes`, GRES entries with commas
+  inside parentheses such as `gpu:a100:4(S:0,2)`, pipes in job
+  names/comments (squeue safe via `0x1F`; `sacct`/binding rows remain
   pipe-delimited and fail closed), isolated malformed ordinary rows with
   bounded warnings,
   unrelated array/step rows, cancellation suffixes (`CANCELLED by <uid>`,
@@ -1915,8 +1968,10 @@ Operator-only site checklist, separate from automated tests:
   behavior, payload validity or future availability. Confirm machine output is
   parsed only from stdout and stderr warnings become bounded sanitized
   diagnostics; confirm the public `estimated_start`/`estimate_status`
-  distinguish parsed, absent and unparseable estimates and legacy or malformed
-  records normalize to `unknown`.
+  distinguish parsed, absent and unparseable estimates, legacy or malformed
+  records normalize to `unknown`, estimate lines are read from sanitized
+  stdout+stderr (Slurm versions vary), and any completed non-zero test-only exit
+  is rejected rather than treated as inconclusive.
 - Verify the login `prepare`/`attach`/`detach` stages against the site's shell
   environment and storage permissions: protected per-job settings under the
   shared state root, container ensure/configure before `sbatch`, `--export=NONE`
@@ -1927,10 +1982,15 @@ Operator-only site checklist, separate from automated tests:
   mismatch/duplicate/recycled-row evidence retains quota and invokes zero
   cancels, accounting fallback follows only the bounded missing-job response,
   and the residual verify-to-cancel race is understood and accepted for the
-  site. Confirm module hooks run in minimal non-interactive Bash and fail closed
-  before build/submit unless each stage initializes the module system explicitly
-  (for example `source /etc/profile.d/modules.sh`); never inherit the full
-  login environment as a workaround.
+  site. Confirm module hooks run in minimal non-interactive Bash, the login hook
+  applies once at helper startup before Slurm/prerequisite detection and for
+  `attach`/`shell`, and hooks fail closed before prerequisite checks/build/submit
+  unless each stage initializes the module system explicitly (for example
+  `source /etc/profile.d/modules.sh`); never inherit the full login environment
+  as a workaround. Confirm gateway helper environment wiring
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
+  `COMPUTEMCP_SLURM_CONF`), `HOME` derivation from the account database, and
+  stripped inherited `SLURM_*`.
 - Config v2 additional checks: verify Apptainer 1.x/fakeroot, prepared clean
   SIF content and SHA-256, UID/GID and per-client home ownership, Apptainer
   account verification, host-key pin enrollment (`accept-new` with no target
