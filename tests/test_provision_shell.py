@@ -45,6 +45,7 @@ import contextlib
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -4599,3 +4600,86 @@ def test_slurm_ops_helper_has_no_generic_action_or_exec_path(tmp_path):
     assert payload["code"] == "unsupported_frame"
     assert payload["remote_cost"] == 0
     assert list(tool_dir.iterdir()) == []
+
+
+def _shell_function(script: str, name: str) -> str:
+    start = script.index(f"{name}() {{\n")
+    return script[start : script.index("\n}\n", start) + 3]
+
+
+@pytest.mark.parametrize("value", ["$HOME/store", "~/store"])
+def test_home_prefix_expands_to_the_physical_home(tmp_path, value):
+    """A home reached through a symlink expands to its real path, which the
+    symlink-refusing deployment directories accept."""
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = PROVISION.read_text(encoding="utf-8")
+    code = (
+        _shell_function(script, "physical_home")
+        + _shell_function(script, "expand_home_prefix")
+        + 'expand_home_prefix "$1"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code, "probe", value],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(link)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"{real}/store"
+
+
+def test_container_script_expands_storage_root_to_the_physical_home(tmp_path):
+    real = tmp_path / "data" / "home"
+    real.mkdir(parents=True)
+    link = tmp_path / "home"
+    link.symlink_to(real)
+    script = CONTAINER.read_text(encoding="utf-8")
+    start = script.index('STORAGE_ROOT="${COMPUTEMCP_STORAGE_ROOT:-}"')
+    end = script.index('SYSTEM_DIR="$STORAGE_ROOT/$SYSTEM"', start)
+    code = (
+        _shell_function(script, "physical_home")
+        + script[start:end]
+        + 'printf "%s" "$STORAGE_ROOT"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(link),
+            "COMPUTEMCP_STORAGE_ROOT": "$HOME/store",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{real}/store"
+
+
+def test_job_sh_hooks_get_account_variables_from_a_minimal_environment(tmp_path):
+    """sbatch from a minimal environment passes no USER/LOGNAME/HOME; site
+    initialization lines under ``set -u`` must still find them."""
+    script = JOB.read_text(encoding="utf-8")
+    start = script.index('if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then')
+    end = script.index('mkdir -p "$STATE"', start)
+    out = tmp_path / "hook.out"
+    code = "set -euo pipefail\n" + script[start:end]
+    result = subprocess.run(
+        ["bash", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "COMPUTEMCP_PROVISION_ENV": (
+                f'printf "%s|%s|%s" "$USER" "$LOGNAME" "$HOME" > {out}'
+            ),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    user = pwd.getpwuid(os.getuid())
+    assert out.read_text() == f"{user.pw_name}|{user.pw_name}|{user.pw_dir}"

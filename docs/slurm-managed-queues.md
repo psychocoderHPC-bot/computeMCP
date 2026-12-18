@@ -107,6 +107,12 @@ queue tests to `Q.test`; see [config-v2.md](config-v2.md)):
 | `cluster-id` / `cluster_id` | literal name | Stable operator-assigned cluster identifier. Accepted at the target root or here, not both. Required for discovery, test and pooled targets. |
 
 Targets sharing one `cluster_id` must reference the same `resource-pool`.
+
+Managed jobs derive their state and settings paths from `container.storage-root`
+on the gateway. A root starting with `$HOME` or `~` is resolved once over the
+open login route to the physical home directory (symlinked components such as
+`/home -> /data/home` resolved); a relative root, or one the route cannot
+resolve, fails closed before admission.
 Inspection alone does not require `cluster_id` at load time; discovery, tests
 and pool membership do.
 

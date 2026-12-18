@@ -24,7 +24,7 @@ import signal
 import sys
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
@@ -49,6 +49,7 @@ from .bundle import (
     environment_settings_for_plan,
     public_key_for,
     resolve_deploy_dir,
+    resolve_remote_dir,
     sanitize_environment_settings,
 )
 from .config import (
@@ -2778,7 +2779,60 @@ class Gateway:
         target = self.config.targets.get(record.target)
         if target is None:
             raise PolicyError("not_found", "target is not configured")
-        return self._build_managed_settings(target, record, plan)
+        try:
+            return self._build_managed_settings(target, record, plan)
+        except PolicyError as exc:
+            # Admission answers only with a code; keep the reason for the operator.
+            log.warning(
+                "target %s: managed job settings rejected: %s",
+                record.target,
+                exc.safe_message,
+            )
+            raise
+
+    async def _resolve_managed_storage_root(
+        self, name: str, runtime: TargetRuntime
+    ) -> None:
+        """Expand a ``$HOME``/``~`` storage-root over the open route.
+
+        Managed jobs derive their state and settings paths on the gateway, so
+        the remote home is asked once per configured value and kept for the
+        settings builder.
+        """
+        target = self._target(name)
+        root = target.container.storage_root if target.container else None
+        if not root or str(root).startswith("/"):
+            return
+        root = str(root)
+        cache = self._storage_roots()
+        if name in cache and cache[name][0] == root:
+            return
+        connection = getattr(runtime.tunnel, "connection", None)
+        if connection is None:
+            return
+        try:
+            resolved = await resolve_remote_dir(connection, root)
+        except BundleError as exc:
+            raise PolicyError(
+                "plan_invalid", f"container.storage-root: {exc}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - fail closed before admission
+            log.warning(
+                "target %s: remote home lookup for storage-root failed: %s",
+                name,
+                exc,
+            )
+            raise PolicyError(
+                "plan_invalid",
+                "container.storage-root could not be resolved on the route",
+            ) from exc
+        cache[name] = (root, resolved)
+
+    def _storage_roots(self) -> dict[str, tuple[str, str]]:
+        cache = getattr(self, "_resolved_storage_roots", None)
+        if cache is None:
+            cache = self._resolved_storage_roots = {}
+        return cache
 
     def _build_managed_settings(
         self, target: TargetConfig, record, plan
@@ -2789,6 +2843,13 @@ class Gateway:
                 "managed target requires container.storage-root",
             )
         storage_root = str(target.container.storage_root)
+        resolved = self._storage_roots().get(target.name)
+        if resolved is not None and resolved[0] == storage_root:
+            storage_root = resolved[1]
+            target = replace(
+                target,
+                container=replace(target.container, storage_root=storage_root),
+            )
         if (
             not storage_root.startswith("/")
             or storage_root.endswith("/")
@@ -2841,6 +2902,8 @@ class Gateway:
                     "environment provisioning settings are incomplete",
                 )
         settings = {str(key): str(value) for key, value in env.items()}
+        # The plan's own target copy still carries the configured spelling.
+        settings["COMPUTEMCP_STORAGE_ROOT"] = storage_root
         system = target.name
         state_dir = f"{storage_root}/{system}/state/jobs/{record.job_id}"
         settings.update(
@@ -7182,9 +7245,10 @@ class Gateway:
         if not self._shared_use_allowed(client, name):
             raise PolicyError("operation_denied", "shared access is not permitted")
         try:
-            self._require_live_route(name, "target-shared")
+            runtime = self._require_live_route(name, "target-shared")
         except TunnelError as exc:
             raise PolicyError("route_closed", str(exc)) from exc
+        await self._resolve_managed_storage_root(name, runtime)
         manager = self._ensure_jobs()
         async with self._shared_lock(name):
             file_lock = await asyncio.to_thread(
@@ -7419,9 +7483,10 @@ class Gateway:
         plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
         await self._require_environment_support(name, plan)
         try:
-            self._require_live_route(name, "target-sbatch")
+            runtime = self._require_live_route(name, "target-sbatch")
         except TunnelError as exc:
             raise PolicyError("route_closed", str(exc)) from exc
+        await self._resolve_managed_storage_root(name, runtime)
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
