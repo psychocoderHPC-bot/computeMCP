@@ -2473,7 +2473,9 @@ class Gateway:
         if kind == "shared":
             plan_root = root_mode
             plan_home = (
-                self._resolve_clean_home(clean_home)
+                self._resolve_clean_home(
+                    clean_home, target=target, client_id=principal
+                )
                 if clean_home is not None
                 else None
             )
@@ -2483,7 +2485,9 @@ class Gateway:
                 clean_home if clean_home is not None else target.clean_home
             )
             plan_home = (
-                self._resolve_clean_home(source_home)
+                self._resolve_clean_home(
+                    source_home, target=target, client_id=principal
+                )
                 if source_home is not None
                 else None
             )
@@ -2798,6 +2802,27 @@ class Gateway:
         if getattr(record, "recipe_build_revision", None) != getattr(
             plan, "recipe_build_revision", None
         ):
+            return False
+        # Deployment identity drives home_base, storage_root, host-key pin and
+        # image/build inputs.  Compare the frozen identity (and durable binding
+        # digest when present) against the plan digest so pin/home/storage
+        # rotations never reuse a job bound to a different deployment.
+        identity = getattr(record, "deployment_identity", None)
+        if not isinstance(identity, Mapping) or not identity:
+            return False
+        try:
+            identity_digest = jobcore.deployment_identity_binding_digest(
+                identity
+            )
+        except Exception:  # noqa: BLE001 - fail closed on malformed identity
+            return False
+        stored_digest = getattr(record, "deployment_binding_digest", None)
+        if stored_digest is not None and stored_digest != identity_digest:
+            return False
+        plan_digest = getattr(plan, "deployment_digest", None)
+        if not isinstance(plan_digest, str) or not plan_digest:
+            return False
+        if identity_digest != plan_digest:
             return False
         if record.partition != plan.partition:
             return False
@@ -6287,7 +6312,11 @@ class Gateway:
                 clean_home if clean_home is not None else target.clean_home
             )
             home = (
-                self._resolve_clean_home(source_home)
+                self._resolve_clean_home(
+                    source_home,
+                    target=target,
+                    client_id=plan.principal,
+                )
                 if source_home is not None
                 else None
             )

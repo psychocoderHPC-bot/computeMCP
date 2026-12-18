@@ -702,6 +702,52 @@ async def test_alias_preview_coexists_with_queue_limits(tmp_path):
         await env.gw.stop()
 
 
+async def test_alias_only_client_capabilities_omit_inspection(tmp_path):
+    raw = gateway_raw()
+    raw["clients"]["aliasonly"] = {
+        "token": "tok-alias-only",
+        "label": "Alias only",
+        "access": {"rosi": {"max-jobs": 1}},
+    }
+    env = await open_gateway(
+        tmp_path, raw=raw, state_name="state-alias-only"
+    )
+    install_presets(
+        env.gw, grants={("aliasonly", "rosi-short"): 1}
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        caps = await client.get(
+            "/v1/targets/rosi/slurm-capabilities",
+            headers=auth("tok-alias-only"),
+        )
+        assert caps.status == 200, await caps.text()
+        body = await caps.json()
+        assert body["queue_profiles"] == {}
+        assert set(body["presets"]) == {"rosi-short"}
+        assert body["presets"]["rosi-short"]["can_submit"] is True
+        assert "preview" in body["operations"]
+        assert "submit" in body["operations"]
+        assert "inspect" not in body["operations"]
+        assert body["inspect_operations"] == []
+        assert body["drafts"] is False
+        assert "discover_partitions" not in body["operations"]
+        assert "own_associations" not in body["operations"]
+
+        status = await client.get(
+            "/v1/targets/rosi", headers=auth("tok-alias-only")
+        )
+        assert status.status == 200, await status.text()
+        status_body = await status.json()
+        assert status_body["effective_rights"]["queues"] == {}
+        assert set(status_body["effective_rights"]["presets"]) == {
+            "rosi-short"
+        }
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_draft_service_rejects_alias_selectors_and_presets_fragments(
     tmp_path,
 ):

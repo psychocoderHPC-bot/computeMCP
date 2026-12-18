@@ -1176,6 +1176,182 @@ def test_open_alias_intersects_direct_authorization_and_queue_lock():
         )
 
 
+def test_open_and_fixed_candidates_match_discovery_capabilities_and_preview():
+    raw = _base_raw()
+    h100 = raw["targets"]["rosi"]["queues"]["q-h100"]
+    h100["max-nodes"] = 2
+    h100_env = h100["environments"]["development"]
+    for partial_key in ("gpus-per-node", "cpus-per-node", "mem-per-node"):
+        h100_env.pop(partial_key, None)
+    h100_env["nodes"] = 2
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"] = {
+        "q-v100": {
+            "environments": ["development"],
+            "max-jobs": 2,
+        },
+        "q-h100": {
+            "environments": ["development"],
+            "max-jobs": 1,
+        },
+    }
+    raw["clients"]["restricted"]["access"]["rosi"]["queues"] = {
+        "q-v100": {
+            "environments": ["development"],
+            "max-jobs": 1,
+        },
+    }
+    definitions_toml = """
+    [presets.mode-open]
+    target = "rosi"
+    allocation.mode = "gpu-proportional"
+
+    [presets.mode-fixed]
+    target = "rosi"
+    queue = "q-v100"
+    environment = "development"
+    allocation.mode = "gpu-proportional"
+
+    [presets.mode-ungranted]
+    target = "rosi"
+    allocation.mode = "gpu-proportional"
+    """
+    _, snapshot = _build(
+        raw=raw,
+        definitions_toml=definitions_toml,
+        grants={
+            "alpaka": (
+                ("mode-open", 1),
+                ("mode-fixed", 1),
+            )
+        },
+    )
+    summary = effective_access_summary(snapshot, "alpaka")["rosi"]
+    presets = summary["presets"]
+    assert set(presets) == {"mode-open", "mode-fixed"}
+    expected_choice = [{"queue": "q-v100", "environment": "development"}]
+    open_entry = presets["mode-open"]
+    assert open_entry["fixed_pair"] is False
+    assert open_entry["permitted_choices"] == expected_choice
+    assert open_entry["runnable"] is True
+    assert open_entry["can_submit"] is True
+    fixed_entry = presets["mode-fixed"]
+    assert fixed_entry["fixed_pair"] is True
+    assert fixed_entry["queue"] == "q-v100"
+    assert fixed_entry["environment"] == "development"
+    assert fixed_entry["permitted_choices"] == expected_choice
+    assert fixed_entry["runnable"] is True
+    assert fixed_entry["can_submit"] is True
+
+    caps = snapshot.capabilities("alpaka", "rosi")
+    assert set(caps.presets) == {"mode-open", "mode-fixed"}
+    for alias in ("mode-open", "mode-fixed"):
+        entry = caps.presets[alias]
+        assert entry["permitted_choices"] == expected_choice
+        assert entry["can_submit"] is True
+    assert "preview" in caps.operations and "submit" in caps.operations
+    dumped = json.dumps(
+        {"summary": summary, "caps": caps.to_dict()}, sort_keys=True
+    )
+    assert "mode-ungranted" not in dumped
+    assert "q-h100" not in json.dumps(presets, sort_keys=True)
+
+    # Valid candidates preview identically for open and fixed aliases.
+    open_plan = resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal="alpaka",
+            target="mode-open",
+            queue="q-v100",
+            environment="development",
+        ),
+        mode="preview",
+    )
+    fixed_plan = resolve_effective_plan(
+        snapshot,
+        PlanInput(principal="alpaka", target="mode-fixed"),
+        mode="preview",
+    )
+    assert open_plan.queue == fixed_plan.queue == "q-v100"
+    assert open_plan.environment == fixed_plan.environment == "development"
+    assert open_plan.allocation_mode == "gpu-proportional"
+    assert fixed_plan.allocation_mode == "gpu-proportional"
+
+    # The incompatible 2-node candidate is excluded from discovery,
+    # capabilities and authorization: preview reports not_found, not a mode
+    # change error.
+    with pytest.raises(PolicyError) as excinfo:
+        resolve_effective_plan(
+            snapshot,
+            PlanInput(
+                principal="alpaka",
+                target="mode-open",
+                queue="q-h100",
+                environment="development",
+            ),
+            mode="preview",
+        )
+    assert excinfo.value.code == "not_found"
+
+    # A fixed alias selecting the incompatible candidate is rejected at load.
+    bad_definitions = """
+    [presets.mode-fixed-bad]
+    target = "rosi"
+    queue = "q-h100"
+    environment = "development"
+    allocation.mode = "gpu-proportional"
+    """
+    cfg = parse_config(copy.deepcopy(raw))
+    with pytest.raises(ConfigError):
+        _attach_and_build(
+            cfg,
+            definitions_toml=bad_definitions,
+            grants={"alpaka": (("mode-fixed-bad", 1),)},
+        )
+
+
+def test_capabilities_gate_inspection_on_visible_queues():
+    # Normal direct queue access advertises inspection and discovery fields.
+    _, normal_snapshot = _build()
+    normal = normal_snapshot.capabilities("alpaka", "rosi")
+    assert normal.queue_profiles
+    assert "inspect" in normal.operations
+    assert normal.inspect_operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose"}
+    )
+    assert normal.drafts is True
+    assert "discover_partitions" in normal.operations
+    assert "own_associations" in normal.operations
+
+    # Anchor-only (no queue entry, no alias grant) exposes no inspection.
+    anchor = normal_snapshot.capabilities("ci", "rosi")
+    assert dict(anchor.queue_profiles) == {}
+    assert "inspect" not in anchor.operations
+    assert anchor.inspect_operations == frozenset()
+    assert anchor.drafts is False
+    assert "discover_partitions" not in anchor.operations
+    assert "own_associations" not in anchor.operations
+
+    # Alias-only client (granted fixed alias, no direct queue entry) may
+    # preview/submit the alias but still gets no inspection or discovery.
+    _, alias_snapshot = _build(
+        grants={"ci": (("rosi-short", 1),)}
+    )
+    alias_caps = alias_snapshot.capabilities("ci", "rosi")
+    assert dict(alias_caps.queue_profiles) == {}
+    assert set(alias_caps.presets) == {"rosi-short"}
+    assert alias_caps.presets["rosi-short"]["can_submit"] is True
+    assert "preview" in alias_caps.operations
+    assert "submit" in alias_caps.operations
+    assert "inspect" not in alias_caps.operations
+    assert alias_caps.inspect_operations == frozenset()
+    assert alias_caps.drafts is False
+    assert "discover_partitions" not in alias_caps.operations
+    assert "own_associations" not in alias_caps.operations
+    alias_dumped = json.dumps(alias_caps.to_dict(), sort_keys=True)
+    assert "q-h100" not in alias_dumped
+    assert "benchmark" not in alias_dumped
+
+
 def test_fixed_alias_direct_entry_constraint_and_config_contradiction():
     # Compatible explicit direct entry does not veto the fixed pair.
     _, snapshot = _build(

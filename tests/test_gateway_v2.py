@@ -45,6 +45,7 @@ from compute_mcp.slurm_policy import (
     PlanInput,
     PolicyError,
     ResourceVector,
+    deployment_identity_for,
     plan_summary as slurm_plan_summary,
     resolve_effective_plan,
 )
@@ -2492,6 +2493,185 @@ async def test_gateway_v2_shared_grant_fixed_plan_and_physical_accounting(
         )
         assert private_submit.status == 200, await private_submit.text()
         assert len(env.transport.submits) == 2
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_gateway_v2_shared_reuse_checks_deployment_identity_rotation(
+    tmp_path,
+):
+    async def run_case(name, mutate):
+        raw = shared_raw()
+        env = await open_gateway(
+            tmp_path,
+            raw=raw,
+            admin=True,
+            state_name=f"state-rot-{name}",
+        )
+        client = await http_client(env.gw, env.gw.create_app())
+        try:
+            created = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert created.status == 200, await created.text()
+            job_id = (await created.json())["job_id"]
+            assert len(env.transport.submits) == 1
+
+            preview = await client.post(
+                "/v1/targets/rosi/preview",
+                headers=auth("tok-alpaka"),
+                json={"kind": "shared"},
+            )
+            assert preview.status == 200, await preview.text()
+            preview_body = await preview.json()
+            assert preview_body["shared_reuse"] == job_id
+            assert preview_body["settings_conflict"] is False
+            old_digest = preview_body["deployment_digest"]
+            assert isinstance(old_digest, str)
+            record = env.gw.job_store.load_record(job_id)
+            assert (
+                jobcore.deployment_identity_binding_digest(
+                    record.deployment_identity
+                )
+                == old_digest
+            )
+
+            reused = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert reused.status == 200, await reused.text()
+            assert (await reused.json())["job_id"] == job_id
+            assert len(env.transport.submits) == 1
+
+            rotated = copy.deepcopy(raw)
+            mutate(rotated)
+            rotated_cfg = parse_config(rotated)
+            await env.gw.apply_config(rotated_cfg)
+
+            rotated_preview = await client.post(
+                "/v1/targets/rosi/preview",
+                headers=auth("tok-alpaka"),
+                json={"kind": "shared"},
+            )
+            assert rotated_preview.status == 200, await rotated_preview.text()
+            rotated_body = await rotated_preview.json()
+            assert rotated_body["shared_reuse"] is False
+            assert rotated_body["settings_conflict"] is True
+            assert rotated_body["deployment_digest"] != old_digest
+            rotated_target = rotated_cfg.targets["rosi"]
+            assert (
+                jobcore.deployment_identity_binding_digest(
+                    deployment_identity_for(
+                        rotated_target,
+                        rotated_target.slurm_policy.queues["q-v100"],
+                        "development",
+                    )
+                )
+                == rotated_body["deployment_digest"]
+            )
+
+            conflict = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert conflict.status == 409, await conflict.text()
+            assert (await conflict.json())["code"] == "shared_profile_conflict"
+            assert len(env.transport.submits) == 1
+
+            store = env.gw.job_store
+            latest = store.load_record(job_id)
+            store.save_record(
+                dataclasses.replace(
+                    latest,
+                    state=jobcore.TERMINAL,
+                    terminal_at=latest.updated_at,
+                    updated_at=latest.updated_at,
+                )
+            )
+            new_response = await client.post(
+                "/v1/targets/rosi/shared",
+                headers=auth("tok-alpaka"),
+                json={},
+            )
+            assert new_response.status == 200, await new_response.text()
+            new_body = await new_response.json()
+            assert new_body["job_id"] != job_id
+            assert len(env.transport.submits) == 2
+            new_record = store.load_record(new_body["job_id"])
+            assert (
+                jobcore.deployment_identity_binding_digest(
+                    new_record.deployment_identity
+                )
+                == rotated_body["deployment_digest"]
+            )
+        finally:
+            await client.close()
+            await env.gw.stop()
+
+    def rotate_pin(raw):
+        raw["targets"]["rosi"]["queues"]["q-v100"]["environments"][
+            "development"
+        ]["host_key_sha256"] = PIN_C
+
+    def rotate_home(raw):
+        raw["targets"]["rosi"]["home_base"] = (
+            "/scratch/operator/homes-rotated"
+        )
+
+    def rotate_storage(raw):
+        raw["targets"]["rosi"]["container"]["storage-root"] = (
+            "/scratch/operator/computemcp-rotated"
+        )
+
+    await run_case("pin", rotate_pin)
+    await run_case("home", rotate_home)
+    await run_case("storage", rotate_storage)
+
+
+async def test_gateway_v2_managed_preview_clean_home_symlink_escape(tmp_path):
+    home_base = tmp_path / "homes"
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["home_base"] = str(home_base)
+    env = await open_gateway(tmp_path, raw=raw, state_name="state-home")
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        private = home_base / "agents" / "restricted"
+        private.mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (private / "escape").symlink_to(outside)
+
+        rejected = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-restricted"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "clean_home": "escape/run",
+            },
+        )
+        assert rejected.status == 400, await rejected.text()
+        assert "symlink" in (await rejected.text())
+
+        accepted = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-restricted"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "clean_home": "safe/run",
+            },
+        )
+        assert accepted.status == 200, await accepted.text()
+        accepted_body = await accepted.json()
+        assert accepted_body["home"] == "safe/run"
+        assert accepted_body["clean_home"] == "safe/run"
     finally:
         await client.close()
         await env.gw.stop()

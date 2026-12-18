@@ -1483,6 +1483,7 @@ def _discovery_choices(
     resolved: ResolvedPreset,
     *,
     grant: PresetGrant,
+    candidates: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[tuple[str, str], ...]:
     try:
         targets = getattr(snapshot, "targets", {})
@@ -1501,8 +1502,14 @@ def _discovery_choices(
         if ceiling <= 0 or grant.max_jobs <= 0:
             return ()
         queues = getattr(target_policy, "queues", {}) or {}
+        candidate_set = set(candidates) if candidates is not None else None
         if resolved.is_fixed_pair:
             if resolved.queue not in queues:
+                return ()
+            if (
+                candidate_set is not None
+                and (resolved.queue, resolved.environment) not in candidate_set
+            ):
                 return ()
             profile = queues[resolved.queue]
             environments = getattr(profile, "environments", None)
@@ -1565,6 +1572,8 @@ def _discovery_choices(
                 if environment_name not in environment_map:
                     continue
                 pair = (queue_name, environment_name)
+                if candidate_set is not None and pair not in candidate_set:
+                    continue
                 if pair not in pairs:
                     pairs.append(pair)
         return tuple(sorted(pairs))
@@ -1579,10 +1588,39 @@ class ResolvedPresetPolicy:
     definitions: Mapping[str, ResolvedPreset]
     grants: Mapping[tuple[str, str], PresetGrant]
     revision: str = ""
+    # Validated (queue, environment) candidate pairs per alias, computed once
+    # at load time.  Absent aliases (hand-built policies) fall back to the
+    # structural direct-grant intersection for backwards compatibility.
+    candidates: Mapping[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         defs = dict(self.definitions or {})
         grants = dict(self.grants or {})
+        candidates: dict[str, tuple[tuple[str, str], ...]] = {}
+        raw_candidates = self.candidates or {}
+        if isinstance(raw_candidates, Mapping):
+            for alias in sorted(raw_candidates, key=str):
+                pairs = raw_candidates[alias]
+                if not isinstance(pairs, Sequence) or isinstance(pairs, str):
+                    continue
+                candidates[str(alias)] = tuple(
+                    sorted(
+                        {
+                            (str(pair[0]), str(pair[1]))
+                            for pair in pairs
+                            if isinstance(pair, Sequence)
+                            and not isinstance(pair, str)
+                            and len(pair) == 2
+                        }
+                    )
+                )
+        object.__setattr__(
+            self,
+            "candidates",
+            MappingProxyType(candidates),
+        )
         object.__setattr__(
             self,
             "definitions",
@@ -1624,6 +1662,11 @@ class ResolvedPresetPolicy:
 
     def get_grant(self, client_id: str, alias: str) -> PresetGrant | None:
         return self.grants.get((client_id, alias))
+
+    def candidates_for(
+        self, alias: str
+    ) -> tuple[tuple[str, str], ...] | None:
+        return self.candidates.get(alias)
 
     def canonical_payload(self) -> Mapping[str, object]:
         definitions_payload = {
@@ -1669,7 +1712,11 @@ class ResolvedPresetPolicy:
             ):
                 continue
             choices = _discovery_choices(
-                snapshot, client_id, resolved, grant=grant
+                snapshot,
+                client_id,
+                resolved,
+                grant=grant,
+                candidates=self.candidates_for(grant.alias),
             )
             result[grant.alias] = {
                 "alias": grant.alias,
@@ -2133,6 +2180,7 @@ def resolve_preset_policy(
         definitions=resolved_defs,
         grants=MappingProxyType(resolved_grants),
         revision="",
+        candidates=definition_candidates,
     )
 
 

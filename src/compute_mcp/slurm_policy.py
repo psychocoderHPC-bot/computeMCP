@@ -1535,6 +1535,7 @@ class SelectorResolution:
     grant: PresetGrant | None
     fixed_pair: bool
     resolved_preset: ResolvedPreset | None
+    candidates: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1548,6 +1549,7 @@ class PlanScope:
     preset_binding: PresetBinding | None
     authorized_pair: tuple[str | None, str | None] | None
     fixed_pair: bool
+    preset_candidates: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -2005,10 +2007,17 @@ def _preset_fixed_pair_authorized(
     principal: str,
     resolved: ResolvedPreset,
     grant: PresetGrant | None,
+    *,
+    candidates: tuple[tuple[str, str], ...] | None = None,
 ) -> bool:
     if not resolved.is_fixed_pair:
         return False
     if not _preset_grant_anchor_ok(snapshot, principal, resolved, grant):
+        return False
+    if candidates is not None and (
+        resolved.queue,
+        resolved.environment,
+    ) not in set(candidates):
         return False
     target_policy = snapshot.targets.get(resolved.target)
     if target_policy is None:
@@ -2057,9 +2066,12 @@ def _preset_open_authorized_pairs(
     principal: str,
     resolved: ResolvedPreset,
     grant: PresetGrant | None,
+    *,
+    candidates: tuple[tuple[str, str], ...] | None = None,
 ) -> tuple[tuple[str, str], ...]:
     if not _preset_grant_anchor_ok(snapshot, principal, resolved, grant):
         return ()
+    candidate_set = set(candidates) if candidates is not None else None
     target_policy = snapshot.targets.get(resolved.target)
     if target_policy is None:
         return ()
@@ -2111,6 +2123,8 @@ def _preset_open_authorized_pairs(
             if environment_name not in profile_envs:
                 continue
             pair = (queue_name, environment_name)
+            if candidate_set is not None and pair not in candidate_set:
+                continue
             if pair not in pairs:
                 pairs.append(pair)
     return tuple(sorted(pairs))
@@ -2139,6 +2153,11 @@ def preset_pair_authorized(
         return False
     binding = scope.preset_binding
     if binding is None:
+        return False
+    if scope.preset_candidates is not None and (
+        queue,
+        environment,
+    ) not in set(scope.preset_candidates):
         return False
     locked_queue = binding.queue
     locked_environment = binding.environment
@@ -2272,6 +2291,10 @@ def resolve_selector(
         )
     resolved = definitions[selector]
     binding = presets_module.make_preset_binding(resolved)
+    candidates_for = getattr(presets_policy, "candidates_for", None)
+    candidates = (
+        candidates_for(selector) if callable(candidates_for) else None
+    )
     grant = (
         presets_policy.get_grant(principal, selector)
         if presets_policy is not None
@@ -2295,12 +2318,22 @@ def resolve_selector(
     if target_policy is None:
         raise _not_found()
     if resolved.is_fixed_pair:
-        if not _preset_fixed_pair_authorized(snapshot, principal, resolved, grant):
+        if not _preset_fixed_pair_authorized(
+            snapshot,
+            principal,
+            resolved,
+            grant,
+            candidates=candidates,
+        ):
             raise _not_found()
         fixed_pair = True
     else:
         if not _preset_open_authorized_pairs(
-            snapshot, principal, resolved, grant
+            snapshot,
+            principal,
+            resolved,
+            grant,
+            candidates=candidates,
         ):
             raise _not_found()
         fixed_pair = False
@@ -2312,6 +2345,7 @@ def resolve_selector(
         grant=grant,
         fixed_pair=fixed_pair,
         resolved_preset=resolved,
+        candidates=candidates,
     )
 
 
@@ -2729,6 +2763,7 @@ def _prepare_alias_request_inputs(
         preset_binding=binding,
         authorized_pair=(resolved.queue, resolved.environment),
         fixed_pair=resolution.fixed_pair,
+        preset_candidates=resolution.candidates,
     )
     normalized = {
         "walltime_minutes": walltime_minutes,
@@ -4583,21 +4618,25 @@ def _capabilities_v2(
     environment_support: bool,
 ) -> CapabilitySet:
     inspect_policy = policy.inspect
-    inspect_operations = (
-        frozenset(inspect_policy.operations)
-        if inspect_policy is not None
-        else frozenset()
-    )
-    inspect_fields = (
-        frozenset(inspect_policy.fields)
-        if inspect_policy is not None
-        else frozenset()
-    )
     visible_queues = [
         name
         for name in policy.queues
         if queue_visible(snapshot, principal, target, name)
     ]
+    # Inspection, drafts and discovery fields require at least one visible
+    # queue: a bare target anchor or alias-only grant cannot authorize them,
+    # and inspection operations without a visible queue fail closed.
+    inspect_enabled = bool(inspect_policy is not None and visible_queues)
+    inspect_operations = (
+        frozenset(inspect_policy.operations)
+        if inspect_enabled and inspect_policy is not None
+        else frozenset()
+    )
+    inspect_fields = (
+        frozenset(inspect_policy.fields)
+        if inspect_enabled and inspect_policy is not None
+        else frozenset()
+    )
     queue_profiles: dict[str, Mapping[str, object]] = {}
     any_runnable = False
     any_can_submit = False
@@ -4618,7 +4657,7 @@ def _capabilities_v2(
             can_test = bool(entry.test and queue.test is not None)
             can_associate = bool(
                 entry.associations
-                and inspect_policy is not None
+                and inspect_enabled
                 and "own-associations" in inspect_fields
             )
             if can_test:
@@ -4680,7 +4719,7 @@ def _capabilities_v2(
         )
         can_associate = bool(
             entry.associations
-            and inspect_policy is not None
+            and inspect_enabled
             and "own-associations" in inspect_fields
         )
         if runnable:
@@ -4717,12 +4756,8 @@ def _capabilities_v2(
                 "reasons": list(reasons),
             }
         )
-    drafts = bool(inspect_policy is not None and visible_queues)
-    discovery_visible = bool(
-        inspect_policy is not None
-        and inspect_fields
-        and visible_queues
-    )
+    drafts = inspect_enabled
+    discovery_visible = bool(inspect_enabled and inspect_fields)
     own_associations = bool(
         discovery_visible
         and "own-associations" in inspect_fields
