@@ -543,6 +543,69 @@ semantic versioning.
   whole mux connection. The helper now restores credit and scopes RESET to its
   stream.
 
+- Managed sbatch stages now reject the submission-only options `comment`,
+  `job-name`, `output` and `error` at configuration load, preview, plan
+  verification, rendering and binding because the managed binding renderer
+  owns them. Base legacy and unmanaged templates keep permissive syntax and
+  legacy test-only stripping of those four options. Previously accepted
+  managed configurations that set them now fail load until the options are
+  removed.
+- Setup and config writers harden bootstrap and generated output: a failed
+  `--bootstrap` (including `--force`) restores overwritten config, token,
+  operator token and target include files with their prior content and mode
+  and removes only files created by that run. Wizard paths reject trailing
+  slashes and non-canonical deployment roots while the loader still normalizes
+  one trailing slash; memory values render as canonical quoted whole-MiB
+  `"<MiB>M"` strings; `bundle.deploy-dir` accepts only absolute paths or exact
+  `$HOME`/`~` prefixes; and include appending handles indented or quoted root
+  `include` keys and preserves trailing comments. Docker `container.memory`
+  rejects fractional, sub-MiB, non-finite and overflowing values, and
+  resource-limit writers accept whole-MiB memory strings while rejecting
+  unknown dimensions, non-literal pool names and out-of-range counts.
+- Gateway submission and reconciliation races are closed. Dispatch persists a
+  durable lease during scheduler I/O, rechecks the policy revision, plan
+  identity and frozen preset binding immediately before transport submit with
+  no await gap, and refuses in-flight operator release with HTTP 409. A late
+  acknowledgement for a released or absent terminal record quarantines and
+  reopens it as `submission_unknown` with `accepted_after_terminal` and the
+  charge retained for one-time reconciliation. Stop rechecks durable state
+  before and after `scancel`. Durable store locks publish atomically and
+  corrupt or unreadable locks recover as stale without deleting a renewed live
+  lock.
+- Job records and preset retargeting fail closed. Schema 3 and later records
+  require a non-empty correlation token and matching scheduler binding, and
+  schema-4 records require a matching stored preset selector and deployment
+  identity target metadata. Retargeted alias jobs keep stored-identity
+  visibility and cleanup, alias slot counters are keyed by physical target so
+  old-target jobs do not consume retargeted grants, and scoped administrators
+  need the record target ACL for release. Private slot counters apply only to
+  private jobs and never block shared creation.
+- Gateway and CLI validation and ACL boundaries are tightened. Malformed or
+  non-object JSON bodies, missing parameters and bad integers return 400
+  `invalid_request`; `job-diagnose` accepts an owner or an authorized
+  operator/admin with target access; route stop and refresh on shared routes
+  require an administrator; `gpus-per-node=0` is accepted structurally for
+  CPU-only presets; managed `target-shared --dry-run` carries
+  `kind = "shared"`; and enrollment resource limits are validated before any
+  token or configuration mutation. Managed inspections honor an explicit
+  `inspect_kinds` list, and deployed manifest `renderer_revision` or
+  `inspect_kinds` mismatches fail closed.
+- Slurm federation, cancellation and lifecycle behavior are corrected.
+  Accounting rows include `Cluster`, federated `sacct` uses
+  `--clusters=<cluster>` or `--local` with row filtering, and shell recovery
+  persists and cross-checks the recovered cluster. Legacy cancel propagates a
+  non-zero `scancel` exit and refuses on state or recovery query failure; the
+  time parser accepts minutes above 59 and day forms with post-dash hours
+  while rejecting non-zero seconds; protected scheduler-id row matching uses
+  only the first delimited job-id field; and a signaled sbatch or test-only
+  process is inconclusive rather than a rejection. Container start stops a
+  started Apptainer instance or newly started Docker container after a
+  post-start banner failure, the batch script marks start before invoking the
+  container script, fixed system `PATH` directories are restored under a
+  minimal scheduler export, the login hook runs once for `attach` and
+  `shell`, and the mux uses the 900 second lifecycle timeout default for
+  `OBSERVE` and `CANCEL`.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

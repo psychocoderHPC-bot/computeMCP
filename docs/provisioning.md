@@ -82,7 +82,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | Key | Type | Behavior |
 | --- | --- | --- |
 | `source` | string | `computemcp-container` or legacy alias `computemcp-slurm`. Both map to the same shipped directory. |
-| `deploy-dir` | string | Remote absolute directory on shared storage. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
+| `deploy-dir` | string | Remote directory on shared storage. Accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~`, `~/...`; other prefixes and control characters are rejected. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
 | `provision-env` | list of strings | Each entry is one shell line executed in non-interactive Bash with a minimal environment. Login lines apply once at helper startup before Slurm/prerequisite tool detection and explicitly for `attach`/`shell` actions (a guard prevents a second evaluation in the same process), so a hook can put module-provided tools on `PATH`; compute lines apply inside the container-start path on the job node. If a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before prerequisite checks/build/submit with an actionable message; the full login environment is never inherited. |
 
@@ -99,8 +99,9 @@ them into direct helper launches and the persistent mux helper. Scheduler child
 account's `passwd` entry; `COMPUTEMCP_SLURM_CONF` is exported as `SLURM_CONF`;
 inherited `SLURM_*` variables stay stripped. Invalid or missing configured
 paths fail closed as `tool_path_invalid`. The batch script and container
-dispatcher append missing fixed system directories to `PATH`; the batch script
-recovers a stripped `HOME` from the account database. See
+dispatcher append missing fixed system directories to `PATH` and propagate a
+runtime-tool failure fail closed; the batch script recovers a stripped `HOME`
+from the account database. See
 [configuration.md section 17](configuration.md#17-environment-variables).
 
 ### 1.3 What the helper does
@@ -139,6 +140,24 @@ only one channel per connection uses the optional `job_transport = "mux"`,
 where a login-node `computemcp-mux.py` multiplexes those per-job relays over
 the single outer channel.
 
+Federated accounting projections include `Cluster`, and `sacct` is scoped with
+`--clusters=<cluster>` when a route/record cluster is known and `--local`
+otherwise, with rows filtered by cluster. If the tracked id was lost, shell
+recovery persists the recovered cluster and refuses a recovered cluster that
+conflicts with the tracked cluster. Legacy `cancel` distinguishes a proven
+absent job (idempotent no-op) from a state/recovery query failure (non-zero
+refusal), propagates a non-zero `scancel` exit status, and never reports
+cancellation when verification fails. The helper time parser accepts single
+minutes above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
+(`days-hours[:minutes[:seconds]]`) with post-dash day fields as hours and
+non-zero seconds rejected. A signaled or negative-return-code
+sbatch/test-only run is inconclusive `submit_outcome_uncertain`; a completed
+non-zero test-only exit remains rejected. Protected scheduler-id matching is
+exact or array/step-prefix on the first delimited job-id field only. Container
+start stops a started Apptainer instance or newly started Docker container
+when the post-start banner fails, and `computemcp-job.sh` marks start as
+attempted before invoking `container.sh`.
+
 Legacy `observe` reports `STATE pending|starting|ready|terminal`, plus
 `STATE unavailable` when a squeue or accounting state query fails (never
 terminal). Requeue, signal, stage, reservation-hold, suspend, canceling,
@@ -166,7 +185,7 @@ protocol version 3 (minimum compatible version 2) over the same route; see
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
 `computemcp-slurm-ops-parser-v4` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), and additive capabilities `environment_support`,
+`sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities `environment_support`,
 `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
 `build_manifest_v2`; it participates in the bundle content digest so an
 upgraded bundle is redeployed on the next connect. Parser v4 uses
@@ -176,16 +195,19 @@ bounded skip warnings while managed identities fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
 GRES/features only outside parentheses. Mux honors a validated `timeout_s` for
 every typed operation and uses the 900 s provision default when managed
-lifecycle requests omit it. The gateway reads the deployed
+lifecycle requests, including `OBSERVE` and `CANCEL`, omit it. The gateway reads the deployed
 `bundle-manifest.json` over the route connection with a fixed bounded remote
 `head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
 response bound, so missing, empty or oversized manifests fail closed without
 unbounded buffering) and applies operation-specific capability/parser gates
 (`managed_binding_v1` for managed known-ID observe/cancel,
 `stdout_stderr_separated` for typed inspection/TEST_ONLY/managed results,
-`test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds, and
+`test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds,
+`renderer_revision` and `inspect_kinds` equality, and
 `parser_version`/`parser_versions` plus response parser versions where
-applicable); helper `--capabilities` remains an operator diagnostic. An old
+applicable); helper `--capabilities` remains an operator diagnostic. An
+explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
+widens it. An old
 manifest/helper without parser v4 or `managed_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 typed `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE` and `CANCEL` streams on the
@@ -825,14 +847,20 @@ D/home/shared/                                         default shared home
   `state`). `authenticated_ready` requires a published endpoint plus
   `auth_verified`, set only after a verified job dial. Lifecycle mutations use
   a record revision CAS so a late poll reply cannot revert `STOPPING`, publish
-  a stale endpoint or release after terminal; terminal is absorbing and pool
-  locks are not held across scheduler RPCs.
+  a stale endpoint or release after terminal; terminal is absorbing except for
+  constrained late-acknowledgement quarantine reopening a previously id-less
+  terminal record as `submission_unknown` with `accepted_after_terminal`, and
+  pool locks are not held across scheduler RPCs. Dispatch persists a durable
+  lease, rechecks snapshot revision/plan identity/frozen binding before
+  submit, refuses in-flight release with 409, and `stop` rechecks before and
+  after `scancel`.
 - Run staging/draft validation without building, running hooks or acquiring
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the deployed manifest lacks
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
-  `build_manifest_v2`, `managed_binding_v1` or matching parser v4 contracts as
-  required by the operation, canonical actions fail closed with `unsupported` /
+  `build_manifest_v2`, `managed_binding_v1`, a matching `renderer_revision`,
+  an exact `inspect_kinds` set or matching parser v4 contracts as required by
+  the operation, canonical actions fail closed with `unsupported` /
   `unsupported_capability` and no numeric/legacy fallback.
 - Queue limits and locked presets are operator config only and require no
   helper/mux/bundle protocol change. Config v2 is required for all managed
@@ -860,6 +888,21 @@ D/home/shared/                                         default shared home
   validates prompts (ports, memory, durations, literal names, image references
   and `default-time <= limits.time`); no active admin, native or preset grant
   is emitted unless explicitly supplied.
+  The setup wizard validates `container.storage-root` and `home_base` with the
+  loader's canonical path policy and rejects a trailing slash (the loader
+  normalizes one), repeated slashes, `.`/`..` components, control characters and
+  over-long paths before writing; `--bootstrap` snapshots existing config,
+  token, `operator.token` and target include files and restores overwritten
+  content/mode on failure, removing only files created by that run, including
+  with `--force`. Every rendered memory quantity is an exact whole-MiB quantity
+  emitted as canonical quoted `"<MiB>M"` (pool/partition, queue limits/node,
+  test policy, environment, target node and commented node hint). Resource-limit
+  writers accept whole-MiB memory strings for `max-total-memory`, reject
+  unknown dimensions, validate literal pool names and cap integer counts at the
+  policy count bound; effective pool limits take the minimum across pool
+  maximum, partition cap and client `resource_limits`. Config writers quote
+  literal dotted identifiers as TOML key components and append to a root
+  `include` key even when it is indented or basic/literal quoted.
   `computeMCP-gateway --bootstrap --config-version 2` selects config v2; the
   default remains the base legacy non-policy schema.
 - Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
@@ -878,7 +921,9 @@ cluster match), gateway helper environment wiring
 (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`/`COMPUTEMCP_SLURM_HELPER_PATH`,
 `COMPUTEMCP_SLURM_CONF`), `HOME` derivation and stripped inherited `SLURM_*`,
 `AccountingStoreFlags=job_comment` and zone-less `sacct` `TZ=UTC` behavior,
-parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
+federated `sacct` `--clusters`/`--local` scoping, the `Cluster` column and
+recovery conflict handling, container POST-start cleanup and minimal-`PATH`
+failure propagation, parser v4 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
 bounds and distinct-row node counts, comma-QoS associations and blank
 `MaxNodes`), and scheduler output/timezone/accounting formats on the real site

@@ -102,7 +102,11 @@ non-Slurm target renders `native_access = true` with an unsandboxed
 host-access warning. The generated operator client has explicit `admin = true`.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
-`systems/myTargetHost.toml`, then exits.
+`systems/myTargetHost.toml`, then exits. It validates canonical deployment
+paths (rejecting a trailing slash that the loader normalizes), renders memory
+as canonical quoted `"<MiB>M"` whole-MiB strings, quotes literal dotted
+identifiers, and rolls back pre-existing config/token/operator/target files to
+their prior content and mode if bootstrap fails, including with `--force`.
 
 ### 3. Gateway host - start and check
 
@@ -288,20 +292,29 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   `scancel`.
 - A private job consumes one per-client, per-target quota slot. The default is
   one. `job_limits = { frontier = 2, juwels = 0 }` raises or disables it. The
-  shared job consumes no slot.
+  shared job consumes no private slot and full private slots never block
+  shared creation.
 - Scheduler query/cancel/reconcile use the exact managed job record, and
   observed rows must prove the managed binding (cluster, scheduler id,
   partition, canonical `computemcp-<job_id>` name, authenticated site user and
   durable comment/token internally). Mismatched, ambiguous or recycled rows
   retain the charge and refuse cancellation; comment/correlation tokens never
   appear in public responses. Deployed manifests without `managed_binding_v1`
-  fail closed without numeric cancel fallback. A residual scheduler
+  fail closed without numeric cancel fallback, as do deployed manifests whose
+  `renderer_revision` or `inspect_kinds` set differs. A residual scheduler
   verify-to-cancel race
   remains because Slurm has no atomic verify+scancel.
 - Poll/stop/reconcile/ready publication share a durable record revision CAS:
-  late scheduler replies cannot revert `stopping`, terminal is absorbing,
-  stale endpoints are not published and pool locks are not held across
-  scheduler RPCs. Job responses distinguish `scheduler_running`,
+  late scheduler replies cannot revert `stopping`, terminal is absorbing except
+  for late-acknowledgement quarantine of a previously id-less terminal record
+  (`accepted_after_terminal` reopens it as `submission_unknown` for one-time
+  reconciliation), stale endpoints are not published and pool locks are not
+  held across scheduler RPCs. `stop` rechecks durable state through CAS before
+  and after `scancel`; dispatch persists a durable lease while scheduler I/O is
+  in flight, refuses in-flight release with 409, and rechecks policy
+  revision/plan identity/frozen binding with no await gap before submit.
+  Durable locks publish atomically and corrupt/unreadable locks recover as
+  stale with token/inode-checked removal. Job responses distinguish `scheduler_running`,
   `endpoint_published` and `authenticated_ready` (`authenticated_ready` needs
   a verified post-dial mark); a scheduler `RUNNING` state alone does not prove
   the container sshd answers.
@@ -331,7 +344,12 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   reports `STATE unavailable` on query failures (never terminal), and requeue,
   signal, stage, reservation-hold and unknown states remain non-terminal; when
   `sbatch --parsable` returns a federation cluster, legacy observe/cancel,
-  relay and shell `srun` carry `--clusters=<cluster>`.
+  relay and shell `srun` carry `--clusters=<cluster>`. Federated accounting
+  includes the `Cluster` column and scopes `sacct` with `--clusters=<cluster>`
+  or `--local`, and shell recovery persists the recovered cluster. Legacy
+  cancel propagates a non-zero `scancel` exit and refuses on state/recovery
+  query failure; the container start path cleans up a started runtime object
+  after post-start banner failure.
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, and `computeMCP_job_stop`.
@@ -463,7 +481,11 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `own_associations` comma-separated QoS sets are matched literals per policy
   intersection and blank/unlimited `MaxNodes` normalize to unlimited; parser
   version strings `sinfo-delimited-v2` and `sacctmgr-delimited-v1` stay
-  unchanged. Scheduler rows accept bounded Slurm host lists and ignore
+  unchanged. Federated accounting projections include `Cluster` (13 fields)
+  and `sacct` is scoped `--clusters=<cluster>` or `--local` with row
+  filtering; the time parser accepts minutes above 59 and day forms with
+  post-dash hours while rejecting non-zero seconds, and protected scheduler-id
+  row matching uses only the first delimited job-id field. Scheduler rows accept bounded Slurm host lists and ignore
   unrelated array/step rows; state normalization handles `CANCELLED by <uid>`,
   `CANCELED`, `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED`; requeue,
   signal, stage, reservation-hold, suspend, canceling and unknown states retain
@@ -479,16 +501,19 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   null plus validated public `estimate_status` (`parsed`/`absent`/`unparseable`;
   legacy/malformed missing or unrecognized status normalizes to `unknown`),
   parses the estimate from sanitized stdout and stderr combined, and treats any
-  completed non-zero test-only exit as rejected; CLI test-only text renders
+  completed non-zero test-only exit as rejected (a signaled/absent return code
+  is inconclusive `submit_outcome_uncertain`); CLI test-only text renders
   `estimate_status`. Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2`, with parser version
+  `test_only_estimate` and `build_manifest_v2`; the manifest also pins
+  `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with
+  parser version
   `computemcp-slurm-ops-parser-v4` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
   `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
-  operation; managed lifecycle requests default to the 900 s provision budget
-  when omitted and all other operations to the bounded 15 s transport
-  default. The gateway verifies these values from the deployed
+  operation; managed lifecycle requests including `OBSERVE` and `CANCEL`
+  default to the 900 s provision budget when omitted and one-query operations
+  keep the bounded 15 s transport default. The gateway verifies these values from the deployed
   `bundle-manifest.json` (and response `parser_version` where applicable)
   rather than probing helper
   `--capabilities` at runtime. Old helper output or missing capability gates
@@ -502,9 +527,14 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   auto-abort on dispatch failure, restart or cancel. The background monitor
   schedules lone managed no-id records while uncertain, wakes on
   `SubmissionUncertain`, and uses fast transitional / steady running polling
-  (defaults 30 s / 120 s). An administrator can release a proven-unsent or
-  confirmed-absent job without a scheduler id through the audited
-  `job-release` API/CLI with reason, confirmation and scheduler evidence.
+  (defaults 30 s / 120 s). An administrator with access to the record target
+  ACL can release a proven-unsent or confirmed-absent job without a scheduler
+  id through the audited `job-release` API/CLI with reason, confirmation and
+  scheduler evidence; a live in-flight dispatch lease returns 409 and scoped
+  admins without target access receive 404. Schema >= 3 records missing
+  token/binding and schema-4 records with mismatched selector/deployment identity
+  metadata fail closed at load; retargeted alias visibility/cleanup uses the
+  stored identity and counters are keyed by physical target.
 - Inspect `status` and sanitized `diagnostics`, not just HTTP success; new
   managed failure codes (`binding_mismatch`, `binding_not_found`,
   `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
@@ -611,9 +641,11 @@ requires the bundle and container at load, absolute safe `storage-root` and
   cannot elevate admin, existing v1 operators must add `admin = true`, and
   admin never widens target/queue/environment access or limits.
 - Managed config v2 `sbatch` stages accept only the provisioning helper
-  allocation allowlist; unsupported names such as `requeue`, `mail-type` and
-  `chdir` fail load, preview and plan (base legacy non-policy targets keep
-  permissive syntax). A total `ntasks` is divided by the allocated node count
+  allocation allowlist; submission-only `comment`, `job-name`, `output` and
+  `error` are renderer-owned and rejected at load/preview/render/bind, and
+  unsupported names such as `requeue`, `mail-type` and `chdir` fail load,
+  preview and plan (base legacy non-policy targets keep permissive syntax and
+  legacy test-only stripping). A total `ntasks` is divided by the allocated node count
   and must divide evenly to one task per node; `ntasks-per-node` is a per-node
   count.
 - Queue limits are `[targets.<T>.queues.<Q>.limits]`: mandatory `nodes` and
@@ -651,6 +683,10 @@ requires the bundle and container at load, absolute safe `storage-root` and
   native access.
 - Deployment paths are
   `S/<target>/queues/<queue>/environments/<environment>/{images,identity,writable,home}`;
+  canonical `storage-root`/`home_base` reject non-canonical paths (the loader
+  normalizes one trailing slash, setup rejects it), `bundle.deploy-dir` accepts
+  only absolute or exact `$HOME`/`~` prefixes, and `container.memory` parses
+  exact whole MiB after the `0` unlimited case;
   `home_base` resolves once and homes are per client. `container_user`
   precedence is local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`;
   each canonical job dials its frozen `container_user` and pin for direct and
@@ -706,7 +742,10 @@ requires the bundle and container at load, absolute safe `storage-root` and
 - Job responses add `scheduler_running`, `endpoint_published`,
   `authenticated_ready` and `readiness` (`authenticated_ready` requires a
   verified dial); lifecycle transitions use record revision CAS so `stopping`
-  is never reverted and stale endpoints are not published. Incomplete store
+  is never reverted, `stop` rechecks before/after `scancel`, in-flight
+  dispatch holds a lease and late terminal acknowledgement quarantines with
+  `accepted_after_terminal`, corrupt locks recover as stale, and stale
+  endpoints are not published. Incomplete store
   scans report `quota_available: false` and
   `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
   numeric capacity; admission remains blocked. Multi-node requests charge all

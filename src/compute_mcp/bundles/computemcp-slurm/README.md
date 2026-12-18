@@ -66,7 +66,15 @@ fixed interface; there is no generic `EXEC` operation.
   canonical name, token comment, partition, authenticated user, exact numeric
   scheduler id and, when supplied, cluster (squeue is scoped with
   `--clusters=<cluster>` and accounting carries `Cluster`) before returning
-  state.  `CANCEL` performs that bounded squeue/sacct binding verification
+  state. Federated accounting projections include `Cluster`; `sacct` runs with
+  `--clusters=<cluster>` when a cluster filter/route is known and `--local`
+  otherwise, and rows are filtered by `Cluster`. Known-ID and recovery binding
+  as well as the legacy shell helper use `--local` when no cluster is tracked,
+  and shell recovery persists the recovered cluster while rejecting a cluster
+  that conflicts with the tracked one; the gateway sends the additive
+  `cluster` filter only when a cluster is configured (old helpers fail closed
+  as `unknown_field` only in that case; the local four-filter payload is
+  unchanged).  `CANCEL` performs that bounded squeue/sacct binding verification
   immediately before the fixed `scancel <scheduler_id>` and never invokes
   `scancel` on a missing, mismatched, contradictory or ambiguous row.  A
   residual scheduler query-to-`scancel` reuse race remains documented.
@@ -77,7 +85,13 @@ fixed interface; there is no generic `EXEC` operation.
   `squeue-binding-v3` use the ASCII unit separator for their fixed projections
   so pipes in job names or comments cannot shift fields; both include the
   bounded `%k` comment needed to verify durable managed bindings on general
-  `jobs`/`diagnose` and binding-recovery rows.  `sinfo-delimited-v2` and
+  `jobs`/`diagnose` and binding-recovery rows.  Time parsing accepts single
+  minutes above 59, `minutes:seconds`, `hours:minutes:seconds` and day forms
+  (`days-hours[:minutes[:seconds]]`) with post-dash fields parsed as hours
+  (`90`, `90:00`, `1-12` = 2160); a non-zero seconds field remains a lossy
+  rejection. Protected scheduler-id row matching is exact or array/step-prefix
+  on the first delimited job-id field only, so timestamps or longer unrelated
+  ids cannot over-mark malformed rows.  `sinfo-delimited-v2` and
   `sacct-delimited-v3` cover inventory and accounting, `sacctmgr-delimited-v1`
   covers association inventory and `sbatch-delimited-v1` covers submission
   acknowledgment parsing.  Job state normalization maps leading tokens,
@@ -86,10 +100,12 @@ fixed interface; there is no generic `EXEC` operation.
   `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and
   `REVOKED`; requeue, signal, stage, reservation-hold, suspend, canceling,
   power-up, `SPECIAL_EXIT` and unknown states stay non-terminal.  Accounting
-  rows include `Submit,JobName,Comment` (binding rows include `Cluster`) and
-  normalize timestamps with explicit `Z`/offsets or numeric epochs to canonical
-  UTC ISO with preserved fractional precision; missing/unparseable times remain
-  null.
+  rows include `Submit,JobName,Comment,Cluster` (13 accounting fields;
+  binding rows include `Cluster`) and normalize timestamps with explicit
+  `Z`/offsets or numeric epochs to canonical UTC ISO with preserved fractional
+  precision; missing/unparseable times remain null. Parser version strings
+  remain unchanged (for example `sacct-delimited-v3`) even with the added
+  `Cluster` column.
 * `sinfo -N` inventory parsing and association rows:
   - accepts a single trailing empty `+` segment (`ALLOCATED+`/`ALLOC+`
     completing flag); other empty or interior `+` segments are malformed;
@@ -130,7 +146,10 @@ fixed interface; there is no generic `EXEC` operation.
   result validates this closed enum and normalizes legacy or malformed missing
   or unrecognized status to `unknown` (preserving a valid epoch).  Any completed
   non-zero test-only exit that is not a timeout or exec error is a definitive
-  `rejected`/`scheduler_rejected`, even with an unfamiliar site diagnostic.
+  `rejected`/`scheduler_rejected`, even with an unfamiliar site diagnostic. A
+  signaled process (negative/absent return code) is inconclusive
+  `submit_outcome_uncertain` for both submit and test-only and is never
+  classified as a scheduler rejection.
 * Each scheduler child runs with a fixed clean environment (`PATH`, `HOME`,
   `LANG=C`, `LC_ALL=C`, `TZ=UTC`, optional `SLURM_CONF`) and no shell.  The
   helper composes `PATH` from `COMPUTEMCP_SLURM_TOOLS_DIR` (one checked trusted
@@ -153,18 +172,24 @@ fixed interface; there is no generic `EXEC` operation.
   on stderr before or after it are accepted; multiple stdout ids, malformed
   acknowledgments and timeouts are inconclusive and never retried.
 * `bundle-manifest.json` pins the renderer revision
-  (`computemcp-slurm-renderer-v1`) and parser version
+  (`computemcp-slurm-renderer-v1`), `inspect_kinds` and parser version
   (`computemcp-slurm-ops-parser-v4`) consumed by the gateway, plus
-  `parser_versions`.  The additive manifest/`--capabilities` fields
+  `parser_versions`. The mux honors validated `timeout_s` for every typed
+  operation and uses the 900 s provision default when managed lifecycle
+  requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
+  keep the 15 s default.  The additive manifest/`--capabilities` fields
   `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` advertise optional helper
-  behavior; `bundle_revision`,
+  behavior, and `inspect_kinds` lists the exact advertised inspection kinds;
+  `bundle_revision`,
   `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
   gateways and legacy non-policy targets remain compatible.  The gateway
   verifies the deployed `bundle-manifest.json` over the route connection and
-  rejects an operation whose required capability or parser version is
-  missing/false or mismatched instead of falling back to legacy behavior;
-  `--capabilities` is an operator
+  rejects an operation whose required capability, `renderer_revision`,
+  `inspect_kinds` set or parser version is missing/false or mismatched
+  instead of falling back to legacy behavior; an explicit `inspect_kinds`
+  list is authoritative (generic `INSPECT` never widens it and an empty list
+  fails closed); `--capabilities` is an operator
   diagnostic, not a gateway runtime probe.
 
 ## Queue-local environment deployments (config v2)
@@ -299,9 +324,11 @@ no bytes and a gateway upgrade re-deploys the new revision on the next connect.
 Set `auto-deploy = false` to pin the copy already on the login node.
 
 `deploy-dir` is optional and defaults to `<container.storage-root>/bundle`.  It
-must be on storage visible to the login node and to the compute nodes: the batch
-step runs `computemcp-job.sh` and `computemcp-container.sh` there, so a per-node
-`/tmp` breaks multi-node and most batch setups.  Place the bundle files side
+accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`,
+`$HOME/...`, `~`, `~/...` (other prefixes and control characters are rejected)
+and must be on storage visible to the login node and to the compute nodes: the
+batch step runs `computemcp-job.sh` and `computemcp-container.sh` there, so a
+per-node `/tmp` breaks multi-node and most batch setups.  Place the bundle files side
 by side only when you manage deployment by hand (the manual
 `provision_command`/`close_command` path).  No site name, account, partition,
 image, or path is hardcoded either way.
@@ -319,10 +346,14 @@ before Slurm/prerequisite tool detection, and explicitly before the `attach`
 and `shell` actions (a guard prevents a second evaluation in the same process),
 so a login hook can put module-only `sbatch`, `srun`, `python3` and `flock` on
 `PATH`.  `computemcp-job.sh` and `computemcp-container.sh` append
-`/usr/local/bin`, `/usr/bin` and `/bin` to `PATH` only when missing;
+`/usr/local/bin`, `/usr/bin` and `/bin` to `PATH` only when missing and
+propagate runtime-tool failures fail closed under a minimal scheduler export;
 `computemcp-job.sh` recovers `HOME` from the account database when a
 restrictive export policy strips it, while `computemcp-container.sh` keeps the
-caller's `HOME` behavior.
+caller's `HOME` behavior. `computemcp-job.sh` marks start as attempted before
+invoking `container.sh`, and `container.sh` stops a started Apptainer instance
+or a newly started Docker container when the post-start banner/endpoint check
+fails so a failed start does not leak a runtime object.
 
 ### Apptainer prerequisites
 
@@ -407,7 +438,7 @@ values.
 | `[targets.X.bundle]` key | Behavior |
 | --- | --- |
 | `source` | Which shipped bundle to deploy. `computemcp-container` is canonical; `computemcp-slurm` is the legacy alias for the same bundle |
-| `deploy-dir` | Remote directory; defaults to `<storage-root>/bundle`. Overwritten only when the content marker differs |
+| `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix); defaults to `<storage-root>/bundle`. Overwritten only when the content marker differs |
 | `auto-deploy` | `true` (default) re-deploys on a hash change; `false` pins the deployed copy |
 
 | `[targets.X.container]` key | Behavior |
@@ -516,15 +547,19 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   transient state or future Slurm token never releases quota.
 * `attach` polls until the job publishes readiness, starts (or reuses) this
   job's login-node relay, verifies the endpoint and prints
-  `ENDPOINT 127.0.0.1:<port>`.  It applies the login provision hook once before
-  dependency checks, refuses `unavailable` or unknown scheduler state, and
+  `ENDPOINT 127.0.0.1:<port>`.  It applies the login provision hook exactly
+  once per helper invocation before dependency checks (and `shell` does the
+  same before locating `srun`), refuses `unavailable` or unknown scheduler state, and
   scopes squeue, accounting and relay `srun` with
   `--clusters=<tracked cluster>` when `sbatch --parsable` returned one; the
   relay start key includes the tracked cluster.  If the persisted id was lost,
   `observe`, `attach` and `cancel` recover it from the token via
   `squeue`/`sacct` comments before doing anything else.
 * `cancel` runs an explicit `scancel` for the tracked job, scoped with
-  `--clusters=<tracked cluster>` when known, and stops its relay.
+  `--clusters=<tracked cluster>` when known, and stops its relay. A successful
+  active-view query without the id is an idempotent no-op; a state/recovery
+  query failure (RC2) refuses cancellation with a non-zero exit, and a
+  non-zero `scancel` exit status is propagated without reporting success.
 * `detach` / `teardown` stop only the relay.  They never call `scancel`; the
   Slurm job and its durable files keep running.
 * `provision` is the legacy synchronous `submit` + `attach` used by the current
@@ -566,7 +601,10 @@ writes are preserved from the reference scripts.
 
 The helper parses `COMPUTEMCP_SBATCH_ARGS` into `SBATCH_ARGS` and appends only
 protocol options it owns (`--parsable`, `--job-name`, `--comment=<correlation
-token>`, and output/error when the deck has none).  It submits with:
+token>`, and output/error when the deck has none).  Managed config stages
+reject `comment`, `job-name`, `output` and `error` because the binding renderer
+owns them; only legacy/unmanaged templates may configure those options and the
+test-only renderer strips them for that legacy variant.  It submits with:
 
 ```bash
 sbatch "${SBATCH_ARGS[@]}" "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS"

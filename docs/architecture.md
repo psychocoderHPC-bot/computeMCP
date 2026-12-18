@@ -123,8 +123,15 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   query/cancel/reconcile receive the exact managed record; known-ID observe,
   inspection, accounting and cancel verify partition, cluster, canonical name,
   site user and internal correlation comment (never exposed publicly). Old
-  deployed manifests without `managed_binding_v1` or parser v4 fail closed
-  without numeric cancel fallback. Scheduler output is parsed from
+  deployed manifests without `managed_binding_v1` or parser v4, or with a
+  different `renderer_revision` or `inspect_kinds` set, fail closed without
+  numeric cancel fallback. Federated accounting rows include `Cluster`;
+  `sacct` is scoped by `--clusters=<cluster>` or `--local`, and shell recovery
+  persists and cross-checks the recovered cluster. The time parser accepts
+  day forms with post-dash hours and minutes above 59, rejects non-zero
+  seconds, and protected scheduler-id row matching uses only the first
+  delimited job-id field. A signaled sbatch/test-only process is inconclusive
+  rather than a rejection. Scheduler output is parsed from
   unit-separated (`0x1F`) projections with bounded per-row isolation (ordinary
   malformed rows skipped with bounded warnings; all-malformed/over-limit pages
   and conflicting duplicates fail closed; managed rows fail closed), bounded
@@ -135,7 +142,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `observe` reports `unavailable` on query failures (never terminal), keeps
   requeue/signal/stage/resv/unknown states non-terminal, and threads a tracked
   federation cluster through observe, cancel, relay and shell `srun`. Mux honors validated `timeout_s` for every typed
-  operation (managed lifecycle requests default to 900 s, all other operations
+  operation (managed lifecycle requests including OBSERVE/CANCEL default to 900 s, one-query operations
   to the bounded 15 s transport default when omitted). Config v2 jobs dial
   their frozen `container_user`/pin for direct
   and mux rather than a current target default; a configured route policy
@@ -359,7 +366,7 @@ channel:
 | `VERSION` | Sends `version` 3, `min_version` 2 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`). Negotiated version is the minimum of both sides. Negotiated capabilities are the local/peer intersection and are empty whenever the negotiated version is below 3. Version-1 peers still fail closed. |
 | Legacy `OPEN` | `{"type":"OPEN","stream_id":N,"job_id":"...","endpoint":"127.0.0.1:PORT"}` and raw relay bytes are unchanged; a version-2 peer receives no version-3 fields. |
 | Typed `OPEN` | Accepted only after both sides negotiate version 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL","request_id":"..."}` with no relay endpoint. Non-legacy kinds on a version-2 link are rejected as `unsupported_protocol`; unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. Managed known-ID observe/cancel additionally require the deployed manifest capability `managed_binding_v1`; build manifest v2 uses `build_manifest_v2`. |
-| Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. The mux honors a validated `timeout_s` for every typed operation and uses the 900 s provision default when a managed lifecycle request omits it. |
+| Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. The mux honors a validated `timeout_s` for every typed operation and uses the 900 s provision default when a managed lifecycle request (including `OBSERVE` and `CANCEL`) omits it. |
 | Remote handler | The bundled version-3 mux helper validates the typed `OPEN`, executes only the fixed sibling `computemcp-slurm-ops.py` with a clean environment and bounded I/O, and never uses a shell or generic exec. The payload `op` must match the stream `kind`, so a `TEST_ONLY` stream can never turn into `SUBMIT`. |
 
 An old version-2 helper negotiated with a version-3 gateway keeps legacy relay
@@ -367,14 +374,15 @@ working and reports typed operations as explicitly unsupported; the gateway
 never opens a second login, never falls back to a live submission or numeric
 cancellation, and never downgrades `TEST_ONLY` into `SUBMIT`. The bundle
 manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v1`,
-parser version `computemcp-slurm-ops-parser-v4` with `parser_versions`, and
-additive capabilities `environment_support`, `managed_binding_v1`,
-`stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; the
-gateway verifies these values and parser versions from the deployed
-`bundle-manifest.json` (enforcing response `parser_version` where expected) and
-treats helper `--capabilities` as an operator diagnostic; all bundle files,
-including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
-the bundle content digest.
+parser version `computemcp-slurm-ops-parser-v4` with `parser_versions`,
+`inspect_kinds`, and additive capabilities `environment_support`,
+`managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
+`build_manifest_v2`; the gateway verifies these values, `renderer_revision`,
+`inspect_kinds` and parser versions from the deployed `bundle-manifest.json`
+(enforcing response `parser_version` where expected) and treats helper
+`--capabilities` as an operator diagnostic; all bundle files, including
+`computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in the
+bundle content digest.
 
 ## Managed Slurm policy, inspection and validation
 
@@ -393,6 +401,16 @@ concurrency bounds, and fails closed on unavailable or malformed data.
 `slurm_draft.py` stores immutable, bounded-lifetime draft revisions, runs the
 dedicated TEST_ONLY path without touching the job manager, and renders
 redacted agent artifacts plus a separate operator export and installer path.
+Dispatch persists a durable lease while scheduler I/O is in flight, rechecks the
+snapshot revision, plan identity and frozen preset binding immediately before
+transport submit, and refuses in-flight operator release with a conflict. Late
+acknowledgement of a released or absent terminal record reopens it as
+quarantined `submission_unknown` with `accepted_after_terminal` for one-time
+reconciliation; stop rechecks durable state through CAS before and after
+`scancel`; durable locks publish atomically and corrupt locks recover as
+stale. Schema >= 3 records require matching correlation token/scheduler
+binding and schema-4 records require stored preset target/deployment identity
+metadata at load.
 `control.py`, `mcp_server.py` and `slurm_cli.py` share the same closed request
 builders and HTTP contract. Operator configuration, permissions, workflow,
 threat model, rollback and site limitations are documented in
@@ -428,11 +446,22 @@ shipped bundle enforces manifest/clean-SIF verification, protected templates,
 per-client writable copies and lifetime write locks, protected fakeroot host
 identity outside writable layers (bound read-only at `/computemcp-identity`,
 fail-closed if unsafe), login/compute hook separation with explicit module
-initialization preflight, `clean`/`fakeroot` mode invariants, and multi-node
-first-node container/relay wording (`multi_node_scope`) before charging several
-nodes. Drafts and installers consume the same layout helpers without running
+initialization preflight and once-per-process attach/shell application,
+container start cleanup on post-start banner failure, fixed system `PATH`
+restoration under minimal scheduler exports, `clean`/`fakeroot` mode
+invariants, and multi-node first-node container/relay wording
+(`multi_node_scope`) before charging several nodes. Drafts and installers consume the same layout helpers without running
 hooks/builds/pins. Config writers use no-replace publication and ownership-only
 cleanup where applicable and validate with the real loader before activation.
+Setup renders canonical whole-MiB `"<MiB>M"` memory values, rejects trailing
+slashes and non-canonical deployment paths while the loader normalizes one
+trailing slash, accepts only absolute or exact `$HOME`/`~` bundle deploy
+prefixes, quotes literal dotted identifiers, handles indented/quoted root
+`include` keys, and rolls back existing files when bootstrap fails (including
+`--force`). Resource-limit writers accept whole-MiB memory strings and reject
+unknown dimensions, non-literal pool names and out-of-range counts; effective
+pool limits use the per-dimension minimum across pool, partition and client
+layers.
 See [config-v2.md](config-v2.md) for the schema, trust, rollback, limits and
 site checklist.
 
@@ -448,7 +477,8 @@ and creation additionally needs `shared-create = true` and positive target and
 queue allowances; overrides, queue/environment switching, root mode changes and
 home changes are rejected. Shared usage is counted once against the resource
 pool and partition and charged to the creating principal or operator bucket; it
-does not consume a private slot. Only an operator may stop or replace it. A
+does not consume a private target, queue, environment or alias slot, and full
+private slots never block shared creation. Only an operator may stop or replace it. A
 request whose settings differ from the active shared job returns the existing
 `job_id` with a settings conflict; the gateway never replaces the job as a side
 effect.
