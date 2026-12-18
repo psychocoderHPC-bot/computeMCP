@@ -3220,6 +3220,12 @@ class Gateway:
         target_cfg = self.config.targets.get(record.target)
         if target_cfg is None or not record.slurm_job_id:
             return None
+        if self._route_cluster_mismatch(record, target_cfg):
+            log.debug(
+                "job %s: refusing managed attach: cluster_mismatch",
+                record.job_id,
+            )
+            return None
         transport = self._slurm_transport()
         timeout_s = self._managed_timeout_seconds(target_cfg)
         request_id = "attach-" + uuid.uuid4().hex
@@ -4178,6 +4184,21 @@ class Gateway:
                 return True
         return False
 
+    @staticmethod
+    def _route_cluster_mismatch(
+        record: "jobcore.JobRecord", target_cfg: TargetConfig | None
+    ) -> bool:
+        """True when a configured route policy cluster conflicts with the record."""
+        policy = getattr(target_cfg, "slurm_policy", None)
+        route_cluster = (
+            getattr(policy, "cluster_id", None) if policy is not None else None
+        )
+        if route_cluster is None or record.cluster is None:
+            return False
+        if not isinstance(route_cluster, str) or not route_cluster.strip():
+            return True
+        return record.cluster != route_cluster.strip()
+
     async def _job_dial_target(self, record: "jobcore.JobRecord") -> TargetConfig:
         """Build the per-job container dial target from the frozen identity.
 
@@ -4185,9 +4206,10 @@ class Gateway:
         ``route_host_key_sha256`` and every route field stay untouched.  Only
         the container account and container host-key pin come from this job's
         verified frozen deployment identity.  A pending-trust job (no frozen
-        pin yet) fails closed with ``pending_trust``; it never falls back to a
-        target-level current pin/``host_key_check='off'`` or another job's
-        credentials.
+        pin yet) fails closed with ``pending_trust``; a record cluster that
+        conflicts with a configured route policy cluster fails closed with
+        ``cluster_mismatch``; it never falls back to a target-level current
+        pin/``host_key_check='off'`` or another job's credentials.
         """
         base = self._target(record.target)
         if not self._is_canonical_v2_target(record.target):
@@ -4197,6 +4219,8 @@ class Gateway:
         identity = record.deployment_identity
         if not isinstance(identity, Mapping) or not identity:
             raise JobNotReady(record.job_id, "incomplete_binding")
+        if self._route_cluster_mismatch(record, base):
+            raise JobNotReady(record.job_id, "cluster_mismatch")
         if self._frozen_identity_mismatch(record, identity):
             raise JobNotReady(record.job_id, "identity_mismatch")
         container_user = identity.get("container_user")

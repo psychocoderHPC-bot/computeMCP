@@ -2412,3 +2412,122 @@ async def test_remediation_pending_adoption_route_cluster_stale_and_conflict_int
             ).deployment_identity["host_key_sha256"] is None
     finally:
         await env.gw.stop()
+
+
+async def test_remediation_route_cluster_drift_fails_closed_on_dial_and_attach(
+    tmp_path,
+):
+    path, _cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    _set_route_cluster(path, "testcluster")
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    backend_calls, _disconnected = _install_backend_spies(env.gw)
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "cluster-drift-dial",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.cluster == "testcluster"
+            env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+            bound = await env.gw.adopt_pending_job_host_key(
+                "site",
+                "q1",
+                "dev",
+                job_id,
+                fingerprint,
+                client=_admin_client(env.gw),
+            )
+            assert bound.cluster == "testcluster"
+            assert bound.deployment_identity["host_key_sha256"] == fingerprint
+            await env.gw._job_connection(bound)
+            assert backend_calls[-1]["target"].host_key_sha256 == fingerprint
+            await env.gw.backend.disconnect_job(job_id)
+
+            original_config = path.read_text(encoding="utf-8")
+            assert '[targets.site]\ncluster_id = "testcluster"\n' in original_config
+            record_path = env.gw.job_store.job_dir(job_id) / "job.json"
+            attach_before = len(transport.attach_calls)
+            submit_before = len(transport.submits)
+            backend_before = len(backend_calls)
+            drifted_config = original_config.replace(
+                'cluster_id = "testcluster"', 'cluster_id = "drifted-cluster"', 1
+            )
+            path.write_text(drifted_config, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            drift_record = env.gw.job_store.load_record(job_id)
+            drifted_bytes = path.read_bytes()
+            record_bytes = record_path.read_bytes()
+
+            with pytest.raises(JobNotReady) as exc:
+                await env.gw._job_dial_target(drift_record)
+            assert exc.value.state == "cluster_mismatch"
+            with pytest.raises(JobNotReady) as exc2:
+                await env.gw._job_connection(drift_record)
+            assert exc2.value.state == "cluster_mismatch"
+            with pytest.raises(JobNotReady) as exc3:
+                await env.gw._job_connection_provider("site", job_id)
+            assert exc3.value.state == "cluster_mismatch"
+            exec_resp = await client.post(
+                "/v1/exec",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "target": "site",
+                    "job_id": job_id,
+                    "command": "true",
+                },
+            )
+            assert exec_resp.status == 409
+            assert "cluster_mismatch" in await exec_resp.text()
+            assert await env.gw._managed_attach_dispatch(drift_record) is None
+
+            assert path.read_bytes() == drifted_bytes
+            assert record_path.read_bytes() == record_bytes
+            assert fingerprint in path.read_text(encoding="utf-8")
+            assert len(transport.attach_calls) == attach_before
+            assert len(transport.submits) == submit_before
+            assert len(backend_calls) == backend_before
+            assert transport.cancel_calls == []
+            unchanged = env.gw.job_store.load_record(job_id)
+            assert unchanged.cluster == "testcluster"
+            assert unchanged.deployment_identity["host_key_sha256"] == fingerprint
+
+            # Restoring the matching route cluster makes the same job dialable
+            # again; the failed drift attempts wrote nothing.
+            path.write_text(original_config, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            restored = env.gw.job_store.load_record(job_id)
+            restored_target = await env.gw._job_dial_target(restored)
+            assert restored_target.host_key_sha256 == fingerprint
+            await env.gw._job_connection(restored)
+            assert len(backend_calls) == backend_before + 1
+            await env.gw.backend.disconnect_job(job_id)
+    finally:
+        await env.gw.stop()
