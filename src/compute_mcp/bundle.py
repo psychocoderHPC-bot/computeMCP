@@ -97,6 +97,9 @@ HELPER_PROTOCOL_VERSION = 1
 #: Hard bounds applied before buffering/sending one helper JSON frame.
 MAX_HELPER_REQUEST_BYTES = 65536
 MAX_HELPER_RESPONSE_BYTES = 256 * 1024
+#: Read one byte past the manifest bound so an oversized file is detectable
+#: without transferring the whole remote file.
+_DEPLOYED_MANIFEST_READ_BYTES = MAX_HELPER_RESPONSE_BYTES + 1
 MAX_SCRIPT_BYTES = 65536
 DEFAULT_INSPECT_TIMEOUT_S = 10
 DEFAULT_MAX_OUTPUT_BYTES = 262144
@@ -1568,7 +1571,8 @@ async def read_deployed_manifest(
     """Read and validate ``bundle-manifest.json`` from a deployed bundle.
 
     Uses the same fixed route connection as bundle deployment (one bounded
-    ``cat`` of the validated manifest path).  A missing, malformed or
+    ``head -c`` read of the validated manifest path, limited to one byte past
+    :data:`MAX_HELPER_RESPONSE_BYTES`).  A missing, malformed or
     oversized manifest raises :class:`BundleError`; callers fail closed for
     required helper capabilities.
     """
@@ -1583,8 +1587,11 @@ async def read_deployed_manifest(
         )
     path = posixpath.join(deploy_dir, MANIFEST_NAME)
     runner = run or _run
+    command = (
+        f"head -c {_DEPLOYED_MANIFEST_READ_BYTES} -- {shlex.quote(path)}"
+    )
     try:
-        result = await runner(conn, f"cat {shlex.quote(path)}")
+        result = await runner(conn, command)
     except BundleError:
         raise
     except Exception as exc:  # noqa: BLE001 - transport failure
@@ -3310,7 +3317,7 @@ class TransportClient:
             manifest_path = posixpath.join(deploy_dir, MANIFEST_NAME)
             try:
                 with open(manifest_path, "rb") as handle:
-                    data = handle.read(MAX_HELPER_RESPONSE_BYTES + 1)
+                    data = handle.read(_DEPLOYED_MANIFEST_READ_BYTES)
             except OSError:
                 data = None
             if data is not None:

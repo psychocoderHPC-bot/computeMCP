@@ -14,7 +14,13 @@ from types import SimpleNamespace
 import pytest
 
 from compute_mcp import jobs
-from compute_mcp.bundle import SlurmOpsTransport, load_bundle
+from compute_mcp.bundle import (
+    MAX_HELPER_RESPONSE_BYTES,
+    BundleError,
+    SlurmOpsTransport,
+    load_bundle,
+    read_deployed_manifest,
+)
 from compute_mcp.config import parse_config
 from compute_mcp.gateway import Gateway
 from compute_mcp.slurm_draft import _capability_allows_test_async
@@ -181,7 +187,10 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
     assert remote_local.managed_binding_v1 is True
     remote_deployed = await remote.deployed_capabilities(target)
     assert remote_deployed.managed_binding_v1 is False
-    assert conn.commands == ["cat /remote/bundle/bundle-manifest.json"]
+    assert conn.commands == [
+        f"head -c {MAX_HELPER_RESPONSE_BYTES + 1} -- "
+        "/remote/bundle/bundle-manifest.json"
+    ]
 
     # Missing/corrupt deployed manifest fails closed for required gates.
     class _MissingConn:
@@ -241,6 +250,53 @@ async def test_old_deployed_manifest_blocks_new_build_and_test_only(
     )
     assert allowed is False
     assert expected is None
+
+
+async def test_deployed_manifest_remote_read_bounds_oversized_payload(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    valid = (deploy_dir / "bundle-manifest.json").read_bytes()
+    assert len(valid) < MAX_HELPER_RESPONSE_BYTES
+    oversized = valid + b" " * (
+        MAX_HELPER_RESPONSE_BYTES + 1 - len(valid)
+    )
+    assert len(oversized) == MAX_HELPER_RESPONSE_BYTES + 1
+    limit = MAX_HELPER_RESPONSE_BYTES + 1
+    expected_command = (
+        f"head -c {limit} -- /remote/bundle/bundle-manifest.json"
+    )
+
+    class _BoundedConn:
+        def __init__(self, payload: bytes):
+            self.payload = payload
+            self.commands: list[str] = []
+            self.returned = 0
+
+        async def run(self, command, **kwargs):
+            self.commands.append(command)
+            assert not command.startswith("cat "), command
+            assert command == expected_command, command
+            data = self.payload[:limit]
+            self.returned = len(data)
+            return SimpleNamespace(
+                exit_status=0, stdout=data, stderr=b""
+            )
+
+    conn = _BoundedConn(oversized)
+    with pytest.raises(BundleError, match="oversized"):
+        await read_deployed_manifest(conn, "/remote/bundle")
+    assert conn.returned == limit
+
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, connection=conn, deploy_dir="/remote/bundle"
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    assert conn.commands == [expected_command, expected_command]
 
 
 async def test_deployed_manifest_parser_version_mismatch_fails_closed(tmp_path):

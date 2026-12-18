@@ -267,14 +267,13 @@ class _LoginSession(asyncssh.SSHServerSession):
             self._chan.exit(0)
             return
         if (
-            self._command.startswith("cat ")
-            and self._command.endswith("bundle-manifest.json'")
-        ) or (
-            self._command.startswith("cat ")
-            and self._command.endswith("bundle-manifest.json")
+            self._command.startswith(("head -c ", "cat "))
+            and self._command.endswith(
+                ("bundle-manifest.json'", "bundle-manifest.json")
+            )
         ):
-            # The route reads the deployed manifest to verify capability and
-            # parser gates before the single mux channel starts.
+            # The route performs a bounded manifest read to verify capability
+            # and parser gates before the single mux channel starts.
             self.state["manifest_reads"] = (
                 self.state.get("manifest_reads", 0) + 1
             )
