@@ -55,26 +55,61 @@ fixed interface; there is no generic `EXEC` operation.
   `correlation_token`) and queries only the authenticated user's jobs with
   fixed squeue/sacct templates, matching the canonical job name
   `computemcp-<managed_job_id>` and comment token, failing closed on zero or
-  ambiguous matches.  `CANCEL` runs fixed `scancel <scheduler_id>` only.
-  `TEST_ONLY` never requires settings or creates submission side effects.
+  ambiguous matches.  Known-ID `OBSERVE` and `CANCEL` accept the optional
+  binding fields `partition`, `cluster` and `site_user` and require the
+  managed job id, correlation token and partition; the helper verifies the
+  canonical name, token comment, partition, authenticated user, exact numeric
+  scheduler id and, when supplied, cluster (squeue is scoped with
+  `--clusters=<cluster>` and accounting carries `Cluster`) before returning
+  state.  `CANCEL` performs that bounded squeue/sacct binding verification
+  immediately before the fixed `scancel <scheduler_id>` and never invokes
+  `scancel` on a missing, mismatched, contradictory or ambiguous row.  A
+  residual scheduler query-to-`scancel` reuse race remains documented.
+* Scheduler parsing accepts bounded Slurm hostlists (`gpu[01-02,06]`,
+  multi-group lists) without expanding ranges, separates `%r` reason text from
+  the `%N` node list, and parses then isolates unrelated valid array/step rows
+  (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v2`,
+  `sacct-delimited-v2`, `squeue-binding-v2` and `sacct-binding-v2` replace the
+  v1 combined-projection parsers.  State normalization maps leading tokens,
+  strips `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`, with
+  terminal states `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`,
+  `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE`; requeue/suspend and
+  unknown states stay non-terminal.  Accounting rows include
+  `Submit,JobName,Comment` (binding rows include `Cluster`) and normalize
+  timestamps with explicit `Z`/offsets or numeric epochs to canonical UTC ISO
+  with preserved fractional precision; missing/unparseable times remain null.
+* `OBSERVE` with a known scheduler id treats only squeue's bounded single-id
+  invalid-job response as a purged job and performs bounded own-user `sacct`
+  accounting lookup; controller outage (`scheduler_unavailable`), permission
+  failure (`permission_denied`), ambiguous accounting (`accounting_ambiguous`),
+  unavailable accounting (`accounting_unavailable`) and missing evidence
+  (`binding_not_found`) remain distinct non-terminal outcomes.
+* `TEST_ONLY` never requires settings or creates submission side effects.
+  Successful test-only records carry `diagnostics` from sanitized stderr plus
+  `estimated_start` (integer epoch or null) and
+  `estimate_status` (`parsed`/`absent`/`unparseable`).
 * Each scheduler child runs with a fixed clean environment (`PATH`, `LANG=C`,
-  `LC_ALL=C`) and no shell.  The default search directories are
+  `LC_ALL=C`, `TZ=UTC`) and no shell.  The default search directories are
   `/usr/local/bin:/usr/bin:/bin`; a site may set the trusted single directory
   `COMPUTEMCP_SLURM_TOOLS_DIR` to replace them.  Inherited `SLURM_*`,
   `SBATCH_*`, loader and shell startup variables are stripped.
-* Combined stdout and stderr are capped before buffering, every invocation has
-  a wall-clock timeout and the whole child process group is terminated on
-  timeout, truncation or cancellation.  Malformed, control-character,
-  oversized or truncated scheduler output fails closed (`parser_error`,
-  `truncated`) without returning partial records.
+* stdout and stderr are drained concurrently under one shared byte budget and
+  wall-clock deadline; the whole child process group is terminated on timeout,
+  truncation or cancellation.  Machine records are parsed from stdout only;
+  stderr is sanitized separately into bounded `diagnostics`.  `SUBMIT`
+  requires exactly one unambiguous stdout acknowledgment line, and warnings
+  on stderr before or after it are accepted; multiple stdout ids, malformed
+  acknowledgments and timeouts are inconclusive and never retried.
 * `bundle-manifest.json` pins the renderer revision
-  (`computemcp-slurm-renderer-v1`) and parser version consumed by the gateway.
-  The additive `"environment_support": true` manifest field and the helper's
-  matching `--capabilities` field advertise queue-local environment deployments;
-  `bundle_revision`, `helper_protocol` and `min_helper_protocol` stay `1` so
-  legacy helpers, gateways and v1 targets remain compatible.  A gateway that
-  requires environment support rejects a manifest/helper without the field
-  instead of falling back to legacy behavior.
+  (`computemcp-slurm-renderer-v1`) and parser version
+  (`computemcp-slurm-ops-parser-v2`) consumed by the gateway, plus
+  `parser_versions`.  The additive manifest/`--capabilities` fields
+  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated` and
+  `test_only_estimate` advertise optional helper behavior; `bundle_revision`,
+  `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
+  gateways and v1 targets remain compatible.  A gateway requiring any of these
+  capabilities rejects a manifest/helper without them instead of falling back
+  to legacy behavior.
 
 ## Queue-local environment deployments (config v2)
 

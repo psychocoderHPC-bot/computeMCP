@@ -523,6 +523,7 @@ def _clean_env_expected(bin_dir: Path) -> dict:
         "PATH": str(bin_dir),
         "LANG": "C",
         "LC_ALL": "C",
+        "TZ": "UTC",
     }
 
 
@@ -581,6 +582,12 @@ def test_helper_version_capabilities_and_help():
         "DETACH",
     ]
     assert payload["renderer_revision"] == RENDERER_REVISION
+    assert payload["managed_binding_v1"] is True
+    assert payload["stdout_stderr_separated"] is True
+    assert payload["test_only_estimate"] is True
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v2"
+    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v2"
+    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v2"
     assert "EXEC" not in payload["operations"]
 
     helped = subprocess.run(
@@ -1008,15 +1015,17 @@ def test_missing_tool_is_unavailable_distinct_from_parser_error(tmp_path):
 SQUEUE_OUTPUT = (
     "12345|PENDING|gpu-long|job-one|{user}|24|1|0:00|(Resources)||"
     "2026-12-17T12:00:00\n"
-    "22222|RUNNING|gpu-long|other-job|other-user|4|1|1:00|node9|node9|N/A\n"
-    "33333|RUNNING|gpu-debug|job-three|{user}|4|1|1:00|node7|node7|N/A\n"
+    "22222|RUNNING|gpu-long|other-job|other-user|4|1|1:00|None|node9|N/A\n"
+    "33333|RUNNING|gpu-debug|job-three|{user}|4|1|1:00|None|node7|N/A\n"
 )
 
 SACCT_OUTPUT = (
     "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
-    "2026-12-17T12:00:00|2026-12-17T12:10:00\n"
+    "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+    "computemcp-job-1|tok-abc123\n"
     "12345|CANCELLED by 1000|gpu-long|proj|other-user|00:01:00|0:15|"
-    "2026-12-17T12:00:00|2026-12-17T12:01:00\n"
+    "2026-12-17T12:00:00|2026-12-17T12:01:00|2026-12-17T11:59:00|"
+    "computemcp-job-1|tok-abc123\n"
 )
 
 SACCTMGR_OUTPUT = (
@@ -1038,24 +1047,26 @@ def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-delimited-v1"
+    assert result["parser_version"] == "squeue-delimited-v2"
     rows = result["records"]
     assert len(rows) == 1
     row = rows[0]
     assert row["scheduler_id"] == "12345"
     assert row["state"] == "PENDING"
+    assert row["normalized_state"] == "PENDING"
+    assert row["state_class"] == "pending"
     assert row["partition"] == "gpu-long"
     assert row["user"] == USER
     assert row["reason"] == "Resources"
     assert row["nodelist"] is None
-    assert row["estimated_start"] == "2026-12-17T12:00:00"
+    assert row["estimated_start"] == "2026-12-17T12:00:00Z"
     assert row["source"] == "squeue"
     invocations = scheduler.invocations("squeue")
     assert len(invocations) == 1
     assert invocations[0]["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%C|%D|%M|%R|%N|%S",
+        "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S",
         "-u",
         USER,
         "-j",
@@ -1131,13 +1142,20 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "sacct-delimited-v1"
+    assert result["parser_version"] == "sacct-delimited-v2"
     rows = result["records"]
     assert len(rows) == 1
     assert rows[0]["scheduler_id"] == "12345"
     assert rows[0]["user"] == USER
     assert rows[0]["state"] == "COMPLETED"
+    assert rows[0]["normalized_state"] == "COMPLETED"
+    assert rows[0]["state_class"] == "terminal"
     assert rows[0]["exit_code"] == "0:0"
+    assert rows[0]["submit"] == "2026-12-17T11:59:00Z"
+    assert rows[0]["start"] == "2026-12-17T12:00:00Z"
+    assert rows[0]["end"] == "2026-12-17T12:10:00Z"
+    assert rows[0]["job_name"] == "computemcp-job-1"
+    assert rows[0]["comment"] == "tok-abc123"
     invocation = scheduler.invocations("sacct")[0]
     assert invocation["argv"] == [
         "-X",
@@ -1147,7 +1165,8 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
         "12345",
         "-u",
         USER,
-        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End",
+        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
+        "Start,End,Submit,JobName,Comment",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("sbatch") == []
@@ -1892,30 +1911,48 @@ def test_observe_and_cancel_reject_site_default_fields_as_unknown(scheduler):
     assert scheduler.invocations() == []
 
 
+BINDING_SQUEUE_LINE = (
+    "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123"
+)
+BINDING_SACCT_LINE = (
+    "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+    "testcluster|2026-12-17T11:59:00|2026-12-17T12:00:00|"
+    "2026-12-17T12:10:00"
+)
+
+
 def test_observe_uses_fixed_squeue_scoped_to_own_user(scheduler):
     scheduler.set_behavior(
-        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
     )
     request = lifecycle_request(
-        "OBSERVE", managed_job_id="job-1", scheduler_id="12345"
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-delimited-v1"
+    assert result["parser_version"] == "squeue-binding-v2"
     rows = result["records"]
     assert len(rows) == 1
-    assert rows[0]["scheduler_id"] == "12345"
+    assert rows[0]["scheduler_id"] == "55555"
     assert rows[0]["state"] == "PENDING"
+    assert rows[0]["normalized_state"] == "PENDING"
+    assert rows[0]["state_class"] == "pending"
+    assert rows[0]["job_name"] == "computemcp-job-1"
+    assert rows[0]["comment"] == "tok-abc123"
     invocation = scheduler.invocations("squeue")[0]
     assert invocation["argv"] == [
         "-h",
         "-o",
-        "%i|%T|%P|%j|%u|%C|%D|%M|%R|%N|%S",
+        "%i|%T|%P|%j|%u|%k",
         "-u",
         USER,
         "-j",
-        "12345",
+        "55555",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("sacct") == []
@@ -1928,19 +1965,30 @@ def test_observe_falls_back_to_fixed_sacct_when_squeue_hides_terminal(
 ):
     scheduler.set_behavior("squeue", stdout="", exit_code=0)
     scheduler.set_behavior(
-        "sacct", stdout=SACCT_OUTPUT.format(user=USER), exit_code=0
+        "sacct",
+        stdout=BINDING_SACCT_LINE.format(user=USER) + "\n",
+        exit_code=0,
     )
     request = lifecycle_request(
-        "OBSERVE", managed_job_id="job-1", scheduler_id="12345"
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-delimited-v1"
+    assert result["parser_version"] == "sacct-binding-v2"
     rows = result["records"]
     assert len(rows) == 1
-    assert rows[0]["scheduler_id"] == "12345"
+    assert rows[0]["scheduler_id"] == "55555"
     assert rows[0]["state"] == "COMPLETED"
+    assert rows[0]["normalized_state"] == "COMPLETED"
+    assert rows[0]["state_class"] == "terminal"
     assert rows[0]["user"] == USER
+    assert rows[0]["submit"] == "2026-12-17T11:59:00Z"
+    assert rows[0]["start"] == "2026-12-17T12:00:00Z"
+    assert rows[0]["end"] == "2026-12-17T12:10:00Z"
     assert len(scheduler.invocations("squeue")) == 1
     invocation = scheduler.invocations("sacct")[0]
     assert invocation["argv"] == [
@@ -1948,11 +1996,13 @@ def test_observe_falls_back_to_fixed_sacct_when_squeue_hides_terminal(
         "-n",
         "-P",
         "-j",
-        "12345",
+        "55555",
         "-u",
         USER,
-        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End",
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
     ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("scancel") == []
 
 
@@ -1975,14 +2025,6 @@ def _observe_binding_request(**fields):
     )
 
 
-BINDING_SQUEUE_LINE = (
-    "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123"
-)
-BINDING_SACCT_LINE = (
-    "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123"
-)
-
-
 def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
     scheduler,
 ):
@@ -1993,16 +2035,19 @@ def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
     assert result["status"] == "ok", result
     assert result["code"] == "ok"
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "squeue-binding-v1"
+    assert result["parser_version"] == "squeue-binding-v2"
     assert result["records"] == [
         {
             "source": "squeue",
             "scheduler_id": "55555",
             "state": "PENDING",
+            "normalized_state": "PENDING",
+            "state_class": "pending",
             "partition": "gpu-debug",
             "job_name": "computemcp-job-1",
             "user": USER,
             "comment": "tok-abc123",
+            "cluster": None,
             "managed_job_id": "job-1",
         }
     ]
@@ -2029,14 +2074,18 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
     )
     _proc, result = scheduler.call(_observe_binding_request())
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-binding-v1"
+    assert result["parser_version"] == "sacct-binding-v2"
     row = result["records"][0]
     assert row["scheduler_id"] == "55555"
     assert row["state"] == "COMPLETED"
+    assert row["normalized_state"] == "COMPLETED"
+    assert row["state_class"] == "terminal"
     assert row["partition"] == "gpu-debug"
     assert row["job_name"] == "computemcp-job-1"
     assert row["comment"] == "tok-abc123"
     assert row["user"] == USER
+    assert row["cluster"] == "testcluster"
+    assert row["submit"] == "2026-12-17T11:59:00Z"
     sacct_invocation = scheduler.invocations("sacct")[0]
     assert sacct_invocation["argv"] == [
         "-X",
@@ -2045,7 +2094,8 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
         "-u",
         USER,
         "--starttime=now-1days",
-        "--format=JobID,State,Partition,Account,User,JobName,Comment",
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
     ]
     assert sacct_invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("sbatch") == []
@@ -2055,9 +2105,12 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
 def test_observe_binding_zero_or_mismatched_matches_are_inconclusive(scheduler):
     scheduler.set_behavior("squeue", stdout="", exit_code=0)
     mismatched = (
-        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|wrong-token\n"
-        "55556|COMPLETED|gpu-debug|proj|{user}|computemcp-other|tok-abc123\n"
-        "55557|COMPLETED|gpu-debug|proj|other-user|computemcp-job-1|tok-abc123\n"
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|wrong-token|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55556|COMPLETED|gpu-debug|proj|{user}|computemcp-other|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55557|COMPLETED|gpu-debug|proj|other-user|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=mismatched, exit_code=0)
     _proc, result = scheduler.call(_observe_binding_request())
@@ -2080,8 +2133,10 @@ def test_observe_binding_multiple_matches_fail_closed(scheduler, source):
     else:
         scheduler.set_behavior("squeue", stdout="", exit_code=0)
         sacct_rows = (
-            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123\n"
-            "55556|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123\n"
+            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+            "testcluster|Unknown|Unknown|Unknown\n"
+            "55556|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+            "testcluster|Unknown|Unknown|Unknown\n"
         ).format(user=USER)
         scheduler.set_behavior("sacct", stdout=sacct_rows, exit_code=0)
     _proc, result = scheduler.call(_observe_binding_request())
@@ -2121,38 +2176,55 @@ def test_observe_with_scheduler_id_keeps_existing_query_when_token_also_set(
     scheduler,
 ):
     scheduler.set_behavior(
-        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
     )
     request = lifecycle_request(
         "OBSERVE",
         managed_job_id="job-1",
-        scheduler_id="12345",
+        scheduler_id="55555",
         correlation_token="tok-abc123",
+        partition="gpu-debug",
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
-    assert result["records"][0]["scheduler_id"] == "12345"
+    assert result["records"][0]["scheduler_id"] == "55555"
     invocation = scheduler.invocations("squeue")[0]
-    assert invocation["argv"][-2:] == ["-j", "12345"]
+    assert invocation["argv"] == [
+        "-h",
+        "-o",
+        "%i|%T|%P|%j|%u|%k",
+        "-u",
+        USER,
+        "-j",
+        "55555",
+    ]
 
 
 def test_cancel_runs_only_fixed_scancel_with_validated_id(scheduler):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
     scheduler.set_behavior("scancel", stdout="", exit_code=0)
     request = lifecycle_request(
-        "CANCEL", managed_job_id="job-1", scheduler_id="12345"
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "ok", result
     assert result["code"] == "cancel_requested"
     assert result["records"] == [
-        {"scheduler_id": "12345", "cancel_requested": True}
+        {"scheduler_id": "55555", "cancel_requested": True}
     ]
     invocation = scheduler.invocations("scancel")[0]
-    assert invocation["argv"] == ["12345"]
+    assert invocation["argv"] == ["55555"]
     assert invocation["stdin_b64"] == ""
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert len(scheduler.invocations("squeue")) == 1
+    assert scheduler.invocations("sacct") == []
     assert scheduler.invocations("sbatch") == []
-    assert scheduler.invocations("squeue") == []
 
 
 @pytest.mark.parametrize(
@@ -2172,12 +2244,19 @@ def test_cancel_rejects_ranges_ids_and_injection(scheduler, scheduler_id):
 
 def test_cancel_nonzero_exit_is_rejected_not_ok(scheduler):
     scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    scheduler.set_behavior(
         "scancel",
         stderr="scancel: error: Invalid job id\n",
         exit_code=1,
     )
     request = lifecycle_request(
-        "CANCEL", managed_job_id="job-1", scheduler_id="12345"
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
     )
     _proc, result = scheduler.call(request)
     assert result["status"] == "rejected"
@@ -2463,6 +2542,655 @@ def test_test_only_never_prepares_or_requires_settings(scheduler):
 
 
 # ---------------------------------------------------------------------------
+# R3 remediation regressions (findings 03/04/05/08/12)
+# ---------------------------------------------------------------------------
+
+
+def _load_helper_module():
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_under_test", str(HELPER)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_remediation_04_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays(
+    scheduler,
+):
+    rows = (
+        "10001|PENDING|gpu-long|job-pending|{user}|24|1|0:00|"
+        "(Resources)||2026-12-17T12:00:00\n"
+        "10002|RUNNING|gpu-long|job-run|{user}|48|2|0:10|None|"
+        "gpu[01-02,06]|2026-12-17T12:00:00\n"
+        "10003|COMPLETING|gpu-long|job-comp|{user}|48|2|0:10|None|"
+        "gpu[01-02],gpu06|N/A\n"
+        "10004_1|PENDING|gpu-long|array-task|{user}|1|1|0:00|"
+        "(Priority)||N/A\n"
+        "10004_[1-9]|PENDING|gpu-long|array-job|{user}|1|1|0:00|"
+        "(Priority)||N/A\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v2"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert sorted(by_id) == ["10001", "10002", "10003"]
+    assert by_id["10001"]["reason"] == "Resources"
+    assert by_id["10001"]["nodelist"] is None
+    assert by_id["10001"]["estimated_start"] == "2026-12-17T12:00:00Z"
+    assert by_id["10002"]["nodelist"] == "gpu[01-02,06]"
+    assert by_id["10002"]["reason"] is None
+    assert by_id["10002"]["normalized_state"] == "RUNNING"
+    assert by_id["10002"]["state_class"] == "running"
+    assert by_id["10003"]["nodelist"] == "gpu[01-02],gpu06"
+    assert by_id["10003"]["normalized_state"] == "COMPLETING"
+    assert by_id["10003"]["state_class"] == "running"
+
+    # A valid binding surrounded by unrelated array tasks recovers normally.
+    binding_rows = (
+        "10004_1|PENDING|gpu-debug|other-array|{user}|tok-other\n"
+        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+        "10004_[1-9]|PENDING|gpu-debug|array-job|{user}|tok-array\n"
+    ).format(user=USER)
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout=binding_rows, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+
+    # A matching managed binding on an array id fails closed, not as a managed
+    # numeric scheduler id.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555_[1-9]|PENDING|gpu-debug|computemcp-job-1|"
+            "{user}|tok-abc123\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert result["records"] == []
+    assert scheduler.invocations("sacct") == []
+
+    module = _load_helper_module()
+    assert module.validate_slurm_nodelist("rack[1-2]node[01-02]") == (
+        "rack[1-2]node[01-02]"
+    )
+    for bad in (
+        "gpu[",
+        "gpu[]",
+        "gpu[2-1]",
+        "gpu[1-99999999999999999999]",
+        "gpu[1-2],,gpu3",
+    ):
+        with pytest.raises(module.ParserError):
+            module.validate_slurm_nodelist(bad)
+
+
+def test_remediation_05_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
+    scheduler,
+):
+    terminal_sacct = (
+        "55555|CANCELLED by 1000|gpu-debug|proj|{user}|computemcp-job-1|"
+        "tok-abc123|testcluster|2026-12-17T11:59:00|Unknown|"
+        "2026-12-17T12:01:00\n"
+    ).format(user=USER)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+
+    # Purged job: squeue single-id nonzero invalid-job response falls back to
+    # bounded own-user accounting instead of exiting as scheduler_unavailable.
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    scheduler.set_behavior("sacct", stdout=terminal_sacct, exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    row = result["records"][0]
+    assert row["state"] == "CANCELLED by 1000"
+    assert row["normalized_state"] == "CANCELLED"
+    assert row["state_class"] == "terminal"
+    assert row["start"] is None
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert len(scheduler.invocations("squeue")) == 1
+    sacct_calls = scheduler.invocations("sacct")
+    assert len(sacct_calls) == 1
+    assert sacct_calls[0]["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "55555",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+    ]
+
+    # Normal empty output + delayed accounting: no terminal guess.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout="", exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    assert len(scheduler.invocations("squeue")) == 1
+    assert len(scheduler.invocations("sacct")) == 1
+
+    # Controller outage remains scheduler_unavailable, no accounting call.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Socket timed out on send/recv operation\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "scheduler_unavailable"
+    assert scheduler.invocations("sacct") == []
+
+    # Permission failure is distinct from outage, on both scheduler and
+    # accounting legs.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Permission denied\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "permission_denied"
+    assert scheduler.invocations("sacct") == []
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    scheduler.set_behavior(
+        "sacct",
+        stdout="",
+        stderr="sacct: error: Access denied\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "permission_denied"
+    assert len(scheduler.invocations("sacct")) == 1
+
+    # Ambiguous/multiple accounting rows fail closed distinctly.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    ambiguous_rows = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55555|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=ambiguous_rows, exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "accounting_ambiguous"
+    assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.normalize_scheduler_state("CANCELLED by 1000") == "CANCELLED"
+    assert module.normalize_scheduler_state("CANCELED") == "CANCELLED"
+    assert module.normalize_scheduler_state("CANCELLED+") == "CANCELLED"
+    assert module.scheduler_state_is_terminal("DEADLINE") is True
+    assert module.scheduler_state_is_terminal("BOOT_FAIL") is True
+    assert module.scheduler_state_is_terminal("CANCELLED by 1000") is True
+    for nonterminal in ("REQUEUED", "REQUEUE_HOLD", "SUSPENDED", "STOPPED"):
+        assert module.scheduler_state_is_terminal(nonterminal) is False
+        assert module.scheduler_state_class(nonterminal) == "other"
+    assert module.normalize_scheduler_state("") is None
+    assert module.scheduler_state_class(None) == "unknown"
+
+
+def test_remediation_08_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
+    scheduler,
+):
+    canonical_row = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00-05:00|2026-12-17T12:10:00.123456Z|"
+        "2026-12-17T11:59:00|computemcp-job-1|tok-abc123\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=canonical_row, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-delimited-v2"
+    row = result["records"][0]
+    assert row["start"] == "2026-12-17T17:00:00Z"
+    assert row["end"] == "2026-12-17T12:10:00.123456Z"
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["TZ"] == "UTC"
+
+    # Cancellation before start with unknown/unparseable times stays unknown,
+    # never affirmative; submit/end identity remain explicit.
+    cancelled = (
+        "12346|CANCELLED by 1000|gpu-debug|proj|{user}|00:01:00|0:15|"
+        "Unknown|not-a-time|2026-12-17T11:59:00.5|computemcp-job-2|"
+        "tok-def456\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=cancelled, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-2", "scheduler_id": "12346"},
+        )
+    )
+    assert result["status"] == "ok", result
+    row = result["records"][0]
+    assert row["start"] is None
+    assert row["end"] is None
+    assert row["submit"] == "2026-12-17T11:59:00.5Z"
+    assert row["normalized_state"] == "CANCELLED"
+    assert row["state_class"] == "terminal"
+    assert row["job_name"] == "computemcp-job-2"
+    assert row["comment"] == "tok-def456"
+
+    # Reused numeric IDs retain their distinct submit identities for the
+    # shared verifier to reject ambiguity rather than matching by number alone.
+    reused = (
+        "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-3|tok-aaa\n"
+        "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T13:00:00|2026-12-17T13:10:00|2026-12-17T12:59:00|"
+        "computemcp-job-4|tok-bbb\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=reused, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-3", "scheduler_id": "12347"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert {
+        (row["job_name"], row["comment"], row["submit"])
+        for row in result["records"]
+    } == {
+        ("computemcp-job-3", "tok-aaa", "2026-12-17T11:59:00Z"),
+        ("computemcp-job-4", "tok-bbb", "2026-12-17T12:59:00Z"),
+    }
+
+    # Accounting fallback without independent submit identity is unavailable,
+    # never an affirmative terminal observation.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=(
+            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|"
+            "tok-abc123|testcluster|Unknown|Unknown|"
+            "2026-12-17T12:10:00\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        lifecycle_request(
+            "OBSERVE",
+            managed_job_id="job-1",
+            scheduler_id="55555",
+            correlation_token="tok-abc123",
+            partition="gpu-debug",
+        )
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "accounting_unavailable"
+    assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.normalize_scheduler_timestamp("2026-03-08T01:30:00-05:00") == (
+        "2026-03-08T06:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-03-08T03:30:00-04:00") == (
+        "2026-03-08T07:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-11-01T01:30:00-04:00") == (
+        "2026-11-01T05:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-11-01T01:30:00-05:00") == (
+        "2026-11-01T06:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("1700000000.250000") == (
+        "2023-11-14T22:13:20.250000Z"
+    )
+    for unknown in ("", "Unknown", "N/A", "None", "unparseable", None):
+        assert module.normalize_scheduler_timestamp(unknown) is None
+
+
+def test_remediation_03_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch(
+    scheduler,
+):
+    good_sacct = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|2026-12-17T11:59:00|2026-12-17T12:00:00|"
+        "2026-12-17T12:10:00\n"
+    ).format(user=USER)
+    observe = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user=USER,
+    )
+    cancel = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user=USER,
+    )
+
+    # Positive matching cancellation verifies immediately before scancel.
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    scheduler.set_behavior("scancel", stdout="", exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "ok", result
+    assert result["code"] == "cancel_requested"
+    scancel_calls = scheduler.invocations("scancel")
+    assert len(scancel_calls) == 1
+    assert scancel_calls[0]["argv"] == ["55555"]
+    squeue_calls = scheduler.invocations("squeue")
+    assert len(squeue_calls) == 1
+    assert "--clusters=testcluster" in squeue_calls[0]["argv"]
+
+    # Same number/user/partition but different managed name or comment must
+    # never reach scancel or accounting fallback.
+    bad_rows = (
+        ("55555|PENDING|gpu-debug|foreign-name|{user}|tok-abc123\n").format(
+            user=USER
+        ),
+        ("55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-other\n").format(
+            user=USER
+        ),
+        ("55555|PENDING|gpu-other|computemcp-job-1|{user}|tok-abc123\n").format(
+            user=USER
+        ),
+    )
+    for bad_row in bad_rows:
+        scheduler.reset_log()
+        scheduler.set_behavior("squeue", stdout=bad_row, exit_code=0)
+        _proc, result = scheduler.call(observe)
+        assert result["status"] == "inconclusive", (bad_row, result)
+        assert result["code"] == "binding_mismatch"
+        assert result["records"] == []
+        assert scheduler.invocations("scancel") == []
+        assert scheduler.invocations("sacct") == []
+        _proc, result = scheduler.call(cancel)
+        assert result["status"] == "inconclusive", (bad_row, result)
+        assert result["code"] == "binding_mismatch"
+        assert scheduler.invocations("scancel") == []
+
+    # Expected site user must match the authenticated helper user.
+    scheduler.reset_log()
+    wrong_user = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        site_user="someone-else",
+    )
+    _proc, result = scheduler.call(wrong_user)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "site_user_mismatch"
+    assert scheduler.invocations() == []
+
+    # Duplicate contradictory rows for one scheduler id fail closed.
+    scheduler.reset_log()
+    duplicate_rows = (
+        "55555|PENDING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+        "55555|RUNNING|gpu-debug|computemcp-job-1|{user}|tok-abc123\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=duplicate_rows, exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert scheduler.invocations("scancel") == []
+
+    # Stale/foreign accounting metadata (cluster mismatch) fails closed and
+    # never invokes scancel.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    foreign = good_sacct.replace("|testcluster|", "|foreigncluster|")
+    scheduler.set_behavior("sacct", stdout=foreign, exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_mismatch"
+    assert scheduler.invocations("scancel") == []
+
+    # Matching accounting fallback verifies and returns canonical identity.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=good_sacct, exit_code=0)
+    _proc, result = scheduler.call(observe)
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v2"
+    row = result["records"][0]
+    assert row["scheduler_id"] == "55555"
+    assert row["cluster"] == "testcluster"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+
+    # Missing binding fields are rejected without any scheduler call.
+    scheduler.reset_log()
+    missing = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(missing)
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+
+def test_remediation_12_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch(
+    scheduler,
+):
+    request = submit_request()
+
+    # stderr warnings before/after the single valid stdout id are sanitized
+    # separately and never corrupt the acknowledgment.
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr="warning: wrapper init\n12346;fake\nwarning: wrapper done\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "submitted"
+    assert result["records"][0]["scheduler_id"] == "12345"
+    assert result["records"][0]["diagnostics"] == [
+        "warning: wrapper init",
+        "12346;fake",
+        "warning: wrapper done",
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Multiple stdout IDs conflict and are never retried.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n12346;testcluster\n",
+        stderr="warning: noisy\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_ack_malformed"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Noisy stderr under backpressure is drained concurrently with stdout and
+    # bounded without losing the valid stdout ack.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr_repeat=120000,
+        stderr_char="w",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request, timeout=30)
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "12345"
+    diagnostics = result["records"][0]["diagnostics"]
+    assert diagnostics and len(diagnostics) <= 10
+    assert all(len(line) <= 240 for line in diagnostics)
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Timeout still returns no parseable ack and executes sbatch exactly once.
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", delay=30, exit_code=0)
+    _proc, result = scheduler.call(request, timeout=20)
+    assert result["status"] == "timeout", result
+    assert result["code"] == "timeout"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_remediation_12_inspection_warning_success_and_malformed_ack_no_retry(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sinfo",
+        stdout=SINFO_OUTPUT,
+        stderr="sinfo: warning: site wrapper notice\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    assert result["records"][0]["partition"] == "gpu-long"
+    assert len(scheduler.invocations("sinfo")) == 1
+
+    # Malformed stdout ack with warning stderr remains inconclusive and is not
+    # retried.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="Submitted batch job 12345\n",
+        stderr="warning: harmless\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_ack_malformed"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_remediation_12_test_only_estimate_parsed_absent_unparseable_and_diagnostics(
+    scheduler,
+):
+    import datetime
+
+    expected_epoch = int(
+        datetime.datetime(
+            2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+        ).timestamp()
+    )
+
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+        stderr="sbatch: warning: test-only wrapper notice\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] == expected_epoch
+    assert record["estimate_status"] == "parsed"
+    assert record["diagnostics"] == [
+        "sbatch: warning: test-only wrapper notice"
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Explicit non-UTC offset in documented output is normalized at the
+    # boundary and preserves the same instant.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T07:00:00-05:00\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["estimated_start"] == expected_epoch
+    assert result["records"][0]["estimate_status"] == "parsed"
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job validation passed (test-only)\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] is None
+    assert record["estimate_status"] == "absent"
+    assert record["diagnostics"] == []
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at not-a-time\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] is None
+    assert record["estimate_status"] == "unparseable"
+
+
+# ---------------------------------------------------------------------------
 # Packaging / manifest / wheel integration (T04)
 # ---------------------------------------------------------------------------
 
@@ -2499,6 +3227,11 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["protocol_version"] == manifest["helper_protocol"]
     assert payload["operations"] == manifest["operations"]
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
+    assert payload["parser_version"] == manifest["parser_version"]
+    assert payload["parser_versions"] == manifest["parser_versions"]
+    assert payload["managed_binding_v1"] == manifest["managed_binding_v1"]
+    assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
+    assert payload["test_only_estimate"] == manifest["test_only_estimate"]
 
 
 def test_bundle_loader_includes_helper_and_manifest_with_legacy_files():

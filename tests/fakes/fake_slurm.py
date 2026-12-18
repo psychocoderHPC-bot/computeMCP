@@ -92,7 +92,17 @@ DEFAULT_CLUSTER = "testcluster"
 DEFAULT_PARTITION = "normal"
 
 TERMINAL_STATES = frozenset(
-    {"COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL"}
+    {
+        "COMPLETED",
+        "CANCELLED",
+        "FAILED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
 )
 ACTIVE_STATES = frozenset({"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"})
 KNOWN_STATES = frozenset(
@@ -106,6 +116,10 @@ KNOWN_STATES = frozenset(
         "FAILED",
         "TIMEOUT",
         "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+        "DEADLINE",
     }
 )
 
@@ -119,6 +133,10 @@ SHORT_STATES = {
     "FAILED": "F",
     "TIMEOUT": "TO",
     "NODE_FAIL": "NF",
+    "PREEMPTED": "PR",
+    "OUT_OF_MEMORY": "OOM",
+    "BOOT_FAIL": "BF",
+    "DEADLINE": "DL",
 }
 
 SQUEUE_LABELS = {
@@ -133,6 +151,7 @@ SQUEUE_LABELS = {
     "%D": "NODES",
     "%M": "TIME",
     "%R": "NODELIST(REASON)",
+    "%r": "REASON",
     "%N": "NODELIST",
 }
 
@@ -1284,6 +1303,7 @@ def _job_row(job):
         "%D": params.get("nodes", "1"),
         "%M": "0:00",
         "%R": "(Resources)" if state not in ("RUNNING", "COMPLETING") else "fake-node",
+        "%r": "Resources" if state not in ("RUNNING", "COMPLETING") else "",
         "%N": "fake-node" if state in ("RUNNING", "COMPLETING") else "",
         "%k": job.get("comment") or "",
         "%l": params.get("time", ""),

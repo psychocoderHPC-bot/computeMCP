@@ -15,8 +15,10 @@ over stdin/stdout (direct transport) or over a typed multiplexer stream:
 There is no generic EXEC operation and no shell command construction.  Every
 request carries typed fields only; the helper validates each field, builds a
 fixed argv list for a fixed scheduler executable, runs it with a clean
-environment, bounds combined stdout+stderr, enforces a wall-clock timeout and
-kills the whole process group on timeout/truncation/cancellation.
+environment (fixed TZ=UTC), drains stdout and stderr concurrently under one
+shared byte budget, parses machine data from stdout only, enforces a
+wall-clock timeout and kills the whole process group on
+timeout/truncation/cancellation.
 
 Supported operations:
 
@@ -64,7 +66,7 @@ import time
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v1"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v2"
 RENDERER_REVISION = "computemcp-slurm-renderer-v1"
 
 OPERATIONS = (
@@ -114,23 +116,28 @@ SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 # Fixed projections.  Delimiters are ASCII '|'; parsers are versioned through
 # parser_version and every malformed row fails closed.
 UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
-SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%R|%N|%S"
-SACCT_FORMAT = "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End"
+SQUEUE_FORMAT = "%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S"
+SACCT_FORMAT = (
+    "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End,"
+    "Submit,JobName,Comment"
+)
 SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
 # Fixed binding-recovery projections: own user only, no caller-supplied job
 # id or filter. The managed binding is verified through the canonical job
 # name and correlation-token comment produced by SUBMIT.
 SQUEUE_BINDING_FORMAT = "%i|%T|%P|%j|%u|%k"
-SACCT_BINDING_FORMAT = "JobID,State,Partition,Account,User,JobName,Comment"
+SACCT_BINDING_FORMAT = (
+    "JobID,State,Partition,Account,User,JobName,Comment,Cluster,Submit,Start,End"
+)
 SACCT_BINDING_STARTTIME = "now-1days"
 BINDING_JOB_NAME_PREFIX = "computemcp-"
 
 SINFO_PARSER = "sinfo-delimited-v1"
-SQUEUE_PARSER = "squeue-delimited-v1"
-SACCT_PARSER = "sacct-delimited-v1"
+SQUEUE_PARSER = "squeue-delimited-v2"
+SACCT_PARSER = "sacct-delimited-v2"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
-SQUEUE_BINDING_PARSER = "squeue-binding-v1"
-SACCT_BINDING_PARSER = "sacct-binding-v1"
+SQUEUE_BINDING_PARSER = "squeue-binding-v2"
+SACCT_BINDING_PARSER = "sacct-binding-v2"
 SBATCH_PARSER = "sbatch-delimited-v1"
 PROVISION_ATTACH_PARSER = "computemcp-provision-attach-v1"
 PROVISION_DETACH_PARSER = "computemcp-provision-detach-v1"
@@ -301,6 +308,367 @@ _V2_IDENTITY_KEYS = (
     "COMPUTEMCP_ENVIRONMENT_DIR",
     "COMPUTEMCP_IMAGE_DIR",
 )
+
+#: Helper capability flags and parser schema identities advertised by
+#: ``--capabilities`` and the bundle manifest (protocol 1 additive).
+MANAGED_BINDING_CAPABILITY = "managed_binding_v1"
+STDOUT_STDERR_CAPABILITY = "stdout_stderr_separated"
+TEST_ONLY_ESTIMATE_CAPABILITY = "test_only_estimate"
+PARSER_VERSIONS = {
+    "sinfo": SINFO_PARSER,
+    "squeue": SQUEUE_PARSER,
+    "sacct": SACCT_PARSER,
+    "sacctmgr": SACCTMGR_PARSER,
+    "squeue_binding": SQUEUE_BINDING_PARSER,
+    "sacct_binding": SACCT_BINDING_PARSER,
+    "sbatch": SBATCH_PARSER,
+}
+
+#: Canonical scheduler state mapping.  Mirrored by jobs.py and slurm_inspect.
+SCHEDULER_TERMINAL_STATES = frozenset(
+    {
+        "COMPLETED",
+        "CANCELLED",
+        "FAILED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
+)
+SCHEDULER_PENDING_STATES = frozenset({"PENDING", "CONFIGURING"})
+SCHEDULER_RUNNING_STATES = frozenset({"RUNNING", "COMPLETING"})
+_SCHEDULER_STATE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def normalize_scheduler_state(state):
+    """Return the canonical leading Slurm state token or None.
+
+    Slurm may render ``CANCELLED by 1000``, ``CANCELLED+``, ``CANCELED`` or
+    parenthesized suffixes.  Unknown/empty text is returned as None so callers
+    can retain uncertainty instead of guessing a terminal state.
+    """
+    if state is None:
+        return None
+    if isinstance(state, bytes):
+        try:
+            state = state.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        text = str(state).strip().upper()
+    except Exception:  # pragma: no cover - defensive
+        return None
+    if not text:
+        return None
+    head = re.split(r"[\s(]", text, 1)[0]
+    while head.endswith("+"):
+        head = head[:-1]
+    if not head or not _SCHEDULER_STATE_TOKEN_RE.match(head):
+        return None
+    if head == "CANCELED":
+        head = "CANCELLED"
+    return head
+
+
+def scheduler_state_is_terminal(state):
+    return normalize_scheduler_state(state) in SCHEDULER_TERMINAL_STATES
+
+
+def scheduler_state_class(state):
+    normalized = normalize_scheduler_state(state)
+    if normalized is None:
+        return "unknown"
+    if normalized in SCHEDULER_TERMINAL_STATES:
+        return "terminal"
+    if normalized in SCHEDULER_PENDING_STATES:
+        return "pending"
+    if normalized in SCHEDULER_RUNNING_STATES:
+        return "running"
+    return "other"
+
+
+_UNKNOWN_TIME_VALUES = frozenset(
+    {"", "unknown", "none", "n/a", "(null)", "invalid"}
+)
+_SCHEDULER_TIMESTAMP_RE = re.compile(
+    r"^(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"[T ](?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]{1,9}))?"
+    r"(?P<zone>Z|[+-][0-9]{2}:?[0-9]{2})?$"
+)
+_EPOCH_TIMESTAMP_RE = re.compile(
+    r"^(?P<seconds>[0-9]{1,12})(?:\.(?P<fraction>[0-9]{1,9}))?$"
+)
+
+
+def normalize_scheduler_timestamp(raw):
+    """Return an ISO-8601 UTC timestamp with explicit ``Z`` and precision.
+
+    The helper runs scheduler children with ``TZ=UTC``; zone-less Slurm
+    standard timestamps are therefore explicitly interpreted at this boundary
+    as UTC.  Explicit offsets/Z and numeric epoch seconds are accepted and
+    converted to UTC.  Missing, ``Unknown`` and unparseable values return None
+    so accounting evidence remains unknown rather than affirmative.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            raw = repr(raw)
+        except Exception:  # pragma: no cover - defensive
+            return None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.lower() in _UNKNOWN_TIME_VALUES:
+        return None
+    match = _SCHEDULER_TIMESTAMP_RE.match(text)
+    if match is not None:
+        try:
+            base = datetime.datetime(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+                int(match.group("hour")),
+                int(match.group("minute")),
+                int(match.group("second")),
+                tzinfo=datetime.timezone.utc,
+            )
+            zone = match.group("zone")
+            if zone and zone != "Z":
+                sign = 1 if zone[0] == "+" else -1
+                digits = zone[1:].replace(":", "")
+                hours = int(digits[:2])
+                minutes = int(digits[2:4])
+                if hours > 23 or minutes > 59:
+                    return None
+                offset = datetime.timedelta(
+                    hours=hours, minutes=minutes
+                )
+                tzinfo = datetime.timezone(sign * offset)
+                base = base.replace(tzinfo=tzinfo).astimezone(
+                    datetime.timezone.utc
+                )
+        except (ValueError, OverflowError):
+            return None
+        stamp = base.strftime("%Y-%m-%dT%H:%M:%S")
+        fraction = match.group("fraction")
+        if fraction:
+            stamp += "." + fraction
+        return stamp + "Z"
+    match = _EPOCH_TIMESTAMP_RE.match(text)
+    if match is not None:
+        try:
+            seconds = int(match.group("seconds"))
+            base = datetime.datetime.fromtimestamp(
+                seconds, tz=datetime.timezone.utc
+            )
+        except (ValueError, OverflowError, OSError):
+            return None
+        stamp = base.strftime("%Y-%m-%dT%H:%M:%S")
+        fraction = match.group("fraction")
+        if fraction:
+            stamp += "." + fraction
+        return stamp + "Z"
+    return None
+
+
+def scheduler_timestamp_epoch(canonical):
+    """Return integer epoch seconds for a canonical helper timestamp or None."""
+    if not isinstance(canonical, str):
+        return None
+    match = _SCHEDULER_TIMESTAMP_RE.match(canonical)
+    if match is None or match.group("zone") != "Z":
+        return None
+    try:
+        base = datetime.datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            int(match.group("second")),
+            tzinfo=datetime.timezone.utc,
+        )
+        return int(base.timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _split_hostlist_groups(value):
+    groups = []
+    start = 0
+    depth = 0
+    for index, ch in enumerate(value):
+        if ch == "[":
+            if depth:
+                raise ParserError("nested hostlist range")
+            depth = 1
+        elif ch == "]":
+            if not depth:
+                raise ParserError("unmatched hostlist bracket")
+            depth = 0
+        elif ch == "," and depth == 0:
+            part = value[start:index]
+            if not part:
+                raise ParserError("empty hostlist group")
+            groups.append(part)
+            start = index + 1
+    if depth:
+        raise ParserError("unterminated hostlist range")
+    last = value[start:]
+    if not last:
+        raise ParserError("empty hostlist group")
+    groups.append(last)
+    if len(groups) > 64:
+        raise ParserError("too many hostlist groups")
+    return groups
+
+
+def _validate_hostlist_range(content):
+    if not content or len(content) > 256:
+        raise ParserError("invalid hostlist range")
+    if "[" in content or "]" in content:
+        raise ParserError("nested hostlist range")
+    items = content.split(",")
+    if len(items) > 64:
+        raise ParserError("too many hostlist range items")
+    for item in items:
+        if not item:
+            raise ParserError("empty hostlist range item")
+        if ":" in item:
+            item, _sep, stride = item.partition(":")
+            if not re.match(r"^[0-9]{1,6}$", stride) or int(stride) <= 0:
+                raise ParserError("invalid hostlist range stride")
+        if "-" in item:
+            if item.count("-") != 1:
+                raise ParserError("invalid hostlist range")
+            low, high = item.split("-", 1)
+            if not re.match(r"^[0-9]{1,18}$", low) or not re.match(
+                r"^[0-9]{1,18}$", high
+            ):
+                raise ParserError("invalid hostlist range")
+            if int(low) > int(high):
+                raise ParserError("descending hostlist range")
+        elif not re.match(r"^[0-9]{1,18}$", item):
+            raise ParserError("invalid hostlist range item")
+
+
+def validate_slurm_nodelist(raw):
+    """Validate a bounded Slurm hostlist and return it unexpanded (or None).
+
+    Supports plain names, comma-separated groups and bracketed numeric ranges
+    such as ``gpu[01-02,06]`` and ``rack[1-2]node[01-02]``.  Ranges are never
+    expanded and the whole node list is bounded to 512 bytes / 64 groups.
+    """
+    if not isinstance(raw, str):
+        raise ParserError("nodelist must be string")
+    value = raw.strip()
+    if value.lower() in ("", "(null)", "none", "n/a", "unknown"):
+        return None
+    if len(value) > 512:
+        raise ParserError("nodelist too long")
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) >= 0x7F or ch.isspace():
+            raise ParserError("invalid character in nodelist")
+    for group in _split_hostlist_groups(value):
+        if not group or len(group) > 256:
+            raise ParserError("invalid nodelist group")
+        index = 0
+        outside = []
+        while index < len(group):
+            ch = group[index]
+            if ch == "[":
+                end = group.find("]", index + 1)
+                if end == -1:
+                    raise ParserError("unterminated hostlist range")
+                _validate_hostlist_range(group[index + 1 : end])
+                outside.append("[range]")
+                index = end + 1
+            elif ch == "]":
+                raise ParserError("unmatched hostlist bracket")
+            elif re.match(r"^[A-Za-z0-9_.-]$", ch):
+                outside.append(ch)
+                index += 1
+            else:
+                raise ParserError("invalid nodelist character")
+        skeleton = "".join(outside)
+        if "[" not in skeleton and "]" not in skeleton:
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", skeleton):
+                raise ParserError("invalid host name")
+        else:
+            # Every non-range piece must still be a plain hostname fragment.
+            if not any(ch.isalnum() for ch in skeleton):
+                raise ParserError("invalid hostlist group")
+            if skeleton.startswith("-") or skeleton.startswith("."):
+                raise ParserError("invalid hostlist group")
+    return value
+
+
+def parse_scheduler_job_id(raw, *, field="job id"):
+    """Return ``(raw_id, is_plain_numeric)`` for a bounded Slurm job id.
+
+    Accepts plain numeric ids plus Slurm array/step forms such as ``42_1``,
+    ``42_[1-9]``, ``42_[1-9,12-14]`` and ``42.batch`` / ``42_1.0``.  Callers
+    treat only plain numeric ids as managed scheduler ids; unrelated valid
+    array/step rows are ignored, while a matching managed binding with an
+    array/step id fails closed.
+    """
+    if not isinstance(raw, str):
+        raise ParserError("invalid %s" % field)
+    text = raw.strip()
+    if not text or len(text) > 128:
+        raise ParserError("invalid %s" % field)
+    if re.match(r"^[0-9]{1,20}$", text):
+        return text, True
+    match = re.match(r"^([0-9]{1,20})(.*)$", text)
+    if match is None:
+        raise ParserError("invalid %s" % field)
+    rest = match.group(2)
+    index = 0
+    while index < len(rest):
+        ch = rest[index]
+        if ch == "_":
+            index += 1
+            if index >= len(rest):
+                raise ParserError("invalid %s" % field)
+            if rest[index] == "[":
+                end = rest.find("]", index + 1)
+                if end == -1:
+                    raise ParserError("invalid %s" % field)
+                _validate_hostlist_range(rest[index + 1 : end])
+                index = end + 1
+            elif re.match(r"^[0-9]$", rest[index]):
+                start = index
+                while (
+                    index < len(rest)
+                    and re.match(r"^[0-9]$", rest[index])
+                    and index - start < 20
+                ):
+                    index += 1
+                if index - start > 20:
+                    raise ParserError("invalid %s" % field)
+            else:
+                raise ParserError("invalid %s" % field)
+        elif ch == ".":
+            index += 1
+            token = re.match(r"^[A-Za-z0-9_-]{1,32}", rest[index:])
+            if token is None:
+                raise ParserError("invalid %s" % field)
+            index += len(token.group(0))
+        elif ch == "+":
+            index += 1
+            start = index
+            while index < len(rest) and re.match(r"^[0-9]$", rest[index]):
+                index += 1
+            if index == start or index - start > 20:
+                raise ParserError("invalid %s" % field)
+        else:
+            raise ParserError("invalid %s" % field)
+    return text, False
 
 
 class RequestRejected(Exception):
@@ -975,15 +1343,46 @@ def _sanitize_text_field(value, field):
     return value
 
 
+def _parse_state_token(raw, field="state"):
+    state = _sanitize_text_field(raw.strip(), field).strip()
+    if not state or not re.match(r"^[A-Za-z0-9_+.-]+(?: .*)?$", state):
+        raise ParserError("invalid %s" % field)
+    return state, normalize_scheduler_state(state), scheduler_state_class(state)
+
+
+def _parse_reason_field(raw):
+    text = _sanitize_text_field(raw.strip(), "reason")
+    if not text or text.lower() in ("none", "(null)", "n/a"):
+        return None
+    if len(text) > 128:
+        raise ParserError("job reason too long")
+    if text.startswith("(") and text.endswith(")"):
+        inner = text[1:-1].strip()
+        if "(" not in inner and ")" not in inner:
+            text = inner
+            if not text or text.lower() in ("none", "(null)", "n/a"):
+                return None
+    if not re.match(r"^[A-Za-z0-9_.:+@ ,()/\[\]-]{1,128}$", text):
+        raise ParserError("invalid job reason")
+    return text
+
+
+def _require_plain_job_id(raw, field):
+    jobid, is_plain = parse_scheduler_job_id(raw, field=field)
+    return jobid, is_plain
+
+
 def parse_squeue_rows(text):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
         if len(fields) != 11:
             raise ParserError("squeue row has %d fields" % len(fields))
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ParserError("control character in squeue row")
         (
-            jobid,
-            state,
+            jobid_raw,
+            state_raw,
             partition,
             name,
             user,
@@ -994,12 +1393,13 @@ def parse_squeue_rows(text):
             nodelist_raw,
             start_raw,
         ) = fields
-        jobid = jobid.strip()
-        if not re.match(r"^[0-9]{1,20}$", jobid):
-            raise ParserError("invalid job id")
-        state = _sanitize_text_field(state.strip(), "state").strip()
-        if not state or not re.match(r"^[A-Za-z0-9_+.-]+(?: .*)?$", state):
-            raise ParserError("invalid job state")
+        jobid, is_plain = parse_scheduler_job_id(jobid_raw, field="job id")
+        if not is_plain:
+            # Unrelated valid array/step rows are not managed numeric ids.
+            continue
+        state, normalized_state, state_class = _parse_state_token(
+            state_raw.strip(), "state"
+        )
         partition = partition.strip().rstrip("*")
         if not partition or not _IDENT_RE.match(partition):
             raise ParserError("invalid job partition")
@@ -1012,43 +1412,24 @@ def parse_squeue_rows(text):
         elapsed = _sanitize_text_field(elapsed.strip(), "elapsed")
         if not re.match(r"^[0-9:-]+$", elapsed):
             raise ParserError("invalid elapsed time")
-        reason_text = _sanitize_text_field(reason_raw.strip(), "reason")
-        nodelist = ""
-        reason = None
-        if reason_text.startswith("(") and reason_text.endswith(")"):
-            reason = reason_text[1:-1].strip() or None
-        elif "(" in reason_text and reason_text.endswith(")"):
-            head, _, tail = reason_text.partition("(")
-            nodelist = head.strip()
-            reason = tail[:-1].strip() or None
-        else:
-            nodelist = reason_text
-        if reason is not None:
-            if not reason or len(reason) > 128:
-                raise ParserError("invalid job reason")
-        if nodelist and not all(
-            _SAFE_WORD_RE.match(part) for part in nodelist.split(",")
-        ):
-            raise ParserError("invalid nodelist")
+        reason = _parse_reason_field(reason_raw)
+        nodelist = validate_slurm_nodelist(nodelist_raw)
         start_text = _sanitize_text_field(start_raw.strip(), "start time")
-        if start_text in ("", "N/A", "Unknown", "UNKNOWN", "None"):
-            estimated_start = None
-        else:
-            if not re.match(r"^[A-Za-z0-9_.:@+-]{1,64}$", start_text):
-                raise ParserError("invalid start time")
-            estimated_start = start_text
+        estimated_start = normalize_scheduler_timestamp(start_text)
         rows.append(
             {
                 "source": "squeue",
                 "scheduler_id": jobid,
                 "state": state,
+                "normalized_state": normalized_state,
+                "state_class": state_class,
                 "partition": partition,
                 "job_name": name,
                 "user": user,
                 "cpus": cpus_value,
                 "nodes": nodes_value,
                 "time": elapsed,
-                "nodelist": nodelist or None,
+                "nodelist": nodelist,
                 "reason": reason,
                 "estimated_start": estimated_start,
             }
@@ -1060,11 +1441,13 @@ def parse_sacct_rows(text):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
-        if len(fields) != 9:
+        if len(fields) != 12:
             raise ParserError("sacct row has %d fields" % len(fields))
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ParserError("control character in sacct row")
         (
-            jobid,
-            state,
+            jobid_raw,
+            state_raw,
             partition,
             account,
             user,
@@ -1072,13 +1455,18 @@ def parse_sacct_rows(text):
             exitcode,
             start,
             end,
+            submit,
+            job_name,
+            comment,
         ) = fields
-        jobid = jobid.strip()
-        if not re.match(r"^[0-9]{1,20}$", jobid):
-            raise ParserError("invalid sacct job id")
-        state = _sanitize_text_field(state.strip(), "state").strip()
-        if not state:
-            raise ParserError("empty sacct state")
+        jobid, is_plain = parse_scheduler_job_id(
+            jobid_raw, field="sacct job id"
+        )
+        if not is_plain:
+            continue
+        state, normalized_state, state_class = _parse_state_token(
+            state_raw.strip(), "sacct state"
+        )
         partition = partition.strip().rstrip("*")
         if partition and not _IDENT_RE.match(partition):
             raise ParserError("invalid sacct partition")
@@ -1094,27 +1482,45 @@ def parse_sacct_rows(text):
         exitcode = _sanitize_text_field(exitcode.strip(), "exit code")
         if not re.match(r"^[0-9]{1,4}:[0-9]{1,4}$", exitcode):
             raise ParserError("invalid sacct exit code")
-        start = _sanitize_text_field(start.strip(), "start")
-        end = _sanitize_text_field(end.strip(), "end")
+        start_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(start.strip(), "start")
+        )
+        end_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(end.strip(), "end")
+        )
+        submit_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(submit.strip(), "submit")
+        )
+        job_name = _sanitize_text_field(job_name.strip(), "job name")
+        comment = _sanitize_text_field(comment.strip(), "comment")
         rows.append(
             {
                 "source": "sacct",
                 "scheduler_id": jobid,
                 "state": state,
+                "normalized_state": normalized_state,
+                "state_class": state_class,
                 "partition": partition or None,
                 "account": account or None,
                 "user": user,
                 "elapsed": elapsed,
                 "exit_code": exitcode,
-                "start": start or None,
-                "end": end or None,
+                "start": start_value,
+                "end": end_value,
+                "submit": submit_value,
+                "job_name": job_name,
+                "comment": comment,
+                "cluster": None,
             }
         )
     return rows
 
 
-def parse_squeue_binding_rows(text):
+def parse_squeue_binding_rows(text, *, cluster=None):
     """Parse the fixed binding-recovery squeue projection (own user only)."""
+    if cluster is not None:
+        if not isinstance(cluster, str) or not _IDENT_RE.match(cluster):
+            raise ParserError("invalid cluster")
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
@@ -1122,13 +1528,13 @@ def parse_squeue_binding_rows(text):
             raise ParserError(
                 "squeue binding row has %d fields" % len(fields)
             )
-        jobid, state, partition, job_name, user, comment = fields
-        jobid = jobid.strip()
-        if not re.match(r"^[0-9]{1,20}$", jobid):
-            raise ParserError("invalid job id")
-        state = _sanitize_text_field(state.strip(), "state").strip()
-        if not state or not re.match(r"^[A-Za-z0-9_+.-]+(?: .*)?$", state):
-            raise ParserError("invalid job state")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ParserError("control character in squeue binding row")
+        jobid, state_raw, partition, job_name, user, comment = fields
+        jobid, _is_plain = parse_scheduler_job_id(jobid, field="job id")
+        state, normalized_state, state_class = _parse_state_token(
+            state_raw.strip(), "state"
+        )
         partition = partition.strip().rstrip("*")
         if not partition or not _IDENT_RE.match(partition):
             raise ParserError("invalid job partition")
@@ -1142,10 +1548,13 @@ def parse_squeue_binding_rows(text):
                 "source": "squeue",
                 "scheduler_id": jobid,
                 "state": state,
+                "normalized_state": normalized_state,
+                "state_class": state_class,
                 "partition": partition,
                 "job_name": job_name,
                 "user": user,
                 "comment": comment,
+                "cluster": cluster,
             }
         )
     return rows
@@ -1156,17 +1565,31 @@ def parse_sacct_binding_rows(text):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
-        if len(fields) != 7:
+        if len(fields) != 11:
             raise ParserError(
                 "sacct binding row has %d fields" % len(fields)
             )
-        jobid, state, partition, account, user, job_name, comment = fields
-        jobid = jobid.strip()
-        if not re.match(r"^[0-9]{1,20}$", jobid):
-            raise ParserError("invalid sacct job id")
-        state = _sanitize_text_field(state.strip(), "state").strip()
-        if not state:
-            raise ParserError("empty sacct state")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
+            raise ParserError("control character in sacct binding row")
+        (
+            jobid_raw,
+            state_raw,
+            partition,
+            account,
+            user,
+            job_name,
+            comment,
+            cluster_raw,
+            submit,
+            start,
+            end,
+        ) = fields
+        jobid, _is_plain = parse_scheduler_job_id(
+            jobid_raw, field="sacct job id"
+        )
+        state, normalized_state, state_class = _parse_state_token(
+            state_raw.strip(), "sacct state"
+        )
         partition = partition.strip().rstrip("*")
         if partition and not _IDENT_RE.match(partition):
             raise ParserError("invalid sacct partition")
@@ -1178,16 +1601,36 @@ def parse_sacct_binding_rows(text):
             raise ParserError("invalid sacct user")
         job_name = _sanitize_text_field(job_name.strip(), "job name")
         comment = _sanitize_text_field(comment.strip(), "comment")
+        cluster = cluster_raw.strip()
+        if cluster.lower() in ("", "(null)", "none", "n/a"):
+            cluster = None
+        if cluster is not None and not _IDENT_RE.match(cluster):
+            raise ParserError("invalid sacct cluster")
+        submit_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(submit.strip(), "submit")
+        )
+        start_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(start.strip(), "start")
+        )
+        end_value = normalize_scheduler_timestamp(
+            _sanitize_text_field(end.strip(), "end")
+        )
         rows.append(
             {
                 "source": "sacct",
                 "scheduler_id": jobid,
                 "state": state,
+                "normalized_state": normalized_state,
+                "state_class": state_class,
                 "partition": partition or None,
                 "account": account or None,
                 "user": user,
                 "job_name": job_name,
                 "comment": comment,
+                "cluster": cluster,
+                "submit": submit_value,
+                "start": start_value,
+                "end": end_value,
             }
         )
     return rows
@@ -1255,7 +1698,8 @@ class CommandOutcome(object):
         "status",
         "code",
         "returncode",
-        "output",
+        "stdout",
+        "stderr",
         "truncated",
         "timed_out",
     )
@@ -1268,13 +1712,22 @@ class CommandOutcome(object):
         output=b"",
         truncated=False,
         timed_out=False,
+        *,
+        stdout=None,
+        stderr=b""
     ):
         self.status = status
         self.code = code
         self.returncode = returncode
-        self.output = output
+        self.stdout = output if stdout is None else stdout
+        self.stderr = b"" if stderr is None else stderr
         self.truncated = truncated
         self.timed_out = timed_out
+
+    @property
+    def output(self):
+        """Compatibility alias: parseable command data is stdout only."""
+        return self.stdout
 
 
 _ACTIVE_PROCESS = None
@@ -1341,7 +1794,7 @@ def build_clean_environment():
         path_value = tools_dir
     else:
         path_value = os.pathsep.join(SYSTEM_PATH_DIRS)
-    return {"PATH": path_value, "LANG": "C", "LC_ALL": "C"}
+    return {"PATH": path_value, "LANG": "C", "LC_ALL": "C", "TZ": "UTC"}
 
 
 def _run_subprocess(
@@ -1363,7 +1816,7 @@ def _run_subprocess(
                 else subprocess.DEVNULL
             ),
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             env=env,
             cwd=cwd,
             start_new_session=True,
@@ -1395,42 +1848,46 @@ def _run_subprocess(
         writer = threading.Thread(target=_write_stdin, daemon=True)
         writer.start()
 
-    fd = proc.stdout.fileno()
-    chunks = []
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    open_fds = {stdout_fd: "stdout", stderr_fd: "stderr"}
+    chunks = {"stdout": [], "stderr": []}
     total = 0
     deadline = time.monotonic() + timeout_s
     timed_out = False
     truncated = False
     try:
-        while True:
+        while open_fds:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
             try:
-                ready, _, _ = select.select([fd], [], [], min(remaining, 0.2))
+                ready, _, _ = select.select(
+                    list(open_fds), [], [], min(remaining, 0.2)
+                )
             except (OSError, ValueError):
                 break
             if not ready:
-                if proc.poll() is not None:
-                    try:
-                        ready2, _, _ = select.select([fd], [], [], 0)
-                    except (OSError, ValueError):
-                        ready2 = []
-                    if not ready2:
-                        break
                 continue
-            try:
-                chunk = os.read(fd, READ_CHUNK)
-            except OSError:
+            for fd in ready:
+                name = open_fds.get(fd)
+                if name is None:
+                    continue
+                try:
+                    chunk = os.read(fd, READ_CHUNK)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    open_fds.pop(fd, None)
+                    continue
+                if total + len(chunk) > max_output_bytes:
+                    truncated = True
+                    break
+                chunks[name].append(chunk)
+                total += len(chunk)
+            if truncated:
                 break
-            if not chunk:
-                break
-            if total + len(chunk) > max_output_bytes:
-                truncated = True
-                break
-            chunks.append(chunk)
-            total += len(chunk)
         if truncated or timed_out:
             _terminate_group(proc)
         else:
@@ -1445,22 +1902,26 @@ def _run_subprocess(
             _ACTIVE_PROCESS = None
         if writer is not None:
             writer.join(timeout=1.0)
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         if proc.poll() is None:
             _terminate_group(proc)
 
-    output = b"".join(chunks)
+    stdout_data = b"".join(chunks["stdout"])
+    stderr_data = b"".join(chunks["stderr"])
     if timed_out:
         return CommandOutcome(
             "timeout",
             "timeout",
             proc.returncode,
-            output,
+            b"",
             truncated=False,
             timed_out=True,
+            stderr=b"",
         )
     if truncated:
         return CommandOutcome(
@@ -1470,8 +1931,11 @@ def _run_subprocess(
             b"",
             truncated=True,
             timed_out=False,
+            stderr=b"",
         )
-    return CommandOutcome("ok", "", proc.returncode, output)
+    return CommandOutcome(
+        "ok", "", proc.returncode, stdout_data, stderr=stderr_data
+    )
 
 
 def run_fixed_command(
@@ -1530,7 +1994,7 @@ def _decode_bounded_output(outcome, parser_version):
             "unavailable", code, parser_version=parser_version
         )
     try:
-        text = outcome.output.decode("utf-8")
+        text = outcome.stdout.decode("utf-8")
     except UnicodeDecodeError:
         return None, make_result(
             "inconclusive", "parser_error", parser_version=parser_version
@@ -1556,6 +2020,70 @@ def _sanitized_diagnostic_lines(text, limit=10):
         if len(lines) >= limit:
             break
     return lines
+
+
+def _bounded_text(data, limit):
+    if isinstance(data, str):
+        text = data
+    else:
+        text = bytes(data or b"").decode("utf-8", "replace")
+    return text[:limit]
+
+
+def _outcome_diagnostics(outcome, *, include_stdout=False, limit=10):
+    """Return bounded sanitized diagnostics from stderr (and optionally stdout)."""
+    lines = []
+    if include_stdout:
+        lines.extend(
+            _sanitized_diagnostic_lines(
+                _bounded_text(outcome.stdout, 8192), limit=limit
+            )
+        )
+        if len(lines) >= limit:
+            return lines[:limit]
+    lines.extend(
+        _sanitized_diagnostic_lines(
+            _bounded_text(outcome.stderr, 8192), limit=limit - len(lines)
+        )
+    )
+    return lines[:limit]
+
+
+def _stderr_indicates_permission_denied(outcome):
+    text = _bounded_text(outcome.stderr, 2048)
+    return re.search(
+        r"(?i)\b(permission denied|access denied|not permitted|"
+        r"operation not permitted|authentication failure)\b",
+        text,
+    ) is not None
+
+
+def _is_squeue_missing_job(outcome, scheduler_id):
+    """Recognize only squeue's bounded single-id invalid-job response."""
+    if scheduler_id is None or outcome.returncode in (None, 0):
+        return False
+    if outcome.stdout.strip():
+        return False
+    text = _bounded_text(outcome.stderr, 1024).strip()
+    if not text or len(text) > 256:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    patterns = (
+        r"^(?:slurm_load_jobs error|squeue: error):\s*"
+        r"invalid job id specified\.?$",
+        r"^(?:slurm_load_jobs error|squeue: error):\s*"
+        r"invalid job id\s+[0-9]{1,20}\.?$",
+    )
+    return any(re.match(pattern, line, re.I) for pattern in patterns)
+
+
+def _command_failure_code(outcome, default_code):
+    if _stderr_indicates_permission_denied(outcome):
+        return "permission_denied"
+    return default_code
 
 
 # ---------------------------------------------------------------------------
@@ -1688,6 +2216,8 @@ def _inspect_sacctmgr(filters, timeout_s, max_output_bytes, user):
 def _filter_squeue_rows(rows, filters, user):
     kept = []
     for row in rows:
+        if not re.match(r"^[0-9]{1,20}$", row.get("scheduler_id", "")):
+            continue
         if row["user"] != user:
             continue
         if (
@@ -1707,6 +2237,8 @@ def _filter_squeue_rows(rows, filters, user):
 def _filter_sacct_rows(rows, filters, user):
     kept = []
     for row in rows:
+        if not re.match(r"^[0-9]{1,20}$", row.get("scheduler_id", "")):
+            continue
         if row["user"] != user:
             continue
         if row["scheduler_id"] != filters["scheduler_id"]:
@@ -1783,18 +2315,20 @@ def handle_inspect(obj):
     if failure is not None:
         failure["remote_cost"] = cost
         if failure["status"] == "unavailable" and failure["code"] != "tool_path_invalid":
-            failure["code"] = (
+            default_code = (
                 "accounting_unavailable"
                 if kind in ("accounting", "own_associations")
                 else "scheduler_unavailable"
             )
+            failure["code"] = _command_failure_code(outcome, default_code)
         return failure
     if outcome.returncode != 0:
-        code = (
+        default_code = (
             "accounting_unavailable"
             if kind in ("accounting", "own_associations")
             else "scheduler_unavailable"
         )
+        code = _command_failure_code(outcome, default_code)
         return make_result(
             "unavailable",
             code,
@@ -2102,6 +2636,36 @@ def _validate_submit_argv(options, request):
         raise RequestRejected("correlation_mismatch")
 
 
+_TEST_ONLY_START_RE = re.compile(
+    r"(?i)\bto start at(?:\s+([^\s]+))?"
+)
+
+
+def parse_test_only_estimate(stdout_text):
+    """Return (estimated_start_epoch_or_None, estimate_status)."""
+    if not isinstance(stdout_text, str):
+        return None, "absent"
+    matches = list(_TEST_ONLY_START_RE.finditer(stdout_text))
+    if not matches:
+        return None, "absent"
+    values = []
+    for match in matches:
+        token = match.group(1)
+        if token is None:
+            return None, "unparseable"
+        token = token.rstrip(".,;:)")
+        canonical = normalize_scheduler_timestamp(token)
+        if canonical is None:
+            return None, "unparseable"
+        epoch = scheduler_timestamp_epoch(canonical)
+        if epoch is None:
+            return None, "unparseable"
+        values.append(epoch)
+    if len(set(values)) != 1:
+        return None, "unparseable"
+    return values[0], "parsed"
+
+
 def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, success_records):
     cost = 1
     if outcome.status == "timeout":
@@ -2124,7 +2688,7 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
         return make_result(
             "unavailable", code, parser_version=SBATCH_PARSER, remote_cost=cost
         )
-    text = outcome.output.decode("utf-8", "replace")
+    text = outcome.stdout.decode("utf-8", "replace")
     if outcome.returncode == 0:
         return make_result(
             "ok",
@@ -2134,7 +2698,9 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
             parser_version=SBATCH_PARSER,
             remote_cost=cost,
         )
-    diagnostics = _sanitized_diagnostic_lines(text)
+    diagnostics = _outcome_diagnostics(
+        outcome, include_stdout=True, limit=10
+    )
     record = {
         "submitted": False if mode == "test_only" else None,
         "test_only": mode == "test_only",
@@ -2200,7 +2766,8 @@ def handle_test_only(obj):
         stdin_data=script,
     )
 
-    def _success_records(_outcome, _text):
+    def _success_records(_outcome, text):
+        estimated_start, estimate_status = parse_test_only_estimate(text)
         return [
             {
                 "submitted": False,
@@ -2208,7 +2775,9 @@ def handle_test_only(obj):
                 "exit_status": 0,
                 "plan_digest": plan_digest,
                 "renderer_revision": renderer_revision,
-                "diagnostics": [],
+                "diagnostics": _outcome_diagnostics(_outcome, limit=10),
+                "estimated_start": estimated_start,
+                "estimate_status": estimate_status,
             }
         ]
 
@@ -2807,8 +3376,9 @@ def _provision_failure_result(outcome, parser_version, failure_code, cost=1):
         return make_result(
             "unavailable", code, parser_version=parser_version, remote_cost=cost
         )
-    text = outcome.output.decode("utf-8", "replace")
-    diagnostics = _sanitized_diagnostic_lines(text)
+    diagnostics = _outcome_diagnostics(
+        outcome, include_stdout=True, limit=10
+    )
     return make_result(
         "unavailable",
         failure_code,
@@ -2876,6 +3446,15 @@ def _lifecycle_common(obj):
     correlation_token = _validate_optional_identifier(
         obj.get("correlation_token"), _CORRELATION_RE, "invalid_correlation_token"
     )
+    partition = _validate_optional_identifier(
+        obj.get("partition"), _IDENT_RE, "invalid_partition"
+    )
+    cluster = _validate_optional_identifier(
+        obj.get("cluster"), _IDENT_RE, "invalid_cluster"
+    )
+    site_user = _validate_optional_identifier(
+        obj.get("site_user"), _USER_RE, "invalid_site_user"
+    )
     rounded = obj.get("rounded_walltime_minutes")
     if rounded is not None:
         if not _is_int(rounded) or not 1 <= rounded <= 525600:
@@ -2886,6 +3465,9 @@ def _lifecycle_common(obj):
         "scheduler_id": scheduler_id,
         "correlation_token": correlation_token,
         "rounded_walltime_minutes": rounded,
+        "partition": partition,
+        "cluster": cluster,
+        "site_user": site_user,
     }
 
 
@@ -3000,14 +3582,15 @@ def _handle_submit(obj, fields):
     if outcome.status == "ok" and outcome.returncode == 0:
         pass
     elif outcome.status == "ok":
-        text = outcome.output.decode("utf-8", "replace")
         return make_result(
             "rejected",
             "prepare_failed",
             records=[
                 {
                     "exit_status": outcome.returncode,
-                    "diagnostics": _sanitized_diagnostic_lines(text),
+                    "diagnostics": _outcome_diagnostics(
+                        outcome, include_stdout=True, limit=10
+                    ),
                 }
             ],
             observed_at=utc_now(),
@@ -3057,9 +3640,11 @@ def _handle_submit(obj, fields):
     )
 
     def _success_records(_outcome, text):
-        line = text.strip().splitlines()[0] if text.strip() else ""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) != 1:
+            raise ParserError("malformed sbatch acknowledgment")
         match = re.match(
-            r"^([0-9]{1,20})(?:;([A-Za-z0-9_.-]{1,128}))?$", line
+            r"^([0-9]{1,20})(?:;([A-Za-z0-9_.-]{1,128}))?$", lines[0]
         )
         if not match:
             raise ParserError("malformed sbatch acknowledgment")
@@ -3070,6 +3655,7 @@ def _handle_submit(obj, fields):
             "plan_digest": fields["plan_digest"],
             "settings_path": settings_path,
             "settings_digest": settings_digest,
+            "diagnostics": _outcome_diagnostics(_outcome, limit=10),
         }
         return [record]
 
@@ -3196,7 +3782,7 @@ def _handle_attach(obj, fields):
             cost=1,
         )
     try:
-        _parsed, endpoint = _parse_attach_output(outcome.output)
+        _parsed, endpoint = _parse_attach_output(outcome.stdout)
     except RequestRejected as exc:
         return make_result(
             "unavailable",
@@ -3242,6 +3828,7 @@ def _handle_attach(obj, fields):
         "scheduler_id": fields["scheduler_id"],
         "node": node,
         "relay_endpoint": endpoint,
+        "diagnostics": _outcome_diagnostics(outcome, limit=10),
     }
     if container_port is not None:
         record["container_endpoint"] = "%s:%d" % (node, container_port)
@@ -3321,136 +3908,436 @@ def _binding_expected_job_name(managed_job_id):
     return BINDING_JOB_NAME_PREFIX + managed_job_id
 
 
-def _filter_binding_rows(rows, user, job_name, correlation_token):
-    return [
-        row
-        for row in rows
-        if row.get("user") == user
-        and row.get("job_name") == job_name
-        and row.get("comment") == correlation_token
-    ]
-
-
-def _binding_outcome(matches, parser_version, managed_job_id):
-    if len(matches) > 1:
-        return make_result(
-            "inconclusive",
-            "ambiguous_binding",
-            records=[],
-            parser_version=parser_version,
-            remote_cost=1,
-        )
-    if not matches:
-        return None
-    row = dict(matches[0])
-    row["managed_job_id"] = managed_job_id
+def _binding_failure(code, parser_version, *, status="inconclusive"):
     return make_result(
-        "ok",
-        "ok",
-        records=[row],
-        observed_at=utc_now(),
+        status,
+        code,
+        records=[],
         parser_version=parser_version,
         remote_cost=1,
     )
 
 
-def _observe_by_binding(managed_job_id, correlation_token):
+def _binding_command_failure(outcome, parser_version, default_code):
+    if outcome.status == "timeout":
+        return make_result(
+            "timeout", "timeout", parser_version=parser_version, remote_cost=1
+        )
+    if outcome.status == "truncated":
+        return make_result(
+            "truncated",
+            "output_truncated",
+            parser_version=parser_version,
+            remote_cost=1,
+        )
+    if outcome.status == "exec_error":
+        code = (
+            "tool_path_invalid"
+            if outcome.code == "tool_path_invalid"
+            else default_code
+        )
+        return make_result(
+            "unavailable", code, parser_version=parser_version, remote_cost=1
+        )
+    return None
+
+
+def _decode_binding_stdout(outcome, parser_version):
+    text, failure = _decode_bounded_output(outcome, parser_version)
+    if failure is not None:
+        failure["remote_cost"] = 1
+        return None, failure
+    return text, None
+
+
+def _verify_binding_rows(
+    rows,
+    *,
+    scheduler_id,
+    job_name,
+    correlation_token,
+    user,
+    partition,
+    cluster,
+    parser_version,
+    ambiguous_code="ambiguous_binding",
+):
+    """Verify a unique managed binding row, ignoring unrelated array rows.
+
+    Returns ``("ok", row)``, ``("not_found", None)`` or
+    ``("fail", failure_result)``.  Only plain decimal scheduler ids can be a
+    managed id; a matching managed name/comment on an array/step or foreign id
+    fails closed.  Duplicate/contradictory rows never guess.
+    """
+    candidates = []
+    for row in rows:
+        sid = row.get("scheduler_id")
+        if not isinstance(sid, str):
+            return (
+                "fail",
+                _binding_failure("binding_mismatch", parser_version),
+            )
+        try:
+            _raw, is_plain = parse_scheduler_job_id(sid)
+        except ParserError:
+            return (
+                "fail",
+                _binding_failure("parser_error", parser_version),
+            )
+        identity = (
+            row.get("user") == user
+            and row.get("job_name") == job_name
+            and row.get("comment") == correlation_token
+        )
+        if scheduler_id is not None:
+            if sid == scheduler_id:
+                candidates.append(row)
+            elif identity:
+                # A different/array id carrying this managed binding cannot
+                # be treated as the requested numeric job.
+                return (
+                    "fail",
+                    _binding_failure(ambiguous_code, parser_version),
+                )
+            continue
+        if not identity:
+            continue
+        if not is_plain:
+            return (
+                "fail",
+                _binding_failure(ambiguous_code, parser_version),
+            )
+        candidates.append(row)
+    if not candidates:
+        return "not_found", None
+    candidate_ids = {row.get("scheduler_id") for row in candidates}
+    relevant = [
+        row for row in rows if row.get("scheduler_id") in candidate_ids
+    ]
+    if len(relevant) != len(candidates) or len(relevant) != 1:
+        return (
+            "fail",
+            _binding_failure(ambiguous_code, parser_version),
+        )
+    row = relevant[0]
+    try:
+        _raw, is_plain = parse_scheduler_job_id(row.get("scheduler_id", ""))
+    except ParserError:
+        return ("fail", _binding_failure("parser_error", parser_version))
+    if not is_plain:
+        return ("fail", _binding_failure(ambiguous_code, parser_version))
+    if scheduler_id is not None and row.get("scheduler_id") != scheduler_id:
+        return ("fail", _binding_failure("binding_mismatch", parser_version))
+    if partition is not None and row.get("partition") != partition:
+        return ("fail", _binding_failure("binding_mismatch", parser_version))
+    if (
+        row.get("job_name") != job_name
+        or row.get("comment") != correlation_token
+        or row.get("user") != user
+    ):
+        return ("fail", _binding_failure("binding_mismatch", parser_version))
+    if cluster is not None and row.get("cluster") != cluster:
+        return ("fail", _binding_failure("binding_mismatch", parser_version))
+    if row.get("source") == "sacct":
+        # Usable accounting evidence needs an independent submit identity and
+        # a terminal end bound; missing/unparseable times stay unknown and
+        # cannot authorize a terminal transition.
+        if not row.get("submit"):
+            return (
+                "fail",
+                _binding_failure(
+                    "accounting_unavailable",
+                    parser_version,
+                    status="unavailable",
+                ),
+            )
+        if scheduler_state_is_terminal(row.get("state")) and not row.get("end"):
+            return (
+                "fail",
+                _binding_failure(
+                    "accounting_unavailable",
+                    parser_version,
+                    status="unavailable",
+                ),
+            )
+    return "ok", row
+
+
+def _squeue_known_id_argv(user, scheduler_id, cluster):
+    args = [
+        "-h",
+        "-o",
+        SQUEUE_BINDING_FORMAT,
+        "-u",
+        user,
+        "-j",
+        scheduler_id,
+    ]
+    if cluster is not None:
+        args.append("--clusters=" + cluster)
+    return args
+
+
+def _sacct_known_id_argv(user, scheduler_id):
+    return [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        scheduler_id,
+        "-u",
+        user,
+        "--format=" + SACCT_BINDING_FORMAT,
+    ]
+
+
+def _sacct_recovery_argv(user):
+    return [
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        user,
+        "--starttime=" + SACCT_BINDING_STARTTIME,
+        "--format=" + SACCT_BINDING_FORMAT,
+    ]
+
+
+def _resolve_known_id_binding(fields, *, user, scheduler_id):
+    managed_job_id = fields["managed_job_id"]
+    correlation_token = fields["correlation_token"]
+    partition = fields["partition"]
+    cluster = fields["cluster"]
+    job_name = _binding_expected_job_name(managed_job_id)
+    squeue_argv = _squeue_known_id_argv(user, scheduler_id, cluster)
+    outcome = run_fixed_command(
+        "squeue",
+        squeue_argv,
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    failure = _binding_command_failure(
+        outcome, SQUEUE_BINDING_PARSER, "scheduler_unavailable"
+    )
+    if failure is not None:
+        return failure, None
+    missing_job = False
+    if outcome.returncode != 0:
+        if _is_squeue_missing_job(outcome, scheduler_id):
+            missing_job = True
+        else:
+            code = _command_failure_code(outcome, "scheduler_unavailable")
+            return (
+                _binding_failure(
+                    code, SQUEUE_BINDING_PARSER, status="unavailable"
+                ),
+                None,
+            )
+    if not missing_job:
+        text, failure = _decode_binding_stdout(
+            outcome, SQUEUE_BINDING_PARSER
+        )
+        if failure is not None:
+            return failure, None
+        try:
+            rows = parse_squeue_binding_rows(text, cluster=cluster)
+        except ParserError:
+            return (
+                _binding_failure("parser_error", SQUEUE_BINDING_PARSER),
+                None,
+            )
+        status, payload = _verify_binding_rows(
+            rows,
+            scheduler_id=scheduler_id,
+            job_name=job_name,
+            correlation_token=correlation_token,
+            user=user,
+            partition=partition,
+            cluster=cluster,
+            parser_version=SQUEUE_BINDING_PARSER,
+            ambiguous_code="ambiguous_binding",
+        )
+        if status == "ok":
+            return None, (payload, SQUEUE_BINDING_PARSER)
+        if status == "fail":
+            return payload, None
+        # not found -> bounded own-user accounting fallback
+    outcome = run_fixed_command(
+        "sacct",
+        _sacct_known_id_argv(user, scheduler_id),
+        timeout_s=DEFAULT_TIMEOUT_SECONDS,
+        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+    )
+    failure = _binding_command_failure(
+        outcome, SACCT_BINDING_PARSER, "accounting_unavailable"
+    )
+    if failure is not None:
+        return failure, None
+    if outcome.returncode != 0:
+        code = _command_failure_code(outcome, "accounting_unavailable")
+        return (
+            _binding_failure(
+                code, SACCT_BINDING_PARSER, status="unavailable"
+            ),
+            None,
+        )
+    text, failure = _decode_binding_stdout(outcome, SACCT_BINDING_PARSER)
+    if failure is not None:
+        return failure, None
+    try:
+        rows = parse_sacct_binding_rows(text)
+    except ParserError:
+        return (
+            _binding_failure("parser_error", SACCT_BINDING_PARSER),
+            None,
+        )
+    status, payload = _verify_binding_rows(
+        rows,
+        scheduler_id=scheduler_id,
+        job_name=job_name,
+        correlation_token=correlation_token,
+        user=user,
+        partition=partition,
+        cluster=cluster,
+        parser_version=SACCT_BINDING_PARSER,
+        ambiguous_code="accounting_ambiguous",
+    )
+    if status == "ok":
+        return None, (payload, SACCT_BINDING_PARSER)
+    if status == "fail":
+        return payload, None
+    return (
+        _binding_failure("binding_not_found", SACCT_BINDING_PARSER),
+        None,
+    )
+
+
+def _observe_by_binding(
+    managed_job_id,
+    correlation_token,
+    *,
+    expected_partition=None,
+    expected_cluster=None,
+    current_user=None,
+):
     """Recover an accepted managed job by its stable gateway binding.
 
     Queries only the authenticated login user's jobs with fixed squeue/sacct
     argv templates (no caller-supplied id or filter), bounded output and the
     default timeout.  A unique canonical job-name/comment match is required;
-    zero or multiple/ambiguous matches fail closed so reconciliation retains
-    uncertainty instead of guessing.
+    unrelated valid array/step rows are ignored while matching array rows or
+    duplicates fail closed.
     """
-    user = _current_user()
+    user = current_user if current_user is not None else _current_user()
     job_name = _binding_expected_job_name(managed_job_id)
+    argv = ["-h", "-o", SQUEUE_BINDING_FORMAT, "-u", user]
+    if expected_cluster is not None:
+        argv.append("--clusters=" + expected_cluster)
     outcome = run_fixed_command(
         "squeue",
-        ["-h", "-o", SQUEUE_BINDING_FORMAT, "-u", user],
+        argv,
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
-    text, failure = _decode_bounded_output(outcome, SQUEUE_BINDING_PARSER)
+    failure = _binding_command_failure(
+        outcome, SQUEUE_BINDING_PARSER, "scheduler_unavailable"
+    )
     if failure is not None:
-        failure["remote_cost"] = 1
-        if failure["status"] == "unavailable":
-            failure["code"] = failure.get("code") or "scheduler_unavailable"
         return failure
     if outcome.returncode != 0:
-        return make_result(
-            "unavailable",
-            "scheduler_unavailable",
-            parser_version=SQUEUE_BINDING_PARSER,
-            remote_cost=1,
+        code = _command_failure_code(outcome, "scheduler_unavailable")
+        return _binding_failure(
+            code, SQUEUE_BINDING_PARSER, status="unavailable"
         )
+    text, failure = _decode_binding_stdout(outcome, SQUEUE_BINDING_PARSER)
+    if failure is not None:
+        return failure
     try:
-        rows = parse_squeue_binding_rows(text)
+        rows = parse_squeue_binding_rows(
+            text, cluster=expected_cluster
+        )
     except ParserError:
+        return _binding_failure("parser_error", SQUEUE_BINDING_PARSER)
+    status, payload = _verify_binding_rows(
+        rows,
+        scheduler_id=None,
+        job_name=job_name,
+        correlation_token=correlation_token,
+        user=user,
+        partition=expected_partition,
+        cluster=expected_cluster,
+        parser_version=SQUEUE_BINDING_PARSER,
+        ambiguous_code="ambiguous_binding",
+    )
+    if status == "ok":
+        row = dict(payload)
+        row["managed_job_id"] = managed_job_id
         return make_result(
-            "inconclusive",
-            "parser_error",
+            "ok",
+            "ok",
+            records=[row],
+            observed_at=utc_now(),
             parser_version=SQUEUE_BINDING_PARSER,
             remote_cost=1,
         )
-    matches = _filter_binding_rows(
-        rows, user, job_name, correlation_token
-    )
-    if matches:
-        return _binding_outcome(
-            matches, SQUEUE_BINDING_PARSER, managed_job_id
-        )
+    if status == "fail":
+        return payload
     # squeue hides terminal/purged jobs; bounded own-user sacct lookup for the
     # same fixed binding supplies the scheduler id without widening scope.
     outcome = run_fixed_command(
         "sacct",
-        [
-            "-X",
-            "-n",
-            "-P",
-            "-u",
-            user,
-            "--starttime=" + SACCT_BINDING_STARTTIME,
-            "--format=" + SACCT_BINDING_FORMAT,
-        ],
+        _sacct_recovery_argv(user),
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
-    text, failure = _decode_bounded_output(outcome, SACCT_BINDING_PARSER)
+    failure = _binding_command_failure(
+        outcome, SACCT_BINDING_PARSER, "accounting_unavailable"
+    )
     if failure is not None:
-        failure["remote_cost"] = 1
-        if failure["status"] == "unavailable":
-            failure["code"] = "accounting_unavailable"
         return failure
     if outcome.returncode != 0:
-        return make_result(
-            "unavailable",
-            "accounting_unavailable",
-            parser_version=SACCT_BINDING_PARSER,
-            remote_cost=1,
+        code = _command_failure_code(outcome, "accounting_unavailable")
+        return _binding_failure(
+            code, SACCT_BINDING_PARSER, status="unavailable"
         )
+    text, failure = _decode_binding_stdout(outcome, SACCT_BINDING_PARSER)
+    if failure is not None:
+        return failure
     try:
         rows = parse_sacct_binding_rows(text)
     except ParserError:
+        return _binding_failure("parser_error", SACCT_BINDING_PARSER)
+    status, payload = _verify_binding_rows(
+        rows,
+        scheduler_id=None,
+        job_name=job_name,
+        correlation_token=correlation_token,
+        user=user,
+        partition=expected_partition,
+        cluster=expected_cluster,
+        parser_version=SACCT_BINDING_PARSER,
+        ambiguous_code="ambiguous_binding",
+    )
+    if status == "ok":
+        row = dict(payload)
+        row["managed_job_id"] = managed_job_id
         return make_result(
-            "inconclusive",
-            "parser_error",
+            "ok",
+            "ok",
+            records=[row],
+            observed_at=utc_now(),
             parser_version=SACCT_BINDING_PARSER,
             remote_cost=1,
         )
-    matches = _filter_binding_rows(
-        rows, user, job_name, correlation_token
-    )
-    result = _binding_outcome(matches, SACCT_BINDING_PARSER, managed_job_id)
-    if result is not None:
-        return result
-    return make_result(
-        "inconclusive",
-        "binding_not_found",
-        records=[],
-        parser_version=SACCT_BINDING_PARSER,
-        remote_cost=1,
-    )
+    if status == "fail":
+        return payload
+    return _binding_failure("binding_not_found", SACCT_BINDING_PARSER)
+
+
+def _require_current_site_user(fields, user):
+    expected = fields.get("site_user")
+    if expected is not None and expected != user:
+        raise RequestRejected("site_user_mismatch")
 
 
 def _handle_observe(obj, fields):
@@ -3463,94 +4350,47 @@ def _handle_observe(obj, fields):
         "scheduler_id",
         "correlation_token",
         "rounded_walltime_minutes",
+        "partition",
+        "cluster",
+        "site_user",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
+    user = _current_user()
+    _require_current_site_user(fields, user)
     scheduler_id = fields["scheduler_id"]
+    managed_job_id = fields["managed_job_id"]
+    correlation_token = fields["correlation_token"]
     if scheduler_id is None:
-        managed_job_id = fields["managed_job_id"]
-        correlation_token = fields["correlation_token"]
         if managed_job_id is None or correlation_token is None:
             raise RequestRejected("missing_required_filter")
-        return _observe_by_binding(managed_job_id, correlation_token)
-    user = _current_user()
-    filters = {
-        "partition": None,
-        "queue": None,
-        "managed_job_id": fields["managed_job_id"],
-        "scheduler_id": scheduler_id,
-    }
-    outcome = _inspect_squeue(
-        filters,
-        DEFAULT_TIMEOUT_SECONDS,
-        DEFAULT_MAX_OUTPUT_BYTES,
-        user,
+        return _observe_by_binding(
+            managed_job_id,
+            correlation_token,
+            expected_partition=fields["partition"],
+            expected_cluster=fields["cluster"],
+            current_user=user,
+        )
+    if (
+        managed_job_id is None
+        or correlation_token is None
+        or fields["partition"] is None
+    ):
+        raise RequestRejected("missing_required_filter")
+    failure, verified = _resolve_known_id_binding(
+        fields, user=user, scheduler_id=scheduler_id
     )
-    text, failure = _decode_bounded_output(outcome, SQUEUE_PARSER)
     if failure is not None:
-        failure["remote_cost"] = 1
         return failure
-    if outcome.returncode != 0:
-        return make_result(
-            "unavailable",
-            "scheduler_unavailable",
-            parser_version=SQUEUE_PARSER,
-            remote_cost=1,
-        )
-    try:
-        rows = _filter_squeue_rows(parse_squeue_rows(text), filters, user)
-    except ParserError:
-        return make_result(
-            "inconclusive",
-            "parser_error",
-            parser_version=SQUEUE_PARSER,
-            remote_cost=1,
-        )
-    if rows:
-        return make_result(
-            "ok",
-            "ok",
-            records=rows,
-            observed_at=utc_now(),
-            parser_version=SQUEUE_PARSER,
-            remote_cost=1,
-        )
-    # squeue hides terminal jobs; a fixed sacct lookup scoped to the same
-    # scheduler id and own user supplies authoritative terminal evidence.
-    outcome = run_fixed_command(
-        "sacct",
-        _sacct_argv(user, scheduler_id),
-        timeout_s=DEFAULT_TIMEOUT_SECONDS,
-        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
-    )
-    text, failure = _decode_bounded_output(outcome, SACCT_PARSER)
-    if failure is not None:
-        failure["remote_cost"] = 1
-        if failure["status"] == "unavailable":
-            failure["code"] = "accounting_unavailable"
-        return failure
-    if outcome.returncode != 0:
-        return make_result(
-            "unavailable",
-            "accounting_unavailable",
-            parser_version=SACCT_PARSER,
-            remote_cost=1,
-        )
-    try:
-        rows = _filter_sacct_rows(parse_sacct_rows(text), filters, user)
-    except ParserError:
-        return make_result(
-            "inconclusive",
-            "parser_error",
-            parser_version=SACCT_PARSER,
-            remote_cost=1,
-        )
+    row, parser_version = verified
+    record = dict(row)
+    record["managed_job_id"] = managed_job_id
     return make_result(
         "ok",
         "ok",
-        records=rows,
+        records=[record],
         observed_at=utc_now(),
-        parser_version=SACCT_PARSER,
+        parser_version=parser_version,
         remote_cost=1,
     )
 
@@ -3565,12 +4405,30 @@ def _handle_cancel(obj, fields):
         "scheduler_id",
         "correlation_token",
         "rounded_walltime_minutes",
+        "partition",
+        "cluster",
+        "site_user",
     }
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
     scheduler_id = fields["scheduler_id"]
     if scheduler_id is None:
         raise RequestRejected("missing_required_filter")
+    if (
+        fields["managed_job_id"] is None
+        or fields["correlation_token"] is None
+        or fields["partition"] is None
+    ):
+        raise RequestRejected("missing_required_filter")
+    user = _current_user()
+    _require_current_site_user(fields, user)
+    failure, verified = _resolve_known_id_binding(
+        fields, user=user, scheduler_id=scheduler_id
+    )
+    if failure is not None:
+        # Never invoke scancel unless exactly one verified matching row exists.
+        return failure
+    _row, _parser_version = verified
     outcome = run_fixed_command(
         "scancel",
         [scheduler_id],
@@ -3598,7 +4456,6 @@ def _handle_cancel(obj, fields):
         return make_result(
             "unavailable", code, parser_version="scancel-v1", remote_cost=cost
         )
-    text = outcome.output.decode("utf-8", "replace")
     if outcome.returncode != 0:
         return make_result(
             "rejected",
@@ -3607,7 +4464,9 @@ def _handle_cancel(obj, fields):
                 {
                     "scheduler_id": scheduler_id,
                     "exit_status": outcome.returncode,
-                    "diagnostics": _sanitized_diagnostic_lines(text),
+                    "diagnostics": _outcome_diagnostics(
+                        outcome, include_stdout=True, limit=10
+                    ),
                 }
             ],
             observed_at=utc_now(),
@@ -3635,6 +4494,7 @@ def handle_lifecycle(obj):
         "correlation_token",
         "rounded_walltime_minutes",
     }
+    binding_extra = {"partition", "cluster", "site_user"}
     submit_extra = {
         "sbatch_argv",
         "sbatch_script",
@@ -3648,6 +4508,8 @@ def handle_lifecycle(obj):
         allowed = common | submit_extra | managed_extra
     elif op in ("ATTACH", "DETACH"):
         allowed = common | managed_extra
+    elif op in ("OBSERVE", "CANCEL"):
+        allowed = common | binding_extra
     else:
         allowed = common
     unknown = sorted(set(obj) - allowed)
@@ -3698,6 +4560,10 @@ def capabilities_payload():
         "max_output_bytes_limit": MAX_OUTPUT_BYTES_LIMIT,
         "tools_dir_env": TOOLS_DIR_ENV,
         "environment_support": True,
+        "managed_binding_v1": True,
+        "stdout_stderr_separated": True,
+        "test_only_estimate": True,
+        "parser_versions": dict(PARSER_VERSIONS),
     }
 
 

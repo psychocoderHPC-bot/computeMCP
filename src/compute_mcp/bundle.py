@@ -1103,6 +1103,10 @@ class BundleManifest:
     fixed_tools: tuple[str, ...] = ()
     remote_costs: Mapping[str, int] = field(default_factory=dict)
     environment_support: bool = False
+    managed_binding_v1: bool = False
+    stdout_stderr_separated: bool = False
+    test_only_estimate: bool = False
+    parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
 def _read_bundle_files(source: str) -> tuple[list[str], dict[str, bytes]]:
@@ -1290,6 +1294,35 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
             f"bundle {source!r} manifest field {ENVIRONMENT_SUPPORT_KEY!r} "
             "must be a boolean"
         )
+
+    def _optional_bool(key: str) -> bool:
+        value = raw.get(key, False)
+        if type(value) is not bool:
+            raise BundleError(
+                f"bundle {source!r} manifest field {key!r} must be a boolean"
+            )
+        return value
+
+    managed_binding_v1 = _optional_bool("managed_binding_v1")
+    stdout_stderr_separated = _optional_bool("stdout_stderr_separated")
+    test_only_estimate = _optional_bool("test_only_estimate")
+    parser_versions_raw = raw.get("parser_versions", {})
+    if not isinstance(parser_versions_raw, dict):
+        raise BundleError(
+            f"bundle {source!r} manifest field 'parser_versions' must be an object"
+        )
+    parser_versions: dict[str, str] = {}
+    for key, value in parser_versions_raw.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(value, str)
+            or not value
+        ):
+            raise BundleError(
+                f"bundle {source!r} manifest parser_versions is invalid"
+            )
+        parser_versions[key] = value
     return BundleManifest(
         bundle=bundle,
         bundle_revision=revision,
@@ -1305,6 +1338,10 @@ def _parse_manifest(source: str, names: list[str], data_by_name: dict[str, bytes
         fixed_tools=fixed_tools,
         remote_costs=remote_costs,
         environment_support=environment_support,
+        managed_binding_v1=managed_binding_v1,
+        stdout_stderr_separated=stdout_stderr_separated,
+        test_only_estimate=test_only_estimate,
+        parser_versions=parser_versions,
     )
 
 
@@ -1634,6 +1671,7 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 _SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 INSPECT_KINDS = frozenset(
@@ -1733,6 +1771,10 @@ class LifecycleRequest:
     settings: Mapping[str, str] | None = None
     settings_path: str | None = None
     timeout_s: int | None = None
+    # Additive capability-gated known-ID binding fields (OBSERVE/CANCEL).
+    partition: str | None = None
+    cluster: str | None = None
+    site_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1774,6 +1816,10 @@ class CapabilitySet:
     mux_protocol: int | None = None
     helper: str = SLURM_OPS_HELPER
     environment_support: bool = False
+    managed_binding_v1: bool = False
+    stdout_stderr_separated: bool = False
+    test_only_estimate: bool = False
+    parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def inspect_operations(self) -> frozenset[str]:
@@ -1804,6 +1850,13 @@ class CapabilitySet:
             "mux_protocol": self.mux_protocol,
             "helper": self.helper,
             "environment_support": self.environment_support,
+            "managed_binding_v1": self.managed_binding_v1,
+            "stdout_stderr_separated": self.stdout_stderr_separated,
+            "test_only_estimate": self.test_only_estimate,
+            "parser_versions": {
+                str(key): str(value)
+                for key, value in sorted(self.parser_versions.items())
+            },
         }
 
     def __await__(self):
@@ -2241,6 +2294,15 @@ def _build_lifecycle_payload(
         or not 1 <= rounded <= 525600
     ):
         raise _RequestRejected("invalid_rounded_walltime")
+    partition_extra = _validate_optional_ident(
+        request.partition, _IDENT_RE, "invalid_partition"
+    )
+    cluster_extra = _validate_optional_ident(
+        request.cluster, _IDENT_RE, "invalid_cluster"
+    )
+    site_user_extra = _validate_optional_ident(
+        request.site_user, _USER_RE, "invalid_site_user"
+    )
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if (
@@ -2261,7 +2323,7 @@ def _build_lifecycle_payload(
                 raise _RequestRejected("missing_required_filter")
         elif scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
-        return {
+        payload = {
             "protocol_version": HELPER_PROTOCOL_VERSION,
             "request_id": request.request_id,
             "op": op,
@@ -2271,6 +2333,23 @@ def _build_lifecycle_payload(
             "correlation_token": correlation_token,
             "rounded_walltime_minutes": rounded,
         }
+        # New fields are transmitted only when supplied so legacy helper
+        # calls that do not request managed binding keep the exact protocol-1
+        # payload; an old helper rejects the additive fields on capability-
+        # gated managed known-ID observe/cancel instead of guessing.
+        if partition_extra is not None:
+            payload["partition"] = partition_extra
+        if cluster_extra is not None:
+            payload["cluster"] = cluster_extra
+        if site_user_extra is not None:
+            payload["site_user"] = site_user_extra
+        return payload
+    if (
+        partition_extra is not None
+        or cluster_extra is not None
+        or site_user_extra is not None
+    ):
+        raise _RequestRejected("unknown_field")
     if request.sbatch_argv is not None or request.sbatch_script is not None:
         if op != "SUBMIT":
             raise _RequestRejected("unknown_field")
@@ -2766,6 +2845,10 @@ class TransportClient:
             bundle_digest=digest,
             helper=manifest.helper,
             environment_support=manifest.environment_support,
+            managed_binding_v1=manifest.managed_binding_v1,
+            stdout_stderr_separated=manifest.stdout_stderr_separated,
+            test_only_estimate=manifest.test_only_estimate,
+            parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
         if session is not None:
@@ -2981,6 +3064,9 @@ class TransportClient:
                 settings=request.get("settings"),
                 settings_path=request.get("settings_path"),
                 timeout_s=request.get("timeout_s"),
+                partition=request.get("partition"),
+                cluster=request.get("cluster"),
+                site_user=request.get("site_user"),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")
@@ -3702,6 +3788,9 @@ class SlurmOpsTransport(TransportClient):
         scheduler_id: str | None = None,
         plan_digest: str | None = None,
         correlation_token: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
         timeout=None,
     ) -> RemoteResult:
         request = LifecycleRequest(
@@ -3711,6 +3800,9 @@ class SlurmOpsTransport(TransportClient):
             managed_job_id=managed_job_id,
             scheduler_id=scheduler_id,
             correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
         )
         return await self.lifecycle(target, request, timeout=timeout)
 
@@ -3722,6 +3814,9 @@ class SlurmOpsTransport(TransportClient):
         managed_job_id: str,
         correlation_token: str,
         plan_digest: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
         timeout=None,
     ) -> RemoteResult:
         """OBSERVE a managed job by its stable binding when the id is unknown."""
@@ -3732,6 +3827,9 @@ class SlurmOpsTransport(TransportClient):
             scheduler_id=None,
             plan_digest=plan_digest,
             correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
             timeout=timeout,
         )
 
@@ -3743,6 +3841,10 @@ class SlurmOpsTransport(TransportClient):
         managed_job_id: str | None = None,
         scheduler_id: str | None = None,
         plan_digest: str | None = None,
+        correlation_token: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
         timeout=None,
     ) -> RemoteResult:
         request = LifecycleRequest(
@@ -3751,6 +3853,10 @@ class SlurmOpsTransport(TransportClient):
             plan_digest=plan_digest,
             managed_job_id=managed_job_id,
             scheduler_id=scheduler_id,
+            correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
         )
         return await self.lifecycle(target, request, timeout=timeout)
 

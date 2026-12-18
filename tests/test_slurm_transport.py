@@ -222,6 +222,8 @@ def _observe(request_id: str = "req-observe") -> LifecycleRequest:
         plan_digest=PLAN_DIGEST,
         managed_job_id="job-1",
         scheduler_id="12345",
+        correlation_token="tok-abc123",
+        partition="gpu-long",
     )
 
 
@@ -232,6 +234,8 @@ def _cancel(request_id: str = "req-cancel") -> LifecycleRequest:
         plan_digest=PLAN_DIGEST,
         managed_job_id="job-1",
         scheduler_id="12345",
+        correlation_token="tok-abc123",
+        partition="gpu-long",
     )
 
 
@@ -488,6 +492,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
         "PATH": str(tools_dir),
         "LANG": "C",
         "LC_ALL": "C",
+        "TZ": "UTC",
     }
     assert Path(sinfo["cwd"]).resolve() == bundle_dir.resolve()
     assert sinfo["stdin"] == ""
@@ -509,6 +514,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
         "PATH": str(tools_dir),
         "LANG": "C",
         "LC_ALL": "C",
+        "TZ": "UTC",
     }
     assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
     assert "--wrap" not in sbatch["argv"]
@@ -1423,6 +1429,7 @@ def _assert_test_only_tool_log(log_path, tools_dir, argv):
         "PATH": str(tools_dir),
         "LANG": "C",
         "LC_ALL": "C",
+        "TZ": "UTC",
     }
     assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
     assert not (Path(str(log_path) + ".real-submit")).exists()
@@ -2122,9 +2129,17 @@ if TOOL == "sbatch":
     sys.stdout.flush()
     raise SystemExit(0)
 if TOOL == "squeue":
-    sys.stdout.write(
-        "12345|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:01|(None)|gpu-node1|N/A\\n"
-    )
+    fmt = ""
+    if "-o" in ARGV:
+        fmt = ARGV[ARGV.index("-o") + 1]
+    if fmt == "%i|%T|%P|%j|%u|%k":
+        sys.stdout.write(
+            "12345|RUNNING|gpu-long|computemcp-job-1|{user}|tok-abc123\\n"
+        )
+    else:
+        sys.stdout.write(
+            "12345|RUNNING|gpu-long|computemcp-job-1|{user}|24|1|0:01|None|gpu-node1|2026-12-17T12:00:00\\n"
+        )
     sys.stdout.flush()
     raise SystemExit(0)
 if TOOL == "scancel":
@@ -2431,7 +2446,14 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
         assert await pty_roundtrip(b"final\n") == b"final\n"
         entries = _read_tool_log(log_path)
         tool_names = [entry["tool"] for entry in entries]
-        assert tool_names == ["sbatch", "sinfo", "sbatch", "squeue", "scancel"]
+        assert tool_names == [
+            "sbatch",
+            "sinfo",
+            "sbatch",
+            "squeue",
+            "squeue",
+            "scancel",
+        ]
         test_only_entries = [
             entry
             for entry in entries
@@ -2454,6 +2476,7 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
                 "PATH": str(tools_dir),
                 "LANG": "C",
                 "LC_ALL": "C",
+                "TZ": "UTC",
             }
             assert Path(entry["cwd"]).resolve() == bundle_dir.resolve()
             assert not any(
@@ -2999,3 +3022,398 @@ async def test_r11_observe_binding_rejects_missing_binding_and_v2_peer():
     assert unsupported.status == "unsupported"
     assert unsupported.code == "unsupported_protocol"
     assert old_session.requests == []
+
+
+# ---------------------------------------------------------------------------
+# R3 remediation wire/transport regressions (findings 03/04/05/08/12)
+# ---------------------------------------------------------------------------
+
+
+def _wire_response(
+    status: str,
+    code: str,
+    records=(),
+    *,
+    parser_version: str = "fake-1",
+    remote_cost: int = 1,
+) -> bytes:
+    return json.dumps(
+        {
+            "status": status,
+            "code": code,
+            "records": list(records),
+            "observed_at": "2023-11-14T22:13:20Z",
+            "parser_version": parser_version,
+            "remote_cost": remote_cost,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+async def test_remediation_03_transport_observe_cancel_binding_fields_and_legacy_fail_closed(
+    tmp_path,
+):
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        captured.append(payload)
+        if payload.get("op") == "CANCEL":
+            return SimpleNamespace(
+                exit_status=0,
+                stdout=_wire_response(
+                    "ok",
+                    "cancel_requested",
+                    [{"scheduler_id": "55555", "cancel_requested": True}],
+                    parser_version="scancel-v1",
+                ),
+                stderr=b"",
+            )
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_wire_response(
+                "ok",
+                "ok",
+                [
+                    {
+                        "source": "squeue",
+                        "scheduler_id": "55555",
+                        "state": "PENDING",
+                        "normalized_state": "PENDING",
+                        "state_class": "pending",
+                        "partition": "gpu-debug",
+                        "job_name": "computemcp-job-1",
+                        "user": "agent",
+                        "comment": "tok-abc123",
+                        "cluster": "testcluster",
+                        "managed_job_id": "job-1",
+                    }
+                ],
+                parser_version="squeue-binding-v2",
+            ),
+            stderr=b"",
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    observed = await client.observe_job(
+        target,
+        request_id="rem03-observe",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user="agent",
+    )
+    assert observed.status == "ok", observed
+    payload = captured[-1]
+    assert payload["op"] == "OBSERVE"
+    assert payload["correlation_token"] == "tok-abc123"
+    assert payload["partition"] == "gpu-debug"
+    assert payload["cluster"] == "testcluster"
+    assert payload["site_user"] == "agent"
+
+    cancelled = await client.cancel_job(
+        target,
+        request_id="rem03-cancel",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user="agent",
+    )
+    assert cancelled.status == "ok", cancelled
+    assert cancelled.code == "cancel_requested"
+    payload = captured[-1]
+    assert payload["op"] == "CANCEL"
+    assert payload["correlation_token"] == "tok-abc123"
+    assert payload["partition"] == "gpu-debug"
+    assert payload["cluster"] == "testcluster"
+    assert payload["site_user"] == "agent"
+
+    # Binding recovery without the additive known-ID fields keeps the legacy
+    # exact protocol-1 payload.
+    await client.observe_binding(
+        target,
+        request_id="rem03-binding",
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        plan_digest=PLAN_DIGEST,
+    )
+    payload = captured[-1]
+    assert "partition" not in payload
+    assert "cluster" not in payload
+    assert "site_user" not in payload
+
+    # New binding fields are rejected for SUBMIT and malformed values never
+    # reach the helper.
+    before = len(captured)
+    submit = await client.lifecycle(
+        target, _submit("rem03-submit", partition="gpu-debug")
+    )
+    assert submit.status == "rejected"
+    assert submit.code == "unknown_field"
+    for fields, code in (
+        ({"partition": "bad partition"}, "invalid_partition"),
+        ({"cluster": "bad cluster"}, "invalid_cluster"),
+        ({"site_user": "bad user"}, "invalid_site_user"),
+    ):
+        result = await client.lifecycle(
+            target,
+            LifecycleRequest(
+                request_id="rem03-invalid",
+                op="OBSERVE",
+                managed_job_id="job-1",
+                scheduler_id="55555",
+                correlation_token="tok-abc123",
+                **fields,
+            ),
+        )
+        assert result.status == "rejected", (fields, result)
+        assert result.code == code
+    assert len(captured) == before
+
+    old_session = _RecordingSession(protocol=2)
+    old_client = SlurmOpsTransport("rosi", session=old_session)
+    unsupported = await old_client.observe_job(
+        target,
+        request_id="rem03-v2",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    assert unsupported.status == "unsupported"
+    assert unsupported.code == "unsupported_protocol"
+    assert old_session.requests == []
+
+
+async def test_remediation_04_transport_capabilities_and_v2_nodelist_rows(
+    tmp_path,
+):
+    manifest = load_bundle_manifest("computemcp-slurm")
+    assert manifest.managed_binding_v1 is True
+    assert manifest.stdout_stderr_separated is True
+    assert manifest.test_only_estimate is True
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v2"
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
+    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"
+    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v2"
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_wire_response(
+                "ok",
+                "ok",
+                [
+                    {
+                        "source": "squeue",
+                        "scheduler_id": "10002",
+                        "state": "RUNNING",
+                        "normalized_state": "RUNNING",
+                        "state_class": "running",
+                        "partition": "gpu-long",
+                        "job_name": "compute",
+                        "user": "agent",
+                        "cpus": 48,
+                        "nodes": 2,
+                        "time": "0:10",
+                        "nodelist": "gpu[01-02,06]",
+                        "reason": None,
+                        "estimated_start": "2026-12-17T12:00:00Z",
+                    }
+                ],
+                parser_version="squeue-delimited-v2",
+            ),
+            stderr=b"",
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    caps = client.capabilities(target)
+    assert caps.managed_binding_v1 is True
+    assert caps.stdout_stderr_separated is True
+    assert caps.test_only_estimate is True
+    assert caps.to_dict()["managed_binding_v1"] is True
+    assert caps.to_dict()["parser_versions"]["squeue_binding"] == (
+        "squeue-binding-v2"
+    )
+    result = await client.inspect(target, _inspect("rem04"))
+    assert result.status == "ok", result
+    assert result.parser_version == "squeue-delimited-v2"
+    assert result.records[0]["nodelist"] == "gpu[01-02,06]"
+    assert result.records[0]["normalized_state"] == "RUNNING"
+
+
+async def test_remediation_05_08_transport_codes_state_and_accounting_fields(
+    tmp_path,
+):
+    responses = {
+        "INSPECT": _wire_response(
+            "ok",
+            "ok",
+            [
+                {
+                    "source": "sacct",
+                    "scheduler_id": "12345",
+                    "state": "CANCELLED by 1000",
+                    "normalized_state": "CANCELLED",
+                    "state_class": "terminal",
+                    "partition": "gpu-long",
+                    "account": "proj",
+                    "user": "agent",
+                    "elapsed": "00:01:00",
+                    "exit_code": "0:15",
+                    "start": None,
+                    "end": "2026-12-17T12:01:00Z",
+                    "submit": "2026-12-17T11:59:00Z",
+                    "job_name": "computemcp-job-1",
+                    "comment": "tok-abc123",
+                    "cluster": None,
+                }
+            ],
+            parser_version="sacct-delimited-v2",
+        ),
+        "OBSERVE": _wire_response(
+            "unavailable",
+            "permission_denied",
+            parser_version="squeue-binding-v2",
+        ),
+        "CANCEL": _wire_response(
+            "inconclusive",
+            "accounting_ambiguous",
+            parser_version="sacct-binding-v2",
+        ),
+    }
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        return SimpleNamespace(
+            exit_status=0, stdout=responses[payload["op"]], stderr=b""
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    accounting = await client.inspect(
+        target,
+        _inspect_request_by_kind("rem05-accounting", "accounting", "12345"),
+    )
+    assert accounting.status == "ok", accounting
+    row = accounting.records[0]
+    assert row["normalized_state"] == "CANCELLED"
+    assert row["state_class"] == "terminal"
+    assert row["start"] is None
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+
+    permission = await client.observe_job(
+        target,
+        request_id="rem05-perm",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    assert permission.status == "unavailable"
+    assert permission.code == "permission_denied"
+    ambiguous = await client.cancel_job(
+        target,
+        request_id="rem05-ambiguous",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    assert ambiguous.status == "inconclusive"
+    assert ambiguous.code == "accounting_ambiguous"
+
+
+def _inspect_request_by_kind(request_id: str, kind: str, scheduler_id: str):
+    return InspectRequest(
+        request_id=request_id,
+        op="INSPECT",
+        kind=kind,
+        filters=InspectFilters(
+            partition="gpu-long",
+            managed_job_id="job-1",
+            scheduler_id=scheduler_id,
+        ),
+        timeout_s=10,
+        max_output_bytes=262144,
+    )
+
+
+async def test_remediation_12_transport_estimate_diagnostics_and_stdout_only_ack(
+    tmp_path,
+):
+    responses = {
+        "TEST_ONLY": _wire_response(
+            "ok",
+            "test_passed",
+            [
+                {
+                    "submitted": False,
+                    "test_only": True,
+                    "exit_status": 0,
+                    "plan_digest": PLAN_DIGEST,
+                    "renderer_revision": RENDERER_REVISION,
+                    "diagnostics": ["warning: wrapper notice"],
+                    "estimated_start": 1765972800,
+                    "estimate_status": "parsed",
+                }
+            ],
+            parser_version="sbatch-delimited-v1",
+        ),
+        "SUBMIT": _wire_response(
+            "inconclusive",
+            "submit_ack_malformed",
+            parser_version="sbatch-delimited-v1",
+        ),
+    }
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        return SimpleNamespace(
+            exit_status=0, stdout=responses[payload["op"]], stderr=b""
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    test_result = await client.test_only(target, _test_only("rem12-test"))
+    assert test_result.status == "ok", test_result
+    record = test_result.records[0]
+    assert record["estimated_start"] == 1765972800
+    assert record["estimate_status"] == "parsed"
+    assert record["diagnostics"] == ["warning: wrapper notice"]
+    submit = await client.lifecycle(target, _submit("rem12-submit"))
+    assert submit.status == "inconclusive"
+    assert submit.code == "submit_ack_malformed"

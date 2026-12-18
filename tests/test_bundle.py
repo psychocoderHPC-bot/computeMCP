@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 import posixpath
 import shutil
 import stat as stat_module
@@ -622,6 +623,14 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
     assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v2"
+    assert manifest.managed_binding_v1 is True
+    assert manifest.stdout_stderr_separated is True
+    assert manifest.test_only_estimate is True
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    assert manifest.parser_versions["sacct"] == "sacct-delimited-v2"
+    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v2"
+    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v2"
     assert frozenset(manifest.operations) == frozenset(
         {
             "INSPECT",
@@ -687,6 +696,66 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert posixpath.join(
         deploy_dir, marker_name(contents.digest)
     ) in store
+
+
+def test_remediation_wire_manifest_capabilities_and_parser_versions_defaults():
+    from compute_mcp.bundle import CapabilitySet, load_bundle_manifest
+
+    manifest = load_bundle_manifest("computemcp-slurm")
+    assert manifest.managed_binding_v1 is True
+    assert manifest.stdout_stderr_separated is True
+    assert manifest.test_only_estimate is True
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v2"
+    raw = json.loads(
+        (
+            Path(bundle_module.__file__).resolve().parent
+            / "bundles"
+            / "computemcp-slurm"
+            / "bundle-manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    names, data = bundle_module._read_bundle_files("computemcp-slurm")
+    old_raw = dict(raw)
+    for key in (
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "parser_versions",
+    ):
+        old_raw.pop(key)
+    old_data = dict(data)
+    old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
+    old = bundle_module._parse_manifest("computemcp-slurm", names, old_data)
+    assert old.managed_binding_v1 is False
+    assert old.stdout_stderr_separated is False
+    assert old.test_only_estimate is False
+    assert dict(old.parser_versions) == {}
+
+    bad = dict(raw)
+    bad["managed_binding_v1"] = "yes"
+    bad_data = dict(data)
+    bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+
+    caps = CapabilitySet(
+        target="site",
+        operations=frozenset({"INSPECT"}),
+        managed_binding_v1=manifest.managed_binding_v1,
+        stdout_stderr_separated=manifest.stdout_stderr_separated,
+        test_only_estimate=manifest.test_only_estimate,
+        parser_versions=manifest.parser_versions,
+    )
+    payload = caps.to_dict()
+    assert payload["managed_binding_v1"] is True
+    assert payload["stdout_stderr_separated"] is True
+    assert payload["test_only_estimate"] is True
+    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v2"
+    defaults = CapabilitySet(target="site").to_dict()
+    assert defaults["managed_binding_v1"] is False
+    assert defaults["stdout_stderr_separated"] is False
+    assert defaults["test_only_estimate"] is False
+    assert defaults["parser_versions"] == {}
 
 
 def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
