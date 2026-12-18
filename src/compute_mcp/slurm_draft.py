@@ -189,6 +189,10 @@ _GPU_REPRESENTATION_REJECTION_HINTS = (
 _MAX_DIAGNOSTIC_LINES = 8
 _MAX_DIFF_BYTES = 65536
 _DEFAULT_INCLUDE_DIR = "systems"
+# Scheduler estimates are POSIX epoch seconds in the signed 32-bit time_t
+# range (0 = 1970-01-01T00:00:00Z, max = 2038-01-19T03:14:07Z).  Larger values
+# are rejected rather than clamped so malformed helper output fails closed.
+_MAX_ESTIMATED_START_EPOCH = 2**31 - 1
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +314,23 @@ class DraftRevision:
         }
 
 
+def _normalize_estimated_start(value: object) -> int | None:
+    """Return a validated scheduler epoch or ``None`` (fail closed).
+
+    Accepted values are integers from 0 through
+    ``_MAX_ESTIMATED_START_EPOCH``; booleans, negatives, non-integers and
+    overflowing values are rejected without clamping.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or value > _MAX_ESTIMATED_START_EPOCH
+    ):
+        return None
+    return value
+
+
 @dataclass(frozen=True)
 class SchedulerTestResult:
     """Result of a bounded ``sbatch --test-only`` validation."""
@@ -340,11 +361,11 @@ class SchedulerTestResult:
             if getattr(self, name) is not False:
                 raise ValueError(f"{name} must always be False")
         if self.estimated_start is not None and (
-            isinstance(self.estimated_start, bool)
-            or not isinstance(self.estimated_start, int)
-            or self.estimated_start < 0
+            _normalize_estimated_start(self.estimated_start) is None
         ):
-            raise ValueError("estimated_start must be a non-negative integer or None")
+            raise ValueError(
+                "estimated_start must be a non-negative 32-bit epoch integer or None"
+            )
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -4202,6 +4223,7 @@ _KNOWN_DIAGNOSTIC_CODES = frozenset(
         "forbidden_option",
         "invalid_sbatch_script",
         "request_too_large",
+        "scheduler_warning",
     }
 )
 
@@ -4225,6 +4247,7 @@ def _classify_diagnostic(value: object) -> str | None:
         ("invalid_cpu", ("cpu", "cpus")),
         ("unsupported_option", ("unsupported", "not supported", "invalid option")),
         ("invalid_request", ("invalid", "error")),
+        ("scheduler_warning", ("warning",)),
     )
     for category, needles in patterns:
         if any(needle in lowered for needle in needles):
@@ -4252,13 +4275,9 @@ def _sanitize_diagnostics(
             if not isinstance(record, Mapping):
                 continue
             if estimated_start is None:
-                candidate = record.get("estimated_start")
-                if (
-                    isinstance(candidate, int)
-                    and not isinstance(candidate, bool)
-                    and 0 <= candidate <= 10**9
-                ):
-                    estimated_start = candidate
+                estimated_start = _normalize_estimated_start(
+                    record.get("estimated_start")
+                )
             if record.get("submitted") is True:
                 entries.append({"code": "test_only_submitted_claim"})
             diagnostics_raw = record.get("diagnostics")

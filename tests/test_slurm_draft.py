@@ -33,7 +33,9 @@ from compute_mcp.slurm_draft import (
     DraftRevision,
     SchedulerTestResult,
     SlurmDraftService,
+    _MAX_ESTIMATED_START_EPOCH,
     _render_generic_toml,
+    _sanitize_diagnostics,
     installer_preview,
     render_installer_artifacts,
     validate_sbatch_test_request,
@@ -1867,5 +1869,134 @@ async def test_legacy_v1_draft_artifacts_and_selector_behavior_unchanged(tmp_pat
     assert parsed["environment"] == "development"
     assert "environment" not in validate_sbatch_test_request({"queue": "long"})
     assert env.helper.test_only_requests == 0
+    assert env.helper.real_submissions == 0
+    assert_no_job_records(env.store)
+
+
+def test_r3_fix2_estimated_start_epoch_bounds_and_warning_diagnostics():
+    def sanitize(value, *, estimate_status="parsed", diagnostics=()):
+        record = {
+            "submitted": False,
+            "test_only": True,
+            "exit_status": 0,
+            "diagnostics": list(diagnostics),
+            "estimated_start": value,
+            "estimate_status": estimate_status,
+        }
+        result = SimpleNamespace(
+            status="ok",
+            code="test_passed",
+            records=(record,),
+        )
+        return _sanitize_diagnostics(
+            result, plan_digest="sha256:" + "0" * 64
+        )
+
+    # Realistic current-era epoch is preserved, not rejected or clamped.
+    entries, estimate = sanitize(1797508800)
+    assert estimate == 1797508800
+    assert entries == ()
+
+    # Inclusive documented 32-bit epoch boundaries are preserved.
+    assert sanitize(0)[1] == 0
+    assert sanitize(_MAX_ESTIMATED_START_EPOCH)[1] == (
+        _MAX_ESTIMATED_START_EPOCH
+    )
+
+    # Booleans, negatives, non-integers and overflowing epochs fail closed.
+    for invalid in (
+        None,
+        True,
+        False,
+        -1,
+        _MAX_ESTIMATED_START_EPOCH + 1,
+        2**63,
+        1797508800.0,
+        "1797508800",
+        [1797508800],
+    ):
+        entries, estimate = sanitize(invalid)
+        assert estimate is None
+        assert entries == ()
+
+    # Absent/unparseable estimate statuses never fabricate an epoch.
+    assert sanitize(None, estimate_status="absent") == ((), None)
+    assert sanitize(None, estimate_status="unparseable") == ((), None)
+
+    # Sanitized stderr warnings become stable category codes without leaking
+    # raw scheduler text; estimate and diagnostic semantics stay intact.
+    entries, estimate = sanitize(
+        1797508800,
+        diagnostics=(
+            "sbatch: warning: test-only wrapper notice",
+            "invalid partition batch-x",
+        ),
+    )
+    assert estimate == 1797508800
+    payload = [dict(entry) for entry in entries]
+    assert payload == [
+        {"code": "scheduler_warning"},
+        {"code": "invalid_partition"},
+    ]
+    assert "test-only wrapper notice" not in json.dumps(payload)
+
+
+def test_r3_fix2_scheduler_test_result_estimated_start_bound():
+    for invalid in (
+        True,
+        False,
+        -1,
+        _MAX_ESTIMATED_START_EPOCH + 1,
+        1.0,
+        "1",
+    ):
+        with pytest.raises(ValueError):
+            SchedulerTestResult(
+                status="passed",
+                policy_valid=True,
+                tested_at=OBSERVED,
+                plan_digest="sha256:" + "0" * 64,
+                estimated_start=invalid,
+            )
+    for valid in (None, 0, 1797508800, _MAX_ESTIMATED_START_EPOCH):
+        result = SchedulerTestResult(
+            status="passed",
+            policy_valid=True,
+            tested_at=OBSERVED,
+            plan_digest="sha256:" + "0" * 64,
+            estimated_start=valid,
+        )
+        assert result.to_dict()["estimated_start"] == valid
+        assert result.tested_at == OBSERVED
+
+
+async def test_r3_fix2_test_only_estimate_reaches_scheduler_test_result(tmp_path):
+    env = make_env(tmp_path)
+    expected_epoch = 1797508800
+    env.helper.set_result(
+        "TEST_ONLY",
+        status="ok",
+        code="test_passed",
+        records=[
+            {
+                "submitted": False,
+                "test_only": True,
+                "exit_status": 0,
+                "diagnostics": ["sbatch: warning: test-only wrapper notice"],
+                "estimated_start": expected_epoch,
+                "estimate_status": "parsed",
+            }
+        ],
+    )
+    result = await env.service.test_queue(
+        env.snapshot, "A", "rosi", "long", now=env.clock.now()
+    )
+    assert result.status == "passed"
+    assert result.estimated_start == expected_epoch
+    assert result.tested_at == OBSERVED
+    payload = result.to_dict()
+    assert payload["estimated_start"] == expected_epoch
+    assert payload["diagnostics"] == [{"code": "scheduler_warning"}]
+    assert "test-only wrapper notice" not in json.dumps(payload)
     assert env.helper.real_submissions == 0
     assert_no_job_records(env.store)
