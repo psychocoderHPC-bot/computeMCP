@@ -49,6 +49,11 @@ Rules:
   closed with a `config-version = 2` hint. Never rely on an old loader to
   ignore v2 access controls: stage separately, run a minimum-version preflight,
   and never fall back to the old parser after a v2 load failure.
+- TOML types and numeric ranges are strict in both schemas: booleans require
+  exact `true`/`false` (strings are not coerced), integer fields reject
+  booleans and strings, array and argv fields reject bare strings, and bounded
+  counts, timeouts and ports reject out-of-range values. Errors name the
+  offending config path.
 - Config v2 places queues under canonical `T.queues`; removed v1 policy
   tables and grant keys are rejected.
 - Non-Slurm targets keep legacy runtime configuration; none of the Slurm v2
@@ -62,10 +67,20 @@ Rules:
   when any full queue exists; a pure stub-only target may omit `default-queue`.
   Stubs cannot be `default-queue` or `shared-queue`.
 - A canonical Slurm target also requires a `[targets.<name>.container]` table
-  with `runtime` and a non-empty `storage-root`. Both are validated at config
-  load; a missing container block or missing `storage-root` fails closed even
+  with `runtime` and a non-empty `storage-root`; a target with any runnable
+  queue also requires `[targets.<name>.bundle]`, while a discovery-only stub
+  target may omit the bundle and advertises no preview or submit. Canonical
+  `container.storage-root` and `home_base` must be absolute safe paths validated
+  at config load: relative paths, `$HOME`/`~`, control or disallowed characters,
+  `.`/`..` components and repeated slashes fail, and one trailing slash is
+  normalized away. A missing container block or storage root fails closed even
   when `home_base` is set. Base legacy non-policy targets and non-Slurm v2
   targets keep their existing container and native-access rules.
+- On a referenced `[resource_pools.<pool>]`, every
+  `.partitions.<physical>` cap must name a physical partition used by a
+  canonical queue or stub on that pool (stubs and test queues contribute their
+  declared partition); unused or mistyped caps fail load. Unreferenced pools
+  keep their caps.
 - `[presets.<alias>]` and `[clients.<id>.presets.<alias>]` are accepted only
   with `config-version = 2`; a versionless file rejects both root and client
   preset tables with a `config-version = 2` hint. No alias, lock or grant is
@@ -116,6 +131,10 @@ max-jobs = 2
 environments = ["development"]
 max-jobs = 2
 ```
+
+This fragment assumes the existing target already has its route,
+`[targets.rosi.bundle]` and `[targets.rosi.container]`; a canonical target
+with runnable queues requires them at load.
 
 ## 2. Queue-local environments and recipes
 
@@ -403,7 +422,7 @@ the client or in the tokens file and never appear in access trees.
 | Key | Meaning |
 |---|---|
 | `max-jobs` | Non-negative integer (default 1, at most the policy count bound). `0` disables new private starts for this target. |
-| `shared-create` | Boolean (default `false`). Shared creation additionally needs a pinned shared queue, `shared-use` and named environment grant on that queue, and positive target/queue allowances. |
+| `shared-create` | Boolean (default `false`). At load, `true` requires a canonical Slurm target with a pinned runnable `shared-queue` that has a default environment, positive target and queue `max-jobs`, `shared-use = true`, and a named grant for that default environment. |
 | `queues.<alias>` | Explicit queue entry. Rights are additive only within listed aliases; an omitted alias is hidden. |
 | `environment-limits.<name>` | Optional target-wide private-job cap across all queues for one recipe/local environment name. It grants no access and must name a known target recipe or local environment. |
 
@@ -441,10 +460,18 @@ Shared jobs:
   Preview/attach requires `shared-use` on that queue plus the named local
   environment grant.
 - Creation additionally requires `shared-create = true` and positive target and
-  queue allowances. There is no implicit creation through PTY, exec, file
-  operations, connect or route refresh.
+  queue allowances, with `shared-create = true` validated at config load
+  (`shared-queue` must be runnable with a default environment, `shared-use =
+  true` and the named default-environment grant present). There is no implicit
+  creation through PTY, exec, file operations, connect or route refresh.
 - Overrides, root-mode/home changes and different requested environments are
-  rejected. Attachment checks the persisted environment/deployment identity.
+  rejected. Attachment checks the persisted environment/deployment identity:
+  preview compares the active shared job's frozen identity digest with the
+  requested plan, so rotating the host pin, `home_base` or
+  `container.storage-root` reports `shared_reuse = false` with
+  `settings_conflict = true`, and `/shared` returns `shared_profile_conflict`
+  (409) while the old job stays active. After it terminates, a new shared plan
+  and job are created with the new identity.
 - A shared queue must be a full queue with a default environment; stubs cannot
   be `default-queue` or `shared-queue`.
 
@@ -554,8 +581,13 @@ Rules:
   stubs, unknown workflows, impossible fixed shapes, out-of-policy times,
   cap violations and invalid effective pairs fail config load. Per-grant
   candidate evaluation uses the same pure policy checks as preview; a grant
-  with no authorized compatible candidate is rejected. Config validation never
-  submits, connects, enrolls a pin or silently selects a different pair.
+  with no authorized compatible candidate is rejected. Valid (queue,
+  environment) candidate pairs are persisted with the loaded policy; open and
+  fixed alias discovery and authorization intersect explicit grants with those
+  validated candidates, and a candidate that fails validation is excluded from
+  discovery and returns `not_found` rather than a planner or mode error. Config
+  validation never submits, connects, enrolls a pin or silently selects a
+  different pair.
 - Grants are never inherited. A parent definition without its own grant is
   hidden from discovery and denied to callers.
 
@@ -591,8 +623,8 @@ access.
 | Request | Required access |
 |---|---|
 | Physical target | Unchanged direct v2 grant and normal queue/environment checks. |
-| Alias fixing both queue and environment | Explicit alias grant and physical budget anchor. This is an independent grant for exactly that pair. A missing direct queue entry does not veto it. If an explicit direct queue entry exists for that queue, its environment grant and positive effective budget must also be satisfied or config load is rejected. |
-| Alias leaving queue or environment open | Explicit alias grant, physical budget anchor and existing direct authorization for the entire selected pair, intersected with alias locks. Never inherit all queues from a target anchor. |
+| Alias fixing both queue and environment | Explicit alias grant and physical budget anchor, with the pair present in the load-time validated candidates. This is an independent grant for exactly that pair. A missing direct queue entry does not veto it. If an explicit direct queue entry exists for that queue, its environment grant and positive effective budget must also be satisfied or config load is rejected. |
+| Alias leaving queue or environment open | Explicit alias grant, physical budget anchor and existing direct authorization for the entire selected pair, intersected with alias locks and the load-time validated candidate pairs. Never inherit all queues from a target anchor. |
 | Shared jobs, raw Slurm, inspection, drafts, provisioning, enrollment, login or administration | Denied for aliases. These require physical permissions and their own supported interface. |
 
 Authorization and execution rules:
@@ -666,12 +698,15 @@ Authorization and execution rules:
 - Target discovery and capability summaries add granted aliases only, as
   `presets` entries under the physical target. Each entry carries the alias,
   physical target, fixed or open pair, safe locks and lock paths, `max_jobs`,
-  binding/lock digests, permitted choices, `runnable` and `can_submit`.
-  Ungranted parents, hidden queue inventory, credentials, hooks, pins and
-  parent chains stay hidden. The physical anchor remains listed as a
+  binding/lock digests, load-time validated permitted choices, `runnable` and
+  `can_submit`. Ungranted parents, hidden queue inventory, credentials, hooks,
+  pins and parent chains stay hidden. The physical anchor remains listed as a
   non-runnable target with no default queue. Capabilities reuse the existing
   `preview`/`submit` operations plus the additive `presets` map rather than a
-  new native Slurm command.
+  new native Slurm command. Inspection, draft and discovery capabilities
+  require at least one visible queue: anchor-only and alias-only clients
+  advertise no `inspect`, `drafts`, `discover_partitions` or
+  `own_associations`, while a granted alias still advertises `preview`/`submit`.
 - Preview keeps existing physical response fields and adds `selector`,
   `physical_target`, `preset`, `preset_locks`, `preset_binding_digest`,
   `preset_lock_digest` and `budgets`. `preset_locks` uses canonical typed
@@ -877,6 +912,13 @@ pending and reattached jobs use the stored identity plus current authorization;
 they never re-resolve current defaults. Preview/status expose only sanitized
 selection, defaults origin and digests, never pins, protected paths, hooks or
 credentials.
+
+Shared-job reuse uses this frozen identity: preview and `/shared` compare the
+stored frozen deployment identity digest (and durable binding digest when
+present) with the requested plan's `deployment_digest`. Pin, `home_base` or
+`storage-root` rotation therefore yields `settings_conflict` in preview and
+`shared_profile_conflict` (409) on `/shared` while the old shared job stays
+active; once it terminates, the next request creates a new plan and job.
 
 Queue `provision-env` login and compute lists are independently resolved per
 stage; `COMPUTEMCP_PROVISION_ENV` carries login hooks and the multi-line
@@ -1297,7 +1339,10 @@ resources/architecture, plus `default_environment`, `max_jobs`,
 `discovery_only`, `stub` and sanitized `reasons`. No pins, protected paths,
 shell lines, credentials or hidden names appear. If the helper/manifest reports
 `environment_support = false`, a canonical environment plan fails closed with
-`unsupported` and zero dispatch; never silently downgrade.
+`unsupported` and zero dispatch; never silently downgrade. Inspection, draft
+and discovery capabilities (including `inspect` advertisement) require at least
+one visible queue; anchor-only and alias-only clients expose no inspection,
+while a granted alias still exposes `preview` and `submit`.
 
 ### 7.3 HTTP contract
 
@@ -1357,6 +1402,9 @@ incomplete they return `quota_available: false`,
 capacity counters (never `[]` zero usage). Legacy preset/binding fields remain
 rejected 400 before dispatch on canonical targets and aliases. Shared v2 pins
 the queue default environment and rejects differing environment/overrides/root/home.
+A rotated deployment identity (pin, `home_base` or `storage-root`) returns 409
+`shared_profile_conflict` while the prior shared job stays active and creates a
+new shared job after it terminates.
 
 Installers reject fragments containing `config-version` (`invalid_fragment`) or
 `clients` (`acl_not_in_fragment`); ACL patches stay separate and are never
@@ -1380,7 +1428,11 @@ Author a config v2 file fresh, starting from
 [examples/config-v2.example.toml](../examples/config-v2.example.toml) or the
 setup wizard with `computeMCP-gateway --bootstrap --config-version 2`. Config
 writers use unique staging, no-replace publication and ownership-only cleanup
-where they write files.
+where they write files. Setup and client-appending config writers render
+literal dotted identifiers as quoted TOML key components (for example
+`[clients."ci.bot"]`, `[targets."site.a".queues."gpu.a"]`,
+`[resource_pools."pool.a"]` and `[presets."pre.a"]`) so generated files parse
+and load as literal names; bare identifiers stay unquoted.
 
 A versionless/legacy v1 configuration may use only the base legacy non-policy
 target/client features (route/transport, container/bundle, node/allocation,
@@ -1394,9 +1446,15 @@ Authoring checklist:
 1. Put `config-version = 2` in the entry file only; included fragments stay
    version-free.
 2. Declare `[resource_pools.<pool>]` maxima and optional partition budgets;
-   every canonical Slurm target references one configured pool.
+   every canonical Slurm target references one configured pool, and every
+   partition cap on a referenced pool names a partition used by a queue or stub
+   on that pool.
 3. Define `[targets.<T>]` route, bundle and container settings plus optional
-   reusable recipes under `T.environments.<name>`.
+   reusable recipes under `T.environments.<name>`. A canonical target with any
+   runnable queue requires `[targets.<T>.bundle]` and
+   `container.storage-root`; stub-only targets may omit the bundle.
+   `storage-root` and `home_base` must be absolute safe paths (one trailing
+   slash is normalized away).
 4. Define `T.queues.<alias>` with partition, account/QoS or explicit site
    defaults, nested `.limits` (`nodes`, `time`, optional per-node caps),
    `.node`, and optional `.allocation`, `.stages`, `.provision-env`, `.test`
@@ -1571,7 +1629,7 @@ Authoring checklist:
 | `environment-limits.<name>` | Optional non-negative target-wide cap across queues; grants no access; names a known recipe/local environment |
 | Preset definitions and grants | v2 only. Closed leaf registry; single parent; forward references allowed; maximum chain depth 16 definitions inclusive; requires physical target anchor and explicit `max-jobs` grant within effective target ceiling |
 | Preset error codes | `preset_locked` 422 with safe canonical `path`/`reason`; `preset_quota_exceeded` 409; valid lock over tightened cap remains `plan_invalid` 422 |
-| `shared-create` / `shared-use` | `false` by default; creation also requires positive target/queue allowances and pinned shared queue/environment grant |
+| `shared-create` / `shared-use` | `false` by default; creation also requires positive target/queue allowances, `shared-use = true`, named default-environment grant and is validated at load; shared reuse requires a matching frozen deployment identity digest |
 | Inspect timeout / output / cache | 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables) |
 | Accounting lookback | `targets.<name>.slurm.inspect.accounting-lookback-seconds` integer 1..2592000, default 86400 (`now-1days`); additive OBSERVE field forwarded only when widened |
 | Pagination | Default 100 / max 500 / cursor 600 s / max offset 10000 |
@@ -1719,12 +1777,15 @@ Operator-only site validation, separate from repository tests:
 - Verify locked preset behavior with synthetic tokens: parent edits invalidate
   child bindings; fixed alias preview/submit works without a direct queue grant
   but an explicit contradictory direct queue entry is rejected; open aliases
-  intersect direct pairs; reserved controls and hardware fields are rejected;
-  equal normalized values are accepted once while different values report
-  `preset_locked` with the canonical path; alias-only grants enforce
-  `preset_quota_exceeded`; discovery and `--system` filters expose only granted
-  aliases and never parent chains; shared/test/draft/inspect/admin alias paths
-  deny; and schema-4 jobs survive restart and reject old readers.
+  intersect direct pairs and load-time validated candidate pairs, invalid
+  candidates are absent from discovery and return `not_found`, and anchor-only
+  or alias-only clients advertise no inspection; reserved controls and hardware
+  fields are rejected; equal normalized values are accepted once while
+  different values report `preset_locked` with the canonical path; alias-only
+  grants enforce `preset_quota_exceeded`; discovery and `--system` filters
+  expose only granted aliases and never parent chains;
+  shared/test/draft/inspect/admin alias paths deny; and schema-4 jobs survive
+  restart and reject old readers.
 - Verify queue limits and node ceilings with the real loader: nested `limits`
   requires nodes/time, omitted per-node caps track hardware upgrades while
   explicit pins hold, partial or mixed flat/nested forms fail, effective max

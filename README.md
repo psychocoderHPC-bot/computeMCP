@@ -403,6 +403,11 @@ environments = ["development"]
 max-jobs = 2
 ```
 
+The excerpt omits the target route, `[targets.rosi.bundle]` and
+`[targets.rosi.container]`; a canonical target with runnable queues requires
+them at load, with absolute safe `storage-root` and `home_base` paths and a
+pool partition cap matching a queue or stub partition.
+
 Operator CLI examples:
 
 ```sh
@@ -583,6 +588,11 @@ max-jobs = 2
 environments = ["development"]
 max-jobs = 2
 ```
+
+This excerpt also omits the target route, `[targets.rosi.bundle]`,
+`[targets.rosi.container]` and resource pool. A runnable canonical target
+requires the bundle and container at load, absolute safe `storage-root` and
+`home_base` paths, and a pool partition cap matching a queue or stub partition.
 
 - `T.environments.<name>` tables are reusable recipes, not runnable targets.
   Precedence is `T.container` defaults, same-named recipe, then local

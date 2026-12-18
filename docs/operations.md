@@ -366,9 +366,11 @@ COMPUTEMCP_SBATCH_ARGS:
 - `home` is the resolved private home path from the request or target config,
   or `-` when neither is set. The JSON body also carries it as `clean_home`.
 - `shared_reuse` is the active shared `job_id`, or `false` when no shared job
-  exists.
+  exists or the active managed shared job's frozen deployment identity does not
+  match the requested plan.
 - `settings_conflict` is `true` when the requested settings differ from the
-  active shared job.
+  active shared job, including a rotated host pin, `home_base` or
+  `container.storage-root` for managed targets.
 - `quota_available` is `true` when the caller has a free private slot, `false`
   when the limit is reached or set to `0`, and `-` for a target without
   private jobs. Before the job registry exists, the configured limit answers
@@ -606,9 +608,17 @@ managed Slurm policy. Queues live in `T.queues`, environments are queue-local
 `clients.<id>.access.<target>` trees. A versionless config accepts only base
 legacy non-policy settings; v1 policy keys fail load with a
 `config-version = 2` hint. There is no migration tool: author config v2 fresh
-and validate it with the real loader before reload. Complete schema, deployment
-paths, trust, rollback, limits and site checklist:
-[config-v2.md](config-v2.md); synthetic fixture:
+and validate it with the real loader before reload. Both schemas enforce exact
+TOML types and bounded ranges: string booleans, booleans or strings in integer
+fields, bare-string arrays and out-of-range values fail load with the config
+path. Canonical v2 Slurm targets with runnable queues require
+`[targets.<name>.bundle]`, `[targets.<name>.container]`, and absolute safe
+`storage-root`/`home_base` paths validated at load; stub-only targets may omit
+the bundle. Pool partition caps must match a queue or stub partition on that
+pool, and `shared-create = true` is validated at load against a pinned runnable
+shared queue, positive target/queue caps, `shared-use` and a named
+default-environment grant. Complete schema, deployment paths, trust, rollback,
+limits and site checklist: [config-v2.md](config-v2.md); synthetic fixture:
 [examples/config-v2.example.toml](../examples/config-v2.example.toml).
 
 Configured operator flow with the synthetic `rosi` fixture:
@@ -640,9 +650,16 @@ computeMCP-gatewayctl job-diagnose job-example --environment development
   missing/ungranted default fails closed with no fallback.
 - Shared jobs pin the fixed `shared-queue` and its default environment. Preview
   and attach require `shared-use` plus the named environment grant; creation
-  also needs `shared-create = true` and positive target/queue allowances.
-  Different environments, overrides, root modes or homes are rejected. Never
-  create shared work implicitly through connect/refresh/exec/PTY/files.
+  also needs `shared-create = true` and positive target/queue allowances,
+  validated at config load (runnable pinned shared queue with default
+  environment, `shared-use = true`, named default-environment grant).
+  Different environments, overrides, root modes or homes are rejected. Preview
+  and `/shared` compare the active shared job's frozen deployment identity
+  digest; rotating the pin, `home_base` or `container.storage-root` reports
+  `settings_conflict` in preview and `shared_profile_conflict` (409 on
+  `/shared`) while the old job stays active, and a new shared plan and job are
+  created after it terminates. Never create shared work implicitly through
+  connect/refresh/exec/PTY/files.
 - There is no `--preset` flag: a granted locked-preset alias uses the existing
   `target` selector for private preview/submit, and raw preset markers are
   rejected before any HTTP call (exit 2). MCP closed schemas reject `preset`
@@ -749,10 +766,12 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   or default selection. A fixed queue/environment alias is authorized by its
   grant plus the anchor (and must satisfy any explicit direct queue entry for
   that queue; contradictory grants fail config load). An open alias intersects
-  direct authorized queue/environment pairs and is rejected if it has no
-  compatible candidate. Removing a direct grant does not revoke a separate
-  fixed alias grant. `admin = true` and wildcard access never grant alias
-  rights, and aliases never imply shared, test, inspection or draft rights.
+  direct authorized queue/environment pairs with load-time validated candidate
+  pairs and is rejected if it has no compatible candidate; invalid candidates
+  are excluded from discovery and return `not_found`. Removing a direct grant
+  does not revoke a separate fixed alias grant. `admin = true` and wildcard
+  access never grant alias rights, and aliases never imply shared, test,
+  inspection or draft rights.
 - Selector and locks: pass the alias as the existing `target` selector for
   private preview/submit over HTTP, MCP and `gatewayctl`; there is no new
   `preset` argument/flag/command. Locks are exact equality after native
@@ -774,6 +793,9 @@ remains a ceiling. Full schema, inheritance and authorization rules are in
   `preset_lock_digest` and `budgets`/`preset_slots`; physical response fields
   stay stable. Discovery/effective-rights/capability output lists only granted
   aliases under a `presets` entry, never ungranted parents or hidden inventory.
+  Inspection, draft and discovery capabilities require at least one visible
+  queue; anchor-only and alias-only clients advertise `preview`/`submit` when
+  granted but no inspection.
 - Jobs and rollout: alias jobs are durable schema-4 records storing selector,
   alias, binding/lock digests and parent chain; `target` remains physical for
   routes/scheduler/trust/home/quota keys. Job visibility uses the stored
@@ -1451,8 +1473,11 @@ Legacy payloads, status codes and unknown-job text remain unchanged. See
 "environment": "...", "walltime": "...", "root_mode": "...", "clean_home":
 "...", "request_id": "..."}`. Config v2 canonical shared pins its fixed
 queue/default environment and rejects overrides/root/home/environment changes.
-Both `/shared` and `/sbatch` reject a `factor` field and require an already
-open route; use `/open` or `/connect` first.
+A rotated deployment identity (pin, `home_base` or `container.storage-root`)
+returns 409 `shared_profile_conflict` while the previous shared job stays
+active, and preview reports `settings_conflict`. Both `/shared` and `/sbatch`
+reject a `factor` field and require an already open route; use `/open` or
+`/connect` first.
 `GET /v1/jobs/{job_id}?wait=true&timeout=SECONDS`
 waits for ready or terminal; a timeout returns the current state.
 

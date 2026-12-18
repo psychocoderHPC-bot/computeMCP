@@ -70,7 +70,7 @@ of the idle watcher. Containerless host access requires explicit
 | Scheduler TEST_ONLY validation | Current source access, discovery access through a client queue entry, `test = true` on that entry, a configured `Q.test` policy, an open route, and a validated immutable plan or draft revision. |
 | Private preview/start | Target access and a granted queue alias with a named environment, plus applicable target, queue, environment, pool and resource limits. Start also needs an open route and an atomic reservation. Discovery or test grants are not required. Config v2 locked preset aliases require an explicit alias grant and physical budget anchor; fixed pairs do not need a direct queue entry, while open pairs intersect direct authorization. |
 | Preset alias preview/start | Private preview and private submit only: explicit `[clients.<id>.presets.<alias>]` grant and physical anchor. Alias grants never confer shared, test, inspection, draft, provisioning, login or admin rights. Job-scoped exec/files/sessions require an explicit matching stored `job_id`. |
-| Shared start/use | Pinned `T.slurm.shared-queue` with its default environment, `shared-use = true` and named environment grant on that queue for attach/use; creation additionally needs `shared-create = true` and positive target/queue allowances. No overrides, root/home changes or queue switching. |
+| Shared start/use | Pinned `T.slurm.shared-queue` with its default environment, `shared-use = true` and named environment grant on that queue for attach/use; creation additionally needs `shared-create = true` and positive target/queue allowances, with `shared-create = true` validated at load against the pinned runnable shared queue, `shared-use` and named default-environment grant. No overrides, root/home changes or queue switching. |
 | Status, wait, diagnose, accounting | Current access to the owned record. Scheduler queries additionally require the enabled inspection operation. Another client's private job is never exposed. |
 | Stop | Existing authorized private owner or operator, with exact managed-record and verified scheduler binding to the live job. Ambiguous/recycled/mismatched evidence refuses cancellation (zero `scancel` calls) and retains quota; a documented residual verify-to-cancel race remains because Slurm has no atomic verify+scancel. After revocation, operator cleanup and reconciliation remain available. |
 | Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. |
@@ -114,9 +114,21 @@ transport, container, bundle, node, allocation, stage options, `targets`,
 `job_limits`, explicit `admin` and explicit `native_access`) remain available
 without `config-version`.
 
+TOML types and numeric ranges are strict in both schemas: boolean fields
+accept only `true`/`false` (a string such as `"false"` is rejected), integer
+fields reject booleans and numeric strings, array and argv fields reject bare
+strings, and bounded counts, timeouts and ports reject out-of-range values.
+Errors name the offending config path.
+
 Every canonical v2 Slurm target requires `[targets.<name>.container]` with
 `runtime` and a non-empty `storage-root`; load rejects a missing container
-block or storage root even when `home_base` is set. Non-Slurm v2 targets keep
+block or storage root even when `home_base` is set. A target with any runnable
+queue also requires `[targets.<name>.bundle]`; a discovery-only stub target may
+omit the bundle and advertises no preview or submit. Canonical
+`container.storage-root` and `home_base` must be absolute safe paths: load
+rejects relative paths, `$HOME`/`~`, control or disallowed characters, `.`/`..`
+components and repeated slashes, and normalizes one trailing slash away.
+`bundle.deploy-dir` keeps its `$HOME`/`~` expansion. Non-Slurm v2 targets keep
 the existing container and native-access rules.
 
 ### 3.2 Queue policy and nested limits
@@ -330,7 +342,7 @@ max-submissions-per-minute = 10
 max-inspections-per-minute = 30
 max-tests-per-minute = 4
 
-[resource_pools.rosi-site.partitions.gpu]
+[resource_pools.rosi-site.partitions.gpu-v100-int]
 max-active-jobs = 3
 max-total-nodes = 4
 max-total-gpus = 16
@@ -341,6 +353,11 @@ Partition and client narrowing tables accept `max-active-jobs`,
 Omitted dimensions inherit the pool maximum; `0` denies consumption of that
 dimension (`"0"` or `0` for memory). Negative, non-integer, boolean, overflowing
 or above-pool values are rejected.
+
+On a referenced pool, every `.partitions.<physical>` cap must name a physical
+partition used by a canonical queue or stub on that pool (stubs and test queues
+contribute their declared partition); unused or mistyped caps fail load.
+Unreferenced pools keep their caps.
 
 Pool membership is operator-declared. Every target using the same physical
 capacity must join the pool, including generated aliases and relevant legacy
@@ -396,8 +413,16 @@ max-total-gpus = 8
 - Shared jobs pin the fixed `shared-queue` and its default environment. Attach
   or use requires `shared-use = true` plus the named environment grant;
   creation additionally requires `shared-create = true` and positive target and
-  queue allowances. Overrides, root/home changes and different environments are
-  rejected.
+  queue allowances. `shared-create = true` is validated at config load: the
+  target must be canonical Slurm with a pinned runnable shared queue that has a
+  default environment, positive target and queue max-jobs, `shared-use = true`
+  and a named grant for that default environment; an ungrantable combination
+  fails load. Overrides, root/home changes and different environments are
+  rejected. Preview compares the active shared job's frozen deployment identity
+  digest with the requested plan: rotating the pin, `home_base` or
+  `container.storage-root` reports `settings_conflict` with no shared reuse,
+  and `/shared` returns `shared_profile_conflict` (409) while the old job stays
+  active; after it terminates a new shared plan and job are created.
 - `resource_limits.<pool>` narrows pool maxima using the five resource
   dimensions; omitted dimensions inherit and values may not exceed the pool
   maximum. `max-total-memory` accepts a whole-MiB integer or a K/M/G/T memory
@@ -464,7 +489,8 @@ equal to `pagination.default`.
 ### 3.7 Complete config v2 example
 
 The following single-file configuration loads with the real config v2 loader.
-It is synthetic and uses direct transport to keep the example self-contained.
+It is synthetic and uses tunnel transport with an SSH alias and the shipped
+container bundle so the example is self-contained.
 
 ```toml
 config-version = 2
@@ -498,7 +524,7 @@ max-submissions-per-minute = 10
 max-inspections-per-minute = 30
 max-tests-per-minute = 4
 
-[resource_pools.rosi-site.partitions.gpu]
+[resource_pools.rosi-site.partitions.gpu-v100-int]
 max-active-jobs = 3
 max-total-nodes = 4
 max-total-gpus = 16
@@ -556,9 +582,8 @@ environments = ["development"]
 max-jobs = 1
 
 [targets.rosi]
-transport = "direct"
-remote_host = "127.0.0.1"
-remote_port = 2222
+transport = "tunnel"
+ssh_targets = ["rosi"]
 user = "agent"
 container_user = "ubuntu"
 client_key = "/home/operator/.ssh/computemcp_container"
@@ -567,6 +592,9 @@ host_key_algorithms = ["ssh-ed25519"]
 sharing = "exclusive"
 root_mode = "fakeroot"
 home_base = "/scratch/operator/rosi/home"
+
+[targets.rosi.bundle]
+source = "computemcp-container"
 
 [targets.rosi.container]
 runtime = "apptainer"
@@ -2152,15 +2180,17 @@ schema and examples are in [config-v2.md](config-v2.md) and
 | Queue collection | `[targets.<name>.queues.<alias>]`; removed v1 policy tables are rejected. |
 | Runnable software selection | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only. |
 | Recipe precedence | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors. |
-| Required target container | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root` at load; `home_base` does not replace the deployment root; legacy non-policy and non-Slurm targets keep existing rules. |
+| Required target setup | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root`; targets with any runnable queue also require `[targets.<name>.bundle]`, while discovery-only stub targets may omit it and advertise no preview/submit. `storage-root` and `home_base` must be absolute safe paths validated at load (no `.`/`..`/`//`, control or disallowed characters, `$HOME`/`~`; one trailing slash normalized); legacy non-policy and non-Slurm targets keep existing rules. |
+| TOML schema | Exact TOML types and bounded ranges in both schemas: booleans require `true`/`false`, integers reject booleans and strings, array/argv fields reject bare strings, and errors name the config path. |
+| Resource pool caps | On a referenced pool, `.partitions.<physical>` caps must name a partition used by a canonical queue or stub on that pool; unused or unknown caps fail load; unreferenced pools keep caps. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
 | Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; complete five-key flat form accepted only without `limits`; partial/mixed rejected; config writers emit nested only. |
-| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization; alias selectors private preview/submit only; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
-| Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub. |
+| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
+| Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub; inspection, draft and discovery capabilities require at least one visible queue, so anchor-only and alias-only clients advertise no inspection. |
 | Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` admin-route identity with no grant widening; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or legacy grant lists. |
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
 | Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
-| Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation; no overrides/root/home/env switching. |
+| Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest so pin/`home_base`/`storage-root` rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; no overrides/root/home/env switching. |
 | Deployment paths | `S/<target>/queues/<queue>/environments/<environment>/{images/<generation>,identity,writable/<generation>,home}` with explicit `home_base` fallback and per-client homes; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`). |
 | Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init. |
 | Host trust | queue-local env pin only; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; fail closed, never relaxed. |

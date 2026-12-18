@@ -428,6 +428,40 @@ semantic versioning.
 
 ### Fixed
 
+- Configuration loading now enforces exact TOML types and bounded ranges in
+  both base legacy and config v2 files: boolean fields accept only
+  `true`/`false`, integer fields reject booleans and numeric strings, array and
+  argv fields reject bare strings, and ports, counts and timeouts must be in
+  range. Errors name the offending config path. Previously tolerated
+  coercions fail closed at load.
+- Canonical config v2 Slurm targets with runnable queues now require
+  `[targets.<name>.bundle]` in addition to `[targets.<name>.container]`;
+  discovery-only stub targets may omit the bundle and advertise no preview or
+  submit. `container.storage-root` and `home_base` must be absolute safe paths
+  validated at load (no `.`/`..`, repeated slashes or `$HOME`/`~`; one trailing
+  slash is normalized away).
+- Resource pool partition caps on a referenced pool must name a physical
+  partition used by a canonical queue or stub on that pool; unused or mistyped
+  caps fail load while stub/test caps remain valid. `shared-create = true` is
+  validated at load against a canonical Slurm target with a pinned runnable
+  shared queue, positive target and queue max-jobs, `shared-use = true` and a
+  named grant for the shared default environment.
+- Locked preset discovery and authorization intersect explicit grants with
+  load-time validated queue/environment candidate pairs; invalid candidates are
+  excluded from discovery and return `not_found`. Inspection, draft and
+  discovery capabilities now require at least one visible queue, so anchor-only
+  and alias-only clients advertise no inspection.
+- Shared-job reuse now compares the frozen deployment identity digest
+  (including host pin, `home_base` and `container.storage-root`) with the
+  requested plan. Rotating any of those settings reports `settings_conflict` in
+  preview and `shared_profile_conflict` (409) from `/shared` while the old
+  shared job stays active; after it terminates, a new shared plan and job are
+  created.
+- Config writers (`setup` renderers and client-appending writers) now render
+  literal dotted target, client, pool, partition, queue, environment, preset
+  and access names as quoted TOML key components, so generated files
+  round-trip through TOML parsers as literal names. Bare identifiers stay
+  unquoted.
 - Slurm inventory parsing accepts `ALLOCATED+`/`ALLOC+` completing states,
   maps node-state suffixes per Slurm's table (`*` not_responding, `~`
   powered_off, `#` powering_up, `!` pending_power_down, `%` powering_down, `$`

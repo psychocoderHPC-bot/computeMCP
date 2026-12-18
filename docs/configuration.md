@@ -35,6 +35,16 @@ Key conventions used throughout:
 - Fixed value sets are listed in full, with the meaning of each value.
   Unrestricted fields carry a realistic example that is *illustrative*, not
   exhaustive.
+- TOML values must already have the schema type in both schemas: boolean
+  fields accept only exact `true`/`false` (strings such as `"false"` are
+  rejected), integer fields reject booleans and numeric strings, numeric
+  ranges are enforced, and array/argv fields reject bare strings. Load errors
+  name the offending config path.
+- Literal identifiers containing dots (target, client, pool, partition, queue,
+  environment and preset names) must be quoted per TOML key component, for
+  example `[targets."site.a"]` or `[clients."ci.bot"]`; the setup renderers and
+  client-appending writers render them quoted so generated files parse and load
+  as literal names. Bare identifiers stay unquoted.
 
 ## 1. Configuration files
 
@@ -55,10 +65,10 @@ The default configuration location is:
 The gateway `config.toml` is the **single source of truth** for which targets
 exist and how they are reached. Nothing that arrives over the gateway protocol
 may be used as an SSH destination; only values loaded from these files are
-legal. Every key below is read, validated, and coerced at gateway start and
-again at every `computeMCP-gatewayctl reload`; a validation failure is a
-`ConfigError` that aborts the start (or rejects the reload) with a message that
-names the file and the offending leaf.
+legal. Every key below is parsed, strictly type-checked, and validated at
+gateway start and again at every `computeMCP-gatewayctl reload`; a validation
+failure is a `ConfigError` that aborts the start (or rejects the reload) with a
+message that names the file and the offending leaf.
 
 Files involved:
 
@@ -172,6 +182,11 @@ Which token file is used follows this order:
 The `--listen` and `--port` CLI flags of `computeMCP-gateway` override
 `server.listen` / `server.port` after the config loads.
 
+Server values are exact TOML types: `port` must be 1..65535, `max_body_bytes`
+and `enroll_max_pending` are bounded integers, timeouts are non-negative finite
+numbers, and boolean fields reject strings and numbers; errors name
+`server.<key>`.
+
 ## 4. `[ssh]`
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
@@ -183,8 +198,10 @@ The `--listen` and `--port` CLI flags of `computeMCP-gateway` override
 | `internal_port_max` | optional | integer | Upper bound of the forwarded-port range. Must be ≥ `internal_port_min`. | `31999` | `31999` |
 | `config` | optional | string | Path to an SSH client config passed as `ssh -F <path>` for alias resolution (enables custom `Host` blocks and `ProxyJump`). | e.g. `/etc/ssh/computemcp.conf` | not set (no default; pass-through) |
 
-Validation: `ssh.internal_port_min > ssh.internal_port_max` raises
-`ssh.internal_port_min cannot exceed internal_port_max`.
+Validation: integer fields reject booleans and numeric strings, internal
+ports must be 1..65535, timeouts and keepalive counts are bounded, and
+`ssh.internal_port_min > ssh.internal_port_max` raises
+`ssh.internal_port_min cannot exceed internal_port_max` with the config path.
 
 ## 5. `[sessions]`
 
@@ -197,11 +214,18 @@ Session manager limits for the persistent PTY sessions handed out through
 | `max_per_client` | optional | integer | Maximum live sessions per client. | `16` | `16` |
 | `output_buffer_bytes` | optional | integer | Size of the per-session output buffer (append-only window the consumer can reset); bytes outside it are discarded. | `4194304` (4 MiB) | `4194304` |
 
+Session values are exact TOML types: integer counts and buffer sizes reject
+booleans and numeric strings, `idle_timeout` is non-negative, and errors name
+`sessions.<key>`.
+
 ## 6. `[auth]`
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `token_file` | optional | string | Path to the tokens file for client token lookups. See [Files and token resolution](#2-files-and-token-resolution) for the full precedence chain and acceptance rules. A missing explicitly named file is an error; the conventional default is used only when it exists. | e.g. `/etc/computemcp/tokens.toml` | not set (no default; pass-through) |
+
+`token_file` must be a non-empty string; numbers, booleans and empty strings
+fail load with `auth.token_file`.
 
 ## 7. `[clients.<id>]` (at least one required)
 
@@ -239,6 +263,10 @@ Uniqueness: two clients must not resolve to the same token hash. The loader
 checks this explicitly (ordering is insertion order, so the error names the
 two affected ids); a directly built authenticator also fails closed with
 `multiple clients share the same token`.
+
+Client `token`, `token_hash` and `label` must be strings when set, `targets`
+must be an array of strings, and `admin` is an exact boolean; numbers, booleans
+or bare strings in those fields fail load with `clients.<id>.<key>`.
 
 **Administrator identity.** `admin` is an optional strict boolean (default
 `false`) in both legacy v1 and config v2. It authorizes administrator routes
@@ -310,7 +338,7 @@ allowed).
 | `connect_mode` | optional | string | How the gateway contacts this target when it is already connected: `"shared"` reuses an existing connection; `"dedicated"` opens a fresh one. | `"shared"` / `"dedicated"` | `"shared"` |
 | `job_transport` | optional (conditionally mandatory - `"mux"` requires `transport = "tunnel"`) | string | How a multi-job Slurm target carries per-job container SSH on its authenticated route connection. `"direct"` installs one direct-tcpip forward on that connection per active job and retires it when the job stops; it skips the mux helper and needs a login node that allows multiple forwarding channels. `"mux"` sends every job stream through one persistent `computemcp-mux.py` helper channel and is required when the login node allows one channel per connection (e.g. Frontier `MaxSessions=1`). Omitting the key selects `"direct"`. | `"direct"` / `"mux"` | `"direct"` |
 | `root_mode` | optional | string | Root filesystem mode for private Slurm container jobs. `"fakeroot"` uses the persistent writable sandbox shared by fakeroot jobs. `"clean"` starts an operator-prepared immutable base image and reports its digest. Target-level default; a submission can override it. Non-Slurm Docker targets ignore it. The key alias `root-mode` is also accepted. | `"fakeroot"` / `"clean"` | `"fakeroot"` |
-| `home_base` | optional | string | Host directory under which per-client container homes live. Shared jobs mount `<home_base>/shared/`; a private job of client X mounts `<home_base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. Unset falls back to the bundle default, normally `<system-dir>/home`. Also accepted as `home-base`. | e.g. `"/scratch/USER/computemcp/home"` | not set |
+| `home_base` | optional | string | Host directory under which per-client container homes live. Shared jobs mount `<home_base>/shared/`; a private job of client X mounts `<home_base>/agents/X/`. The gateway exports it to the bundle as `COMPUTEMCP_HOME_BASE`. Unset falls back to the bundle default, normally `<system-dir>/home`. Also accepted as `home-base`. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (no `.`/`..` components, repeated slashes, control or disallowed characters, `$HOME` or `~`); one trailing slash is normalized away. | e.g. `"/scratch/USER/computemcp/home"` | not set |
 | `clean_home` | optional | string | Default home subdirectory for a private job, resolved beneath the authenticated client's home. The request value (`target-sbatch --clean-home`, MCP `clean_home`, HTTP `clean_home`) wins over this target-level default. With neither set, the job uses the private home root `<home_base>/agents/<client>/`. A leading `/` is stripped, so `benchmarks/run-42` and `/benchmarks/run-42` name the same directory. Traversal, the home root, and symlink escapes are rejected. Shared jobs always use the shared home and reject `clean_home`. Also accepted as `clean-home`. | e.g. `"benchmarks/run-42"` | not set |
 | `sharing` | optional | string | Whether this system is dedicated to this task or shared with other users/jobs. Exposed via `computeMCP_targets()`; benchmark hygiene depends on it. | `"exclusive"` (dedicated), `"shared"`, `"unknown"` | `"unknown"` |
 | `node_info` | optional | array of strings | Free-form operator-authored hints about the system (unstructured; no fixed schema). Exposed to agents via `computeMCP_targets()` / `computeMCP_status()`. Use as a starting hypothesis only; verify actual hardware. | e.g. `["GPU nvidia A30", "x86 CPU", "100GbE"]` | `()` (no hints) |
@@ -351,6 +379,15 @@ Transport validation (`__post_init__`):
 - `job_transport` must be `"direct"` or `"mux"`; `job_transport = "mux"` with
   `transport = "direct"` is rejected because there is no route connection to
   carry the helper.
+
+TOML types and ranges are strict for target fields: boolean fields (for
+example `interactive_auth`, `auto_connect`) reject strings, integer fields
+reject booleans and numeric strings, `remote_port` is 1..65535, timeouts and
+backoff are non-negative finite numbers with `connect_backoff_initial <=
+connect_backoff_max`, `idle_stop` is non-negative, and argv/list fields
+(`ssh_targets`, `provision_command`, `close_command`, `connect_command`,
+`host_key_algorithms`, `node_info`) reject bare strings; errors name
+`targets.<name>.<key>`.
 
 The `--transport` CLI flag of `computeMCP-gateway` forces the kind for **all**
 targets after load. When forcing `tunnel` into a target that has no
@@ -557,6 +594,10 @@ no active key is duplicated as a comment. For Slurm targets this includes the
 The commented sbatch map lists the default representations:
 `gpus-per-node = "gres"`, `nodes = "nodes"`, `cpus-per-node = "cpus-per-task"`,
 `memory-per-node = "mem"`, and `exclusive = "exclusive"`.
+Literal dotted identifiers are rendered as quoted TOML key components (for
+example `[targets."site.a".queues."gpu.a"]` and `[clients."ci.bot"]`); normal
+bare identifiers stay unquoted, so generated and appended tables round-trip
+through a TOML parser as literal names.
 
 Deterministic non-interactive setup uses an ordered answers file or sequence.
 A JSON file may be a bare array or an object with an `answers` array; a TOML
@@ -748,7 +789,7 @@ or compute node. `runtime` is the only required key.
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
 | `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. | `"apptainer"` / `"docker"` | required |
-| `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
+| `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. On canonical config v2 Slurm targets it must be an absolute safe path validated at load (no `.`/`..` components, repeated slashes, control or disallowed characters, `$HOME` or `~`); one trailing slash is normalized away. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
 | `image` | optional | string | Container image reference to pull/use. Non-empty. | e.g. `"nvcr.io/nvidia/apptainer:2310"` | not set (no default; pass-through) |
 | `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are preserved in first-seen order. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
 | `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. | e.g. `"/home/alice"` | not set (no default; pass-through) |
@@ -763,6 +804,11 @@ Removing the key keeps the container's current limit.
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
 `COMPUTEMCP_*` provisioner contract is built (see [Gateway to provisioner contract](#18-gateway-to-provisioner-contract)).
+
+Container values are exact TOML types: `sandbox` requires `true`/`false`,
+`gpus` must be an array of vendor strings, `cpus` rejects booleans and strings
+and is bounded, `memory` parses exact whole MiB, and errors name
+`targets.<name>.container.<key>`.
 
 ### Several environments: `[targets.<name>.environments.<env>]`
 
@@ -826,7 +872,12 @@ precedence. See [config-v2.md](config-v2.md#2-queue-local-environments-and-recip
 Names the helper bundle the gateway deploys to provision the container.
 Requires `transport = "tunnel"` (also `provision-env`). A bundle without
 `deploy-dir` and without `container.storage-root` is a load error; a bundle
-without `client_key` or `client_public_key` is a load error.
+without `client_key` or `client_public_key` is a load error. Bundle values use
+exact TOML types: `source` is a string, `auto-deploy` requires `true`/`false`,
+and `provision-env` requires an array of strings (a bare string is rejected);
+errors name `targets.<name>.bundle.<key>`. A canonical config v2 Slurm target
+with any runnable queue also requires this block at load; a discovery-only stub
+target may omit it.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
@@ -1289,6 +1340,14 @@ is valid in both base legacy v1 and config v2 and authorizes admin routes only.
 Tiered accounting recovery uses `accounting-lookback-seconds` (default 86400)
 and requires the site `AccountingStoreFlags=job_comment` privilege plus a
 `TZ=UTC`/zone-less `sacct` operator canary before enabling binding recovery.
+Canonical v2 Slurm targets with runnable queues require both
+`[targets.<name>.bundle]` and `[targets.<name>.container]`;
+`container.storage-root` and `home_base` must be absolute safe paths validated
+at load (no `.`/`..`/`//`, control or disallowed characters, `$HOME` or `~`;
+one trailing slash normalized), and stub-only targets may omit the bundle. On a
+referenced resource pool, partition caps must name a partition used by a
+canonical queue or stub on that pool; unused caps fail load. TOML types and
+numeric ranges are exact as described above.
 
 ## 21. Client access trees (config v2 only)
 
@@ -1437,6 +1496,16 @@ identity, and job-scoped alias operations require an explicit matching job id.
 Deploy the new gateway before installing preset tables; writers preserve or
 explicitly reject them, drafts deny alias selectors, and installer fragments
 reject preset tables. No helper, mux or bundle protocol change is required.
+Open aliases intersect direct grants with load-time validated candidate pairs;
+invalid candidates are excluded from discovery and return `not_found`.
+Inspection, draft and discovery capabilities require at least one visible
+queue, so anchor-only and alias-only clients advertise no inspection. Shared
+preview and `/shared` compare the frozen deployment identity digest, so
+rotating the pin, `home_base` or `container.storage-root` reports
+`settings_conflict`/`shared_profile_conflict` and creates a new shared plan
+after the old job terminates. `shared-create = true` is rejected at load unless
+the target has a pinned runnable shared queue, positive target/queue max-jobs,
+`shared-use = true` and a named default-environment grant.
 Non-Slurm v2 targets may opt into `native_access = true` with the same rules as
 base legacy v1 (strict boolean default false; conflicts, bare-target load error
 and Slurm rejection); managed Slurm targets reject native access.
