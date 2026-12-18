@@ -1330,7 +1330,7 @@ def test_l09_setup_wizard_path_omits_per_node_caps(tmp_path):
             "y",  # auto-connect
             "y",  # configure container
             "apptainer",
-            "$HOME/computemcp",
+            "/scratch/u/computemcp",
             "docker://ubuntu:24.04",
             "",
             "y",  # build/start container

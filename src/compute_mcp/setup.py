@@ -608,18 +608,50 @@ def _validate_host_key(value: str) -> str | None:
 
 
 def _validate_absolute_path(value: str) -> str | None:
-    if not value.startswith("/"):
-        return "enter an absolute path"
+    """Accept only an absolute, canonical, safe path (no ``$HOME``/``~``).
+
+    Canonical v2 ``container.storage-root`` and ``home_base`` values are
+    validated as absolute deployment paths at config load; the wizard uses the
+    same character and component policy so generated answers load unchanged.
+    """
+    if not isinstance(value, str) or not value:
+        return "enter an absolute safe path"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return "path contains a control character"
+    if not value.startswith("/") or not _V2_SAFE_PATH_RE.match(value):
+        return "enter an absolute safe path without $HOME or ~"
+    normalized = value
+    if normalized != "/":
+        if normalized.endswith("//"):
+            return "enter a canonical absolute path without repeated slashes"
+        if normalized.endswith("/"):
+            normalized = normalized[:-1]
+    if normalized.startswith("//"):
+        return "enter a canonical absolute path without repeated slashes"
+    parts = normalized.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        return "enter a canonical absolute path without . or .. components"
     return None
 
 
 def _validate_remote_path(value: str) -> str | None:
+    """Accept only an absolute safe path for deployment roots.
+
+    ``container.storage-root`` and ``home_base`` must be absolute canonical
+    paths; ``$HOME``/``~`` expansion is limited to the bundle deploy directory
+    (see :func:`_validate_bundle_deploy_path`).
+    """
+    return _validate_absolute_path(value)
+
+
+def _validate_bundle_deploy_path(value: str) -> str | None:
     """Accept an absolute path or a leading ``$HOME``/``~`` reference.
 
-    The scripts expand these in the remote shell, so the operator does not have
-    to know the remote home directory.
+    The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.
     """
-    if value.startswith("/") or value.startswith("$HOME") or value.startswith("~"):
+    if value.startswith("/"):
+        return _validate_absolute_path(value)
+    if value.startswith("$HOME/") or value == "~" or value.startswith("~/"):
         return None
     return "enter an absolute path or a $HOME/... reference"
 
@@ -817,7 +849,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("connect_backoff_initial", 1.0, "initial reconnect backoff seconds"),
     ("connect_backoff_max", 60.0, "maximum reconnect backoff seconds"),
     ("root_mode", "fakeroot", "fakeroot or clean for private container jobs"),
-    ("home_base", "$HOME/computemcp/home", "host base for per-client homes"),
+    ("home_base", "/scratch/USER/computemcp/home", "host base for per-client homes"),
     ("clean_home", "benchmarks/run-42", "default private clean-home sub-path"),
     ("native_access", False, "explicit opt-in for containerless host access"),
     ("idle_stop", 0.0, "stop after idle seconds; 0 disables"),
@@ -832,7 +864,7 @@ TARGET_BUNDLE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("provision-env", [], "remote shell lines run before the container runtime"),
 )
 TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("storage-root", "$HOME/computemcp", "remote root for sandbox, home and state"),
+    ("storage-root", "/scratch/USER/computemcp", "remote root for sandbox, home and state"),
     ("image", "docker://ubuntu:24.04", "base image reference"),
     ("gpus", [], "GPU vendors; empty is CPU-only"),
     ("host-home", "$HOME/computemcp/<target>/home", "host home trusted by the container"),
@@ -1424,7 +1456,7 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
                 "#",
                 "# Optional partition narrowing (comments only; omitted dimensions",
                 "# inherit the pool value):",
-                f"# [{_toml_key_path(('resource_pools', name, 'partitions', 'gpu'))}]",
+                f"# [{_toml_key_path(('resource_pools', name, 'partitions', 'gpu-debug'))}]",
                 *_commented_defaults(RESOURCE_POOL_PARTITION_OPTIONALS),
             ]
         )
@@ -2092,7 +2124,9 @@ def _commented_v2_client_access_snippet(
     return lines
 
 
-def _commented_v2_policy_snippet(target_name: str) -> list[str]:
+def _commented_v2_policy_snippet(
+    target_name: str, *, include_bundle: bool = True
+) -> list[str]:
     target = validate_target_name(target_name)
     limits = [
         "# nodes = 1  # mandatory queue node ceiling",
@@ -2101,7 +2135,15 @@ def _commented_v2_policy_snippet(target_name: str) -> list[str]:
         "# cpus-per-node = 24  # optional; omitted derives from the resolved node",
         '# mem-per-node = "378000M"  # optional; omitted derives from the resolved node',
     ]
+    bundle_lines: list[str] = []
+    if include_bundle:
+        bundle_lines = [
+            f"# [{_toml_key_path(('targets', target, 'bundle'))}]",
+            '# source = "computemcp-container"',
+            "#",
+        ]
     return [
+        *bundle_lines,
         f"# [{_toml_key_path(('targets', target, 'node'))}]",
         "# cpus = 24  # allocatable Slurm CPUs per node",
         "# gpus = 4  # scheduler-visible GPU units per node",
@@ -2271,7 +2313,7 @@ _COMMENTED_POOL_SNIPPET = [
     "# [resource_pools.rosi-site]",
     *_commented_defaults(RESOURCE_POOL_OPTIONALS),
     "#",
-    "# [resource_pools.rosi-site.partitions.gpu]",
+    "# [resource_pools.rosi-site.partitions.gpu-debug]",
     *_commented_defaults(RESOURCE_POOL_PARTITION_OPTIONALS),
 ]
 
@@ -2588,7 +2630,11 @@ def render_target_block(
         lines.append(
             "# entry file, and client grants live in access trees."
         )
-        lines.extend(_commented_v2_policy_snippet(answers.name))
+        lines.extend(
+            _commented_v2_policy_snippet(
+                answers.name, include_bundle=not answers.bundle
+            )
+        )
         return "\n".join(lines) + "\n"
     if slurm_configured:
         queues_own_nodes = v2 and bool(answers.queue_profiles) and all(
@@ -3582,10 +3628,10 @@ def collect_target(
         )
         answers.container_storage_root = wizard.ask(
             "Storage root",
-            description="remote directory for sandbox, home and state; must be "
-            "visible to login and compute nodes. Use $HOME or ~ for the remote "
-            "home, e.g. $HOME/computemcp",
-            default="$HOME/computemcp",
+            description="absolute remote directory for sandbox, home and state; "
+            "must be visible to login and compute nodes, e.g. "
+            "/scratch/USER/computemcp",
+            default="/scratch/USER/computemcp",
             validator=_validate_remote_path,
         )
         default_image = (
@@ -3640,7 +3686,7 @@ def collect_target(
                     description="remote directory on storage shared by login and "
                     "compute nodes; $HOME or ~ is expanded on the target",
                     default="$HOME/computemcp/bundle",
-                    validator=_validate_remote_path,
+                    validator=_validate_bundle_deploy_path,
                 )
             raw_provision_env = wizard.ask(
                 "Pre-provision environment (comma-separated shell lines)",

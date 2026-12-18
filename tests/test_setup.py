@@ -381,7 +381,7 @@ def test_slurm_target_commented_defaults_include_mappings():
             bundle=True,
             use_slurm=True,
             container_runtime="apptainer",
-            container_storage_root="$HOME/computemcp",
+            container_storage_root="/scratch/u/computemcp",
         )
     )
     assert '# account = ""' in minimal
@@ -404,7 +404,7 @@ def test_slurm_commented_defaults_load_when_uncommented():
         bundle=True,
         use_slurm=True,
         container_runtime="apptainer",
-        container_storage_root="$HOME/computemcp",
+        container_storage_root="/scratch/u/computemcp",
     )):
         block = render_target_block(answers)
         lines = block.splitlines()
@@ -488,7 +488,7 @@ def _exhaustive_targets():
             host_key_sha256="SHA256:" + "a" * 40,
             auto_connect=False,
             container_runtime="apptainer",
-            container_storage_root="$HOME/computemcp",
+            container_storage_root="/scratch/u/computemcp",
             bundle=True,
         ),
         # (c) tunnel + docker container + bundle
@@ -500,7 +500,7 @@ def _exhaustive_targets():
             host_key_sha256=None,
             host_key_check="off",
             container_runtime="docker",
-            container_storage_root="$HOME/computemcp",
+            container_storage_root="/scratch/u/computemcp",
             bundle=True,
         ),
         # (d) direct
@@ -530,7 +530,7 @@ def _exhaustive_targets():
             host_key_sha256="SHA256:" + "a" * 40,
             auto_connect=False,
             container_runtime="apptainer",
-            container_storage_root="$HOME/computemcp",
+            container_storage_root="/scratch/u/computemcp",
             bundle=True,
             node_cpus=24,
             node_gpus=4,
@@ -736,6 +736,8 @@ def test_commented_default_values_are_valid():
     assert '# build-location = "login"' in block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
     assert '# host-home = "$HOME/computemcp/rosi/home"' in block
+    assert '# home_base = "/scratch/USER/computemcp/home"' in block
+    assert '# storage-root = "/scratch/USER/computemcp"' in block
     # Runtime-appropriate image per target: docker:// for Apptainer (which
     # cannot pull docker tags), plain tag for Docker.
     apptainer_block = render_target_block(
@@ -1122,13 +1124,31 @@ def test_render_target_block_multi_alias():
 
 # -- host-key + remote-path refinements --------------------------------------
 
-def test_validate_remote_path_accepts_home_and_absolute():
-    from compute_mcp.setup import _validate_remote_path
+def test_validate_remote_path_requires_absolute_safe_path():
+    from compute_mcp.setup import (
+        _validate_bundle_deploy_path,
+        _validate_remote_path,
+    )
 
     assert _validate_remote_path("/scratch/x") is None
-    assert _validate_remote_path("$HOME/computemcp") is None
-    assert _validate_remote_path("~/computemcp") is None
-    assert _validate_remote_path("relative/path") is not None
+    assert _validate_remote_path("/scratch/x/") is None
+    for bad in (
+        "$HOME/computemcp",
+        "~/computemcp",
+        "relative/path",
+        "/scratch/../x",
+        "/scratch//x",
+        "/scratch/./x",
+        "/scratch/$HOME/x",
+        "/scratch/x\n",
+    ):
+        assert _validate_remote_path(bad) is not None, bad
+    # $HOME/~ expansion stays limited to the bundle deploy directory.
+    assert _validate_bundle_deploy_path("$HOME/computemcp/bundle") is None
+    assert _validate_bundle_deploy_path("~/computemcp/bundle") is None
+    assert _validate_bundle_deploy_path("/scratch/x/bundle") is None
+    assert _validate_bundle_deploy_path("relative/bundle") is not None
+    assert _validate_bundle_deploy_path("$HOME/../bundle") is None
 
 
 def test_collect_target_blank_fingerprint_disables_verification():
@@ -1221,14 +1241,14 @@ def test_no_slurm_question_without_bundle():
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
-            "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+            "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "n",  # build/start the container? no
         ]
     )
     answers = collect_target(w, set())
     assert answers.bundle is False
     assert answers.node_cpus is None
-    assert answers.container_storage_root == "$HOME/computemcp"
+    assert answers.container_storage_root == "/scratch/u/computemcp"
 
 
 def test_wizard_container_target_without_slurm_gets_bundle():
@@ -1241,7 +1261,7 @@ def test_wizard_container_target_without_slurm_gets_bundle():
         [
             "hal", "tunnel", "hal", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
-            "y", "docker", "$HOME/computemcp", "ubuntu:24.04", "nvidia",
+            "y", "docker", "/scratch/u/computemcp", "ubuntu:24.04", "nvidia",
             "y",   # build and start this container? yes
             "",    # pre-provision environment (none)
             "n",   # behind a Slurm scheduler? no
@@ -1291,7 +1311,7 @@ def test_wizard_default_container_bundle_and_explicit_native_opt_in(tmp_path):
     w = _wizard(
         [
             "hal", "tunnel", "hal", "agent", "/home/u/.ssh/k", "", "n", "y",
-            "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+            "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "y", "", "n",
         ]
     )
@@ -1334,7 +1354,7 @@ def test_collect_target_bundle_provision_env_comma_separated():
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
             "y",  # auto-connect on gateway start
-            "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+            "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "y",  # build/start the container? yes
             "module load apptainer, source /etc/profile.d/spack.sh",
             "n",  # no Slurm questions
@@ -1359,7 +1379,7 @@ def test_wizard_module_init_example_is_explicit_and_generated_config_loads(tmp_p
     values = iter([
         "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "n",
         "y",  # auto-connect on gateway start
-        "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+        "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
         "y",  # build/start the container? yes
         "source /etc/profile.d/modules.sh, module load apptainer",
         "n",  # no Slurm questions
@@ -1518,7 +1538,7 @@ def test_wizard_2fa_container_yes_still_valid(tmp_path):
     w = _wizard(
         [
             "rosi", "tunnel", "rosi", "agent", "/home/u/.ssh/k", "", "y",
-            "y", "apptainer", "$HOME/computemcp", "docker://ubuntu:24.04", "",
+            "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "",
             "n",  # build/start the container? no
         ]
     )
@@ -2107,6 +2127,8 @@ def test_qe23_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_pa
     # Comments-only snippet is comments only and carries no secrets/pins.
     snippet = render_v2_policy_snippet("rosi")
     assert all(line.startswith("#") for line in snippet.splitlines())
+    assert "# [targets.rosi.bundle]" in snippet
+    assert '# source = "computemcp-container"' in snippet
     assert "config-version" not in snippet
     assert "host_key_sha256" not in snippet
     assert "token" not in snippet
@@ -2124,6 +2146,8 @@ def test_qe22_v2_comments_only_defaults_load_and_uncomment_as_valid_config(tmp_p
     assert "# [targets.rosi.queues.short.test]" in block
     assert "# [targets.rosi.environments.development]" in block
     assert "# fields = [" in block
+    assert "[targets.rosi.bundle]" in block
+    assert "# [targets.rosi.bundle]" not in block
     parsed_block = tomllib.loads(block)
     assert "slurm" not in parsed_block["targets"]["rosi"]
     assert "node" not in parsed_block["targets"]["rosi"]
@@ -2701,7 +2725,7 @@ def _discovery_corpus(tmp_path):
         host_key_sha256="SHA256:" + "a" * 40,
         auto_connect=False,
         container_runtime="apptainer",
-        container_storage_root="$HOME/computemcp",
+        container_storage_root="/scratch/u/computemcp",
         bundle=True,
         use_slurm=True,
     )
