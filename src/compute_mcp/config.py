@@ -2247,18 +2247,31 @@ class ClientConfig:
     slurm_policy: "ClientSlurmPolicy" = field(
         default_factory=_default_client_slurm_policy
     )
-    # Config v2 explicit operator/administrator identity.  It authorizes the
-    # administrator-only gateway routes (reload, enrollment approval, draft
+    # Explicit gateway administrator identity (default false).  It authorizes
+    # the administrator-only gateway routes (reload, enrollment approval, draft
     # export/installer, cross-client session/job views) but never implies
-    # ``allow_all`` or any target/queue/environment grant: v2 rights still come
-    # only from the access tree.  Legacy v1 administrators remain
-    # ``allow_all`` members of ``targets = ["*"]``.
+    # ``allow_all`` or any target/queue/environment grant; target rights still
+    # come only from ``targets``/``allow_all`` or the config v2 access tree.
+    # Wildcard ``targets = ["*"]`` is target access only and never grants
+    # administration.  Enrollment/approval never writes this flag.
     admin: bool = False
+    # Internal schema marker set by the config loaders (``1`` or ``2``).
+    # ``None`` keeps the legacy shape inference for hand-built ClientConfig
+    # values in tests; loaded configs always carry the exact version so an
+    # admin-only v1 client is not mistaken for a v2 empty-access client.
+    config_version: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.admin) is not bool:
             raise ConfigError(
                 f"[clients.{self.client_id}] admin must be true or false"
+            )
+        if self.config_version is not None and (
+            type(self.config_version) is not int
+            or self.config_version not in (1, 2)
+        ):
+            raise ConfigError(
+                f"[clients.{self.client_id}] config_version must be 1 or 2"
             )
 
     def may_access(self, target: str) -> bool:
@@ -2797,6 +2810,7 @@ _STRICT_CLIENT_KEYS = frozenset(
         "token_hash",
         "targets",
         "label",
+        "admin",
         "job_limits",
         "allowed_queues",
         "queue_limits",
@@ -3121,6 +3135,11 @@ def _load_clients(
                     f"[clients.{client_id}] references unknown target {target!r}"
                 )
         allow_all = "*" in allowed
+        admin = value.get("admin", False)
+        if type(admin) is not bool:
+            raise ConfigError(
+                f"[clients.{client_id}] admin must be true or false"
+            )
         job_limits = _load_job_limits(
             client_id, value.get("job_limits"), targets, allow_all, allowed
         )
@@ -3143,6 +3162,8 @@ def _load_clients(
             label=str(label) if label is not None else None,
             job_limits=job_limits,
             slurm_policy=slurm_policy,
+            admin=admin,
+            config_version=1,
         )
     return clients
 
@@ -4962,6 +4983,7 @@ def _load_clients_v2(
                 access=access,
             ),
             admin=admin,
+            config_version=CONFIG_VERSION_V2,
         )
     return clients
 
@@ -5959,6 +5981,10 @@ def append_client(
     and pool resource limits) without widening any already-written grant; the
     post-write reload validates every reference and rejects an invalid grant by
     restoring the original file.
+
+    Enrollment approval appends clients without an ``admin`` key; the appended
+    client therefore loads with ``admin = false`` even for ``targets = ["*"]``.
+    Only a reviewed local configuration edit can create an administrator.
     """
     validate_target_name(client_id)
     path = Path(config_path)

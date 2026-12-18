@@ -2329,6 +2329,7 @@ def _emit_client(args, body: dict) -> None:
     print(f"label:     {body.get('label') or '-'}")
     print(f"token fp:  {body['token_fingerprint']}")
     print(f"allow_all: {body['allow_all']}")
+    print(f"admin:     {bool(body.get('admin', False))}")
     print(f"targets:   {', '.join(body['targets']) or '-'}")
     print(f"sessions:  {body['session_count']}")
     for s in body["sessions"]:

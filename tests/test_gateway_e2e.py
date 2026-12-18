@@ -134,6 +134,7 @@ def _make_gateway(target: TargetConfig) -> Gateway:
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
             "hal-client": ClientConfig(
                 client_id="hal-client",

@@ -99,7 +99,7 @@ async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
             ),
             "admin": ClientConfig(
                 client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
+                allow_all=True, admin=True,
             ),
         },
     )
@@ -434,7 +434,7 @@ def _stage_config(target: TargetConfig) -> GatewayConfig:
             ),
             "admin": ClientConfig(
                 client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
+                allow_all=True, admin=True,
             ),
         },
     )

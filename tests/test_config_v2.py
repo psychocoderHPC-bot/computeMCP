@@ -2027,6 +2027,11 @@ def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_pat
         append_client(v2_path, "bad", (), access={}, config_version=1)
     with pytest.raises(ConfigError, match="requires"):
         append_client(v2_path, "bad", ())
+    # Enrollment/approval append paths never accept an admin grant kwarg.
+    with pytest.raises(TypeError):
+        append_client(v1_path, "bad", ("t",), admin=True)
+    with pytest.raises(TypeError):
+        append_client(v2_path, "bad", (), access={}, config_version=2, admin=True)
 
 
 def test_v2_pin_queue_environment_host_key_writeback_and_rejections(tmp_path: Path):
@@ -2345,9 +2350,8 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
         broken["clients"]["operator"]["admin"] = bad
         with pytest.raises(ConfigError, match="admin"):
             parse_config(broken)
-    # Legacy v1 parsing is unchanged: an unknown client key is not parsed into
-    # the operator identity and never grants admin rights (v1 admin remains
-    # targets = ["*"] -> allow_all).
+    # Legacy v1 now parses the same explicit admin flag: scoped admin,
+    # wildcard without admin, omitted default false, and strict bool parity.
     legacy = {
         "targets": {"t": {"transport": "direct", "user": "agent"}},
         "clients": {
@@ -2355,8 +2359,9 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
         },
     }
     legacy_cfg = parse_config(legacy)
-    assert legacy_cfg.clients["c"].admin is False
+    assert legacy_cfg.clients["c"].admin is True
     assert legacy_cfg.clients["c"].allow_all is False
+    assert legacy_cfg.clients["c"].may_access("t") is True
     v1_admin = parse_config(
         {
             "targets": {"t": {"transport": "direct", "user": "agent"}},
@@ -2364,6 +2369,44 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
         }
     ).clients["a"]
     assert v1_admin.allow_all is True and v1_admin.admin is False
+    v1_explicit_false = parse_config(
+        {
+            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "clients": {
+                "a": {"token": "a-token", "targets": ["*"], "admin": False}
+            },
+        }
+    ).clients["a"]
+    assert v1_explicit_false.allow_all is True
+    assert v1_explicit_false.admin is False
+    for bad in ("true", 1, 0, [], None):
+        broken_v1 = {
+            "targets": {"t": {"transport": "direct", "user": "agent"}},
+            "clients": {
+                "a": {"token": "a-token", "targets": ["t"], "admin": bad}
+            },
+        }
+        with pytest.raises(ConfigError, match="admin must be true or false"):
+            parse_config(broken_v1)
+    # Strict v1 accepts admin (it is a known key) and still rejects unknowns.
+    strict_raw = {
+        "resource_pools": {},
+        "targets": {
+            "t": {"transport": "direct", "user": "agent"}
+        },
+        "clients": {
+            "a": {
+                "token": "a-token",
+                "targets": ["t"],
+                "admin": True,
+            }
+        },
+    }
+    strict_cfg = parse_config(strict_raw)
+    assert strict_cfg.clients["a"].admin is True
+    strict_raw["clients"]["a"]["unknown_key"] = 1
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(strict_raw)
 
 
 def test_v2_build_revision_recipe_local_precedence_and_manifest_identity():

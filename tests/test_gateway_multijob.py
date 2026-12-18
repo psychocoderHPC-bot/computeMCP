@@ -170,6 +170,7 @@ def make_gateway(
             client_id="admin",
             token_sha256=hash_token("admin-token"),
             allow_all=True,
+            admin=True,
         ),
     }
     cfg = GatewayConfig(
@@ -1077,7 +1078,7 @@ def managed_raw() -> dict:
                 "job_limits": {"rosi": 1},
                 "allowed_queues": {"rosi": ["long"]},
             },
-            "admin": {"token": "tok-admin", "targets": ["*"]},
+            "admin": {"token": "tok-admin", "targets": ["*"], "admin": True},
         },
         "resource_pools": {
             "rosi-pool": {

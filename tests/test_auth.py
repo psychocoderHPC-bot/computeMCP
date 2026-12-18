@@ -35,6 +35,7 @@ def make_auth():
                 token_sha256=hash_token("admin-token"),
                 targets=(),
                 allow_all=True,
+                admin=True,
             ),
         }
     )
@@ -79,6 +80,33 @@ def test_admin_wildcard():
     auth = make_auth()
     client = auth.authenticate_bearer("Bearer admin-token")
     assert client.may_access("anything")
+    assert client.is_admin is True
+    client.require_admin()
+
+
+def test_wildcard_without_admin_grants_target_access_only():
+    auth = Authenticator(
+        {
+            "agent": ClientConfig(
+                client_id="agent",
+                token_sha256=hash_token("agent-token"),
+                targets=(),
+                allow_all=True,
+                admin=False,
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer agent-token")
+    assert client.allow_all is True
+    assert client.is_admin is False
+    assert client.may_access("anything")
+    client.require_target("anything")
+    with pytest.raises(ForbiddenTarget) as denied:
+        client.require_admin()
+    assert denied.value.target == "*"
+    known = auth.known_client("agent-token")
+    assert known is not None and known.is_admin is False
+    assert known.may_access("anything")
 
 
 def test_hash_is_deterministic_and_prefixed():
@@ -527,6 +555,7 @@ def test_qe04_v2_empty_access_and_hidden_target_non_disclosure():
                 targets=(),
                 allow_all=False,
                 slurm_policy=ClientSlurmPolicy(access=MappingProxyType({})),
+                config_version=2,
             )
         }
     )
@@ -637,6 +666,7 @@ def test_v2_explicit_admin_requires_admin_without_target_widening():
                 targets=(),
                 allow_all=False,
                 admin=True,
+                config_version=2,
             )
         }
     )
@@ -651,7 +681,57 @@ def test_v2_explicit_admin_requires_admin_without_target_widening():
         client.require_target("site")
     known = auth.known_client("operator-token")
     assert known is not None and known.is_admin and not known.may_access("site")
-    # Legacy wildcard administrator behavior is unchanged.
+    # A wildcard target ACL without explicit admin is target access only.
     legacy = make_auth().authenticate_bearer("Bearer admin-token")
-    assert legacy.allow_all is True and legacy.admin is False
+    assert legacy.allow_all is True and legacy.admin is True
     assert legacy.is_admin is True and legacy.may_access("anything")
+    wildcard = Authenticator(
+        {
+            "wild": ClientConfig(
+                client_id="wild",
+                token_sha256=hash_token("wild-token"),
+                targets=(),
+                allow_all=True,
+                admin=False,
+                config_version=1,
+            )
+        }
+    ).authenticate_bearer("Bearer wild-token")
+    assert wildcard.allow_all is True and wildcard.admin is False
+    assert wildcard.is_admin is False and wildcard.may_access("anything")
+    with pytest.raises(ForbiddenTarget):
+        wildcard.require_admin()
+
+
+def test_admin_only_v1_client_not_misclassified_as_v2():
+    from compute_mcp.auth import is_v2_client_config
+
+    v1_admin = ClientConfig(
+        client_id="operator",
+        token_sha256=hash_token("operator-token"),
+        targets=(),
+        allow_all=False,
+        admin=True,
+        config_version=1,
+    )
+    v2_admin = ClientConfig(
+        client_id="operator",
+        token_sha256=hash_token("operator-token"),
+        targets=(),
+        allow_all=False,
+        admin=True,
+        config_version=2,
+    )
+    assert is_v2_client_config(v1_admin) is False
+    assert is_v2_client_config(v2_admin) is True
+    client = Authenticator({"operator": v1_admin}).authenticate_bearer(
+        "Bearer operator-token"
+    )
+    assert client.config_version == 1
+    assert client.is_admin is True
+    assert client.job_limit("site") == 1
+    v2_client = Authenticator({"operator": v2_admin}).authenticate_bearer(
+        "Bearer operator-token"
+    )
+    assert v2_client.config_version == 2
+    assert v2_client.job_limit("site") == 0

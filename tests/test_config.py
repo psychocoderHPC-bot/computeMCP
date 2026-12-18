@@ -44,6 +44,70 @@ def test_valid_config_parses():
     assert not cfg.clients["alpaka"].allow_all
 
 
+def test_v1_explicit_admin_flag_parsing_and_strict_bool():
+    raw = base_raw()
+    raw["clients"]["wild"] = {"token": "wild", "targets": ["*"]}
+    cfg = parse_config(raw)
+    wild = cfg.clients["wild"]
+    assert wild.allow_all is True
+    assert wild.admin is False
+    assert wild.may_access("hal") is True
+    assert wild.config_version == 1
+
+    raw = base_raw()
+    raw["clients"]["operator"] = {
+        "token": "operator",
+        "targets": ["*"],
+        "admin": True,
+    }
+    raw["clients"]["scoped"] = {
+        "token": "scoped",
+        "targets": ["hal"],
+        "admin": True,
+    }
+    cfg = parse_config(raw)
+    assert cfg.clients["operator"].admin is True
+    assert cfg.clients["scoped"].admin is True
+    assert cfg.clients["scoped"].allow_all is False
+    assert cfg.clients["scoped"].may_access("missing") is False
+    assert cfg.clients["operator"].config_version == 1
+
+    for bad in ("true", 1, 0, [], None):
+        bad_raw = base_raw()
+        bad_raw["clients"]["alpaka"]["admin"] = bad
+        with pytest.raises(ConfigError, match="admin must be true or false"):
+            parse_config(bad_raw)
+
+    # Strict v1 accepts admin and still rejects unknown keys.
+    strict = base_raw()
+    strict["resource_pools"] = {}
+    strict["clients"]["alpaka"]["admin"] = True
+    assert parse_config(strict).clients["alpaka"].admin is True
+    strict["clients"]["alpaka"]["typo"] = 1
+    with pytest.raises(ConfigError, match="unknown key"):
+        parse_config(strict)
+
+
+def test_v1_admin_only_client_not_misclassified_as_v2():
+    from compute_mcp.auth import Authenticator, is_v2_client_config
+
+    raw = base_raw()
+    raw["clients"] = {
+        "operator": {"token": "operator-token", "targets": [], "admin": True}
+    }
+    cfg = parse_config(raw)
+    operator = cfg.clients["operator"]
+    assert operator.admin is True
+    assert operator.config_version == 1
+    assert is_v2_client_config(operator) is False
+    client = Authenticator(cfg.clients).authenticate_bearer(
+        "Bearer operator-token"
+    )
+    assert client.config_version == 1
+    assert client.is_admin is True
+    assert client.may_access("hal") is False
+
+
 def test_empty_ssh_targets_rejected_for_tunnel():
     raw = base_raw(ssh_targets=[])
     with pytest.raises(ConfigError):

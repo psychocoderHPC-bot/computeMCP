@@ -246,6 +246,24 @@ def _write_split_graph(tmp_path: Path, raw: dict) -> tuple[Path, list[Path]]:
 # -- QE10 -------------------------------------------------------------------
 
 
+def test_migration_preserves_explicit_v1_admin_flag_without_widening(tmp_path: Path):
+    raw = _managed_raw()
+    raw["clients"]["alpaka"]["admin"] = True
+    operator = copy.deepcopy(raw["clients"]["alpaka"])
+    operator["token"] = "secret-op"
+    operator["admin"] = True
+    raw["clients"]["operator"] = operator
+    entry = _write_single(tmp_path, raw)
+    out = tmp_path / "admin-out"
+    written = migrate_config(entry, output_dir=out, write=True)
+    assert written.status == "ok"
+    loaded = load_config(Path(written.generated_files[0]))
+    assert loaded.clients["alpaka"].admin is True
+    assert loaded.clients["operator"].admin is True
+    assert loaded.clients["operator"].allow_all is False
+    assert loaded.clients["alpaka"].targets == ("rosi",)
+
+
 def test_qe10_single_queue_access_include_graph_preserves_effective_and_report_only(
     tmp_path: Path,
 ):

@@ -296,6 +296,7 @@ def _with_admin(cfg: GatewayConfig) -> GatewayConfig:
         token_sha256=hash_token("tok-admin"),
         allow_all=True,
         targets=frozenset(cfg.targets),
+        admin=True,
     )
     return dataclasses.replace(cfg, clients={**cfg.clients, "admin": admin})
 
@@ -1510,6 +1511,7 @@ def _legacy_unprofiled_gateway() -> Gateway:
                 client_id="admin",
                 token_sha256=hash_token("tok-admin"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )

@@ -2449,6 +2449,10 @@ def _run_migration(
         }
         if client.label is not None:
             new_client["label"] = client.label
+        # Preserve the explicit administrator identity; wildcard target ACLs
+        # never imply it, and migration must neither grant nor drop it silently.
+        if client.admin is True:
+            new_client["admin"] = True
         if "resource_limits" in raw_client:
             new_client["resource_limits"] = copy.deepcopy(
                 raw_client["resource_limits"]

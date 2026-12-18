@@ -2072,6 +2072,7 @@ def render_gateway_config(
     config_version: int | None = None,
     client_access: Mapping[str, object] | None = None,
     client_resource_limits: Mapping[str, object] | None = None,
+    client_admin: bool = False,
 ) -> str:
     """Render the whole gateway configuration as commented TOML.
 
@@ -2089,7 +2090,13 @@ def render_gateway_config(
     tables and omitted access renders an active empty access table (which
     grants nothing) plus comments-only examples.  Legacy grant maps are
     rejected; no token or secret is ever rendered.
+
+    ``client_admin`` is rendered as an explicit ``admin = true/false`` boolean
+    in both schemas (default ``false``).  Bootstrap sets it for the operator
+    client; wildcard target access never implies administrator privileges.
     """
+    if type(client_admin) is not bool:
+        raise ConfigError("client_admin must be true or false")
     version = 1 if config_version is None else config_version
     if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
         raise ConfigError(f"unsupported config_version {version!r}")
@@ -2173,9 +2180,11 @@ def render_gateway_config(
         lines.append(f"token_file = {_toml_str(token_file)}")
     lines.append("")
     lines.append("[clients." + client_id + "]")
+    admin_line = f"admin = {'true' if client_admin else 'false'}"
     if v2:
         if client_label:
             lines.append(f"label = {_toml_str(client_label)}")
+        lines.append(admin_line)
         if client_resource_limits is not None:
             if not isinstance(client_resource_limits, Mapping):
                 raise ConfigError("client_resource_limits must be a mapping")
@@ -2202,6 +2211,7 @@ def render_gateway_config(
         lines.append(f"targets = {_toml_array(client_targets)}")
         if client_label:
             lines.append(f"label = {_toml_str(client_label)}")
+        lines.append(admin_line)
         active_grant_lines: list[str] = []
         if client_grants is not None:
             if not isinstance(client_grants, Mapping):
@@ -2862,6 +2872,7 @@ def run_bootstrap(
             include=include,
             config_version=2,
             client_access=client_access if client_access is not None else {},
+            client_admin=True,
         )
     else:
         text = render_gateway_config(
@@ -2873,6 +2884,7 @@ def run_bootstrap(
             client_label=client_label,
             token_file=str(token_path),
             include=include,
+            client_admin=True,
         )
 
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -104,7 +104,9 @@ def _config():
     return parse_config(
         {
             "server": {"listen": "127.0.0.1", "port": 2222},
-            "clients": {"admin": {"token": "x", "targets": ["*"]}},
+            "clients": {
+                "admin": {"token": "x", "targets": ["*"], "admin": True}
+            },
             "targets": {
                 "rosi": {
                     "transport": "direct",
@@ -1279,7 +1281,7 @@ def test_draft_export_writes_operator_artifacts_and_refuses_overwrite(
 
     config = tmp_path / "config.toml"
     config.write_text(
-        'clients = { admin = { token = "x", targets = ["*"] } }\n'
+        'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
         'remote_port = 2222\nuser = "agent"\n',
         encoding="utf-8",

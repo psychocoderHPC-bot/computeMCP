@@ -19,7 +19,9 @@ from compute_mcp.control import (
 def make_config(targets=None, **server):
     raw = {
         "server": {"listen": "127.0.0.1", "port": 2222, **server},
-        "clients": {"admin": {"token": "x", "targets": ["*"]}},
+        "clients": {
+            "admin": {"token": "x", "targets": ["*"], "admin": True}
+        },
         "targets": targets or {},
     }
     return parse_config(raw)
@@ -1669,7 +1671,7 @@ def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
 
     config = tmp_path / "config.toml"
     config.write_text(
-        'clients = { admin = { token = "x", targets = ["*"] } }\n'
+        'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
         'remote_port = 2222\nuser = "agent"\n',
         encoding="utf-8",
@@ -1726,7 +1728,7 @@ def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
 
     config = tmp_path / "config.toml"
     config.write_text(
-        'clients = { admin = { token = "x", targets = ["*"] } }\n'
+        'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
         '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
         'remote_port = 2222\nuser = "agent"\n',
         encoding="utf-8",
@@ -1908,3 +1910,77 @@ async def test_release_multi_node_scope_in_preview_and_submit_confirmation(
         single,
     )
     assert "multi_node_scope" not in capsys.readouterr().out
+
+
+async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys):
+    """Real gateway + gatewayctl: wildcard non-admin gets 403, admin succeeds."""
+    from aiohttp import web
+
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    import compute_mcp.control as control_mod
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+        [server]
+        allow_enrollment = true
+
+        [clients.wild]
+        token = "wild-token"
+        targets = ["*"]
+
+        [clients.operator]
+        token = "operator-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        """
+    )
+    gw = Gateway(load_config(cfg_path))
+    runner = web.AppRunner(gw.create_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for token in ("wild-token", "operator-token"):
+            for command in (
+                ["clients"],
+                ["client", "wild"],
+                ["client", "operator"],
+                ["reload"],
+                ["enrollments"],
+            ):
+                args = control_mod.build_parser().parse_args(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "--gateway",
+                        base,
+                        "--token",
+                        token,
+                        *command,
+                    ]
+                )
+                if token == "wild-token":
+                    with pytest.raises(SystemExit) as denied:
+                        await control_mod._run(args)
+                    assert "403" in str(denied.value)
+                else:
+                    assert await control_mod._run(args) == 0
+        out = capsys.readouterr().out
+        assert "wild" in out
+        assert "reloaded" in out
+        assert "allow_all: True" in out
+        assert "admin:     False" in out
+        assert "admin:     True" in out
+    finally:
+        await runner.cleanup()

@@ -71,6 +71,7 @@ async def test_handshake_end_to_end(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"

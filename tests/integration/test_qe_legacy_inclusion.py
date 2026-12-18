@@ -56,6 +56,7 @@ job_limits = {{ "host.a" = 2 }}
 [clients.all]
 token = "all"
 targets = ["*"]
+admin = true
 """
 
 
@@ -266,7 +267,9 @@ def test_qe23_legacy_parser_and_acceptance_matrix_legacy_ids_intact():
         Q.v1_managed_raw(),
         H.managed_raw(),
         {
-            "clients": {"admin": {"token": "x", "targets": ["*"]}},
+            "clients": {
+                "admin": {"token": "x", "targets": ["*"], "admin": True}
+            },
             "targets": {
                 "rosi": {
                     "transport": "direct",

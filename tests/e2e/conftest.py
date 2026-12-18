@@ -412,7 +412,10 @@ def make_config(
             job_limits=dict(limits.get("agent-b", {})),
         ),
         "admin": ClientConfig(
-            client_id="admin", token_sha256=hash_token(ADMIN_TOKEN), allow_all=True
+            client_id="admin",
+            token_sha256=hash_token(ADMIN_TOKEN),
+            allow_all=True,
+            admin=True,
         ),
     }
     return GatewayConfig(

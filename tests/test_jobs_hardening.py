@@ -711,6 +711,7 @@ def test_r13_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     raw["clients"]["admin"] = {
         "token": "token-admin",
         "targets": ["*"],
+        "admin": True,
         "job_limits": {"rosi": 2},
         "allowed_queues": {"rosi": ["short", "long"]},
         "shared_create": {"rosi": True},
@@ -718,6 +719,7 @@ def test_r13_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     }
     cfg, snapshot = snapshot_for(raw)
     assert cfg.clients["admin"].allow_all is True
+    assert cfg.clients["admin"].admin is True
     assert jobs._owner_bucket_for(snapshot, "admin", "shared") == "admin"
     assert jobs._owner_bucket_for(snapshot, "operator", "shared") == (
         jobs.OPERATOR_BUCKET

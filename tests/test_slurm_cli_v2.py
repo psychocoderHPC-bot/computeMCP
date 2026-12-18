@@ -111,7 +111,9 @@ def legacy_config():
     return parse_config(
         {
             "server": {"listen": "127.0.0.1", "port": 2222},
-            "clients": {"admin": {"token": "x", "targets": ["*"]}},
+            "clients": {
+                "admin": {"token": "x", "targets": ["*"], "admin": True}
+            },
             "targets": {
                 "rosi": {
                     "transport": "direct",

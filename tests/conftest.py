@@ -88,7 +88,7 @@ def minimal_raw(minimal_target: dict) -> dict:
         "auth": {},
         "clients": {
             "agent": {"token": AGENT_TOKEN, "targets": ["hal"]},
-            "admin": {"token": ADMIN_TOKEN, "targets": ["*"]},
+            "admin": {"token": ADMIN_TOKEN, "targets": ["*"], "admin": True},
         },
         "targets": {"hal": dict(minimal_target)},
     }
@@ -127,6 +127,7 @@ def client_configs() -> dict[str, ClientConfig]:
             client_id="admin",
             token_sha256=hash_token(ADMIN_TOKEN),
             allow_all=True,
+            admin=True,
         ),
     }
 

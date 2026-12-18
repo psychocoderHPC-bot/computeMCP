@@ -56,6 +56,7 @@ def make_gateway():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -397,6 +398,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -418,6 +420,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.gpu03]
         transport = "direct"
@@ -440,6 +443,7 @@ async def test_reload_malformed_keeps_old_config(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -493,6 +497,7 @@ def make_dedicated_gateway():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1480,6 +1485,7 @@ async def test_reload_endpoint_admin_only(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -1610,6 +1616,7 @@ async def _enroll_flow(tmp_path, monkeypatch):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -1726,6 +1733,7 @@ async def test_enroll_approve_include_based_config_succeeds(tmp_path, monkeypatc
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1822,6 +1830,7 @@ def _colliding_gateway():
                 client_id="extra",
                 token_sha256=hash_token("shared-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1867,6 +1876,7 @@ async def test_enroll_disabled_by_default_returns_403():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1905,6 +1915,7 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -3792,7 +3803,7 @@ def test_validate_config_allocations_rejects_conflicting_config():
         clients={
             "admin": ClientConfig(
                 client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
+                allow_all=True, admin=True,
             )
         },
     )
@@ -4909,7 +4920,9 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
     from compute_mcp.config import load_config, load_tokens
 
     raw = managed_raw()
-    raw["clients"] = {"admin": {"token": "tok-admin", "targets": ["*"]}}
+    raw["clients"] = {
+        "admin": {"token": "tok-admin", "targets": ["*"], "admin": True}
+    }
     raw["server"] = {"allow_enrollment": True}
     path = tmp_path / "config.toml"
     path.write_text(_dump_toml(raw))
@@ -5222,3 +5235,231 @@ async def test_f2_legacy_preview_contract_and_environment_selector_rejected():
     finally:
         await client.close()
         await gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# Issue #22: explicit admin independent of wildcard target access
+# ---------------------------------------------------------------------------
+
+
+async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_path):
+    from compute_mcp.config import load_config
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+        [server]
+        allow_enrollment = true
+
+        [clients.wild]
+        token = "wild-token"
+        targets = ["*"]
+
+        [clients.scoped-admin]
+        token = "scoped-admin-token"
+        targets = ["hal"]
+        admin = true
+
+        [clients.operator]
+        token = "operator-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+
+        [targets.gpu03]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        """
+    )
+    gw = Gateway(load_config(cfg_path))
+    client = await make_client(gw)
+    try:
+        # The wildcard client reaches every configured target ...
+        resp = await client.get("/v1/targets", headers=auth("wild-token"))
+        assert resp.status == 200, await resp.text()
+        names = {t["name"] for t in (await resp.json())["targets"]}
+        assert names == {"hal", "gpu03"}
+        resp = await client.get("/v1/targets/gpu03", headers=auth("wild-token"))
+        assert resp.status == 200, await resp.text()
+
+        # ... but no administrator route accepts it.
+        admin_requests = (
+            ("GET", "/v1/clients", None),
+            ("GET", "/v1/clients/wild", None),
+            ("GET", "/v1/clients/wild/sessions", None),
+            ("DELETE", "/v1/clients/wild/sessions", None),
+            ("POST", "/v1/reload", None),
+            ("GET", "/v1/sessions?all=true", None),
+            ("GET", "/v1/sessions?client=wild", None),
+            ("GET", "/v1/enroll-requests", None),
+            ("POST", "/v1/enroll-requests/00000000000/approve", {}),
+            ("POST", "/v1/enroll-requests/00000000000/deny", None),
+            (
+                "POST",
+                "/v1/targets/hal/drafts/draft-does-not-exist/export",
+                {},
+            ),
+            (
+                "POST",
+                "/v1/targets/hal/drafts/draft-does-not-exist/installer-preview",
+                {},
+            ),
+        )
+        for method, path, body in admin_requests:
+            resp = await client.request(
+                method,
+                path,
+                headers=auth("wild-token"),
+                json=body,
+            )
+            assert resp.status == 403, (method, path, resp.status, await resp.text())
+
+        # Explicit admin keeps administration, and wildcard is reported as
+        # non-admin while target access stays all.
+        resp = await client.get("/v1/clients", headers=auth("operator-token"))
+        assert resp.status == 200, await resp.text()
+        by_name = {item["name"]: item for item in (await resp.json())["clients"]}
+        assert by_name["wild"]["admin"] is False
+        assert by_name["wild"]["allow_all"] is True
+        assert by_name["operator"]["admin"] is True
+        assert by_name["scoped-admin"]["admin"] is True
+        reloaded = await client.post("/v1/reload", headers=auth("operator-token"))
+        assert reloaded.status == 200, await reloaded.text()
+
+        # A scoped administrator can administer but target restrictions still
+        # apply independently of the admin flag.
+        resp = await client.get("/v1/clients", headers=auth("scoped-admin-token"))
+        assert resp.status == 200, await resp.text()
+        resp = await client.get("/v1/targets", headers=auth("scoped-admin-token"))
+        names = {t["name"] for t in (await resp.json())["targets"]}
+        assert names == {"hal"}
+        resp = await client.get("/v1/targets/gpu03", headers=auth("scoped-admin-token"))
+        assert resp.status == 403
+    finally:
+        await client.close()
+
+
+async def test_wildcard_enrollment_stays_non_admin_and_cannot_elevate(tmp_path):
+    from compute_mcp.config import load_config
+
+    gw, cfg_path = await _enroll_flow(tmp_path, None)
+    client = await make_client(gw)
+    try:
+        # A requester cannot ask for admin at creation or approval.
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "wild", "targets": ["*"], "admin": True},
+        )
+        assert resp.status == 400
+        assert "admin" in await resp.text()
+        resp = await client.post(
+            "/v1/enroll", json={"client_id": "wild", "targets": ["*"]}
+        )
+        assert resp.status == 200, await resp.text()
+        created = await resp.json()
+        rid, secret = created["request_id"], created["poll_secret"]
+
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("admin-token"),
+            json={"admin": True},
+        )
+        assert resp.status == 400
+        assert "admin" in await resp.text()
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve", headers=auth("admin-token")
+        )
+        assert resp.status == 200, await resp.text()
+
+        resp = await client.get(
+            f"/v1/enroll/{rid}", headers={"X-Enroll-Secret": secret}
+        )
+        body = await resp.json()
+        assert body["status"] == "approved" and body["token"]
+        token = body["token"]
+
+        loaded = load_config(cfg_path)
+        assert loaded.clients["wild"].allow_all is True
+        assert loaded.clients["wild"].admin is False
+
+        # The approved wildcard token reaches targets but no admin route.
+        resp = await client.get("/v1/targets", headers=auth(token))
+        assert resp.status == 200, await resp.text()
+        assert {t["name"] for t in (await resp.json())["targets"]} == {"hal"}
+        for method, path in (
+            ("GET", "/v1/clients"),
+            ("POST", "/v1/reload"),
+            ("GET", "/v1/enroll-requests"),
+            ("GET", "/v1/sessions?all=true"),
+        ):
+            resp = await client.request(method, path, headers=auth(token))
+            assert resp.status == 403, (method, path, resp.status)
+    finally:
+        await client.close()
+
+
+def test_internal_operator_selection_uses_explicit_admin_not_wildcard(tmp_path):
+    from compute_mcp import jobs as jobcore
+    from compute_mcp.slurm_policy import PolicyError
+
+    target = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(kind="direct", remote_host="127.0.0.1", remote_port=9),
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    wild_cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": target},
+        clients={
+            "wild": ClientConfig(
+                client_id="wild",
+                token_sha256=hash_token("wild-token"),
+                allow_all=True,
+                admin=False,
+            )
+        },
+    )
+    wild_gw = Gateway(wild_cfg)
+    operator = wild_gw._operator_client()
+    assert operator.client_id == jobcore.OPERATOR_PRINCIPAL
+    assert operator.is_admin is True
+    assert operator.allow_all is True
+    with pytest.raises(PolicyError) as denied:
+        wild_gw._principal_for_managed(None)
+    assert denied.value.code == "operation_denied"
+
+    admin_cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": target},
+        clients={
+            "wild": wild_cfg.clients["wild"],
+            "operator": ClientConfig(
+                client_id="operator",
+                token_sha256=hash_token("operator-token"),
+                targets=("hal",),
+                admin=True,
+            ),
+        },
+    )
+    admin_gw = Gateway(admin_cfg)
+    selected = admin_gw._operator_client()
+    assert selected.client_id == "operator"
+    assert selected.is_admin is True
+    assert selected.allow_all is False
+    assert admin_gw._principal_for_managed(None) == "operator"
+    assert admin_gw._client_public(admin_cfg.clients["wild"])["admin"] is False
+    assert admin_gw._client_public(admin_cfg.clients["operator"])["admin"] is True

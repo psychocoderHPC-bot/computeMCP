@@ -176,6 +176,73 @@ def test_render_config_loads(tmp_path):
     assert cfg.clients["alpaka"].allow_all is True
 
 
+def test_render_gateway_config_admin_defaults_false_and_operator_explicit(tmp_path):
+    token_path = tmp_path / "tokens.toml"
+    token_path.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    base = dict(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_label=None,
+        token_file=str(token_path),
+    )
+    v1_default = render_gateway_config(
+        **base, client_targets=("*",)
+    )
+    assert "admin = false" in v1_default
+    assert "admin = true" not in v1_default
+    v1_text = tmp_path / "v1.toml"
+    v1_text.write_text(render_gateway_config(**base, client_targets=("*",), client_admin=True))
+    cfg = load_config(v1_text, token_file=str(token_path))
+    assert cfg.clients["alpaka"].allow_all is True
+    assert cfg.clients["alpaka"].admin is True
+    v1_explicit_false = tmp_path / "v1-false.toml"
+    v1_explicit_false.write_text(v1_default)
+    cfg_false = load_config(v1_explicit_false, token_file=str(token_path))
+    assert cfg_false.clients["alpaka"].allow_all is True
+    assert cfg_false.clients["alpaka"].admin is False
+    assert cfg_false.clients["alpaka"].may_access("anything") is True
+    v2_text = tmp_path / "v2.toml"
+    v2_text.write_text(
+        render_gateway_config(
+            **base, client_targets=(), config_version=2,
+            client_access={}, client_admin=True,
+        )
+    )
+    v2_cfg = load_config(v2_text, token_file=str(token_path))
+    assert v2_cfg.clients["alpaka"].admin is True
+    assert v2_cfg.clients["alpaka"].allow_all is False
+    v2_default = tmp_path / "v2-default.toml"
+    v2_default.write_text(
+        render_gateway_config(
+            **base, client_targets=(), config_version=2, client_access={}
+        )
+    )
+    assert load_config(v2_default, token_file=str(token_path)).clients["alpaka"].admin is False
+    with pytest.raises(ConfigError):
+        render_gateway_config(**base, client_targets=("*",), client_admin="true")
+
+
+def test_bootstrap_v2_operator_is_explicit_admin_only(tmp_path):
+    config_path = tmp_path / "config.toml"
+    minimal = ["127.0.0.1", "2222", "n", "n"]
+    rc = run_bootstrap(
+        config_path,
+        config_version=2,
+        client_access={},
+        wizard=_wizard(minimal),
+    )
+    assert rc == 0
+    text = config_path.read_text()
+    assert "admin = true" in text
+    cfg = load_config(config_path)
+    assert set(cfg.clients) == {"admin"}
+    assert cfg.clients["admin"].admin is True
+    assert cfg.clients["admin"].allow_all is False
+    assert cfg.clients["admin"].slurm_policy.access == {}
+
+
 def test_render_direct_target_loads(tmp_path):
     target = TargetAnswers(
         name="hal",
@@ -775,6 +842,8 @@ def test_bootstrap_writes_config_and_hashed_token(tmp_path):
     # Bootstrap mints only the operator token, not a per-project one.
     assert set(cfg.clients) == {"admin"}
     assert cfg.clients["admin"].allow_all
+    assert cfg.clients["admin"].admin is True
+    assert "admin = true" in config_path.read_text()
 
 
 def test_bootstrap_writes_slurm_account(tmp_path):

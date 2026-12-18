@@ -99,7 +99,11 @@ def _legacy_raw(shape: str) -> dict:
                 "targets": ["hal"],
                 "job_limits": {"hal": 1},
             },
-            "admin": {"token": "admin-token", "targets": ["*"]},
+            "admin": {
+                "token": "admin-token",
+                "targets": ["*"],
+                "admin": True,
+            },
         },
         "targets": {"hal": _legacy_target(shape)},
     }
@@ -329,7 +333,9 @@ async def test_c02_wizard_approval_token_rotation_reload_no_grant_widening(
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
-    raw["clients"] = {"admin": {"token": H.ADMIN_TOKEN, "targets": ["*"]}}
+    raw["clients"] = {
+        "admin": {"token": H.ADMIN_TOKEN, "targets": ["*"], "admin": True}
+    }
     raw["server"] = {"allow_enrollment": True}
     config_path = H.write_config(tmp_path / "config.toml", raw)
     cfg = load_config(config_path)

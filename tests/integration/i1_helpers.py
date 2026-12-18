@@ -103,7 +103,11 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                 "job_limits": {"rosi": 1},
                 "allowed_queues": {"rosi": ["long"]},
             },
-            "admin": {"token": ADMIN_TOKEN, "targets": ["*"]},
+            "admin": {
+                "token": ADMIN_TOKEN,
+                "targets": ["*"],
+                "admin": True,
+            },
         },
         "resource_pools": {
             "rosi-pool": {
@@ -261,7 +265,11 @@ def discovery_source_raw() -> dict:
                 "targets": ["source"],
                 "job_limits": {"source": 0},
             },
-            "admin": {"token": ADMIN_TOKEN, "targets": ["*"]},
+            "admin": {
+                "token": ADMIN_TOKEN,
+                "targets": ["*"],
+                "admin": True,
+            },
         },
         "targets": {
             "source": {

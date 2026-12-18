@@ -134,7 +134,10 @@ def _config(targets, *, job_limits=None):
             job_limits=dict(limit_map),
         ),
         "admin": ClientConfig(
-            client_id="admin", token_sha256=hash_token("admin-token"), allow_all=True
+            client_id="admin",
+            token_sha256=hash_token("admin-token"),
+            allow_all=True,
+            admin=True,
         ),
     }
     return GatewayConfig(
@@ -360,6 +363,7 @@ async def test_approve_job_limits_round_trip(tmp_path):
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"

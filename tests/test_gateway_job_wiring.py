@@ -518,6 +518,7 @@ def _config(target: TargetConfig) -> GatewayConfig:
             client_id="admin",
             token_sha256=hash_token("admin-token"),
             allow_all=True,
+            admin=True,
         ),
     }
     return GatewayConfig(
@@ -914,6 +915,7 @@ async def test_docker_legacy_path_is_unchanged(tmp_path, monkeypatch):
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             )
         },
     )

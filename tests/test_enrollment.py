@@ -608,3 +608,16 @@ def test_unknown_request_id_with_leading_dash_error_unchanged():
     mgr = EnrollmentManager()
     with pytest.raises(EnrollmentError, match="unknown enrollment request"):
         mgr.approve("-unknown_id")
+
+
+def test_enrollment_never_accepts_or_sets_admin():
+    mgr = EnrollmentManager()
+    with pytest.raises(TypeError):
+        mgr.create("ci", ("*",), None, None, admin=True)  # type: ignore[call-arg]
+    pending, _ = mgr.create("ci", ("*",), None, None)
+    assert not hasattr(pending, "admin")
+    with pytest.raises(TypeError):
+        mgr.approve(pending.request_id, admin=True)  # type: ignore[call-arg]
+    mgr.approve(pending.request_id)
+    assert pending.targets == ("*",)
+    assert not hasattr(pending, "admin")

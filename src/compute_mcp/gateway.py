@@ -1937,7 +1937,7 @@ class Gateway:
         if client is not None:
             return client.client_id
         for client_id, cfg in sorted(self.config.clients.items()):
-            if cfg.allow_all or getattr(cfg, "admin", False):
+            if cfg.admin:
                 return client_id
         raise PolicyError(
             "operation_denied", "an authenticated principal is required"
@@ -2244,10 +2244,8 @@ class Gateway:
         target = self.config.targets.get(name)
         if target is None:
             return False
-        # Only the legacy wildcard administrator implicitly passes; a config v2
-        # admin flag authorizes administrator routes but never widens grants.
-        if client is not None and client.allow_all:
-            return True
+        # Wildcard target access and the explicit admin flag never widen
+        # queue/shared-use grants; only the configured policy decides.
         if not self._policy_enabled_target(name):
             return True
         return self._shared_use_allowed_for_principal(client.client_id, name)
@@ -2262,8 +2260,6 @@ class Gateway:
         return "shared_use" in caps.operations
 
     def _private_job_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
-        if client is not None and client.allow_all:
-            return True
         if not self._policy_enabled_target(record.target):
             return True
         snapshot = self._policy_snapshot()
@@ -2327,8 +2323,6 @@ class Gateway:
         return False
 
     def _job_record_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
-        if client is not None and client.allow_all:
-            return True
         if record.kind == "shared":
             if not self._policy_enabled_target(record.target):
                 return True
@@ -4041,7 +4035,7 @@ class Gateway:
         # bucket.  A configured administrator client keeps its own principal
         # bucket so shared jobs stay within that client's resource limits.
         for _name, cfg in sorted(self.config.clients.items()):
-            if cfg.allow_all or getattr(cfg, "admin", False):
+            if cfg.admin:
                 return Client(
                     client_id=cfg.client_id,
                     allow_all=bool(cfg.allow_all),
@@ -4050,25 +4044,34 @@ class Gateway:
                     job_limits=dict(cfg.job_limits),
                     slurm_policy=cfg.slurm_policy,
                     config_version=2 if is_v2_client_config(cfg) else 1,
-                    admin=bool(getattr(cfg, "admin", False)),
+                    admin=True,
                 )
         return Client(
             client_id=jobcore.OPERATOR_PRINCIPAL,
             allow_all=True,
             targets=frozenset(self.config.targets),
+            admin=True,
         )
 
     def _authorized_job(
-        self, client: Client, job_id: str
+        self, client: Client, job_id: str, *, admin_control: bool = False
     ) -> "jobcore.JobRecord":
-        """Resolve a job for ``client``; foreign and unknown ids look identical."""
+        """Resolve a job for ``client``; foreign and unknown ids look identical.
+
+        ``admin_control`` is limited to operator job control (cancel/detach):
+        an explicit administrator may reach a record in a target it can access
+        even without the owner's queue grants, while target access, job
+        execution visibility and shared-use still follow the configured policy.
+        """
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
         if record is None or not self._client_may_access_target(
             client, record.target
         ):
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
-        if not self._job_record_visible(client, record):
+        if not (admin_control and client.is_admin) and not self._job_record_visible(
+            client, record
+        ):
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         if record.kind == "shared":
             return record
@@ -6373,6 +6376,10 @@ class Gateway:
                 "target recipes or another queue"
             )
         if client is not None:
+            # The documented operator trust path admits an explicit
+            # administrator (never wildcard target access alone) without a
+            # per-client environment grant; ordinary clients still need the
+            # environment grant below.
             authorized = bool(client.is_admin)
             if not authorized and self._client_may_access_target(client, name):
                 client_policy = snapshot.clients.get(client.client_id)
@@ -7789,7 +7796,7 @@ class Gateway:
 
     async def detach_job(self, client: Client, job_id: str) -> dict[str, Any]:
         """Stop the login relay without cancelling the Slurm allocation."""
-        record = self._authorized_job(client, job_id)
+        record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
         if record.state != jobcore.READY:
@@ -7809,7 +7816,7 @@ class Gateway:
         return _public_job(self.job_store.load_record(record.job_id))
 
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
-        record = self._authorized_job(client, job_id)
+        record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
         manager = self._ensure_jobs()
@@ -9523,7 +9530,7 @@ class Gateway:
             "name": cfg.client_id,
             "label": cfg.label,
             "allow_all": cfg.allow_all,
-            "admin": bool(getattr(cfg, "admin", False) or cfg.allow_all),
+            "admin": bool(cfg.admin),
             "targets": sorted(self.config.targets) if cfg.allow_all else list(cfg.targets),
             "job_limits": dict(cfg.job_limits),
             "session_count": self.sessions.count_for_client(cfg.client_id),
@@ -9617,6 +9624,10 @@ class Gateway:
             raise web.HTTPBadRequest(text="body must be JSON") from exc
         if not isinstance(body, dict):
             raise web.HTTPBadRequest(text="body must be a JSON object")
+        if "admin" in body:
+            raise web.HTTPBadRequest(
+                text="'admin' cannot be requested or granted through enrollment"
+            )
         client_id = body.get("client_id")
         if not isinstance(client_id, str) or not client_id:
             raise web.HTTPBadRequest(text="'client_id' is required")
@@ -9855,6 +9866,10 @@ class Gateway:
         client = self._auth(request)
         client.require_admin()
         body = await self._request_json(request)
+        if "admin" in body:
+            raise web.HTTPBadRequest(
+                text="'admin' cannot be granted or elevated through enrollment approval"
+            )
         if body.get("access") is not None and not self._is_v2_config():
             raise web.HTTPBadRequest(
                 text="config v1 does not accept a config v2 access tree"
@@ -10508,6 +10523,7 @@ class Gateway:
         print(f"label:       {cfg.label or '-'}")
         print(f"token fp:    sha256:{digest[:12]}")
         print(f"allow_all:   {cfg.allow_all}")
+        print(f"admin:       {bool(cfg.admin)}")
         print(f"targets:     {', '.join(self._client_targets(cfg)) or '-'}")
         print(f"sessions:    {self.sessions.count_for_client(name)}")
         for s in self.sessions.list(client_id=name):

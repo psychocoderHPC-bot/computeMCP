@@ -37,12 +37,17 @@ def _default_client_slurm_policy() -> "ClientSlurmPolicy":
 def is_v2_client_config(client: ClientConfig) -> bool:
     """Whether ``client`` was built by the config v2 access-tree loader.
 
-    Config v2 clients carry only ``slurm_policy.access`` (plus optional pool
-    ``resource_limits``); they never have a legacy ``targets`` list, legacy
-    ``job_limits`` or legacy Slurm grant maps.  The empty-access v2 client is
-    recognised by that exact shape so ``job_limit`` reports the effective v2
-    value (0) rather than the legacy default (1).
+    Loaded clients carry an explicit ``config_version`` marker so an
+    admin-only v1 client with no targets/grants is not mistaken for an
+    empty-access v2 client.  Hand-built ``ClientConfig`` values without the
+    marker fall back to the historical shape check: config v2 clients carry
+    only ``slurm_policy.access`` (plus optional pool ``resource_limits``), and
+    the empty-access shape is recognised so ``job_limit`` reports the effective
+    v2 value (0) rather than the legacy default (1).
     """
+    explicit_version = getattr(client, "config_version", None)
+    if explicit_version is not None:
+        return explicit_version == 2
     policy = client.slurm_policy
     if policy.access:
         return True
@@ -52,9 +57,11 @@ def is_v2_client_config(client: ClientConfig) -> bool:
         or policy.slurm_discovery
         or policy.slurm_tests
         or policy.shared_create
+        or policy.resource_limits
     )
     return (
         not client.allow_all
+        and not client.admin
         and not client.job_limits
         and not client.targets
         and not legacy_grant_maps
@@ -89,15 +96,15 @@ class Client:
     # Config schema version the principal was loaded from.  ``1`` preserves the
     # legacy accessors; ``2`` selects the effective values of the access tree.
     config_version: int = 1
-    # Config v2 explicit operator/administrator flag.  Authorizes the
-    # administrator routes without implying ``allow_all`` (v2 target, queue and
-    # environment rights still come only from the access tree).  Legacy v1
-    # administrators keep ``allow_all=True``.
+    # Explicit gateway administrator identity.  Authorizes the administrator
+    # routes and never implies ``allow_all``, target, queue or environment
+    # access; ``allow_all`` likewise never grants administration.  Enrollment
+    # never sets this flag.
     admin: bool = False
 
     @property
     def is_admin(self) -> bool:
-        return self.allow_all or self.admin
+        return bool(self.admin)
 
     @property
     def uses_v2_access(self) -> bool:

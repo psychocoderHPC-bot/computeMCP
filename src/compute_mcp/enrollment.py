@@ -19,6 +19,10 @@ Security properties:
   successful poll, then dropped.  The config never stores plaintext.
 - Approval is always an explicit human action; there is no path from an
   unauthenticated request to access without it.
+- Enrollment and approval never carry, request or persist the gateway
+  administrator flag: approved clients keep ``admin = false`` even when the
+  granted targets include ``"*"``.  Only a reviewed local configuration edit
+  can create an administrator.
 """
 
 from __future__ import annotations
