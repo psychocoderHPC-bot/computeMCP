@@ -75,8 +75,18 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   `--test-only` validation and managed lifecycle calls use the fixed
   `computemcp-slurm-ops.py` helper (or mux protocol v3 typed streams) with
   typed JSON, fixed executable paths, fixed scheduler templates, a clean
-  environment and bounded output/timeouts. There is no generic remote shell
+  environment (`TZ=UTC`) and bounded output/timeouts. The runner drains stdout
+  and stderr concurrently, parses machine records only from stdout and
+  sanitizes stderr into bounded diagnostics; there is no generic remote shell
   operation for agent input and no fallback from a test to a live submission.
+- **Managed job identity and scheduler evidence are verified.** Scheduler
+  query/cancel/reconcile receive the exact managed record; known-ID observe,
+  inspection, accounting and cancel verify partition, cluster, canonical name,
+  site user and internal correlation comment (never exposed publicly). Old
+  helpers without `managed_binding_v1` fail closed without numeric cancel
+  fallback. Config v2 jobs dial their frozen `container_user`/pin for direct
+  and mux rather than a current target default; pending-trust binding of an
+  existing job is an operator-only one-time API action with no HTTP/CLI route.
 
 ## Source-code layout
 
@@ -142,6 +152,15 @@ Host-key pinning is on by default and enforced per hop:
 - `host_key_check = "off"` accepts any unpinned key. It is only safe when the
   forwarded endpoint itself is trusted (e.g. a single-user dev box); a warning
   is logged on every connect.
+- Config v2 queue-local environments own their pin separately from route trust.
+  A pinless job fails closed (`pending_trust`); enrolling a config pin does not
+  retroactively bind an already-submitted pinless job, so the operator uses the
+  admin/operator-only atomic `Gateway.adopt_pending_job_host_key(...)` API once
+  for that exact pending deployment/generation (no HTTP/CLI/MCP exposure).
+  Fakeroot container SSH host identity lives outside writable layers in
+  `<image-dir>/identity/dropbear_ed25519_host_key` (`0700` dir, `0600` key,
+  bound read-only at `/computemcp-identity`); build/start fail closed if the
+  boundary is unsafe, and sites unable to guarantee it disable fakeroot.
 - `connect_mode` controls concurrency per target: `"shared"` multiplexes
   all execs/sessions over one cached SSH connection (bounded by the remote
   sshd's `MaxSessions`); `"dedicated"` opens and closes a connection per
@@ -170,7 +189,13 @@ single-container path merged.
 The gateway treats these independently. A lost route changes route state and
 leaves job records intact. A scheduler state of `RUNNING` proves the allocation
 exists; it does not prove that the container sshd answers. A job becomes `ready`
-only after the helper publishes a verified endpoint.
+only after the helper publishes a verified endpoint. Public job responses
+expose the three readiness phases `scheduler_running`, `endpoint_published`
+and `authenticated_ready` (plus `readiness.state`); `authenticated_ready`
+requires a verified job dial recorded as `auth_verified`. Poll, stop,
+reconciliation and ready publication share a durable record `revision` CAS:
+stale observations are discarded, `stopping` is never reverted, terminal is
+absorbing and stale endpoints/generations are not published.
 
 At this revision the durable multi-job path applies to a target that has both
 a `[targets.X.slurm]` block and a `[targets.X.bundle]` block. A target without
@@ -203,7 +228,10 @@ the login-node relay on that connection:
 In both modes the route connection stays authenticated once, and the gateway
 never dials a second route for a job. Direct mode's per-job direct-tcpip
 channels and mux mode's streams are addressed to the job's loopback relay
-endpoint from the job record.
+endpoint from the job record. A canonical config v2 job also builds one
+job-specific dial target from its frozen deployment identity: the frozen
+`container_user` and host pin are used for both direct and mux container dials
+with host-key checking on, while route credentials and pins stay untouched.
 
 In mux mode the gateway and helper speak one bounded length-prefixed protocol.
 Each frame has a 12-byte header: version, type, flags, stream id, and payload length.
@@ -247,18 +275,20 @@ channel:
 |---|---|
 | `VERSION` | Sends `version` 3, `min_version` 2 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`). Negotiated version is the minimum of both sides. Negotiated capabilities are the local/peer intersection and are empty whenever the negotiated version is below 3. Version-1 peers still fail closed. |
 | Legacy `OPEN` | `{"type":"OPEN","stream_id":N,"job_id":"...","endpoint":"127.0.0.1:PORT"}` and raw relay bytes are unchanged; a version-2 peer receives no version-3 fields. |
-| Typed `OPEN` | Accepted only after both sides negotiate version 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL","request_id":"..."}` with no relay endpoint. Non-legacy kinds on a version-2 link are rejected as `unsupported_protocol`; unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. |
+| Typed `OPEN` | Accepted only after both sides negotiate version 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL","request_id":"..."}` with no relay endpoint. Non-legacy kinds on a version-2 link are rejected as `unsupported_protocol`; unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. Managed known-ID observe/cancel additionally require the manifest/helper capability `managed_binding_v1`; build manifest v2 uses `build_manifest_v2`. |
 | Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. |
 | Remote handler | The bundled version-3 mux helper validates the typed `OPEN`, executes only the fixed sibling `computemcp-slurm-ops.py` with a clean environment and bounded I/O, and never uses a shell or generic exec. The payload `op` must match the stream `kind`, so a `TEST_ONLY` stream can never turn into `SUBMIT`. |
 
 An old version-2 helper negotiated with a version-3 gateway keeps legacy relay
 working and reports typed operations as explicitly unsupported; the gateway
-never opens a second login, never falls back to a live submission, and never
-downgrades `TEST_ONLY` into `SUBMIT`. The bundle manifest pins the helper
-protocol (1), renderer revision (`computemcp-slurm-renderer-v1`), parser
-revision and additive `environment_support`; all bundle files, including
-`computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in the bundle
-content digest.
+never opens a second login, never falls back to a live submission or numeric
+cancellation, and never downgrades `TEST_ONLY` into `SUBMIT`. The bundle
+manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v1`,
+parser version `computemcp-slurm-ops-parser-v2` with `parser_versions`, and
+additive capabilities `environment_support`, `managed_binding_v1`,
+`stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; all
+bundle files, including `computemcp-slurm-ops.py` and `bundle-manifest.json`,
+participate in the bundle content digest.
 
 ## Managed Slurm policy, inspection and validation
 
@@ -299,13 +329,23 @@ that match more than one alias are rejected rather than unioning grants.
 writable roots, resolved `home_base`, container account and manifest payloads).
 The gateway merges the resolved identity settings into the managed job's
 protected settings last, verifies helper `environment_support`, and freezes the
-identity on schema-3 job records before dispatch. The shipped bundle enforces
-manifest/clean-SIF verification, protected templates, per-client writable
-copies and lifetime write locks, login/compute hook separation, and
-`clean`/`fakeroot` mode invariants. Drafts and installers consume the same
-layout helpers without running hooks/builds/pins; `slurm_migrate.py` is an
-offline report/candidate generator that validates with the real loader and
-compares effective plans, argv, grants, costs, paths and trust before activation.
+identity on schema-3 job records before dispatch. Generation identity is a
+versioned build manifest v2 covering selected build-stage setup digest, build
+helper revision, architecture, canonical source identity (mutable OCI tags are
+verified false) and optional recipe/local `build-revision`; builds stage under
+`.staging-<generation>.XXXXXX` and publish atomically, old generations remain
+for running jobs, and capability `build_manifest_v2` gates new builds. The
+shipped bundle enforces manifest/clean-SIF verification, protected templates,
+per-client writable copies and lifetime write locks, protected fakeroot host
+identity outside writable layers (bound read-only at `/computemcp-identity`,
+fail-closed if unsafe), login/compute hook separation with explicit module
+initialization preflight, `clean`/`fakeroot` mode invariants, and multi-node
+first-node container/relay wording (`multi_node_scope`) before charging several
+nodes. Drafts and installers consume the same layout helpers without running
+hooks/builds/pins; `slurm_migrate.py` is an offline report/candidate generator
+with unique staging/no-replace publication and ownership-only cleanup that
+validates with the real loader and compares effective plans, argv, grants,
+costs, paths and trust before activation.
 See [config-v2.md](config-v2.md) for the schema, trust, migration, rollback,
 limits and site checklist.
 
@@ -364,10 +404,15 @@ walltime minutes, intent and plan digests, policy revision, scheduler binding,
 charge state, uncertainty code, owner bucket and shared flag. Canonical v2
 records use schema 3 and add `environment`, `deployment_id`,
 `deployment_identity` (protected internal pin/paths), `recipe_build_revision`
-and requested/omitted selectors. Version-1 and version-2 records load with
-legacy defaults and are never relabeled; canonical replay against a pre-schema-3
-record fails closed, and active unmapped history on a pool blocks new
-admissions until reconciled.
+and requested/omitted selectors. Additive lifecycle fields include `revision`
+(CAS guard), `auth_verified`/`auth_verified_at`, `scheduler_running_at`,
+`scheduler_status`/`scheduler_code`, `deployment_binding_digest` and one-time
+host-key adoption marker/timestamp. Stored snapshots report unreadable or
+incomplete records as unavailable (`state_corrupt`) instead of zero usage, and
+admission stays blocked until reconciled. Version-1 and version-2 records load
+with legacy defaults and are never relabeled; canonical replay against a
+pre-schema-3 record fails closed, and active unmapped history on a pool blocks
+new admissions until reconciled.
 
 Writes are atomic: a temp file, `fsync`, `os.replace`, and a directory `fsync`.
 A crash leaves the previous or the next complete record. Shared-job creation
@@ -400,17 +445,25 @@ The non-Slurm path keeps its older behavior: an explicit target stop runs
 A gateway restart rebuilds the job manager from disk and reconciles before it
 accepts new submissions. Reconciliation never calls `sbatch`.
 
-- A record that already has a scheduler id is queried with `squeue`.
-- A record without a scheduler id is passed to the bundle adapter's
-  `find_by_token`. The helper persists the correlation token before `sbatch`,
-  passes it as `--comment`, and recovery compares it against `squeue %k` and
-  then `sacct` `Comment`, with a bounded timeout.
+- A record that already has a scheduler id is queried by exact managed record
+  identity and verified binding evidence (cluster, id, partition, canonical
+  name, internal comment/token and site user); stale `PENDING`/`RUNNING`
+  replies are discarded by record revision CAS and cannot revert `stopping`.
+- A record without a scheduler id is passed to the typed helper recovery path:
+  user-scoped fixed squeue binding query, then bounded `sacct` binding query
+  (`now-1days`), matching the canonical job name/comment and ignoring unrelated
+  valid array/step rows. Legacy targets keep the bundle adapter's
+  `find_by_token` lookup with its existing window.
 - A recovered scheduler id moves `submitting` or `submission_unknown` to
-  `pending` and keeps the quota slot.
+  `pending` and keeps the quota slot. A purged job uses the bounded
+  missing-job response then bounded accounting fallback; outage, permission,
+  unavailable or ambiguous accounting never become terminal.
 - When recovery finds nothing, the job stays `submission_unknown` and keeps
   its slot until operator reconciliation. The gateway never resubmits it
   automatically.
 - A missing `squeue` entry alone does not prove that a submission failed.
+- Unreadable state fails closed for preview/status and admission with sanitized
+  `unavailable`/`state_corrupt`; state is never reported as zero usage.
 
 After the restart, `target-open` restores the shared-job view and `job-list`
 returns the surviving private jobs under their original computeMCP ids. The
@@ -429,7 +482,10 @@ login node needs only Bash for the argument bridge.
 
 The emitted variables and their semantics are detailed in
 [configuration.md](configuration.md) and [provisioning.md](provisioning.md).
-The gateway always exports `COMPUTEMCP_SYSTEM`; the plan variables
+For canonical v2 jobs the contract also includes the frozen build identity
+settings (`COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
+`COMPUTEMCP_BUILD_HELPER_REVISION`) and multi-node results carry the additive
+`multi_node_scope` notice. The gateway always exports `COMPUTEMCP_SYSTEM`; the plan variables
 (`COMPUTEMCP_NODES`, `COMPUTEMCP_CPUS_PER_NODE`, `COMPUTEMCP_GPUS_PER_NODE`,
 `COMPUTEMCP_MEMORY_PER_NODE_MIB`, `COMPUTEMCP_EXCLUSIVE`, `COMPUTEMCP_MODE`,
 `COMPUTEMCP_SBATCH_ARGS`, `COMPUTEMCP_SRUN_ARGS`) are concrete to the resolved
@@ -467,8 +523,12 @@ mux protocol version 3, scoped inspection, drafts and installer artifacts,
 CLI/MCP/shim parity and documentation contracts. Config v2 suites cover
 queue-local recipe/allocation resolution, access trees/stubs, deployment
 layout/manifest/account/root/home isolation, offline migration reports,
-schema-3 replay/recovery and QE01-QE23 integration behavior. All scheduler and
-Apptainer checks use fake executables, synthetic keys and temporary state;
-site-dependent checks are fake-tested only. See
-[slurm-managed-queues.md](slurm-managed-queues.md) and
-[config-v2.md](config-v2.md).
+schema-3 replay/recovery and QE01-QE23 integration behavior. Review
+remediation suites cover exact managed binding/identity, per-job dial
+accounts, real scheduler rows/states/accounting, serialized transitions,
+pending-trust adoption, snapshot unavailable reporting,
+stdout/stderr separation and build manifest v2/protected host identity. All
+scheduler and Apptainer checks use fake executables, synthetic keys and
+temporary state; site-dependent checks are fake-tested only. See
+[slurm-managed-queues.md](slurm-managed-queues.md),
+[config-v2.md](config-v2.md) and `docs/acceptance-matrix.md`.

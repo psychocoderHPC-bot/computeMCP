@@ -117,8 +117,8 @@ A queue-local environment accepts exactly these keys:
 
 `image`, `gpus`, `sandbox`, `build-location`, `architecture`,
 `host_key_sha256`, `container_user`, `root_mode`, `clean-image`,
-`image-digest`, `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`,
-`walltime`.
+`image-digest`, `build-revision`, `nodes`, `gpus-per-node`, `cpus-per-node`,
+`mem-per-node`, `walltime`.
 
 A local environment cannot own `partition`, `account`, `qos`, any duration or
 hard cap, `stages`, `provision-env`, `runtime`, route/credential fields,
@@ -127,10 +127,28 @@ permissive root mode. Those fields are rejected with an ownership hint.
 
 Target recipes under `[targets.<target>.environments.<name>]` accept only
 `image`, `gpus`, `sandbox`, `build-location`, `architecture`, `container_user`,
-`root_mode`, `clean-image` and `image-digest`. They are reusable defaults, not
-independent runnable endpoints: they carry no host pin, allocation defaults,
-host-home or credentials. A target recipe is never automatically runnable on a
-queue; the queue-local table is the grant of availability.
+`root_mode`, `clean-image`, `image-digest` and `build-revision`. They are
+reusable defaults, not independent runnable endpoints: they carry no host pin,
+allocation defaults, host-home or credentials. A target recipe is never
+automatically runnable on a queue; the queue-local table is the grant of
+availability.
+
+`build-revision` is an optional literal operator token (default `"0"`,
+matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`) accepted on recipes and
+queue-local tables. Local values replace recipe values as a scalar, and the
+resolved value is exported as `COMPUTEMCP_BUILD_REVISION`. It is the explicit
+rebuild/rotation control for mutable OCI tags and never changes the SSH host
+pin or the route login. Invalid, empty, boolean or non-string values fail load
+with a hint to use the dashed key spelling. See
+[Build manifest v2 and image generations](#25-build-manifest-v2-and-image-generations).
+
+```toml
+[targets.rosi.environments.development]
+build-revision = "recipe-2026-01"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+build-revision = "dev-rebuild-2026-01"
+```
 
 ### 2.2 Recipe precedence
 
@@ -200,6 +218,56 @@ Typed overrides accept only `nodes`, `gpus-per-node`, `cpus-per-node`,
 `mem-per-node` and `mode`; account, QoS, partition, limits, scripts and raw
 scheduler flags are never overrides. A local environment cannot set scheduler
 parameters or host commands.
+
+### 2.5 Build manifest v2 and image generations
+
+Image generations are derived from the versioned build manifest
+(`BUILD_MANIFEST_VERSION = 2`, manifest `format_version = 2` and
+`build_manifest_version = 2`), not only from the image reference. The canonical
+inputs include target/queue/environment, image, GPU vendors, sandbox flag,
+build location, architecture, clean image and digest, root mode, container
+account, runtime, canonical source identity and its verified flag, the selected
+build-stage setup digest, the build helper revision and `build-revision`.
+
+- **Selected build-stage setup digest:** a login build hashes only the queue
+  `login` hooks; a compute build hashes only the queue `compute` hooks (a
+  legacy profile without queue `provision-env` uses the target bundle
+  `provision-env` for login). Editing runtime-only or non-selected hooks does
+  not force a rebuild; editing the selected stage's hooks does.
+- **Build helper revision:** digest of the bundle revision, the full shipped
+  bundle content digest and the individual SHA-256 of
+  `computemcp-container.sh`, `computemcp-provision.sh` and
+  `computemcp-job.sh`. A build helper change therefore rotates the generation.
+- **Source identity:** `clean` images produce `{"kind": "clean-sif", "ref",
+  "digest", "verified"}` (verified when the expected `sha256:` digest is
+  present and valid); OCI references pinned with `@sha256:<64 hex>` produce
+  `kind = "oci-digest"`, `verified = true`; any other mutable tag produces
+  `kind = "mutable-tag"`, `digest = null`, `verified = false`. The manifest
+  records `source_identity_verified` and rejects an attempt to mark a mutable
+  tag verified. The manifest never claims content verification for a mutable
+  tag; use `build-revision` to rotate or rebuild deliberately.
+- **Protected settings:** the resolved build identity is carried in
+  `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST` and
+  `COMPUTEMCP_BUILD_HELPER_REVISION` (plus the existing image fields). All
+  three must be present together for a v2 build; mixed or partial sets fail
+  closed. Frozen legacy settings without all three remain legacy v1 manifest
+  compatible for old-job reattach; new builds and manifests require version 2.
+  The helper and bundle advertise the additive capability
+  `build_manifest_v2: true` while keeping helper protocol 1, renderer
+  `computemcp-slurm-renderer-v1` and `bundle_revision = 1`.
+- **Publication and retention:** fakeroot and clean artifacts stage under a
+  hidden same-filesystem directory
+  `<environment-dir>/images/.staging-<generation>.XXXXXX`, fsync key files,
+  manifest and directories, then atomically rename into
+  `<environment-dir>/images/<generation>` under
+  `<environment-dir>/images/.generation-<generation>.lock` so the final
+  directory is never incomplete. Interrupted staging is left for operator
+  inspection and is neither reused nor cleaned by another owner. An existing
+  generation verifies manifest version and digest and fails closed on partial
+  or incompatible artifacts. Old generations stay intact for running jobs;
+  each frozen job keeps its original `COMPUTEMCP_IMAGE_DIR`/generation after a
+  config change or rebuild. Rotating the queue-local host pin changes the
+  deployment digest, not the recipe revision or generation.
 
 ## 3. Client access trees, limits and shared use
 
@@ -339,7 +407,8 @@ traversal-free components. Paths are host paths on the cluster filesystem:
 ```text
 D/images/<generation>/sandbox/                         protected build template
 D/images/<generation>/base.sif                         verified clean artifact
-D/images/<generation>/manifest.json                    immutable provenance
+D/images/<generation>/manifest.json                    immutable provenance (format v2)
+D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
 D/home/agents/<client>/                                default private home
@@ -366,6 +435,19 @@ or `ubuntu`. Account changes require a new generation and a reviewed home
 ownership move; homes are never chowned automatically. Inventory does not
 expose the account or protected paths.
 
+Each canonical managed job builds one job-specific dial target from its
+verified frozen deployment identity: the frozen `container_user` and
+`host_key_sha256` are used for both direct and mux container dials with
+`host_key_check = "on"`, protected settings are cross-checked against the
+frozen identity and record, and the route login user, route pin and all other
+route fields stay untouched. There is no fallback to the current target or
+global account/pin. A missing frozen pin fails closed with `pending_trust`; a
+mismatched frozen identity fails closed with `identity_mismatch`; an
+incomplete managed binding fails with `incomplete_binding`. Reload, cache
+eviction, reconnect and restart rebuild the dial target from the persisted
+identity, so old jobs keep their original account/pin and newly submitted jobs
+use the new configuration.
+
 Root mode resolves local environment, then recipe, then target default. An
 explicit local/recipe mode rejects conflicting request overrides.
 
@@ -374,7 +456,21 @@ explicit local/recipe mode rejects conflicting request overrides.
   private client (or the shared job) gets its own persistent writable copy from
   the template; concurrent writers to the same copy are serialized or rejected
   (a second job exits 75 before build/start). The selected home is mounted at
-  `/home/<container_user>`.
+  `/home/<container_user>`. The Dropbear host key is generated inside the
+  staging build sandbox, immediately moved to the protected operator-only
+  `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
+  `0600`, regular non-symlink) and deleted from the sandbox tree. Runtime binds
+  the identity directory read-only at `/computemcp-identity`; the sandbox
+  startscript and fingerprint read
+  `/computemcp-identity/dropbear_ed25519_host_key`. Build, start and configure
+  fail closed if a key is present in the template or any writable sandbox, the
+  protected key is missing/symlink/non-regular/wrong owner/mode not `0600`,
+  the identity directory is a symlink/non-`0700`/overlaps the sandbox or
+  writable root, or the protected path cannot be created. The agent account
+  cannot read or mutate the `0700`/`0600` identity directory. Sites unable to
+  guarantee protected storage and the read-only bind must disable fakeroot
+  container provisioning; never restore a shared key in a writable layer. The
+  legacy layout uses `<dirname(sandbox)>/identity/dropbear_ed25519_host_key`.
 - **`clean`** requires an operator-approved prepared SIF (`clean-image`) and its
   expected SHA-256 (`image-digest`, `sha256:<64 hex>`). The gateway verifies the
   regular non-symlink source and digest, materializes an immutable 0444
@@ -385,7 +481,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   file, digest mismatch, missing/incompatible account or conflicting explicit
   image/build setting fails closed; an inherited generic default is not an
   explicit conflict. Trusted provisioning must supply the scoped SSH identity;
-  a host key embedded in a shared SIF is never cloned.
+  a host key embedded in a shared SIF is never cloned. Clean mode keeps the
+  operator-prepared immutable SIF's own host identity within the SIF and does
+  not copy it to writable layers.
 - Docker/legacy handling is unchanged. Apptainer-only local settings on another
   runtime are rejected.
 
@@ -403,15 +501,118 @@ credentials.
 Queue `provision-env` login and compute lists are independently resolved per
 stage; `COMPUTEMCP_PROVISION_ENV` carries login hooks and the multi-line
 `COMPUTEMCP_COMPUTE_PROVISION_ENV` carries compute hooks. Environments cannot
-inject host code, and previews/inspection/drafts never run either hook.
+inject host code, and previews/inspection/drafts never run either hook. Hooks
+run in non-interactive Bash with a minimal environment. If a hook line starts
+with `module` and `type -t module` is undefined, the provision/job preflight
+fails closed with an actionable error naming the stage and the required
+explicit trusted site initialization line (for example
+`source /etc/profile.d/modules.sh`) before `module load`. Earlier hook lines
+can define the function; the full login environment is never inherited.
 
-Manifest JSON records target/queue/environment/deployment id/generation/recipe
-revision, root mode, container account, runtime, image/gpus/build-location,
-architecture and clean identity. It deliberately excludes the host pin; a
-rotated pin changes the deployment digest while image generation reuse remains
-possible. Submit/attach verify the manifest and clean artifact; mismatches fail
-closed with `manifest_missing`/`deployment_mismatch`. Cleanup/detach remains
-available.
+Manifest JSON uses format version 2 and records target/queue/environment,
+deployment id/generation, recipe revision, root mode, container account,
+runtime, image/GPUs/build location, architecture, clean identity, canonical
+source identity with `source_identity_verified`, `build_manifest_version`,
+`build_setup_digest`, `build_helper_revision` and `build_revision` (see
+[2.5](#25-build-manifest-v2-and-image-generations)). It deliberately excludes
+the host pin; a rotated pin changes the deployment digest while image
+generation reuse remains possible. Submit/attach verify the manifest and clean
+artifact; mismatches fail closed with `manifest_missing`/`deployment_mismatch`.
+Cleanup/detach remains available.
+
+Multi-node admission is not multi-node container launch. A request for
+`nodes > 1` reserves and charges all requested nodes, and CLI output plus
+MCP/HTTP results carry an additive `multi_node_scope` notice: the allocation
+reserves N nodes; the computeMCP container and relay launch on the first
+allocated node only; per-node container steps and system MPI are deferred.
+This wording is printed/applied before several nodes are charged (preview,
+submission confirmation, job/status and test/draft rendering) and does not
+change the allocation charge.
+
+### 5.1 Scheduler binding, state transitions and readiness
+
+- **Exact managed identity:** scheduler query, cancel and reconciliation receive
+  the exact managed job record rather than a numeric job id. Resolution uses
+  the unique managed id, target, cluster and generation; a legacy numeric
+  adapter is strictly target-scoped and rejects ambiguous matches instead of
+  returning the first row. Frozen target/cluster must agree with the route.
+- **One binding verifier:** known-ID observation, inspection, diagnosis,
+  accounting/terminal evidence and cancellation share one verifier requiring
+  cluster (when known), exact plain decimal `scheduler_id`, expected partition,
+  canonical job name `computemcp-<job_id>`, authenticated site user and the
+  durable comment/correlation token (kept internal; never in public results,
+  errors or logs). Accounting additionally requires submit identity and timing
+  evidence. Mismatches, duplicates, contradictory rows, array/step rows that
+  mention the managed binding, or recycled numbers fail closed with sanitized
+  codes such as `binding_mismatch`, `binding_not_found`, `ambiguous_binding`,
+  `accounting_unavailable`, `accounting_ambiguous`, `scheduler_unavailable` or
+  `permission_denied`; uncertain evidence retains quota and never transitions
+  to terminal or releases it. Cancellation verifies one unique matching row
+  immediately before the fixed `scancel <scheduler_id>`; mismatch, ambiguity
+  or error invokes zero cancels. Residual race: Slurm has no atomic
+  verify-and-cancel binding, so the numeric id could be recycled between the
+  verification query and `scancel`; the helper narrows but cannot eliminate
+  that window. Helpers without `managed_binding_v1` fail closed with
+  `unsupported_capability`; there is no numeric cancel fallback.
+- **Real rows and states:** the helper runs scheduler children with a fixed
+  `TZ=UTC` clean environment. The squeue projection separates `%r` reason from
+  `%N` node list (`%i|%T|%P|%j|%u|%C|%D|%M|%r|%N|%S`), accepts bounded real
+  Slurm host lists (comma groups, bracketed numeric ranges/items/strides; at
+  most 512 bytes, 64 groups, 64 range items and 18-digit range endpoints; never
+  expanded), and recognizes Slurm array/step id syntax (`42_1`, `42_[1-9]`,
+  `42_[1-9,12-14]`, `42.batch`, `42_1.0`, `42+1`) so unrelated rows are
+  ignored without failing recovery. A matching managed name/token on an
+  array/step row or malformed syntax fails closed. State normalization takes
+  the leading token, strips `+`, maps `CANCELED` to `CANCELLED`, ignores
+  ` by <uid>` and parenthetical suffixes; terminal states are `COMPLETED`,
+  `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`,
+  `BOOT_FAIL` and `DEADLINE`; pending are `PENDING`/`CONFIGURING`; running are
+  `RUNNING`/`COMPLETING`; `REQUEUED`, `SUSPENDED` and unknown states stay
+  charged until definitive evidence. Only the recognized bounded missing-job
+  response triggers a bounded own-user sacct fallback (`now-1days` binding
+  projection); outage, permission failure and ambiguous/missing accounting
+  stay distinct and never become terminal.
+- **Accounting evidence:** the helper normalizes timestamps to canonical UTC
+  ISO-8601 with explicit `Z` and preserved fractional precision, or `null` for
+  `Unknown`/unparseable. The gateway accepts only explicit `Z`/offset ISO or
+  numeric epoch; missing/unparseable times are unknown/unavailable, never
+  affirmative. Evidence requires submit identity (`JobName`/`Comment`),
+  scheduler id/partition/user/cluster, order (`submit <= start <= end` with
+  tolerance) and bounds against record admission/terminal time. A
+  cancellation-before-start (`start = null`) is accepted only for a definitive
+  normalized `CANCELLED` row with submit/end and identity. Empty accounting is
+  available-empty; conflicting, duplicate or insufficient rows are unavailable.
+  Quota releases exactly once on definitive terminal state.
+- **Serialized transitions and readiness:** lifecycle mutations carry a durable
+  record `revision`. Poll and reconciliation capture revision and identity
+  before scheduler I/O, then compare-and-swap under the record guard after the
+  I/O; stale observations are discarded instead of overwriting newer state.
+  `STOPPING` is never reverted by a late `PENDING`/`RUNNING` reply, terminal is
+  absorbing, stale `ready` generations are not published, and
+  `mark_ready`/`reattach_ready` reject `STOPPING`, terminal or stale-generation
+  publication. The gateway reloads the durable record before attach and never
+  holds pool/admission locks across scheduler RPCs. Public job responses
+  distinguish `scheduler_running` (non-terminal and starting/ready/stopping or
+  scheduler running class), `endpoint_published` (`ready` with a verified
+  relay/container endpoint) and `authenticated_ready` (endpoint published and
+  `auth_verified`, set only after a verified job dial); they also expose the
+  same three booleans under `readiness` with `state`. Scheduler `RUNNING` alone
+  does not prove the container sshd answers.
+- **Data/diagnostic separation:** the helper drains stdout and stderr
+  concurrently under one byte and time budget, parses machine records only from
+  stdout and sanitizes stderr separately into bounded `diagnostics`. Submission
+  requires exactly one unambiguous stdout acknowledgement; empty, multiple or
+  conflicting ids yield `inconclusive`/`submit_ack_malformed` with no retry.
+  `TEST_ONLY` parses the documented estimate into integer epoch
+  `estimated_start` (or `null`) and the helper records `estimate_status` as
+  `parsed`, `absent` or `unparseable`; an unavailable estimate is distinct from
+  an ignored one. Timeout/truncation kills the process group and exposes no
+  partial parseable data. The helper advertises parser version
+  `computemcp-slurm-ops-parser-v2`, `parser_versions` for
+  `squeue-delimited-v2`, `sacct-delimited-v2`, `squeue-binding-v2`,
+  `sacct-binding-v2` (plus `sinfo`, `sacctmgr` and `sbatch` versions) and the
+  additive capabilities `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate` and `build_manifest_v2`.
 
 ## 6. Host-key trust: accept-new and operator pins
 
@@ -441,8 +642,38 @@ trust are separate. A canonical queue-local environment owns its own
   revision; operators enroll through the gateway API or edit the reviewed local
   environment table and reload.
 - A canonical environment/job with no pin (pending trust) fails closed at
-  connection/attach until operator pin enrollment; automatic first-key exchange
-  over a live job stream is not implemented. Do not relax to `"off"` as a workaround.
+  connection/attach (`pending_trust`) until a pin is verified; automatic
+  first-key exchange over a live job stream is not implemented. Do not relax to
+  `"off"` as a workaround.
+- **Pending-trust bootstrap for an existing allocation:** config pin
+  enrollment alone does not make an already-submitted pinless job dialable,
+  because that job froze `host_key_sha256 = null` in its deployment identity at
+  admission. The complete flow for an existing job is the explicit
+  operator/admin-only, atomic, one-time API
+  `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+  fingerprint, *, client=None)`; no HTTP route, CLI subcommand or MCP tool
+  exposes it by design (`client=None` is the local operator path; otherwise
+  `client.is_admin` or the reserved operator principal is required). It
+  requires a canonical v2 target with `host_key_check = "accept-new"` and no
+  target pin/known_hosts, a valid `SHA256:...` fingerprint, an environment pin
+  absent or equal to the fingerprint (mismatch is `binding_conflict`),
+  a record matching target/queue/environment, an active (not
+  stopping/terminal) job with a scheduler id, and a frozen deployment identity
+  equal to the current resolved environment identity excluding only the host
+  pin. Stale, conflicting or non-pending jobs fail closed with
+  `stale_generation`, `binding_conflict`, `not_pending`,
+  `scheduler_id_required`, `binding_incomplete` or `invalid_fingerprint`
+  before configuration is touched. It commits the pin through the existing
+  atomic config write-back, CAS-binds that exact record (pin,
+  `deployment_binding_digest`, adoption marker/timestamp, auth reset), and
+  invalidates only that job's cached forward, connection, sessions and files
+  without `scancel` or touching another job or the route pin. A retry with the
+  same fingerprint is idempotent; a different fingerprint or generation
+  conflicts. After binding, the same job dials the verified pin without
+  resubmission, including after restart, and its readiness still exposes the
+  separate scheduler/endpoint/authenticated phases. Sites that cannot
+  guarantee operator pin handling must require verified pins before admission
+  (disable pending trust); never relax host-key verification.
 - Rotating/recreating a container changes its key: verify the new fingerprint
   and replace only that local environment's pin, then reattach/refresh. Old
   jobs reattach to their stored deployment identity and pin; stale generations
@@ -472,7 +703,7 @@ New or extended selectors:
 | `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
 | `job-diagnose JOB_ID` | adds `--environment ENV` (must match the schema-3 record). |
 | `approve REQUEST_ID` | v2 tree flags: `--access-json JSON` (alias `--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. Legacy grant flags cannot be mixed with access flags. |
-| `config-migrate-environments` | `--config PATH` (or global `--config`), `--output NEW_DIRECTORY`, `--json`; offline only, never contacts the gateway. |
+| `config-migrate-environments` | `--config PATH` (or global `--config`), `--output NEW_DIRECTORY`, `--json`; offline only, never contacts the gateway. Writes via unique staging and no-replace publication. |
 
 `--environment` uses the same literal name grammar as target names
 (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`), with wildcards rejected locally before
@@ -480,8 +711,12 @@ any HTTP call. `status`/`clients`/`client` render sanitized `effective_rights`
 and `usage` blocks when the gateway supplies additive v2 fields. Preview text
 adds `environment`, `deployment_id`, `defaults_origin`, `requested_selectors`
 and `usage`; job output adds safe selection fields and never prints
-`deployment_identity`. Legacy targets reject `--environment` with
-`invalid_request` rather than silently ignoring it.
+`deployment_identity` or the correlation token. For `nodes > 1`, preview,
+submission confirmation, status and test/draft rendering add the
+`multi_node_scope` notice (allocation reserves N nodes; container/relay launch
+on the first allocated node only; per-node container steps and system MPI are
+deferred). Legacy targets reject `--environment` with `invalid_request` rather
+than silently ignoring it.
 
 Approval example:
 
@@ -509,10 +744,15 @@ accepted on six tools:
 - `computeMCP_job_diagnose(job_id, environment?)`
 
 Their closed input schemas (`additionalProperties: false`) still reject unknown
-fields, including `preset`, before any HTTP call. There is no MCP tool for
-configuration writes, migration, reload, ACL application, unredacted export or
-raw scheduler argv. Hidden target/queue/environment names and absent names
-return the same not-found error.
+fields, including `preset`, before any HTTP call. Public job responses
+(`computeMCP_job_start`, `computeMCP_job_status`, `computeMCP_job_list`) add the
+three readiness booleans (`scheduler_running`, `endpoint_published`,
+`authenticated_ready`) and `readiness`; multi-node preview/start/test/draft
+results carry additive `multi_node_scope` when nodes exceed one. There is no
+MCP tool for configuration writes, migration, reload, ACL application,
+unredacted export, host-key enrollment/adoption (`adopt_pending_job_host_key`
+is operator API only) or raw scheduler argv. Hidden target/queue/environment
+names and absent names return the same not-found error.
 
 Capabilities (`slurm_capabilities` / `GET /targets/{target}/slurm-capabilities`)
 keep `version = 1` and add `capability_version = 2`, `queue_environments`,
@@ -545,9 +785,27 @@ V2 error mapping additions: `environment_quota_exceeded` → 409,
 `unsupported_history` → 409, `acl_not_in_fragment` → 400; existing
 `shared_create_denied` (403), `pool_state_unpriced` (503), `not_found` (404,
 identical for hidden/absent objects), `invalid_request` (400), `plan_invalid`
-(422) and rate-limit `Retry-After` behavior remain. Canonical v2 preset/binding
-fields are rejected 400 before dispatch. Shared v2 pins the queue default
-environment and rejects differing environment/overrides/root/home.
+(422) and rate-limit `Retry-After` behavior remain. `state_corrupt` (and other
+unavailable store states) map to 503; admission stays blocked until state is
+reconciled. Job-scoped exec/session/file dials on a non-dialable managed job
+return 409 with `job ... is not ready (state ...)` for states such as
+`pending_trust`, `identity_mismatch` or `incomplete_binding`; a pending-trust
+prerequisite is resolved only by the operator-only API above, never by an
+agent route. Scheduler observation failures persist sanitized
+`scheduler_status`/`scheduler_code` on the record (for example
+`binding_mismatch`, `binding_not_found`, `accounting_unavailable`,
+`scheduler_unavailable`, `permission_denied`, `unsupported_capability`) and
+never transition state or release quota; public projections omit
+`comment`/correlation token. Public job responses add
+`scheduler_running`/`endpoint_published`/`authenticated_ready` and `readiness`,
+and multi-node preview/start responses add additive `multi_node_scope`.
+Preview/status derive usage from one validated store snapshot; when the scan is
+incomplete they return `quota_available: false`,
+`quota_remaining: {"unavailable": true, "code": "state_corrupt"}` and
+`usage: {"unavailable": true, "code": "state_corrupt"}` with no numeric/zero
+capacity counters (never `[]` zero usage). Canonical v2 preset/binding fields
+are rejected 400 before dispatch. Shared v2 pins the queue default environment
+and rejects differing environment/overrides/root/home.
 
 Installers reject fragments containing `config-version` (`invalid_fragment`) or
 `clients` (`acl_not_in_fragment`); ACL patches stay separate and are never
@@ -578,9 +836,16 @@ Behavior:
 
 - Default is report-only: no file is created or modified, no gateway/network
   access occurs, and no reload or live probe runs. `--output NEW_DIRECTORY`
-  writes exactly `<NEW_DIRECTORY>/gateway.v2.toml` (0700 directory, 0600 file,
-  `O_EXCL`) only into a new or empty real directory; existing files, non-empty
-  directories, symlinks and symlinked ancestors are refused. It never overwrites.
+  writes exactly `<NEW_DIRECTORY>/gateway.v2.toml` only into a new or empty
+  real directory; existing files, non-empty directories, symlinks and
+  symlinked ancestors are refused. The writer stages a unique `0600` temporary
+  file in the target directory (short writes and write failures abort), then
+  publishes atomically with a no-replace hardlink (`EEXIST` if a competing
+  writer won; never overwrites or unlinks the competing output). Cleanup
+  removes only files/directories this invocation created and still owns
+  (device/inode match), including post-validation failure; a caller-supplied
+  existing directory keeps its original mode, while a newly created directory
+  is `0700` and the candidate file `0600`.
 - The candidate is validated with the real loader before and after write and is
   compared with the old effective plan, rendered sbatch/srun argv, grants and
   limits, resource cost, deployment path roots and trust for representative
@@ -634,6 +899,18 @@ Behavior:
   login or fallback). Upgrading the gateway before helpers is safe in
   compatibility mode; enable v2 only after compatible helper/manifest
   preflight.
+- Managed known-ID observation/cancellation additionally requires the helper
+  capability `managed_binding_v1`; a helper reporting `false`/missing fails
+  closed (`unsupported_capability`, zero `scancel` calls) with no numeric
+  fallback. Build generation compatibility uses `build_manifest_v2`: frozen
+  legacy settings without all three `COMPUTEMCP_BUILD_*` keys remain v1
+  manifest compatible for old-job reattach; new builds require manifest version
+  2, mixed/partial build settings fail closed, and helper protocol 1, renderer
+  `computemcp-slurm-renderer-v1` and bundle revision 1 are unchanged.
+- Legacy v1 single-container and legacy target paths keep their previous dial,
+  state and accounting behavior; new serialized CAS/readiness/binding checks
+  apply to durable managed jobs and canonical v2 jobs without relabeling old
+  records (new record fields default safely).
 - Legacy unprofiled Slurm targets either stay versionless or migrate to one
   reviewed canonical queue; they never receive new Slurm queue access through a
   legacy wildcard. Legacy deployment directories are never auto-deleted.
@@ -668,6 +945,29 @@ Behavior:
   digest and never downgrades to a writable build. Host-key pins live only in
   the declaring queue-local environment table; never copy target pins into
   recipes or new queues, and never expose or clone a host key embedded in a SIF.
+- Protected container host identity is outside writable layers: the fakeroot
+  Dropbear key lives in the `0700`/`0600` operator-only
+  `<image-dir>/identity/dropbear_ed25519_host_key`, is bound read-only at
+  `/computemcp-identity`, and fails closed if missing, unsafe or overlapping a
+  writable tree. Sites unable to guarantee that boundary must keep fakeroot
+  provisioning disabled. Clean mode uses the prepared SIF's own identity.
+- Managed job dials use the frozen container account and pin for both direct
+  and mux paths; an old job never falls back to a current target default, and
+  a missing pin fails closed. Pending-trust binding of an existing job is an
+  atomic, one-time operator/admin-only API action (`adopt_pending_job_host_key`)
+  with no HTTP/CLI/MCP exposure; no relaxed host-key mode or key copy is
+  allowed. Scheduler binding checks retain quota on uncertainty, never invoke
+  `scancel` on mismatch, drop comment/correlation tokens from public output,
+  and accept only explicit-timezone/epoch accounting evidence. The residual
+  scheduler verify-to-cancel race is documented, not assumed away.
+- Hook execution uses a minimal non-interactive Bash environment and never
+  inherits the login environment. A bare `module` without explicit trusted
+  initialization fails closed before build/submit/start.
+- Preview/status and inspection derive capacity from one validated store
+  snapshot; unreadable state reports `unavailable` with `state_corrupt` and no
+  numeric remaining capacity rather than zero usage. Runner output separates
+  machine stdout from sanitized stderr diagnostics so a site warning cannot
+  manufacture submission uncertainty.
 - Site isolation gates remain mandatory: untrusted container code must not
   authenticate directly to Slurm, reach scheduler sockets, modify trusted
   helpers/state or read other clients' homes. PATH shims are not enforcement.
@@ -686,9 +986,11 @@ Behavior:
 | Draft lifetime / live drafts / revisions | 30 min / 8 per principal per source, 16 total / 8 |
 | Test attempts / min interval | 5 per draft lifetime / 15 s; rate limits remain per pool/principal |
 | Queue `max-time` / `default-time` | Required exact whole-minute durations; `default-time <= max-time` |
-| Environment seed/revision hashes | `sha256:` recipe build revision hashes target/queue/environment recipe identity without the host pin; deployment digest includes the local pin |
+| Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin |
+| `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
+| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v2`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; prepare/read parser versions in `parser_versions` |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
-| Job record schema | New canonical records persist schema 3 with frozen environment/deployment identity; legacy schema 1/2 records remain readable and are never relabeled |
+| Job record schema | New canonical records persist schema 3 with frozen environment/deployment identity; legacy schema 1/2 records remain readable and are never relabeled. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest` and one-time host-key adoption marker/timestamp |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
 
 ## 12. Rollback
@@ -712,7 +1014,14 @@ Roll back v2 by stopping new work while keeping observation and cleanup:
    patches under operator review; reload explicitly.
 5. For a rejected draft/installer change, use the installer's rollback output or
    restore the backup config/include, remove the added fragment and reload. ACL
-   changes and host pin enrollment are manual operator actions.
+   changes and host pin enrollment/adoption are manual operator actions. A
+   one-time `adopt_pending_job_host_key` call commits both the config pin and
+   the record binding/digest; to revert the pin, restore the reviewed config and
+   reload, but never mutate a non-pending/terminal record or delete the job
+   record. Old image generations remain intact for running jobs; do not remove
+   them while referencing jobs exist, and do not restore a shared host key into
+   a writable sandbox. If protected identity storage cannot be guaranteed,
+   disable fakeroot provisioning rather than weakening the check.
 
 Operator actions for stuck states: keep state; use stable managed identity,
 correlation token and sanitized scheduler evidence for reconciliation. Missing
@@ -738,12 +1047,52 @@ Operator-only site validation, separate from repository tests:
   `storage-root` and `home_base`; confirm login and compute nodes see the same
   sandbox paths and shared storage.
 - Verify scheduler `sinfo`/`squeue`/`sacct`/`sacctmgr` output formats and site
-  wrappers, `sbatch --test-only` behavior, account/QoS pairs and site-default
-  syntax, pool coverage (every physical-capacity user enrolled), and that
-  native scheduler limits agree with gateway accounting.
-- Verify helper/manifest `environment_support` negotiation, protected settings
-  and manifest verification, clean SIF/account verification, generation and
-  writable locks, and that a second concurrent writer is refused or serialized.
+  wrappers, including real pending reasons, multi-node hostlist ranges, array
+  and step rows from other users, cancellation suffixes (`CANCELLED by <uid>`,
+  `CANCELED`, `DEADLINE`, `BOOT_FAIL`), purged-job missing-id stderr, `sacct`
+  submit identity (`JobName`/`Comment`/`Submit`) and missing/unknown accounting
+  behavior. Confirm the helper's fixed `TZ=UTC` matches how the site's Slurm
+  renders zone-less local timestamps; validate captured sanitized scheduler
+  output offline before enabling. Verify `sbatch --test-only` behavior,
+  account/QoS pairs and site-default syntax, pool coverage (every
+  physical-capacity user enrolled), and that native scheduler limits agree with
+  gateway accounting.
+- Verify helper/manifest negotiation for `environment_support`,
+  `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
+  `build_manifest_v2`, parser versions, protected settings and manifest v2
+  verification, clean SIF/account verification, generation and writable locks,
+  and that a second concurrent writer is refused or serialized. Confirm an old
+  helper fails closed for managed known-ID observe/cancel and new builds.
+- Verify module initialization in both trusted stages: hooks run in
+  non-interactive Bash with a minimal environment, so each stage that calls
+  `module` must first run its explicit site initialization line (for example
+  `source /etc/profile.d/modules.sh`). Test a fixture where `module` is not
+  pre-defined and confirm the fail-closed message before build/submit; do not
+  inherit the full login environment as a workaround.
+- Verify the protected host identity boundary on a controlled deployment:
+  `<image-dir>/identity/dropbear_ed25519_host_key` is operator-owned regular
+  `0600` in a `0700` directory outside templates/writable sandboxes, bound
+  read-only at `/computemcp-identity`, and unreadable/unwritable by the agent
+  account. Confirm the fail-closed checks and the documented disable path for
+  sites that cannot guarantee it. Also verify the actual resolved
+  `container_user` (not only a numeric non-root UID) can use its home, and
+  exercise a cold-cache first compute-node build, a second client on the same
+  recipe, rebuild/rotation, missing source and interrupted publication. Confirm
+  existing homes/storage remain isolated and old generations still serve
+  running jobs.
+- Verify pending-trust operation: with no fixed pin or `accept-new` operation,
+  a pinless job refuses dial (`pending_trust`); the operator-only
+  `adopt_pending_job_host_key` flow binds exactly that pending
+  deployment/generation once, invalidates only its resources, survives restart
+  and rejects stale/conflicting evidence. Confirm no HTTP/CLI/MCP route exposes
+  it and that sites unable to handle operator pins disable pending trust and
+  require pins before admission. Confirm the residual verify-to-scancel race
+  and binding/accounting failure handling (quota retained, zero cancel calls on
+  mismatch) match the site's scheduler behavior.
+- Verify multi-node admission messaging before charging several nodes: CLI
+  preview/submit/status and MCP results state that the allocation reserves N
+  nodes while the container and relay launch on the first allocated node only,
+  with per-node container steps and system MPI deferred.
 - Pilot read-only inspection first, then authorized test-only on a small known
   shape, then one bounded managed canary under separate explicit approval with
   accounting, cleanup and cancellation checks. Sites unable to enforce
@@ -768,19 +1117,33 @@ Unsupported/deferred at this revision:
   multi-preset identities, split/multi-queue environment identities, homes or
   deployment directories; no automatic home chown/copy/delete or key cloning.
 - No HTTP route or CLI subcommand for queue-local host pin enrollment at this
-  revision; use the gateway API/operator config edit. Automatic first-key
-  exchange during managed job attach is not implemented; enroll the pin first.
+  revision; use the gateway API/operator config edit. Pending-trust bootstrap
+  for an existing pinless job is also operator-only by design:
+  `Gateway.adopt_pending_job_host_key(...)` is not exposed on HTTP/CLI/MCP and
+  never relaxes host-key verification. Automatic first-key exchange during
+  managed job attach is not implemented; enroll the pin before admission, use
+  the operator-only one-time adoption API for an already-submitted pinless job,
+  or disable pending trust and require a verified pin before submission.
 - No automatic clean/fakeroot downgrade, no missing-SIF fallback, no retry as a
   legacy/root/ubuntu account, no data deletion on rebuild.
 - No MCP/config-write/install/reload/migration tool; no raw scheduler options or
   scripts; no multi-node per-node container steps or system MPI (multi-node
-  plans use the first allocated node's container/relay as before).
+  admission charges all requested nodes, while the container/relay launch on
+  the first allocated node only and results carry `multi_node_scope`).
+- Fakeroot container provisioning stays disabled on sites that cannot provide
+  protected operator-only host-identity storage and the read-only
+  `/computemcp-identity` bind; a shared key in a writable sandbox is never
+  restored.
 
 ## 14. Acceptance coverage summary (QE01–QE23)
 
 The repository integration and module tests cover the following follow-up
 acceptance behaviors with fake schedulers, temporary stores and synthetic keys.
-The current status matrix lives in `docs/acceptance-matrix.md`.
+The row-by-row status matrix lives in `docs/acceptance-matrix.md`; its review
+remediation updates (findings 01–12) are maintained there by the
+documentation/acceptance owner. Remediation regression coverage adds
+`tests/test_r3_gateway.py`, `tests/test_r3_inspect.py`, `tests/test_r3_build.py`
+and the binding/state/accounting helper suites.
 
 | ID | Covered behavior |
 |---|---|
@@ -790,20 +1153,20 @@ The current status matrix lives in `docs/acceptance-matrix.md`.
 | QE04 | Two users, local/inherited environments, dotted aliases, wildcards, cache/pagination; no second-entry access or hidden-name disclosure. |
 | QE05 | Deny privileged local keys, injected scheduler parameters and ambiguous legacy/canonical merges; reload atomic; no bypass or shell input. |
 | QE06 | Concurrent benchmark/development requests competing for the last queue slot; exactly one dispatch, one bucket, same pool after restart. |
-| QE07 | Same recipe on two queues, rotated pin, stale generation, direct and mux reconnect; isolated paths/keys and original-deployment reattach. |
-| QE08 | Distinct login/compute hooks and builds, offline preview and scheduler-only test; correct stage/path, never builds/runs hooks/submits. |
+| QE07 | Same recipe on two queues, rotated pin, stale generation, direct and mux reconnect; isolated paths/keys and original-deployment reattach; build manifest v2 generation changes only for selected build-stage setup/helper/source-identity/`build-revision`, with old generations retained and protected host identity outside writable layers. |
+| QE08 | Distinct login/compute hooks and builds, offline preview and scheduler-only test; correct stage/path, never builds/runs hooks/submits; explicit module initialization preflight, atomic staged image publication/interrupted staging and manifest v2 verification. |
 | QE09 | Agent draft on a discoverable non-submittable partition; canonical local config, pending trust marked, no install or grants. |
 | QE10 | Offline migration of a single binding/include graph/explicit grants; effective plan, ACL, cost, path and pin preserved; no live writes. |
 | QE11 | Multi-preset shared identity, implicit base, changed defaults and unresolved aliases produce blocking reports; no key cloning or silent changes. |
 | QE12 | Old CLI/MCP on legacy, preset on migrated target and unsupported gateway: old semantics preserved or explicit failure; flags never dropped. |
-| QE13 | Replay across reload/migration, lost ack, revoked user, pending job and rollback; no duplicate, no quota release on uncertainty, cleanup works. |
+| QE13 | Replay across reload/migration, lost ack, revoked user, pending job and rollback; no duplicate, no quota release on uncertainty, cleanup works; exact record scheduler query/cancel, serialized poll/stop/reconcile/ready CAS, boundary/accounting evidence and unavailable snapshot reporting. |
 | QE14 | CLI, HTTP and MCP parity on the same normalized fixtures; equal plans, costs, errors, filtered inventory and documented help. |
 | QE15 | Legacy unprofiled environment, Docker and prior shared jobs keep old loader, addressing, pins, idle policy and home isolation. |
-| QE16 | Two container accounts behind one route, precedence, invalid/root user, mismatched SIF and reattach; route user unchanged and fail closed. |
+| QE16 | Two container accounts behind one route, precedence, invalid/root user, mismatched SIF and reattach; route user unchanged and fail closed; frozen per-job `container_user`/pin dial identity direct+mux across reload/evict/reconnect, and operator-only one-time pending-trust host-key adoption without resubmission. |
 | QE17 | Explicit `home_base`/fallback, separate clients/queues/environments, shared/`clean_home`, traversal and rebuild; mounted account home persists. |
 | QE18 | Fixed clean/fakeroot across HTTP/MCP/CLI, missing artifact, bad digest, temporary writes and concurrent sandbox users; no downgrade or cross-write. |
 | QE19 | Empty stub with/without matching client entry; defaults, guessed alias, shared, direct HTTP and test yield only authorized inspection/draft; no allocation. |
 | QE20 | Stub test grant, missing pair, hidden association and activation; only authorized test-only probes; becoming runnable grants no submission. |
 | QE21 | Race across V100 environments/H100 under example caps, restart and lower caps; inheritance and zero semantics enforced. |
-| QE22 | Split includes, credentials, legacy quotas, dotted grants, wildcard, aliases and unpriced history; no expansion/duplicate counters/secret disclosure; blocking conversion. |
+| QE22 | Split includes, credentials, legacy quotas, dotted grants, wildcard, aliases and unpriced history; no expansion/duplicate counters/secret disclosure; blocking conversion; migration writer unique staging/no-replace/ownership cleanup preserving caller directory modes; preview/status unavailable state reporting. |
 | QE23 | Complete v2 fixture through real loader, approval UI/CLI and reload; mixed ACL/schema and misspelled stub keys rejected atomically; legacy suite passes. |

@@ -885,7 +885,10 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #
 # [targets.myTargetHost-v2.bundle]
 # source = "computemcp-container"
-# provision-env = ["module load apptainer"]
+# # Hooks run in non-interactive Bash with a minimal environment. Initialize the
+# # site module system explicitly in each trusted stage; a bare `module` fails
+# # closed. Never inherit the full login environment.
+# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 #
 # [targets.myTargetHost-v2.container]
 # runtime = "apptainer"
@@ -920,11 +923,17 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # and gpus = [] explicitly clears inherited GPU vendors. Recipes cannot carry
 # host_key_sha256, private keys, host-home paths, allocation defaults or
 # scheduler/queue policy. A recipe is not independently runnable or authorized.
+# Optional recipe/local `build-revision` (safe token, default "0"; local scalar
+# overrides recipe) feeds build manifest v2 with selected build-stage setup
+# digest, build helper revision, architecture and canonical source identity;
+# mutable OCI tags stay source_identity_verified=false. It is the explicit
+# rebuild/rotation token and is independent of host pin rotation.
 # [targets.myTargetHost-v2.environments.development]
 # image = "docker://ubuntu:24.04"
 # gpus = ["nvidia"]
 # container_user = "developer"
 # build-location = "login"
+# build-revision = "recipe-2026-01"
 #
 # Full runnable queue Q with policy, node shape, independent login/compute
 # hooks, optional Q.test and queue-local environments. Stubs are empty tables
@@ -950,13 +959,14 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # memory = "300000M"
 #
 # [targets.myTargetHost-v2.queues.gpu-v100.provision-env]
-# login = ["module load apptainer"]
-# compute = ["module load apptainer", "module load openmpi/4.1"]   # multi-line allowed
+# login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+# compute = ["source /etc/profile.d/modules.sh", "module load apptainer", "module load openmpi/4.1"]   # multi-line allowed
 #
 # [targets.myTargetHost-v2.queues.gpu-v100.environments.development]
 # architecture = "x86_64"
 # root_mode = "fakeroot"
 # host_key_sha256 = "SHA256:REPLACE_WITH_ENVIRONMENT_CONTAINER_KEY"
+# build-revision = "dev-rebuild-2026-01" # optional local override; rotates generation
 # gpus-per-node = 1
 # walltime = "02:00:00"
 #
@@ -965,8 +975,23 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # sandbox build, no downgrade). fakeroot uses a protected generation template
 # plus isolated per-client/shared persistent writable roots; homes are keyed
 # by client and persist across generations. Paths: S/<target>/queues/<queue>/
-# environments/<environment>/{images,<gen>/sandbox|base.sif|manifest.json,
-# writable/<gen>/{agents/<client>,shared}/sandbox,home/{agents/<client>,shared}}.
+# environments/<environment>/{images,<gen>/sandbox|base.sif|manifest.json|
+# identity/dropbear_ed25519_host_key,writable/<gen>/{agents/<client>,shared}/
+# sandbox,home/{agents/<client>,shared}}.
+# Manifest v2 records format_version/build_manifest_version 2, selected
+# build-stage setup digest, build helper revision, architecture, canonical
+# source_identity/source_identity_verified and build_revision, excluding the
+# host pin. Builds stage under `.staging-<generation>.XXXXXX` and publish
+# atomically to images/<generation> under `.generation-<generation>.lock`;
+# interrupted staging is not reused, partial/incompatible generations fail
+# closed, old generations remain for running jobs, and helper capability
+# `build_manifest_v2` gates new builds (old frozen settings without all three
+# COMPUTEMCP_BUILD_* keys stay legacy v1 compatible for old-job reattach).
+# Fakeroot host identity is moved out of the sandbox to the operator-only
+# `<image-dir>/identity/dropbear_ed25519_host_key` (0700 dir, 0600 key),
+# bound read-only at /computemcp-identity; build/start/configure fail closed if
+# missing/unsafe or overlapping writable layers. Sites unable to guarantee it
+# disable fakeroot provisioning; never restore a shared key in a writable tree.
 # [targets.myTargetHost-v2.queues.gpu-v100.environments.benchmark]
 # architecture = "x86_64"
 # container_user = "runner"
@@ -1045,10 +1070,36 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # - Drafts with pending trust omit host pins, hooks, secrets and protected
 #   paths; they never install or grant access. Pending trust must be resolved
 #   by operator pin enrollment before a canonical job can run.
+# - Enrolling the config pin alone does NOT bind an already-submitted pinless
+#   job (its frozen deployment identity kept host_key_sha256=null). The
+#   operator-only atomic one-time API
+#   Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+#   fingerprint, client=...) commits the config pin and binds that exact pending
+#   deployment/generation once, invalidates only its cached forward/sessions/
+#   files without scancel, and rejects stale/conflicting/terminal/stopping or
+#   missing-scheduler-id evidence (stale_generation, binding_conflict,
+#   not_pending, scheduler_id_required). No HTTP/CLI/MCP route exposes it by
+#   design. A pinless job fails closed with pending_trust; never relax host-key
+#   checking ("off"). Sites unable to handle operator pins require pins before
+#   admission and disable pending trust.
+# - Per-job dial and readiness: canonical jobs use frozen container_user+pin for
+#   direct and mux with no current-target fallback (identity_mismatch/
+#   incomplete_binding fail closed). Public job responses add scheduler_running,
+#   endpoint_published, authenticated_ready and readiness (auth_verified only
+#   after verified dial); poll/stop/reconcile/ready transitions use record
+#   revision CAS so stopping never reverts and stale endpoints are not
+#   published. Preview/status with an unreadable store snapshot return
+#   unavailable state_corrupt with no numeric/zero capacity, never [] zero
+#   usage. Multi-node results add multi_node_scope: allocation reserves N
+#   nodes; container/relay launch on the first allocated node only (per-node
+#   steps/system MPI deferred).
 #
 # Migration (`config-migrate-environments`) is operator-only, offline and
 # report-only by default; --output writes a validated candidate only into a new
-# or empty directory and never overwrites. It preserves legacy effective plans,
+# or empty directory and never overwrites (unique 0600 staging temp file,
+# no-replace hardlink publication, cleanup only of artifacts this invocation
+# created and still owns by dev/ino match; existing caller directory modes are
+# preserved, new dir 0700 and candidate file 0600). It preserves legacy effective plans,
 # ACLs, costs, paths (reported as path_changes) and pins, blocks wildcards,
 # implicit base/multi-preset identities, unresolved aliases, visibility
 # mismatches and unpriced/unmapped historical charges, and never copies tokens
@@ -1064,8 +1115,14 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   (never ignore and submit). Legacy targets reject --environment. Old request
 #   IDs replay only on identical intent; schema 1/2 records stay readable and
 #   canonical replay against pre-schema-3 records fails closed.
-# - v2 requires a compatible gateway/helper (`environment_support`); an old
-#   helper returns explicit unsupported with no fallback. Roll back by freezing
+# - v2 requires a compatible gateway/helper (`environment_support`,
+#   `managed_binding_v1`, `build_manifest_v2`); an old helper returns explicit
+#   unsupported/binding failure with no numeric cancel fallback. Helper
+#   capabilities also include stdout_stderr_separated and test_only_estimate;
+#   parser version is computemcp-slurm-ops-parser-v2 with parser_versions for
+#   squeue-delimited-v2, sacct-delimited-v2, squeue-binding-v2 and
+#   sacct-binding-v2; scheduler children run with fixed TZ=UTC and stdout/
+#   stderr are drained separately. Roll back by freezing
 #   new admissions/probes, reconciling/draining active jobs, then restoring
 #   compatible config/clients; never restore a stale quota snapshot over live
 #   allocations, never delete job state/deployment directories, and keep the
@@ -1073,4 +1130,5 @@ client_key = "/home/USER/.ssh/computemcp_container"
 #   config-write, no secrets/hooks/pins in drafts, no privileged local keys or
 #   scheduler injection, hidden/absent names indistinguishable. Site-dependent
 #   checks are fake-tested only; complete the site checklist before enabling.
-#   Unsupported/deferred scope and QE01-QE23 summary: docs/config-v2.md.
+#   Unsupported/deferred scope and QE01-QE23 summary: docs/config-v2.md. The
+#   row-by-row status matrix is docs/acceptance-matrix.md.

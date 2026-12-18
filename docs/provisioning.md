@@ -49,7 +49,7 @@ host_key_algorithms = ["ssh-ed25519"]
 source = "computemcp-container"
 # deploy-dir = "$HOME/computemcp/bundle"    # default: <container.storage-root>/bundle
 # auto-deploy = true                        # default; false pins the deployed copy
-# provision-env = ["module load apptainer"] # one shell line per array entry
+# provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"] # site init first; one shell line per entry
 
 [targets.example.container]
 runtime = "apptainer"                       # or "docker"
@@ -80,7 +80,7 @@ A reconnect with an unchanged bundle skips the upload (content hash marker);
 | `source` | string | `computemcp-container` or legacy alias `computemcp-slurm`. Both map to the same shipped directory. |
 | `deploy-dir` | string | Remote absolute directory on shared storage. Default: `<container.storage-root>/bundle`. Must be visible to **both** login and compute nodes. |
 | `auto-deploy` | bool | `true` (default) re-uploads when the content marker differs; `false` pins the copy already on the login node. |
-| `provision-env` | list of strings | Each entry is one shell line, run before the container runtime is used: once on the login node before the build, and again inside the container-start path on the job node. |
+| `provision-env` | list of strings | Each entry is one shell line, run before the container runtime is used: once on the login node before the build, and again inside the container-start path on the job node. Hooks execute in non-interactive Bash with a minimal environment; if a line calls `module`, an earlier line must initialize the site module system (for example `source /etc/profile.d/modules.sh`). A bare `module` without initialization fails closed before build/start with an actionable message; the full login environment is never inherited. |
 
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
@@ -131,12 +131,19 @@ combinations are unchanged. Managed profiles, inspection, drafts and
 `sbatch --test-only` use the typed operations helper through fixed argv or mux
 protocol version 3 (minimum compatible version 2) over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
-protocol 1, renderer revision `computemcp-slurm-renderer-v1` and parser
-version, and participates in the bundle content digest so an upgraded bundle is
-redeployed on the next connect. Mux mode carries typed `INSPECT`, `TEST_ONLY`,
-`SUBMIT`, `OBSERVE` and `CANCEL` streams on the existing single channel; a
-version-2 peer keeps legacy relay and reports typed operations as unsupported.
-The gateway's state root needs no storage shared with the login node; see
+protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
+`computemcp-slurm-ops-parser-v2` with per-scheduler `parser_versions`, and
+additive capabilities `environment_support`, `managed_binding_v1`,
+`stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; it
+participates in the bundle content digest so an upgraded bundle is redeployed
+on the next connect. Mux mode carries typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
+`OBSERVE` and `CANCEL` streams on the existing single channel; a version-2
+peer keeps legacy relay and reports typed operations as unsupported. The
+helper drains stdout/stderr concurrently under one byte/time budget, parses
+machine records only from stdout and sanitizes stderr into bounded diagnostics;
+an old helper without `managed_binding_v1` fails managed known-ID
+observe/cancel closed without numeric cancel fallback. The gateway's state root
+needs no storage shared with the login node; see
 [operations.md](operations.md).
 
 ### 1.3.1 Apptainer prerequisites
@@ -207,9 +214,12 @@ described in [config-v2.md](config-v2.md) and section 5 below.
 The gateway computes the allocation plan whenever a request carries `N > 1`
 nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`. The
 provisioning helper forwards the request to `sbatch` after validating the node
-count (`1..100000`). The existing provisioning lifecycle starts the container
-and relay on the first allocated node; per-node container steps and system MPI
-remain deferred.
+count (`1..100000`). Multi-node admission is not multi-node container launch:
+the allocation reserves and charges all requested nodes, while the existing
+provisioning lifecycle starts the container and relay on the first allocated
+node only; per-node container steps and system MPI remain deferred. CLI
+preview/submit/status and MCP results carry the additive `multi_node_scope`
+notice before several nodes are charged.
 
 ### 1.7 `build-location`
 
@@ -317,6 +327,16 @@ the resolved name is the same source of truth the gateway exports as
 `COMPUTEMCP_SSH_USER`, so the helper and the gateway dial disagree only when
 the operator sets `container_user` to a name the container has no account
 for. In that case every `exec` / file call fails with `502`.
+
+For canonical config v2 managed jobs, each job freezes its resolved
+`container_user` and host pin in its deployment identity at admission and
+builds one job-specific dial target from it. Both direct and mux container
+dials use that frozen account and pin with host-key verification on; they
+never fall back to the current target/global account or pin. Reload, cache
+eviction, reconnect and restart rebuild from persisted identity, so old jobs
+keep their original account/pin and new jobs use new config. A missing pin
+fails closed with `pending_trust`, and identity mismatch fails with
+`identity_mismatch`.
 
 ### 2.4 `host_key_sha256` pinning
 
@@ -581,7 +601,8 @@ let `D = S/<target>/queues/<queue>/environments/<environment>`:
 ```text
 D/images/<generation>/sandbox/                         protected build template
 D/images/<generation>/base.sif                         verified clean artifact
-D/images/<generation>/manifest.json                    immutable provenance
+D/images/<generation>/manifest.json                    immutable provenance (format v2)
+D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
 D/home/agents/<client>/                                default private home
@@ -604,8 +625,20 @@ D/home/shared/                                         default shared home
 - `root_mode` resolves local > recipe > target. `fakeroot` builds the protected
   generation template once under a lock, verifies its manifest and gives each
   client (or the shared job) an isolated persistent writable copy; a second
-  concurrent writer exits 75 before build/start. `clean` requires an
-  operator-prepared `clean-image` SIF and expected `image-digest`
+  concurrent writer exits 75 before build/start. The Dropbear host key is
+  generated inside the staging build sandbox, immediately moved to
+  operator-only `<image-dir>/identity/dropbear_ed25519_host_key` (`0700`
+  directory, `0600` regular non-symlink key) and deleted from the sandbox; the
+  identity directory is bound read-only at `/computemcp-identity` and the
+  sandbox startscript reads `/computemcp-identity/dropbear_ed25519_host_key`.
+  Build/start/configure fail closed if a key is present in the template or any
+  writable sandbox, the protected key is missing/symlink/non-regular/wrong
+  owner/mode not `0600`, the identity directory is a symlink/non-`0700`/
+  overlaps a writable tree, or the protected path cannot be created. The agent
+  account cannot read or mutate that identity directory. Sites unable to
+  guarantee protected storage and the read-only bind must disable fakeroot
+  provisioning; never restore a shared key in a writable layer. `clean` requires
+  an operator-prepared `clean-image` SIF and expected `image-digest`
   (`sha256:<64 hex>`), verifies regular non-symlink content and hash,
   materializes an immutable 0444 `D/images/<gen>/base.sif` if absent, verifies
   the prepared image account and runs with `--fakeroot --containall
@@ -613,7 +646,7 @@ D/home/shared/                                         default shared home
   build, no fakeroot/clean downgrade). A missing artifact, digest/account
   mismatch or explicit image/build conflict fails closed. A host key embedded
   in a shared SIF is never cloned; trusted provisioning supplies the scoped SSH
-  identity.
+  identity and clean mode keeps the SIF's own host identity.
 - Gateway → helper v2 settings add the frozen identity and protected paths.
   `bundle.environment_settings_for_plan` emits `COMPUTEMCP_QUEUE`,
   `COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
@@ -622,20 +655,42 @@ D/home/shared/                                         default shared home
   `COMPUTEMCP_WRITABLE_SANDBOX_DIR`, `COMPUTEMCP_HOME_BASE`,
   `COMPUTEMCP_SSH_USER`, `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
   `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
-  `COMPUTEMCP_PROVISION_ENV` (login hooks) and
-  `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line allowed).
-  Login and compute hooks are independently resolved from the queue
-  `provision-env` table; environments cannot inject host code. Previews blank
-  protected paths and hooks; they never expose pins, storage/home roots,
-  clean-image paths or credentials.
-- Manifests record target/queue/environment/deployment id/generation/recipe
-  revision, root mode, account, runtime, image/gpus/build-location,
-  architecture and clean identity, and deliberately exclude the host pin.
-  Submit and attach verify the manifest and clean artifact; mismatches return
+  `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
+  `COMPUTEMCP_BUILD_HELPER_REVISION`, `COMPUTEMCP_PROVISION_ENV` (login
+  hooks) and `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line
+  allowed). Login and compute hooks are independently resolved from the queue
+  `provision-env` table and execute in non-interactive Bash with a minimal
+  environment. A hook line that begins with `module` while `type -t module` is
+  undefined fails closed before build/submit/start with an actionable message
+  naming the stage and an explicit trusted init line (for example
+  `source /etc/profile.d/modules.sh`); earlier hook lines can define the
+  function and the full login environment is never inherited. Only the selected
+  build stage's hooks feed the build manifest v2 setup digest. Environments
+  cannot inject host code. Previews blank protected paths and hooks; they never
+  expose pins, storage/home roots, clean-image paths or credentials.
+- Manifests use format version 2 (`build_manifest_version = 2`) and record
+  target/queue/environment/deployment id/generation, recipe revision, root
+  mode, account, runtime, image/GPUs/build location, architecture, canonical
+  source identity with `source_identity_verified`, selected build-stage setup
+  digest, build helper revision and `build-revision`; the host pin is
+  deliberately excluded. Mutable OCI tags are recorded `verified = false`
+  (never content-verified); an OCI `@sha256:` ref or clean SIF with digest is
+  verified. `build-revision` (optional token default `"0"`, recipe value
+  overridden by local) is the explicit rebuild/rotation control. Builds stage
+  under a hidden same-filesystem
+  `.staging-<generation>.XXXXXX` directory and publish atomically to
+  `images/<generation>` under a generation lock; interrupted staging is left
+  untouched, existing generations verify manifest/digest and fail closed on
+  partial/incompatible artifacts, and old generations are retained for running
+  jobs (frozen jobs keep their original image dir). Submit and attach verify
+  the manifest and clean artifact; mismatches return
   `manifest_missing`/`deployment_mismatch` and fail closed. Detach/operator
   cleanup remains available. Rotating the queue-local pin changes the
   deployment digest while generation reuse stays possible; old jobs reattach
-  only through their stored identity.
+  only through their stored identity. The helper advertises
+  `build_manifest_v2`; old frozen settings without all three
+  `COMPUTEMCP_BUILD_*` keys stay legacy v1 manifest compatible for old-job
+  reattach, while mixed/partial sets fail closed.
 - Host-key trust: route trust is separate from container deployment trust.
   Queue-local environments own `host_key_sha256` (never inherited from target
   or recipe). `host_key_check = "accept-new"` with no target pin/known_hosts
@@ -643,18 +698,45 @@ D/home/shared/                                         default shared home
   `[targets.T.queues.Q.environments.E]` table under lock while preserving
   comments/mode and reloading atomically. Operator enrollment uses
   `Gateway.enroll_environment_host_key`/`config.pin_queue_environment_host_key`;
-  no CLI/HTTP route is exposed at this revision. Missing pins fail closed;
-  do not use `host_key_check = "off"` as a workaround.
+  no CLI/HTTP route is exposed at this revision. Config enrollment alone does
+  not bind an already-submitted pinless job, whose frozen deployment identity
+  kept `host_key_sha256 = null`. The complete bootstrap for an existing job is
+  the operator/admin-only atomic one-time API
+  `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+  fingerprint, *, client=None)` (no HTTP/CLI/MCP route by design): it requires
+  `accept-new` with no target pin/known_hosts, an environment pin absent or
+  equal, an active job with scheduler id and a frozen identity equal to the
+  current environment excluding the pin, commits the config pin, CAS-binds
+  that exact record (binding digest/adoption/auth reset), and invalidates only
+  that job's cached forward/connection/sessions/files without `scancel`.
+  Stale/conflicting/terminal/stopping evidence fails closed; a same-fingerprint
+  retry is idempotent. Missing pins fail closed (`pending_trust`); never use
+  `host_key_check = "off"` or relax verification. Sites unable to handle
+  operator pins must require pins before admission and disable pending trust.
+- Public job responses expose three readiness phases: `scheduler_running`,
+  `endpoint_published` and `authenticated_ready` (also under `readiness` with
+  `state`). `authenticated_ready` requires a published endpoint plus
+  `auth_verified`, set only after a verified job dial. Lifecycle mutations use
+  a record revision CAS so a late poll reply cannot revert `STOPPING`, publish
+  a stale endpoint or release after terminal; terminal is absorbing and pool
+  locks are not held across scheduler RPCs.
 - Run staging/draft validation without building, running hooks or acquiring
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the helper/manifest lacks
-  `environment_support`, canonical environment plans fail closed with
-  `unsupported`.
+  `environment_support` (or `managed_binding_v1` for managed known-ID
+  observe/cancel), canonical actions fail closed with `unsupported` /
+  `unsupported_capability` and no numeric/legacy fallback.
 
 Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
-SIF content and SHA-256, UID/GID and home permissions, shared storage visibility
-and locks on the real site before enabling v2 environments. See
-[config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes).
+prepared SIF content and SHA-256, UID/GID and home permissions, protected
+operator-only host-identity storage and read-only bind, module initialization
+in both trusted stages, cold-cache/rebuild/interrupted publication behavior,
+shared storage visibility/locks, pending-trust operator flow, and scheduler
+output/timezone/accounting formats on the real site before enabling v2
+environments. See
+[config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes) and
+[config-v2.md](config-v2.md#13-site-checklist-and-limitations). The
+row-by-row status matrix is `docs/acceptance-matrix.md`.
 
 ---
 

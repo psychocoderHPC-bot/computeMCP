@@ -8,6 +8,22 @@
 # Entry-file rule: config-version = 2 appears only in the entry file, never in
 # an included fragment. An absent config-version keeps the legacy v1 parser.
 # See docs/config-v2.md and docs/configuration.md for the full schema.
+#
+# Review-remediation notes for this fixture (all synthetic):
+#   * Queue provision-env hooks run in non-interactive Bash with a minimal
+#     environment. A bare "module" command fails closed unless a trusted hook
+#     line initializes the module system first (for example the site-specific
+#     "source /etc/profile.d/modules.sh" shown below). The full login
+#     environment is never inherited.
+#   * build-revision is an optional operator rotation/rebuild token (default
+#     "0"; literal recipe value overridden by a local table value). It feeds
+#     the versioned build manifest v2 together with the selected build-stage
+#     setup digest, helper revision, architecture and source identity; mutable
+#     OCI tags are recorded verified=false. Do not confuse it with the host pin.
+#   * fakeroot container SSH host identity lives outside writable layers in
+#     <image-dir>/identity/dropbear_ed25519_host_key (0700 dir, 0600 key), is
+#     bound read-only at /computemcp-identity, and fails closed if missing or
+#     unsafe. Sites that cannot protect that storage must disable fakeroot.
 config-version = 2
 
 [auth]
@@ -45,7 +61,8 @@ auto_connect = false
 
 [targets.rosi.bundle]
 source = "computemcp-container"
-provision-env = ["module load apptainer"]
+# Site-specific module initialization first; never inherit the login env.
+provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
 
 [targets.rosi.container]
 runtime = "apptainer"
@@ -92,13 +109,17 @@ cpus-per-node = "cpus-per-task"
 
 # Reusable recipe, not an independent authorization or deployment. Recipes
 # hold only image/gpus/sandbox/build-location/architecture/container_user/
-# root_mode/clean-image/image-digest; host pins and allocation defaults are
-# rejected here.
+# root_mode/clean-image/image-digest/build-revision; host pins and allocation
+# defaults are rejected here.
 [targets.rosi.environments.development]
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
 container_user = "developer"
 build-location = "login"
+# Optional operator build/rebuild token (default "0", scalar replace). A
+# local build-revision below overrides this recipe value; pin rotation does
+# not change the image generation.
+build-revision = "recipe-2026-01"
 
 # Full runnable queue: purchasing limits, physical node and two environments.
 [targets.rosi.queues.gpu-v100]
@@ -120,10 +141,17 @@ memory = "300000M"
 
 # Login and compute hooks are independently resolved; environments cannot
 # inject host shell code. COMPUTEMCP_COMPUTE_PROVISION_ENV may contain multiple
-# newline-separated lines.
+# newline-separated lines. Hooks run in non-interactive Bash; initialize the
+# site module system explicitly before "module load" (the full login
+# environment is never inherited). Only the selected build stage's hooks feed
+# the build manifest v2 setup digest.
 [targets.rosi.queues.gpu-v100.provision-env]
-login = ["module load apptainer"]
-compute = ["module load apptainer", "module load openmpi/4.1"]
+login = ["source /etc/profile.d/modules.sh", "module load apptainer"]
+compute = [
+  "source /etc/profile.d/modules.sh",
+  "module load apptainer",
+  "module load openmpi/4.1",
+]
 
 # Local environment: inherits T.container, then the same-named recipe, then
 # applies these local values (scalars/arrays replace; no deep merge or chains).
@@ -132,6 +160,10 @@ compute = ["module load apptainer", "module load openmpi/4.1"]
 architecture = "x86_64"
 root_mode = "fakeroot"
 host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+# Local token overrides the recipe value and rotates the generation; this is
+# the explicit rebuild control for mutable OCI tags (source_identity verified
+# stays false; the manifest never claims content verification).
+build-revision = "dev-rebuild-2026-01"
 gpus-per-node = 1
 walltime = "02:00:00"
 
@@ -277,6 +309,31 @@ max-jobs = 1
 # gateway's explicit environment trust API; no HTTP route or CLI subcommand is
 # exposed at this revision. Drafts with pending trust omit the pin, omit hooks
 # and secrets, and never install or grant access.
+#
+# Pending-trust bootstrap for an already-submitted job: enrolling a config pin
+# (or editing the table) does NOT bind the existing pinless job, whose frozen
+# deployment identity captured host_key_sha256=null at admission. The operator
+# must call the admin/operator-only one-time API
+# Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+# fingerprint, client=...). It requires host_key_check = "accept-new" with no
+# target pin/known_hosts, the exact current deployment identity (excluding the
+# pin), an active job with a scheduler id, and a config pin absent or equal to
+# the fingerprint. It commits the config pin, CAS-binds that exact record
+# (deployment_binding_digest and adoption marker), resets auth state, and
+# invalidates only that job's cached forwards/connections/sessions/files
+# without scancel. It is idempotent only for the same fingerprint; stale,
+# conflicting or terminal/stopping jobs fail closed (stale_generation,
+# binding_conflict, not_pending, scheduler_id_required). No HTTP or CLI route
+# exposes it by design. A pinless job fails closed with pending_trust; host-key
+# verification is never relaxed. Sites unable to handle operator pins must
+# require verified pins before submission and keep pending trust disabled.
+#
+# Readiness and publication: public job responses expose scheduler_running,
+# endpoint_published and authenticated_ready (nested under readiness too);
+# auth_verified is set only after a verified container dial. Missing pins fail
+# closed (pending_trust), mismatched frozen identity fails closed
+# (identity_mismatch). Each job dials its frozen container_user and pin for
+# direct and mux paths, never a current target default.
 #
 # Migration example (offline, report-only by default; never overwrites):
 #   computeMCP-gatewayctl config-migrate-environments --config /etc/computemcp/config.toml

@@ -593,11 +593,26 @@ def test_config_v2_example_loads_with_real_loader(tmp_path):
     assert v100.environments["development"].root_mode == "fakeroot"
     assert v100.environments["development"].gpus_per_node == 1
     assert v100.environments["development"].container_user == "developer"
+    # build-revision: recipe value, overridden locally for this environment.
+    assert (
+        config.targets["rosi"].environment_recipes["development"].build_revision
+        == "recipe-2026-01"
+    )
+    assert (
+        v100.environments["development"].build_revision == "dev-rebuild-2026-01"
+    )
+    assert v100.environments["development"].defaults_origin["build_revision"] == "local"
     benchmark = v100.environments["benchmark"]
     assert benchmark.root_mode == "clean"
     assert benchmark.image_digest.startswith("sha256:")
     assert benchmark.container_user == "runner"
+    # Explicit trusted module initialization precedes bare module calls.
+    assert v100.provision_env.login == (
+        "source /etc/profile.d/modules.sh",
+        "module load apptainer",
+    )
     assert v100.provision_env.compute == (
+        "source /etc/profile.d/modules.sh",
         "module load apptainer",
         "module load openmpi/4.1",
     )
@@ -605,6 +620,8 @@ def test_config_v2_example_loads_with_real_loader(tmp_path):
     h100 = target.queues["gpu-h100"]
     assert isinstance(h100, QueueProfile)
     assert h100.environments["development"].gpus_per_node == 2
+    assert h100.environments["development"].build_revision == "recipe-2026-01"
+    assert h100.environments["development"].defaults_origin["build_revision"] == "recipe"
     # The same-named recipe is deployed independently on another queue.
     assert (
         h100.environments["development"].host_key_sha256
@@ -924,3 +941,326 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "security",
     ):
         assert term.lower() in changelog.lower(), f"CHANGELOG omits {term}"
+
+
+# ---------------------------------------------------------------------------
+# PR #52 review remediation: build manifest v2, helper capabilities, pending
+# trust API, readiness/unavailable reporting and docs/skill sync
+# ---------------------------------------------------------------------------
+
+REMEDIATION_DOCS = (
+    V2_DOC,
+    REPO / "docs" / "slurm-managed-queues.md",
+    REPO / "docs" / "provisioning.md",
+    REPO / "docs" / "operations.md",
+    REPO / "docs" / "architecture.md",
+    REPO / "docs" / "configuration.md",
+    REPO / "docs" / "troubleshooting.md",
+)
+
+
+def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
+    import dataclasses
+
+    from compute_mcp.slurm_policy import (
+        BUILD_MANIFEST_VERSION,
+        build_manifest_inputs_for,
+        deployment_identity_digest,
+        recipe_build_revision_for,
+        source_identity_for,
+    )
+
+    tokens = _write_synthetic_tokens(tmp_path)
+    config = load_config(V2_EXAMPLE, token_file=str(tokens))
+    snapshot = config.policy_snapshot
+    assert snapshot is not None
+    target = snapshot.targets["rosi"]
+    v100 = target.queues["gpu-v100"]
+    target_cfg = config.targets["rosi"]
+    inputs = build_manifest_inputs_for(target_cfg, v100, "development")
+    assert BUILD_MANIFEST_VERSION == 2
+    assert inputs["build_manifest_version"] == 2
+    assert inputs["build_revision"] == "dev-rebuild-2026-01"
+    assert inputs["source_identity"] == {
+        "kind": "mutable-tag",
+        "ref": "docker://ubuntu:24.04",
+        "digest": None,
+        "verified": False,
+    }
+    assert inputs["source_identity_verified"] is False
+    assert str(inputs["build_setup_digest"]).startswith("sha256:")
+    assert str(inputs["build_helper_revision"]).startswith("sha256:")
+    # Mutable OCI tags are never content-verified; digest pins are.
+    assert source_identity_for("fakeroot", image="docker://ubuntu:24.04")["verified"] is False
+    pinned = source_identity_for(
+        "fakeroot",
+        image="registry.example/ubuntu@sha256:" + "a" * 64,
+    )
+    assert pinned["kind"] == "oci-digest" and pinned["verified"] is True
+    benchmark_inputs = build_manifest_inputs_for(target_cfg, v100, "benchmark")
+    assert benchmark_inputs["source_identity"]["kind"] == "clean-sif"
+    assert benchmark_inputs["source_identity_verified"] is True
+    # build-revision rotates the generation; deployment identity digest is
+    # canonical and stable for the same frozen mapping.
+    original = recipe_build_revision_for(target_cfg, v100, "development")
+    rotated_env = dataclasses.replace(
+        v100.environments["development"], build_revision="rotated-2026-02"
+    )
+    rotated_profile = dataclasses.replace(
+        v100,
+        environments={**v100.environments, "development": rotated_env},
+    )
+    assert recipe_build_revision_for(target_cfg, rotated_profile, "development") != original
+    assert deployment_identity_digest({"target": "rosi", "pin": None}) == (
+        deployment_identity_digest({"pin": None, "target": "rosi"})
+    )
+
+    manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
+    assert manifest["bundle_revision"] == 1
+    assert manifest["helper_protocol"] == 1
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v1"
+    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v2"
+    for capability in (
+        "environment_support",
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "build_manifest_v2",
+    ):
+        assert manifest[capability] is True, capability
+    assert manifest["parser_versions"] == {
+        "sinfo": "sinfo-delimited-v1",
+        "squeue": "squeue-delimited-v2",
+        "sacct": "sacct-delimited-v2",
+        "sacctmgr": "sacctmgr-delimited-v1",
+        "squeue_binding": "squeue-binding-v2",
+        "sacct_binding": "sacct-binding-v2",
+        "sbatch": "sbatch-delimited-v1",
+    }
+    helper_source = (BUNDLE / "computemcp-slurm-ops.py").read_text()
+    for term in (
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "build_manifest_v2",
+        '"TZ": "UTC"',
+        "computemcp-slurm-ops-parser-v2",
+    ):
+        assert term in helper_source, f"helper omits {term}"
+
+
+def test_pending_trust_adoption_is_operator_api_only():
+    gateway_source = (REPO / "src" / "compute_mcp" / "gateway.py").read_text()
+    assert "async def adopt_pending_job_host_key(" in gateway_source
+    for term in ("scheduler_running", "endpoint_published", "authenticated_ready"):
+        assert term in gateway_source
+    assert '"unavailable": True, "code": "state_corrupt"' in gateway_source
+    # No HTTP route, CLI subcommand or MCP tool exposes pending-trust adoption.
+    control_source = (REPO / "src" / "compute_mcp" / "control.py").read_text()
+    mcp_source = (REPO / "src" / "compute_mcp" / "mcp_server.py").read_text()
+    assert "adopt_pending_job_host_key" not in control_source
+    assert "adopt_pending_job_host_key" not in mcp_source
+    assert "/adopt" not in gateway_source
+    assert "adopt_pending" not in control_source
+    assert "adopt_pending" not in mcp_source
+    parser = build_control_parser()
+    assert "adopt" not in _subcommands(parser)
+    shim = build_shim_parser()
+    assert "adopt" not in _subcommands(shim)
+    # Pending-trust / credential redaction terms remain in the public contract.
+    for term in (
+        "pending_trust",
+        "identity_mismatch",
+        "incomplete_binding",
+        "state_corrupt",
+        "unsupported_capability",
+    ):
+        assert term in gateway_source
+
+
+def test_remediation_docs_cover_binding_readiness_and_release_checks():
+    config_v2 = V2_DOC.read_text()
+    config_lower = config_v2.lower()
+    for phrase in (
+        "build-revision",
+        "build_manifest_v2",
+        "build_manifest_version",
+        "source_identity",
+        "source_identity_verified",
+        "mutable-tag",
+        "build_setup_digest",
+        "build_helper_revision",
+        ".staging-<generation>",
+        "dropbear_ed25519_host_key",
+        "protected host identity",
+        "/computemcp-identity",
+        "adopt_pending_job_host_key",
+        "pending_trust",
+        "identity_mismatch",
+        "incomplete_binding",
+        "scheduler_running",
+        "endpoint_published",
+        "authenticated_ready",
+        "state_corrupt",
+        "binding_mismatch",
+        "binding_not_found",
+        "ambiguous_binding",
+        "accounting_unavailable",
+        "scheduler_unavailable",
+        "permission_denied",
+        "unsupported_capability",
+        "stale_generation",
+        "binding_conflict",
+        "not_pending",
+        "scheduler_id_required",
+        "verify-to-cancel",
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "computemcp-slurm-ops-parser-v2",
+        "squeue-delimited-v2",
+        "sacct-delimited-v2",
+        "squeue-binding-v2",
+        "sacct-binding-v2",
+        "profile.d/modules.sh",
+        "multi_node_scope",
+        "first allocated node only",
+        "no-replace",
+        "docs/acceptance-matrix.md",
+        "tz=utc",
+    ):
+        assert phrase in config_lower, f"docs/config-v2.md omits {phrase}"
+
+    managed = (REPO / "docs" / "slurm-managed-queues.md").read_text().lower()
+    for phrase in (
+        "managed_binding_v1",
+        "build_manifest_v2",
+        "binding_mismatch",
+        "binding_not_found",
+        "ambiguous_binding",
+        "accounting_unavailable",
+        "scheduler_unavailable",
+        "permission_denied",
+        "unsupported_capability",
+        "state_corrupt",
+        "adopt_pending_job_host_key",
+        "dropbear_ed25519_host_key",
+        "computemcp-slurm-ops-parser-v2",
+        "tz=utc",
+        "no-replace",
+        "multi_node_scope",
+        "first allocated node",
+        "stdout and stderr",
+        "estimated_start",
+        "estimate_status",
+        "nodelist",
+        "array/step",
+        "profile.d/modules.sh",
+    ):
+        assert phrase in managed, f"slurm-managed-queues.md omits {phrase}"
+
+    for path, phrases in {
+        REPO / "README.md": (
+            "build-revision",
+            "adopt_pending_job_host_key",
+            "managed_binding_v1",
+            "build_manifest_v2",
+            "scheduler_running",
+            "endpoint_published",
+            "authenticated_ready",
+            "state_corrupt",
+            "multi_node_scope",
+            "dropbear_ed25519_host_key",
+            "profile.d/modules.sh",
+            "docs/acceptance-matrix.md",
+        ),
+        REPO / "CHANGELOG.md": (
+            "adopt_pending_job_host_key",
+            "build_manifest_v2",
+            "state_corrupt",
+            "multi_node_scope",
+            "managed_binding_v1",
+            "build-revision",
+            "dropbear_ed25519_host_key",
+        ),
+        REPO / "config.example.toml": (
+            "build-revision",
+            "adopt_pending_job_host_key",
+            "dropbear_ed25519_host_key",
+            "build_manifest_v2",
+            "profile.d/modules.sh",
+            "state_corrupt",
+            "multi_node_scope",
+            "docs/acceptance-matrix.md",
+        ),
+        REPO / "skills" / "computeMCP" / "SKILL.md": (
+            "scheduler_running",
+            "endpoint_published",
+            "authenticated_ready",
+            "adopt_pending_job_host_key",
+            "build_manifest_v2",
+            "build-revision",
+            "state_corrupt",
+            "multi_node_scope",
+            "managed_binding_v1",
+            "profile.d/modules.sh",
+            "dropbear_ed25519_host_key",
+            "pending_trust",
+            "no http/cli/mcp",
+        ),
+        REPO / "docs" / "provisioning.md": (
+            "build-revision",
+            "build_manifest_v2",
+            "adopt_pending_job_host_key",
+            "dropbear_ed25519_host_key",
+            "profile.d/modules.sh",
+            "multi_node_scope",
+            "scheduler_running",
+        ),
+        REPO / "docs" / "operations.md": (
+            "adopt_pending_job_host_key",
+            "scheduler_running",
+            "endpoint_published",
+            "authenticated_ready",
+            "state_corrupt",
+            "build-revision",
+            "build_manifest_v2",
+            "dropbear_ed25519_host_key",
+            "multi_node_scope",
+            "no-replace",
+            "managed_binding_v1",
+        ),
+        REPO / "docs" / "architecture.md": (
+            "managed_binding_v1",
+            "adopt_pending_job_host_key",
+            "scheduler_running",
+            "multi_node_scope",
+            "build_manifest_v2",
+            "dropbear_ed25519_host_key",
+        ),
+        REPO / "docs" / "configuration.md": (
+            "build-revision",
+            "adopt_pending_job_host_key",
+            "profile.d/modules.sh",
+            "build_manifest_v2",
+            "scheduler_running",
+            "multi_node_scope",
+            "state_corrupt",
+            "managed_binding_v1",
+            "docs/acceptance-matrix.md",
+        ),
+        REPO / "docs" / "troubleshooting.md": (
+            "pending_trust",
+            "adopt_pending_job_host_key",
+            "state_corrupt",
+            "dropbear_ed25519_host_key",
+            "profile.d/modules.sh",
+            "build manifest v2",
+            "managed_binding_v1",
+            "identity_mismatch",
+            "multi_node_scope",
+        ),
+    }.items():
+        lower = path.read_text().lower()
+        for phrase in phrases:
+            assert phrase in lower, f"{path.name} omits {phrase}"

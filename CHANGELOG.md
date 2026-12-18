@@ -72,6 +72,29 @@ semantic versioning.
   loading with synthetic tokens, CLI/MCP surface sync, links/anchors and
   security/rollback/migration/site sections. Acceptance summary QE01-QE23 is
   documented for the integration suite.
+- PR #52 review remediation (findings 01-12): exact managed job identity
+  through scheduler query/cancel/reconcile; one shared binding verifier for
+  known-ID observe, inspection, diagnosis, accounting and cancellation
+  (partition, cluster, canonical `computemcp-<job_id>` name, authenticated site
+  user, durable comment/token kept internal); real Slurm hostlist, separate
+  reason/nodelist and array/step row handling; normalized scheduler states
+  (`CANCELLED by <uid>`, `CANCELED`, `DEADLINE`, `BOOT_FAIL`) and bounded
+  missing-job accounting fallback; timezone-explicit accounting evidence and
+  fail-closed unknown times; record revision CAS serializing poll/stop/
+  reconcile/ready transitions; per-job dial target using frozen
+  `container_user` and pin for direct and mux; operator-only atomic one-time
+  `Gateway.adopt_pending_job_host_key(...)` pending-trust bootstrap (no
+  HTTP/CLI/MCP route by design); validated store snapshot with unavailable
+  `state_corrupt` reporting; helper stdout/stderr separation, `TZ=UTC`,
+  sanitized diagnostics and test-only estimate status; build manifest v2 with
+  selected build-stage setup digest, helper revision, architecture, canonical
+  source identity (mutable OCI tags verified false) and recipe/local
+  `build-revision`; protected fakeroot host identity outside writable layers;
+  explicit module-initialization preflight; multi-node first-node launch
+  wording (`multi_node_scope`) before charging; and migration unique staging/
+  no-replace publication/ownership cleanup. Helper manifest adds parser v2,
+  `parser_versions` and capabilities `managed_binding_v1`,
+  `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`.
 
 - Policy-controlled native Slurm extension: named queue profiles under
   `[targets.X.slurm.queues.<alias>]` with partition, explicit account/QoS or
@@ -158,13 +181,34 @@ semantic versioning.
   downgrading TEST_ONLY or opening a second login. Old bundle helpers and legacy
   stages are unchanged; upgrading the bundle redeploys the manifest/helper
   through the existing content-marker mechanism.
-- Multi-node plans, bounds and previews are computed, but the shipped
-  provisioning helper still rejects `nodes > 1` before `sbatch`.
+- Multi-node plans, bounds and previews are computed, and the typed helper
+  accepts a bounded node count; the provisioning lifecycle still starts the
+  container and relay on the first allocated node only, with additive
+  `multi_node_scope` wording in CLI/MCP results before several nodes are
+  charged (per-node container steps and system MPI remain deferred).
 - Deferred and not part of this change: arbitrary batch payloads, interactive
   allocations, containerized job steps, broad configuration inspection, time
   budgets, exceptional approval, Slurmtainer/backends and raw host shell access.
 
 ### Security
+
+- PR #52 review remediation hardens managed identity and trust boundaries:
+  exact-record scheduler operations and binding verification refuse
+  mismatched/ambiguous/recycled rows with zero `scancel` calls and retained
+  quota (residual verify-to-cancel race documented); public results never
+  expose comment/correlation tokens; per-job dials use frozen
+  `container_user`/pin with no target-default fallback; a missing pin fails
+  closed with `pending_trust` and pending-trust adoption is an atomic one-time
+  operator/admin-only API with no HTTP/CLI/MCP route and no relaxed host-key
+  checking; fakeroot Dropbear host identity lives in an operator-only
+  `0700`/`0600` directory outside writable layers at
+  `<image-dir>/identity/dropbear_ed25519_host_key`, bound read-only at
+  `/computemcp-identity` (fail closed when unsafe; sites unable to guarantee it
+  disable fakeroot); module hooks run in minimal non-interactive Bash and fail
+  closed without explicit trusted initialization (no full login environment
+  inheritance); helper output separates machine stdout from sanitized stderr
+  diagnostics and fixes `TZ=UTC`; incomplete store scans report unavailable
+  `state_corrupt` rather than zero capacity.
 
 - Config v2 enforces gateway authority over queue-local environments: local
   tables and recipes cannot add permissions, quota, looser limits, scheduler
@@ -195,6 +239,16 @@ semantic versioning.
   fake-tested only and require the operator checklist before enablement.
 
 ### Rollback
+
+- PR #52 review remediation rollback notes: a pending-trust adoption commits
+  both the config pin and the record binding, so revert only by reviewed
+  config restore/reload and never by mutating terminal records or deleting job
+  state. Old image generations remain for running jobs; do not delete them
+  while referenced. Unavailable `state_corrupt` reporting is never zero usage;
+  never restore a stale quota snapshot over live jobs. Sites unable to maintain
+  protected identity storage disable fakeroot provisioning rather than
+  restoring a shared key in a writable layer. Acceptance matrix status lives in
+  `docs/acceptance-matrix.md` (review remediation rows updated separately).
 
 - Config v2 rollback freezes new admissions/probes, reconciles/drains schema-3
   v2 intents, and restores compatible config/client versions only when surviving
@@ -235,6 +289,21 @@ semantic versioning.
   uses the poll interval instead of 50 ms polling.
 
 ### Fixed
+
+- PR #52 review remediation fixes: scheduler query/cancel no longer reselect a
+  job by non-unique numeric id; config v2 direct/mux dials use the frozen
+  `container_user` instead of the route/target default; known-ID lifecycle,
+  inspection and cancellation verify binding evidence and fail closed with
+  retained quota; multi-node nodelists and unrelated array/step rows parse
+  without breaking observation/recovery; purged jobs use bounded accounting
+  fallback and cancellation suffixes normalize to terminal; a late poll reply
+  cannot revert `stopping` or publish a stale endpoint; preview/status report
+  unavailable `state_corrupt` instead of free quota on an unreadable store;
+  stdout/stderr separation prevents site warnings from turning a valid
+  submission into `submit_ack_malformed`; build generations include selected
+  build-stage setup digest/helper revision/architecture/source identity and
+  `build-revision`; migration writers stage uniquely, publish without
+  replacement and preserve caller directory modes.
 
 - The mux helper started from an unresolved `$HOME/...` bundle directory: the
   quoted path reached Python literally and the helper exited before the
