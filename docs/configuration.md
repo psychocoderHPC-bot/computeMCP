@@ -1182,9 +1182,12 @@ Managed helper consolidation adds parser version
 `computemcp-slurm-ops-parser-v3`, per-scheduler `parser_versions`, and
 capabilities `managed_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2` (alongside `environment_support`).
-The gateway verifies the deployed `bundle-manifest.json` capabilities and
-parser versions per typed operation rather than probing helper
-`--capabilities` at runtime.
+The gateway reads the deployed `bundle-manifest.json` with a fixed bounded
+remote `head -c 262145 -- <quoted path>` read (one byte past the 256 KiB
+helper response bound, failing closed on missing, empty or oversized manifests
+without unbounded buffering), then verifies its capabilities and parser
+versions per typed operation rather than probing helper `--capabilities` at
+runtime.
 Public job responses add `scheduler_running`, `endpoint_published`,
 `authenticated_ready` and `readiness`; multi-node responses add
 `multi_node_scope`. Preview/status report incomplete job-store scans as

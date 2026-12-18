@@ -137,7 +137,10 @@ additive capabilities `environment_support`, `managed_binding_v1`,
 `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; it
 participates in the bundle content digest so an upgraded bundle is redeployed
 on the next connect. The gateway reads the deployed `bundle-manifest.json` over
-the route connection and applies operation-specific capability/parser gates
+the route connection with a fixed bounded remote
+`head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
+response bound, so missing, empty or oversized manifests fail closed without
+unbounded buffering) and applies operation-specific capability/parser gates
 (`managed_binding_v1` for managed known-ID observe/cancel,
 `stdout_stderr_separated` for typed inspection/TEST_ONLY/managed results,
 `test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds, and

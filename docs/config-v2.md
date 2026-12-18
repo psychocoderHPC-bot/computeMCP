@@ -622,12 +622,14 @@ change the allocation charge.
   `sacct-binding-v2` (plus `sinfo`, `sacctmgr` and `sbatch` versions) and the
   additive capabilities `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`. The gateway reads and validates
-  the deployed `bundle-manifest.json` over the route connection (or uses the
-  local shipped manifest only for in-process adapters), rejects a deployed
-  parser contract that differs from its shipped `parser_version`/
-  `parser_versions`, and enforces the relevant capability and response
-  `parser_version` per typed operation instead of probing helper
-  `--capabilities` at runtime.
+  the deployed `bundle-manifest.json` over the route connection with a fixed
+  bounded remote `head -c 262145 -- <quoted path>` read (one byte past the
+  256 KiB helper response bound, so missing, empty or oversized manifests fail
+  closed without unbounded buffering; the local shipped manifest is used only
+  for in-process adapters), rejects a deployed parser contract that differs
+  from its shipped `parser_version`/`parser_versions`, and enforces the relevant
+  capability and response `parser_version` per typed operation instead of
+  probing helper `--capabilities` at runtime.
 
 ## 6. Host-key trust: accept-new and operator pins
 

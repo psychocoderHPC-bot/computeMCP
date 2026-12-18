@@ -166,6 +166,16 @@ semantic versioning.
 
 ### Changed and compatibility notes
 
+- R5 follow-up compatibility: deployed-manifest reads use a fixed bounded
+  remote `head -c 262145 -- <quoted path>` command (one byte past the
+  `MAX_HELPER_RESPONSE_BYTES` bound) before buffering, requiring standard GNU
+  or busybox `head -c`/`--` support on route login nodes; missing, empty or
+  oversized manifests fail closed with manifest validation unchanged. The
+  route-cluster mismatch guard now applies to all recorded jobs including
+  non-canonical/v1 targets, with strict configured/non-None route cluster
+  versus non-None differing record cluster semantics unchanged (unset/None
+  allowed); restore matching cluster context to recover, with no silent
+  rebind.
 - R4 follow-up compatibility: bundle/helper parser contract advances to
   `computemcp-slurm-ops-parser-v3` with `parser_versions.squeue`
   `squeue-delimited-v3`; old v2 helper output (no comment column) fails closed
@@ -221,6 +231,13 @@ semantic versioning.
 
 ### Security
 
+- R5 follow-up hardens route and manifest boundaries: non-canonical/v1 job
+  dial/exec and legacy poll/reattach attach now enforce route-cluster drift
+  with `JobNotReady(cluster_mismatch)`/HTTP 409 and no dial, forward, run or
+  attach and no config/record writes; deployed-manifest reads cap remote
+  transfer before buffering with an injection-safe quoted path, so an
+  oversized remote manifest cannot force unbounded stdout buffering ahead of
+  the size check.
 - R4 follow-up hardens route and deployment boundaries: pending-trust
   adoption verifies the configured route policy `cluster_id` and rejects a
   non-None record-cluster mismatch (`ManagedBindingError cluster_mismatch`)
@@ -336,6 +353,22 @@ semantic versioning.
 
 ### Fixed
 
+- R5 follow-up fixes: `_job_dial_target` checks `_route_cluster_mismatch`
+  before its non-canonical/v1 early return; `_job_connection` and
+  `_job_connection_provider` always resolve via `_job_dial_target`; legacy
+  attach in `_reattach_ready_jobs` and `_poll_one_locked` also refuses drift,
+  with restore matching cluster recovery. Deployed manifest reads use
+  `head -c 262145 -- <quoted path>` before buffering and fail closed on
+  non-zero, empty or oversized payloads. Regression tests include
+  `tests/test_gateway_multijob.py::test_r5a_v1_route_cluster_drift_fails_closed_on_dial_and_exec`
+  plus
+  `tests/test_r4d_capability_gates.py::test_deployed_manifest_remote_read_bounds_oversized_payload`
+  (11 capability-gate tests); R5 focused validation passed 162 combined and
+  55 R5-B tests, full suite 2265 passed locally and on `hal`, wheel
+  `computemcp_gateway-0.2.0-py3-none-any.whl` 646262 bytes sha256
+  `80bae5e047fa86b8dd848b17c66cd2f012f0f132546541ffdd8368d81789f113`,
+  packaging 13 passed, docs-contract 19 passed. Documentation, acceptance
+  matrix and R5 evidence/residual updates are refreshed.
 - R4 follow-up fixes: `TEST_ONLY` exposes validated public `estimate_status`
   (`parsed`/`absent`/`unparseable`/`unknown`) in draft/HTTP/MCP/CLI JSON and
   CLI text, normalizes legacy or malformed values to `unknown` while
