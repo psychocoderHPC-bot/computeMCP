@@ -3415,10 +3415,17 @@ def _resolve_home_base(
         from . import bundle as bundle_module
 
         resolver = getattr(bundle_module, "resolved_home_base", None)
+        layout_error = getattr(bundle_module, "DeploymentLayoutError", None)
     except Exception:  # pragma: no cover - bundle import is expected to work
         resolver = None
+        layout_error = None
     if resolver is not None:
-        result = resolver(target_config, queue, environment)
+        try:
+            result = resolver(target_config, queue, environment)
+        except Exception as exc:
+            if layout_error is not None and isinstance(exc, layout_error):
+                raise PlanInvalid(str(exc)) from exc
+            raise
         return _validate_safe_absolute_path(
             result, what="environment home base", error_cls=PlanInvalid
         )
