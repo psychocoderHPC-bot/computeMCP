@@ -1040,10 +1040,10 @@ SQUEUE_OUTPUT = (
 SACCT_OUTPUT = (
     "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
     "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-    "computemcp-job-1|tok-abc123\n"
+    "computemcp-job-1|tok-abc123|testcluster\n"
     "12345|CANCELLED by 1000|gpu-long|proj|other-user|00:01:00|0:15|"
     "2026-12-17T12:00:00|2026-12-17T12:01:00|2026-12-17T11:59:00|"
-    "computemcp-job-1|tok-abc123\n"
+    "computemcp-job-1|tok-abc123|testcluster\n"
 )
 
 SACCTMGR_OUTPUT = (
@@ -1175,6 +1175,7 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
     assert rows[0]["end"] == "2026-12-17T12:10:00Z"
     assert rows[0]["job_name"] == "computemcp-job-1"
     assert rows[0]["comment"] == "tok-abc123"
+    assert rows[0]["cluster"] == "testcluster"
     invocation = scheduler.invocations("sacct")[0]
     assert invocation["argv"] == [
         "-X",
@@ -1185,10 +1186,44 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
         "-u",
         USER,
         "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
-        "Start,End,Submit,JobName,Comment",
+        "Start,End,Submit,JobName,Comment,Cluster",
+        "--local",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("sbatch") == []
+
+
+def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
+    scheduler,
+):
+    row = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-1|tok-abc123|{cluster}\n"
+    )
+    scheduler.set_behavior(
+        "sacct",
+        stdout=row.format(user=USER, cluster="testcluster")
+        + row.format(user=USER, cluster="foreigncluster"),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "cluster": "testcluster",
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    assert len(result["records"]) == 1
+    assert result["records"][0]["cluster"] == "testcluster"
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"][-1] == "--clusters=testcluster"
+    assert "--local" not in invocation["argv"]
+    assert "Cluster" in " ".join(invocation["argv"])
 
 
 def test_inspect_own_associations_uses_read_only_scoped_sacctmgr(
@@ -2082,6 +2117,7 @@ def test_observe_falls_back_to_fixed_sacct_when_squeue_hides_terminal(
         USER,
         "--format=JobID,State,Partition,Account,User,JobName,Comment,"
         "Cluster,Submit,Start,End",
+        "--local",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("scancel") == []
@@ -2177,6 +2213,7 @@ def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
         "--starttime=now-1days",
         "--format=JobID,State,Partition,Account,User,JobName,Comment,"
         "Cluster,Submit,Start,End",
+        "--local",
     ]
     assert sacct_invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert scheduler.invocations("sbatch") == []
@@ -2217,6 +2254,7 @@ def test_observe_binding_accounting_lookback_window_rendered_and_bounded(
         "--starttime=" + expected,
         "--format=JobID,State,Partition,Account,User,JobName,Comment,"
         "Cluster,Submit,Start,End",
+        "--local",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
 
@@ -2480,6 +2518,28 @@ def test_helper_gres_parser_distinguishes_count_from_type():
     )
     assert module.parse_time_minutes("01:00:00") == 60
     assert module.parse_time_minutes("1-02:03:00") == 1440 + 123
+    # Slurm time-spec grammar: a lone field is minutes and may exceed 59;
+    # post-dash fields on day specs are hours[:minutes[:seconds]].
+    for spec, expected in {
+        "90": 90,
+        "90:00": 90,
+        "1-12": 2160,
+        "1-12:00": 2160,
+        "1-12:30": 2190,
+        "1-12:30:00": 2190,
+    }.items():
+        assert module.parse_time_minutes(spec) == expected, spec
+    for bad in (
+        "90:30",
+        "1-12:30:01",
+        "1-12:60",
+        "1-12:30:60",
+        "1-",
+        "-12",
+        "1:2:3:4",
+    ):
+        with pytest.raises(module.ParserError):
+            module.parse_time_minutes(bad)
     assert module.parse_memory_mib("64000M") == 64000
     assert module.parse_memory_mib("1G") == 1024
 
@@ -2910,6 +2970,7 @@ def test_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
         USER,
         "--format=JobID,State,Partition,Account,User,JobName,Comment,"
         "Cluster,Submit,Start,End",
+        "--local",
     ]
 
     # Normal empty output + delayed accounting: no terminal guess.
@@ -3011,7 +3072,7 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     canonical_row = (
         "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00-05:00|2026-12-17T12:10:00.123456Z|"
-        "2026-12-17T11:59:00|computemcp-job-1|tok-abc123\n"
+        "2026-12-17T11:59:00|computemcp-job-1|tok-abc123|testcluster\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=canonical_row, exit_code=0)
     _proc, result = scheduler.call(
@@ -3037,7 +3098,7 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     cancelled = (
         "12346|CANCELLED by 1000|gpu-debug|proj|{user}|00:01:00|0:15|"
         "Unknown|not-a-time|2026-12-17T11:59:00.5|computemcp-job-2|"
-        "tok-def456\n"
+        "tok-def456|testcluster\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=cancelled, exit_code=0)
     _proc, result = scheduler.call(
@@ -3061,10 +3122,10 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     reused = (
         "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "computemcp-job-3|tok-aaa\n"
+        "computemcp-job-3|tok-aaa|testcluster\n"
         "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T13:00:00|2026-12-17T13:10:00|2026-12-17T12:59:00|"
-        "computemcp-job-4|tok-bbb\n"
+        "computemcp-job-4|tok-bbb|testcluster\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=reused, exit_code=0)
     _proc, result = scheduler.call(
@@ -3483,6 +3544,19 @@ def test_test_only_nonzero_exit_is_always_rejected(scheduler, stderr):
     ] == []
 
 
+def test_test_only_signaled_exit_is_uncertain_not_rejected(scheduler):
+    scheduler.set_behavior(
+        "sbatch", signal=int(signal.SIGKILL), stderr="partial site message\n"
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["exit_status"] < 0
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
 def test_submit_allocation_failure_diagnostic_is_rejected(scheduler):
     scheduler.set_behavior(
         "sbatch",
@@ -3759,6 +3833,39 @@ def test_slm1_partition_list_pipe_name_and_row_isolation(scheduler):
         exit_code=0,
     )
     _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+def test_short_protected_scheduler_id_does_not_overmark_other_rows(
+    scheduler,
+):
+    rows = (
+        "42\x1fRUNNING\x1fgpu-debug\x1fjob-x\x1f{user}\x1f4\x1f1\x1f1:42\x1fNone\x1fnode1\x1f2026-12-17T12:42:00\x1f\n"
+        "420_1\x1fPENDING\x1fgpu-debug\x1fjob-y\x1f{user}\x1f4\x1f1\x1f0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+        "99999\x1fPENDING\x1fgpu-debug\x1fjob-z\x1f{user}\x1fbad\x1f1\x1f0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
+    assert result["status"] == "ok", result
+    assert [row["scheduler_id"] for row in result["records"]] == ["42"]
+    assert result["warnings"] == ["skipped_malformed_squeue_row_3"]
+
+    # An array row whose id genuinely prefixes the protected id must still
+    # fail closed when malformed.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "42_1\x1fPENDING\x1fgpu-debug\x1fjob-y\x1f{user}\x1fbad\x1f1\x1f"
+            "0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
     assert result["status"] == "inconclusive", result
     assert result["code"] == "parser_error"
 

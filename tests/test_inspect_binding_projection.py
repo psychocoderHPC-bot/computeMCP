@@ -328,12 +328,16 @@ def _sacct_line(
     submit="2026-12-17T11:59:00",
     job_name=None,
     comment=None,
+    cluster=None,
 ):
+    if cluster is None:
+        cluster = record.cluster or "testcluster"
     return (
         f"{record.slurm_job_id}|{state}|{partition}|{account}|{user}|"
         f"{elapsed}|{exit_code}|{start}|{end}|{submit}|"
         f"{job_name if job_name is not None else 'computemcp-' + record.job_id}|"
-        f"{comment if comment is not None else record.correlation_token}\n"
+        f"{comment if comment is not None else record.correlation_token}|"
+        f"{cluster}\n"
     )
 
 

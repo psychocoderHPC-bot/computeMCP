@@ -1920,6 +1920,9 @@ def _cmd_sacct(state_dir, argv):
     user_filter = _last(options, "user")
     uid_filter = _last(options, "uid")
     clusters_filter = _csv_list(_last(options, "clusters") or _last(options, "cluster"))
+    local_only = _as_bool(_last(options, "local", False))
+    if clusters_filter is None and local_only:
+        clusters_filter = {_cluster()}
     partition_filter = _last(options, "partition")
     account_filter = _last(options, "account")
     qos_filter = _last(options, "qos")

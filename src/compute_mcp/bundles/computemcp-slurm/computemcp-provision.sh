@@ -881,14 +881,20 @@ raw_job_state() {
 sacct_job_state() {
     [ -n "$JOBID" ] || return 1
     command -v sacct >/dev/null 2>&1 || return 3
-    local SARGS=(-X -n -P -j "$JOBID" --format=JobID,State)
-    [ -z "$CLUSTER" ] || SARGS+=(--clusters="$CLUSTER")
+    local SARGS=(-X -n -P -j "$JOBID" --format=JobID,State,Cluster)
+    if [ -n "$CLUSTER" ]; then
+        SARGS+=(--clusters="$CLUSTER")
+    else
+        # Federated accounting without a route cluster must stay local instead
+        # of taking the first matching row from another cluster.
+        SARGS+=(--local)
+    fi
     local OUTPUT FOUND
     if ! OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)"; then
         return 2
     fi
-    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" '
-        $1 == job && !found {
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v cluster="$CLUSTER" '
+        $1 == job && (cluster == "" || $3 == cluster) && !found {
             # sacct may append a reason ("CANCELLED by 1234").
             state = $2
             sub(/[[:space:]].*$/, "", state)
@@ -992,37 +998,81 @@ resolve_correlation_token() {
 }
 # Find a tracked job by its comment token: squeue for active jobs, then sacct
 # for jobs that already left the default view (or were purged from it).
+# Return convention: 0 -> "id|cluster" printed; 1 -> proven absent (both
+# successful views had no matching row); 2 -> query failed or malformed row.
 recover_jobid_by_token() {
-    local TOKEN="$1" ID=""
+    local TOKEN="$1" ID="" CLUSTER_HINT=""
     [ -n "$TOKEN" ] || return 1
     if command -v squeue >/dev/null 2>&1; then
         local QARGS=(--noheader --user "$(id -un)" --format '%i|%T|%k')
         [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
-        ID="$(squeue "${QARGS[@]}" 2>/dev/null |
-            awk -F '|' -v token="$TOKEN" '$3 == token {print $1; exit}')"
+        local QOUT QRC=0
+        QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
+        [ "$QRC" -eq 0 ] || return 2
+        ID="$(printf '%s\n' "$QOUT" |
+            awk -F '|' -v token="$TOKEN" '$3 == token {print $1; exit}')" || return 2
     fi
     if [ -z "$ID" ] && command -v sacct >/dev/null 2>&1; then
         local SARGS=(--noheader --parsable2 --allocations
-            --format=JobID,State,Comment)
-        [ -z "$CLUSTER" ] || SARGS+=(--clusters="$CLUSTER")
-        ID="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null |
-            awk -F '|' -v token="$TOKEN" '
-                $3 == token {sub(/\..*$/, "", $1); print $1; exit}')"
+            --format=JobID,State,Comment,Cluster)
+        if [ -n "$CLUSTER" ]; then
+            SARGS+=(--clusters="$CLUSTER")
+        else
+            SARGS+=(--local)
+        fi
+        local SOUT SRC=0
+        SOUT="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null)" || SRC=$?
+        [ "$SRC" -eq 0 ] || return 2
+        local MATCH
+        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' -v token="$TOKEN" -v cluster="$CLUSTER" '
+            $3 == token && (cluster == "" || $4 == cluster) {
+                id = $1
+                sub(/\..*$/, "", id)
+                print id "|" $4
+                exit
+            }')" || return 2
+        ID="${MATCH%%|*}"
+        if [[ "$MATCH" == *'|'* ]]; then
+            CLUSTER_HINT="${MATCH#*|}"
+        fi
     fi
-    [[ "$ID" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$ID"
+    [ -n "$ID" ] || return 1
+    [[ "$ID" =~ ^[0-9]+$ ]] || return 2
+    if [ -n "$CLUSTER_HINT" ] && ! [[ "$CLUSTER_HINT" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        return 2
+    fi
+    printf '%s|%s\n' "$ID" "$CLUSTER_HINT"
+    return 0
 }
-# Recover and persist the numeric id when it was lost after sbatch accepted
-# the allocation.  A no-op when the id is already tracked.
+# Recover and persist the numeric id (and, from accounting, the cluster) when
+# it was lost after sbatch accepted the allocation.  A no-op when the id is
+# already tracked.  0 success, 1 proven absent, 2 query error/malformed.
 ensure_jobid() {
-    [ -n "$JOBID" ] && return 0
-    local TOKEN RECOVERED
+    if [ -n "$JOBID" ]; then
+        [[ "$JOBID" =~ ^[0-9]+$ ]] || return 2
+        return 0
+    fi
+    local TOKEN RECOVERED RC=0
     TOKEN="$(correlation_token || true)"
     [ -n "$TOKEN" ] || return 1
-    RECOVERED="$(recover_jobid_by_token "$TOKEN" || true)"
-    [ -n "$RECOVERED" ] || return 1
-    JOBID="$RECOVERED"
+    RECOVERED="$(recover_jobid_by_token "$TOKEN")" || RC=$?
+    [ "$RC" -eq 0 ] || return "$RC"
+    local RECOVERED_ID="${RECOVERED%%|*}" RECOVERED_CLUSTER=""
+    if [[ "$RECOVERED" == *'|'* ]]; then
+        RECOVERED_CLUSTER="${RECOVERED#*|}"
+    fi
+    [[ "$RECOVERED_ID" =~ ^[0-9]+$ ]] || return 2
+    if [ -n "$RECOVERED_CLUSTER" ] && [ -n "$CLUSTER" ] &&
+        [ "$CLUSTER" != "$RECOVERED_CLUSTER" ]; then
+        echo "Recovered cluster $RECOVERED_CLUSTER does not match tracked cluster $CLUSTER." >&2
+        return 2
+    fi
+    JOBID="$RECOVERED_ID"
     printf '%s\n' "$JOBID" > "$STATE/jobid"
+    if [ -n "$RECOVERED_CLUSTER" ]; then
+        CLUSTER="$RECOVERED_CLUSTER"
+        printf '%s\n' "$CLUSTER" > "$STATE/cluster"
+    fi
     echo "Recovered Slurm job $JOBID from correlation token." >&2
     return 0
 }
@@ -1320,7 +1370,13 @@ submit_allocation() {
 
 # --- Observe stage ----------------------------------------------------------
 observe_job() {
-    ensure_jobid || true
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; reporting unavailable (not terminal)." >&2
+        printf 'STATE unavailable\n'
+        return 0
+    fi
     local STATE_NAME
     STATE_NAME="$(mapped_state)"
     printf 'STATE %s\n' "$STATE_NAME"
@@ -1342,7 +1398,12 @@ observe_job() {
 # --- Attach stage -----------------------------------------------------------
 attach_job() {
     apply_provision_env
-    ensure_jobid || true
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; refusing to attach." >&2
+        exit 1
+    fi
     [ -n "$JOBID" ] || { echo 'No tracked job; submit first.' >&2; exit 1; }
     local END=$((SECONDS + WAIT_SECONDS))
     local NODE="" RAW="" VOCAB=""
@@ -1469,11 +1530,43 @@ cancel_job() {
         echo "Stopped direct container ${SYSTEM}; files remain." >&2
         return 0
     fi
-    ensure_jobid || true
-    if [ -n "$JOBID" ] && [ -n "$(raw_job_state || true)" ]; then
-        local SCANCEL_ARGS=("$JOBID")
-        [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
-        scancel "${SCANCEL_ARGS[@]}" || true
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; refusing to report cancellation." >&2
+        return 1
+    fi
+    if [ -n "$JOBID" ]; then
+        [[ "$JOBID" =~ ^[0-9]+$ ]] || {
+            echo "Invalid tracked scalar job ID: $JOBID" >&2
+            return 1
+        }
+        local RAW_STATE STATE_RC=0
+        RAW_STATE="$(raw_job_state)" || STATE_RC=$?
+        case "$STATE_RC" in
+            0)
+                local SCANCEL_ARGS=("$JOBID")
+                [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
+                local SCANCEL_RC=0
+                scancel "${SCANCEL_ARGS[@]}" || SCANCEL_RC=$?
+                if [ "$SCANCEL_RC" -ne 0 ]; then
+                    echo "scancel failed for Slurm job $JOBID (exit $SCANCEL_RC); cancellation not confirmed." >&2
+                    return "$SCANCEL_RC"
+                fi
+                ;;
+            1)
+                # Successful active-view query without the id: already
+                # terminal/purged, so repeated cancel is an idempotent no-op.
+                ;;
+            2)
+                echo "Slurm state query failed; refusing to report cancellation of $JOBID." >&2
+                return 1
+                ;;
+            *)
+                echo "Unexpected Slurm state query status ($STATE_RC); refusing to report cancellation." >&2
+                return 1
+                ;;
+        esac
     fi
     stop_relay
     printf '%s\n' cancelled > "$STATE/cancelled.tmp.$$"
@@ -1509,7 +1602,7 @@ case "$ACTION" in
         ;;
     cancel)
         cancel_job
-        exit 0
+        exit $?
         ;;
     status)
         if [ "$MODE" = direct ]; then
@@ -1520,9 +1613,15 @@ case "$ACTION" in
                 "$ENDPOINT"
             exit 0
         fi
-        ensure_jobid || true
+        RECOVER_RC=0
+        ensure_jobid || RECOVER_RC=$?
+        if [ "$RECOVER_RC" -eq 2 ]; then
+            STATUS_STATE=unavailable
+        else
+            STATUS_STATE="$(mapped_state)"
+        fi
         printf 'job_id: %s\njobid: %s\ncluster: %s\nstate: %s\n' \
-            "$JOB_ID" "${JOBID:-none}" "${CLUSTER:-none}" "$(mapped_state)"
+            "$JOB_ID" "${JOBID:-none}" "${CLUSTER:-none}" "$STATUS_STATE"
         if [ -s "$STATE/ready" ]; then
             printf 'node: %s\n' "$(head -n 1 "$STATE/ready")"
         fi
@@ -1579,7 +1678,12 @@ if [ "$ACTION" = provision ]; then
 
     # A prior submit may have died before persisting the id; recover it by the
     # correlation token instead of submitting a second allocation.
-    ensure_jobid || true
+    RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; refusing to reuse or resubmit." >&2
+        exit 1
+    fi
     if [ -n "$JOBID" ]; then
         REUSE_RAW=""
         REUSE_RC=0

@@ -1226,6 +1226,7 @@ apptainer_start() {
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -1276,6 +1277,7 @@ clean_start() {
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$CLEAN_IMAGE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -1574,7 +1576,7 @@ docker_update_limits() {
 }
 
 docker_ensure_started() {
-    local EXISTED=false
+    local EXISTED=false STARTED_NOW=false
     if docker_exists; then
         docker_check_owner
         docker_update_limits
@@ -1586,13 +1588,20 @@ docker_ensure_started() {
         # An older container gets the current entrypoint, which writes the sshd
         # configuration at every start.
         [ "$EXISTED" = false ] || docker_install_entrypoint
-        "${DOCKER_CMD[@]}" start "$NAME" >&2
+        STARTED_NOW=true
+        if ! "${DOCKER_CMD[@]}" start "$NAME" >&2; then
+            "${DOCKER_CMD[@]}" stop "$NAME" >&2 || true
+            return 1
+        fi
     fi
     local HOSTENDPOINT HOSTPORT
     HOSTENDPOINT="$(docker_endpoint)"
     HOSTPORT="${HOSTENDPOINT##*:}"
     if ! wait_for_banner "${HOSTENDPOINT%:*}" "$HOSTPORT"; then
         "${DOCKER_CMD[@]}" logs --tail 60 "$NAME" >&2 || true
+        if [ "$STARTED_NOW" = true ]; then
+            "${DOCKER_CMD[@]}" stop "$NAME" >&2 || true
+        fi
         return 1
     fi
     printf '%s\n' "$HOSTENDPOINT" > "$STATE/container.endpoint"
@@ -2476,6 +2485,7 @@ v2_clean_start() {
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$BASE" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -2548,6 +2558,7 @@ v2_fakeroot_start() {
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"

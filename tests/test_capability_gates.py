@@ -405,6 +405,34 @@ async def test_deployed_manifest_parser_version_mismatch_fails_closed(tmp_path):
 @pytest.mark.parametrize(
     "mutate",
     [
+        lambda raw: raw.__setitem__(
+            "renderer_revision", "computemcp-slurm-renderer-v0"
+        ),
+        lambda raw: raw["inspect_kinds"].remove("accounting"),
+    ],
+    ids=["stale-renderer", "inspect-kinds"],
+)
+async def test_deployed_manifest_renderer_or_inspect_contract_mismatch(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    allowed, expected = await _capability_allows_test_async(transport, target)
+    assert allowed is False
+    assert expected is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
         lambda raw: raw.pop("stdout_stderr_separated"),
         lambda raw: raw.__setitem__("stdout_stderr_separated", False),
     ],

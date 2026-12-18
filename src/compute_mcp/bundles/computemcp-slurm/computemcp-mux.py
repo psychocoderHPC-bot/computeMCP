@@ -73,7 +73,9 @@ TYPED_MAX_REQUEST_TIMEOUT = 7200.0
 TYPED_MAX_TIMEOUT = 7205.0
 TYPED_KILL_GRACE = 2.0
 MAX_TYPED_STREAMS = 32
-TYPED_LIFECYCLE_OPERATIONS = frozenset(("SUBMIT", "ATTACH", "DETACH"))
+TYPED_LIFECYCLE_OPERATIONS = frozenset(
+    ("SUBMIT", "ATTACH", "DETACH", "OBSERVE", "CANCEL")
+)
 
 HEADER = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER.size
@@ -238,8 +240,10 @@ def _request_timeout(data):
     A validated integer ``timeout_s`` is honored for every typed operation
     that carries it, bounded by the transport maximum plus grace.  When it is
     absent or invalid the operation's safe default applies: managed lifecycle
-    requests default to the 900 s provision budget, all other operations to
-    the bounded 15 s transport default.
+    operations (SUBMIT/ATTACH/DETACH and OBSERVE/CANCEL, whose squeue+sacct
+    verification can exceed a single 15 s query budget) default to the 900 s
+    lifecycle budget, while bounded one-query operations keep the 15 s
+    transport default.
     """
     obj = _parse_request_object_loose(data)
     op = obj.get("op") if obj is not None else None

@@ -1269,10 +1269,13 @@ _ABSENT_TIMEOUT = object()
         ("TEST_ONLY", _ABSENT_TIMEOUT, 15.0),
         ("TEST_ONLY", None, 15.0),
         ("TEST_ONLY", "17", 15.0),
-        ("OBSERVE", _ABSENT_TIMEOUT, 15.0),
-        ("OBSERVE", 0, 15.0),
-        ("CANCEL", _ABSENT_TIMEOUT, 15.0),
-        ("CANCEL", True, 15.0),
+        ("OBSERVE", _ABSENT_TIMEOUT, 905.0),
+        ("OBSERVE", None, 905.0),
+        ("OBSERVE", 0, 905.0),
+        ("OBSERVE", 7201, 905.0),
+        ("CANCEL", _ABSENT_TIMEOUT, 905.0),
+        ("CANCEL", True, 905.0),
+        ("CANCEL", 0, 905.0),
     ],
 )
 def test_request_timeout_per_operation_defaults_and_bounds(op, timeout_s, expected):

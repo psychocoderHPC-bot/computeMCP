@@ -191,8 +191,12 @@ fi
 # COMPUTEMCP_* environment regardless of the user's --export policy.  SRUN_ARGS
 # apply only to the relay's internal ``--connect`` steps, not to starting the
 # instance, so they are not passed here.
-bash "$CONTAINER_SCRIPT" start
+# Mark the start as attempted BEFORE invoking container.sh: a post-start
+# failure (banner/endpoint publication) can leave a running Docker container
+# or Apptainer instance behind even though the script exits non-zero.  Cleanup
+# must stop that runtime object instead of leaking it with the allocation.
 STARTED=1
+bash "$CONTAINER_SCRIPT" start
 
 # The container script picks the actual reachable port at start time and
 # publishes it in the per-job state directory.  Apptainer publishes the node

@@ -128,7 +128,7 @@ SQUEUE_FORMAT = SQUEUE_DELIMITER.join(
 )
 SACCT_FORMAT = (
     "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End,"
-    "Submit,JobName,Comment"
+    "Submit,JobName,Comment,Cluster"
 )
 SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
 # Fixed binding-recovery projections: own user only, no caller-supplied job
@@ -1049,34 +1049,62 @@ def _parse_positive_int(text, field):
 
 
 def parse_time_minutes(text):
-    """Parse a Slurm time string into whole minutes, or raise ParserError."""
+    """Parse a Slurm time string into whole minutes, or raise ParserError.
+
+    Slurm accepts ``minutes``, ``minutes:seconds``, ``hours:minutes:seconds``
+    and the day forms ``days-hours``, ``days-hours:minutes`` and
+    ``days-hours:minutes:seconds``.  In the day forms the post-dash fields are
+    hours (optionally hours:minutes[:seconds]), never minutes:seconds.  A
+    single minute field may exceed 59; colon-separated minute/second fields
+    must stay below 60.  Non-zero seconds cannot be represented as whole
+    minutes and are rejected rather than silently truncated.
+    """
     if not isinstance(text, str):
         raise ParserError("time must be a string")
     value = text.strip()
     if not value:
         raise ParserError("empty time")
     days = 0
-    if "-" in value:
+    has_days = "-" in value
+    if has_days:
         left, _, right = value.partition("-")
         days = _parse_nonnegative_int(left, "time days")
         value = right
     parts = value.split(":")
-    if len(parts) == 1:
-        hours = 0
-        minutes = _parse_nonnegative_int(parts[0], "time minutes")
-        seconds = 0
-    elif len(parts) == 2:
-        hours = 0
-        minutes = _parse_nonnegative_int(parts[0], "time minutes")
-        seconds = _parse_nonnegative_int(parts[1], "time seconds")
-    elif len(parts) == 3:
-        hours = _parse_nonnegative_int(parts[0], "time hours")
-        minutes = _parse_nonnegative_int(parts[1], "time minutes")
-        seconds = _parse_nonnegative_int(parts[2], "time seconds")
-    else:
+    if len(parts) > 3:
         raise ParserError("invalid time")
-    if minutes >= 60 or seconds >= 60:
-        raise ParserError("time component out of range")
+    if has_days:
+        if len(parts) == 1:
+            hours = _parse_nonnegative_int(parts[0], "time hours")
+            minutes = 0
+            seconds = 0
+        elif len(parts) == 2:
+            hours = _parse_nonnegative_int(parts[0], "time hours")
+            minutes = _parse_nonnegative_int(parts[1], "time minutes")
+            seconds = 0
+        else:
+            hours = _parse_nonnegative_int(parts[0], "time hours")
+            minutes = _parse_nonnegative_int(parts[1], "time minutes")
+            seconds = _parse_nonnegative_int(parts[2], "time seconds")
+        if minutes >= 60 or seconds >= 60:
+            raise ParserError("time component out of range")
+    else:
+        if len(parts) == 1:
+            hours = 0
+            minutes = _parse_nonnegative_int(parts[0], "time minutes")
+            seconds = 0
+        elif len(parts) == 2:
+            hours = 0
+            minutes = _parse_nonnegative_int(parts[0], "time minutes")
+            seconds = _parse_nonnegative_int(parts[1], "time seconds")
+            if seconds >= 60:
+                raise ParserError("time component out of range")
+        else:
+            hours = _parse_nonnegative_int(parts[0], "time hours")
+            minutes = _parse_nonnegative_int(parts[1], "time minutes")
+            seconds = _parse_nonnegative_int(parts[2], "time seconds")
+            if minutes >= 60 or seconds >= 60:
+                raise ParserError("time component out of range")
     if seconds != 0:
         raise ParserError("lossy time conversion")
     return days * 1440 + hours * 60 + minutes
@@ -1615,6 +1643,24 @@ def _require_plain_job_id(raw, field):
     return jobid, is_plain
 
 
+def _squeue_line_mentions_scheduler_id(line, protected_scheduler_id):
+    """True only when the first (job-id) field matches the protected id.
+
+    A short protected id must not be treated as managed merely because its
+    digits appear in a timestamp, comment, or another job's longer id.  Exact
+    plain ids and array/step prefixes of the delimited job-id field count.
+    """
+    if not protected_scheduler_id:
+        return False
+    jobid_field = line.split(SQUEUE_DELIMITER, 1)[0].strip()
+    if jobid_field == protected_scheduler_id:
+        return True
+    return any(
+        jobid_field.startswith(protected_scheduler_id + sep)
+        for sep in ("_", ".", "[")
+    )
+
+
 def _parse_squeue_row(line, *, protected_scheduler_id=None):
     fields = _split_delimited_fields(
         line, SQUEUE_DELIMITER, 12, "squeue"
@@ -1638,7 +1684,9 @@ def _parse_squeue_row(line, *, protected_scheduler_id=None):
         # Unrelated valid array/step rows are not managed numeric ids.  Keep
         # rows that carry managed identity so verification still fails closed.
         if BINDING_JOB_NAME_PREFIX not in line and not (
-            protected_scheduler_id and protected_scheduler_id in line
+            _squeue_line_mentions_scheduler_id(
+                line, protected_scheduler_id
+            )
         ):
             return None
     state, normalized_state, state_class = _parse_state_token(
@@ -1690,7 +1738,9 @@ def parse_squeue_rows(text, *, warnings=None, protected_scheduler_id=None):
             )
         except ParserError:
             if BINDING_JOB_NAME_PREFIX in line or (
-                protected_scheduler_id and protected_scheduler_id in line
+                _squeue_line_mentions_scheduler_id(
+                    line, protected_scheduler_id
+                )
             ):
                 raise ParserError("managed squeue row malformed")
             skipped += 1
@@ -1710,7 +1760,7 @@ def parse_sacct_rows(text):
     rows = []
     for line in _split_records(text):
         fields = line.split("|")
-        if len(fields) != 12:
+        if len(fields) != 13:
             raise ParserError("sacct row has %d fields" % len(fields))
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
             raise ParserError("control character in sacct row")
@@ -1727,6 +1777,7 @@ def parse_sacct_rows(text):
             submit,
             job_name,
             comment,
+            cluster_raw,
         ) = fields
         jobid, is_plain = parse_scheduler_job_id(
             jobid_raw, field="sacct job id"
@@ -1762,6 +1813,11 @@ def parse_sacct_rows(text):
         )
         job_name = _sanitize_text_field(job_name.strip(), "job name")
         comment = _sanitize_text_field(comment.strip(), "comment")
+        cluster = cluster_raw.strip()
+        if cluster.lower() in ("", "(null)", "none", "n/a"):
+            cluster = None
+        if cluster is not None and not _IDENT_RE.match(cluster):
+            raise ParserError("invalid sacct cluster")
         rows.append(
             {
                 "source": "sacct",
@@ -1779,7 +1835,7 @@ def parse_sacct_rows(text):
                 "submit": submit_value,
                 "job_name": job_name,
                 "comment": comment,
-                "cluster": None,
+                "cluster": cluster,
             }
         )
     return rows
@@ -2524,7 +2580,13 @@ def _inspect_filter_object(obj):
     raw = obj.get("filters")
     if not isinstance(raw, dict):
         raise RequestRejected("invalid_filters")
-    allowed = {"partition", "queue", "managed_job_id", "scheduler_id"}
+    allowed = {
+        "partition",
+        "queue",
+        "managed_job_id",
+        "scheduler_id",
+        "cluster",
+    }
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise RequestRejected("unknown_field")
@@ -2540,6 +2602,9 @@ def _inspect_filter_object(obj):
     scheduler_id = _validate_optional_identifier(
         raw.get("scheduler_id"), _SCHEDULER_ID_RE, "invalid_scheduler_id"
     )
+    cluster = _validate_optional_identifier(
+        raw.get("cluster"), _IDENT_RE, "invalid_cluster"
+    )
     if queue is not None and partition is None:
         # The helper never resolves policy queue aliases to physical
         # partitions; the gateway must pass the resolved partition.
@@ -2549,6 +2614,7 @@ def _inspect_filter_object(obj):
         "queue": queue,
         "managed_job_id": managed_job_id,
         "scheduler_id": scheduler_id,
+        "cluster": cluster,
     }
 
 
@@ -2599,8 +2665,8 @@ def _inspect_squeue(filters, timeout_s, max_output_bytes, user):
     )
 
 
-def _sacct_argv(user, scheduler_id):
-    return [
+def _sacct_argv(user, scheduler_id, cluster=None):
+    args = [
         "-X",
         "-n",
         "-P",
@@ -2610,12 +2676,19 @@ def _sacct_argv(user, scheduler_id):
         user,
         "--format=" + SACCT_FORMAT,
     ]
+    if cluster is not None:
+        args.append("--clusters=" + cluster)
+    else:
+        # Without an explicit route cluster, do not let a federated accounting
+        # query return another cluster's row for the same numeric id.
+        args.append("--local")
+    return args
 
 
 def _inspect_sacct(filters, timeout_s, max_output_bytes, user):
     return run_fixed_command(
         "sacct",
-        _sacct_argv(user, filters["scheduler_id"]),
+        _sacct_argv(user, filters["scheduler_id"], filters.get("cluster")),
         timeout_s=timeout_s,
         max_output_bytes=max_output_bytes,
     )
@@ -2690,6 +2763,10 @@ def _filter_sacct_rows(rows, filters, user):
             )
             if filters["partition"] not in row_partitions:
                 continue
+        if filters.get("cluster") is not None and (
+            row.get("cluster") != filters["cluster"]
+        ):
+            continue
         kept.append(row)
     return kept
 
@@ -3221,6 +3298,18 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
     }
     if mode == "submit":
         record.pop("submitted", None)
+    # A signaled process did not complete its work, so its exit is ambiguous
+    # for both submit and test-only: the scheduler may have acted before the
+    # signal.  Never classify a negative return code as a scheduler rejection.
+    if outcome.returncode is None or outcome.returncode < 0:
+        return make_result(
+            "inconclusive",
+            "submit_outcome_uncertain",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=SBATCH_PARSER,
+            remote_cost=cost,
+        )
     # TEST_ONLY never submits, so any completed non-zero exit (timeouts and
     # exec errors are handled above) is a definitive scheduler rejection, even
     # when the diagnostic is an unfamiliar site message.  Diagnostics stay
@@ -4754,6 +4843,8 @@ def _sacct_known_id_argv(user, scheduler_id, cluster=None):
     ]
     if cluster is not None:
         args.append("--clusters=" + cluster)
+    else:
+        args.append("--local")
     return args
 
 
@@ -4781,6 +4872,8 @@ def _sacct_recovery_argv(
     ]
     if cluster is not None:
         args.append("--clusters=" + cluster)
+    else:
+        args.append("--local")
     return args
 
 

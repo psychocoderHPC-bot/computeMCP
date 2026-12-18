@@ -3545,13 +3545,16 @@ class TransportClient:
                 reason="unsupported_capability",
                 operations=frozenset(),
             )
-        parser_mismatch = (
+        contract_mismatch = (
             manifest.parser_version != local_manifest.parser_version
             or dict(manifest.parser_versions)
             != dict(local_manifest.parser_versions)
+            or manifest.renderer_revision != local_manifest.renderer_revision
+            or frozenset(manifest.inspect_kinds)
+            != frozenset(local_manifest.inspect_kinds)
         )
         view = self._capability_set(target, name, manifest, digest=None)
-        if parser_mismatch:
+        if contract_mismatch:
             return CapabilitySet(
                 target=view.target,
                 operations=frozenset(),
