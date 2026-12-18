@@ -13,6 +13,8 @@ import json
 
 import pytest
 
+from compute_mcp.jobs import normalize_scheduler_state, scheduler_state_class
+
 import i1_helpers as H
 
 
@@ -60,6 +62,48 @@ def _node_rows_i01():
             features=("gpu",), partition_node_count=4,
         ),
     ]
+
+
+def _stored_record(env, job_id):
+    store = getattr(env.gw, "job_store", None)
+    if store is None:
+        store = env.gw._ensure_jobs().store
+    return store.load_record(job_id)
+
+
+def _bound_job_row(record, scheduler_id, **overrides):
+    row = H.job_row(
+        scheduler_id,
+        user="agent",
+        job_name="computemcp-" + record.job_id,
+        partition=record.partition,
+    )
+    row.update(overrides)
+    state = row["state"]
+    row["normalized_state"] = normalize_scheduler_state(state) or state
+    row["state_class"] = scheduler_state_class(state)
+    return row
+
+
+def _bound_accounting_row(record, scheduler_id, **overrides):
+    row = H.accounting_row(
+        scheduler_id,
+        user="agent",
+        partition=record.partition,
+    )
+    row.update(
+        {
+            "submit": "2023-11-14T22:13:18Z",
+            "job_name": "computemcp-" + record.job_id,
+            "comment": record.correlation_token,
+            "cluster": None,
+        }
+    )
+    row.update(overrides)
+    state = row["state"]
+    row["normalized_state"] = normalize_scheduler_state(state) or state
+    row["state_class"] = scheduler_state_class(state)
+    return row
 
 
 @pytest.mark.parametrize("mode", ["direct", "mux"])
@@ -410,13 +454,18 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
             )
             assert resp.status == 200, await resp.text()
             job_b = await resp.json()
+            rec_a = _stored_record(env, job_a["job_id"])
+            rec_b = _stored_record(env, job_b["job_id"])
 
-            # Accounting: recycled ID rows filtered by partition/time; foreign
-            # and unknown job ids share 404 without RPC.
+            # Accounting: only the verified row matches; foreign and unknown
+            # job ids share 404 without RPC.
             acct_rows = [
-                H.accounting_row("500", partition="cpu", account="other"),
-                H.accounting_row("500", partition="gpu", account="proj"),
-                H.accounting_row("501", partition="gpu-debug", account="proj"),
+                _bound_accounting_row(
+                    rec_a, "500", partition="gpu", account="proj"
+                ),
+                _bound_accounting_row(
+                    rec_b, "501", partition="gpu-debug", account="proj"
+                ),
             ]
             env.helper.set_result(
                 "INSPECT",
@@ -460,8 +509,12 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
             # Ambiguous recycled rows and stale start time fail closed as
             # unavailable rather than picking one or fabricating zero.
             ambiguous = [
-                H.accounting_row("500", partition="gpu", account="proj"),
-                H.accounting_row("500", partition="gpu", account="proj-other"),
+                _bound_accounting_row(
+                    rec_a, "500", partition="gpu", account="proj"
+                ),
+                _bound_accounting_row(
+                    rec_a, "500", partition="gpu", account="proj-other"
+                ),
             ]
             modified = copy.deepcopy(raw)
             modified["resource_pools"]["rosi-pool"][
@@ -493,8 +546,8 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 status="ok",
                 code="ok",
                 records=[
-                    H.accounting_row(
-                        "500", partition="gpu", account="proj",
+                    _bound_accounting_row(
+                        rec_a, "500", partition="gpu", account="proj",
                         start="2023-11-14T20:00:00Z",
                     )
                 ],
@@ -539,9 +592,12 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 status="ok",
                 code="ok",
                 records=[
-                    H.job_row("500", partition="gpu", user="alice"),
-                    H.job_row("501", partition="gpu-debug", user="alice"),
-                    H.job_row("503", partition="gpu", user="alice", job_name="foreign"),
+                    _bound_job_row(rec_a, "500", partition="gpu"),
+                    _bound_job_row(rec_b, "501", partition="gpu-debug"),
+                    H.job_row(
+                        "503", partition="gpu", user="agent",
+                        job_name="foreign",
+                    ),
                 ],
                 observed_at="2023-11-14T22:13:20Z",
             )
@@ -574,8 +630,8 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 status="ok",
                 code="ok",
                 records=[
-                    H.job_row(
-                        "500", partition="gpu", state="PENDING",
+                    _bound_job_row(
+                        rec_a, "500", partition="gpu", state="PENDING",
                         reason="WeirdNewReason", estimated_start=None,
                     )
                 ],
@@ -619,7 +675,9 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 status="ok",
                 code="ok",
                 records=[
-                    H.job_row("500", partition="cpu", state="PENDING")
+                    _bound_job_row(
+                        rec_a, "500", partition="cpu", state="PENDING"
+                    )
                 ],
                 observed_at="2023-11-14T22:13:20Z",
             )

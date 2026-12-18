@@ -16,12 +16,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from compute_mcp.config import parse_config
-from compute_mcp.jobs import JobRecord, JobStore, RateLimiter
+from compute_mcp.jobs import (
+    JobRecord,
+    JobStore,
+    RateLimiter,
+    normalize_scheduler_state,
+    scheduler_state_class,
+)
 from compute_mcp.slurm_inspect import (
     INSPECT_OPERATIONS,
     InspectionPage,
@@ -355,7 +362,7 @@ def job_row(
     state="PENDING",
     partition="gpu",
     job_name="job",
-    user="alice",
+    user="agent",
     cpus=4,
     nodes=1,
     time="00:01:00",
@@ -363,11 +370,16 @@ def job_row(
     reason="Resources",
     estimated_start=None,
     source="squeue",
+    comment=None,
+    cluster=None,
+    managed_job_id=None,
 ):
-    return {
+    row = {
         "source": source,
         "scheduler_id": scheduler_id,
         "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
         "partition": partition,
         "job_name": job_name,
         "user": user,
@@ -378,6 +390,13 @@ def job_row(
         "reason": reason,
         "estimated_start": estimated_start,
     }
+    if comment is not None:
+        row["comment"] = comment
+    if cluster is not None:
+        row["cluster"] = cluster
+    if managed_job_id is not None:
+        row["managed_job_id"] = managed_job_id
+    return row
 
 
 def accounting_row(
@@ -386,17 +405,23 @@ def accounting_row(
     state="COMPLETED",
     partition="gpu",
     account="proj",
-    user="alice",
+    user="agent",
     elapsed="00:01:00",
     exit_code="0:0",
     start=OBSERVED,
     end="2023-11-14T22:15:20Z",
     source="sacct",
+    submit="2023-11-14T22:13:18Z",
+    job_name="job",
+    comment="",
+    cluster=None,
 ):
     return {
         "source": source,
         "scheduler_id": scheduler_id,
         "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
         "partition": partition,
         "account": account,
         "user": user,
@@ -404,7 +429,35 @@ def accounting_row(
         "exit_code": exit_code,
         "start": start,
         "end": end,
+        "submit": submit,
+        "job_name": job_name,
+        "comment": comment,
+        "cluster": cluster,
     }
+
+
+def managed_job(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        job_name="computemcp-" + record.job_id,
+        user="agent",
+    )
+    values.update(overrides)
+    return job_row(**values)
+
+
+def managed_accounting(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        user="agent",
+        job_name="computemcp-" + record.job_id,
+        comment=record.correlation_token,
+        cluster=None,
+    )
+    values.update(overrides)
+    return accounting_row(**values)
 
 
 def assoc_row(
@@ -784,24 +837,9 @@ async def test_i03_accounting_recycled_ids_and_verified_bindings(tmp_path):
         env.store, owner="B", slurm_job_id="501", partition="gpu-debug",
         queue="short", request_id="b",
     )
-
-    # Same scheduler ID: one row belongs to a recycled job on another partition,
-    # the other binds to our record (scheduler ID, partition, submit time).
-    rows = [
-        accounting_row(
-            "500", partition="cpu", account="other",
-            start="2023-11-14T22:14:20Z",
-        ),
-        accounting_row(
-            "500", partition="gpu", account="proj",
-            start="2023-11-14T22:13:30Z",
-        ),
-        # A row for B's scheduler id is never requested/returned to A.
-        accounting_row(
-            "501", partition="gpu-debug", account="proj-b",
-            start="2023-11-14T22:13:30Z",
-        ),
-    ]
+    row_a = managed_accounting(rec_a)
+    row_b = managed_accounting(rec_b)
+    rows = [row_a, row_b]
     env.transport.handler = lambda t, r: result(
         [row for row in rows if row["scheduler_id"] == r.filters.scheduler_id]
     )
@@ -817,6 +855,8 @@ async def test_i03_accounting_recycled_ids_and_verified_bindings(tmp_path):
     assert bound["partition"] == "gpu"
     assert bound["account"] == "proj"
     assert "user" not in bound
+    assert "comment" not in bound
+    assert rec_a.correlation_token not in json.dumps(page.to_dict())
 
     # Private/foreign accounting is not reachable via another job id; hidden
     # and absent ids produce the identical not_found error without any RPC.
@@ -831,17 +871,10 @@ async def test_i03_accounting_recycled_ids_and_verified_bindings(tmp_path):
         assert exc.value.safe_message == "the requested object is not available"
     assert len(env.transport.calls) == calls_before
 
-    # Two rows that both claim our scheduler id/partition/time are ambiguous
-    # (recycled id), so the service fails closed instead of picking one.
+    # Two contradictory rows that both claim our identity are ambiguous.
     ambiguous = [
-        accounting_row(
-            "500", partition="gpu", account="proj",
-            start="2023-11-14T22:13:30Z",
-        ),
-        accounting_row(
-            "500", partition="gpu", account="proj-other",
-            start="2023-11-14T22:13:35Z",
-        ),
+        managed_accounting(rec_a, account="proj"),
+        managed_accounting(rec_a, account="proj-other"),
     ]
     amb_service = _alt_service(
         env, StubTransport(lambda t, r: result(ambiguous))
@@ -853,16 +886,33 @@ async def test_i03_accounting_recycled_ids_and_verified_bindings(tmp_path):
     assert amb_page.unavailable is True
     assert amb_page.rows == ()
 
-    # A row for the scheduler id but a different partition/time (recycled ID)
-    # means binding failed: unavailable, never a fabricated zero.
-    stale_row = [
-        accounting_row(
-            "500", partition="gpu", account="proj",
-            start="2023-11-14T20:00:00Z",
+    # Same scheduler id with foreign metadata must never be projected.
+    for foreign_row in (
+        managed_accounting(rec_a, partition="cpu"),
+        managed_accounting(rec_a, job_name="computemcp-job-other"),
+        managed_accounting(rec_a, comment="cmcp-wrong"),
+        managed_accounting(rec_a, user="other"),
+        managed_accounting(rec_a, cluster="other-cluster"),
+    ):
+        foreign_service = _alt_service(
+            env, StubTransport(lambda t, r, row=foreign_row: result([row]))
         )
-    ]
+        foreign_page = await foreign_service.inspect(
+            env.snapshot, "A", "rosi", "accounting", job_id=rec_a.job_id,
+            now=clock.now(),
+        )
+        assert foreign_page.unavailable is True
+        assert foreign_page.rows == ()
+        assert rec_a.correlation_token not in json.dumps(foreign_page.to_dict())
+        assert "cmcp-wrong" not in json.dumps(foreign_page.to_dict())
+
+    # A row for the scheduler id but a stale start time means binding failed:
+    # unavailable, never a fabricated zero.
+    stale_row = managed_accounting(
+        rec_a, start="2023-11-14T20:00:00Z"
+    )
     stale_service = _alt_service(
-        env, StubTransport(lambda t, r: result(stale_row))
+        env, StubTransport(lambda t, r: result([stale_row]))
     )
     stale_page = await stale_service.inspect(
         env.snapshot, "A", "rosi", "accounting", job_id=rec_a.job_id,
@@ -902,10 +952,10 @@ async def test_i03_same_uid_jobs_and_private_rows_are_isolated(tmp_path):
 
     # All rows come from the same login user (same UID) in one squeue output.
     squeue_rows = [
-        job_row("500", partition="gpu", user="alice", job_name="a"),
-        job_row("501", partition="gpu-debug", user="alice", job_name="b"),
-        job_row("502", partition="gpu", user="alice", job_name="terminal-old"),
-        job_row("503", partition="gpu", user="alice", job_name="foreign"),
+        managed_job(rec_a, user="agent"),
+        managed_job(rec_b, user="agent"),
+        job_row("502", partition="gpu", user="agent", job_name="terminal-old"),
+        job_row("503", partition="gpu", user="agent", job_name="foreign"),
     ]
     env.transport.handler = lambda t, r: result(squeue_rows)
     page_a = await env.service.inspect(
@@ -922,6 +972,30 @@ async def test_i03_same_uid_jobs_and_private_rows_are_isolated(tmp_path):
     assert [row["managed_job_id"] for row in page_b.rows] == [rec_b.job_id]
     assert page_b.rows[0]["scheduler_id"] == "501"
     assert page_b.rows[0]["queue"] == "short"
+
+
+    # Same number/user/partition with a foreign managed name fails closed and
+    # never exposes foreign metadata or the correlation token.
+    foreign_service = _alt_service(
+        env,
+        StubTransport(
+            lambda t, r: result([
+                managed_job(
+                    rec_a, job_name="computemcp-job-foreign",
+                    comment="cmcp-foreign-token",
+                )
+            ])
+        ),
+    )
+    foreign_page = await foreign_service.inspect(
+        env.snapshot, "A", "rosi", "jobs", now=clock.now()
+    )
+    assert foreign_page.unavailable is True
+    assert foreign_page.rows == ()
+    dumped = json.dumps(foreign_page.to_dict())
+    assert "computemcp-job-foreign" not in dumped
+    assert "cmcp-foreign-token" not in dumped
+    assert rec_a.correlation_token not in dumped
 
 
 async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(
@@ -945,8 +1019,8 @@ async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(
         (None, "RUNNING"),
         (None, "COMPLETED"),
     ):
-        row = job_row(
-            "500", partition="gpu", state=state, reason=reason,
+        row = managed_job(
+            rec_a, state=state, reason=reason,
             estimated_start=None,
         )
         service = _alt_service(
@@ -977,8 +1051,8 @@ async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(
         env,
         StubTransport(
             lambda t, r: result([
-                job_row(
-                    "500", partition="gpu", reason="WeirdNewReason",
+                managed_job(
+                    rec_a, reason="WeirdNewReason",
                     estimated_start=None,
                 )
             ])
@@ -995,7 +1069,7 @@ async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(
         env,
         StubTransport(
             lambda t, r: result([
-                job_row("500", partition="cpu", reason="Resources")
+                managed_job(rec_a, partition="cpu", reason="Resources")
             ])
         ),
     )
@@ -1029,7 +1103,7 @@ async def test_i03_diagnose_missing_estimate_unknown_reason_no_implying_action(
         env,
         StubTransport(
             lambda t, r: result([
-                job_row("500", partition="gpu", reason="Resources")
+                managed_job(rec_a, reason="Resources")
             ])
         ),
     )
@@ -1283,7 +1357,7 @@ async def test_i04_stale_cache_ttl_window_and_accounting_no_stale(tmp_path):
 
     def acct_handler(target, request):
         if acct_state["mode"] == "ok":
-            return result([accounting_row("500", partition="gpu")])
+            return result([managed_accounting(rec)])
         return result(
             [], status="inconclusive", code="parser_error",
             observed_at=None,
@@ -1640,17 +1714,17 @@ async def test_p03_jobs_accounting_diagnose_and_cursor_isolation(tmp_path):
             calls["jobs"] += 1
             return result(
                 [
-                    job_row("500", partition="gpu", user="alice"),
-                    job_row("501", partition="gpu-debug", user="alice"),
+                    managed_job(rec_a, user="agent"),
+                    managed_job(rec_b, user="agent"),
                 ]
             )
         if kind == "accounting":
             calls["accounting"] += 1
             sid = request.filters.scheduler_id
             if sid == "500":
-                return result([accounting_row("500", partition="gpu")])
-            return result([accounting_row("501", partition="gpu-debug")])
-        return result([job_row("500", partition="gpu")])
+                return result([managed_accounting(rec_a)])
+            return result([managed_accounting(rec_b)])
+        return result([managed_job(rec_a)])
 
     env.transport.handler = handler
     page_a = await env.service.inspect(
@@ -2085,11 +2159,11 @@ async def test_legacy_v1_inspection_payload_unchanged_and_environment_filter_rej
         if request.kind in ("partitions", "discover_partitions"):
             return result(records)
         if request.kind == "jobs":
-            return result([job_row("500", partition="gpu")])
+            return result([managed_job(rec)])
         if request.kind == "accounting":
-            return result([accounting_row("500", partition="gpu")])
+            return result([managed_accounting(rec)])
         if request.kind == "diagnose":
-            return result([job_row("500", partition="gpu")])
+            return result([managed_job(rec)])
         return result(associations)
 
     env = make_service(

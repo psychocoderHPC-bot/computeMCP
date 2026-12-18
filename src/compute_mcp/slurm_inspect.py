@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import calendar
 import hashlib
 import hmac
 import inspect as inspectlib
@@ -49,7 +48,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .config import ALL_VISIBLE_DISCOVERY, TargetConfig
@@ -59,8 +58,21 @@ from .jobs import (
     REMOTE_COSTS,
     JobRecord,
     JobStore,
+    ManagedBindingError,
+    ManagedBindingEvidence,
+    ManagedBindingExpectation,
+    accounting_cancelled_before_start,
+    accounting_evidence_matches,
+    accounting_interval_matches,
+    accounting_timestamp_order,
+    managed_binding_expectation,
     normalize_scheduler_state,
+    parse_scheduler_timestamp,
+    scheduler_state_class,
+    scheduler_state_is_terminal,
     validate_job_id,
+    verify_managed_binding_records,
+    verify_managed_binding_row,
 )
 from .slurm_policy import (
     ClientSlurmPolicy,
@@ -130,7 +142,6 @@ _DEFAULT_KILL_GRACE_SECONDS = 2.0
 _MAX_RECORDS = 50000
 _MAX_CACHE_ENTRIES = 256
 _MAX_CURSOR_BYTES = 2048
-_TIME_TOLERANCE_SECONDS = 300.0
 
 # Identifier shapes mirror the fixed helper protocol.
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -146,18 +157,10 @@ _OBSERVED_AT_RE = re.compile(r"^[A-Za-z0-9:.+_-]{4,64}$")
 _ALLOCATED_STATES = frozenset(
     {"allocated", "completing", "reserved", "busy"}
 )
-_TERMINAL_SCHEDULER_STATES = frozenset(
-    {
-        "COMPLETED",
-        "CANCELLED",
-        "CANCELED",
-        "FAILED",
-        "TIMEOUT",
-        "NODE_FAIL",
-        "PREEMPTED",
-        "OUT_OF_MEMORY",
-        "BOOT_FAIL",
-    }
+_STATE_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?: .*)?$")
+_REASON_RE = re.compile(r"^[A-Za-z0-9_.:+@ ,()/\[\]-]{1,128}$")
+_STATUS_VALUES = frozenset(
+    {"terminal", "pending", "running", "other", "unknown"}
 )
 
 _PARTITION_KEYS = frozenset(
@@ -196,6 +199,16 @@ _JOB_KEYS = frozenset(
         "estimated_start",
     }
 )
+_JOB_OPTIONAL_KEYS = frozenset(
+    {
+        "normalized_state",
+        "state_class",
+        "comment",
+        "correlation_token",
+        "managed_job_id",
+        "cluster",
+    }
+)
 _ACCOUNTING_KEYS = frozenset(
     {
         "source",
@@ -208,6 +221,18 @@ _ACCOUNTING_KEYS = frozenset(
         "exit_code",
         "start",
         "end",
+    }
+)
+_ACCOUNTING_OPTIONAL_KEYS = frozenset(
+    {
+        "normalized_state",
+        "state_class",
+        "submit",
+        "job_name",
+        "comment",
+        "cluster",
+        "managed_job_id",
+        "correlation_token",
     }
 )
 _ASSOCIATION_KEYS = frozenset(
@@ -412,24 +437,242 @@ def _validate_observed_at(value: object) -> str:
 
 
 def _parse_slurm_time(value: object) -> float | None:
-    if value is None or not isinstance(value, str):
+    """Compatibility wrapper around the shared scheduler timestamp parser."""
+    return parse_scheduler_timestamp(value)
+
+
+def _require_record_keys(
+    row: Mapping[str, object],
+    required: frozenset[str],
+    optional: frozenset[str],
+    field: str,
+) -> None:
+    keys = set(row.keys())
+    missing = sorted(required - keys)
+    extra = sorted(keys - required - optional)
+    if missing:
+        raise _ProjectionError(
+            f"{field} record is missing fields: {', '.join(missing)}"
+        )
+    if extra:
+        raise _ProjectionError(
+            f"{field} record has unknown fields: {', '.join(extra)}"
+        )
+
+
+def _split_hostlist_groups(value: str) -> list[str]:
+    groups: list[str] = []
+    start = 0
+    depth = 0
+    for index, ch in enumerate(value):
+        if ch == "[":
+            if depth:
+                raise _ProjectionError("nested hostlist range")
+            depth = 1
+        elif ch == "]":
+            if not depth:
+                raise _ProjectionError("unmatched hostlist bracket")
+            depth = 0
+        elif ch == "," and depth == 0:
+            part = value[start:index]
+            if not part:
+                raise _ProjectionError("empty hostlist group")
+            groups.append(part)
+            start = index + 1
+    if depth:
+        raise _ProjectionError("unterminated hostlist range")
+    last = value[start:]
+    if not last:
+        raise _ProjectionError("empty hostlist group")
+    groups.append(last)
+    if len(groups) > 64:
+        raise _ProjectionError("too many hostlist groups")
+    return groups
+
+
+def _validate_hostlist_range(content: str) -> None:
+    if not content or len(content) > 256:
+        raise _ProjectionError("invalid hostlist range")
+    if "[" in content or "]" in content:
+        raise _ProjectionError("nested hostlist range")
+    items = content.split(",")
+    if len(items) > 64:
+        raise _ProjectionError("too many hostlist range items")
+    for item in items:
+        if not item:
+            raise _ProjectionError("empty hostlist range item")
+        if ":" in item:
+            item, _sep, stride = item.partition(":")
+            if not re.match(r"^[0-9]{1,6}$", stride) or int(stride) <= 0:
+                raise _ProjectionError("invalid hostlist range stride")
+        if "-" in item:
+            if item.count("-") != 1:
+                raise _ProjectionError("invalid hostlist range")
+            low, high = item.split("-", 1)
+            if not re.match(r"^[0-9]{1,18}$", low) or not re.match(
+                r"^[0-9]{1,18}$", high
+            ):
+                raise _ProjectionError("invalid hostlist range")
+            if int(low) > int(high):
+                raise _ProjectionError("descending hostlist range")
+        elif not re.match(r"^[0-9]{1,18}$", item):
+            raise _ProjectionError("invalid hostlist range item")
+
+
+def _validate_slurm_nodelist(raw: object) -> str | None:
+    """Bounded Slurm hostlist validation aligned with the helper grammar."""
+    if raw is None:
         return None
-    text = value.strip()
-    if not text or text in ("Unknown", "UNKNOWN", "None", "N/A"):
+    if not isinstance(raw, str):
+        raise _ProjectionError("nodelist must be a string")
+    value = raw.strip()
+    if value.lower() in ("", "(null)", "none", "n/a", "unknown"):
         return None
-    formats = (
-        "%Y-%m-%dT%H:%M:%SZ",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S.%fZ",
+    if len(value) > 512:
+        raise _ProjectionError("nodelist too long")
+    for ch in value:
+        if ord(ch) < 0x20 or ord(ch) >= 0x7F or ch.isspace():
+            raise _ProjectionError("invalid character in nodelist")
+    for group in _split_hostlist_groups(value):
+        if not group or len(group) > 256:
+            raise _ProjectionError("invalid nodelist group")
+        index = 0
+        outside: list[str] = []
+        while index < len(group):
+            ch = group[index]
+            if ch == "[":
+                end = group.find("]", index + 1)
+                if end == -1:
+                    raise _ProjectionError("unterminated hostlist range")
+                _validate_hostlist_range(group[index + 1 : end])
+                outside.append("[range]")
+                index = end + 1
+            elif ch == "]":
+                raise _ProjectionError("unmatched hostlist bracket")
+            elif re.match(r"^[A-Za-z0-9_.-]$", ch):
+                outside.append(ch)
+                index += 1
+            else:
+                raise _ProjectionError("invalid nodelist character")
+        skeleton = "".join(outside)
+        if "[" not in skeleton and "]" not in skeleton:
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", skeleton):
+                raise _ProjectionError("invalid host name")
+        else:
+            if not any(ch.isalnum() for ch in skeleton):
+                raise _ProjectionError("invalid hostlist group")
+            if skeleton.startswith("-") or skeleton.startswith("."):
+                raise _ProjectionError("invalid hostlist group")
+    return value
+
+
+def _parse_slurm_job_id(raw: object) -> tuple[str, bool]:
+    """Parse bounded plain or array/step Slurm job IDs (helper-compatible)."""
+    if not isinstance(raw, str):
+        raise _ProjectionError("scheduler id must be a string")
+    text = raw.strip()
+    if not text or len(text) > 128:
+        raise _ProjectionError("invalid scheduler id")
+    if _SCHEDULER_ID_RE.match(text):
+        return text, True
+    match = re.match(r"^([0-9]{1,20})(.*)$", text)
+    if match is None:
+        raise _ProjectionError("invalid scheduler id")
+    rest = match.group(2)
+    index = 0
+    while index < len(rest):
+        ch = rest[index]
+        if ch == "_":
+            index += 1
+            if index >= len(rest):
+                raise _ProjectionError("invalid scheduler id")
+            if rest[index] == "[":
+                end = rest.find("]", index + 1)
+                if end == -1:
+                    raise _ProjectionError("invalid scheduler id")
+                _validate_hostlist_range(rest[index + 1 : end])
+                index = end + 1
+            elif re.match(r"^[0-9]$", rest[index]):
+                start = index
+                while (
+                    index < len(rest)
+                    and re.match(r"^[0-9]$", rest[index])
+                    and index - start < 20
+                ):
+                    index += 1
+                if index - start > 20:
+                    raise _ProjectionError("invalid scheduler id")
+            else:
+                raise _ProjectionError("invalid scheduler id")
+        elif ch == ".":
+            index += 1
+            token = re.match(r"^[A-Za-z0-9_-]{1,32}", rest[index:])
+            if token is None:
+                raise _ProjectionError("invalid scheduler id")
+            index += len(token.group(0))
+        elif ch == "+":
+            index += 1
+            start = index
+            while index < len(rest) and re.match(r"^[0-9]$", rest[index]):
+                index += 1
+            if index == start or index - start > 20:
+                raise _ProjectionError("invalid scheduler id")
+        else:
+            raise _ProjectionError("invalid scheduler id")
+    return text, False
+
+
+def _normalize_row_state(
+    raw_state: object,
+    row: Mapping[str, object],
+    *,
+    field: str,
+) -> tuple[str, str, str]:
+    """Validate raw state + optional v2 normalized fields via shared helpers."""
+    state = _clean_str(raw_state, field=field, max_len=64)
+    assert state is not None
+    if not _STATE_RE.match(state):
+        raise _ProjectionError(f"invalid {field}")
+    normalized = normalize_scheduler_state(state)
+    if normalized is None:
+        raise _ProjectionError(f"invalid {field}")
+    state_class = scheduler_state_class(state)
+    has_v2 = "normalized_state" in row or "state_class" in row
+    if has_v2:
+        if "normalized_state" not in row or "state_class" not in row:
+            raise _ProjectionError(f"{field} v2 fields are incomplete")
+        reported_raw = row.get("normalized_state")
+        if reported_raw is not None:
+            if not isinstance(reported_raw, str) or reported_raw != normalized:
+                raise _ProjectionError(f"{field} normalized_state mismatch")
+        elif state_class != "unknown":
+            raise _ProjectionError(f"{field} normalized_state is missing")
+        reported_class = row.get("state_class")
+        if (
+            not isinstance(reported_class, str)
+            or reported_class not in _STATUS_VALUES
+            or reported_class != state_class
+        ):
+            raise _ProjectionError(f"{field} state_class mismatch")
+    return state, normalized, state_class
+
+
+def _clean_timestamp_value(value: object) -> tuple[str | None, float | None]:
+    if value is None:
+        return None, None
+    text = _clean_str(
+        value,
+        field="timestamp",
+        max_len=64,
+        allow_none=True,
+        allow_empty=True,
     )
-    for fmt in formats:
-        try:
-            parsed = time.strptime(text, fmt)
-            return float(calendar.timegm(parsed))
-        except ValueError:
-            continue
-    return None
+    if not text:
+        return None, None
+    parsed = parse_scheduler_timestamp(text)
+    if parsed is None:
+        return None, None
+    return text, parsed
 
 
 def _copy_value(value: Any) -> Any:
@@ -1391,18 +1634,18 @@ def _validate_job_records(
 ) -> tuple[dict[str, object], ...]:
     normalized: list[dict[str, object]] = []
     for raw in records:
-        _require_keys(raw, _JOB_KEYS, "jobs")
+        _require_record_keys(raw, _JOB_KEYS, _JOB_OPTIONAL_KEYS, "jobs")
         source = _clean_str(raw.get("source"), field="source", max_len=32)
         if source != "squeue":
             raise _ProjectionError("unexpected jobs source")
-        scheduler_id = _clean_str(
-            raw.get("scheduler_id"), field="scheduler_id", max_len=20
+        scheduler_id_raw = _clean_str(
+            raw.get("scheduler_id"), field="scheduler_id", max_len=128
         )
-        assert scheduler_id is not None
-        if not _SCHEDULER_ID_RE.match(scheduler_id):
-            raise _ProjectionError("invalid scheduler_id")
-        state = _clean_str(raw.get("state"), field="state", max_len=64)
-        assert state is not None
+        assert scheduler_id_raw is not None
+        scheduler_id, _is_plain = _parse_slurm_job_id(scheduler_id_raw)
+        state, normalized_state, state_class = _normalize_row_state(
+            raw.get("state"), raw, field="state"
+        )
         partition = _clean_identifier(raw.get("partition"), field="partition")
         assert partition is not None
         job_name = _clean_str(
@@ -1424,20 +1667,7 @@ def _validate_job_records(
         assert elapsed is not None
         if not _ELAPSED_RE.match(elapsed):
             raise _ProjectionError("invalid elapsed time")
-        nodelist = _clean_str(
-            raw.get("nodelist"),
-            field="nodelist",
-            max_len=256,
-            allow_none=True,
-            allow_empty=True,
-        )
-        if nodelist:
-            if not all(
-                _SAFE_WORD_RE.match(part) for part in nodelist.split(",")
-            ):
-                raise _ProjectionError("invalid nodelist")
-        else:
-            nodelist = None
+        nodelist = _validate_slurm_nodelist(raw.get("nodelist"))
         reason = _clean_str(
             raw.get("reason"),
             field="reason",
@@ -1445,7 +1675,11 @@ def _validate_job_records(
             allow_none=True,
             allow_empty=True,
         )
-        reason = reason or None
+        if reason:
+            if not _REASON_RE.match(reason):
+                raise _ProjectionError("invalid job reason")
+        else:
+            reason = None
         estimated = raw.get("estimated_start")
         if estimated is not None:
             estimated = _clean_str(
@@ -1455,28 +1689,53 @@ def _validate_job_records(
                 allow_none=True,
                 allow_empty=True,
             )
-            if estimated in ("", "N/A", "Unknown", "UNKNOWN", "None"):
+            if estimated is None or not estimated.strip():
                 estimated = None
-            elif estimated is not None and not re.match(
-                r"^[A-Za-z0-9_.:@+-]{1,64}$", estimated
-            ):
-                raise _ProjectionError("invalid estimated_start")
-        normalized.append(
-            {
-                "source": source,
-                "scheduler_id": scheduler_id,
-                "state": state,
-                "partition": partition,
-                "job_name": job_name,
-                "user": user,
-                "cpus": cpus,
-                "nodes": nodes,
-                "time": elapsed,
-                "nodelist": nodelist,
-                "reason": reason,
-                "estimated_start": estimated,
-            }
-        )
+            elif estimated.strip().lower() in {
+                "n/a",
+                "unknown",
+                "none",
+                "(null)",
+            }:
+                estimated = None
+            elif parse_scheduler_timestamp(estimated) is None:
+                estimated = None
+            else:
+                estimated = estimated.strip()
+        row: dict[str, object] = {
+            "source": source,
+            "scheduler_id": scheduler_id,
+            "state": state,
+            "normalized_state": normalized_state,
+            "state_class": state_class,
+            "partition": partition,
+            "job_name": job_name,
+            "user": user,
+            "cpus": cpus,
+            "nodes": nodes,
+            "time": elapsed,
+            "nodelist": nodelist,
+            "reason": reason,
+            "estimated_start": estimated,
+        }
+        for key in ("comment", "correlation_token", "managed_job_id"):
+            if key in raw:
+                row[key] = _clean_str(
+                    raw.get(key),
+                    field=key,
+                    max_len=256,
+                    allow_none=True,
+                    allow_empty=True,
+                )
+        if "cluster" in raw:
+            cluster_raw = raw.get("cluster")
+            if cluster_raw is None or cluster_raw == "":
+                row["cluster"] = None
+            else:
+                row["cluster"] = _clean_identifier(
+                    cluster_raw, field="cluster", required=False
+                )
+        normalized.append(row)
     return tuple(normalized)
 
 
@@ -1485,18 +1744,20 @@ def _validate_accounting_records(
 ) -> tuple[dict[str, object], ...]:
     normalized: list[dict[str, object]] = []
     for raw in records:
-        _require_keys(raw, _ACCOUNTING_KEYS, "accounting")
+        _require_record_keys(
+            raw, _ACCOUNTING_KEYS, _ACCOUNTING_OPTIONAL_KEYS, "accounting"
+        )
         source = _clean_str(raw.get("source"), field="source", max_len=32)
         if source != "sacct":
             raise _ProjectionError("unexpected accounting source")
-        scheduler_id = _clean_str(
-            raw.get("scheduler_id"), field="scheduler_id", max_len=20
+        scheduler_id_raw = _clean_str(
+            raw.get("scheduler_id"), field="scheduler_id", max_len=128
         )
-        assert scheduler_id is not None
-        if not _SCHEDULER_ID_RE.match(scheduler_id):
-            raise _ProjectionError("invalid scheduler_id")
-        state = _clean_str(raw.get("state"), field="state", max_len=64)
-        assert state is not None
+        assert scheduler_id_raw is not None
+        scheduler_id, _is_plain = _parse_slurm_job_id(scheduler_id_raw)
+        state, normalized_state, state_class = _normalize_row_state(
+            raw.get("state"), raw, field="state"
+        )
         partition = _clean_identifier(
             raw.get("partition"), field="partition", required=False
         )
@@ -1517,35 +1778,244 @@ def _validate_accounting_records(
         assert exit_code is not None
         if not _EXIT_CODE_RE.match(exit_code):
             raise _ProjectionError("invalid exit code")
-        start = _clean_str(
-            raw.get("start"),
-            field="start",
-            max_len=64,
-            allow_none=True,
-            allow_empty=True,
-        )
-        end = _clean_str(
-            raw.get("end"),
-            field="end",
-            max_len=64,
-            allow_none=True,
-            allow_empty=True,
-        )
-        normalized.append(
-            {
-                "source": source,
-                "scheduler_id": scheduler_id,
-                "state": state,
-                "partition": partition,
-                "account": account,
-                "user": user,
-                "elapsed": elapsed,
-                "exit_code": exit_code,
-                "start": start or None,
-                "end": end or None,
-            }
-        )
+        start, _start_epoch = _clean_timestamp_value(raw.get("start"))
+        end, _end_epoch = _clean_timestamp_value(raw.get("end"))
+        row: dict[str, object] = {
+            "source": source,
+            "scheduler_id": scheduler_id,
+            "state": state,
+            "normalized_state": normalized_state,
+            "state_class": state_class,
+            "partition": partition,
+            "account": account,
+            "user": user,
+            "elapsed": elapsed,
+            "exit_code": exit_code,
+            "start": start,
+            "end": end,
+        }
+        if "submit" in raw:
+            submit, _submit_epoch = _clean_timestamp_value(raw.get("submit"))
+            row["submit"] = submit
+        for key in ("job_name", "comment", "correlation_token", "managed_job_id"):
+            if key in raw:
+                row[key] = _clean_str(
+                    raw.get(key),
+                    field=key,
+                    max_len=256,
+                    allow_none=True,
+                    allow_empty=True,
+                )
+        if "cluster" in raw:
+            cluster_raw = raw.get("cluster")
+            if cluster_raw is None or cluster_raw == "":
+                row["cluster"] = None
+            else:
+                row["cluster"] = _clean_identifier(
+                    cluster_raw, field="cluster", required=False
+                )
+        normalized.append(row)
     return tuple(normalized)
+
+
+def _row_mentions_expected(
+    expected: ManagedBindingExpectation, row: Mapping[str, object]
+) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    job_name = row.get("job_name")
+    if isinstance(job_name, str) and job_name == expected.job_name:
+        return True
+    managed = row.get("managed_job_id")
+    if isinstance(managed, str) and managed == expected.managed_job_id:
+        return True
+    comment = row.get("comment")
+    if isinstance(comment, str) and comment == expected.correlation_token:
+        return True
+    corr = row.get("correlation_token")
+    if isinstance(corr, str) and corr == expected.correlation_token:
+        return True
+    return False
+
+
+def _row_is_relevant_to_expectation(
+    expected: ManagedBindingExpectation, row: Mapping[str, object]
+) -> bool:
+    try:
+        sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+    except _ProjectionError:
+        return True
+    if plain and expected.scheduler_id is not None and sid == expected.scheduler_id:
+        return True
+    return _row_mentions_expected(expected, row)
+
+
+def _verify_squeue_binding_row(
+    expected: ManagedBindingExpectation, row: Mapping[str, object]
+) -> ManagedBindingEvidence | None:
+    """Verify a squeue projection row against the managed expectation.
+
+    The general squeue jobs/diagnose projection has no comment column, so it
+    relies on the exact managed name plus cluster/id/partition/site identity.
+    A row that carries comment/correlation fields is verified strictly with
+    the shared W1C row verifier.
+    """
+    if "comment" in row or "correlation_token" in row:
+        return verify_managed_binding_row(expected, row)
+    if not isinstance(row, Mapping):
+        return None
+    try:
+        sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+    except _ProjectionError:
+        return None
+    if not plain:
+        return None
+    if expected.scheduler_id is not None and sid != expected.scheduler_id:
+        return None
+    state_raw = row.get("state")
+    if not isinstance(state_raw, str):
+        return None
+    state = state_raw.strip()
+    if not state or len(state) > 128 or any(ord(ch) < 32 for ch in state):
+        return None
+    normalized_state = normalize_scheduler_state(state)
+    if normalized_state is None:
+        return None
+    partition_raw = row.get("partition")
+    if not isinstance(partition_raw, str):
+        return None
+    partition = partition_raw.strip().rstrip("*")
+    if not partition or partition != expected.partition:
+        return None
+    job_name = row.get("job_name")
+    if not isinstance(job_name, str) or job_name != expected.job_name:
+        return None
+    managed_hint = row.get("managed_job_id")
+    if managed_hint is not None:
+        if not isinstance(managed_hint, str) or managed_hint != expected.managed_job_id:
+            return None
+    row_user = row.get("user")
+    if not isinstance(row_user, str) or not _USER_RE.match(row_user.strip()):
+        return None
+    row_user = row_user.strip()
+    if expected.site_user is not None and row_user != expected.site_user:
+        return None
+    row_cluster = row.get("cluster")
+    if row_cluster is not None:
+        if not isinstance(row_cluster, str) or not row_cluster.strip():
+            return None
+        row_cluster = row_cluster.strip()
+        if expected.cluster is not None and row_cluster != expected.cluster:
+            return None
+    cluster = row_cluster if row_cluster is not None else expected.cluster
+    source_raw = row.get("source")
+    if source_raw is None:
+        source = "squeue"
+    elif source_raw == "squeue":
+        source = "squeue"
+    else:
+        return None
+    return ManagedBindingEvidence(
+        scheduler_id=sid,
+        state=state,
+        normalized_state=normalized_state,
+        partition=partition,
+        user=row_user,
+        cluster=cluster,
+        source=source,
+    )
+
+
+def _verify_squeue_binding_records(
+    expected: ManagedBindingExpectation,
+    rows: Sequence[Mapping[str, object]],
+) -> ManagedBindingEvidence | None:
+    if rows is None:
+        return None
+    if isinstance(rows, Mapping):
+        rows = [rows]  # type: ignore[list-item]
+    evidence: list[ManagedBindingEvidence] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        try:
+            sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+        except _ProjectionError:
+            return None
+        mentions = _row_mentions_expected(expected, row)
+        if not plain:
+            if mentions:
+                return None
+            continue
+        if expected.scheduler_id is not None:
+            if sid == expected.scheduler_id:
+                checked = _verify_squeue_binding_row(expected, row)
+                if checked is None:
+                    return None
+                evidence.append(checked)
+            elif mentions:
+                return None
+            else:
+                continue
+        else:
+            if mentions:
+                checked = _verify_squeue_binding_row(expected, row)
+                if checked is None:
+                    return None
+                evidence.append(checked)
+            else:
+                continue
+    if len(evidence) != 1:
+        return None
+    return evidence[0]
+
+
+def _accounting_timing_valid(
+    record: JobRecord,
+    row: Mapping[str, object],
+    state: object,
+    *,
+    now: float,
+) -> bool:
+    submit = parse_scheduler_timestamp(row.get("submit"))
+    start = parse_scheduler_timestamp(row.get("start"))
+    end = parse_scheduler_timestamp(row.get("end"))
+    cancelled_before_start = (
+        start is None and accounting_cancelled_before_start(state)
+    )
+    if start is None and not cancelled_before_start:
+        return False
+    if not accounting_timestamp_order(
+        submit,
+        start,
+        end,
+        cancelled_before_start=cancelled_before_start,
+    ):
+        return False
+    return accounting_interval_matches(
+        record, submit, start, end, now=now
+    )
+
+
+def _expectation_for_record(
+    record: JobRecord,
+    target_config: TargetConfig | None,
+    target_policy: TargetSlurmPolicy | None = None,
+) -> ManagedBindingExpectation | None:
+    candidate = record
+    if record.partition is None and target_policy is not None:
+        expected_partition = _record_expected_partition(record, target_policy)
+        if expected_partition is not None:
+            try:
+                candidate = replace(record, partition=expected_partition)
+            except Exception:
+                return None
+    try:
+        return managed_binding_expectation(
+            candidate, target_config=target_config
+        )
+    except ManagedBindingError:
+        return None
 
 
 def _validate_association_records(
@@ -1610,14 +2080,14 @@ def _validate_association_records(
 
 def _suggestion_for(state: str | None, reason: str | None) -> str:
     """Deterministic operator hint that never recommends starting or cancelling."""
-    normalized_state = normalize_scheduler_state(state)
+    if scheduler_state_is_terminal(state):
+        return (
+            "Job is in a terminal state; inspect accounting for final "
+            "status; do not resubmit automatically."
+        )
+    running = scheduler_state_class(state) == "running"
     if reason is None or not str(reason).strip():
-        if normalized_state in _TERMINAL_SCHEDULER_STATES:
-            return (
-                "Job is in a terminal state; inspect accounting for final "
-                "status; do not resubmit automatically."
-            )
-        if normalized_state in ("RUNNING", "COMPLETING"):
+        if running:
             return "Job is active in the queue; no action is required."
         return "Reason is unknown; review the job state; do not resubmit automatically."
     text = str(reason)
@@ -1635,12 +2105,7 @@ def _suggestion_for(state: str | None, reason: str | None) -> str:
         )
     if lowered in {"resources", "priority", "beginTime".lower(), "dependency"}:
         return "Wait for capacity or scheduling eligibility; do not resubmit automatically."
-    if normalized_state in _TERMINAL_SCHEDULER_STATES:
-        return (
-            "Job is in a terminal state; inspect accounting for final status; "
-            "do not resubmit automatically."
-        )
-    if normalized_state in ("RUNNING", "COMPLETING"):
+    if running:
         return "Job is active in the queue; no action is required."
     return "Reason is unknown; review the job state; do not resubmit automatically."
 
@@ -1702,43 +2167,6 @@ def _record_expected_partition(
     return None
 
 
-def _accounting_time_matches(
-    record: JobRecord, row: Mapping[str, object]
-) -> bool:
-    created = getattr(record, "created_at", None)
-    terminal = getattr(record, "terminal_at", None)
-    start = _parse_slurm_time(row.get("start"))
-    end = _parse_slurm_time(row.get("end"))
-    created_value = (
-        float(created)
-        if isinstance(created, (int, float))
-        and not isinstance(created, bool)
-        else None
-    )
-    terminal_value = (
-        float(terminal)
-        if isinstance(terminal, (int, float))
-        and not isinstance(terminal, bool)
-        else None
-    )
-    if start is not None:
-        if (
-            created_value is not None
-            and start < created_value - _TIME_TOLERANCE_SECONDS
-        ):
-            return False
-        if (
-            terminal_value is not None
-            and start > terminal_value + _TIME_TOLERANCE_SECONDS
-        ):
-            return False
-    if end is not None:
-        if (
-            created_value is not None
-            and end < created_value - _TIME_TOLERANCE_SECONDS
-        ):
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -2871,12 +3299,7 @@ class SlurmInspectionService:
         store = self._resolve_store()
         if store is None:
             raise _LocalUnavailable()
-        try:
-            records = store.scan()
-        except Exception:
-            raise _LocalUnavailable()
-        if getattr(store, "last_scan_errors", None):
-            raise _LocalUnavailable()
+        records = self._store_records_for_inspection(store)
         operator = principal == OPERATOR_PRINCIPAL
         visible_queues = set(
             _v2_visible_queue_names(
@@ -2992,6 +3415,16 @@ class SlurmInspectionService:
                 raise _LocalUnavailable()
             seen_sids.add(record.slurm_job_id)
         candidates.sort(key=lambda item: (item.created_at, item.job_id))
+        candidate_bindings: list[
+            tuple[JobRecord, ManagedBindingExpectation]
+        ] = []
+        for record in candidates:
+            expected = _expectation_for_record(
+                record, target_config, target_policy
+            )
+            if expected is None:
+                raise _LocalUnavailable()
+            candidate_bindings.append((record, expected))
         filters = _filters(partition=rpc_partition, queue=queue_name)
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -3002,41 +3435,54 @@ class SlurmInspectionService:
             observed_at: str,
         ) -> _ProjectionResult:
             parsed = _validate_job_records(remote_records)
-            by_sid: dict[str, dict[str, object]] = {}
-            for row in parsed:
-                sid = str(row["scheduler_id"])
-                previous = by_sid.get(sid)
-                if previous is not None and previous != row:
-                    raise _ProjectionError("conflicting duplicate job row")
-                by_sid[sid] = row
             output: list[Mapping[str, object]] = []
-            for record in candidates:
-                assert record.slurm_job_id is not None
-                row = by_sid.get(record.slurm_job_id)
-                if row is None:
+            for record, expected in candidate_bindings:
+                relevant = [
+                    row
+                    for row in parsed
+                    if _row_is_relevant_to_expectation(expected, row)
+                ]
+                if not relevant:
                     continue
-                expected = _record_expected_partition(
-                    record, target_policy
+                evidence = _verify_squeue_binding_records(
+                    expected, relevant
                 )
-                if expected is not None and row["partition"] != expected:
-                    continue
-                state = (
-                    normalize_scheduler_state(row["state"])
-                    or str(row["state"])
-                )
+                if evidence is None:
+                    raise _ProjectionError(
+                        "job row binding could not be verified"
+                    )
+                matched: Mapping[str, object] | None = None
+                for row in relevant:
+                    try:
+                        sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+                    except _ProjectionError:
+                        continue
+                    if (
+                        plain
+                        and sid == evidence.scheduler_id
+                        and _verify_squeue_binding_row(expected, row)
+                        == evidence
+                    ):
+                        matched = row
+                        break
+                if matched is None:
+                    raise _ProjectionError(
+                        "job row binding could not be verified"
+                    )
+                state = evidence.normalized_state or str(matched["state"])
                 output_row: dict[str, object] = {
                     "managed_job_id": record.job_id,
-                    "scheduler_id": row["scheduler_id"],
+                    "scheduler_id": evidence.scheduler_id,
                     "state": state,
-                    "partition": row["partition"],
+                    "partition": matched["partition"],
                     "queue": record.queue,
-                    "job_name": row["job_name"],
-                    "cpus": row["cpus"],
-                    "nodes": row["nodes"],
-                    "time": row["time"],
-                    "nodelist": row["nodelist"],
-                    "reason": row["reason"],
-                    "estimated_start": row["estimated_start"],
+                    "job_name": matched["job_name"],
+                    "cpus": matched["cpus"],
+                    "nodes": matched["nodes"],
+                    "time": matched["time"],
+                    "nodelist": matched["nodelist"],
+                    "reason": matched["reason"],
+                    "estimated_start": matched["estimated_start"],
                 }
                 if v2:
                     output_row["environment"] = _record_environment(record)
@@ -3048,12 +3494,13 @@ class SlurmInspectionService:
                 (
                     record.job_id,
                     str(record.slurm_job_id),
-                    record.partition,
+                    expected.partition,
                     record.queue,
                     _record_environment(record),
                     record.state,
+                    record.cluster,
                 )
-                for record in candidates
+                for record, expected in candidate_bindings
             )
         )
         cache_extra: tuple[object, ...] = (
@@ -3079,6 +3526,31 @@ class SlurmInspectionService:
             project=project,
             selection=selection,
         )
+
+    def _store_records_for_inspection(
+        self, store: JobStore
+    ) -> list[JobRecord]:
+        snapshot_fn = getattr(store, "snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                snapshot = snapshot_fn()
+            except Exception:
+                raise _LocalUnavailable()
+            if not getattr(snapshot, "complete", False):
+                raise _LocalUnavailable()
+            if getattr(snapshot, "errors", ()):
+                raise _LocalUnavailable()
+            try:
+                return list(getattr(snapshot, "records", ()))
+            except Exception:
+                raise _LocalUnavailable()
+        try:
+            records = store.scan()
+        except Exception:
+            raise _LocalUnavailable()
+        if getattr(store, "last_scan_errors", None):
+            raise _LocalUnavailable()
+        return list(records)
 
     def _load_owned_record(
         self,
@@ -3163,7 +3635,22 @@ class SlurmInspectionService:
             scheduler_id
         ):
             raise _LocalUnavailable()
-        expected_partition = _record_expected_partition(record, target_policy)
+        target_config = context["target_config"]  # type: ignore[assignment]
+        expected = _expectation_for_record(
+            record, target_config, target_policy
+        )
+        if expected is None or expected.scheduler_id is None:
+            raise _LocalUnavailable()
+        verify_record = record
+        if record.partition != expected.partition:
+            try:
+                verify_record = replace(
+                    record, partition=expected.partition
+                )
+            except Exception:
+                raise _LocalUnavailable()
+        expected_partition = expected.partition
+        when_value = context["when"]  # type: ignore[assignment]
         filters = _filters(
             managed_job_id=record.job_id, scheduler_id=scheduler_id
         )
@@ -3177,37 +3664,61 @@ class SlurmInspectionService:
             parsed = _validate_accounting_records(records)
             if not parsed:
                 return _ProjectionResult(())
-            bound: list[dict[str, object]] = []
+            plain_rows: list[dict[str, object]] = []
             for row in parsed:
-                if row["scheduler_id"] != scheduler_id:
-                    continue
-                if (
-                    expected_partition is not None
-                    and row["partition"] != expected_partition
-                ):
-                    continue
-                if not _accounting_time_matches(record, row):
-                    continue
-                bound.append(row)
-            if not bound:
+                _sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+                if plain:
+                    plain_rows.append(row)
+                elif _row_mentions_expected(expected, row):
+                    raise _ProjectionError(
+                        "accounting row binding could not be verified"
+                    )
+            if not plain_rows:
+                return _ProjectionResult(())
+            evidence = verify_managed_binding_records(
+                expected, plain_rows  # type: ignore[arg-type]
+            )
+            if evidence is None:
                 raise _ProjectionError(
                     "accounting row binding could not be verified"
                 )
-            if len(bound) > 1:
+            matched: dict[str, object] | None = None
+            for row in plain_rows:
+                if row["scheduler_id"] != evidence.scheduler_id:
+                    continue
+                if verify_managed_binding_row(expected, row) != evidence:
+                    continue
+                if not _accounting_timing_valid(
+                    verify_record,
+                    row,
+                    evidence.normalized_state,
+                    now=float(when_value),
+                ):
+                    continue
+                if accounting_evidence_matches(
+                    verify_record,
+                    evidence,
+                    row,
+                    expected=expected,
+                    now=float(when_value),
+                ):
+                    matched = row
+                    break
+            if matched is None:
                 raise _ProjectionError(
-                    "ambiguous accounting rows for scheduler id"
+                    "accounting row binding could not be verified"
                 )
-            row = bound[0]
+            state = evidence.normalized_state or str(matched["state"])
             output: dict[str, object] = {
                 "managed_job_id": record.job_id,
-                "scheduler_id": row["scheduler_id"],
-                "state": row["state"],
-                "partition": row["partition"],
-                "account": row["account"],
-                "elapsed": row["elapsed"],
-                "exit_code": row["exit_code"],
-                "start": row["start"],
-                "end": row["end"],
+                "scheduler_id": matched["scheduler_id"],
+                "state": state,
+                "partition": matched["partition"],
+                "account": matched["account"],
+                "elapsed": matched["elapsed"],
+                "exit_code": matched["exit_code"],
+                "start": matched["start"],
+                "end": matched["end"],
             }
             if v2:
                 output["queue"] = record.queue
@@ -3331,7 +3842,12 @@ class SlurmInspectionService:
             scheduler_id
         ):
             raise _LocalUnavailable()
-        expected_partition = _record_expected_partition(record, target_policy)
+        expected = _expectation_for_record(
+            record, target_config, target_policy
+        )
+        if expected is None or expected.scheduler_id is None:
+            raise _LocalUnavailable()
+        expected_partition = expected.partition
         filters = _filters(
             managed_job_id=record.job_id, scheduler_id=scheduler_id
         )
@@ -3344,35 +3860,48 @@ class SlurmInspectionService:
             records: tuple[Mapping[str, object], ...], observed_at: str
         ) -> _ProjectionResult:
             parsed = _validate_job_records(records)
-            bound: list[dict[str, object]] = []
-            for row in parsed:
-                if row["scheduler_id"] != scheduler_id:
-                    continue
-                if (
-                    expected_partition is not None
-                    and row["partition"] != expected_partition
-                ):
-                    continue
-                bound.append(row)
-            if not bound:
-                if parsed:
+            relevant = [
+                row
+                for row in parsed
+                if _row_is_relevant_to_expectation(expected, row)
+            ]
+            if relevant:
+                evidence = _verify_squeue_binding_records(
+                    expected, relevant
+                )
+                if evidence is None:
                     raise _ProjectionError(
                         "diagnose row binding could not be verified"
                     )
-                registry_state = (
-                    normalize_scheduler_state(record.scheduler_state)
-                    or record.state.upper()
+                matched: Mapping[str, object] | None = None
+                for row in relevant:
+                    try:
+                        sid, plain = _parse_slurm_job_id(row.get("scheduler_id"))
+                    except _ProjectionError:
+                        continue
+                    if (
+                        plain
+                        and sid == evidence.scheduler_id
+                        and _verify_squeue_binding_row(expected, row)
+                        == evidence
+                    ):
+                        matched = row
+                        break
+                if matched is None:
+                    raise _ProjectionError(
+                        "diagnose row binding could not be verified"
+                    )
+                state = (
+                    evidence.normalized_state or str(matched["state"])
                 )
-                mapping: dict[str, object] = {
+                mapping = {
                     "job_id": record.job_id,
-                    "state": registry_state,
-                    "reason": record.terminal_reason,
-                    "estimated_start": None,
+                    "state": state,
+                    "reason": matched["reason"],
+                    "estimated_start": matched["estimated_start"],
                     "observed_at": observed_at,
-                    "suggestion": (
-                        "Job is not present in the active queue; review the "
-                        "registry and accounting status; do not resubmit "
-                        "automatically."
+                    "suggestion": _suggestion_for(
+                        state, matched["reason"]
                     ),
                     "unavailable": False,
                 }
@@ -3380,21 +3909,30 @@ class SlurmInspectionService:
                     mapping["queue"] = record.queue
                     mapping["environment"] = _record_environment(record)
                 return _ProjectionResult((mapping,))
-            if len(bound) > 1:
+            plain_rows = [
+                row
+                for row in parsed
+                if _parse_slurm_job_id(row.get("scheduler_id"))[1]
+            ]
+            if plain_rows:
                 raise _ProjectionError(
-                    "ambiguous diagnose rows for scheduler id"
+                    "diagnose row binding could not be verified"
                 )
-            row = bound[0]
-            state = (
-                normalize_scheduler_state(row["state"]) or str(row["state"])
+            registry_state = (
+                normalize_scheduler_state(record.scheduler_state)
+                or record.state.upper()
             )
             mapping = {
                 "job_id": record.job_id,
-                "state": state,
-                "reason": row["reason"],
-                "estimated_start": row["estimated_start"],
+                "state": registry_state,
+                "reason": record.terminal_reason,
+                "estimated_start": None,
                 "observed_at": observed_at,
-                "suggestion": _suggestion_for(state, row["reason"]),
+                "suggestion": (
+                    "Job is not present in the active queue; review the "
+                    "registry and accounting status; do not resubmit "
+                    "automatically."
+                ),
                 "unavailable": False,
             }
             if v2:

@@ -22,7 +22,13 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from compute_mcp.config import parse_config
-from compute_mcp.jobs import JobRecord, JobStore, RateLimiter
+from compute_mcp.jobs import (
+    JobRecord,
+    JobStore,
+    RateLimiter,
+    normalize_scheduler_state,
+    scheduler_state_class,
+)
 from compute_mcp.slurm_inspect import (
     INSPECT_OPERATIONS,
     InventorySnapshot,
@@ -392,13 +398,16 @@ def node_record(partition, node=None, **overrides):
 
 
 def job_row(scheduler_id="500", **overrides):
+    state = overrides.get("state", "PENDING")
     row = {
         "source": "squeue",
         "scheduler_id": scheduler_id,
-        "state": "PENDING",
+        "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
         "partition": "gpu-v100-int",
         "job_name": "job",
-        "user": "alice",
+        "user": "site-login",
         "cpus": 4,
         "nodes": 1,
         "time": "00:01:00",
@@ -411,20 +420,51 @@ def job_row(scheduler_id="500", **overrides):
 
 
 def accounting_row(scheduler_id="500", **overrides):
+    state = overrides.get("state", "COMPLETED")
     row = {
         "source": "sacct",
         "scheduler_id": scheduler_id,
-        "state": "COMPLETED",
+        "state": state,
+        "normalized_state": normalize_scheduler_state(state) or state,
+        "state_class": scheduler_state_class(state),
         "partition": "gpu-v100-int",
         "account": "project123",
-        "user": "alice",
+        "user": "site-login",
         "elapsed": "00:01:00",
         "exit_code": "0:0",
         "start": OBSERVED,
         "end": "2023-11-14T22:15:20Z",
+        "submit": "2023-11-14T22:13:18Z",
+        "job_name": "job",
+        "comment": "",
+        "cluster": None,
     }
     row.update(overrides)
     return row
+
+
+def managed_job(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        job_name="computemcp-" + record.job_id,
+        user="site-login",
+    )
+    values.update(overrides)
+    return job_row(**values)
+
+
+def managed_accounting(record, **overrides):
+    values = dict(
+        scheduler_id=record.slurm_job_id,
+        partition=record.partition,
+        user="site-login",
+        job_name="computemcp-" + record.job_id,
+        comment=record.correlation_token,
+        cluster=None,
+    )
+    values.update(overrides)
+    return accounting_row(**values)
 
 
 def assoc_row(account="project123", **overrides):
@@ -1043,18 +1083,24 @@ async def test_qe04_jobs_accounting_diagnose_environment_scope_and_hidden_no_dis
     )
     store = MemoryStore([rec_dev, rec_bench, rec_forbidden])
     rows = [
-        job_row("500"),
-        job_row("501"),
-        job_row("502"),
+        managed_job(rec_dev, scheduler_id="500"),
+        managed_job(rec_bench, scheduler_id="501"),
+        managed_job(rec_forbidden, scheduler_id="502"),
     ]
+    by_sid = {
+        "500": rec_dev,
+        "501": rec_bench,
+        "502": rec_forbidden,
+    }
 
     def handler(target, request):
         if request.kind == "jobs":
             return result(rows)
         if request.kind == "accounting":
             sid = request.filters.scheduler_id
-            return result([accounting_row(sid)])
-        return result([job_row(request.filters.scheduler_id or "500")])
+            return result([managed_accounting(by_sid[sid], scheduler_id=sid)])
+        sid = request.filters.scheduler_id or "500"
+        return result([managed_job(by_sid.get(sid, rec_dev), scheduler_id=sid)])
 
     transport = StubTransport(handler)
     env = make_service(

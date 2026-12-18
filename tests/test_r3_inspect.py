@@ -1,0 +1,800 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""R3 remediation regressions for inspection binding, projection and timing.
+
+Covers review findings 03/04/05/08 at the inspection boundary using the real
+helper parsers for formatted rows, the offline FakeSlurm renderer and stub
+transports only.  No live scheduler, SSH login or credentials are used.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import itertools
+import json
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
+
+import pytest
+
+import test_slurm_inspect as base
+
+from compute_mcp.jobs import (
+    accounting_evidence_matches,
+    managed_binding_expectation,
+    normalize_scheduler_state,
+    parse_scheduler_timestamp,
+    scheduler_state_class,
+    scheduler_state_is_terminal,
+    verify_managed_binding_records,
+    verify_managed_binding_row,
+)
+from compute_mcp.slurm_inspect import _validate_slurm_nodelist
+
+OBSERVED = base.OBSERVED
+EPOCH = base.EPOCH
+_COUNTER = itertools.count(1)
+
+
+def _unique_dir(root, prefix):
+    return root / f"{prefix}-{next(_COUNTER)}"
+
+
+def _epoch(iso: str) -> float:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+@lru_cache(maxsize=2)
+def _helper_module():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "compute_mcp"
+        / "bundles"
+        / "computemcp-slurm"
+        / "computemcp-slurm-ops.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_r3_inspect", str(path)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@lru_cache(maxsize=2)
+def _fake_slurm_module():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "tests"
+        / "fakes"
+        / "fake_slurm.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "fake_slurm_r3_inspect", str(path)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sacct_line(
+    record,
+    *,
+    state="COMPLETED",
+    partition="gpu",
+    account="proj",
+    user="agent",
+    elapsed="00:10:00",
+    exit_code="0:0",
+    start="2026-12-17T12:00:00",
+    end="2026-12-17T12:10:00",
+    submit="2026-12-17T11:59:00",
+    job_name=None,
+    comment=None,
+):
+    return (
+        f"{record.slurm_job_id}|{state}|{partition}|{account}|{user}|"
+        f"{elapsed}|{exit_code}|{start}|{end}|{submit}|"
+        f"{job_name if job_name is not None else 'computemcp-' + record.job_id}|"
+        f"{comment if comment is not None else record.correlation_token}\n"
+    )
+
+
+def _parsed_sacct_row(record, **kwargs):
+    helper = _helper_module()
+    rows = helper.parse_sacct_rows(_sacct_line(record, **kwargs))
+    assert len(rows) == 1
+    return rows[0]
+
+
+def _lifecycle_accounting(env, record, row, now):
+    expected = managed_binding_expectation(
+        record, target_config=env.snapshot.config.targets["rosi"]
+    )
+    evidence = verify_managed_binding_row(expected, row)
+    return accounting_evidence_matches(
+        record, evidence, row, expected=expected, now=now
+    )
+
+
+async def _service_with_rows(tmp_path, rows):
+    env = base.make_service(
+        tmp_path,
+        transport=base.StubTransport(lambda t, r: base.result(rows)),
+    )
+    return env
+
+
+# ---------------------------------------------------------------------------
+# 03/08: binding identity, accounting evidence and redaction
+# ---------------------------------------------------------------------------
+
+
+async def test_r3_03_jobs_inventory_binding_identity_comment_and_redaction(
+    tmp_path,
+):
+    env = await _service_with_rows(tmp_path / "jobs", [])
+    rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="r3-jobs-binding",
+    )
+    row = base.managed_job(rec)
+
+    async def project(rows):
+        service_env = await _service_with_rows(
+            _unique_dir(tmp_path, "jobs-case"), rows
+        )
+        service_env.store.save_record(rec)
+        return await service_env.service.inspect(
+            service_env.snapshot,
+            "A",
+            "rosi",
+            "jobs",
+            now=EPOCH,
+        )
+
+    page = await project([row])
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    assert page.rows[0]["managed_job_id"] == rec.job_id
+    assert page.rows[0]["job_name"] == "computemcp-" + rec.job_id
+    assert page.rows[0]["state"] == "PENDING"
+    dumped = json.dumps(page.to_dict())
+    assert "comment" not in page.rows[0]
+    assert rec.correlation_token not in dumped
+
+    # A v2 job row that carries a matching comment is accepted, while a
+    # mismatching comment or foreign metadata fails closed.
+    assert (
+        await project([base.managed_job(rec, comment=rec.correlation_token)])
+    ).unavailable is False
+    for mutation in (
+        {"comment": "cmcp-wrong"},
+        {"job_name": "computemcp-job-foreign"},
+        {"partition": "cpu"},
+        {"user": "other"},
+        {"cluster": "other-cluster"},
+    ):
+        bad = await project([base.managed_job(rec, **mutation)])
+        assert bad.unavailable is True, mutation
+        assert bad.rows == ()
+        bad_dump = json.dumps(bad.to_dict())
+        assert rec.correlation_token not in bad_dump
+        assert "cmcp-wrong" not in bad_dump
+        assert "computemcp-job-foreign" not in bad_dump
+
+    # Duplicate contradictory rows never resolve to one state.
+    duplicate = await project(
+        [
+            base.managed_job(rec, state="PENDING"),
+            base.managed_job(rec, state="RUNNING"),
+        ]
+    )
+    assert duplicate.unavailable is True
+    assert duplicate.rows == ()
+
+    # Unrelated valid array rows are ignored; an array row claiming the
+    # managed name is ambiguous and fails closed.
+    assert (
+        await project(
+            [
+                base.job_row(
+                    "500_1", partition="gpu", user="agent",
+                    job_name="other-array",
+                ),
+                row,
+                base.job_row(
+                    "500_[1-9]", partition="gpu", user="agent",
+                    job_name="other-array-2",
+                ),
+            ]
+        )
+    ).unavailable is False
+    ambiguous_array = await project(
+        [
+            base.job_row(
+                "500_[1-9]", partition="gpu", user="agent",
+                job_name="computemcp-" + rec.job_id,
+            )
+        ]
+    )
+    assert ambiguous_array.unavailable is True
+    assert ambiguous_array.rows == ()
+
+    # Unrelated plain rows do not leak into this principal's projection.
+    mixed = await project(
+        [
+            row,
+            base.job_row(
+                "501", partition="gpu", user="agent",
+                job_name="foreign-job",
+            ),
+        ]
+    )
+    assert [r["managed_job_id"] for r in mixed.rows] == [rec.job_id]
+    assert "foreign-job" not in json.dumps(mixed.to_dict())
+
+
+async def test_r3_08_accounting_identity_timezone_dst_unknown_and_parity(
+    tmp_path,
+):
+    helper = _helper_module()
+    now = _epoch("2026-12-17T12:20:00Z")
+    env = await _service_with_rows(tmp_path / "acct", [])
+    base_created = _epoch("2026-12-17T11:58:00Z")
+    terminal = _epoch("2026-12-17T12:15:00Z")
+    rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="700",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        created_at=base_created,
+        terminal_at=terminal,
+        request_id="r3-acct-main",
+    )
+
+    async def project(row):
+        service_env = await _service_with_rows(
+            _unique_dir(tmp_path, "acct-case"), [row]
+        )
+        service_env.store.save_record(rec)
+        return await service_env.service.inspect(
+            service_env.snapshot,
+            "A",
+            "rosi",
+            "accounting",
+            job_id=rec.job_id,
+            now=now,
+        )
+
+    # Canonical row produced by the real helper parser.
+    canonical = _parsed_sacct_row(rec)
+    assert canonical["submit"] == "2026-12-17T11:59:00Z"
+    assert canonical["start"] == "2026-12-17T12:00:00Z"
+    assert canonical["end"] == "2026-12-17T12:10:00Z"
+    assert _lifecycle_accounting(env, rec, canonical, now) is True
+    page = await project(canonical)
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    bound = page.rows[0]
+    assert bound["state"] == "COMPLETED"
+    assert bound["start"] == "2026-12-17T12:00:00Z"
+    assert bound["end"] == "2026-12-17T12:10:00Z"
+    dumped = json.dumps(page.to_dict())
+    assert "comment" not in bound
+    assert rec.correlation_token not in dumped
+
+    # Non-UTC site: explicit offset is normalized by the helper and accepted
+    # by the gateway; a raw offset row is also accepted with the same decision
+    # as the lifecycle validator.
+    non_utc_line = _sacct_line(
+        rec,
+        start="2026-12-17T07:00:00-05:00",
+        end="2026-12-17T07:10:00-05:00",
+        submit="2026-12-17T06:59:00-05:00",
+    )
+    non_utc = helper.parse_sacct_rows(non_utc_line)[0]
+    assert non_utc["start"] == "2026-12-17T12:00:00Z"
+    assert non_utc["end"] == "2026-12-17T12:10:00Z"
+    assert _lifecycle_accounting(env, rec, non_utc, now) is True
+    assert (await project(non_utc)).unavailable is False
+    raw_offset = dict(non_utc)
+    raw_offset["start"] = "2026-12-17T07:00:00-05:00"
+    raw_offset["end"] = "2026-12-17T07:10:00-05:00"
+    raw_offset["submit"] = "2026-12-17T06:59:00-05:00"
+    assert _lifecycle_accounting(env, rec, raw_offset, now) is True
+    assert (await project(raw_offset)).unavailable is False
+
+    # DST boundary: the two sides of the spring-forward transition retain
+    # their exact UTC instants instead of a guessed local offset.
+    dst_rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="701",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        created_at=_epoch("2024-03-10T06:28:00Z"),
+        terminal_at=_epoch("2024-03-10T07:40:00Z"),
+        request_id="r3-acct-dst",
+    )
+    dst_now = _epoch("2024-03-10T07:45:00Z")
+    dst_row = helper.parse_sacct_rows(
+        _sacct_line(
+            dst_rec,
+            start="2024-03-10T01:30:00-05:00",
+            end="2024-03-10T03:30:00-04:00",
+            submit="2024-03-10T01:29:00-05:00",
+        )
+    )[0]
+    assert dst_row["start"] == "2024-03-10T06:30:00Z"
+    assert dst_row["end"] == "2024-03-10T07:30:00Z"
+    assert parse_scheduler_timestamp(dst_row["start"]) == _epoch(
+        "2024-03-10T06:30:00Z"
+    )
+    assert _lifecycle_accounting(env, dst_rec, dst_row, dst_now) is True
+    dst_env = await _service_with_rows(tmp_path / "dst", [dst_row])
+    dst_env.store.save_record(dst_rec)
+    dst_page = await dst_env.service.inspect(
+        dst_env.snapshot,
+        "A",
+        "rosi",
+        "accounting",
+        job_id=dst_rec.job_id,
+        now=dst_now,
+    )
+    assert dst_page.unavailable is False
+    assert dst_page.rows[0]["start"] == "2024-03-10T06:30:00Z"
+    assert dst_page.rows[0]["end"] == "2024-03-10T07:30:00Z"
+
+    # Unknown/unparseable/missing times are never affirmative.
+    for bad_kwargs in (
+        {"submit": "Unknown"},
+        {"end": "Unknown"},
+        {"start": "Unknown"},
+    ):
+        bad_row = _parsed_sacct_row(rec, **bad_kwargs)
+        assert (
+            _lifecycle_accounting(env, rec, bad_row, now) is False
+        ), bad_kwargs
+        bad_page = await project(bad_row)
+        assert bad_page.unavailable is True, bad_kwargs
+        assert bad_page.rows == ()
+
+    # Zone-less raw text is not guessed as UTC by the gateway.
+    zone_less = dict(canonical)
+    zone_less["submit"] = "2026-12-17T11:59:00"
+    assert _lifecycle_accounting(env, rec, zone_less, now) is False
+    zone_less_page = await project(zone_less)
+    assert zone_less_page.unavailable is True
+    assert zone_less_page.rows == ()
+
+    # Cancelled before start is accepted only for a definitive cancellation
+    # with identity, submit/end and valid bounds.
+    cancelled = _parsed_sacct_row(
+        rec, state="CANCELLED by 1000", start="Unknown"
+    )
+    assert cancelled["normalized_state"] == "CANCELLED"
+    assert cancelled["start"] is None
+    assert _lifecycle_accounting(env, rec, cancelled, now) is True
+    c_page = await project(cancelled)
+    assert c_page.unavailable is False
+    assert c_page.rows[0]["state"] == "CANCELLED"
+    assert c_page.rows[0]["start"] is None
+
+    not_cancelled = _parsed_sacct_row(
+        rec, state="COMPLETED", start="Unknown"
+    )
+    assert _lifecycle_accounting(env, rec, not_cancelled, now) is False
+    nc_page = await project(not_cancelled)
+    assert nc_page.unavailable is True
+    assert nc_page.rows == ()
+    cancelled_no_end = _parsed_sacct_row(
+        rec, state="CANCELLED by 1000", start="Unknown", end="Unknown"
+    )
+    assert _lifecycle_accounting(env, rec, cancelled_no_end, now) is False
+    assert (await project(cancelled_no_end)).unavailable is True
+
+    # Recycled IDs / foreign metadata / duplicate rows fail closed and expose
+    # no foreign metadata or token.
+    for mutation in (
+        {"job_name": "computemcp-job-other"},
+        {"comment": "cmcp-foreign-token"},
+        {"partition": "cpu"},
+        {"user": "other"},
+        {"cluster": "other-cluster"},
+        {"start": "2026-12-17T10:00:00Z"},  # stale interval
+    ):
+        bad = dict(canonical)
+        bad.update(mutation)
+        assert _lifecycle_accounting(env, rec, bad, now) is False, mutation
+        bad_page = await project(bad)
+        assert bad_page.unavailable is True, mutation
+        assert bad_page.rows == ()
+        bad_dump = json.dumps(bad_page.to_dict())
+        assert rec.correlation_token not in bad_dump
+        assert "cmcp-foreign-token" not in bad_dump
+        assert "computemcp-job-other" not in bad_dump
+
+    archived = _parsed_sacct_row(rec)
+    expected = managed_binding_expectation(
+        rec, target_config=env.snapshot.config.targets["rosi"]
+    )
+    assert verify_managed_binding_records(expected, [canonical, archived]) is None
+    dup_env = await _service_with_rows(
+        tmp_path / "acct-dup", [canonical, archived]
+    )
+    dup_env.store.save_record(rec)
+    dup_page = await dup_env.service.inspect(
+        dup_env.snapshot,
+        "A",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=now,
+    )
+    assert dup_page.unavailable is True
+    assert dup_page.rows == ()
+
+    # Unrelated array/step accounting rows are ignored.
+    array_env = await _service_with_rows(
+        tmp_path / "acct-array",
+        [
+            base.accounting_row(
+                "700_1", partition="gpu", user="agent",
+                job_name="unrelated-step",
+                comment="cmcp-other",
+                submit="2026-12-17T11:59:00Z",
+            ),
+            canonical,
+        ],
+    )
+    array_env.store.save_record(rec)
+    array_page = await array_env.service.inspect(
+        array_env.snapshot,
+        "A",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=now,
+    )
+    assert array_page.unavailable is False
+    assert len(array_page.rows) == 1
+
+
+# ---------------------------------------------------------------------------
+# 04: real hostlists, array isolation and projection parser alignment
+# ---------------------------------------------------------------------------
+
+
+async def test_r3_04_projection_real_helper_rows_nodelist_states_and_arrays(
+    tmp_path,
+):
+    helper = _helper_module()
+    fake_slurm = _fake_slurm_module()
+    env = await _service_with_rows(tmp_path / "proj", [])
+    recs = {
+        sid: base.save_job(
+            env.store,
+            owner="A",
+            slurm_job_id=sid,
+            partition="gpu",
+            queue="long",
+            request_id=f"r3-proj-{sid}",
+        )
+        for sid in ("10001", "10002", "10003")
+    }
+
+    def rendered_line(sid, state, reason, nodelist, start):
+        mapping = fake_slurm._job_row(
+            {
+                "id": sid,
+                "state": state,
+                "name": "computemcp-" + recs[sid].job_id,
+                "user": "agent",
+                "partition": "gpu",
+                "params": {"cpus-per-task": "48", "nodes": "2"},
+                "started_at": start,
+            }
+        )
+        mapping.update(
+            {
+                "%i": sid,
+                "%T": state,
+                "%P": "gpu",
+                "%j": "computemcp-" + recs[sid].job_id,
+                "%u": "agent",
+                "%C": "48",
+                "%D": "2",
+                "%M": "0:10",
+                "%r": reason,
+                "%N": nodelist,
+                "%S": start,
+            }
+        )
+        return fake_slurm._render_format(helper.SQUEUE_FORMAT, mapping)
+
+    lines = "\n".join(
+        [
+            rendered_line(
+                "10001", "PENDING", "(Resources)", "", "2026-12-17T12:00:00"
+            ),
+            rendered_line(
+                "10002", "RUNNING", "None", "gpu[01-02,06]",
+                "2026-12-17T12:00:00",
+            ),
+            rendered_line(
+                "10003", "COMPLETING", "None", "gpu[01-02],gpu06", "N/A"
+            ),
+            # Unrelated valid array/step rows are excluded by the helper.
+            "10004_1|PENDING|gpu|other-array|agent|1|1|0:00|(Priority)||N/A",
+            "10004_[1-9]|PENDING|gpu|array-job|agent|1|1|0:00|(Priority)||N/A",
+        ]
+    )
+    rows = helper.parse_squeue_rows(lines)
+    assert sorted(row["scheduler_id"] for row in rows) == [
+        "10001",
+        "10002",
+        "10003",
+    ]
+    proj_env = await _service_with_rows(tmp_path / "helper-rows", rows)
+    for rec in recs.values():
+        proj_env.store.save_record(rec)
+    page = await proj_env.service.inspect(
+        proj_env.snapshot,
+        "A",
+        "rosi",
+        "jobs",
+        now=EPOCH,
+    )
+    assert page.unavailable is False
+    by_sid = {row["scheduler_id"]: row for row in page.rows}
+    assert sorted(by_sid) == ["10001", "10002", "10003"]
+    assert by_sid["10001"]["state"] == "PENDING"
+    assert by_sid["10001"]["reason"] == "Resources"
+    assert by_sid["10001"]["nodelist"] is None
+    assert by_sid["10001"]["estimated_start"] == "2026-12-17T12:00:00Z"
+    assert by_sid["10002"]["state"] == "RUNNING"
+    assert by_sid["10002"]["nodelist"] == "gpu[01-02,06]"
+    assert by_sid["10002"]["reason"] is None
+    assert by_sid["10003"]["state"] == "COMPLETING"
+    assert by_sid["10003"]["nodelist"] == "gpu[01-02],gpu06"
+
+    # Parser grammar is aligned with the helper validator.
+    for good in (
+        "gpu01",
+        "gpu[01-02,06]",
+        "gpu[01-02],gpu06",
+        "rack[1-2]node[01-02]",
+    ):
+        assert _validate_slurm_nodelist(good) == helper.validate_slurm_nodelist(
+            good
+        )
+    for bad in (
+        "gpu[",
+        "gpu[]",
+        "gpu[2-1]",
+        "gpu[1-2],,gpu3",
+        "gpu[1-99999999999999999999]",
+        "gpu[[1-2]]",
+    ):
+        with pytest.raises(Exception):
+            helper.validate_slurm_nodelist(bad)
+        with pytest.raises(Exception):
+            _validate_slurm_nodelist(bad)
+        invalid_row = base.managed_job(recs["10001"], nodelist=bad)
+        invalid_env = await _service_with_rows(
+            _unique_dir(tmp_path, "bad-nodelist"), [invalid_row]
+        )
+        invalid_env.store.save_record(recs["10001"])
+        invalid_page = await invalid_env.service.inspect(
+            invalid_env.snapshot,
+            "A",
+            "rosi",
+            "jobs",
+            now=EPOCH,
+        )
+        assert invalid_page.unavailable is True
+        assert invalid_page.rows == ()
+
+    # A valid binding surrounded by unrelated array rows succeeds; an array
+    # row carrying the managed name or a malformed ID fails closed.
+    diag_rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="r3-proj-diag",
+    )
+
+    async def diagnose(rows):
+        diag_env = await _service_with_rows(
+            _unique_dir(tmp_path, "diag-case"), rows
+        )
+        diag_env.store.save_record(diag_rec)
+        return await diag_env.service.diagnose(
+            diag_env.snapshot, diag_rec, now=EPOCH
+        )
+
+    surrounded = await diagnose(
+        [
+            base.job_row(
+                "500_1", partition="gpu", user="agent",
+                job_name="other-array",
+            ),
+            base.managed_job(diag_rec, reason="Priority"),
+            base.job_row(
+                "500_[1-9]", partition="gpu", user="agent",
+                job_name="array-job",
+            ),
+        ]
+    )
+    assert surrounded["unavailable"] is False
+    assert surrounded["state"] == "PENDING"
+    assert surrounded["reason"] == "Priority"
+
+    ambiguous = await diagnose(
+        [
+            base.job_row(
+                "500_[1-9]", partition="gpu", user="agent",
+                job_name="computemcp-" + diag_rec.job_id,
+            )
+        ]
+    )
+    assert ambiguous["unavailable"] is True
+    assert ambiguous["state"] is None
+
+    malformed = await diagnose(
+        [
+            base.job_row(
+                "500_", partition="gpu", user="agent",
+                job_name="computemcp-" + diag_rec.job_id,
+            )
+        ]
+    )
+    assert malformed["unavailable"] is True
+    assert malformed["state"] is None
+
+
+# ---------------------------------------------------------------------------
+# 05: centralized states, requeue/unknown and diagnostic outputs
+# ---------------------------------------------------------------------------
+
+
+async def test_r3_05_state_normalization_and_diagnose_accounting_outputs(
+    tmp_path,
+):
+    env = await _service_with_rows(tmp_path / "states", [])
+    rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="500",
+        partition="gpu",
+        queue="long",
+        request_id="r3-state-diag",
+    )
+
+    async def diagnose(row):
+        diag_env = await _service_with_rows(
+            _unique_dir(tmp_path, "state-case"), [row]
+        )
+        diag_env.store.save_record(rec)
+        return await diag_env.service.diagnose(
+            diag_env.snapshot, rec, now=EPOCH
+        )
+
+    terminal_cases = {
+        "COMPLETED": "COMPLETED",
+        "CANCELLED by 1000": "CANCELLED",
+        "CANCELED+": "CANCELLED",
+        "DEADLINE": "DEADLINE",
+        "BOOT_FAIL": "BOOT_FAIL",
+        "FAILED": "FAILED",
+        "TIMEOUT": "TIMEOUT",
+        "NODE_FAIL": "NODE_FAIL",
+        "PREEMPTED": "PREEMPTED",
+        "OUT_OF_MEMORY": "OUT_OF_MEMORY",
+    }
+    for raw_state, expected_state in terminal_cases.items():
+        assert scheduler_state_is_terminal(raw_state) is True
+        row = base.managed_job(
+            rec, state=raw_state, reason=None, estimated_start=None
+        )
+        diag = await diagnose(row)
+        assert diag["unavailable"] is False
+        assert diag["state"] == expected_state, raw_state
+        assert "terminal state" in diag["suggestion"].lower(), raw_state
+        assert "do not resubmit automatically" in diag["suggestion"].lower()
+
+    nonterminal_cases = {
+        "REQUEUED": "REQUEUED",
+        "SUSPENDED": "SUSPENDED",
+        "PENDING": "PENDING",
+        "RUNNING": "RUNNING",
+        "COMPLETING": "COMPLETING",
+        "MysteryState": "MYSTERYSTATE",
+    }
+    for raw_state, expected_state in nonterminal_cases.items():
+        assert scheduler_state_is_terminal(raw_state) is False
+        row = base.managed_job(
+            rec,
+            state=raw_state,
+            reason=None,
+            estimated_start="Unknown",
+        )
+        diag = await diagnose(row)
+        assert diag["unavailable"] is False
+        assert diag["state"] == expected_state, raw_state
+        assert diag["estimated_start"] is None
+        lowered = diag["suggestion"].lower()
+        assert "terminal state" not in lowered, raw_state
+        if expected_state in ("RUNNING", "COMPLETING"):
+            assert "active in the queue" in lowered
+        elif expected_state in ("REQUEUED", "SUSPENDED", "MYSTERYSTATE"):
+            assert "reason is unknown" in lowered
+
+    # Accounting output normalizes the same terminal/cancel states.
+    acct_rec = base.save_job(
+        env.store,
+        owner="A",
+        slurm_job_id="800",
+        partition="gpu",
+        queue="long",
+        state="terminal",
+        request_id="r3-state-acct",
+    )
+    for raw_state, expected_state in (
+        ("DEADLINE", "DEADLINE"),
+        ("BOOT_FAIL", "BOOT_FAIL"),
+        ("CANCELLED by 1000", "CANCELLED"),
+        ("CANCELED+", "CANCELLED"),
+    ):
+        row = base.managed_accounting(
+            acct_rec,
+            scheduler_id="800",
+            state=raw_state,
+            start=None if expected_state == "CANCELLED" else OBSERVED,
+        )
+        acct_env = await _service_with_rows(
+            _unique_dir(tmp_path, "state-acct"), [row]
+        )
+        acct_env.store.save_record(acct_rec)
+        page = await acct_env.service.inspect(
+            acct_env.snapshot,
+            "A",
+            "rosi",
+            "accounting",
+            job_id=acct_rec.job_id,
+            now=EPOCH,
+        )
+        assert page.unavailable is False, raw_state
+        assert page.rows[0]["state"] == expected_state
+
+    # Corrupt store snapshots make jobs inspection unavailable, never empty.
+    corrupt_env = base.make_service(
+        tmp_path / "corrupt",
+        transport=base.StubTransport(lambda t, r: base.result([])),
+    )
+    bad_dir = corrupt_env.store.jobs_dir / ("job-" + "a" * 32)
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "job.json").write_text("{not-json", encoding="utf-8")
+    corrupt_page = await corrupt_env.service.inspect(
+        corrupt_env.snapshot,
+        "A",
+        "rosi",
+        "jobs",
+        now=EPOCH,
+    )
+    assert corrupt_page.unavailable is True
+    assert corrupt_page.rows == ()
+    assert corrupt_env.transport.calls == []
