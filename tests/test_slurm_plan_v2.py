@@ -10,7 +10,7 @@ equivalent legacy plans. The lightweight queue/environment/profile dataclasses
 below mirror the v2 policy types so queue-limit scenarios are verified at the
 allocation interface independent of the v2 config parser.
 
-Legacy renderer parity is asserted through the real ``parse_config`` /
+Canonical renderer parity is asserted through the real ``parse_config`` /
 ``resolve_effective_plan`` / ``verify_rendered_plan`` path.
 """
 
@@ -954,18 +954,28 @@ def test_qe03_resource_vector_charges_per_node_times_nodes():
 
 
 # ---------------------------------------------------------------------------
-# QE03 / C05: equivalent legacy path uses the same renderer and verifier
+# QE03 / C05: canonical v2 policy path uses the same renderer and verifier as stubs
 # ---------------------------------------------------------------------------
 
-def _legacy_example_a_raw() -> dict:
+def _canonical_example_a_raw() -> dict:
+    pin_a = "SHA256:" + "A" * 43
+    pin_b = "SHA256:" + "B" * 43
     return {
+        "config-version": 2,
         "clients": {
             "alpaka": {
                 "token": "secret-alpaka",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 4},
-                "allowed_queues": {"rosi": ["gpu-v100"]},
-                "queue_limits": {"rosi": {"gpu-v100": 2}},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 4,
+                        "queues": {
+                            "gpu-v100": {
+                                "environments": ["development"],
+                                "max-jobs": 2,
+                            }
+                        },
+                    }
+                },
             }
         },
         "resource_pools": {
@@ -984,11 +994,14 @@ def _legacy_example_a_raw() -> dict:
             "rosi": {
                 "transport": "direct",
                 "user": "site-login",
+                "container_user": "ubuntu",
                 "cluster_id": "rosi-cluster",
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/operator/computemcp",
                     "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "build-location": "login",
                 },
                 "node": {"cpus": 48, "gpus": 4, "memory": "300000M"},
                 "allocation": {
@@ -1012,27 +1025,44 @@ def _legacy_example_a_raw() -> dict:
                         "nodes": "nodes",
                         "cpus-per-node": "cpus-per-task",
                     },
-                    "queues": {
-                        "gpu-v100": {
-                            "partition": "gpu-v100-int",
-                            "account": "project123",
-                            "qos": "normal",
-                            "max-nodes": 2,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 48,
-                            "max-mem-per-node": "300000M",
-                            "default-time": "02:00:00",
-                            "max-time": "12:00:00",
-                        }
-                    },
+                },
+                "queues": {
+                    "gpu-v100": {
+                        "partition": "gpu-v100-int",
+                        "account": "project123",
+                        "qos": "normal",
+                        "default-environment": "development",
+                        "default-time": "02:00:00",
+                        "max-nodes": 2,
+                        "max-gpus-per-node": 4,
+                        "max-cpus-per-node": 48,
+                        "max-mem-per-node": "300000M",
+                        "max-time": "12:00:00",
+                        "environments": {
+                            "development": {
+                                "architecture": "x86_64",
+                                "root_mode": "fakeroot",
+                                "host_key_sha256": pin_a,
+                                "gpus-per-node": 1,
+                                "walltime": "02:00:00",
+                            },
+                            "benchmark": {
+                                "architecture": "x86_64",
+                                "root_mode": "fakeroot",
+                                "host_key_sha256": pin_b,
+                                "gpus-per-node": 4,
+                                "walltime": "06:00:00",
+                            },
+                        },
+                    }
                 },
             }
         },
     }
 
 
-def test_qe03_stub_render_matches_policy_render_verify_for_equivalent_legacy():
-    snapshot = parse_config(_legacy_example_a_raw()).policy_snapshot
+def test_qe03_stub_render_matches_policy_render_verify_for_equivalent_canonical():
+    snapshot = parse_config(_canonical_example_a_raw()).policy_snapshot
     assert snapshot is not None
     queue = example_e_queue()
 

@@ -120,9 +120,23 @@ def _lifecycle_accounting(env, record, row, now):
     )
 
 
+def _snapshot():
+    from test_gateway_multijob import managed_raw
+    from compute_mcp.config import parse_config
+
+    raw = managed_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "rosi-cluster"
+    raw["targets"]["rosi"]["queues"].pop("gpu-long", None)
+    raw["clients"]["A"]["access"]["rosi"]["queues"].pop("gpu-long", None)
+    snap = parse_config(raw).policy_snapshot
+    assert snap is not None
+    return snap
+
+
 async def _service_with_rows(tmp_path, rows):
     env = base.make_service(
         tmp_path,
+        snapshot=_snapshot(),
         transport=base.StubTransport(lambda t, r: base.result(rows)),
     )
     return env
@@ -789,6 +803,7 @@ async def test_state_normalization_and_diagnose_accounting_outputs(
     # Corrupt store snapshots make jobs inspection unavailable, never empty.
     corrupt_env = base.make_service(
         tmp_path / "corrupt",
+        snapshot=_snapshot(),
         transport=base.StubTransport(lambda t, r: base.result([])),
     )
     bad_dir = corrupt_env.store.jobs_dir / ("job-" + "a" * 32)

@@ -37,6 +37,8 @@ from compute_mcp.jobs import (
 )
 from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
 
+PIN = "SHA256:" + "A" * 43
+
 
 # ---------------------------------------------------------------------------
 # Managed policy snapshots and cross-process file helpers
@@ -45,15 +47,19 @@ from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
 
 def base_managed_raw(*, alias: bool = False) -> dict:
     """Synthetic managed GPU target(s) sharing one ``site`` resource pool."""
+
     def make_target(queue: str, partition: str) -> dict:
         return {
             "transport": "direct",
             "user": "agent",
-            "cluster-id": "cluster-1",
+            "container_user": "ubuntu",
+            "cluster_id": "cluster-1",
             "container": {
                 "runtime": "apptainer",
                 "storage-root": "/scratch/agent/computemcp",
                 "image": "docker://ubuntu:24.04",
+                "gpus": ["nvidia"],
+                "build-location": "login",
             },
             "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
             "allocation": {
@@ -80,19 +86,31 @@ def base_managed_raw(*, alias: bool = False) -> dict:
                 },
                 "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
                 "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
-                "queues": {
-                    queue: {
-                        "partition": partition,
-                        "account": "proj",
-                        "qos": "normal" if partition == "gpu" else "debug",
-                        "max-nodes": 2 if queue != "short" else 1,
-                        "max-gpus-per-node": 4 if queue != "short" else 1,
-                        "max-cpus-per-node": 96 if queue != "short" else 24,
-                        "max-mem-per-node": "256000M" if queue != "short" else "64000M",
-                        "max-time": "08:00:00" if queue != "short" else "00:30:00",
-                        "default-time": "01:00:00" if queue != "short" else "00:10:00",
-                    }
-                },
+            },
+            "queues": {
+                queue: {
+                    "partition": partition,
+                    "account": "proj",
+                    "qos": "normal" if partition == "gpu" else "debug",
+                    "default-environment": "dev",
+                    "max-nodes": 2 if queue != "short" else 1,
+                    "max-gpus-per-node": 4 if queue != "short" else 1,
+                    "max-cpus-per-node": 96 if queue != "short" else 24,
+                    "max-mem-per-node": "256000M" if queue != "short" else "64000M",
+                    "max-time": "08:00:00" if queue != "short" else "00:30:00",
+                    "default-time": "01:00:00" if queue != "short" else "00:10:00",
+                    "environments": {
+                        "dev": {
+                            "architecture": "x86_64",
+                            "root_mode": "fakeroot",
+                            "host_key_sha256": PIN,
+                            "gpus-per-node": 1,
+                            "walltime": (
+                                "01:00:00" if queue != "short" else "00:10:00"
+                            ),
+                        }
+                    },
+                }
             },
         }
 
@@ -101,11 +119,14 @@ def base_managed_raw(*, alias: bool = False) -> dict:
     targets["rosi"] = {
         "transport": "direct",
         "user": "agent",
-        "cluster-id": "cluster-1",
+        "container_user": "ubuntu",
+        "cluster_id": "cluster-1",
         "container": {
             "runtime": "apptainer",
             "storage-root": "/scratch/agent/computemcp",
             "image": "docker://ubuntu:24.04",
+            "gpus": ["nvidia"],
+            "build-location": "login",
         },
         "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
         "allocation": {
@@ -132,28 +153,48 @@ def base_managed_raw(*, alias: bool = False) -> dict:
             },
             "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
             "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
-            "queues": {
-                "short": {
-                    "partition": "gpu-debug",
-                    "account": "proj",
-                    "qos": "debug",
-                    "max-nodes": 1,
-                    "max-gpus-per-node": 1,
-                    "max-cpus-per-node": 24,
-                    "max-mem-per-node": "64000M",
-                    "max-time": "00:30:00",
-                    "default-time": "00:10:00",
+        },
+        "queues": {
+            "short": {
+                "partition": "gpu-debug",
+                "account": "proj",
+                "qos": "debug",
+                "default-environment": "dev",
+                "max-nodes": 1,
+                "max-gpus-per-node": 1,
+                "max-cpus-per-node": 24,
+                "max-mem-per-node": "64000M",
+                "max-time": "00:30:00",
+                "default-time": "00:10:00",
+                "environments": {
+                    "dev": {
+                        "architecture": "x86_64",
+                        "root_mode": "fakeroot",
+                        "host_key_sha256": PIN,
+                        "gpus-per-node": 1,
+                        "walltime": "00:10:00",
+                    }
                 },
-                "long": {
-                    "partition": "gpu",
-                    "account": "proj",
-                    "qos": "normal",
-                    "max-nodes": 2,
-                    "max-gpus-per-node": 4,
-                    "max-cpus-per-node": 96,
-                    "max-mem-per-node": "256000M",
-                    "max-time": "08:00:00",
-                    "default-time": "01:00:00",
+            },
+            "long": {
+                "partition": "gpu",
+                "account": "proj",
+                "qos": "normal",
+                "default-environment": "dev",
+                "max-nodes": 2,
+                "max-gpus-per-node": 4,
+                "max-cpus-per-node": 96,
+                "max-mem-per-node": "256000M",
+                "max-time": "08:00:00",
+                "default-time": "01:00:00",
+                "environments": {
+                    "dev": {
+                        "architecture": "x86_64",
+                        "root_mode": "fakeroot",
+                        "host_key_sha256": PIN,
+                        "gpus-per-node": 1,
+                        "walltime": "01:00:00",
+                    }
                 },
             },
         },
@@ -161,33 +202,66 @@ def base_managed_raw(*, alias: bool = False) -> dict:
     clients = {
         "A": {
             "token": "token-a",
-            "targets": ["rosi"],
-            "job_limits": {"rosi": 2},
-            "allowed_queues": {"rosi": ["short", "long"]},
-            "queue_limits": {"rosi": {"short": 5, "long": 5}},
-            "shared_create": {"rosi": True},
+            "access": {
+                "rosi": {
+                    "max-jobs": 2,
+                    "shared-create": True,
+                    "queues": {
+                        "short": {
+                            "environments": ["dev"],
+                            "max-jobs": 5,
+                            "shared-use": True,
+                        },
+                        "long": {
+                            "environments": ["dev"],
+                            "max-jobs": 5,
+                        },
+                    },
+                }
+            },
             "resource_limits": {
                 "site": {"max-active-jobs": 2, "max-total-gpus": 8}
             },
         },
         "B": {
             "token": "token-b",
-            "targets": ["rosi"],
-            "allowed_queues": {"rosi": ["short"]},
-            "job_limits": {"rosi": 1},
+            "access": {
+                "rosi": {
+                    "max-jobs": 1,
+                    "queues": {
+                        "short": {
+                            "environments": ["dev"],
+                            "max-jobs": 1,
+                        }
+                    },
+                }
+            },
         },
     }
     if alias:
         targets["rosi-alt"] = make_target("altq", "gpu")
-        clients["A"]["targets"].append("rosi-alt")
-        clients["A"]["job_limits"]["rosi-alt"] = 2
-        clients["A"]["allowed_queues"]["rosi-alt"] = ["altq"]
-        clients["A"]["queue_limits"]["rosi-alt"] = {"altq": 5}
-        clients["A"]["shared_create"]["rosi-alt"] = True
-        clients["B"]["targets"].append("rosi-alt")
-        clients["B"]["allowed_queues"]["rosi-alt"] = ["altq"]
-        clients["B"]["job_limits"]["rosi-alt"] = 1
+        clients["A"]["access"]["rosi-alt"] = {
+            "max-jobs": 2,
+            "shared-create": True,
+            "queues": {
+                "altq": {
+                    "environments": ["dev"],
+                    "max-jobs": 5,
+                    "shared-use": True,
+                }
+            },
+        }
+        clients["B"]["access"]["rosi-alt"] = {
+            "max-jobs": 1,
+            "queues": {
+                "altq": {
+                    "environments": ["dev"],
+                    "max-jobs": 1,
+                }
+            },
+        }
     return {
+        "config-version": 2,
         "clients": clients,
         "resource_pools": {
             "site": {

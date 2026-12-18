@@ -542,14 +542,17 @@ def test_p02_shared_job_is_charged_once_to_creator_and_obeys_pool_limits(tmp_pat
         resolve_effective_plan(snapshot, switched, mode="shared_create")
 
 
-def test_p02_shared_and_private_share_queue_limit_without_bypass(tmp_path):
+def test_p02_private_queue_limit_without_bypass(tmp_path):
     raw = base_managed_raw()
-    raw["clients"]["A"]["queue_limits"]["rosi"]["short"] = 1
+    raw["clients"]["A"]["access"]["rosi"]["queues"]["short"]["max-jobs"] = 1
+    raw["clients"]["A"]["resource_limits"]["site"]["max-active-jobs"] = 5
     cfg, snapshot = snapshot_for(raw)
     scheduler = ManagedScheduler()
     manager = JobManager(
         JobStore(tmp_path / "state"), scheduler, QuotaManager({}, default_limit=100)
     )
+    # Canonical v2 queue caps count private active records only; a shared job
+    # does not consume the private queue slot.
     shared_request = PlanInput(
         principal="A",
         target="rosi",
@@ -565,12 +568,20 @@ def test_p02_shared_and_private_share_queue_limit_without_bypass(tmp_path):
         principal="A", target="rosi", queue="short", request_id="priv-short"
     )
     private_plan = resolve_effective_plan(snapshot, private_short, mode="submit")
+    accepted_short = asyncio.run(
+        manager.submit_managed(private_plan, private_short, snapshot)
+    )
+    assert accepted_short.state == jobs.PENDING
+    second_short = PlanInput(
+        principal="A", target="rosi", queue="short", request_id="priv-short-2"
+    )
+    second_plan = resolve_effective_plan(snapshot, second_short, mode="submit")
     with pytest.raises(AdmissionDenied) as excinfo:
         asyncio.run(
-            manager.submit_managed(private_plan, private_short, snapshot)
+            manager.submit_managed(second_plan, second_short, snapshot)
         )
     assert excinfo.value.code == "queue_quota_exceeded"
-    assert scheduler.submit_calls == 1
+    assert scheduler.submit_calls == 2
     # A different queue is not blocked by the short queue limit.
     private_long = PlanInput(
         principal="A", target="rosi", queue="long", request_id="priv-long"
@@ -603,7 +614,7 @@ def test_p02_revoked_shared_grant_blocks_new_but_operator_cleanup_works(tmp_path
     assert shared.state == jobs.PENDING
 
     revoked_raw = copy.deepcopy(raw)
-    revoked_raw["clients"]["A"]["shared_create"]["rosi"] = False
+    revoked_raw["clients"]["A"]["access"]["rosi"]["shared-create"] = False
     _, revoked_snapshot = snapshot_for(revoked_raw)
     assert revoked_snapshot.revision != snapshot.revision
 
@@ -637,48 +648,6 @@ def test_p02_revoked_shared_grant_blocks_new_but_operator_cleanup_works(tmp_path
     assert len(manager.store.scan()) == 1
 
 
-def test_p02_profiled_target_rejects_raw_parameters_in_job_request(tmp_path):
-    cfg, snapshot = snapshot_for(base_managed_raw())
-    store = JobStore(tmp_path / "state")
-    request = PlanInput(
-        principal="A", target="rosi", queue="short", request_id="raw-params"
-    )
-    plan = resolve_effective_plan(snapshot, request, mode="submit")
-    for parameters in (
-        {"wrap": "true"},
-        {"sbatch-script": "x"},
-        {"set": {"wrap": "true"}},
-        {"set": {"nodes": 1}, "wrap": "true"},
-    ):
-        denied = store.reserve_intent(
-            snapshot,
-            JobRequest(
-                client_id="A",
-                target="rosi",
-                request_id="raw-params",
-                parameters=parameters,
-            ),
-            plan,
-            now=1900.0,
-        )
-        assert denied.status == "denied"
-        assert denied.code == "raw_parameters_denied"
-    assert store.scan() == []
-    # The closed typed ``set`` spelling remains acceptable.
-    accepted = store.reserve_intent(
-        snapshot,
-        JobRequest(
-            client_id="A",
-            target="rosi",
-            request_id="raw-params",
-            parameters={"set": {"nodes": 1}},
-        ),
-        plan,
-        now=1901.0,
-    )
-    assert accepted.status == "reserved"
-
-
 def test_q01_pool_lock_is_released_before_scheduler_network_wait(tmp_path):
     cfg, snapshot = snapshot_for(base_managed_raw())
     store = JobStore(tmp_path / "state")
@@ -710,15 +679,28 @@ def test_admin_shared_work_uses_creator_bucket_and_limits(tmp_path):
     raw = base_managed_raw()
     raw["clients"]["admin"] = {
         "token": "token-admin",
-        "targets": ["*"],
         "admin": True,
-        "job_limits": {"rosi": 2},
-        "allowed_queues": {"rosi": ["short", "long"]},
-        "shared_create": {"rosi": True},
+        "access": {
+            "rosi": {
+                "max-jobs": 2,
+                "shared-create": True,
+                "queues": {
+                    "short": {
+                        "environments": ["dev"],
+                        "max-jobs": 5,
+                        "shared-use": True,
+                    },
+                    "long": {
+                        "environments": ["dev"],
+                        "max-jobs": 5,
+                    },
+                },
+            }
+        },
         "resource_limits": {"site": {"max-total-nodes": 1}},
     }
     cfg, snapshot = snapshot_for(raw)
-    assert cfg.clients["admin"].allow_all is True
+    assert cfg.clients["admin"].may_access("rosi") is True
     assert cfg.clients["admin"].admin is True
     assert jobs._owner_bucket_for(snapshot, "admin", "shared") == "admin"
     assert jobs._owner_bucket_for(snapshot, "operator", "shared") == (
@@ -794,9 +776,9 @@ def test_operator_cleanup_bucket_unchanged(tmp_path):
     ).allowed
 
 
-def test_usage_report_legacy_target_private_counts_and_hidden_queues(tmp_path):
+def test_usage_report_private_counts_and_hidden_queues(tmp_path):
     cfg, snapshot = snapshot_for(base_managed_raw())
-    assert snapshot.config_version == 1
+    assert snapshot.config_version == 2
     store = JobStore(tmp_path / "state")
     for owner, state, queue, kind in (
         ("A", jobs.PENDING, "short", "private"),
@@ -827,6 +809,7 @@ def test_usage_report_legacy_target_private_counts_and_hidden_queues(tmp_path):
     }
     assert set(report["queues"]) == {"short", "long"}
     assert report["queues"]["short"]["max_jobs"] == 5
+    assert report["queues"]["short"]["effective_max_jobs"] == 2
     assert report["queues"]["short"]["used"] == 1
     assert report["queues"]["long"]["used"] == 1
     assert report["environments"] == {}

@@ -1055,30 +1055,70 @@ from fakes.slurm_ops import MuxTestHarness  # noqa: E402
 
 
 def managed_raw() -> dict:
+    pin = "SHA256:" + "A" * 43
+    queue_env = {
+        "architecture": "x86_64",
+        "root_mode": "fakeroot",
+        "host_key_sha256": pin,
+        "gpus-per-node": 1,
+    }
     return {
+        "config-version": 2,
         "clients": {
             "A": {
                 "token": "tok-a",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 2},
-                "allowed_queues": {"rosi": ["short", "long"]},
-                "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
-                "slurm_tests": {"rosi": ["gpu-debug", "gpu-long", "gpu"]},
-                "shared_create": {"rosi": True},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 2,
+                        "shared-create": True,
+                        "queues": {
+                            "short": {
+                                "environments": ["development"],
+                                "test": True,
+                                "shared-use": True,
+                            },
+                            "long": {
+                                "environments": ["development"],
+                                "test": True,
+                            },
+                            "gpu-long": {"test": True},
+                        },
+                    }
+                },
             },
             "B": {
                 "token": "tok-b",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 1},
-                "allowed_queues": {"rosi": ["short"]},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "short": {
+                                "environments": ["development"],
+                                "max-jobs": 1,
+                            },
+                        },
+                    }
+                },
             },
             "C": {
                 "token": "tok-c",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 1},
-                "allowed_queues": {"rosi": ["long"]},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {
+                            "long": {
+                                "environments": ["development"],
+                                "max-jobs": 1,
+                            },
+                        },
+                    }
+                },
             },
-            "admin": {"token": "tok-admin", "targets": ["*"], "admin": True},
+            "admin": {
+                "token": "tok-admin",
+                "admin": True,
+                "access": {"rosi": {"max-jobs": 0}},
+            },
         },
         "resource_pools": {
             "rosi-pool": {
@@ -1097,6 +1137,7 @@ def managed_raw() -> dict:
                 "transport": "tunnel",
                 "ssh_targets": ["rosi"],
                 "user": "agent",
+                "container_user": "ubuntu",
                 "client_key": "/tmp/does-not-exist-key",
                 "cluster_id": "testcluster",
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
@@ -1145,41 +1186,30 @@ def managed_raw() -> dict:
                             "accounting",
                             "diagnose",
                         ],
-                        "timeout-seconds": 10,
-                        "max-output-bytes": 262144,
-                        "cache-seconds": 30,
-                    },
-                    "discovery": {
-                        "partitions": ["gpu-debug", "gpu-long", "gpu"],
                         "fields": [
                             "partition-limits",
                             "node-shapes",
                             "gpu-types",
                             "own-associations",
                         ],
+                        "timeout-seconds": 10,
+                        "max-output-bytes": 262144,
+                        "cache-seconds": 30,
                     },
-                    "tests": {
-                        "gpu-long": {
-                            "pairs": [{"account": "proj-a", "qos": "normal"}],
-                            "max-nodes": 1,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 64,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "01:00:00",
-                            "max-attempts-per-draft": 5,
-                            "min-interval-seconds": 15,
-                        },
-                        "gpu": {
-                            "pairs": [{"account": "proj", "qos": "normal"}],
-                            "max-nodes": 2,
-                            "max-gpus-per-node": 4,
-                            "max-cpus-per-node": 64,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "02:00:00",
-                            "max-attempts-per-draft": 5,
-                            "min-interval-seconds": 15,
-                        },
-                        "gpu-debug": {
+                },
+                "queues": {
+                    "short": {
+                        "partition": "gpu-debug",
+                        "account": "proj",
+                        "qos": "debug",
+                        "default-environment": "development",
+                        "max-nodes": 1,
+                        "max-gpus-per-node": 1,
+                        "max-cpus-per-node": 24,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "00:30:00",
+                        "default-time": "00:10:00",
+                        "test": {
                             "pairs": [{"account": "proj", "qos": "debug"}],
                             "max-nodes": 1,
                             "max-gpus-per-node": 1,
@@ -1189,29 +1219,50 @@ def managed_raw() -> dict:
                             "max-attempts-per-draft": 5,
                             "min-interval-seconds": 15,
                         },
-                    },
-                    "queues": {
-                        "short": {
-                            "partition": "gpu-debug",
-                            "account": "proj",
-                            "qos": "debug",
-                            "max-nodes": 1,
-                            "max-gpus-per-node": 1,
-                            "max-cpus-per-node": 24,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "00:30:00",
-                            "default-time": "00:10:00",
+                        "environments": {
+                            "development": dict(
+                                queue_env, walltime="00:10:00"
+                            )
                         },
-                        "long": {
-                            "partition": "gpu",
-                            "account": "proj",
-                            "qos": "normal",
+                    },
+                    "long": {
+                        "partition": "gpu",
+                        "account": "proj",
+                        "qos": "normal",
+                        "default-environment": "development",
+                        "max-nodes": 2,
+                        "max-gpus-per-node": 4,
+                        "max-cpus-per-node": 64,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "08:00:00",
+                        "default-time": "01:00:00",
+                        "test": {
+                            "pairs": [{"account": "proj", "qos": "normal"}],
                             "max-nodes": 2,
                             "max-gpus-per-node": 4,
                             "max-cpus-per-node": 64,
                             "max-mem-per-node": "64000M",
-                            "max-time": "08:00:00",
-                            "default-time": "01:00:00",
+                            "max-time": "02:00:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
+                        },
+                        "environments": {
+                            "development": dict(
+                                queue_env, walltime="01:00:00"
+                            )
+                        },
+                    },
+                    "gpu-long": {
+                        "partition": "gpu-long",
+                        "test": {
+                            "pairs": [{"account": "proj-a", "qos": "normal"}],
+                            "max-nodes": 1,
+                            "max-gpus-per-node": 4,
+                            "max-cpus-per-node": 64,
+                            "max-mem-per-node": "64000M",
+                            "max-time": "01:00:00",
+                            "max-attempts-per-draft": 5,
+                            "min-interval-seconds": 15,
                         },
                     },
                 },
@@ -1377,17 +1428,23 @@ async def test_c04_gateway_preview_cpu_queue_no_gpu_flags_and_rejects_gpu_overri
     tmp_path,
 ):
     raw = managed_raw()
-    raw["clients"]["A"]["allowed_queues"] = {"rosi": ["cpu"]}
-    raw["clients"]["B"]["allowed_queues"] = {"rosi": ["cpu"]}
-    raw["clients"]["C"]["allowed_queues"] = {"rosi": ["cpu"]}
+    pin = raw["targets"]["rosi"]["queues"]["short"]["environments"][
+        "development"
+    ]["host_key_sha256"]
+    for client_id in ("A", "B", "C"):
+        raw["clients"][client_id]["access"]["rosi"]["queues"] = {
+            "cpu": {"environments": ["development"]}
+        }
+    raw["clients"]["A"]["access"]["rosi"]["shared-create"] = False
     raw["resource_pools"]["rosi-pool"]["max-total-gpus"] = 0
     raw["targets"]["rosi"]["slurm"]["default-queue"] = "cpu"
     raw["targets"]["rosi"]["slurm"].pop("shared-queue", None)
-    raw["targets"]["rosi"]["slurm"]["queues"] = {
+    raw["targets"]["rosi"]["queues"] = {
         "cpu": {
             "partition": "cpu",
             "account": "proj",
             "qos": "normal",
+            "default-environment": "development",
             "max-nodes": 1,
             "max-gpus-per-node": 0,
             "max-cpus-per-node": 64,
@@ -1412,6 +1469,15 @@ async def test_c04_gateway_preview_cpu_queue_no_gpu_flags_and_rejects_gpu_overri
                     "nodes": "nodes",
                     "cpus-per-node": "cpus-per-task",
                 },
+            },
+            "environments": {
+                "development": {
+                    "architecture": "x86_64",
+                    "root_mode": "fakeroot",
+                    "host_key_sha256": pin,
+                    "gpus": [],
+                    "walltime": "00:20:00",
+                }
             },
         }
     }
@@ -1576,8 +1642,10 @@ async def test_p02_p04_shared_create_grants_implicit_paths_and_raw_bypasses(tmp_
         # Revocation: reload config removing A's queue grants.  New use is
         # blocked for A, while operator cleanup still cancels the shared job.
         revoked_raw = managed_raw()
-        revoked_raw["clients"]["A"].pop("allowed_queues", None)
-        revoked_raw["clients"]["A"].pop("shared_create", None)
+        revoked_raw["clients"]["A"]["access"]["rosi"].pop("queues", None)
+        revoked_raw["clients"]["A"]["access"]["rosi"].pop(
+            "shared-create", None
+        )
         import compute_mcp.config as config_mod
 
         new_cfg = config_mod.parse_config(revoked_raw)
@@ -1695,8 +1763,15 @@ async def test_q02_p05_gateway_replay_default_change_and_stale_policy(
         assert resp.status == 404
         # Narrow A's queue grants; cache for the old revision cannot be read.
         narrowed = copy.deepcopy(changed)
-        narrowed["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
-        narrowed["clients"]["A"]["slurm_tests"] = {"rosi": ["gpu-long"]}
+        narrowed["clients"]["A"]["access"]["rosi"] = {
+            "max-jobs": 2,
+            "queues": {
+                "long": {
+                    "environments": ["development"],
+                    "test": True,
+                }
+            },
+        }
         await env.gw.apply_config(config_mod.parse_config(narrowed))
         resp = await client.post(
             "/v1/targets/rosi/slurm",
@@ -1744,7 +1819,14 @@ async def test_q02_p05_gateway_replay_default_change_and_stale_policy(
 
 async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
     initial = managed_raw()
-    initial["clients"]["A"]["allowed_queues"] = {"rosi": ["short"]}
+    initial["clients"]["A"]["access"]["rosi"]["queues"] = {
+        "short": {
+            "environments": ["development"],
+            "test": True,
+            "shared-use": True,
+        },
+        "gpu-long": {"test": True},
+    }
     env = await open_managed_gateway(tmp_path, raw=initial)
     try:
         client = await managed_client(env.gw)
@@ -1852,7 +1934,6 @@ async def test_d03_e01_draft_test_only_grants_and_three_identities(tmp_path):
 
         # Operator separately approves queue long for A via reload.
         approved = managed_raw()
-        approved["clients"]["A"]["allowed_queues"] = {"rosi": ["short", "long"]}
         import compute_mcp.config as config_mod
 
         await env.gw.apply_config(config_mod.parse_config(approved))
@@ -2007,13 +2088,23 @@ async def test_console_operator_identity_configured_admin_and_no_widening(
         await env.harness.close()
 
     raw = managed_raw()
-    raw["clients"]["admin"].update(
-        {
-            "job_limits": {"rosi": 1},
-            "allowed_queues": {"rosi": ["short", "long"]},
-            "shared_create": {"rosi": True},
+    raw["clients"]["admin"]["access"] = {
+        "rosi": {
+            "max-jobs": 1,
+            "shared-create": True,
+            "queues": {
+                "short": {
+                    "environments": ["development"],
+                    "max-jobs": 1,
+                    "shared-use": True,
+                },
+                "long": {
+                    "environments": ["development"],
+                    "max-jobs": 1,
+                },
+            },
         }
-    )
+    }
     env2 = await open_managed_gateway(tmp_path, raw=raw, state_name="state2")
     try:
         operator = env2.gw._operator_client()
@@ -2810,492 +2901,6 @@ async def test_restart_redispatch_rejects_tampered_or_incomplete_binding(
     finally:
         await env2.gw.stop()
         await env2.harness.close()
-
-
-# ---------------------------------------------------------------------------
-# Non-canonical/v1 route cluster drift fails closed on dial/exec/attach
-# ---------------------------------------------------------------------------
-async def test_v1_route_cluster_drift_fails_closed_on_dial_and_exec(
-    tmp_path, monkeypatch
-):
-    provisioner = FakeProvisioner()
-    raw = managed_raw()
-    raw_snapshot = copy.deepcopy(raw)
-    cfg = parse_config(raw)
-    # managed_raw is a versionless v1 managed config: non-canonical for the v2
-    # per-job frozen-identity dial path, but with a configured route cluster.
-    assert cfg.targets["rosi"].slurm_policy.cluster_id == "testcluster"
-    gw = Gateway(
-        cfg,
-        state_root=tmp_path / "state",
-        provisioner=provisioner,
-        job_poll_interval=0.02,
-    )
-    assert not gw._is_v2_config()
-    # Keep the background job monitor out of this test; explicit polls below
-    # exercise the drift guards deterministically.
-    monkeypatch.setattr(gw, "_start_job_monitor", lambda: None)
-
-    forwards = []
-
-    class DirectSpyTunnel(_FakeTunnel):
-        def __init__(self, target, route):
-            super().__init__(target, route)
-            self.mux = None
-
-        async def forward_job(self, job_id, host, port, *, generation=0):
-            forwards.append((job_id, host, port, generation))
-            return "127.0.0.1", 4500 + len(forwards)
-
-        async def close_job_forward(self, job_id, *, generation=None):
-            return None
-
-    tunnel = DirectSpyTunnel(None, None)
-
-    async def opener(target, route, factor):
-        tunnel.target = target
-        tunnel.route = route
-        return tunnel
-
-    gw.route_opener = opener
-
-    dials = []
-
-    async def fake_job_connection(
-        target, job_id, host, port, *, generation=0, transport=None, prompter=None
-    ):
-        dials.append(
-            {
-                "target": target.name,
-                "job_id": job_id,
-                "host": host,
-                "port": port,
-                "generation": generation,
-                "transport": transport,
-            }
-        )
-        return object()
-
-    runs = []
-
-    async def fake_run(conn, command, **kwargs):
-        runs.append((conn, command, kwargs))
-        return SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
-
-    monkeypatch.setattr(gw.backend, "job_connection", fake_job_connection)
-    monkeypatch.setattr(gw.backend, "run", fake_run)
-
-    await gw.open_target("rosi")
-    manager = gw._ensure_jobs()
-    queued = await manager.submit(
-        jobs.JobRequest(client_id="A", target="rosi", request_id="r5a-v1")
-    )
-    # A real managed v1 record carries its resolved queue/partition; set the
-    # policy queue on this provisioner-created v1 record so client A can see it.
-    queued.queue = "short"
-    queued.partition = "gpu-debug"
-    gw.job_store.save_record(queued)
-    assert queued.cluster == "testcluster"
-    slurm_id = queued.slurm_job_id
-    provisioner.set_state(slurm_id, "RUNNING")
-    provisioner.ready_payload[slurm_id] = {
-        "node": "cn1",
-        "container_endpoint": "cn1:2222",
-        "relay_endpoint": "127.0.0.1:4100",
-        "generation": 2,
-    }
-    await gw.poll_jobs_once()
-    ready = gw.job_store.load_record(queued.job_id)
-    assert ready.state == jobs.READY
-    assert ready.cluster == "testcluster"
-    assert not gw._is_canonical_v2_target("rosi")
-
-    # Matching route cluster dials and forwards once.
-    assert await gw._job_connection(ready) is not None
-    assert len(dials) == 1
-    assert len(forwards) == 1
-    assert runs == []
-
-    # A second job sits before attach so drift can prove attach is skipped too.
-    second = await manager.submit(
-        jobs.JobRequest(client_id="A", target="rosi", request_id="r5a-v1-attach")
-    )
-    second.queue = "short"
-    second.partition = "gpu-debug"
-    gw.job_store.save_record(second)
-    assert second.cluster == "testcluster"
-    second_slurm = second.slurm_job_id
-    provisioner.set_state(second_slurm, "RUNNING")
-    provisioner.ready_payload[second_slurm] = {
-        "node": "cn2",
-        "container_endpoint": "cn2:2223",
-        "relay_endpoint": "127.0.0.1:4200",
-        "generation": 1,
-    }
-
-    client = await managed_client(gw)
-    try:
-        record_path = gw.job_store.job_dir(ready.job_id) / "job.json"
-        record_before = record_path.read_bytes()
-        attach_before = provisioner.attach_calls
-
-        drifted = managed_raw()
-        drifted["targets"]["rosi"]["cluster_id"] = "drifted-cluster"
-        await gw.apply_config(parse_config(drifted))
-        revision_before = gw._policy_snapshot().revision
-        assert (
-            gw.config.targets["rosi"].slurm_policy.cluster_id
-            == "drifted-cluster"
-        )
-        drift_record = gw.job_store.load_record(ready.job_id)
-
-        with pytest.raises(JobNotReady) as dial_exc:
-            await gw._job_dial_target(drift_record)
-        assert dial_exc.value.state == "cluster_mismatch"
-        with pytest.raises(JobNotReady) as conn_exc:
-            await gw._job_connection(drift_record)
-        assert conn_exc.value.state == "cluster_mismatch"
-        with pytest.raises(JobNotReady) as prov_exc:
-            await gw._job_connection_provider("rosi", ready.job_id)
-        assert prov_exc.value.state == "cluster_mismatch"
-        assert await gw._managed_attach_dispatch(drift_record) is None
-
-        exec_resp = await client.post(
-            "/v1/exec",
-            headers=auth("tok-a"),
-            json={
-                "target": "rosi",
-                "job_id": ready.job_id,
-                "command": "true",
-            },
-        )
-        assert exec_resp.status == 409
-        assert "cluster_mismatch" in await exec_resp.text()
-
-        # No backend dial, forward, run or attach happened under drift; neither
-        # the drifted config nor the durable record changed.
-        assert len(dials) == 1
-        assert len(forwards) == 1
-        assert runs == []
-        assert provisioner.attach_calls == attach_before
-        assert record_path.read_bytes() == record_before
-        assert raw == raw_snapshot
-        assert (
-            gw.config.targets["rosi"].slurm_policy.cluster_id
-            == "drifted-cluster"
-        )
-        assert gw._policy_snapshot().revision == revision_before
-        unchanged = gw.job_store.load_record(ready.job_id)
-        assert unchanged.cluster == "testcluster"
-        assert unchanged.state == jobs.READY
-
-        # Legacy attach during polling also refuses under route cluster drift.
-        await gw._poll_one_locked(second.job_id)
-        assert provisioner.attach_calls == attach_before
-        second_drift = gw.job_store.load_record(second.job_id)
-        assert second_drift.state == jobs.STARTING
-
-        # Restoring the matching route cluster makes the same job dialable and
-        # lets the pending attach complete again.
-        await gw.apply_config(parse_config(copy.deepcopy(raw)))
-        restored = gw.job_store.load_record(ready.job_id)
-        assert await gw._job_connection(restored) is not None
-        assert len(dials) == 2
-        assert len(forwards) == 2
-        await gw._poll_one_locked(second.job_id)
-        assert provisioner.attach_calls == attach_before + 1
-        second_ready = gw.job_store.load_record(second.job_id)
-        assert second_ready.state == jobs.READY
-        assert runs == []
-    finally:
-        await client.close()
-        await gw.stop()
-
-
-# ---------------------------------------------------------------------------
-# Read-only policy keys keep legacy submit/shared semantics
-# ---------------------------------------------------------------------------
-
-
-def _legacy_policy_raw(
-    *,
-    name: str = "legacy",
-    inspect: bool = True,
-    cluster_id: str | None = None,
-    resource_pool: str | None = None,
-) -> dict:
-    slurm = {
-        "sbatch": {
-            "partition": "gpu",
-            "account": "proj",
-            "qos": "normal",
-            "time": "01:00:00",
-            "ntasks-per-node": 1,
-        },
-        "sbatch-map": {
-            "nodes": "nodes",
-            "gpus-per-node": "gres",
-            "cpus-per-node": "cpus-per-task",
-            "memory-per-node": "mem",
-        },
-        "srun": {"ntasks-per-node": 1},
-        "srun-map": {
-            "nodes": "nodes",
-            "cpus-per-node": "cpus-per-task",
-        },
-    }
-    if inspect:
-        slurm["inspect"] = {"operations": ["partitions", "jobs"]}
-    if resource_pool is not None:
-        slurm["resource-pool"] = resource_pool
-    target = {
-        "transport": "tunnel",
-        "ssh_targets": [name],
-        "user": "agent",
-        "client_key": "/tmp/does-not-exist-key",
-        "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
-        "allocation": {
-            "single-node": "gpu-proportional",
-            "multi-node": "full",
-            "max-nodes": 2,
-        },
-        "container": {
-            "runtime": "apptainer",
-            "storage-root": f"/scratch/agent/{name}",
-            "image": "docker://ubuntu:24.04",
-            "gpus": ["nvidia"],
-        },
-        "bundle": {
-            "source": "computemcp-slurm",
-            "deploy-dir": "/scratch/agent/bundle",
-        },
-        "slurm": slurm,
-    }
-    if cluster_id is not None:
-        target["cluster_id"] = cluster_id
-    raw = {
-        "clients": {
-            "a": {
-                "token": "tok-a",
-                "targets": [name],
-                "job_limits": {name: 2},
-                "shared_create": {name: True},
-            },
-            "b": {
-                "token": "tok-b",
-                "targets": [name],
-                "job_limits": {name: 1},
-            },
-        },
-        "targets": {name: target},
-    }
-    if resource_pool is not None:
-        raw["resource_pools"] = {
-            resource_pool: {
-                "max-active-jobs": 8,
-                "max-total-nodes": 8,
-                "max-total-gpus": 32,
-                "max-total-cpus": 512,
-                "max-total-memory": "1024000M",
-                "max-submissions-per-minute": 10,
-                "max-inspections-per-minute": 30,
-                "max-tests-per-minute": 4,
-            }
-        }
-    return raw
-
-
-async def test_read_only_inspect_keeps_legacy_submit_and_shared_visibility(
-    tmp_path,
-):
-    from compute_mcp import jobs as jobs_module
-    from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
-
-    cfg = parse_config(copy.deepcopy(_legacy_policy_raw()))
-    assert cfg.targets["legacy"].slurm_policy is not None
-    assert cfg.targets["legacy"].slurm_policy.inspect is not None
-    provisioner = FakeProvisioner()
-    gw = Gateway(
-        cfg,
-        state_root=tmp_path / "state",
-        provisioner=provisioner,
-        job_poll_interval=0.02,
-        job_poll_steady_interval=60.0,
-    )
-    gw.route_opener = _offline_route_opener
-    assert gw._policy_enabled_target("legacy") is False
-    assert (
-        jobs_module._policy_enabled_target(gw._policy_snapshot(), "legacy")
-        is False
-    )
-    caps = gw._policy_snapshot().capabilities("b", "legacy")
-    assert "inspect" in caps.operations
-    assert caps.inspect_operations == frozenset({"partitions", "jobs"})
-    assert (
-        gw._shared_use_allowed(
-            gw.auth.authenticate_bearer("Bearer tok-b"), "legacy"
-        )
-        is True
-    )
-    legacy_plan = resolve_effective_plan(
-        gw._policy_snapshot(),
-        PlanInput(principal="b", target="legacy"),
-        mode="preview",
-    )
-    assert legacy_plan._managed is False
-    assert legacy_plan.queue is None
-
-    await gw.open_target("legacy")
-    client = await make_client(gw)
-    try:
-        caps_resp = await client.get(
-            "/v1/targets/legacy/slurm-capabilities", headers=auth("tok-b")
-        )
-        assert caps_resp.status == 200, await caps_resp.text()
-        caps_body = await caps_resp.json()
-        assert "inspect" in caps_body["operations"]
-        assert sorted(caps_body["inspect_operations"]) == [
-            "jobs",
-            "partitions",
-        ]
-
-        # B has no queue or shared grant; the legacy shared path still works.
-        shared_resp = await client.post(
-            "/v1/targets/legacy/shared", headers=auth("tok-b"), json={}
-        )
-        assert shared_resp.status == 200, await shared_resp.text()
-        shared = await shared_resp.json()
-        assert shared["job"]["kind"] == "shared"
-        assert provisioner.submit_calls == 1
-
-        # Legacy private submit accepts the historical raw parameters shape and
-        # produces a non-managed record.
-        private_resp = await client.post(
-            "/v1/targets/legacy/sbatch",
-            headers=auth("tok-b"),
-            json={
-                "parameters": {"set": {"nodes": 1}},
-                "request_id": "legacy-raw",
-            },
-        )
-        assert private_resp.status == 200, await private_resp.text()
-        private = await private_resp.json()
-        assert private["kind"] == "own"
-        assert provisioner.submit_calls == 2
-        record = gw.job_store.load_record(private["job_id"])
-        assert record.kind == "private"
-        assert record.plan_digest is None
-        assert record.policy_revision is None
-
-        # The shared job stays visible to an ordinary target client.
-        job_resp = await client.get(
-            f"/v1/jobs/{shared['job_id']}", headers=auth("tok-b")
-        )
-        assert job_resp.status == 200, await job_resp.text()
-        list_resp = await client.get(
-            "/v1/jobs", headers=auth("tok-b"), params={"target": "legacy"}
-        )
-        assert list_resp.status == 200
-        ids = {
-            entry["job_id"] for entry in (await list_resp.json())["jobs"]
-        }
-        assert shared["job_id"] in ids
-    finally:
-        await client.close()
-        await gw.stop()
-
-
-def test_read_only_policy_split_managed_gates_and_cluster_identity():
-    from compute_mcp import jobs as jobs_module
-    from compute_mcp.slurm_policy import (
-        PlanInput,
-        PolicyDenied,
-        resolve_effective_plan,
-    )
-
-    managed_cfg = parse_config(
-        copy.deepcopy(
-            _legacy_policy_raw(
-                name="managed",
-                inspect=True,
-                cluster_id="cl-managed",
-                resource_pool="pool",
-            )
-        )
-    )
-    managed_gw = Gateway(managed_cfg, state_root=None)
-    assert managed_gw._policy_enabled_target("managed") is True
-    assert (
-        jobs_module._policy_enabled_target(
-            managed_cfg.policy_snapshot, "managed"
-        )
-        is True
-    )
-    b_client = managed_gw.auth.authenticate_bearer("Bearer tok-b")
-    a_client = managed_gw.auth.authenticate_bearer("Bearer tok-a")
-    assert managed_gw._shared_use_allowed(b_client, "managed") is False
-    assert managed_gw._shared_use_allowed(a_client, "managed") is True
-    managed_plan = resolve_effective_plan(
-        managed_cfg.policy_snapshot,
-        PlanInput(principal="a", target="managed"),
-        mode="preview",
-    )
-    assert managed_plan._managed is True
-    with pytest.raises(PolicyDenied):
-        resolve_effective_plan(
-            managed_cfg.policy_snapshot,
-            PlanInput(principal="b", target="managed", kind="shared"),
-            mode="shared_create",
-        )
-    shared_plan = resolve_effective_plan(
-        managed_cfg.policy_snapshot,
-        PlanInput(principal="a", target="managed", kind="shared"),
-        mode="shared_create",
-    )
-    assert shared_plan.shared is True
-
-    # cluster_id-only keeps read-only policy identity and the legacy path.
-    cluster_cfg = parse_config(
-        copy.deepcopy(
-            _legacy_policy_raw(
-                name="clusteronly", inspect=False, cluster_id="cl-only"
-            )
-        )
-    )
-    cluster_target = cluster_cfg.targets["clusteronly"]
-    assert cluster_target.slurm_policy is not None
-    assert cluster_target.slurm_policy.cluster_id == "cl-only"
-    cluster_gw = Gateway(cluster_cfg, state_root=None)
-    assert cluster_gw._policy_enabled_target("clusteronly") is False
-    assert (
-        jobs_module._policy_enabled_target(
-            cluster_cfg.policy_snapshot, "clusteronly"
-        )
-        is False
-    )
-    cluster_caps = cluster_cfg.policy_snapshot.capabilities(
-        "b", "clusteronly"
-    )
-    assert "inspect" not in cluster_caps.operations
-    assert (
-        cluster_gw._shared_use_allowed(
-            cluster_gw.auth.authenticate_bearer("Bearer tok-b"),
-            "clusteronly",
-        )
-        is True
-    )
-    cluster_plan = resolve_effective_plan(
-        cluster_cfg.policy_snapshot,
-        PlanInput(principal="b", target="clusteronly"),
-        mode="preview",
-    )
-    assert cluster_plan._managed is False
-    assert Gateway._route_cluster_mismatch(
-        SimpleNamespace(cluster="other-cluster"), cluster_target
-    ) is True
-    assert Gateway._route_cluster_mismatch(
-        SimpleNamespace(cluster="cl-only"), cluster_target
-    ) is False
 
 
 # Managed intent reservation, cancellation and replay regressions

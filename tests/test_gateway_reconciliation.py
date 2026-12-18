@@ -191,17 +191,9 @@ def _two_target_raw(*, pool_limit: int = 8) -> dict:
     second["cluster_id"] = "testcluster"
     raw["targets"]["rosi2"] = second
     for client_id in ("A", "B", "C"):
-        client = raw["clients"][client_id]
-        client["targets"] = ["rosi", "rosi2"]
-        for mapping_key in (
-            "allowed_queues",
-            "slurm_discovery",
-            "slurm_tests",
-            "shared_create",
-        ):
-            table = client.get(mapping_key)
-            if isinstance(table, dict) and "rosi" in table:
-                table["rosi2"] = copy.deepcopy(table["rosi"])
+        access = raw["clients"][client_id]["access"]
+        if "rosi" in access:
+            access["rosi2"] = copy.deepcopy(access["rosi"])
     return raw
 
 
@@ -744,8 +736,8 @@ async def test_poll_stop_attach_barriers_never_revert_or_publish(
     tmp_path,
 ):
     raw = _two_target_raw(pool_limit=3)
-    raw["clients"]["A"]["job_limits"]["rosi"] = 3
-    raw["clients"]["A"]["job_limits"]["rosi2"] = 3
+    raw["clients"]["A"]["access"]["rosi"]["max-jobs"] = 3
+    raw["clients"]["A"]["access"]["rosi2"]["max-jobs"] = 3
     transport = ScriptedManagedTransport()
     observe_entered = asyncio.Event()
     observe_release = asyncio.Event()

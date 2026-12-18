@@ -2189,7 +2189,9 @@ async def test_qe23_gateway_enrollment_access_roundtrip_mixing_and_reload(
             },
         )
         assert mixing.status == 400, await mixing.text()
-        assert "cannot mix" in await mixing.text()
+        mixing_text = await mixing.text()
+        assert "removed config v1 Slurm policy schema" in mixing_text
+        assert "config-version = 2" in mixing_text
         mixing_limits = await client.post(
             f"/v1/enroll-requests/{request_id}/approve",
             headers=auth("tok-admin"),

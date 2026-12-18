@@ -495,14 +495,13 @@ async def test_open_for_route_without_proxy_jump_is_single_hop(monkeypatch):
         await tunnel.stop()
 
 
-@pytest.mark.parametrize("schema", ["strict-v1", "v2"])
-async def test_connect_uses_proxy_jump_from_strict_and_v2_configs(
+@pytest.mark.parametrize("schema", ["legacy-v1", "v2"])
+async def test_connect_uses_proxy_jump_from_legacy_and_v2_configs(
     schema, monkeypatch
 ):
     host_pin = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
-    if schema == "strict-v1":
+    if schema == "legacy-v1":
         raw = {
-            "resource_pools": {},
             "clients": {"alpaca": {"token": "secret", "targets": ["hal"]}},
             "targets": {
                 "hal": {

@@ -1235,6 +1235,70 @@ class _ManagedRouteOpener:
         return _ManagedTunnel(self.deploy_dir)
 
 
+def _write_managed_manifest(cfg, *, target="rosi", queue="short",
+                           environment="development", principal="A",
+                           kind="private"):
+    """Write the immutable <image-dir>/manifest.json a real deploy would have."""
+    from compute_mcp.bundle import (
+        deployment_manifest_payload,
+        environment_deployment_layout,
+        environment_settings_for_plan,
+    )
+    from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+
+    target_cfg = cfg.targets[target]
+    plan = resolve_effective_plan(
+        cfg.policy_snapshot,
+        PlanInput(
+            principal=principal,
+            target=target,
+            queue=queue,
+            environment=environment,
+            kind=kind,
+            request_id="manifest-fixture",
+        ),
+        mode="submit" if kind == "private" else "shared_create",
+    )
+    settings = environment_settings_for_plan(
+        target_cfg, plan, principal=principal, kind=kind
+    )
+    profile = target_cfg.slurm_policy.queues[queue]
+    recipe = profile.environments[environment]
+    layout = environment_deployment_layout(
+        target_cfg,
+        queue,
+        environment,
+        recipe=recipe,
+        principal=principal,
+        kind=kind,
+    )
+    assert layout.image_dir == settings["COMPUTEMCP_IMAGE_DIR"]
+    Path(layout.image_dir).mkdir(parents=True, exist_ok=True)
+    if settings["COMPUTEMCP_ROOT_MODE"] == "fakeroot":
+        Path(layout.sandbox_template).mkdir(parents=True, exist_ok=True)
+    payload = deployment_manifest_payload(
+        layout,
+        recipe_build_revision=settings["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        root_mode=settings["COMPUTEMCP_ROOT_MODE"],
+        container_user=settings["COMPUTEMCP_SSH_USER"],
+        runtime=settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=settings["COMPUTEMCP_IMAGE"],
+        gpus=settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=settings["COMPUTEMCP_ARCHITECTURE"],
+        clean_image=settings["COMPUTEMCP_CLEAN_IMAGE"],
+        image_digest=settings["COMPUTEMCP_IMAGE_DIGEST"],
+        build_manifest_version=2,
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=settings["COMPUTEMCP_BUILD_REVISION"],
+    )
+    Path(layout.manifest_path).write_text(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+
 async def _managed_gateway_env(
     tmp_path,
     monkeypatch,
@@ -1257,6 +1321,10 @@ async def _managed_gateway_env(
     target["host_key_sha256"] = container_pin
     target["cluster_id"] = "testcluster"
     target["host_key_algorithms"] = ["ssh-ed25519"]
+    for queue_table in target["queues"].values():
+        for env_table in (queue_table.get("environments") or {}).values():
+            if "host_key_sha256" in env_table:
+                env_table["host_key_sha256"] = container_pin
     target["container"] = {
         "runtime": "apptainer",
         "storage-root": str(tmp_path / "store"),
@@ -1269,6 +1337,7 @@ async def _managed_gateway_env(
     }
     target["job_transport"] = "direct"
     cfg = parse_config(data)
+    _write_managed_manifest(cfg)
     transport = SlurmOpsTransport(
         cfg.targets["rosi"],
         helper_runner=_local_helper_runner,

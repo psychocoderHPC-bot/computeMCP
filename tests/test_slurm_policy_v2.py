@@ -331,7 +331,6 @@ def _complete_policy(
         resource_pool="rosi-site",
         default_queue=default_queue,
         shared_queue=shared_queue,
-        shared_create_default=False,
         inspect=InspectionPolicy(
             operations=frozenset(
                 {"partitions", "jobs", "accounting", "diagnose"}
@@ -349,8 +348,6 @@ def _complete_policy(
                 "next": stub_next,
             }
         ),
-        discovery=None,
-        tests=MappingProxyType({}),
     )
 
 
@@ -1259,17 +1256,6 @@ def test_qe05_clean_root_container_user_and_validate_target_guards(monkeypatch):
 
     # Policy-level fail-closed guards for v2 target tables.
     base = _complete_policy()
-    with pytest.raises(ConfigError):
-        validate_target_policy(
-            _make_target(
-                dataclasses.replace(
-                    base,
-                    tests=MappingProxyType(
-                        {"gpu-v100-int": _next_test_policy()}
-                    ),
-                )
-            )
-        )
     with pytest.raises(ConfigError):
         validate_target_policy(
             _make_target(

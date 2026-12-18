@@ -4911,13 +4911,17 @@ async def test_c01_legacy_target_routes_payloads_and_preview_unchanged():
             "would_emit",
         ):
             assert key in preview, key
-        # New queue/walltime flags are never silently dropped on legacy targets.
+        # Policy-only flags fail closed on legacy non-policy targets with a
+        # config-v2 hint instead of being silently dropped.
         resp = await client.post(
             "/v1/targets/hal/preview",
             headers=auth("alpaka-token"),
             json={"queue": "long"},
         )
-        assert resp.status == 404
+        assert resp.status == 400
+        body = await resp.json()
+        assert body["code"] == "invalid_request"
+        assert "config-version = 2" in body["message"]
         assert resp.headers.get("X-Correlation-ID")
     finally:
         await client.close()
@@ -4930,7 +4934,7 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
 
     raw = managed_raw()
     raw["clients"] = {
-        "admin": {"token": "tok-admin", "targets": ["*"], "admin": True}
+        "admin": {"token": "tok-admin", "admin": True, "access": {}}
     }
     raw["server"] = {"allow_enrollment": True}
     path = tmp_path / "config.toml"
@@ -4945,12 +4949,19 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
         assert resp.status == 200, await resp.text()
         rid = (await resp.json())["request_id"]
         grants = {
-            "job_limits": {"rosi": 2},
-            "allowed_queues": {"rosi": ["short", "long"]},
-            "queue_limits": {"rosi": {"short": 1}},
-            "slurm_discovery": {"rosi": ["gpu-debug", "gpu-long"]},
-            "slurm_tests": {"rosi": ["gpu-debug"]},
-            "shared_create": {"rosi": True},
+            "access": {
+                "rosi": {
+                    "max-jobs": 2,
+                    "shared-create": True,
+                    "queues": {
+                        "short": {
+                            "environments": ["development"],
+                            "max-jobs": 1,
+                        },
+                        "long": {"environments": ["development"]},
+                    },
+                }
+            },
             "resource_limits": {"rosi-pool": {"max-active-jobs": 2}},
         }
         resp = await client.post(
@@ -4960,30 +4971,29 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
         )
         assert resp.status == 200, await resp.text()
         body = await resp.json()
-        assert body["allowed_queues"] == grants["allowed_queues"]
-        assert body["queue_limits"] == grants["queue_limits"]
-        assert body["slurm_discovery"] == grants["slurm_discovery"]
-        assert body["slurm_tests"] == grants["slurm_tests"]
-        assert body["shared_create"] == grants["shared_create"]
+        assert body["access"] == grants["access"]
         assert body["resource_limits"] == grants["resource_limits"]
         reloaded = load_config(path)
         policy = reloaded.clients["newci"].slurm_policy
-        assert set(policy.allowed_queues["rosi"]) == {"short", "long"}
-        assert dict(policy.queue_limits["rosi"]) == {"short": 1}
-        assert set(policy.slurm_discovery["rosi"]) == {"gpu-debug", "gpu-long"}
-        assert set(policy.slurm_tests["rosi"]) == {"gpu-debug"}
-        assert policy.shared_create["rosi"] is True
-        assert dict(policy.resource_limits["rosi-pool"]) == {"max-active-jobs": 2}
-        assert reloaded.clients["newci"].job_limits == {"rosi": 2}
-        # Pending list exposes the approved grant maps additively.
+        access = policy.access["rosi"]
+        assert access.max_jobs == 2
+        assert access.shared_create is True
+        assert set(access.queues) == {"short", "long"}
+        assert access.queues["short"].max_jobs == 1
+        assert dict(policy.resource_limits["rosi-pool"]) == {
+            "max-active-jobs": 2
+        }
+        assert reloaded.clients["newci"].job_limits == {}
+        # Pending list exposes the approved v2 access grants additively.
         resp = await client.get(
             "/v1/enroll-requests", headers=auth("tok-admin")
         )
         assert resp.status == 200
         pending = (await resp.json())["pending"]
-        assert pending and "allowed_queues" in pending[0]
+        assert pending and pending[0]["access"] == grants["access"]
+        assert pending[0]["resource_limits"] == grants["resource_limits"]
 
-        # Invalid grant shape is rejected 400 before any pending mutation.
+        # Removed v1 grant fields are rejected 400 before any pending mutation.
         resp = await client.post(
             "/v1/enroll", json={"client_id": "badci", "targets": ["rosi"]}
         )
@@ -4991,26 +5001,38 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
         resp = await client.post(
             f"/v1/enroll-requests/{rid2}/approve",
             headers=auth("tok-admin"),
-            json={"allowed_queues": {"rosi": "short"}},
+            json={"allowed_queues": {"rosi": ["short"]}},
         )
         assert resp.status == 400
         assert "badci" not in gw.config.clients
         assert "badci" not in load_config(path).clients
+        # Invalid v2 access shape is rejected 400 before any pending mutation.
         resp = await client.post(
             f"/v1/enroll-requests/{rid2}/approve",
             headers=auth("tok-admin"),
-            json={"allowed_queues": {"rosi": ["no-such-queue"]}},
+            json={
+                "access": {
+                    "rosi": {"queues": {"no-such-queue": {}}}
+                }
+            },
         )
         assert resp.status == 400
         assert "badci" not in load_config(path).clients
         tokens = tmp_path / "tokens.toml"
         if tokens.exists():
             assert "badci" not in load_tokens(tokens)
-        # The failed approvals did not consume/deny the request.
+        # Config v2 approval requires an access tree; the failed approvals did
+        # not consume or deny the request.
         resp = await client.post(
             f"/v1/enroll-requests/{rid2}/approve",
             headers=auth("tok-admin"),
             json={},
+        )
+        assert resp.status == 400
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={"access": {}},
         )
         assert resp.status == 200, await resp.text()
         assert "badci" in load_config(path).clients
@@ -5028,8 +5050,9 @@ async def test_e03_audit_records_success_rejection_timeout_malformed_rate_limit(
     raw = managed_raw()
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 10
-    for test_policy in raw["targets"]["rosi"]["slurm"]["tests"].values():
-        test_policy["min-interval-seconds"] = 0
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        if isinstance(queue.get("test"), dict):
+            queue["test"]["min-interval-seconds"] = 0
     env = await open_managed_gateway(tmp_path, raw=raw)
     audited = {}
 

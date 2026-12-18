@@ -53,6 +53,7 @@ from compute_mcp.config import (
     ContainerConfig,
     TargetConfig,
     TransportConfig,
+    parse_config,
 )
 from compute_mcp.ssh_backend import (
     HelperTimeout,
@@ -878,7 +879,8 @@ async def test_t03_test_only_missing_flag_or_mixed_op_never_downgrades_to_submit
 
 async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_path: Path):
     from compute_mcp import slurm_policy
-    from test_slurm_plan import plan_for, snapshot_for
+    from compute_mcp.slurm_policy import PlanInput, resolve_effective_plan
+    from test_gateway_multijob import managed_raw
 
     manifest = load_bundle_manifest("computemcp-slurm")
     helper_source = (
@@ -900,8 +902,19 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
         == "computemcp-slurm-renderer-v1"
     )
 
-    _, snapshot = snapshot_for()
-    plan = plan_for(snapshot, queue="long", overrides={"gpus-per-node": 2})
+    snapshot = parse_config(managed_raw()).policy_snapshot
+    assert snapshot is not None
+    plan = resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal="A",
+            target="rosi",
+            queue="long",
+            overrides={"gpus-per-node": 2},
+            request_id="aligned-test-only",
+        ),
+        mode="submit",
+    )
     rendered = slurm_policy.render_plan(plan, mode="test_only")
     assert rendered.renderer_revision == manifest.renderer_revision
 

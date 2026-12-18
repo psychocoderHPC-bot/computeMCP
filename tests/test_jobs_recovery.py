@@ -1473,16 +1473,66 @@ def test_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
     assert scheduler.submit_calls == 1
 
 
+def _legacy_nonpolicy_raw() -> dict:
+    """Versionless non-policy Slurm target (base legacy schema)."""
+    return {
+        "clients": {
+            "A": {
+                "token": "token-a",
+                "targets": ["rosi"],
+                "job_limits": {"rosi": 2},
+            }
+        },
+        "targets": {
+            "rosi": {
+                "transport": "direct",
+                "user": "agent",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                },
+                "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
+                "allocation": {
+                    "single-node": "gpu-proportional",
+                    "multi-node": "full",
+                    "max-nodes": 2,
+                },
+                "slurm": {
+                    "sbatch": {
+                        "partition": "gpu",
+                        "account": "proj",
+                        "qos": "normal",
+                        "time": "01:00:00",
+                        "ntasks-per-node": 1,
+                    },
+                    "sbatch-map": {
+                        "nodes": "nodes",
+                        "gpus-per-node": "gres",
+                        "cpus-per-node": "cpus-per-task",
+                        "memory-per-node": "mem",
+                    },
+                    "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
+                    "srun-map": {
+                        "nodes": "nodes",
+                        "cpus-per-node": "cpus-per-task",
+                    },
+                },
+            }
+        },
+    }
+
+
 def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
     tmp_path,
 ):
     """Pre-upgrade schema-2 records load with empty v3 backfills and still
     replay identically without being relabeled or resubmitted."""
-    cfg, snapshot = snapshot_for(base_managed_raw())
+    cfg, snapshot = snapshot_for(_legacy_nonpolicy_raw())
     assert snapshot.config_version == 1
     store = JobStore(tmp_path / "state")
     request = PlanInput(
-        principal="A", target="rosi", queue="short", request_id="legacy-replay"
+        principal="A", target="rosi", request_id="legacy-replay"
     )
     plan = resolve_effective_plan(snapshot, request, mode="submit")
     first = store.reserve_intent(snapshot, request, plan, now=100.0)

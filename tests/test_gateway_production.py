@@ -893,7 +893,7 @@ async def test_q06_managed_rate_limits_persist_restart_window_and_operator_clean
     raw = managed_raw()
     raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
     raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 1
-    raw["targets"]["rosi"]["slurm"]["tests"]["gpu-debug"]["min-interval-seconds"] = 0
+    raw["targets"]["rosi"]["queues"]["short"]["test"]["min-interval-seconds"] = 0
 
     env = await open_managed_gateway(tmp_path, raw=raw)
     try:
@@ -1049,7 +1049,15 @@ async def test_p05_gateway_reload_atomic_preserves_and_invalidates(
         # Valid reload removing A's queue grant changes policy revision,
         # invalidates the old cache and takes effect for the next request.
         changed = copy.deepcopy(raw)
-        changed["clients"]["A"]["allowed_queues"] = {"rosi": ["long"]}
+        changed["clients"]["A"]["access"]["rosi"] = {
+            "max-jobs": 2,
+            "queues": {
+                "long": {
+                    "environments": ["development"],
+                    "test": True,
+                }
+            },
+        }
         path.write_text(_dump_toml(changed))
         resp = await client.post("/v1/reload", headers=auth("tok-admin"), json={})
         assert resp.status == 200, await resp.text()
