@@ -3712,7 +3712,13 @@ class Gateway:
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-        except Exception:  # noqa: BLE001 - fail closed, keep charge
+        except Exception as exc:  # noqa: BLE001 - fail closed, keep charge
+            log.warning(
+                "job %s: scheduler observation failed: %s: %s",
+                record.job_id,
+                type(exc).__name__,
+                exc,
+            )
             return jobcore.SchedulerObservation(
                 status="unavailable", code="scheduler_unavailable"
             )

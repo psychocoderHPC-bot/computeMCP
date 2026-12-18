@@ -3296,3 +3296,78 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
             "(S5a-owned)"
         )
     assert base + "bundle-manifest.json" in names
+
+
+@pytest.mark.parametrize(
+    ("raw", "state", "marker"),
+    [
+        ("mixed-", "mixed", "marker_-"),
+        ("idle@", "idle", "marker_@"),
+        ("allocated%", "allocated", "marker_%"),
+        ("idle~", "idle", "marker_~"),
+    ],
+)
+def test_normalize_node_state_accepts_every_sinfo_suffix(raw, state, marker):
+    module = _load_helper_module()
+    got_state, flags, _ = module.normalize_node_state(raw)
+    assert got_state == state
+    assert flags == [marker]
+
+
+def test_parse_sinfo_rows_accepts_planned_nodes():
+    module = _load_helper_module()
+    rows = module.parse_sinfo_rows(
+        "n1|gpu|up|2-00:00:00|1|mixed-|48|380000|gpu:4|(null)\n"
+    )
+    assert rows[0]["state"] == "mixed"
+    assert rows[0]["state_flags"] == ["marker_-"]
+    assert rows[0]["unavailable"] is False
+
+
+def _sacct_line_without_comment():
+    # Accounting without AccountingStoreFlags=job_comment reports no comment.
+    return BINDING_SACCT_LINE.format(user=USER).replace("|tok-abc123|", "||")
+
+
+def test_observe_known_job_accepts_empty_accounting_comment(scheduler):
+    line = _sacct_line_without_comment()
+    assert "tok-abc123" not in line
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=line + "\n", exit_code=0)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["records"][0]["state_class"] == "terminal"
+
+
+def test_observe_binding_without_job_id_never_matches_an_empty_comment(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct", stdout=_sacct_line_without_comment() + "\n", exit_code=0
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+
+
+def test_observe_known_job_still_rejects_a_different_comment(scheduler):
+    line = BINDING_SACCT_LINE.format(user=USER).replace(
+        "|tok-abc123|", "|tok-other|"
+    )
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=line + "\n", exit_code=0)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] != "ok", result

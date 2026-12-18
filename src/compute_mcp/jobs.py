@@ -1258,6 +1258,17 @@ def managed_binding_expectation(
     )
 
 
+def _accounting_without_comment(
+    expectation: ManagedBindingExpectation, row: Mapping[str, Any], sid: str
+) -> bool:
+    """An empty ``sacct`` comment for the job id recorded at submission."""
+    return (
+        row.get("source") == "sacct"
+        and expectation.scheduler_id is not None
+        and sid == expectation.scheduler_id
+    )
+
+
 def verify_managed_binding_row(
     expectation: ManagedBindingExpectation,
     row: Mapping[str, Any],
@@ -1308,7 +1319,11 @@ def verify_managed_binding_row(
     # Durable correlation evidence: comment/correlation_token internal only.
     token_ok = False
     comment = row.get("comment")
-    if comment is not None:
+    if comment == "" and _accounting_without_comment(expectation, row, sid):
+        # Accounting stores no comments (no AccountingStoreFlags=job_comment);
+        # the scheduler id recorded at submission stands in for the token.
+        token_ok = True
+    elif comment is not None:
         if not isinstance(comment, str) or comment != expectation.correlation_token:
             return None
         token_ok = True

@@ -2266,3 +2266,30 @@ async def test_legacy_v1_inspection_payload_unchanged_and_environment_filter_rej
         )
     assert module_exc.value.code == "invalid_request"
     assert len(env.transport.calls) == calls
+
+
+async def test_partitions_accept_node_state_suffix_markers(tmp_path):
+    """sinfo suffixes such as ``mixed-`` reach the gateway as marker flags."""
+    records = [
+        node_record("gpu-debug", "n1", state="mixed", state_flags=("marker_-",)),
+        node_record("gpu-debug", "n2", state="idle", state_flags=("marker_@",)),
+        node_record(
+            "gpu-debug", "n3", state="idle", unavailable=True,
+            state_flags=("marker_%",),
+        ),
+    ]
+    env = make_service(
+        tmp_path,
+        transport=StubTransport(lambda t, r: result(records)),
+    )
+    clock = FakeClock()
+    # The profiled target client A is granted.
+    (target,) = base_raw()["clients"]["A"]["targets"]
+    page = await env.service.inspect(
+        env.snapshot, "A", target, "partitions", now=clock.now()
+    )
+    assert page.unavailable is False
+    row = _rows_by_partition(page)["gpu-debug"]
+    assert row["total_nodes"] == 3
+    assert row["mixed_nodes"] == 1
+    assert row["unavailable_nodes"] == 1

@@ -406,3 +406,37 @@ def test_accounting_evidence_matches_unknown_not_affirmative_and_bounds():
     assert not accounting_interval_matches(
         record, 1699990000.0, 1699990001.0, 1699990002.0, now=1700000100.0
     )
+
+
+def test_verify_managed_binding_row_accepts_empty_accounting_comment():
+    """Slurm without AccountingStoreFlags=job_comment reports no comment in
+    sacct; the scheduler id recorded at submission identifies the job."""
+    record = _record()
+    expected = _expectation(record)
+    row = _row(record, source="sacct", state="COMPLETED", comment="")
+    evidence = verify_managed_binding_row(expected, row)
+    assert evidence is not None
+    assert evidence.source == "sacct"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"source": "squeue"},
+        {"comment": "cmcp-wrong"},
+        {"scheduler_id": "43"},
+    ],
+)
+def test_empty_comment_needs_accounting_and_the_recorded_job_id(mutation):
+    record = _record()
+    expected = _expectation(record)
+    row = _row(record, source="sacct", state="COMPLETED", comment="")
+    row.update(mutation)
+    assert verify_managed_binding_row(expected, row) is None
+
+
+def test_empty_accounting_comment_never_binds_without_a_job_id():
+    record = _record()
+    expected = _expectation(record, scheduler_id=None)
+    row = _row(record, source="sacct", state="COMPLETED", comment="")
+    assert verify_managed_binding_row(expected, row) is None
