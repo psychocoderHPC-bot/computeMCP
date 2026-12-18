@@ -79,6 +79,37 @@ if ! { [[ "$JOB_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
 fi
 export COMPUTEMCP_JOB_ID="$JOB_ID"
 
+# --- Pre-provision environment hook -----------------------------------------
+# The gateway exports COMPUTEMCP_PROVISION_ENV as the configured ``module load``
+# / ``source`` lines joined by newlines (no trailing newline).  Each line runs
+# in THIS shell so the hook takes effect here; set -euo pipefail aborts on
+# failure.  The hook runs once before tool/prerequisite detection and is
+# reused by prepare/submit/attach/shell without re-evaluating operator lines.
+# The same helper is applied inside computemcp-job.sh, because a login-node
+# module load does not propagate to the compute node.
+PROVISION_ENV_APPLIED=0
+apply_provision_env() {
+    if [ "$PROVISION_ENV_APPLIED" = 1 ]; then
+        return 0
+    fi
+    if [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ]; then
+        local LINE TRIMMED
+        while IFS= read -r LINE; do
+            [ -n "$LINE" ] || continue
+            TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+            if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
+                ! type -t module >/dev/null 2>&1; then
+                echo "Provision hook (login) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue login provision-env; the full login environment is not inherited." >&2
+                return 1
+            fi
+            eval "$LINE"
+        done <<< "$COMPUTEMCP_PROVISION_ENV"
+    fi
+    PROVISION_ENV_APPLIED=1
+    return 0
+}
+apply_provision_env
+
 # --- Gateway environment and fallbacks -------------------------------------
 SYSTEM="${COMPUTEMCP_SYSTEM:-}"
 if [ -n "${COMPUTEMCP_STATE_DIR:-}" ] && [ -z "$SYSTEM" ]; then
@@ -241,27 +272,6 @@ fi
 WAIT_SECONDS="${COMPUTEMCP_WAIT_SECONDS:-900}"
 LOCK_WAIT_SECONDS=10
 NODES="${COMPUTEMCP_NODES:-1}"
-
-# --- Pre-provision environment hook -----------------------------------------
-# The gateway exports COMPUTEMCP_PROVISION_ENV as the configured ``module load``
-# / ``source`` lines joined by newlines (no trailing newline).  Each line runs
-# in THIS shell so the hook takes effect here; set -euo pipefail aborts on
-# failure.  The same helper is applied inside computemcp-job.sh, because a
-# login-node module load does not propagate to the compute node.
-apply_provision_env() {
-    [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ] || return 0
-    local LINE TRIMMED
-    while IFS= read -r LINE; do
-        [ -n "$LINE" ] || continue
-        TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
-        if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
-            ! type -t module >/dev/null 2>&1; then
-            echo "Provision hook (login) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue login provision-env; the full login environment is not inherited." >&2
-            return 1
-        fi
-        eval "$LINE"
-    done <<< "$COMPUTEMCP_PROVISION_ENV"
-}
 
 # --- Home selection ---------------------------------------------------------
 # Shared jobs use <home-base>/shared/; private jobs use
@@ -848,9 +858,21 @@ resolve_container_endpoint() {
 # --- Job-state helpers ------------------------------------------------------
 SQUEUE_ARGS=(--noheader --user "$(id -un)" --format '%i|%T')
 [ -z "$CLUSTER" ] || SQUEUE_ARGS+=(--clusters="$CLUSTER")
+# Query return convention shared by raw_job_state/sacct_job_state:
+#   0 -> state printed on stdout (job found)
+#   1 -> command succeeded and the tracked id was absent from this view
+#   2 -> command failed (nonzero exit/RPC outage) -- never proof of absence
+#   3 -> optional command not installed (sacct only)
 raw_job_state() {
-    squeue "${SQUEUE_ARGS[@]}" 2>/dev/null |
-        awk -F '|' -v job="$JOBID" '$1 == job {print $2}'
+    [ -n "$JOBID" ] || return 1
+    local OUTPUT FOUND
+    if ! OUTPUT="$(squeue "${SQUEUE_ARGS[@]}" 2>/dev/null)"; then
+        return 2
+    fi
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" '$1 == job && !found {print $2; found=1}')" || return 2
+    [ -n "$FOUND" ] || return 1
+    printf '%s\n' "$FOUND"
+    return 0
 }
 # A terminal job leaves the default squeue view.  `sacct` keeps a record after
 # that (and after an active query was purged), so use it as the fallback when
@@ -858,28 +880,35 @@ raw_job_state() {
 # job steps are ignored.
 sacct_job_state() {
     [ -n "$JOBID" ] || return 1
-    command -v sacct >/dev/null 2>&1 || return 1
+    command -v sacct >/dev/null 2>&1 || return 3
     local SARGS=(-X -n -P -j "$JOBID" --format=JobID,State)
     [ -z "$CLUSTER" ] || SARGS+=(--clusters="$CLUSTER")
-    sacct "${SARGS[@]}" 2>/dev/null |
-        awk -F '|' -v job="$JOBID" '
-            $1 == job {
-                # sacct may append a reason ("CANCELLED by 1234").
-                state = $2
-                sub(/[[:space:]].*$/, "", state)
-                print state
-                exit
-            }'
+    local OUTPUT FOUND
+    if ! OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)"; then
+        return 2
+    fi
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" '
+        $1 == job && !found {
+            # sacct may append a reason ("CANCELLED by 1234").
+            state = $2
+            sub(/[[:space:]].*$/, "", state)
+            print state
+            found = 1
+        }')" || return 2
+    [ -n "$FOUND" ] || return 1
+    printf '%s\n' "$FOUND"
+    return 0
 }
 # Translate a native Slurm state plus the per-job readiness publication to the
 # small computeMCP vocabulary the gateway understands.  PENDING, CONFIGURING
-# and RUNNING stay distinct; every real terminal state (and any unknown future
-# one) maps to terminal so a quota slot never sticks.
+# and RUNNING stay distinct; only documented terminal states map to terminal.
+# Requeue/suspend/unknown states stay non-terminal so a transient state or a
+# future Slurm token can never release the quota slot.
 state_vocab() {
     local RAW="$1" NODE="$2"
     case "$RAW" in
         PENDING) printf 'pending\n' ;;
-        CONFIGURING|REQUEUED|RESIZING|COMPLETING|SUSPENDED|STOPPED)
+        CONFIGURING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|COMPLETING|SUSPENDED|STOPPED|SIGNALING|STAGE_OUT|RESV_DEL_HOLD|CANCELLING|POWER_UP_NODE|SPECIAL_EXIT)
             printf 'starting\n'
             ;;
         RUNNING)
@@ -889,25 +918,50 @@ state_vocab() {
                 printf 'starting\n'
             fi
             ;;
-        COMPLETED|CANCELLED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED|SPECIAL_EXIT)
+        COMPLETED|CANCELLED|CANCELED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED)
             printf 'terminal\n'
             ;;
         "") printf '\n' ;;
-        *) printf 'terminal\n' ;;
+        *) printf 'starting\n' ;;
     esac
 }
 mapped_state() {
-    local RAW NODE=""
+    local RAW NODE="" RC=0
     [ -s "$STATE/ready" ] && { read -r NODE < "$STATE/ready" || true; }
-    RAW="$(raw_job_state || true)"
-    [ -n "$RAW" ] || RAW="$(sacct_job_state || true)"
-    if [ -n "$RAW" ]; then
+    RC=0
+    RAW="$(raw_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
         state_vocab "$RAW" "$NODE"
         return 0
     fi
-    # The default squeue view hides terminal jobs and sacct had nothing.  A
-    # tracked id that neither tool knows is purged/unknown and must be
-    # terminal so a quota slot does not stick; no id at all is absent.
+    if [ "$RC" -eq 2 ]; then
+        echo "Slurm state query failed; reporting unavailable (not terminal)." >&2
+        printf 'unavailable\n'
+        return 0
+    fi
+    RC=0
+    RAW="$(sacct_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        state_vocab "$RAW" "$NODE"
+        return 0
+    fi
+    if [ "$RC" -eq 2 ]; then
+        echo "Slurm accounting query failed; reporting unavailable (not terminal)." >&2
+        printf 'unavailable\n'
+        return 0
+    fi
+    if [ "$RC" -eq 3 ]; then
+        # squeue succeeded without the id and sacct is not installed; keep the
+        # legacy purged/terminal mapping for a tracked id.
+        if [ -n "$JOBID" ]; then
+            printf 'terminal\n'
+        else
+            printf 'absent\n'
+        fi
+        return 0
+    fi
+    # Both commands succeeded without a row for the tracked id: proven absence
+    # from the active view and from accounting is purged/terminal.
     if [ -n "$JOBID" ]; then
         printf 'terminal\n'
     else
@@ -1287,6 +1341,7 @@ observe_job() {
 
 # --- Attach stage -----------------------------------------------------------
 attach_job() {
+    apply_provision_env
     ensure_jobid || true
     [ -n "$JOBID" ] || { echo 'No tracked job; submit first.' >&2; exit 1; }
     local END=$((SECONDS + WAIT_SECONDS))
@@ -1312,9 +1367,13 @@ attach_job() {
                 echo "Job $JOBID is terminal ($RAW)." >&2
                 exit 1
                 ;;
+            unavailable)
+                echo "Job $JOBID scheduler state is unavailable ($RAW); refusing to guess." >&2
+                exit 1
+                ;;
             *)
                 tail -n 60 "$STATE/slurm-$JOBID.log" >&2 2>/dev/null || true
-                echo "Job $JOBID is terminal or unknown ($RAW)." >&2
+                echo "Job $JOBID is in an unknown state ($RAW)." >&2
                 exit 1
                 ;;
         esac
@@ -1348,10 +1407,12 @@ attach_job() {
         fi
     fi
 
-    local WANTED="$JOBID $NODE $PORT $CPORT"
+    local WANTED="${CLUSTER:-default} $JOBID $NODE $PORT $CPORT"
     if ! relay_running || [ "$(cat "$STATE/tunnel-job" 2>/dev/null || true)" != "$WANTED" ]; then
         stop_relay
-        nohup python3 "$RELAY" --job-id "$JOB_ID" \
+        local RELAY_ARGS=(--job-id "$JOB_ID")
+        [ -z "$CLUSTER" ] || RELAY_ARGS+=(--cluster "$CLUSTER")
+        nohup python3 "$RELAY" "${RELAY_ARGS[@]}" \
             "$PORT" "$JOBID" "$NODE" "$STATE/relay.ready" \
             </dev/null >>"$STATE/relay.log" 2>&1 9>&- &
         printf '%s\n' "$!" > "$STATE/relay.pid"
@@ -1386,7 +1447,7 @@ attach_job() {
     mv -f "$PORT_TMP" "$STATE/relay.port"
     # Rebuild WANTED with the concrete bound port so a reconnect sees a match
     # and reuses the relay instead of restarting it.
-    WANTED="$JOBID $NODE $PORT $CPORT"
+    WANTED="${CLUSTER:-default} $JOBID $NODE $PORT $CPORT"
     printf '%s\n' "$WANTED" > "$STATE/tunnel-job"
 
     local READY=0
@@ -1519,11 +1580,22 @@ if [ "$ACTION" = provision ]; then
     # A prior submit may have died before persisting the id; recover it by the
     # correlation token instead of submitting a second allocation.
     ensure_jobid || true
-    case "$(raw_job_state || true)" in
-        PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($(raw_job_state))." >&2 ;;
-        COMPLETING|SUSPENDED|STOPPED) echo "Job $JOBID cannot be reused; stop it first." >&2; exit 1 ;;
-        *) JOBID=""; CLUSTER="" ;;
-    esac
+    if [ -n "$JOBID" ]; then
+        REUSE_RAW=""
+        REUSE_RC=0
+        REUSE_RAW="$(raw_job_state)" || REUSE_RC=$?
+        if [ "$REUSE_RC" -eq 2 ]; then
+            echo "Slurm state query failed; refusing to reuse or resubmit $JOBID." >&2
+            exit 1
+        elif [ "$REUSE_RC" -eq 0 ]; then
+            case "$REUSE_RAW" in
+                PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($REUSE_RAW)." >&2 ;;
+                *) echo "Job $JOBID cannot be reused in state $REUSE_RAW; stop it first." >&2; exit 1 ;;
+            esac
+        else
+            JOBID=""; CLUSTER=""
+        fi
+    fi
 
     report_job() {
         echo "Allocation state: job $JOB_ID slurm ${JOBID:-none} cluster ${CLUSTER:-none}; settings ${STATE}/srun-$SYSTEM.settings" >&2
@@ -1573,11 +1645,14 @@ fi
 
 # --- Interactive shell into the tracked allocation -------------------------
 if [ "$ACTION" = shell ]; then
+    apply_provision_env
     [ -n "$JOBID" ] || { echo 'No tracked job; run provision first.' >&2; exit 1; }
     NODE=""
     [ -s "$STATE/ready" ] && read -r NODE < "$STATE/ready"
     [ -n "$NODE" ] || { echo 'Tracked job has no ready node.' >&2; exit 1; }
-    exec srun --jobid="$JOBID" --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 \
+    SHELL_SRUN_ARGS=()
+    [ -z "$CLUSTER" ] || SHELL_SRUN_ARGS+=(--clusters="$CLUSTER")
+    exec srun "${SHELL_SRUN_ARGS[@]}" --jobid="$JOBID" --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 \
         --cpu-bind="$CPU_BIND" --nodelist="$NODE" --pty \
         bash "$CONTAINER_SCRIPT" shell
 fi

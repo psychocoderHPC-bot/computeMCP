@@ -1382,7 +1382,7 @@ async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
     assert len(conn.commands) == 1
     command = conn.commands[0]
     assert command.startswith("/usr/bin/env -i ")
-    assert f"PATH={HELPER_SYSTEM_PATH}" in command
+    assert f"PATH=/opt/slurm-tools:{HELPER_SYSTEM_PATH}" in command
     assert "LANG=C" in command
     assert "LC_ALL=C" in command
     assert "COMPUTEMCP_SLURM_TOOLS_DIR=/opt/slurm-tools" in command
@@ -1410,6 +1410,14 @@ async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
         helper_environment(tools_dir="relative")
     with pytest.raises(HelperUnavailable):
         helper_environment(tools_dir="/opt/a:/opt/b")
+    for bad in (
+        {"COMPUTEMCP_SLURM_PATH": "relative/bin"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/a:/opt/b:c"},
+        {"COMPUTEMCP_SLURM_CONF": "relative.conf"},
+        {"COMPUTEMCP_SLURM_CONF": "/etc/slurm.conf\r"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=bad)
 
 
 async def test_t03_run_helper_channel_refusal_is_unavailable_without_redial():

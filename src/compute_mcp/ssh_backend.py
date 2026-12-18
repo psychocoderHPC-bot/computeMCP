@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import errno
 import logging
+import os
 import re
 import shlex
 import signal
@@ -295,12 +296,122 @@ def _stderr_detail(tail: bytes | bytearray, limit: int = 500) -> str:
 # the request arrives as one JSON object on stdin and the response is bounded
 # stdout.  The remote command uses ``env -i`` so the helper process sees only
 # the fixed allowlist, not inherited loader hooks or SLURM_*/SBATCH_* state.
-HELPER_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+HELPER_SYSTEM_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+HELPER_SYSTEM_PATH = ":".join(HELPER_SYSTEM_DIRS)
 HELPER_ENV_ALLOWED = frozenset(
-    {"PATH", "LANG", "LC_ALL", "COMPUTEMCP_SLURM_TOOLS_DIR"}
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "COMPUTEMCP_SLURM_TOOLS_DIR",
+        "COMPUTEMCP_SLURM_PATH",
+        "COMPUTEMCP_SLURM_CONF",
+    }
 )
 HELPER_DEFAULT_MAX_OUTPUT = 256 * 1024
 HELPER_KILL_GRACE = 2.0
+_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+
+
+def _validate_helper_tools_dir(value) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or not value.startswith("/")
+        or ":" in value
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+        )
+    return value
+
+
+def _validate_helper_site_path(value) -> list[str]:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+        )
+    result = []
+    for part in value.split(":"):
+        if (
+            not part
+            or len(part) > 1024
+            or not part.startswith("/")
+            or not _HELPER_SAFE_PATH_RE.match(part)
+            or any(seg in ("", ".", "..") for seg in part.split("/")[1:])
+        ):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+            )
+        result.append(part)
+    return result
+
+
+def _validate_slurm_conf(value) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or not value.startswith("/")
+        or not _HELPER_SAFE_PATH_RE.match(value)
+        or value.endswith("/")
+        or "//" in value
+        or any(seg in ("", ".", "..") for seg in value.split("/")[1:])
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_CONF must be one absolute file path"
+        )
+    return value
+
+
+def _validate_helper_search_path(value) -> str:
+    dirs = _validate_helper_site_path(value)
+    return ":".join(dirs)
+
+
+def _compose_helper_search_path(tools_dir, site_dirs) -> str:
+    dirs = []
+    if tools_dir is not None:
+        dirs.append(tools_dir)
+    dirs.extend(site_dirs)
+    dirs.extend(HELPER_SYSTEM_DIRS)
+    deduped = []
+    for entry in dirs:
+        if entry not in deduped:
+            deduped.append(entry)
+    return ":".join(deduped)
+
+
+def slurm_transport_env(environ=None) -> tuple[str | None, dict[str, str]]:
+    """Read trusted gateway operator settings for Slurm helper children.
+
+    Returns ``(tools_dir, extra_env)``.  Only explicit ``COMPUTEMCP_SLURM_*``
+    variables are considered; inherited ``SLURM_*`` variables stay stripped.
+    ``COMPUTEMCP_SLURM_HELPER_PATH`` is accepted as an alias for
+    ``COMPUTEMCP_SLURM_PATH``.  Values are validated by
+    :func:`helper_environment` when a helper is launched, so an invalid
+    setting fails closed as unavailable instead of reaching a shell.
+    """
+    source = os.environ if environ is None else environ
+    tools_dir = source.get("COMPUTEMCP_SLURM_TOOLS_DIR")
+    extra = {}
+    for key in ("COMPUTEMCP_SLURM_PATH", "COMPUTEMCP_SLURM_HELPER_PATH"):
+        if key in source:
+            extra["COMPUTEMCP_SLURM_PATH"] = str(source[key])
+            break
+    if "COMPUTEMCP_SLURM_CONF" in source:
+        extra["COMPUTEMCP_SLURM_CONF"] = str(source["COMPUTEMCP_SLURM_CONF"])
+    return tools_dir, extra
 
 
 @dataclass(frozen=True)
@@ -317,29 +428,20 @@ def helper_environment(
 ) -> dict[str, str]:
     """Build the exact, clean environment for the fixed helper process.
 
-    Only ``PATH`` (fixed system directories), ``LANG``/``LC_ALL`` (``C``) and
-    the optional single trusted ``COMPUTEMCP_SLURM_TOOLS_DIR`` are accepted.
-    Any inherited/caller-supplied hostile key is rejected, never passed on.
+    Only ``LANG``/``LC_ALL`` (``C``), the optional trusted single
+    ``COMPUTEMCP_SLURM_TOOLS_DIR``, optional trusted site ``PATH`` additions
+    ``COMPUTEMCP_SLURM_PATH`` and an explicit ``COMPUTEMCP_SLURM_CONF`` are
+    accepted.  ``PATH`` is composed from those trusted directories plus the
+    fixed system directories; inherited/caller-supplied hostile keys are
+    rejected and never passed on.
     """
-    env = {
-        "PATH": HELPER_SYSTEM_PATH,
-        "LANG": "C",
-        "LC_ALL": "C",
-    }
+    env = {"LANG": "C", "LC_ALL": "C"}
+    validated_tools = None
+    site_dirs: list[str] = []
     if tools_dir is not None:
-        value = str(tools_dir)
-        if (
-            not value
-            or not value.startswith("/")
-            or ":" in value
-            or "\x00" in value
-            or "\n" in value
-            or "\r" in value
-        ):
-            raise HelperUnavailable(
-                "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
-            )
-        env["COMPUTEMCP_SLURM_TOOLS_DIR"] = value
+        validated_tools = _validate_helper_tools_dir(tools_dir)
+        env["COMPUTEMCP_SLURM_TOOLS_DIR"] = validated_tools
+    path_override = None
     if extra:
         for raw_key, raw_value in extra.items():
             key = str(raw_key)
@@ -353,19 +455,25 @@ def helper_environment(
                     f"helper environment key {key!r} has an invalid value"
                 )
             if key == "COMPUTEMCP_SLURM_TOOLS_DIR":
-                if not value.startswith("/") or ":" in value:
-                    raise HelperUnavailable(
-                        "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
-                    )
-            if key == "PATH" and value != HELPER_SYSTEM_PATH:
-                raise HelperUnavailable(
-                    "helper PATH is fixed by the transport contract"
-                )
-            if key in ("LANG", "LC_ALL") and value != "C":
-                raise HelperUnavailable(
-                    f"helper {key} must be C"
-                )
-            env[key] = value
+                validated_tools = _validate_helper_tools_dir(value)
+                env[key] = validated_tools
+            elif key == "COMPUTEMCP_SLURM_PATH":
+                site_dirs = _validate_helper_site_path(value)
+                env[key] = ":".join(site_dirs)
+            elif key == "COMPUTEMCP_SLURM_CONF":
+                env[key] = _validate_slurm_conf(value)
+            elif key == "PATH":
+                path_override = _validate_helper_search_path(value)
+            elif key in ("LANG", "LC_ALL") and value != "C":
+                raise HelperUnavailable(f"helper {key} must be C")
+            else:
+                env[key] = value
+    composed = _compose_helper_search_path(validated_tools, site_dirs)
+    if path_override is not None and path_override != composed:
+        raise HelperUnavailable(
+            "helper PATH is fixed by the transport contract"
+        )
+    env["PATH"] = composed
     return env
 
 
@@ -389,16 +497,16 @@ def build_helper_command(
             raise HelperUnavailable(
                 f"helper environment key {key!r} has an invalid value"
             )
-        if key == "PATH" and value != HELPER_SYSTEM_PATH:
-            raise HelperUnavailable("helper PATH is fixed by the transport contract")
-        if key in ("LANG", "LC_ALL") and value != "C":
+        if key == "PATH":
+            value = _validate_helper_search_path(value)
+        elif key in ("LANG", "LC_ALL") and value != "C":
             raise HelperUnavailable(f"helper {key} must be C")
-        if key == "COMPUTEMCP_SLURM_TOOLS_DIR" and (
-            not value.startswith("/") or ":" in value
-        ):
-            raise HelperUnavailable(
-                "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
-            )
+        elif key == "COMPUTEMCP_SLURM_TOOLS_DIR":
+            value = _validate_helper_tools_dir(value)
+        elif key == "COMPUTEMCP_SLURM_PATH":
+            value = ":".join(_validate_helper_site_path(value))
+        elif key == "COMPUTEMCP_SLURM_CONF":
+            value = _validate_slurm_conf(value)
         env_values[key] = value
     pieces = ["/usr/bin/env", "-i"]
     pieces.extend(f"{key}={env_values[key]}" for key in sorted(env_values))
@@ -597,11 +705,13 @@ class RouteMuxTransport:
         *,
         limits: MuxLimits | None = None,
         stderr_keep: int = MUX_STDERR_KEEP,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.connection = connection
         self.helper_argv = validate_helper_argv(helper_argv)
         self.limits = limits or MuxLimits()
         self._stderr_keep = stderr_keep
+        self._env = dict(env) if env is not None else None
         self.process: asyncssh.SSHClientProcess | None = None
         self.mux: mux_module.Multiplexer | None = None
         self._started = False
@@ -637,9 +747,20 @@ class RouteMuxTransport:
             if self.connection.is_closed():
                 raise MuxTransportError("route connection is closed")
             await _wait_for_no_session_channels(self.connection)
+            if self._env is None:
+                command = shlex.join(self.helper_argv)
+            else:
+                try:
+                    command = build_helper_command(
+                        self.helper_argv, self._env
+                    )
+                except HelperUnavailable as exc:
+                    raise MuxTransportError(
+                        f"route mux helper environment is invalid: {exc}"
+                    ) from exc
             try:
                 process = await self.connection.create_process(
-                    shlex.join(self.helper_argv),
+                    command,
                     encoding=None,
                     request_pty=False,
                     stdin=asyncssh.PIPE,

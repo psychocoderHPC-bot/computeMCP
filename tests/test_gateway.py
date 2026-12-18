@@ -5545,3 +5545,49 @@ def test_internal_operator_selection_uses_explicit_admin_not_wildcard(tmp_path):
     assert admin_gw._principal_for_managed(None) == "operator"
     assert admin_gw._client_public(admin_cfg.clients["wild"])["admin"] is False
     assert admin_gw._client_public(admin_cfg.clients["operator"])["admin"] is True
+
+
+def test_gateway_wires_slurm_tools_path_and_conf_from_environment(
+    monkeypatch, tmp_path
+):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    site = tmp_path / "site-bin"
+    site.mkdir()
+    conf = tmp_path / "slurm.conf"
+    conf.write_text("ClusterName=site\n", encoding="utf-8")
+    monkeypatch.setenv("COMPUTEMCP_SLURM_TOOLS_DIR", str(tools))
+    monkeypatch.setenv("COMPUTEMCP_SLURM_PATH", str(site))
+    monkeypatch.setenv("COMPUTEMCP_SLURM_CONF", str(conf))
+    monkeypatch.setenv("SLURM_CONF", "/hostile/inherited-slurm.conf")
+    gw = make_gateway()
+    transport = gw._slurm_transport()
+    assert transport._tools_dir == str(tools)
+    assert transport._helper_env == {
+        "COMPUTEMCP_SLURM_PATH": str(site),
+        "COMPUTEMCP_SLURM_CONF": str(conf),
+    }
+    helper_env = gw._slurm_tunnel_helper_env()
+    assert helper_env is not None
+    assert helper_env["PATH"].startswith(f"{tools}:{site}:")
+    assert helper_env["COMPUTEMCP_SLURM_PATH"] == str(site)
+    assert helper_env["COMPUTEMCP_SLURM_CONF"] == str(conf)
+    assert "SLURM_CONF" not in helper_env
+
+
+def test_gateway_without_slurm_helper_env_keeps_default_transport_env(
+    monkeypatch
+):
+    for name in (
+        "COMPUTEMCP_SLURM_TOOLS_DIR",
+        "COMPUTEMCP_SLURM_PATH",
+        "COMPUTEMCP_SLURM_HELPER_PATH",
+        "COMPUTEMCP_SLURM_CONF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SLURM_CONF", "/hostile/inherited-slurm.conf")
+    gw = make_gateway()
+    transport = gw._slurm_transport()
+    assert transport._tools_dir is None
+    assert transport._helper_env is None
+    assert gw._slurm_tunnel_helper_env() is None

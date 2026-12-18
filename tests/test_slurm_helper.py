@@ -24,6 +24,7 @@ import copy
 import importlib.util
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -536,10 +537,11 @@ def submit_request(**overrides):
 
 def _clean_env_expected(bin_dir: Path) -> dict:
     return {
-        "PATH": str(bin_dir),
+        "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
         "LANG": "C",
         "LC_ALL": "C",
         "TZ": "UTC",
+        "HOME": pwd.getpwuid(os.getuid()).pw_dir,
     }
 
 
@@ -830,6 +832,7 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     ]
     assert invocation["stdin_b64"] == ""
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
     for hostile in (
         "SLURM_CONF",
         "SLURM_JOB_ID",
@@ -837,7 +840,6 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
         "BASH_ENV",
         "ENV",
         "PYTHONPATH",
-        "HOME",
         "USER",
     ):
         assert hostile not in invocation["env"]
@@ -1265,7 +1267,10 @@ def test_test_only_invokes_fixed_sbatch_records_exact_argv_stdin_env(
     assert "--test-only" in invocation["argv"]
     assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
-    assert invocation["env"]["PATH"] == str(scheduler.bin_dir)
+    assert invocation["env"]["PATH"] == (
+        f"{scheduler.bin_dir}:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert invocation["env"]["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
     for hostile in (
         "SLURM_CONF",
         "SLURM_JOB_ID",
@@ -1274,7 +1279,6 @@ def test_test_only_invokes_fixed_sbatch_records_exact_argv_stdin_env(
         "BASH_ENV",
         "ENV",
         "PYTHONPATH",
-        "HOME",
         "TMPDIR",
         "USER",
     ):
@@ -3161,7 +3165,7 @@ def test_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse
     assert result["code"] == "cancel_requested"
     scancel_calls = scheduler.invocations("scancel")
     assert len(scancel_calls) == 1
-    assert scancel_calls[0]["argv"] == ["55555"]
+    assert scancel_calls[0]["argv"] == ["--clusters=testcluster", "55555"]
     squeue_calls = scheduler.invocations("squeue")
     assert len(squeue_calls) == 1
     assert "--clusters=testcluster" in squeue_calls[0]["argv"]
@@ -3420,6 +3424,192 @@ def test_test_only_estimate_parsed_absent_unparseable_and_diagnostics(
     record = result["records"][0]
     assert record["estimated_start"] is None
     assert record["estimate_status"] == "unparseable"
+
+
+def test_test_only_estimate_parsed_from_sanitized_stderr(scheduler):
+    import datetime
+
+    expected_epoch = int(
+        datetime.datetime(
+            2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+        ).timestamp()
+    )
+    # Slurm 22.05/23.02/24.05 emit the --test-only estimate on stderr while
+    # stdout stays empty.  Control characters are sanitized before parsing.
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: warning: site hook notice\n"
+            "sbatch: Job 4242 to start at \x1b[31m"
+            "2026-12-17T12:00:00\x1b[0m\n"
+        ),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["estimated_start"] == expected_epoch
+    assert record["estimate_status"] == "parsed"
+    assert any("site hook notice" in line for line in record["diagnostics"])
+    for line in record["diagnostics"]:
+        assert "\x1b" not in line
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "sbatch: error: allocation failure: Requested node configuration is not available\n",
+        "sbatch: error: unusual site policy message\n",
+    ],
+)
+def test_test_only_nonzero_exit_is_always_rejected(scheduler, stderr):
+    scheduler.set_behavior(
+        "sbatch", stdout="", stderr=stderr, exit_code=1
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["exit_status"] == 1
+    assert record["diagnostics"]
+    assert len(scheduler.invocations("sbatch")) == 1
+    assert [
+        inv for inv in scheduler.invocations("sbatch") if "--test-only" not in inv["argv"]
+    ] == []
+
+
+def test_submit_allocation_failure_diagnostic_is_rejected(scheduler):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: error: allocation failure: "
+            "Requested node configuration is not available\n"
+        ),
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
+    assert any(
+        "allocation failure" in line
+        for line in result["records"][0]["diagnostics"]
+    )
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_scheduler_children_use_configured_site_path_and_slurm_conf(
+    scheduler, tmp_path
+):
+    site_a = tmp_path / "site-a"
+    site_b = tmp_path / "site-b"
+    site_a.mkdir()
+    site_b.mkdir()
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"}),
+        env_extra={
+            "COMPUTEMCP_SLURM_PATH": f"{site_a}:{site_b}",
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    assert result["status"] == "ok", result
+    invocation = scheduler.invocations("sinfo")[0]
+    assert invocation["env"] == {
+        "PATH": (
+            f"{scheduler.bin_dir}:{site_a}:{site_b}:"
+            "/usr/local/bin:/usr/bin:/bin"
+        ),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "HOME": pwd.getpwuid(os.getuid()).pw_dir,
+        "SLURM_CONF": "/etc/slurm/site-slurm.conf",
+    }
+    # The hostile inherited SLURM_CONF value never reaches the child.
+    assert invocation["env"]["SLURM_CONF"] != "/nonexistent/slurm.conf"
+    assert not any(
+        key.startswith("COMPUTEMCP_") for key in invocation["env"]
+    )
+
+
+def test_scheduler_children_reject_invalid_site_path_or_conf(scheduler, tmp_path):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    for extra in (
+        {"COMPUTEMCP_SLURM_PATH": "relative/path"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/a:/opt/b"},
+        {"COMPUTEMCP_SLURM_CONF": "relative.conf"},
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra=extra,
+        )
+        assert result["status"] == "unavailable", (extra, result)
+        assert result["code"] == "tool_path_invalid", (extra, result)
+        assert scheduler.invocations("sinfo") == []
+
+
+def test_bundle_provision_child_gets_configured_path_conf_and_home(
+    scheduler, tmp_path
+):
+    site = tmp_path / "site"
+    site.mkdir()
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    _proc, result = scheduler.call(
+        submit_request(),
+        env_extra={
+            "COMPUTEMCP_SLURM_PATH": str(site),
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    assert result["status"] == "ok", result
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    env = entries[0]["env"]
+    assert env["PATH"] == (
+        f"{scheduler.bin_dir}:{site}:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert env["SLURM_CONF"] == "/etc/slurm/site-slurm.conf"
+    assert env["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
+
+
+def test_federation_cluster_scopes_sacct_and_known_id_fallback(scheduler):
+    accepted = BINDING_SACCT_LINE.format(user=USER) + "\n"
+    # Recovery by binding with no scheduler id scopes both squeue and sacct.
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=accepted, exit_code=0)
+    _proc, result = scheduler.call(
+        _observe_binding_request(cluster="testcluster")
+    )
+    assert result["status"] == "ok", result
+    squeue_calls = scheduler.invocations("squeue")
+    sacct_calls = scheduler.invocations("sacct")
+    assert "--clusters=testcluster" in squeue_calls[0]["argv"]
+    assert sacct_calls[0]["argv"][-1] == "--clusters=testcluster"
+
+    # Known-id accounting fallback must also be scoped to the same cluster.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=accepted, exit_code=0)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    campo = scheduler.invocations("sacct")[0]["argv"]
+    assert campo[-1] == "--clusters=testcluster"
+    assert "--clusters=testcluster" in scheduler.invocations("squeue")[0]["argv"]
 
 
 # ---------------------------------------------------------------------------

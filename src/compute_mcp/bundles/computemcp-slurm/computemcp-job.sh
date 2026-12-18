@@ -12,6 +12,17 @@
 set -euo pipefail
 umask 077
 
+# Keep a usable non-interactive search path even if the submission exported a
+# minimal environment: trusted site/tools directories stay first and the
+# fixed system directories are appended only when missing.
+for _SYSTEM_DIR in /usr/local/bin /usr/bin /bin; do
+    case ":${PATH:-}:" in
+        *":$_SYSTEM_DIR:"*) ;;
+        *) PATH="${PATH:+$PATH:}$_SYSTEM_DIR" ;;
+    esac
+done
+export PATH
+
 : "${SLURM_JOB_ID:?Must run inside a Slurm allocation}"
 
 # The provisioning helper passes the per-job settings file path as the first
@@ -68,6 +79,16 @@ if [ -n "$COMPUTE_HOOK" ]; then
         fi
         eval "$LINE"
     done <<< "$COMPUTE_HOOK"
+fi
+
+# A restrictive export policy can strip HOME; recover the account home for the
+# container runtime instead of leaving the batch/container helpers without one.
+if [ -z "${HOME:-}" ]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -z "$HOME" ]; then
+        HOME="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+    fi
+    [ -n "$HOME" ] && export HOME
 fi
 
 mkdir -p "$STATE"

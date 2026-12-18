@@ -34,6 +34,7 @@ import contextlib
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -58,6 +59,9 @@ LEGACY_STREAM_KINDS = (None, "", "legacy", "relay")
 
 HELPER_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 HELPER_TOOLS_DIR_ENV = "COMPUTEMCP_SLURM_TOOLS_DIR"
+HELPER_PATH_ENV = "COMPUTEMCP_SLURM_PATH"
+HELPER_SLURM_CONF_ENV = "COMPUTEMCP_SLURM_CONF"
+HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 HELPER_SCRIPT_NAME = "computemcp-slurm-ops.py"
 MAX_TYPED_REQUEST_BYTES = 65536
 MAX_TYPED_RESPONSE_BYTES = 256 * 1024
@@ -278,6 +282,52 @@ def build_helper_environment():
                 "%s must be one absolute directory" % HELPER_TOOLS_DIR_ENV
             )
         env[HELPER_TOOLS_DIR_ENV] = tools_dir
+    site_path = os.environ.get(HELPER_PATH_ENV)
+    if site_path is not None:
+        if (
+            not isinstance(site_path, str)
+            or not site_path
+            or len(site_path) > 4096
+            or "\x00" in site_path
+            or "\n" in site_path
+            or "\r" in site_path
+        ):
+            raise ValueError(
+                "%s must be a colon-separated absolute path" % HELPER_PATH_ENV
+            )
+        for part in site_path.split(":"):
+            if (
+                not part
+                or len(part) > 1024
+                or not part.startswith("/")
+                or not HELPER_SAFE_PATH_RE.match(part)
+                or any(
+                    seg in ("", ".", "..") for seg in part.split("/")[1:]
+                )
+            ):
+                raise ValueError(
+                    "%s must be a colon-separated absolute path"
+                    % HELPER_PATH_ENV
+                )
+        env[HELPER_PATH_ENV] = site_path
+    slurm_conf = os.environ.get(HELPER_SLURM_CONF_ENV)
+    if slurm_conf is not None:
+        if (
+            not isinstance(slurm_conf, str)
+            or not slurm_conf
+            or len(slurm_conf) > 1024
+            or not slurm_conf.startswith("/")
+            or not HELPER_SAFE_PATH_RE.match(slurm_conf)
+            or slurm_conf.endswith("/")
+            or "//" in slurm_conf
+            or any(
+                seg in ("", ".", "..") for seg in slurm_conf.split("/")[1:]
+            )
+        ):
+            raise ValueError(
+                "%s must be one absolute file path" % HELPER_SLURM_CONF_ENV
+            )
+        env[HELPER_SLURM_CONF_ENV] = slurm_conf
     return env
 
 

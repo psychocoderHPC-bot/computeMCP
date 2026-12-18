@@ -108,9 +108,14 @@ READ_CHUNK = 4096
 
 # Fixed login-node search directories.  A site can point the helper at another
 # trusted directory with COMPUTEMCP_SLURM_TOOLS_DIR (absolute path, single
-# directory, no PATH list); when set it replaces the fixed system directories
-# so tests and isolated sites never fall through to unrelated binaries.
+# directory, no PATH list); it is prepended to the fixed system directories so
+# the scheduler and the batch job keep bash/mkdir/flock/python3 available.
+# COMPUTEMCP_SLURM_PATH carries optional trusted site directories and
+# COMPUTEMCP_SLURM_CONF selects an explicit slurm.conf (exported to scheduler
+# children as SLURM_CONF); inherited SLURM_CONF is never forwarded.
 TOOLS_DIR_ENV = "COMPUTEMCP_SLURM_TOOLS_DIR"
+HELPER_PATH_ENV = "COMPUTEMCP_SLURM_PATH"
+SLURM_CONF_ENV = "COMPUTEMCP_SLURM_CONF"
 SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
 # Fixed projections.  SINFO/sacct projections use printable delimiters; squeue
@@ -2087,6 +2092,107 @@ def install_signal_handlers():
             pass
 
 
+def _configured_tools_dir():
+    tools_dir = os.environ.get(TOOLS_DIR_ENV)
+    if tools_dir is None:
+        return None
+    if (
+        not isinstance(tools_dir, str)
+        or not tools_dir
+        or not tools_dir.startswith("/")
+        or "\x00" in tools_dir
+        or ":" in tools_dir
+        or "\n" in tools_dir
+        or "\r" in tools_dir
+    ):
+        raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
+    if not os.path.isdir(tools_dir):
+        raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
+    return tools_dir
+
+
+def _configured_site_path_dirs():
+    raw = os.environ.get(HELPER_PATH_ENV)
+    if raw is None:
+        return []
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > 4096
+        or "\x00" in raw
+        or "\n" in raw
+        or "\r" in raw
+    ):
+        raise ToolPathError("invalid %s" % HELPER_PATH_ENV)
+    result = []
+    for part in raw.split(os.pathsep):
+        if (
+            not part
+            or not part.startswith("/")
+            or len(part) > 1024
+            or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", part)
+            or any(seg in ("", ".", "..") for seg in part.split("/")[1:])
+        ):
+            raise ToolPathError("invalid %s" % HELPER_PATH_ENV)
+        if not os.path.isdir(part):
+            raise ToolPathError("%s is not a directory" % HELPER_PATH_ENV)
+        result.append(part)
+    return result
+
+
+def _configured_slurm_conf():
+    raw = os.environ.get(SLURM_CONF_ENV)
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > 1024
+        or "\x00" in raw
+        or "\n" in raw
+        or "\r" in raw
+        or not raw.startswith("/")
+        or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", raw)
+        or raw.endswith("/")
+        or "//" in raw
+        or any(seg in ("", ".", "..") for seg in raw.split("/")[1:])
+    ):
+        raise ToolPathError("invalid %s" % SLURM_CONF_ENV)
+    return raw
+
+
+def _configured_scheduler_path():
+    dirs = []
+    tools_dir = _configured_tools_dir()
+    if tools_dir is not None:
+        dirs.append(tools_dir)
+    dirs.extend(_configured_site_path_dirs())
+    dirs.extend(SYSTEM_PATH_DIRS)
+    deduped = []
+    for entry in dirs:
+        if entry not in deduped:
+            deduped.append(entry)
+    return os.pathsep.join(deduped)
+
+
+def _configured_child_home():
+    try:
+        entry = pwd.getpwuid(os.getuid())
+    except (KeyError, OSError):
+        return None
+    home = getattr(entry, "pw_dir", None)
+    if (
+        isinstance(home, str)
+        and home.startswith("/")
+        and len(home) <= 1024
+        and "\x00" not in home
+        and "\n" not in home
+        and "\r" not in home
+    ):
+        return home
+    return None
+
+
 def build_clean_environment():
     """Return the fixed child environment allowlist.
 
@@ -2094,25 +2200,24 @@ def build_clean_environment():
     a bounded operator canary that local/zone-less ``sacct`` timestamps are
     rendered in UTC under this environment (the gateway rejects zone-less
     accounting evidence; the helper interprets zone-less helper output as
-    UTC only at this documented boundary).
+    UTC only at this documented boundary).  ``PATH`` keeps the trusted tools
+    directory and configured site directories ahead of the fixed system
+    directories; ``HOME`` is derived from the account database (never
+    inherited) so batch jobs and container runtimes have a sane home.
     """
-    tools_dir = os.environ.get(TOOLS_DIR_ENV)
-    if tools_dir is not None:
-        if (
-            not tools_dir
-            or not tools_dir.startswith("/")
-            or "\x00" in tools_dir
-            or ":" in tools_dir
-            or "\n" in tools_dir
-            or "\r" in tools_dir
-        ):
-            raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
-        if not os.path.isdir(tools_dir):
-            raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
-        path_value = tools_dir
-    else:
-        path_value = os.pathsep.join(SYSTEM_PATH_DIRS)
-    return {"PATH": path_value, "LANG": "C", "LC_ALL": "C", "TZ": "UTC"}
+    env = {
+        "PATH": _configured_scheduler_path(),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+    }
+    home = _configured_child_home()
+    if home is not None:
+        env["HOME"] = home
+    slurm_conf = _configured_slurm_conf()
+    if slurm_conf is not None:
+        env["SLURM_CONF"] = slurm_conf
+    return env
 
 
 def _run_subprocess(
@@ -2332,6 +2437,7 @@ def _decode_bounded_output(outcome, parser_version):
 def _sanitized_diagnostic_lines(text, limit=10):
     lines = []
     for raw in text.splitlines():
+        raw = _ANSI_ESCAPE_RE.sub("", raw)
         clean = "".join(
             " " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch for ch in raw
         ).strip()
@@ -3012,6 +3118,29 @@ def parse_test_only_estimate(stdout_text):
     return values[0], "parsed"
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _sanitized_test_only_output(outcome):
+    """Return bounded control-free stdout+stderr text for estimate parsing.
+
+    Slurm 22.05/23.02/24.05 write the ``--test-only`` estimate line to stderr
+    while older releases used stdout.  Parsing both sanitized streams keeps
+    the estimate independent of that split without widening diagnostics.
+    """
+    parts = []
+    for data in (outcome.stdout, outcome.stderr):
+        text = _ANSI_ESCAPE_RE.sub("", _bounded_text(data, 8192))
+        clean = "".join(
+            ch
+            if ch == "\n"
+            else (" " if ord(ch) < 0x20 or ord(ch) == 0x7F else ch)
+            for ch in text
+        )
+        parts.append(clean)
+    return "\n".join(parts)
+
+
 #: A non-zero sbatch exit proves the scheduler refused the job only when its
 #: diagnostics name a validation/admission rejection.  Transport, controller,
 #: timeout and any unknown error stays inconclusive so the gateway reconciles
@@ -3030,6 +3159,8 @@ _SBATCH_REJECTION_DIAGNOSTIC_RE = re.compile(
     r"queue\s+is\s+full|"
     r"(?:requested\s+)?time\s+limit|"
     r"exceeds?\s+[^\n]*limit|"
+    r"allocation\s+failure\s*:|"
+    r"requested\s+node\s+configuration\s+is\s+not\s+available|"
     r"submit/allocate\s+failed:\s*invalid\s+)"
 )
 
@@ -3090,15 +3221,26 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
     }
     if mode == "submit":
         record.pop("submitted", None)
+    # TEST_ONLY never submits, so any completed non-zero exit (timeouts and
+    # exec errors are handled above) is a definitive scheduler rejection, even
+    # when the diagnostic is an unfamiliar site message.  Diagnostics stay
+    # bounded/sanitized in the record.
+    if mode == "test_only":
+        return make_result(
+            "rejected",
+            "scheduler_rejected",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=SBATCH_PARSER,
+            remote_cost=cost,
+        )
     # A signal, non-zero exit with a possible acknowledgement on stdout, or an
     # unrecognised diagnostic is inconclusive: the scheduler may have created
     # the job before its reply was lost.  Only a proven rejection is terminal.
     if text.strip() or not _sbatch_stderr_proves_rejection(outcome):
         return make_result(
             "inconclusive",
-            "submit_outcome_uncertain"
-            if mode == "submit"
-            else "test_outcome_uncertain",
+            "submit_outcome_uncertain",
             records=[record],
             observed_at=utc_now(),
             parser_version=SBATCH_PARSER,
@@ -3159,8 +3301,10 @@ def handle_test_only(obj):
         stdin_data=script,
     )
 
-    def _success_records(_outcome, text):
-        estimated_start, estimate_status = parse_test_only_estimate(text)
+    def _success_records(_outcome, _text):
+        estimated_start, estimate_status = parse_test_only_estimate(
+            _sanitized_test_only_output(_outcome)
+        )
         return [
             {
                 "submitted": False,
@@ -3802,23 +3946,7 @@ def _verify_settings_file(settings_path, managed_job_id):
 
 
 def _provision_path_for_child():
-    tools_dir = os.environ.get(TOOLS_DIR_ENV)
-    if tools_dir is not None:
-        if (
-            not tools_dir
-            or not tools_dir.startswith("/")
-            or "\x00" in tools_dir
-            or ":" in tools_dir
-            or "\n" in tools_dir
-            or "\r" in tools_dir
-        ):
-            raise ToolPathError("invalid %s" % TOOLS_DIR_ENV)
-        if not os.path.isdir(tools_dir):
-            raise ToolPathError("%s is not a directory" % TOOLS_DIR_ENV)
-        return os.pathsep.join(
-            [tools_dir] + list(SYSTEM_PATH_DIRS)
-        )
-    return os.pathsep.join(SYSTEM_PATH_DIRS)
+    return _configured_scheduler_path()
 
 
 def _provision_environment(settings, *, action, timeout_s):
@@ -3826,6 +3954,7 @@ def _provision_environment(settings, *, action, timeout_s):
         "PATH": _provision_path_for_child(),
         "LANG": "C",
         "LC_ALL": "C",
+        "TZ": "UTC",
     }
     try:
         entry = pwd.getpwuid(os.getuid())
@@ -3837,6 +3966,9 @@ def _provision_environment(settings, *, action, timeout_s):
         env["USER"] = entry.pw_name
         env["LOGNAME"] = entry.pw_name
     env.update(settings)
+    slurm_conf = _configured_slurm_conf()
+    if slurm_conf is not None:
+        env["SLURM_CONF"] = slurm_conf
     env["COMPUTEMCP_BUNDLE_DIR"] = _bundle_dir()
     if action == "attach" and not env.get("COMPUTEMCP_WAIT_SECONDS"):
         wait = max(1, int(timeout_s) - 5)
@@ -4609,8 +4741,8 @@ def _squeue_known_id_argv(user, scheduler_id, cluster):
     return args
 
 
-def _sacct_known_id_argv(user, scheduler_id):
-    return [
+def _sacct_known_id_argv(user, scheduler_id, cluster=None):
+    args = [
         "-X",
         "-n",
         "-P",
@@ -4620,9 +4752,14 @@ def _sacct_known_id_argv(user, scheduler_id):
         user,
         "--format=" + SACCT_BINDING_FORMAT,
     ]
+    if cluster is not None:
+        args.append("--clusters=" + cluster)
+    return args
 
 
-def _sacct_recovery_argv(user, accounting_lookback_seconds=None):
+def _sacct_recovery_argv(
+    user, accounting_lookback_seconds=None, cluster=None
+):
     if accounting_lookback_seconds in (
         None,
         DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
@@ -4633,7 +4770,7 @@ def _sacct_recovery_argv(user, accounting_lookback_seconds=None):
             accounting_lookback_seconds
         )
         starttime = _binding_starttime(seconds)
-    return [
+    args = [
         "-X",
         "-n",
         "-P",
@@ -4642,6 +4779,15 @@ def _sacct_recovery_argv(user, accounting_lookback_seconds=None):
         "--starttime=" + starttime,
         "--format=" + SACCT_BINDING_FORMAT,
     ]
+    if cluster is not None:
+        args.append("--clusters=" + cluster)
+    return args
+
+
+def _scancel_argv(scheduler_id, cluster=None):
+    if cluster is not None:
+        return ["--clusters=" + cluster, scheduler_id]
+    return [scheduler_id]
 
 
 def _resolve_known_id_binding(fields, *, user, scheduler_id):
@@ -4720,7 +4866,7 @@ def _resolve_known_id_binding(fields, *, user, scheduler_id):
         # not found -> bounded own-user accounting fallback
     outcome = run_fixed_command(
         "sacct",
-        _sacct_known_id_argv(user, scheduler_id),
+        _sacct_known_id_argv(user, scheduler_id, cluster),
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
@@ -4856,7 +5002,9 @@ def _observe_by_binding(
     # same fixed binding supplies the scheduler id without widening scope.
     outcome = run_fixed_command(
         "sacct",
-        _sacct_recovery_argv(user, accounting_lookback_seconds),
+        _sacct_recovery_argv(
+            user, accounting_lookback_seconds, expected_cluster
+        ),
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )
@@ -5005,7 +5153,7 @@ def _handle_cancel(obj, fields):
     _row, _parser_version = verified
     outcome = run_fixed_command(
         "scancel",
-        [scheduler_id],
+        _scancel_argv(scheduler_id, fields["cluster"]),
         timeout_s=DEFAULT_TIMEOUT_SECONDS,
         max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
     )

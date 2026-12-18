@@ -21,6 +21,18 @@ umask 077
 # conmon outlive this helper and must not inherit job (8) or provision (9) locks.
 exec 8>&- 9>&-
 
+# Keep bash/mkdir/apptainer/python3 resolvable even when a restrictive
+# scheduler export leaves a minimal PATH; fixed system dirs are appended only
+# when missing.  HOME stays caller-owned so explicit no-HOME callers fail with
+# their documented absolute-path requirement instead of guessing a directory.
+for _SYSTEM_DIR in /usr/local/bin /usr/bin /bin; do
+    case ":${PATH:-}:" in
+        *":$_SYSTEM_DIR:"*) ;;
+        *) PATH="${PATH:+$PATH:}$_SYSTEM_DIR" ;;
+    esac
+done
+export PATH
+
 ACTION="${1:-start}"
 
 case "$ACTION" in

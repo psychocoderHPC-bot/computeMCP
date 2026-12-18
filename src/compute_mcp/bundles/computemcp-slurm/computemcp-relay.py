@@ -68,6 +68,7 @@ def parse_server_argv(argv):
     """Parse the legacy positional form plus optional explicit flags."""
     job_id = None
     ready = None
+    cluster = None
     positional = []
     index = 0
     while index < len(argv):
@@ -79,6 +80,15 @@ def parse_server_argv(argv):
             job_id = argv[index]
         elif arg.startswith('--job-id='):
             job_id = arg.split('=', 1)[1]
+        elif arg in ('--cluster', '--clusters'):
+            index += 1
+            if index >= len(argv):
+                raise SystemExit(arg + ' requires a value')
+            cluster = argv[index]
+        elif arg.startswith('--cluster='):
+            cluster = arg.split('=', 1)[1]
+        elif arg.startswith('--clusters='):
+            cluster = arg.split('=', 1)[1]
         elif arg in ('--ready-file', '--endpoint-file'):
             index += 1
             if index >= len(argv):
@@ -107,11 +117,15 @@ def parse_server_argv(argv):
         )
     if not ready:
         raise SystemExit('a ready/endpoint file is required')
-    return job_id, port, jobid, node, ready
+    if cluster is not None:
+        import re as _re
+        if not _re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', cluster):
+            raise SystemExit('invalid --cluster value')
+    return job_id, port, jobid, node, ready, cluster
 
 
-USAGE = ('usage: computemcp-relay.py [--job-id ID] [--ready-file FILE] '
-         'PORT SLURM_JOB_ID NODE [READY]')
+USAGE = ('usage: computemcp-relay.py [--job-id ID] [--cluster CLUSTER] '
+         '[--ready-file FILE] PORT SLURM_JOB_ID NODE [READY]')
 
 # Guard the mode dispatch so an empty/partial argv prints usage instead of
 # raising IndexError and dumping a traceback.
@@ -145,7 +159,7 @@ if sys.argv[1] == '--connect':
         pump(reader, sys.stdout.buffer)
     sys.exit(0)
 
-job_id, port, jobid, node, ready = parse_server_argv(sys.argv[1:])
+job_id, port, jobid, node, ready, cluster = parse_server_argv(sys.argv[1:])
 container_port = int(os.environ['COMPUTEMCP_CONTAINER_PORT'])
 cpu_bind = os.environ['COMPUTEMCP_CPU_BIND']
 children = set()
@@ -170,10 +184,13 @@ def serve(conn):
     child = None
     try:
         with conn:
-            argv = ['srun', '--jobid=' + jobid, '--overlap', '--nodes=1',
+            argv = ['srun']
+            if cluster:
+                argv.append('--clusters=' + cluster)
+            argv.extend(['--jobid=' + jobid, '--overlap', '--nodes=1',
                     '--ntasks=1', '--cpus-per-task=1', '--cpu-bind=' + cpu_bind,
                     '--nodelist=' + node, '--unbuffered', 'python3',
-                    os.path.abspath(__file__), '--connect', str(container_port)]
+                    os.path.abspath(__file__), '--connect', str(container_port)])
             with lock:
                 child = subprocess.Popen(
                     argv,

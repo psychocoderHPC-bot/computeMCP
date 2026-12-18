@@ -769,6 +769,33 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
     finally:
         await stop_helper(proc, mux)
 
+    env = dict(os.environ)
+    env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools)
+    env["COMPUTEMCP_SLURM_PATH"] = "/opt/site/bin"
+    env["COMPUTEMCP_SLURM_CONF"] = "/etc/slurm/site-slurm.conf"
+    env["SLURM_CONF"] = "/tmp/evil"
+    proc, mux = await spawn_helper(helper, env=env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-tools-extra",
+            stub_payload("INSPECT", "req-tools-extra"),
+            timeout=TIMEOUT,
+        )
+        assert json.loads(raw)["status"] == "ok"
+        calls = read_stub_calls(root)
+        assert len(calls) == 2
+        assert calls[-1]["env"] == {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools),
+            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        }
+    finally:
+        await stop_helper(proc, mux)
+
     bad_env = dict(os.environ)
     bad_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = "relative/path"
     proc, mux = await spawn_helper(helper, env=bad_env)
@@ -782,7 +809,7 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
         result = json.loads(raw)
         assert result["status"] == "unavailable"
         assert result["code"] == "operator_action_required"
-        assert len(read_stub_calls(root)) == 1
+        assert len(read_stub_calls(root)) == 2
         await mux.ping(TIMEOUT)
     finally:
         await stop_helper(proc, mux)

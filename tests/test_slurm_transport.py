@@ -60,6 +60,7 @@ from compute_mcp.ssh_backend import (
     HelperTruncated,
     HelperUnavailable,
     MuxLimits,
+    MuxTransportError,
     RouteMuxTransport,
     build_helper_command,
     helper_environment,
@@ -423,6 +424,17 @@ def _read_tool_log(log_path: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+
+
+def _scheduler_env(tools_dir):
+    return {
+        "PATH": f"{tools_dir}:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "HOME": pwd.getpwuid(os.getuid()).pw_dir,
+    }
+
 # T01: fixed helper argv, clean env, typed stdin, no shell
 # ---------------------------------------------------------------------------
 
@@ -463,7 +475,9 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
         "LC_ALL",
         "COMPUTEMCP_SLURM_TOOLS_DIR",
     }
-    assert env_assignments["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    assert env_assignments["PATH"] == (
+        f"{tools_dir}:/usr/local/bin:/usr/bin:/bin"
+    )
     assert env_assignments["LANG"] == "C"
     assert env_assignments["LC_ALL"] == "C"
     assert env_assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == str(tools_dir)
@@ -489,12 +503,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
         "-p",
         "gpu-long",
     ]
-    assert sinfo["env"] == {
-        "PATH": str(tools_dir),
-        "LANG": "C",
-        "LC_ALL": "C",
-        "TZ": "UTC",
-    }
+    assert sinfo["env"] == _scheduler_env(tools_dir)
     assert Path(sinfo["cwd"]).resolve() == bundle_dir.resolve()
     assert sinfo["stdin"] == ""
 
@@ -511,12 +520,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
     assert [entry["tool"] for entry in records] == ["sinfo", "sbatch"]
     sbatch = records[1]
     assert sbatch["argv"] == list(TEST_ARGV)
-    assert sbatch["env"] == {
-        "PATH": str(tools_dir),
-        "LANG": "C",
-        "LC_ALL": "C",
-        "TZ": "UTC",
-    }
+    assert sbatch["env"] == _scheduler_env(tools_dir)
     assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
     assert "--wrap" not in sbatch["argv"]
     assert all("SLURM_" not in key and "SBATCH_" not in key for key in sbatch["env"])
@@ -525,7 +529,7 @@ async def test_t01_direct_transport_invokes_fixed_helper_with_clean_env_and_type
 def test_t01_helper_environment_rejects_hostile_overrides():
     env = helper_environment(tools_dir="/opt/slurm-tools")
     assert env == {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PATH": "/opt/slurm-tools:/usr/local/bin:/usr/bin:/bin",
         "LANG": "C",
         "LC_ALL": "C",
         "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
@@ -545,6 +549,83 @@ def test_t01_helper_environment_rejects_hostile_overrides():
     )
     assert "bash" not in command
     assert "python3" in command and "computemcp-slurm-ops.py" in command
+
+
+def test_t01_helper_environment_accepts_site_path_and_slurm_conf():
+    env = helper_environment(
+        tools_dir="/opt/slurm-tools",
+        extra={
+            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin:/opt/slurm/wrappers",
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    assert env == {
+        "PATH": (
+            "/opt/slurm-tools:/opt/site/bin:/opt/slurm/wrappers:"
+            "/usr/local/bin:/usr/bin:/bin"
+        ),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
+        "COMPUTEMCP_SLURM_PATH": "/opt/site/bin:/opt/slurm/wrappers",
+        "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+    }
+    for bad in (
+        {"COMPUTEMCP_SLURM_PATH": "relative/bin"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/a::/opt/b"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/../etc"},
+        {"COMPUTEMCP_SLURM_CONF": "slurm.conf"},
+        {"COMPUTEMCP_SLURM_CONF": "/etc/../slurm.conf"},
+        {"COMPUTEMCP_SLURM_CONF": "/etc/slurm.conf\n"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=bad)
+
+
+class _EnvironmentCapturingConnection:
+    def __init__(self):
+        self.commands = []
+
+    def is_closed(self):
+        return False
+
+    async def create_process(self, command, **kwargs):
+        self.commands.append(command)
+        raise OSError("stop after command capture")
+
+
+async def test_route_mux_transport_launches_helper_with_clean_configured_env():
+    env = helper_environment(
+        tools_dir="/opt/slurm-tools",
+        extra={
+            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    connection = _EnvironmentCapturingConnection()
+    transport = RouteMuxTransport(
+        connection, ("python3", "/bundle/computemcp-mux.py"), env=env
+    )
+    with pytest.raises(MuxTransportError):
+        await transport.start()
+    assert len(connection.commands) == 1
+    command = connection.commands[0]
+    tokens = shlex.split(command)
+    assert tokens[:2] == ["/usr/bin/env", "-i"]
+    assignments = dict(
+        token.split("=", 1)
+        for token in tokens[2:]
+        if "=" in token and token.split("=", 1)[0].isupper()
+    )
+    assert assignments["PATH"] == (
+        "/opt/slurm-tools:/opt/site/bin:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == "/opt/slurm-tools"
+    assert assignments["COMPUTEMCP_SLURM_PATH"] == "/opt/site/bin"
+    assert assignments["COMPUTEMCP_SLURM_CONF"] == "/etc/slurm/site-slurm.conf"
+    assert "SLURM_CONF" not in assignments
+    assert "python3" in tokens
+    assert "/bundle/computemcp-mux.py" in tokens
 
 
 # ---------------------------------------------------------------------------
@@ -1438,12 +1519,7 @@ def _assert_test_only_tool_log(log_path, tools_dir, argv):
     sbatch = records[0]
     assert sbatch["argv"] == list(argv)
     assert "--test-only" in sbatch["argv"]
-    assert sbatch["env"] == {
-        "PATH": str(tools_dir),
-        "LANG": "C",
-        "LC_ALL": "C",
-        "TZ": "UTC",
-    }
+    assert sbatch["env"] == _scheduler_env(tools_dir)
     assert base64.b64decode(sbatch["stdin"]) == TRUSTED_SCRIPT
     assert not (Path(str(log_path) + ".real-submit")).exists()
 
@@ -2485,12 +2561,7 @@ async def test_t02_real_bundled_mux_helper_max_sessions_one_lifecycle_with_live_
             == bound_submit_script
         )
         for entry in entries:
-            assert entry["env"] == {
-                "PATH": str(tools_dir),
-                "LANG": "C",
-                "LC_ALL": "C",
-                "TZ": "UTC",
-            }
+            assert entry["env"] == _scheduler_env(tools_dir)
             assert Path(entry["cwd"]).resolve() == bundle_dir.resolve()
             assert not any(
                 key.startswith("SLURM_")

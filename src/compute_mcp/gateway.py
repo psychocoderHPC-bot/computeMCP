@@ -132,7 +132,13 @@ from .slurm_policy import (
     slurm_config_enables_managed_submit,
     verify_rendered_plan as slurm_verify_rendered_plan,
 )
-from .ssh_backend import HostKeyError, SSHError, SSHBackend
+from .ssh_backend import (
+    HostKeyError,
+    SSHError,
+    SSHBackend,
+    helper_environment,
+    slurm_transport_env,
+)
 from .tunnel import (
     ForwardError,
     RouteTunnel,
@@ -1876,7 +1882,10 @@ class Gateway:
         self._managed_plans: dict[tuple[str, ...], Any] = {}
         self.auth = Authenticator(config.clients)
         self.backend = SSHBackend()
-        self.tunnels = TunnelManager(config.ssh)
+        self.tunnels = TunnelManager(
+            config.ssh,
+            helper_env_provider=self._slurm_tunnel_helper_env,
+        )
         # Request-scoped caller identity for the job-scoped services.  The
         # FileService/SessionManager callbacks only receive a job id, so the
         # authenticated client is bound per request and consulted before any
@@ -2314,16 +2323,35 @@ class Gateway:
             raise PolicyError("not_found", "the requested object is not available")
         return target
 
+    def _slurm_transport_options(self):
+        """Trusted gateway operator settings for helper/scheduler children."""
+        tools_dir, extra = slurm_transport_env()
+        return tools_dir, dict(extra) if extra else None
+
+    def _slurm_tunnel_helper_env(self):
+        """Clean environment for the persistent mux helper when configured.
+
+        Returns ``None`` when no trusted Slurm helper settings were supplied so
+        the mux helper keeps its previous inherited-environment startup.
+        """
+        tools_dir, extra = self._slurm_transport_options()
+        if tools_dir is None and not extra:
+            return None
+        return helper_environment(tools_dir=tools_dir, extra=extra)
+
     def _slurm_transport(self):
         if self.slurm_transport is not None:
             return self.slurm_transport
         transport = getattr(self, "_default_slurm_transport", None)
         if transport is None:
+            tools_dir, helper_env = self._slurm_transport_options()
             transport = SlurmOpsTransport(
                 connection_provider=self._slurm_route_connection,
                 mux_provider=self._slurm_route_mux,
                 deploy_dir=self._slurm_deploy_dir,
                 deployed_manifest_provider=self._slurm_deployed_manifest,
+                tools_dir=tools_dir,
+                helper_env=helper_env,
             )
             self._default_slurm_transport = transport
         return transport

@@ -1022,8 +1022,14 @@ class JobRouteTunnel:
 class TunnelManager:
     """Owns one :class:`RouteTunnel` per target and handles failover."""
 
-    def __init__(self, ssh: SSHConfig) -> None:
+    def __init__(
+        self,
+        ssh: SSHConfig,
+        *,
+        helper_env_provider=None,
+    ) -> None:
         self.ssh = ssh
+        self._helper_env_provider = helper_env_provider
         self._reserved: set[int] = set()
         # SSH logins and mux helpers used by several environments, by login name.
         self._logins: dict[str, _Shared] = {}
@@ -1276,8 +1282,20 @@ class TunnelManager:
                                 connection, deploy_dir
                             )
                         )
+                mux_env = None
+                if self._helper_env_provider is not None:
+                    try:
+                        mux_env = self._helper_env_provider()
+                    except Exception as exc:  # noqa: BLE001 - fail closed
+                        raise TunnelError(
+                            "route mux helper environment is invalid: "
+                            f"{exc}"
+                        ) from exc
                 mux_transport = RouteMuxTransport(
-                    connection, helper_argv, limits=limits
+                    connection,
+                    helper_argv,
+                    limits=limits,
+                    env=mux_env,
                 )
                 await mux_transport.start()
             if direct_jobs and deploy_dir:

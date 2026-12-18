@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import pwd
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1457,10 +1458,11 @@ async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
         ]
         assert len(test_entries) == 1
         assert test_entries[0]["env"] == {
-            "PATH": str(h.tools_dir),
+            "PATH": f"{h.tools_dir}:/usr/local/bin:/usr/bin:/bin",
             "LANG": "C",
             "LC_ALL": "C",
             "TZ": "UTC",
+            "HOME": pwd.getpwuid(os.getuid()).pw_dir,
         }
 
         resp = await h.client.post(
@@ -1505,10 +1507,11 @@ async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
             if e["tool"] == "sbatch" and "--test-only" not in e["argv"]
         ][-1]
         assert sbatch_entry["env"] == {
-            "PATH": str(h.tools_dir),
+            "PATH": f"{h.tools_dir}:/usr/local/bin:/usr/bin:/bin",
             "LANG": "C",
             "LC_ALL": "C",
             "TZ": "UTC",
+            "HOME": pwd.getpwuid(os.getuid()).pw_dir,
         }
         assert sbatch_entry["stdin"] == real[0]["stdin"]
         assert [e["ACTION"] for e in _provision_entries(h.provision_log)] == [
@@ -1624,7 +1627,7 @@ async def test_managed_lifecycle_end_to_end_direct(tmp_path, monkeypatch):
             e for e in _read_jsonl(h.tool_log) if e["tool"] == "scancel"
         ]
         assert len(scancel_entries) == 1
-        assert scancel_entries[0]["argv"] == ["9001"]
+        assert scancel_entries[0]["argv"] == ["--clusters=testcluster", "9001"]
         h.state_path.write_text(
             json.dumps({"squeue_state": "CANCELLED"}), encoding="utf-8"
         )

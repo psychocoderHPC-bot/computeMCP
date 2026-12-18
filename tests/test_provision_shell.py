@@ -4628,3 +4628,292 @@ def test_slurm_ops_helper_has_no_generic_action_or_exec_path(tmp_path):
     assert payload["code"] == "unsupported_frame"
     assert payload["remote_cost"] == 0
     assert list(tool_dir.iterdir()) == []
+
+
+def test_login_hook_supplies_tools_before_detection_attach_and_shell_once(
+    tmp_path, stubs, fake_slurm_env, housekeeping
+):
+    """Login hook must run before tool detection and for attach/shell exactly once."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "hooktools", job_id="ht"
+    )
+    jobdir = _job_dir(storage, "hooktools", "ht")
+    bridged = _bridged_fake_bin(tmp_path, stubs, fake_slurm_env)
+    marker = tmp_path / "hook-lines"
+    container_port = _free_port()
+    env["COMPUTEMCP_CONTAINER_PORT"] = str(container_port)
+    env["PATH"] = stubs.direct.shell_path
+    env["COMPUTEMCP_PROVISION_ENV"] = (
+        f"export PATH='{bridged}':$PATH\n"
+        f"echo applied >> {marker}"
+    )
+
+    submit = _run_provision(env, workdir, "submit", "ht")
+    assert submit.returncode == 0, submit.stderr
+    assert "JOB_ID ht" in submit.stdout
+    # The hook ran before HAVE_SLURM/prerequisite detection and only once.
+    assert marker.read_text().splitlines() == ["applied"]
+    assert (jobdir / "cluster").read_text().strip() == "testcluster"
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    assert fake_slurm_env.run("slurmctl", "start-job", slurm_id).returncode == 0
+    (jobdir / "ready").write_text("fake-node\n", encoding="utf-8")
+    (jobdir / "container.port").write_text(
+        str(container_port) + "\n", encoding="utf-8"
+    )
+    housekeeping.start_banner(container_port)
+    assert _wait_port(container_port, timeout=10)
+
+    attach = _run_provision(env, workdir, "attach", "ht")
+    try:
+        assert attach.returncode == 0, (attach.returncode, attach.stderr)
+        endpoint_line = next(
+            line
+            for line in attach.stdout.splitlines()
+            if line.strip().startswith("ENDPOINT")
+        )
+        port = int(endpoint_line.split()[1].rsplit(":", 1)[1])
+        assert _wait_port(port, timeout=15)
+        relay_pid = int((jobdir / "relay.ready").read_text().split()[0])
+        assert "--clusters=testcluster" in (
+            workdir / "slurm.log"
+        ).read_text(encoding="utf-8", errors="replace")
+    finally:
+        _run_provision(env, workdir, "detach", "ht")
+        if (jobdir / "relay.ready").exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(
+                    int((jobdir / "relay.ready").read_text().split()[0]), 15
+                )
+
+    # Shell action also applies the login hook before locating srun.
+    shell_log = tmp_path / "shell-srun.log"
+    shell_bin = tmp_path / "shell-bin"
+    shell_bin.mkdir()
+    _write_stub(
+        shell_bin / "srun",
+        "#!/usr/bin/env bash\n"
+        f"printf 'srun %s\\n' \"$*\" >> '{shell_log}'\n"
+        "exit 0\n",
+    )
+    shell_env = dict(env)
+    shell_env["COMPUTEMCP_PROVISION_ENV"] = (
+        f"export PATH='{shell_bin}:{bridged}':$PATH"
+    )
+    shell_env["PATH"] = stubs.direct.shell_path
+    shell = _run_provision(shell_env, workdir, "shell", "ht")
+    assert shell.returncode == 0, (shell.returncode, shell.stderr)
+    text = shell_log.read_text(encoding="utf-8")
+    assert "--clusters=testcluster" in text, text
+    assert "--pty" in text, text
+
+
+def test_attach_relay_srun_uses_federation_cluster(
+    tmp_path, stubs, fake_slurm_env, housekeeping
+):
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "fedrelay", job_id="fr"
+    )
+    jobdir = _job_dir(storage, "fedrelay", "fr")
+    bridged = _bridged_fake_bin(tmp_path, stubs, fake_slurm_env)
+    env["PATH"] = str(bridged) + os.pathsep + stubs.direct.shell_path
+    container_port = _free_port()
+    env["COMPUTEMCP_CONTAINER_PORT"] = str(container_port)
+    submit = _run_provision(env, workdir, "submit", "fr")
+    assert submit.returncode == 0, submit.stderr
+    assert (jobdir / "cluster").read_text().strip() == "testcluster"
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    assert fake_slurm_env.run("slurmctl", "start-job", slurm_id).returncode == 0
+    (jobdir / "ready").write_text("fake-node\n", encoding="utf-8")
+    (jobdir / "container.port").write_text(
+        str(container_port) + "\n", encoding="utf-8"
+    )
+    housekeeping.start_banner(container_port)
+    assert _wait_port(container_port, timeout=10)
+
+    attach = _run_provision(env, workdir, "attach", "fr")
+    try:
+        assert attach.returncode == 0, (attach.returncode, attach.stderr)
+        endpoint_line = next(
+            line
+            for line in attach.stdout.splitlines()
+            if line.strip().startswith("ENDPOINT")
+        )
+        port = int(endpoint_line.split()[1].rsplit(":", 1)[1])
+        assert _wait_port(port, timeout=15)
+        log = (workdir / "slurm.log").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        assert "--clusters=testcluster" in log, log
+        assert "--connect" in log, log
+    finally:
+        _run_provision(env, workdir, "detach", "fr")
+        if (jobdir / "relay.ready").exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(
+                    int((jobdir / "relay.ready").read_text().split()[0]), 15
+                )
+
+
+def test_legacy_state_query_failure_is_unavailable_not_terminal(
+    tmp_path, stubs, fake_slurm_env
+):
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "statefail", job_id="sf"
+    )
+    submit = _run_provision(env, workdir, "submit", "sf")
+    assert submit.returncode == 0, submit.stderr
+
+    # A transient squeue/controller failure must not look like a purged job.
+    _write_stub(
+        fake_slurm_env.bin_dir / "squeue",
+        "#!/usr/bin/env bash\n"
+        "echo 'slurm_load_jobs error: Socket timed out' >&2\n"
+        "exit 1\n",
+    )
+    observed = _run_provision(env, workdir, "observe", "sf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE unavailable" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+    attach_env = dict(env)
+    attach_env["COMPUTEMCP_WAIT_SECONDS"] = "2"
+    attach = _run_provision(attach_env, workdir, "attach", "sf")
+    assert attach.returncode != 0, attach.stdout
+    combined = (attach.stdout + attach.stderr).lower()
+    assert "unavailable" in combined, combined
+    assert "is terminal" not in combined, combined
+
+    # squeue succeeds without an active row, but accounting is down: still
+    # unavailable, never terminal.
+    _write_stub(
+        fake_slurm_env.bin_dir / "squeue",
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+    _write_stub(
+        fake_slurm_env.bin_dir / "sacct",
+        "#!/usr/bin/env bash\n"
+        "echo 'sacct: error: Slurm accounting storage is down' >&2\n"
+        "exit 1\n",
+    )
+    observed = _run_provision(env, workdir, "observe", "sf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE unavailable" in observed.stdout, observed.stdout
+    assert "STATE terminal" not in observed.stdout, observed.stdout
+
+    # Both queries succeed with no row: proven absence -> terminal.
+    _write_stub(
+        fake_slurm_env.bin_dir / "sacct",
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+    observed = _run_provision(env, workdir, "observe", "sf")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE terminal" in observed.stdout, observed.stdout
+
+
+@pytest.mark.parametrize(
+    "native",
+    [
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "SIGNALING",
+        "STAGE_OUT",
+        "RESV_DEL_HOLD",
+        "CANCELLING",
+        "POWER_UP_NODE",
+        "SOME_FUTURE_STATE",
+    ],
+)
+def test_requeue_and_unknown_states_stay_nonterminal(
+    tmp_path, stubs, fake_slurm_env, native
+):
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, f"req{native.lower()}", job_id="rq"
+    )
+    jobdir = _job_dir(storage, f"req{native.lower()}", "rq")
+    submit = _run_provision(env, workdir, "submit", "rq")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["state"] = native
+    fake_slurm_env.queue_path.write_text(json.dumps(queue), encoding="utf-8")
+
+    observed = _run_provision(env, workdir, "observe", "rq")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE starting" in observed.stdout, (native, observed.stdout)
+    assert "STATE terminal" not in observed.stdout, (native, observed.stdout)
+
+
+def test_batch_job_keeps_sane_path_and_recovers_home_under_minimal_export(
+    tmp_path, stubs, housekeeping
+):
+    """job.sh appends system dirs and recovers HOME when --export strips them."""
+    import pwd
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    container_log = tmp_path / "container-env.log"
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf 'PATH=%s\\nHOME=%s\\n' \"${{PATH:-}}\" \"${{HOME:-}}\" > '{container_log}'\n",
+    )
+    port = _free_port()
+    housekeeping.start_banner(port)
+    assert _wait_port(port, timeout=10)
+    settings = tmp_path / "srun-striptest.settings"
+    settings.write_text(
+        "\n".join(
+            (
+                "# computeMCP per-job settings for job default (slurm 77)",
+                f"export COMPUTEMCP_STATE_DIR={state}",
+                f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+                f"export COMPUTEMCP_CONTAINER_PORT={port}",
+                "export COMPUTEMCP_SSH_WAIT_SECONDS=10",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "SLURM_JOB_ID": "77",
+        "PATH": "/nonexistent",
+        # HOME deliberately absent, mirroring a restrictive --export policy.
+    }
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if (state / "ready").exists() and container_log.exists():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert (state / "ready").exists(), (
+            proc.poll(),
+            proc.stderr.read(2000) if proc.poll() is not None else "",
+        )
+        result = container_log.read_text(encoding="utf-8")
+        path_line = result.splitlines()[0]
+        home_line = result.splitlines()[1]
+        assert "/usr/bin" in path_line and "/bin" in path_line, result
+        assert home_line == f"HOME={pwd.getpwuid(os.getuid()).pw_dir}", result
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, 15)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        with contextlib.suppress(Exception):
+            proc.stdout.close()
+            proc.stderr.close()
