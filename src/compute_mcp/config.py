@@ -1551,6 +1551,23 @@ class TargetConfig:
         """The target that declares this environment, None for a plain target."""
         return self.login if self.login != self.name else None
 
+    @property
+    def cluster_id(self) -> str | None:
+        """Canonical cluster identity for route/job consumers.
+
+        The validated config v2 policy value (``slurm_policy.cluster_id``) is
+        authoritative; legacy or programmatic targets that only carry the
+        parsed Slurm table (``slurm.cluster_id``) are a fallback.  Read-only
+        and derived from the existing fields so no configuration schema
+        changes.
+        """
+        policy = self.slurm_policy
+        if policy is not None and policy.cluster_id is not None:
+            return policy.cluster_id
+        if self.slurm is not None:
+            return self.slurm.cluster_id
+        return None
+
     def __hash__(self) -> int:
         # The trailing ``environment_recipes`` mapping (and parsed stage dicts)
         # are read-only mappings, which are not hashable themselves.  Keep the
@@ -1988,6 +2005,29 @@ _STRICT_TARGET_KEYS = frozenset(
     }
 )
 
+
+
+def _require_canonical_slurm_container(
+    name: str, container: ContainerConfig | None
+) -> None:
+    """Require a container runtime and deployment storage root for v2 queues.
+
+    Canonical config v2 Slurm targets deploy queue-local environments under
+    ``container.storage-root`` and need ``container.runtime`` for the build and
+    dial paths.  Both were previously checked only when a job ran, after load
+    had accepted the configuration.  Base legacy non-policy v1 targets and
+    non-Slurm v2 targets keep their existing rules.
+    """
+    if container is None:
+        raise ConfigError(
+            f"[targets.{name}] canonical Slurm target requires a "
+            f"[targets.{name}.container] block with runtime and storage-root"
+        )
+    if not container.storage_root:
+        raise ConfigError(
+            f"[targets.{name}.container] canonical Slurm target requires "
+            "'storage-root'"
+        )
 
 
 def _require_provisioning_mode(target: TargetConfig) -> None:
@@ -4066,6 +4106,11 @@ def _load_target_v2_canonical(
             )
         target_cluster_id = slurm_base.cluster_id
     container = _load_container_config(name, value.get("container"))
+    if not native_access:
+        # Native-access rejection for Slurm targets keeps its dedicated
+        # TargetConfig error below; every non-native canonical target needs
+        # the container runtime and deployment root before queues are built.
+        _require_canonical_slurm_container(name, container)
     bundle = _load_bundle_config(name, value.get("bundle"))
     recipes = _load_environment_recipes_v2(name, value.get("environments"))
     queues = _load_queues_v2(

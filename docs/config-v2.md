@@ -61,6 +61,11 @@ Rules:
   configured `[resource_pools]` entry. `default-queue` must name a full queue
   when any full queue exists; a pure stub-only target may omit `default-queue`.
   Stubs cannot be `default-queue` or `shared-queue`.
+- A canonical Slurm target also requires a `[targets.<name>.container]` table
+  with `runtime` and a non-empty `storage-root`. Both are validated at config
+  load; a missing container block or missing `storage-root` fails closed even
+  when `home_base` is set. Base legacy non-policy targets and non-Slurm v2
+  targets keep their existing container and native-access rules.
 - `[presets.<alias>]` and `[clients.<id>.presets.<alias>]` are accepted only
   with `config-version = 2`; a versionless file rejects both root and client
   preset tables with a `config-version = 2` hint. No alias, lock or grant is

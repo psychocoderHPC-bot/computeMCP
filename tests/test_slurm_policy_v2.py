@@ -2293,3 +2293,35 @@ def test_build_revision_rotates_mutable_tag_and_digest_pin_is_verified():
             recipe=DEV_RECIPE,
             local={"build-revision": "bad token/with slash"},
         )
+
+
+def test_validate_target_policy_requires_container_for_canonical_queues_only():
+    policy = _complete_policy()
+    target = TargetConfig(
+        name="rosi",
+        user="site-login",
+        transport=TransportConfig(kind="tunnel", ssh_targets=("rosi",)),
+        slurm_policy=policy,
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        validate_target_policy(target)
+    text = str(excinfo.value)
+    assert "[targets.rosi]" in text
+    assert "container" in text
+    assert "storage-root" in text
+
+    no_storage = dataclasses.replace(
+        target,
+        container=ContainerConfig(runtime="apptainer", storage_root=None),
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        validate_target_policy(no_storage)
+    text = str(excinfo.value)
+    assert "[targets.rosi.container]" in text
+    assert "storage-root" in text
+
+    # A non-Slurm policy carrying only cluster_id stays queue-free and valid.
+    non_slurm = dataclasses.replace(
+        target, slurm_policy=TargetSlurmPolicy(cluster_id="cluster-only")
+    )
+    validate_target_policy(non_slurm)

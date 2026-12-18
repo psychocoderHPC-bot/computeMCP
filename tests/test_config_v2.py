@@ -2438,6 +2438,86 @@ def test_v2_canonical_managed_slurm_target_rejects_native_access():
         parse_config(raw)
 
 
+def test_v2_canonical_slurm_target_requires_container_and_storage_root():
+    # Missing container block is rejected at load even with home_base set.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    assert target["home_base"]
+    target.pop("container")
+    with pytest.raises(ConfigError) as excinfo:
+        parse_config(raw)
+    text = str(excinfo.value)
+    assert "[targets.site]" in text
+    assert "[targets.site.container]" in text
+    assert "runtime" in text and "storage-root" in text
+    assert "Slurm" in text
+
+    # Missing storage-root is rejected separately even with home_base set.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"].pop("storage-root")
+    with pytest.raises(ConfigError) as excinfo:
+        parse_config(raw)
+    text = str(excinfo.value)
+    assert "[targets.site.container]" in text
+    assert "storage-root" in text
+    assert "Slurm" in text
+
+    # Missing runtime is rejected with the container field path.
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"].pop("runtime")
+    with pytest.raises(ConfigError) as excinfo:
+        parse_config(raw)
+    text = str(excinfo.value)
+    assert "[targets.site.container]" in text
+    assert "runtime" in text
+
+    # A stub-only canonical target still requires the container block.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target.pop("container")
+    target["queues"] = {"q-stub": {}}
+    with pytest.raises(ConfigError, match="container"):
+        parse_config(raw)
+
+
+def test_target_config_cluster_id_property_prefers_policy_and_falls_back():
+    from dataclasses import replace
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["cluster_id"] = "site-cluster"
+    target = parse_config(raw).targets["site"]
+    assert target.cluster_id == "site-cluster"
+    assert target.slurm.cluster_id == "site-cluster"
+    assert target.slurm_policy.cluster_id == "site-cluster"
+    # The policy value wins over a differing slurm-table fallback.
+    policy_wins = replace(
+        target,
+        slurm_policy=replace(
+            target.slurm_policy, cluster_id="policy-cluster"
+        ),
+    )
+    assert policy_wins.cluster_id == "policy-cluster"
+    # Legacy/programmatic target carrying only slurm.cluster_id resolves it.
+    slurm_only = replace(
+        target,
+        slurm_policy=None,
+        slurm=replace(target.slurm, cluster_id="legacy-cluster"),
+    )
+    assert slurm_only.cluster_id == "legacy-cluster"
+    # Unset cluster id resolves to None rather than raising.
+    raw_unset = _v2_raw()
+    assert parse_config(raw_unset).targets["site"].cluster_id is None
+    # Slurm-table cluster id spelling is accepted and exposed identically.
+    raw_slurm = _v2_raw()
+    raw_slurm["targets"]["site"]["slurm"]["cluster_id"] = "slurm-cluster"
+    assert (
+        parse_config(raw_slurm).targets["site"].cluster_id == "slurm-cluster"
+    )
+    # Read-only property.
+    with pytest.raises(AttributeError):
+        target.cluster_id = "other"
+
+
 def test_v2_target_idle_stop_is_inherited_only_by_environments():
     raw = {
         "config-version": 2,

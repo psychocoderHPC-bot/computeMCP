@@ -381,6 +381,12 @@ def discovery_source_raw() -> dict:
                     "source": "computemcp-slurm",
                     "deploy-dir": "/scratch/agent/bundle",
                 },
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/agent/source-root",
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                },
                 "slurm": {
                     "resource-pool": "source-pool",
                     "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},

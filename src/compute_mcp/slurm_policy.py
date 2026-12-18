@@ -61,6 +61,7 @@ from .config import (
     TargetConfig,
     TransportConfig,
     ClientConfig,
+    _require_canonical_slurm_container,
     container_login_user,
     format_duration_minutes,
     parse_duration_minutes_exact,
@@ -4416,6 +4417,10 @@ def _validate_canonical_environment_config(
 
 
 def _validate_v2_target_policy(target: TargetConfig, policy: TargetSlurmPolicy) -> None:
+    if policy.queues:
+        # Canonical queue targets deploy under container.storage-root and need
+        # the runtime for build/dial; fail at load instead of at job runtime.
+        _require_canonical_slurm_container(target.name, target.container)
     if policy.inspect is not None:
         unknown_fields = sorted(
             set(policy.inspect.fields) - set(DISCOVERY_FIELDS)

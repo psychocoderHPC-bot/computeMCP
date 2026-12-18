@@ -113,6 +113,11 @@ transport, container, bundle, node, allocation, stage options, `targets`,
 `job_limits`, explicit `admin` and explicit `native_access`) remain available
 without `config-version`.
 
+Every canonical v2 Slurm target requires `[targets.<name>.container]` with
+`runtime` and a non-empty `storage-root`; load rejects a missing container
+block or storage root even when `home_base` is set. Non-Slurm v2 targets keep
+the existing container and native-access rules.
+
 ### 3.2 Queue policy and nested limits
 
 A full runnable `[targets.<name>.queues.<alias>]` table selects one physical
@@ -2085,6 +2090,7 @@ schema and examples are in [config-v2.md](config-v2.md) and
 | Queue collection | `[targets.<name>.queues.<alias>]`; removed v1 policy tables are rejected. |
 | Runnable software selection | `Q.environments.<name>` local tables; `T.environments.<name>` are reusable recipes only. |
 | Recipe precedence | `T.container` -> same-named recipe -> local; scalars/arrays replace; no deep merge, chains, host pins/private keys/host-home inheritance; `gpus = []` clears inherited GPU vendors. |
+| Required target container | Canonical v2 Slurm targets require `[targets.<name>.container]` with `runtime` and non-empty `storage-root` at load; `home_base` does not replace the deployment root; legacy non-policy and non-Slurm targets keep existing rules. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
 | Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; complete five-key flat form accepted only without `limits`; partial/mixed rejected; config writers emit nested only. |
 | Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization; alias selectors private preview/submit only; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |

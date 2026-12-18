@@ -8,6 +8,8 @@ import pytest
 
 from compute_mcp.config import (
     ConfigError,
+    SlurmConfig,
+    SlurmStageConfig,
     TargetConfig,
     TransportConfig,
     container_login_user,
@@ -1903,6 +1905,33 @@ def test_root_mode_invalid_rejected():
 def test_root_mode_hyphen_alias_accepted():
     cfg = parse_config(base_raw(**{"root-mode": "clean"}))
     assert cfg.targets["hal"].root_mode == "clean"
+
+
+def test_target_cluster_id_property_legacy_fallback_and_read_only():
+    cfg = parse_config(base_raw())
+    target = cfg.targets["hal"]
+    assert target.cluster_id is None
+    # Legacy v1 Slurm targets keep loading without container.storage-root.
+    legacy_slurm = parse_config(
+        base_raw(
+            container={"runtime": "docker", "image": "ubuntu:24.04"},
+            slurm={"sbatch": {"partition": "gpu"}},
+        )
+    ).targets["hal"]
+    assert legacy_slurm.slurm is not None
+    assert legacy_slurm.container.storage_root is None
+    assert legacy_slurm.cluster_id is None
+    # Legacy/programmatic targets carrying only slurm.cluster_id resolve it.
+    fallback = _direct_target(
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(),
+            srun=SlurmStageConfig(),
+            cluster_id="legacy-cluster",
+        )
+    )
+    assert fallback.cluster_id == "legacy-cluster"
+    with pytest.raises(AttributeError):
+        target.cluster_id = "other"
 
 
 def test_clean_home_and_home_base_parsed():
