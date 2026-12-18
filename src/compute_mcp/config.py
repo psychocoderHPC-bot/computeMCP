@@ -132,6 +132,11 @@ NEW_CLIENT_KEYS = LEGACY_POLICY_CLIENT_KEYS
 CONFIG_VERSION_KEY = "config-version"
 CONFIG_VERSION_V2 = 2
 
+# Reserved client id used by internal operator cleanup paths.  A configured
+# client may only use this id with explicit ``admin = true``; otherwise the
+# name alone would satisfy operator-principal shortcuts.
+RESERVED_OPERATOR_CLIENT_ID = "operator"
+
 # The login account inside the container.  The helper bundle enforces the same
 # shape (``computemcp-container.sh``): a lowercase shell identifier that is not
 # ``root``.  ``root`` is a valid SSH login on many systems but the bundle refuses
@@ -178,6 +183,15 @@ def validate_target_name(name: str) -> str:
     if not isinstance(name, str) or not TARGET_NAME_RE.match(name):
         raise ConfigError(f"invalid target name {name!r}")
     return name
+
+
+def validate_client_identity(client_id: str, admin: object) -> None:
+    """Reject a non-admin client configured with the reserved operator id."""
+    if client_id == RESERVED_OPERATOR_CLIENT_ID and admin is not True:
+        raise ConfigError(
+            f"[clients.{client_id}] uses the reserved operator client id; "
+            "only an explicitly configured admin = true client may use it"
+        )
 
 
 def validate_literal_name(name: object, *, what: str = "name") -> str:
@@ -2433,6 +2447,7 @@ def _load_clients(
             raise ConfigError(
                 f"[clients.{client_id}] admin must be true or false"
             )
+        validate_client_identity(client_id, admin)
         job_limits = _load_job_limits(
             client_id, value.get("job_limits"), targets, allow_all, allowed
         )
@@ -4547,6 +4562,7 @@ def _load_clients_v2(
             raise ConfigError(
                 f"[clients.{client_id}] admin must be true or false"
             )
+        validate_client_identity(client_id, admin)
         label = value.get("label")
         previous = seen_hashes.get(token_hash)
         if previous is not None:
@@ -5667,6 +5683,7 @@ def append_client(
     Only a reviewed local configuration edit can create an administrator.
     """
     validate_target_name(client_id)
+    validate_client_identity(client_id, False)
     path = Path(config_path)
     merged, _, _ = _load_toml_files(path)
     if client_id in merged.get("clients", {}):

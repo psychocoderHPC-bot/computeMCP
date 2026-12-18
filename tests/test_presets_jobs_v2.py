@@ -1120,7 +1120,8 @@ def test_alias_visibility_stored_identity_sibling_and_admin_acl(
         principal="admin_no_target",
         admin_control=True,
     )
-    # Reserved operator identity may clean up with explicit admin_control.
+    # The unconfigured internal operator identity may clean up with explicit
+    # admin_control.
     assert preset_job_record_authorized(
         mock_snapshot,
         record,
@@ -1129,6 +1130,50 @@ def test_alias_visibility_stored_identity_sibling_and_admin_acl(
     )
     assert not preset_job_record_authorized(
         mock_snapshot,
+        record,
+        principal=jobs.OPERATOR_PRINCIPAL,
+        admin_control=False,
+    )
+    # A configured non-admin operator client cannot use the shortcut; an
+    # explicit admin=true operator client still can.
+    non_admin_operator_snapshot = SimpleNamespace(
+        config=SimpleNamespace(
+            targets={"site": object()},
+            clients={
+                "operator": SimpleNamespace(
+                    admin=False, may_access=lambda _t: True
+                )
+            },
+        ),
+        clients={},
+        presets=None,
+    )
+    assert not preset_job_record_authorized(
+        non_admin_operator_snapshot,
+        record,
+        principal=jobs.OPERATOR_PRINCIPAL,
+        admin_control=True,
+    )
+    admin_operator_snapshot = SimpleNamespace(
+        config=SimpleNamespace(
+            targets={"site": object()},
+            clients={
+                "operator": SimpleNamespace(
+                    admin=True, may_access=lambda _t: True
+                )
+            },
+        ),
+        clients={},
+        presets=None,
+    )
+    assert preset_job_record_authorized(
+        admin_operator_snapshot,
+        record,
+        principal=jobs.OPERATOR_PRINCIPAL,
+        admin_control=True,
+    )
+    assert not preset_job_record_authorized(
+        admin_operator_snapshot,
         record,
         principal=jobs.OPERATOR_PRINCIPAL,
         admin_control=False,

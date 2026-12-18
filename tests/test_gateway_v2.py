@@ -2838,3 +2838,46 @@ native_access = true
         finally:
             await gw.backend.close_all()
             await gw.stop()
+
+
+async def test_operator_named_pending_host_key_binding_requires_explicit_admin(
+    tmp_path,
+):
+    from compute_mcp.auth import Client
+    from compute_mcp.ssh_backend import HostKeyError
+
+    cfg = parse_config(copy.deepcopy(gateway_raw()))
+    gw = Gateway(cfg, state_root=tmp_path / "state")
+    non_admin = Client(
+        client_id=jobcore.OPERATOR_PRINCIPAL,
+        allow_all=True,
+        targets=frozenset({"rosi"}),
+        admin=False,
+    )
+    with pytest.raises(HostKeyError, match="operator/admin client"):
+        await gw.adopt_pending_job_host_key(
+            "rosi",
+            "q-v100",
+            "development",
+            "job-" + "0" * 32,
+            "SHA256:" + "A" * 43,
+            client=non_admin,
+        )
+    explicit_admin = Client(
+        client_id=jobcore.OPERATOR_PRINCIPAL,
+        allow_all=True,
+        targets=frozenset({"rosi"}),
+        admin=True,
+    )
+    # The explicit admin identity passes the operator gate and reaches the
+    # fingerprint validation instead.
+    with pytest.raises(jobcore.ManagedBindingError) as invalid:
+        await gw.adopt_pending_job_host_key(
+            "rosi",
+            "q-v100",
+            "development",
+            "job-" + "0" * 32,
+            "not-a-fingerprint",
+            client=explicit_admin,
+        )
+    assert invalid.value.code == "invalid_fingerprint"

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import multiprocessing
 import socket
@@ -28,7 +29,8 @@ import time
 import pytest
 
 from compute_mcp import jobs
-from compute_mcp.config import parse_config
+from compute_mcp.auth import hash_token
+from compute_mcp.config import ClientConfig, parse_config
 from compute_mcp.jobs import (
     AdmissionDenied,
     JobManager,
@@ -43,6 +45,7 @@ from compute_mcp.jobs import (
 from compute_mcp.slurm_policy import (
     PlanInput,
     PolicyError,
+    build_policy_snapshot,
     resolve_effective_plan,
 )
 from test_quota_concurrency import (
@@ -773,6 +776,69 @@ def test_operator_cleanup_bucket_unchanged(tmp_path):
     assert blocked.retry_after is not None
     assert limiter.consume(
         "site", "A", "submissions", 1, now=102.0
+    ).allowed
+
+
+def test_reserved_operator_principal_requires_explicit_admin(tmp_path):
+    cfg, snapshot = snapshot_for(base_managed_raw())
+    # No configured client carries the reserved id: the internal pseudo
+    # principal keeps the reserved operator bucket and reserve.
+    assert jobs.operator_principal_allowed(snapshot, "operator") is True
+    internal = jobs.RateLimiter(
+        tmp_path / "internal", snapshot, operator_reserve=1
+    )
+    assert internal.consume(
+        "site", "operator", "submissions", 1, now=100.0
+    ).allowed
+    assert not internal.consume(
+        "site", "operator", "submissions", 1, now=101.0
+    ).allowed
+
+    # A hand-built non-admin client named operator must not inherit the
+    # reserved bucket or reserve by name alone.
+    operator_cfg = ClientConfig(
+        client_id="operator",
+        token_sha256=hash_token("operator-token"),
+        targets=("rosi",),
+        admin=False,
+        config_version=2,
+    )
+    denied_cfg = dataclasses.replace(
+        cfg,
+        clients={**cfg.clients, "operator": operator_cfg},
+        policy_snapshot=None,
+    )
+    denied_snapshot = build_policy_snapshot(denied_cfg)
+    assert jobs.operator_principal_allowed(denied_snapshot, "operator") is False
+    denied = jobs.RateLimiter(
+        tmp_path / "denied", denied_snapshot, operator_reserve=1
+    )
+    assert denied.consume(
+        "site", "operator", "submissions", 1, now=100.0
+    ).allowed
+    assert denied.consume(
+        "site", "operator", "submissions", 1, now=101.0
+    ).allowed
+
+    # Explicit admin=true with the reserved id restores the operator reserve.
+    admin_cfg = dataclasses.replace(
+        denied_cfg,
+        clients={
+            **denied_cfg.clients,
+            "operator": dataclasses.replace(operator_cfg, admin=True),
+        },
+        policy_snapshot=None,
+    )
+    admin_snapshot = build_policy_snapshot(admin_cfg)
+    assert jobs.operator_principal_allowed(admin_snapshot, "operator") is True
+    explicit = jobs.RateLimiter(
+        tmp_path / "explicit", admin_snapshot, operator_reserve=1
+    )
+    assert explicit.consume(
+        "site", "operator", "submissions", 1, now=100.0
+    ).allowed
+    assert not explicit.consume(
+        "site", "operator", "submissions", 1, now=101.0
     ).allowed
 
 

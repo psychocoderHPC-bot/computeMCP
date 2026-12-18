@@ -92,6 +92,31 @@ def test_v1_explicit_admin_flag_parsing_and_bool():
             parse_config(bad_raw)
 
 
+def test_v1_reserved_operator_client_requires_explicit_admin():
+    for admin in (None, False):
+        raw = base_raw()
+        entry = {"token": "operator-token", "targets": ["*"]}
+        if admin is not None:
+            entry["admin"] = admin
+        raw["clients"]["operator"] = entry
+        with pytest.raises(ConfigError, match="reserved operator client id"):
+            parse_config(raw)
+
+    raw = base_raw()
+    raw["clients"]["operator"] = {
+        "token": "operator-token",
+        "targets": ["*"],
+        "admin": True,
+    }
+    raw["clients"]["operator-lookalike"] = {
+        "token": "lookalike-token",
+        "targets": ["*"],
+    }
+    cfg = parse_config(raw)
+    assert cfg.clients["operator"].admin is True
+    assert cfg.clients["operator-lookalike"].admin is False
+    assert cfg.clients["operator-lookalike"].allow_all is True
+
 
 def test_v1_admin_only_client_not_misclassified_as_v2():
     from compute_mcp.auth import Authenticator, is_v2_client_config

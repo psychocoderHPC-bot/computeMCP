@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 from .config import TargetConfig
 from .jobs import (
-    OPERATOR_PRINCIPAL,
+    operator_principal_allowed,
     RATE_BUCKET_BY_OPERATION,
     REMOTE_COSTS,
     JobRecord,
@@ -3332,7 +3332,7 @@ class SlurmInspectionService:
         if store is None:
             raise _LocalUnavailable()
         records = self._store_records_for_inspection(store)
-        operator = principal == OPERATOR_PRINCIPAL
+        operator = operator_principal_allowed(snapshot, principal)
         visible_queues = set(
             _v2_visible_queue_names(
                 snapshot, principal, target, target_policy
@@ -3592,6 +3592,7 @@ class SlurmInspectionService:
     def _load_owned_record(
         self,
         store: JobStore,
+        snapshot: PolicySnapshot,
         principal: str,
         target: str,
         job_id: object,
@@ -3611,7 +3612,7 @@ class SlurmInspectionService:
         if record.target != target:
             raise _not_found()
         if (
-            principal != OPERATOR_PRINCIPAL
+            not operator_principal_allowed(snapshot, principal)
             and record.owner_client_id != principal
         ):
             raise _not_found()
@@ -3648,8 +3649,10 @@ class SlurmInspectionService:
         store = self._resolve_store()
         if store is None:
             raise _LocalUnavailable()
-        record = self._load_owned_record(store, principal, target, job_id)
-        operator = principal == OPERATOR_PRINCIPAL
+        record = self._load_owned_record(
+            store, snapshot, principal, target, job_id
+        )
+        operator = operator_principal_allowed(snapshot, principal)
         if not _record_visible(
             target_policy,
             client_policy,
@@ -3804,8 +3807,10 @@ class SlurmInspectionService:
         store = self._resolve_store()
         if store is None:
             raise _LocalUnavailable()
-        record = self._load_owned_record(store, principal, target, job_id)
-        operator = principal == OPERATOR_PRINCIPAL
+        record = self._load_owned_record(
+            store, snapshot, principal, target, job_id
+        )
+        operator = operator_principal_allowed(snapshot, principal)
         env_filter: str | None = context.get("environment")  # type: ignore[assignment]
         return self._prepare_diagnose_record(
             snapshot,
@@ -3862,7 +3867,8 @@ class SlurmInspectionService:
             client_policy,
             target,
             record,
-            operator=operator_request or principal == OPERATOR_PRINCIPAL,
+            operator=operator_request
+            or operator_principal_allowed(snapshot, principal),
             snapshot=snapshot,
             principal=principal,
             environment_filter=environment_filter,
@@ -4470,7 +4476,7 @@ async def diagnose_job(
         if not isinstance(record, JobRecord):
             raise _invalid("record must be a JobRecord")
         if (
-            principal != OPERATOR_PRINCIPAL
+            not operator_principal_allowed(snapshot, principal)
             and record.owner_client_id != principal
         ):
             raise _not_found()

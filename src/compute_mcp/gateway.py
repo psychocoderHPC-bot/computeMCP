@@ -7171,10 +7171,7 @@ class Gateway:
             raise HostKeyError(
                 f"target {name!r} is not a config v2 canonical queue target"
             )
-        if client is not None and not (
-            getattr(client, "is_admin", False)
-            or client.client_id == jobcore.OPERATOR_PRINCIPAL
-        ):
+        if client is not None and not getattr(client, "is_admin", False):
             raise HostKeyError(
                 f"target {name!r}: pending host-key binding requires an "
                 "operator/admin client"

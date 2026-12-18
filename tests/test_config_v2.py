@@ -2052,6 +2052,31 @@ def test_v2_stub_only_default_queue_rules_and_promotion_no_submission_grant():
         )
 
 
+def test_v2_reserved_operator_client_requires_explicit_admin():
+    for admin in (None, False):
+        raw = _v2_raw()
+        entry = {"token": "operator-token", "access": {}}
+        if admin is not None:
+            entry["admin"] = admin
+        raw["clients"]["operator"] = entry
+        with pytest.raises(ConfigError, match="reserved operator client id"):
+            parse_config(raw)
+
+    raw = _v2_raw()
+    raw["clients"]["operator"] = {
+        "token": "operator-token",
+        "admin": True,
+        "access": {},
+    }
+    raw["clients"]["operator-lookalike"] = {
+        "token": "lookalike-token",
+        "access": {},
+    }
+    cfg = parse_config(raw)
+    assert cfg.clients["operator"].admin is True
+    assert cfg.clients["operator-lookalike"].admin is False
+
+
 def test_v2_explicit_admin_client_identity_no_grant_widening():
     raw = _v2_raw()
     raw["clients"]["operator"] = {

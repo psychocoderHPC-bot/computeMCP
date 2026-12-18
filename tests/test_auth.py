@@ -750,3 +750,24 @@ def test_admin_only_v1_client_not_misclassified_as_v2():
     )
     assert v2_client.config_version == 2
     assert v2_client.job_limit("site") == 0
+
+
+def test_non_admin_operator_client_id_is_not_an_admin_principal():
+    auth = Authenticator(
+        {
+            "operator": ClientConfig(
+                client_id="operator",
+                token_sha256=hash_token("operator-token"),
+                targets=(),
+                allow_all=True,
+                admin=False,
+                config_version=2,
+            )
+        }
+    )
+    client = auth.authenticate_bearer("Bearer operator-token")
+    assert client.client_id == "operator"
+    assert client.allow_all is True
+    assert client.is_admin is False
+    with pytest.raises(ForbiddenTarget):
+        client.require_admin()

@@ -50,6 +50,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Protocol, Sequence
 
+from .config import RESERVED_OPERATOR_CLIENT_ID
+
 # ---------------------------------------------------------------------------
 # Job states and transitions
 # ---------------------------------------------------------------------------
@@ -208,8 +210,8 @@ def _coerce_preset_parent_chain(value: object) -> tuple[str, ...]:
 RATE_WINDOW_SECONDS = 60
 OPERATOR_RESERVE_PER_POOL_PER_MINUTE = 120
 RATE_BUCKETS = ("submissions", "inspections", "tests")
-OPERATOR_PRINCIPAL = "operator"
-OPERATOR_BUCKET = "operator"
+OPERATOR_PRINCIPAL = RESERVED_OPERATOR_CLIENT_ID
+OPERATOR_BUCKET = RESERVED_OPERATOR_CLIENT_ID
 
 #: Frozen remote cost table from the interface contract.
 REMOTE_COSTS: Mapping[str, int] = MappingProxyType(
@@ -2017,13 +2019,31 @@ def _policy_enabled_target(snapshot: Any, target: str) -> bool:
     )
 
 
+def operator_principal_allowed(snapshot: Any, principal: str) -> bool:
+    """Whether ``principal`` may use a reserved operator shortcut.
+
+    The reserved id is only privileged with an explicit admin identity: a
+    configured client carrying ``admin = true`` (the config loader rejects a
+    non-admin ``operator`` client), or the unconfigured internal
+    pseudo-principal used by legitimate local cleanup paths.  A hand-built
+    non-admin client entry named ``operator`` never qualifies by name alone.
+    """
+    if principal not in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
+        return False
+    cfg = getattr(snapshot, "config", None)
+    clients = getattr(cfg, "clients", None)
+    if isinstance(clients, Mapping) and principal in clients:
+        return getattr(clients[principal], "admin", False) is True
+    return True
+
+
 def _owner_bucket_for(snapshot: Any, principal: str, kind: str) -> str:
     # Only the reserved operator identity maps to the operator bucket.  An
     # administrator client with ``allow_all`` is still an ordinary creating
     # principal: charging its shared work to the operator bucket would exclude
     # it from that client's own pool resource limits.  Operator cleanup uses
     # the separate reserved rate-limit bucket and never needs a relabeled job.
-    if principal in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
+    if operator_principal_allowed(snapshot, principal):
         return OPERATOR_BUCKET
     return principal
 
@@ -2332,7 +2352,7 @@ def preset_job_record_authorized(
     clients = getattr(cfg, "clients", None) or {}
     if record.target not in targets:
         return False
-    if principal in (OPERATOR_PRINCIPAL, OPERATOR_BUCKET, "@operator"):
+    if operator_principal_allowed(snapshot, principal):
         return True
     client_cfg = clients.get(principal)
     if client_cfg is None or getattr(client_cfg, "admin", False) is not True:
@@ -5337,12 +5357,13 @@ class RateLimiter:
             return RateDecision(False, None, bucket, cost)
         cutoff = float(now) - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
-        limit = self._limit_for(pool_id, bucket, snapshot)
-        if principal == OPERATOR_PRINCIPAL:
+        policy_snapshot = snapshot if snapshot is not None else self._snapshot
+        limit = self._limit_for(pool_id, bucket, policy_snapshot)
+        if operator_principal_allowed(policy_snapshot, principal):
             operator_events = [
                 entry
                 for entry in retained
-                if entry["principal"] == OPERATOR_PRINCIPAL
+                if entry["principal"] == principal
                 and entry["bucket"] == bucket
             ]
             retry = self._retry_after_for(
@@ -5353,7 +5374,7 @@ class RateLimiter:
             retained.append(
                 {
                     "t": float(now),
-                    "principal": OPERATOR_PRINCIPAL,
+                    "principal": principal,
                     "bucket": bucket,
                     "cost": cost,
                 }
@@ -5374,7 +5395,7 @@ class RateLimiter:
         aggregate_events = [
             entry
             for entry in retained
-            if entry["principal"] != OPERATOR_PRINCIPAL
+            if not operator_principal_allowed(policy_snapshot, entry["principal"])
             and entry["bucket"] == bucket
         ]
         retry_values: list[int | None] = [

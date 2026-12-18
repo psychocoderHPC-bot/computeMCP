@@ -1959,3 +1959,121 @@ async def test_qe20_stub_test_grant_missing_pair_hidden_association_activation_n
         call.request.kind in INSPECT_OPERATIONS
         for call in env_promoted.transport.calls
     )
+
+
+async def test_reserved_operator_inspection_shortcut_requires_explicit_admin(
+    tmp_path,
+):
+    raw = copy.deepcopy(base_v2_raw())
+    raw["clients"]["operator"] = {
+        "token": "tok-operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    admin_snap = snapshot_for(raw)
+    rec_dev = make_job_record(
+        "alpaka",
+        request_id="operator-dev",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="600",
+    )
+    rec_bench = make_job_record(
+        "alpaka",
+        request_id="operator-bench",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="benchmark",
+        sid="601",
+    )
+    rec_foreign = make_job_record(
+        "restricted",
+        request_id="operator-foreign",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="benchmark",
+        sid="602",
+    )
+    store = MemoryStore([rec_dev, rec_bench, rec_foreign])
+    by_sid = {"600": rec_dev, "601": rec_bench, "602": rec_foreign}
+    rows = [
+        managed_job(rec_dev, scheduler_id="600"),
+        managed_job(rec_bench, scheduler_id="601"),
+        managed_job(rec_foreign, scheduler_id="602"),
+    ]
+
+    def handler(target, request):
+        if request.kind == "jobs":
+            return result(rows)
+        sid = request.filters.scheduler_id
+        return result([managed_accounting(by_sid[sid], scheduler_id=sid)])
+
+    transport = StubTransport(handler)
+    admin_env = make_service(
+        tmp_path / "admin",
+        snapshot=admin_snap,
+        transport=transport,
+        store=store,
+    )
+    clock = FakeClock()
+    admin_jobs = await admin_env.service.inspect(
+        admin_env.snapshot, "operator", "rosi", "jobs", now=clock.now()
+    )
+    assert {row["managed_job_id"] for row in admin_jobs.rows} == {
+        rec_dev.job_id,
+        rec_bench.job_id,
+        rec_foreign.job_id,
+    }
+    admin_accounting = await admin_env.service.inspect(
+        admin_env.snapshot,
+        "operator",
+        "rosi",
+        "accounting",
+        job_id=rec_foreign.job_id,
+        now=clock.now(),
+    )
+    assert admin_accounting.rows[0]["managed_job_id"] == rec_foreign.job_id
+
+    # Same id built without explicit admin must not satisfy the operator
+    # shortcut by name alone.
+    operator_cfg = dataclasses.replace(
+        admin_snap.config.clients["operator"], admin=False
+    )
+    denied_cfg = dataclasses.replace(
+        admin_snap.config,
+        clients={**admin_snap.config.clients, "operator": operator_cfg},
+        policy_snapshot=None,
+    )
+    denied_snap = build_policy_snapshot(denied_cfg)
+    denied_env = make_service(
+        tmp_path / "denied",
+        snapshot=denied_snap,
+        transport=transport,
+        store=store,
+    )
+    denied_jobs = await denied_env.service.inspect(
+        denied_env.snapshot, "operator", "rosi", "jobs", now=clock.now()
+    )
+    assert denied_jobs.rows == ()
+    for job_id in (rec_dev.job_id, rec_foreign.job_id):
+        with pytest.raises(PolicyError) as denied:
+            await denied_env.service.inspect(
+                denied_env.snapshot,
+                "operator",
+                "rosi",
+                "accounting",
+                job_id=job_id,
+                now=clock.now(),
+            )
+        assert denied.value.code == "not_found"
