@@ -1999,37 +1999,26 @@ async def test_gatewayctl_admin_commands_require_explicit_admin(tmp_path, capsys
 
 
 def _alias_config(*, granted_clients=("alpaka",)):
-    """Canonical v2 config with synthetic preset alias metadata attached.
+    """Canonical v2 config with a real locked preset definition and grants."""
+    import copy
 
-    Task B/C add ``preset_definitions`` / ``preset_grants`` to the loaded
-    config objects; attaching them here keeps the CLI surface tests runnable
-    before those branches are integrated.
-    """
-    from types import SimpleNamespace
+    from test_slurm_draft_v2 import base_v2_raw
 
-    from test_slurm_cli_v2 import canonical_v2_config
-
-    cfg = canonical_v2_config()
-    definitions = {
-        "rosi-short": SimpleNamespace(
-            alias="rosi-short",
-            target="rosi",
-            explicit_locks={
-                "slurm.sbatch.time": 30,
-                "allocation.nodes": 1,
-                "allocation.gpus-per-node": 1,
-            },
-        ),
+    raw = copy.deepcopy(base_v2_raw())
+    raw["presets"] = {
+        "rosi-short": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+            "allocation": {"nodes": 1, "gpus-per-node": 1},
+        }
     }
-    object.__setattr__(cfg, "preset_definitions", definitions)
-    for client_id, client in cfg.clients.items():
-        grants = (
-            {"rosi-short": SimpleNamespace(max_jobs=1)}
-            if client_id in granted_clients
-            else {}
-        )
-        object.__setattr__(client, "preset_grants", grants)
-    return cfg
+    for client_id in granted_clients:
+        raw["clients"][client_id]["presets"] = {
+            "rosi-short": {"max-jobs": 1}
+        }
+    return parse_config(raw)
 
 
 def test_parse_overrides_rejects_duplicates_raw_keys_and_normalizes_once(capsys):

@@ -1799,19 +1799,6 @@ def _public_job(
     return data
 
 
-@dataclass(frozen=True)
-class _SelectorResolution:
-    """Gateway view of a resolved alias selector (Task C shape-compatible)."""
-
-    selector: str
-    physical_target: str
-    preset_alias: str | None = None
-    binding: Any = None
-    grant: Any = None
-    fixed_pair: bool = False
-    resolved_preset: Any = None
-
-
 def validate_config_allocations(config: GatewayConfig) -> None:
     """Cross-check every target's enabled mappings against its manual options.
 
@@ -2046,16 +2033,7 @@ class Gateway:
         policy = self._preset_policy_for(snapshot)
         if policy is None:
             return None
-        getter = getattr(policy, "get_grant", None)
-        if callable(getter):
-            try:
-                return getter(principal, alias)
-            except Exception:  # noqa: BLE001 - non-enumerating fallback
-                return None
-        grants = getattr(policy, "grants", None)
-        if isinstance(grants, Mapping):
-            return grants.get((principal, alias))
-        return None
+        return policy.get_grant(principal, alias)
 
     def _preset_anchor_authorized(
         self, snapshot, principal: str, physical_target: str, grant: object
@@ -2101,11 +2079,8 @@ class Gateway:
         policy = self._preset_policy_for(snapshot)
         if policy is None:
             return {}
-        discovery = getattr(policy, "discovery_for", None)
-        if not callable(discovery):
-            return {}
         try:
-            result = discovery(snapshot, principal, physical_target)
+            result = policy.discovery_for(snapshot, principal, physical_target)
         except Exception:  # noqa: BLE001 - discovery is non-enumerating
             return {}
         return {
@@ -2135,36 +2110,35 @@ class Gateway:
         self, name: str, client: Client | None, operation: str
     ) -> None:
         snapshot = self._policy_snapshot()
-        if resolved := self._preset_resolved(snapshot, name):
-            auth_client = client
-            if auth_client is None:
-                try:
-                    auth_client = self._operator_client()
-                except Exception:  # noqa: BLE001 - unknown operator identity
-                    auth_client = None
-            _resolved, _grant, authorized = self._preset_selector_authorization(
-                snapshot, auth_client, name
-            )
-            if authorized:
-                raise PolicyDenied(
-                    "operation denied for preset alias",
-                    code="operation_denied",
-                )
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
+        if self._preset_resolved(snapshot, name) is None:
+            return
+        auth_client = client
+        if auth_client is None:
+            try:
+                auth_client = self._operator_client()
+            except Exception:  # noqa: BLE001 - unknown operator identity
+                auth_client = None
+        principal = auth_client.client_id if auth_client is not None else ""
+        if not principal:
+            raise PolicyError("not_found", "the requested object is not available")
+        from .slurm_policy import resolve_selector
+
+        resolve_selector(
+            snapshot,
+            principal,
+            name,
+            kind="private",
+            mode="inspect",
+            operation=operation,
+        )
+        # A known alias is never an allowed surface; resolve_selector raises
+        # either operation_denied or not_found above.
+        raise PolicyError("not_found", "the requested object is not available")
 
     def _deny_alias_operation(
         self, name: str, client: Client | None, operation: str
     ) -> None:
         self._deny_alias_surface(name, client, operation)
-
-    def _policy_has_selector_resolution(self) -> bool:
-        try:
-            from . import slurm_policy as sp
-        except Exception:  # noqa: BLE001
-            return False
-        return callable(getattr(sp, "resolve_selector", None))
 
     def _resolve_alias_selector(
         self,
@@ -2177,109 +2151,20 @@ class Gateway:
         operation: str = "preview",
         principal: str | None = None,
     ):
-        if self._policy_has_selector_resolution():
-            from . import slurm_policy as sp
+        from .slurm_policy import resolve_selector
 
-            principal_v = (
-                principal
-                if isinstance(principal, str) and principal
-                else self._principal_for_managed(client)
-            )
-            return sp.resolve_selector(
-                snapshot,
-                principal_v,
-                selector,
-                kind=kind,
-                mode=mode,
-                operation=operation,
-            )
-        if isinstance(principal, str) and principal:
-            resolved = self._preset_resolved(snapshot, selector)
-            grant = (
-                self._preset_grant(snapshot, principal, selector)
-                if resolved is not None
-                else None
-            )
-            authorized = bool(
-                resolved is not None
-                and self._preset_anchor_authorized(
-                    snapshot, principal, resolved.target, grant
-                )
-            )
-        else:
-            resolved, grant, authorized = self._preset_selector_authorization(
-                snapshot, client, selector
-            )
-        if resolved is None:
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
-        denied = (
-            kind == "shared"
-            or mode in ("test", "shared_create")
-            or operation not in ("preview", "submit", "use")
+        principal_v = (
+            principal
+            if isinstance(principal, str) and principal
+            else self._principal_for_managed(client)
         )
-        if denied:
-            if authorized:
-                raise PolicyDenied(
-                    "operation denied for preset alias",
-                    code="operation_denied",
-                )
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
-        if not authorized:
-            raise PolicyError(
-                "not_found", "the requested object is not available"
-            )
-        policy = self._preset_policy_for(snapshot)
-        resolved_choices = None
-        if policy is not None and not bool(
-            getattr(resolved, "is_fixed_pair", False)
-        ):
-            principal_v = (
-                principal
-                if isinstance(principal, str) and principal
-                else (client.client_id if client is not None else "")
-            )
-            discovery = self._preset_discovery_map(
-                snapshot, principal_v, resolved.target
-            )
-            entry = discovery.get(resolved.alias)
-            if isinstance(entry, Mapping):
-                resolved_choices = entry.get("permitted_choices")
-            if not resolved_choices:
-                raise PolicyError(
-                    "not_found", "the requested object is not available"
-                )
-        try:
-            from . import presets as presetcore
-
-            binding = presetcore.make_preset_binding(resolved)
-        except Exception:  # noqa: BLE001 - pure data fallback
-            binding = type(
-                "PresetBindingView",
-                (),
-                {
-                    "alias": resolved.alias,
-                    "target": resolved.target,
-                    "locks": dict(getattr(resolved, "locks", {}) or {}),
-                    "lock_paths": tuple(getattr(resolved, "lock_paths", ()) or ()),
-                    "binding_digest": getattr(resolved, "binding_digest", None),
-                    "lock_digest": getattr(resolved, "lock_digest", None),
-                    "parent_chain": tuple(
-                        getattr(resolved, "parent_chain", ()) or ()
-                    ),
-                },
-            )()
-        return _SelectorResolution(
-            selector=selector,
-            physical_target=resolved.target,
-            preset_alias=resolved.alias,
-            binding=binding,
-            grant=grant,
-            fixed_pair=bool(getattr(resolved, "is_fixed_pair", False)),
-            resolved_preset=resolved,
+        return resolve_selector(
+            snapshot,
+            principal_v,
+            selector,
+            kind=kind,
+            mode=mode,
+            operation=operation,
         )
 
     @staticmethod
@@ -2305,180 +2190,6 @@ class Gateway:
             extra["raw_supplied"] = dict(raw_supplied)
         return extra
 
-    @staticmethod
-    def _wrap_alias_plan(plan, request, resolution):
-        Proxy = type("GatewayAliasPlan", (type(plan),), {})
-        proxy = object.__new__(Proxy)
-        proxy.__dict__.update(plan.__dict__)
-        binding = getattr(resolution, "binding", None)
-        locks = dict(getattr(binding, "locks", {}) or {})
-        object.__setattr__(proxy, "selector", request.target)
-        object.__setattr__(
-            proxy, "preset_alias", getattr(resolution, "preset_alias", None)
-        )
-        object.__setattr__(proxy, "preset_locks", locks)
-        object.__setattr__(
-            proxy,
-            "preset_binding_digest",
-            getattr(binding, "binding_digest", None),
-        )
-        object.__setattr__(
-            proxy,
-            "preset_lock_digest",
-            getattr(binding, "lock_digest", None),
-        )
-        object.__setattr__(
-            proxy,
-            "preset_parent_chain",
-            tuple(getattr(binding, "parent_chain", ()) or ()),
-        )
-        return proxy
-
-    def _preset_fallback_plan(
-        self,
-        snapshot,
-        request: PlanInput,
-        mode: str,
-        resolution,
-        *,
-        supplied_fields: frozenset[str] | None = None,
-        raw_supplied: Mapping[str, object] | None = None,
-    ):
-        """Transitional plan path until Task C adds policy-level alias injection.
-
-        Used only when ``slurm_policy.resolve_selector`` is absent.  It applies
-        the declarative preset locks from the resolved binding before the normal
-        physical planner and attaches the additive selector identity.
-        """
-        from . import presets as presetcore
-
-        resolved = getattr(resolution, "resolved_preset", None)
-        locks = dict(getattr(resolution, "binding", None).locks) if getattr(
-            resolution, "binding", None
-        ) is not None else {}
-        supplied = (
-            frozenset(supplied_fields)
-            if supplied_fields
-            else frozenset(
-                [
-                    name
-                    for name, present in (
-                        ("queue", request.queue is not None),
-                        ("environment", request.environment is not None),
-                        ("walltime", request.walltime is not None),
-                    )
-                    if present
-                ]
-                + [f"overrides.{key}" for key in (request.overrides or {})]
-            )
-        )
-        raw = dict(raw_supplied or {})
-
-        def compare_and_check(path: str, supplied_key: str, value: object) -> object:
-            lock_value = locks.get(path)
-            if lock_value is None:
-                return value
-            if supplied_key in supplied:
-                raw_value = raw.get(supplied_key, value)
-                equal, normalized, reason = presetcore.compare_lock_value(
-                    path, raw_value, lock_value
-                )
-                if not equal:
-                    raise self._preset_locked_error(
-                        path, reason or "value_conflict"
-                    )
-                return lock_value
-            return lock_value
-
-        effective_queue = compare_and_check("queue", "queue", request.queue)
-        effective_environment = compare_and_check(
-            "environment", "environment", request.environment
-        )
-        effective_walltime = request.walltime
-        time_lock = locks.get("slurm.sbatch.time")
-        if time_lock is not None:
-            if "walltime" in supplied:
-                raw_time = raw.get("walltime", request.walltime)
-                equal, _normalized, reason = presetcore.compare_lock_value(
-                    "slurm.sbatch.time", raw_time, time_lock
-                )
-                if not equal:
-                    raise self._preset_locked_error(
-                        "slurm.sbatch.time", reason or "value_conflict"
-                    )
-            try:
-                effective_walltime = format_duration_minutes(int(time_lock))
-            except ConfigError as exc:
-                raise self._preset_locked_error(
-                    "slurm.sbatch.time", "invalid_value"
-                ) from exc
-        effective_overrides = dict(request.overrides or {})
-        for path, lock_value in sorted(locks.items()):
-            if path == "slurm.sbatch.time" or path not in presetcore.PRESET_REQUEST_LOCK_PATHS:
-                continue
-            override_key = presetcore.override_key_for_lock_path(path)
-            if override_key is None:
-                continue
-            supplied_key = f"overrides.{override_key}"
-            if supplied_key in supplied:
-                raw_value = raw.get(
-                    supplied_key, effective_overrides.get(override_key)
-                )
-                equal, _normalized, reason = presetcore.compare_lock_value(
-                    path, raw_value, lock_value
-                )
-                if not equal:
-                    raise self._preset_locked_error(
-                        path, reason or "value_conflict"
-                    )
-            effective_overrides[override_key] = lock_value
-        physical_request = PlanInput(
-            principal=request.principal,
-            target=resolution.physical_target,
-            kind=request.kind,
-            queue=effective_queue,
-            environment=effective_environment,
-            walltime=effective_walltime,
-            overrides=effective_overrides,
-            root_mode=request.root_mode,
-            home=request.home,
-            request_id=request.request_id,
-        )
-        plan = resolve_effective_plan(snapshot, physical_request, mode=mode)
-        self._verify_fallback_preset_locks(plan, resolution, request.target)
-        return self._wrap_alias_plan(plan, request, resolution), physical_request
-
-    def _verify_fallback_preset_locks(self, plan, resolution, selector: str) -> None:
-        binding = getattr(resolution, "binding", None)
-        locks = dict(getattr(binding, "locks", {}) or {})
-        if getattr(plan, "target", None) != resolution.physical_target:
-            raise self._preset_locked_error("target", "planner_mismatch")
-        if "queue" in locks and plan.queue != locks["queue"]:
-            raise self._preset_locked_error("queue", "planner_mismatch")
-        if "environment" in locks and getattr(plan, "environment", None) != locks["environment"]:
-            raise self._preset_locked_error("environment", "planner_mismatch")
-        if "slurm.sbatch.time" in locks and int(plan.walltime_minutes) != int(locks["slurm.sbatch.time"]):
-            raise self._preset_locked_error("slurm.sbatch.time", "planner_mismatch")
-        resources = plan.resources
-        nodes = int(getattr(resources, "nodes", 0))
-        if "allocation.nodes" in locks and nodes != int(locks["allocation.nodes"]):
-            raise self._preset_locked_error("allocation.nodes", "planner_mismatch")
-        if "allocation.mode" in locks and plan.allocation_mode != locks["allocation.mode"]:
-            raise self._preset_locked_error("allocation.mode", "planner_mismatch")
-        if nodes <= 0:
-            raise self._preset_locked_error("allocation.nodes", "planner_mismatch")
-        for lock_path, attr_name in (
-            ("allocation.gpus-per-node", "gpus"),
-            ("allocation.cpus-per-node", "cpus"),
-            ("allocation.mem-per-node", "memory_mib"),
-        ):
-            if lock_path in locks:
-                total = int(getattr(resources, attr_name, 0))
-                if total % nodes != 0 or total // nodes != int(locks[lock_path]):
-                    raise self._preset_locked_error(
-                        lock_path, "planner_mismatch"
-                    )
-
     def _resolve_plan_for_selector(
         self,
         snapshot,
@@ -2489,18 +2200,9 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
     ):
-        if resolution is None:
-            return resolve_effective_plan(snapshot, request, mode=mode), request
-        if self._policy_has_selector_resolution():
-            return resolve_effective_plan(snapshot, request, mode=mode), request
-        return self._preset_fallback_plan(
-            snapshot,
-            request,
-            mode,
-            resolution,
-            supplied_fields=supplied_fields,
-            raw_supplied=raw_supplied,
-        )
+        # The integrated policy resolver owns alias selector resolution, lock
+        # injection and lock verification for both physical and alias targets.
+        return resolve_effective_plan(snapshot, request, mode=mode), request
 
     def _client_may_access_target(self, client: Client | None, name: str) -> bool:
         if client is None:
@@ -2928,27 +2630,20 @@ class Gateway:
         admin_control: bool = False,
         operation: str = "use",
     ) -> bool:
-        if client is None:
+        if client is None or snapshot is None:
             return False
-        helper = getattr(jobcore, "preset_job_record_authorized", None)
-        if callable(helper) and snapshot is not None:
-            try:
-                return bool(
-                    helper(
-                        snapshot,
-                        record,
-                        principal=client.client_id,
-                        admin_control=admin_control,
-                        operation=operation,
-                    )
+        try:
+            return bool(
+                jobcore.preset_job_record_authorized(
+                    snapshot,
+                    record,
+                    principal=client.client_id,
+                    admin_control=admin_control,
+                    operation=operation,
                 )
-            except Exception:  # noqa: BLE001 - fail closed
-                return False
-        if self._record_stored_preset_alias(record) is None:
+            )
+        except Exception:  # noqa: BLE001 - fail closed
             return False
-        if admin_control and getattr(client, "is_admin", False):
-            return True
-        return getattr(record, "owner_client_id", None) == client.client_id
 
     def _private_job_visible(
         self,
@@ -3891,8 +3586,6 @@ class Gateway:
                 intent_digest=record.intent_digest,
                 plan_digest=record.plan_digest,
             )
-            if is_preset_record and resolution is not None:
-                rebased = self._wrap_alias_plan(rebased, request, resolution)
             try:
                 rendered = slurm_bind_submit_rendering(
                     rebased,

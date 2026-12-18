@@ -4,10 +4,9 @@
 """Schema-4 durable preset jobs, accounting, quota, dispatch and visibility.
 
 The fixtures build frozen preset definitions/grants directly through
-``compute_mcp.presets`` and attach them to a real config-v2 snapshot.  A fake
-resolver mirrors the Task-C selector resolution contract for alias plans while
-delegating physical planning to the real planner; no scheduler or network is
-touched.
+``compute_mcp.presets`` and attach them to a real config-v2 snapshot.  Alias
+plans are resolved through the integrated policy resolver end-to-end; no
+scheduler or network is touched.
 """
 
 from __future__ import annotations
@@ -202,121 +201,17 @@ def _alias_request(
     )
 
 
-def _fake_alias_resolve(snapshot, request, *, mode):
-    if not isinstance(request, PlanInput):
-        return _REAL_RESOLVE(snapshot, request, mode=mode)
-    alias = request.target
-    presets_obj = getattr(snapshot, "presets", None)
-    definitions = (
-        getattr(presets_obj, "definitions", {}) or {}
-        if presets_obj is not None
-        else {}
-    )
-    if alias not in definitions:
-        if alias in snapshot.config.targets:
-            return _REAL_RESOLVE(snapshot, request, mode=mode)
-        raise PolicyError("not_found", "the requested object is not available")
-    resolved = definitions[alias]
-    binding = make_preset_binding(resolved)
-    grant = presets_obj.get_grant(request.principal, alias)
-    if grant is None or grant.max_jobs <= 0:
-        raise PolicyError("not_found", "the requested object is not available")
-    client_policy = snapshot.clients.get(request.principal)
-    access = (
-        client_policy.access.get(resolved.target)
-        if client_policy is not None
-        else None
-    )
-    if access is None or access.max_jobs <= 0:
-        raise PolicyError("operation_denied", "target access denied")
-    queue = (
-        request.queue if request.queue is not None else resolved.queue
-    )
-    environment = (
-        request.environment
-        if request.environment is not None
-        else resolved.environment
-    )
-    if resolved.queue is not None and queue != resolved.queue:
-        raise PolicyError(
-            "preset_locked",
-            "request conflicts with a locked preset value at queue",
-        )
-    if (
-        resolved.environment is not None
-        and environment != resolved.environment
-    ):
-        raise PolicyError(
-            "preset_locked",
-            "request conflicts with a locked preset value at environment",
-        )
-    if queue is None or environment is None:
-        raise PolicyError("invalid_request", "queue and environment are required")
-    entry = SP.queue_access(client_policy, resolved.target, queue)
-    fixed_pair = (
-        resolved.queue is not None and resolved.environment is not None
-    )
-    if fixed_pair:
-        if entry is not None and not SP.environment_granted(
-            client_policy, resolved.target, queue, environment
-        ):
-            raise PolicyError("operation_denied", "target access denied")
-    else:
-        if entry is None or not SP.environment_granted(
-            client_policy, resolved.target, queue, environment
-        ):
-            raise PolicyError("operation_denied", "target access denied")
-    walltime = request.walltime
-    if walltime is None and "slurm.sbatch.time" in resolved.locks:
-        minutes = int(resolved.locks["slurm.sbatch.time"])
-        walltime = f"{minutes // 60:02d}:{minutes % 60:02d}:00"
-    overrides = dict(request.overrides or {})
-    for key, path in (
-        ("nodes", "allocation.nodes"),
-        ("gpus-per-node", "allocation.gpus-per-node"),
-        ("cpus-per-node", "allocation.cpus-per-node"),
-        ("mem-per-node", "allocation.mem-per-node"),
-    ):
-        if path in resolved.locks and key not in overrides:
-            overrides[key] = resolved.locks[path]
-    direct_request = PlanInput(
-        principal="A",
-        target=resolved.target,
-        kind="private",
-        queue=queue,
-        environment=environment,
-        walltime=walltime,
-        overrides=overrides,
-        root_mode=request.root_mode,
-        home=request.home,
-        request_id=request.request_id,
-    )
-    base = _REAL_RESOLVE(snapshot, direct_request, mode=mode)
-    plan = copy.copy(base)
-    attrs = (
-        ("principal", request.principal),
-        ("selector", alias),
-        ("preset_alias", alias),
-        ("preset_binding_digest", binding.binding_digest),
-        ("preset_lock_digest", binding.lock_digest),
-        ("preset_parent_chain", binding.parent_chain),
-        ("preset_locks", dict(resolved.locks)),
-    )
-    for name, value in attrs:
-        object.__setattr__(plan, name, value)
-    return plan
-
-
 def _alias_plan(snapshot, principal, alias, request_id, **kwargs):
     request = _alias_request(principal, alias, request_id, **kwargs)
-    plan = _fake_alias_resolve(snapshot, request, mode="submit")
+    plan = _REAL_RESOLVE(snapshot, request, mode="submit")
     return request, plan
 
 
 @pytest.fixture
-def alias_resolver(monkeypatch):
-    monkeypatch.setattr(SP, "resolve_effective_plan", _fake_alias_resolve)
-    return _fake_alias_resolve
+def alias_resolver():
+    # The integrated resolver handles alias selectors natively; the fixture is
+    # retained for test signatures and returns the real resolver entry point.
+    return _REAL_RESOLVE
 
 
 def _settings_factory(record: JobRecord, plan) -> dict[str, str]:
@@ -709,7 +604,7 @@ def test_open_alias_requires_direct_pair_and_uses_direct_queue_cap(
         snapshot, ci_req, ci_plan, now=1000.0, settings_factory=_settings_factory
     )
     assert ci_adm.status == "denied"
-    assert ci_adm.code == "operation_denied"
+    assert ci_adm.code == "not_found"
     assert ci_store.scan() == []
 
     # A's open alias uses the direct q1 queue cap shared with direct jobs.
@@ -1253,7 +1148,6 @@ def _alias_race_worker(
     result_path: str,
     now: float,
 ) -> None:
-    SP.resolve_effective_plan = _fake_alias_resolve
     cfg = parse_config(raw)
     snapshot = copy.copy(cfg.policy_snapshot)
     object.__setattr__(
@@ -1263,7 +1157,7 @@ def _alias_race_worker(
     )
     store = JobStore(state_root)
     request = _alias_request("CI", "short", request_id)
-    plan = _fake_alias_resolve(snapshot, request, mode="submit")
+    plan = _REAL_RESOLVE(snapshot, request, mode="submit")
     barrier.wait(timeout=20)
     try:
         admission = store.reserve_intent(

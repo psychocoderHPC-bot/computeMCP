@@ -776,6 +776,7 @@ def test_p01_legacy_request_and_v1_preset_tables_rejected():
                 "remote_port": 2222,
                 "user": "agent",
                 "host_key_sha256": PIN_A,
+                "native_access": True,
             }
         },
         "clients": {"alpaka": {"token": "secret", "targets": ["hal"]}},

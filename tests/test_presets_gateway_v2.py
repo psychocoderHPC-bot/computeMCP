@@ -138,10 +138,20 @@ def _synthetic_preset_record(*, job_id, owner="restricted", alias="rosi-short"):
         owner_client_id=owner,
         target="rosi",
         kind="private",
-        schema_version=3,
+        schema_version=4,
         queue="q-v100",
         partition="gpu-v100-int",
         environment="development",
+        deployment_id="rosi/queues/q-v100/environments/development",
+        deployment_identity={
+            "deployment_id": "rosi/queues/q-v100/environments/development"
+        },
+        recipe_build_revision="sha256:" + "5" * 64,
+        requested_selectors={
+            "queue": {"named": "q-v100"},
+            "environment": {"named": "development"},
+            "target": {"named": alias},
+        },
         resources=ResourceVector(
             nodes=1, gpus=1, cpus=12, memory_mib=75000
         ),
@@ -151,12 +161,12 @@ def _synthetic_preset_record(*, job_id, owner="restricted", alias="rosi-short"):
         policy_revision="rev-test",
         state=jobcore.PENDING,
         charged=True,
+        selector=alias,
+        preset_alias=alias,
+        preset_binding_digest="sha256:" + "3" * 64,
+        preset_lock_digest="sha256:" + "4" * 64,
+        preset_parent_chain=(alias,),
     )
-    record.preset_alias = alias
-    record.selector = alias
-    record.preset_binding_digest = "sha256:" + "3" * 64
-    record.preset_lock_digest = "sha256:" + "4" * 64
-    record.preset_parent_chain = (alias,)
     return record
 
 
