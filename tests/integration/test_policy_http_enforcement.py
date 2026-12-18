@@ -528,6 +528,7 @@ async def test_p05_policy_change_preview_dispatch_pending_test_replay_draft_expo
             assert resp.status == 200, await resp.text()
             calls = len(env.helper.requests)
             revoked = H.managed_raw(tmp_path)
+            revoked["clients"]["A"]["access"]["rosi"]["shared-create"] = False
             revoked["clients"]["A"]["access"]["rosi"]["queues"] = {
                 "long": {
                     "environments": ["development"],

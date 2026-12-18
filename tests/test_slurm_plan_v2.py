@@ -992,10 +992,13 @@ def _canonical_example_a_raw() -> dict:
         },
         "targets": {
             "rosi": {
-                "transport": "direct",
+                "transport": "tunnel",
+                "ssh_targets": ["rosi"],
                 "user": "site-login",
                 "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
                 "cluster_id": "rosi-cluster",
+                "bundle": {"source": "computemcp-container"},
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/operator/computemcp",

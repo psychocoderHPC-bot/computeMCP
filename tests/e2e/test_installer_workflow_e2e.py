@@ -23,8 +23,6 @@ async def test_d05_operator_preview_apply_through_cli_and_real_loader_config_unc
     tmp_path,
 ):
     raw = H.managed_raw(tmp_path)
-    raw["targets"]["rosi"].pop("bundle", None)
-    raw["targets"]["rosi"].pop("client_key", None)
     for queue in raw["targets"]["rosi"]["queues"].values():
         test_policy = queue.get("test")
         if isinstance(test_policy, dict):

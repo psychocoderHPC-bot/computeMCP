@@ -104,8 +104,11 @@ def v2_stage_raw(stages: dict) -> dict:
         },
         "targets": {
             "site": {
-                "transport": "direct",
+                "transport": "tunnel",
+                "ssh_targets": ["site"],
                 "user": "agent",
+                "client_key": "/tmp/does-not-exist-key",
+                "bundle": {"source": "computemcp-container"},
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/operator/computemcp",

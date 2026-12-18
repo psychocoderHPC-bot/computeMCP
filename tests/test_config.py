@@ -2293,3 +2293,70 @@ def test_mapping_cpus_per_node_total_ntasks_depends_on_node_bound():
     for options in ({"ntasks": 3}, {"ntasks": 4}, {"ntasks-per-node": 2}):
         with pytest.raises(ConfigError, match="one task per node"):
             parse_config(raw_with(options))
+
+
+# -- strict TOML type and range validation ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r["server"].__setitem__("allow_enrollment", "false"),
+        lambda r: r["server"].__setitem__("port", True),
+        lambda r: r["server"].__setitem__("port", 0),
+        lambda r: r["server"].__setitem__("port", 65536),
+        lambda r: r["server"].__setitem__("max_body_bytes", "1"),
+        lambda r: r["server"].__setitem__("enroll_max_pending", True),
+        lambda r: r["ssh"].__setitem__("internal_port_min", True),
+        lambda r: r["ssh"].__setitem__("internal_port_max", 70000),
+        lambda r: r["ssh"].__setitem__("connect_timeout", "10"),
+        lambda r: r["sessions"].__setitem__("max_per_client", True),
+        lambda r: r["sessions"].__setitem__("idle_timeout", "5"),
+        lambda r: r["auth"].__setitem__("token_file", 5),
+        lambda r: r["clients"]["alpaka"].__setitem__("label", 5),
+        lambda r: r["clients"]["alpaka"].__setitem__("token", 5),
+        lambda r: r["clients"]["alpaka"].__setitem__("token_hash", 5),
+        lambda r: r["targets"]["hal"].__setitem__("interactive_auth", "false"),
+        lambda r: r["targets"]["hal"].__setitem__("auto_connect", "false"),
+        lambda r: r["targets"]["hal"].__setitem__("remote_port", True),
+        lambda r: r["targets"]["hal"].__setitem__("remote_port", 70000),
+        lambda r: r["targets"]["hal"].__setitem__("ssh_targets", "hal"),
+        lambda r: r["targets"]["hal"].__setitem__("provision_command", "/bin/x"),
+        lambda r: r["targets"]["hal"].__setitem__("close_command", "scancel"),
+        lambda r: r["targets"]["hal"].__setitem__("connect_command", "/bin/up"),
+        lambda r: r["targets"]["hal"].__setitem__(
+            "host_key_algorithms", "ssh-ed25519"
+        ),
+        lambda r: r["targets"]["hal"].__setitem__("connect_backoff_initial", "1"),
+        lambda r: r["targets"]["hal"].__setitem__(
+            "container", {"runtime": "apptainer", "sandbox": "false"}
+        ),
+        lambda r: r["targets"]["hal"].__setitem__(
+            "container", {"runtime": "apptainer", "gpus": "nvidia"}
+        ),
+    ],
+)
+def test_strict_toml_types_reject_coercion_and_wrong_ranges_v1(mutate):
+    raw = base_raw()
+    raw.setdefault("ssh", {})
+    raw.setdefault("sessions", {})
+    mutate(raw)
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+
+def test_strict_toml_root_and_target_command_arrays_reject_strings():
+    raw = base_raw()
+    raw["server"] = "not-a-table"
+    with pytest.raises(ConfigError, match="server"):
+        parse_config(raw)
+
+    raw = base_raw()
+    raw["targets"]["hal"]["provision_command"] = "/bin/x"
+    with pytest.raises(ConfigError, match=r"provision_command.*array of strings"):
+        parse_config(raw)
+
+    raw = base_raw()
+    raw["targets"]["hal"]["ssh_targets"] = "hal"
+    with pytest.raises(ConfigError, match=r"ssh_targets.*array of strings"):
+        parse_config(raw)

@@ -2666,3 +2666,210 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
         mode="test_only",
     )
     assert parsed_test["constraint"] == "gpu"
+
+
+# -- R13 TOML schema hardening regressions -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r.setdefault("server", {}).__setitem__(
+            "allow_enrollment", "false"
+        ),
+        lambda r: r.setdefault("server", {}).__setitem__("port", True),
+        lambda r: r.setdefault("server", {}).__setitem__("port", 0),
+        lambda r: r.setdefault("server", {}).__setitem__("port", 65536),
+        lambda r: r.setdefault("sessions", {}).__setitem__(
+            "max_per_client", True
+        ),
+        lambda r: r.setdefault("ssh", {}).__setitem__(
+            "internal_port_min", "31000"
+        ),
+        lambda r: r.setdefault("auth", {}).__setitem__("token_file", 123),
+        lambda r: r["clients"]["ci"].__setitem__("label", 3),
+        lambda r: r["targets"]["site"].__setitem__("interactive_auth", "false"),
+        lambda r: r["targets"]["site"].__setitem__("auto_connect", "false"),
+        lambda r: r["targets"]["site"].__setitem__("auto_connect", 0),
+        lambda r: r["targets"]["site"].__setitem__("ssh_targets", "site"),
+        lambda r: r["targets"]["site"].__setitem__(
+            "provision_command", "/bin/prov"
+        ),
+        lambda r: r["targets"]["site"].__setitem__("close_command", "scancel"),
+        lambda r: r["targets"]["site"].__setitem__(
+            "connect_command", "/bin/up"
+        ),
+        lambda r: r["targets"]["site"].__setitem__(
+            "host_key_algorithms", "ssh-ed25519"
+        ),
+        lambda r: r["targets"]["site"].__setitem__("remote_port", True),
+        lambda r: r["targets"]["site"]["container"].__setitem__(
+            "sandbox", "false"
+        ),
+        lambda r: r["targets"]["site"]["container"].__setitem__(
+            "gpus", "nvidia"
+        ),
+        lambda r: r["targets"]["site"]["container"].__setitem__(
+            "cpus", True
+        ),
+        lambda r: r["targets"]["site"]["bundle"].__setitem__(
+            "auto-deploy", "false"
+        ),
+        lambda r: r["targets"]["site"]["bundle"].__setitem__(
+            "provision-env", "module load apptainer"
+        ),
+    ],
+)
+def test_v2_strict_toml_types_reject_coercion_and_wrong_ranges(mutate):
+    raw = _v2_raw()
+    mutate(raw)
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+
+def test_v2_canonical_runnable_target_requires_bundle_and_stub_only_does_not():
+    raw = _v2_raw()
+    raw["targets"]["site"].pop("bundle")
+    with pytest.raises(ConfigError, match=r"bundle"):
+        parse_config(raw)
+
+    # Discovery-only stub queues are not runnable; they do not require a
+    # bundle and must not advertise submit/preview capabilities.
+    raw = _v2_raw()
+    target = raw["targets"]["site"]
+    target.pop("bundle")
+    target["queues"] = {"q-stub": {}}
+    target["slurm"].pop("default-queue")
+    raw["clients"]["ci"]["access"]["site"] = {
+        "queues": {"q-stub": {}},
+    }
+    config = parse_config(raw)
+    caps = config.policy_snapshot.capabilities("ci", "site")
+    assert "submit" not in caps.operations
+    assert "preview" not in caps.operations
+
+
+def test_v2_pool_partition_cap_must_name_a_queue_or_stub_partition():
+    # A stub partition is a legitimate target for a pool partition cap.
+    raw = _v2_raw()
+    raw["resource_pools"]["pool"]["partitions"] = {
+        "gpu-next": {"max-active-jobs": 1}
+    }
+    assert parse_config(raw).resource_pools["pool"].partitions["gpu-next"]
+
+    # A typo fails at config load instead of silently leaving the root cap.
+    raw = _v2_raw()
+    raw["resource_pools"]["pool"]["partitions"] = {
+        "p1-typo": {"max-active-jobs": 1}
+    }
+    with pytest.raises(ConfigError, match=r"p1-typo"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("storage-root", "/scratch/../x"),
+        ("storage-root", "scratch/x"),
+        ("storage-root", "/scratch//x"),
+        ("storage-root", "/scratch/./x"),
+        ("storage-root", "/scratch/$HOME/x"),
+    ],
+)
+def test_v2_canonical_storage_root_validated_at_config_load(field, value):
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"][field] = value
+    with pytest.raises(ConfigError, match="storage-root"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["homes", "/scratch/../homes", "/scratch//homes", "/scratch/./homes"],
+)
+def test_v2_canonical_home_base_validated_at_config_load(value):
+    raw = _v2_raw()
+    raw["targets"]["site"]["home_base"] = value
+    with pytest.raises(ConfigError, match="home_base"):
+        parse_config(raw)
+
+
+def test_v2_canonical_deployment_paths_normalize_trailing_slash():
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["storage-root"] = (
+        "/scratch/operator/computemcp/"
+    )
+    raw["targets"]["site"]["home_base"] = "/scratch/operator/homes/"
+    target = parse_config(raw).targets["site"]
+    assert target.container.storage_root == "/scratch/operator/computemcp"
+    assert target.home_base == "/scratch/operator/homes"
+
+
+def _shared_create_valid_raw() -> dict:
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["shared-queue"] = "q1"
+    raw["clients"]["ci"]["access"]["site"]["shared-create"] = True
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["shared-use"] = True
+    return raw
+
+
+def test_v2_shared_create_valid_combination_and_invalid_combinations():
+    cfg = parse_config(_shared_create_valid_raw())
+    caps = cfg.policy_snapshot.capabilities("ci", "site")
+    assert "shared_create" in caps.operations
+
+    # Non-Slurm / no shared queue.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["access"]["site"]["shared-create"] = True
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["shared-use"] = True
+    with pytest.raises(ConfigError, match="shared-queue"):
+        parse_config(raw)
+
+    raw = {
+        CONFIG_VERSION_KEY: CONFIG_VERSION_V2,
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "user": "agent",
+                "native_access": True,
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {"host": {"shared-create": True}},
+            }
+        },
+    }
+    with pytest.raises(ConfigError, match="canonical Slurm target"):
+        parse_config(raw)
+
+    # Missing shared-use, wrong environment grant, zero target/queue caps.
+    raw = _shared_create_valid_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"][
+        "shared-use"
+    ] = False
+    with pytest.raises(ConfigError, match="shared-use"):
+        parse_config(raw)
+
+    raw = _shared_create_valid_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["environments"] = [
+        "bench"
+    ]
+    with pytest.raises(ConfigError, match="named environment grant"):
+        parse_config(raw)
+
+    raw = _shared_create_valid_raw()
+    raw["clients"]["ci"]["access"]["site"]["max-jobs"] = 0
+    with pytest.raises(ConfigError, match="positive max-jobs"):
+        parse_config(raw)
+
+    raw = _shared_create_valid_raw()
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["max-jobs"] = 0
+    with pytest.raises(ConfigError, match="positive queue max-jobs"):
+        parse_config(raw)
+
+    raw = _shared_create_valid_raw()
+    raw["clients"]["ci"]["access"]["site"].pop("queues")
+    with pytest.raises(ConfigError, match="queue grant"):
+        parse_config(raw)

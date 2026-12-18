@@ -2713,16 +2713,10 @@ async def test_accept_new_host_key_writes_only_selected_queue_environment(
     ) as server:
         raw = gateway_raw()
         target_raw = raw["targets"]["rosi"]
-        target_raw.pop("ssh_targets", None)
         target_raw.pop("known_hosts", None)
         target_raw.pop("route_host_key_sha256", None)
-        target_raw["transport"] = "direct"
-        target_raw["remote_host"] = LOCALHOST
-        target_raw["remote_port"] = server.get_port()
         target_raw["host_key_check"] = "accept-new"
         target_raw["user"] = "tester"
-        target_raw["job_transport"] = "direct"
-        target_raw.pop("bundle", None)
         for queue in ("q-v100", "q-h100"):
             for env_table in (
                 raw["targets"]["rosi"]["queues"][queue]["environments"].values()
@@ -2737,6 +2731,9 @@ async def test_accept_new_host_key_writes_only_selected_queue_environment(
             state_root=tmp_path / "state",
             slurm_transport=FakeTransport(),
         )
+        # The canonical target keeps tunnel transport plus its required bundle;
+        # point the tunnel endpoint at the local key-exchange server.
+        gw.runtimes["rosi"].local_port = server.get_port()
         try:
             before = config_path.read_text(encoding="utf-8")
             # Missing or ambiguous context fails closed and writes nothing.

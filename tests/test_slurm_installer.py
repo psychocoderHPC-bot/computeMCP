@@ -34,12 +34,15 @@ from compute_mcp.slurm_draft import (
 
 FRAGMENT = """# computeMCP draft target fragment for rosi-long.
 [targets.rosi-long]
-transport = "direct"
-remote_host = "127.0.0.1"
-remote_port = 2222
+transport = "tunnel"
+ssh_targets = ["rosi"]
 user = "agent"
+client_key = "/home/operator/.ssh/computemcp"
 job_transport = "direct"
 sharing = "unknown"
+
+[targets.rosi-long.bundle]
+source = "computemcp-container"
 
 [targets.rosi-long.container]
 runtime = "apptainer"
@@ -123,8 +126,11 @@ def config_raw() -> dict:
         },
         "targets": {
             "rosi": {
-                "transport": "direct",
+                "transport": "tunnel",
+                "ssh_targets": ["rosi"],
                 "user": "agent",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "bundle": {"source": "computemcp-container"},
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/agent/computemcp",

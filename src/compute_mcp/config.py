@@ -11,6 +11,7 @@ used as an SSH destination; only values loaded here are legal.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -675,6 +676,8 @@ class ContainerConfig:
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"container.{label} must be a non-empty string")
+        if type(self.sandbox) is not bool:
+            raise ConfigError("container.sandbox must be true or false")
         if self.gpus:
             vendors = tuple(dict.fromkeys(self.gpus))
             if not all(isinstance(v, str) for v in vendors):
@@ -748,7 +751,7 @@ class BundleConfig:
                 raise ConfigError(
                     "bundle.deploy_dir must be absolute or start with $HOME/~"
                 )
-        if not isinstance(self.auto_deploy, bool):
+        if type(self.auto_deploy) is not bool:
             raise ConfigError("bundle.auto_deploy must be true or false")
 
 
@@ -1457,7 +1460,7 @@ def _load_queue_association_side(
         )
     if has_site:
         flag = table[site_key]
-        if not isinstance(flag, bool):
+        if type(flag) is not bool:
             raise ConfigError(f"{where}.{site_key} must be true or false")
         if flag is not True:
             raise ConfigError(
@@ -1519,6 +1522,7 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
     if value is None:
         return None
     key = f"[targets.{name}.container]"
+    where = f"targets.{name}.container"
     if not isinstance(value, dict):
         raise ConfigError(f"{key} must be a table")
     unknown = sorted(
@@ -1540,45 +1544,70 @@ def _load_container_config(name: str, value: dict | None) -> ContainerConfig | N
     runtime = value.get("runtime")
     if runtime is None:
         raise ConfigError(f"{key} requires 'runtime'")
+    if not isinstance(runtime, str):
+        raise ConfigError(f"{where}.runtime must be a string")
+    storage_root = _optional_field_string(
+        value, "storage-root", where, non_empty=True
+    )
+    image = _optional_field_string(value, "image", where, non_empty=True)
+    host_home = _optional_field_string(
+        value, "host-home", where, non_empty=True
+    )
+    gpus = _field_string_list(value, "gpus", where)
+    sandbox = _field_bool(value, "sandbox", where, default=False)
+    build_location = value.get("build-location", "login")
+    if not isinstance(build_location, str):
+        raise ConfigError(
+            f"{where}.build-location must be 'login' or 'compute'"
+        )
+    cpus = _container_cpus(where, runtime, value.get("cpus"))
+    memory_mib = _container_memory(where, runtime, value.get("memory"))
     return ContainerConfig(
         runtime=runtime,
-        storage_root=value.get("storage-root"),
-        image=value.get("image"),
-        gpus=tuple(value.get("gpus", ())),
-        host_home=value.get("host-home"),
-        sandbox=bool(value.get("sandbox", False)),
-        build_location=value.get("build-location", "login"),
-        cpus=_container_cpus(key, runtime, value.get("cpus")),
-        memory_mib=_container_memory(key, runtime, value.get("memory")),
+        storage_root=storage_root,
+        image=image,
+        gpus=gpus,
+        host_home=host_home,
+        sandbox=sandbox,
+        build_location=build_location,
+        cpus=cpus,
+        memory_mib=memory_mib,
     )
 
 
-def _container_cpus(key: str, runtime: str, value: object) -> int | None:
+def _container_cpus(where: str, runtime: str, value: object) -> int | None:
     if value is None:
         return None
     if runtime != "docker":
-        raise ConfigError(f"{key} cpus requires runtime = 'docker'")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ConfigError(f"{key} cpus must be a number of cores, or 0 for no limit")
+        raise ConfigError(f"{where}.cpus requires runtime = 'docker'")
+    if type(value) is not int or value < 0:
+        raise ConfigError(
+            f"{where}.cpus must be a number of cores, or 0 for no limit"
+        )
+    if value > MAX_POLICY_COUNT:
+        raise ConfigError(f"{where}.cpus is out of range")
     return value
 
 
-def _container_memory(key: str, runtime: str, value: object) -> int | None:
+def _container_memory(where: str, runtime: str, value: object) -> int | None:
     from .allocation import parse_memory_mib  # allocation imports this module
 
     if value is None:
         return None
     if runtime != "docker":
-        raise ConfigError(f"{key} memory requires runtime = 'docker'")
-    if value == "0" or (value == 0 and not isinstance(value, bool)):
+        raise ConfigError(f"{where}.memory requires runtime = 'docker'")
+    if type(value) is bool:
+        raise ConfigError(f"{where}.memory must be a memory quantity")
+    if value == "0" or (type(value) is int and value == 0):
         return 0
-    return parse_memory_mib(value, where=f"{key} memory")
+    return parse_memory_mib(value, where=f"{where}.memory")
 
 
 def _load_bundle_config(name: str, value: dict | None) -> BundleConfig | None:
     if value is None:
         return None
     key = f"[targets.{name}.bundle]"
+    where = f"targets.{name}.bundle"
     if not isinstance(value, dict):
         raise ConfigError(f"{key} must be a table")
     unknown = sorted(
@@ -1589,14 +1618,22 @@ def _load_bundle_config(name: str, value: dict | None) -> BundleConfig | None:
     source = value.get("source")
     if source is None:
         raise ConfigError(f"{key} requires 'source'")
-    raw_env = value.get("provision-env", ())
-    if not isinstance(raw_env, (list, tuple)):
-        raise ConfigError(f"{key}.provision-env must be an array of strings")
+    if not isinstance(source, str):
+        raise ConfigError(f"{key}.source (bundle.source) must be a string")
+    deploy_dir = _optional_field_string(
+        value, "deploy-dir", where, non_empty=True
+    )
+    auto_deploy = value.get("auto-deploy", True)
+    if type(auto_deploy) is not bool:
+        raise ConfigError(
+            f"{key}.auto-deploy (bundle.auto_deploy) must be true or false"
+        )
+    provision_env = _field_string_list(value, "provision-env", where)
     return BundleConfig(
         source=source,
-        deploy_dir=value.get("deploy-dir"),
-        auto_deploy=value.get("auto-deploy", True),
-        provision_env=tuple(raw_env),
+        deploy_dir=deploy_dir,
+        auto_deploy=auto_deploy,
+        provision_env=provision_env,
     )
 
 
@@ -2118,18 +2155,182 @@ def _require_table(raw: dict, name: str) -> dict:
     return value
 
 
-def _int(value, key, default):
-    try:
-        return int(value) if value is not None else default
-    except (TypeError, ValueError) as exc:
-        raise ConfigError(f"{key} must be an integer") from exc
+_MISSING = object()
 
 
-def _float(value, key, default):
-    try:
-        return float(value) if value is not None else default
-    except (TypeError, ValueError) as exc:
-        raise ConfigError(f"{key} must be a number") from exc
+def _require_string(
+    value: object, where: str, *, non_empty: bool = False
+) -> str:
+    if not isinstance(value, str):
+        suffix = "a non-empty string" if non_empty else "a string"
+        raise ConfigError(f"{where} must be {suffix}")
+    if non_empty and not value.strip():
+        raise ConfigError(f"{where} must be a non-empty string")
+    return value
+
+
+def _field_string(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: object = _MISSING,
+    non_empty: bool = False,
+) -> str:
+    if key not in table:
+        if default is _MISSING:
+            raise ConfigError(f"{where} requires {key!r}")
+        return default  # type: ignore[return-value]
+    return _require_string(table[key], f"{where}.{key}", non_empty=non_empty)
+
+
+def _optional_field_string(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    non_empty: bool = False,
+) -> str | None:
+    if key not in table or table[key] is None:
+        return None
+    return _require_string(table[key], f"{where}.{key}", non_empty=non_empty)
+
+
+def _require_bool(value: object, where: str) -> bool:
+    if type(value) is not bool:
+        raise ConfigError(f"{where} must be true or false")
+    return value
+
+
+def _field_bool(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: bool = False,
+) -> bool:
+    if key not in table:
+        return default
+    return _require_bool(table[key], f"{where}.{key}")
+
+
+def _require_int(
+    value: object,
+    where: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if type(value) is not int:
+        raise ConfigError(f"{where} must be an integer")
+    if minimum is not None and maximum is not None:
+        if not minimum <= value <= maximum:
+            raise ConfigError(
+                f"{where} must be an integer in {minimum}..{maximum}"
+            )
+    elif minimum is not None and value < minimum:
+        raise ConfigError(f"{where} must be >= {minimum}")
+    elif maximum is not None and value > maximum:
+        raise ConfigError(f"{where} must be <= {maximum}")
+    return value
+
+
+def _field_int(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: int,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if key not in table:
+        return default
+    return _require_int(
+        table[key],
+        f"{where}.{key}",
+        minimum=minimum,
+        maximum=maximum,
+    )
+
+
+def _require_number(
+    value: object,
+    where: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    if type(value) not in (int, float):
+        raise ConfigError(f"{where} must be a number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ConfigError(f"{where} must be a finite number")
+    if minimum is not None and result < minimum:
+        raise ConfigError(f"{where} must be >= {minimum:g}")
+    if maximum is not None and result > maximum:
+        raise ConfigError(f"{where} must be <= {maximum:g}")
+    return result
+
+
+def _field_number(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: float,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    if key not in table:
+        return default
+    return _require_number(
+        table[key],
+        f"{where}.{key}",
+        minimum=minimum,
+        maximum=maximum,
+    )
+
+
+def _require_string_list(value: object, where: str) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{where} must be an array of strings")
+    result: list[str] = []
+    for index, entry in enumerate(value):
+        if not isinstance(entry, str):
+            raise ConfigError(f"{where}[{index}] must be a string")
+        result.append(entry)
+    return tuple(result)
+
+
+def _field_string_list(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    if key not in table:
+        return default
+    return _require_string_list(table[key], f"{where}.{key}")
+
+
+def _require_list(value: object, where: str) -> tuple[Any, ...]:
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{where} must be an array")
+    return tuple(value)
+
+
+def _field_list(
+    table: Mapping[str, Any],
+    key: str,
+    where: str,
+    *,
+    default: tuple[Any, ...] = (),
+) -> tuple[Any, ...]:
+    if key not in table:
+        return default
+    return _require_list(table[key], f"{where}.{key}")
 
 
 _STRICT_TARGET_KEYS = frozenset(
@@ -2187,6 +2388,218 @@ _STRICT_TARGET_KEYS = frozenset(
 
 
 
+def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str, Any]:
+    """Strictly type-check and parse target fields shared by v1 and v2.
+
+    TOML values must already have the schema type: booleans are exact bools
+    (``type(v) is bool``), numeric fields never accept bool or numeric strings,
+    and argv/list fields reject bare strings instead of splitting characters.
+    """
+    where = f"targets.{name}"
+    native_access = _field_bool(value, "native_access", where, default=False)
+    has_ssh_targets = "ssh_targets" in value
+    ssh_targets = _field_string_list(value, "ssh_targets", where)
+    if "transport" in value and value["transport"] is not None:
+        kind = _require_string(value["transport"], f"{where}.transport")
+    else:
+        kind = "tunnel" if has_ssh_targets else "direct"
+    remote_host = _field_string(
+        value, "remote_host", where, default="127.0.0.1"
+    )
+    remote_port = _field_int(
+        value,
+        "remote_port",
+        where,
+        default=2222,
+        minimum=1,
+        maximum=65535,
+    )
+    proxy_jump = _optional_field_string(value, "proxy_jump", where)
+    transport = TransportConfig(
+        kind=kind,
+        remote_host=remote_host,
+        remote_port=remote_port,
+        ssh_targets=ssh_targets,
+        proxy_jump=proxy_jump,
+    )
+    node_info = _field_string_list(value, "node_info", where)
+    agent = _field_list(value, "agent", where)
+    user = (
+        _require_string(value["user"], f"{where}.user")
+        if "user" in value
+        else ""
+    )
+    container_user = _optional_field_string(value, "container_user", where)
+    client_key = _optional_field_string(value, "client_key", where)
+    client_public_key = _optional_field_string(
+        value, "client_public_key", where, non_empty=True
+    )
+    agent_path = _optional_field_string(
+        value, "agent_path", where, non_empty=True
+    )
+    known_hosts = _optional_field_string(value, "known_hosts", where)
+    host_key_sha256 = _optional_field_string(value, "host_key_sha256", where)
+    route_host_key_sha256 = _optional_field_string(
+        value, "route_host_key_sha256", where
+    )
+    host_key_algorithms = _field_string_list(
+        value, "host_key_algorithms", where
+    )
+    host_key_check = _field_string(
+        value, "host_key_check", where, default="on"
+    )
+    connect_mode = _field_string(
+        value, "connect_mode", where, default="shared"
+    )
+    job_transport = _field_string(
+        value, "job_transport", where, default="direct"
+    )
+    sharing = _field_string(value, "sharing", where, default="unknown")
+    interactive_auth = _field_bool(
+        value, "interactive_auth", where, default=False
+    )
+    provision_command = _field_string_list(
+        value, "provision_command", where
+    )
+    provision_timeout = _field_number(
+        value,
+        "provision_timeout",
+        where,
+        default=900.0,
+        minimum=0.0,
+    )
+    close_command = _field_string_list(value, "close_command", where)
+    close_command_timeout = _field_number(
+        value,
+        "close_command_timeout",
+        where,
+        default=120.0,
+        minimum=0.0,
+    )
+    connect_command = _field_string_list(value, "connect_command", where)
+    connect_command_timeout = _field_number(
+        value,
+        "connect_command_timeout",
+        where,
+        default=120.0,
+        minimum=0.0,
+    )
+    connect_command_mode = _field_string(
+        value, "connect_command_mode", where, default="on_failure"
+    )
+    auto_connect = _field_bool(value, "auto_connect", where, default=False)
+    connect_backoff_initial = _field_number(
+        value,
+        "connect_backoff_initial",
+        where,
+        default=1.0,
+        minimum=0.0,
+    )
+    connect_backoff_max = _field_number(
+        value,
+        "connect_backoff_max",
+        where,
+        default=60.0,
+        minimum=0.0,
+    )
+    if connect_backoff_initial > connect_backoff_max:
+        raise ConfigError(
+            f"{where}.connect_backoff_initial must not exceed connect_backoff_max"
+        )
+
+    def _alias_string(
+        primary: str, alias: str, default: str | None
+    ) -> str | None:
+        key = primary if primary in value else alias if alias in value else None
+        if key is None:
+            return default
+        if default is None and value[key] is None:
+            return None
+        return _require_string(
+            value[key],
+            f"{where}.{key}",
+            non_empty=default is None,
+        )
+
+    root_mode = _alias_string("root_mode", "root-mode", "fakeroot")
+    assert root_mode is not None
+    clean_home = _alias_string("clean_home", "clean-home", None)
+    home_base = _alias_string("home_base", "home-base", None)
+    idle_stop = _field_number(value, "idle_stop", where, default=0.0)
+    if idle_stop < 0:
+        raise ConfigError(f"{where}.idle_stop must not be negative")
+    return {
+        "user": user,
+        "transport": transport,
+        "container_user": container_user,
+        "client_key": client_key,
+        "client_public_key": client_public_key,
+        "agent_path": agent_path,
+        "known_hosts": known_hosts,
+        "host_key_sha256": host_key_sha256,
+        "route_host_key_sha256": route_host_key_sha256,
+        "host_key_algorithms": host_key_algorithms,
+        "host_key_check": host_key_check,
+        "connect_mode": connect_mode,
+        "job_transport": job_transport,
+        "sharing": sharing,
+        "node_info": node_info,
+        "agent": agent,
+        "interactive_auth": interactive_auth,
+        "provision_command": provision_command,
+        "provision_timeout": provision_timeout,
+        "close_command": close_command,
+        "close_command_timeout": close_command_timeout,
+        "connect_command": connect_command,
+        "connect_command_timeout": connect_command_timeout,
+        "connect_command_mode": connect_command_mode,
+        "auto_connect": auto_connect,
+        "connect_backoff_initial": connect_backoff_initial,
+        "connect_backoff_max": connect_backoff_max,
+        "container": _load_container_config(name, value.get("container")),
+        "bundle": _load_bundle_config(name, value.get("bundle")),
+        "native_access": native_access,
+        "root_mode": root_mode,
+        "clean_home": clean_home,
+        "home_base": home_base,
+        "idle_stop": idle_stop,
+    }
+
+
+def _validate_canonical_deployment_path(value: object, where: str) -> str:
+    """Validate and normalize a canonical deployment path (storage-root/home_base).
+
+    The value must be an absolute managed path with the same character policy
+    used by deployment layout resolution: no control characters, traversal
+    components, repeated slashes or dot components.  One trailing slash is
+    normalized away; non-string and empty values fail with the config path.
+    """
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where} must be an absolute safe path")
+    if len(value) > 1024:
+        raise ConfigError(f"{where} is too long")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ConfigError(f"{where} contains a control character")
+    if not value.startswith("/"):
+        raise ConfigError(f"{where} must be an absolute safe path")
+    normalized = value
+    if normalized != "/":
+        if normalized.endswith("//"):
+            raise ConfigError(f"{where} is not a canonical path")
+        if normalized.endswith("/"):
+            normalized = normalized[:-1]
+    if not normalized.startswith("/") or not _V2_SAFE_PATH_RE.match(normalized):
+        raise ConfigError(f"{where} must be an absolute safe path")
+    if normalized == "/":
+        return normalized
+    if normalized.endswith("/") or "//" in normalized:
+        raise ConfigError(f"{where} is not a canonical path")
+    parts = normalized.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        raise ConfigError(f"{where} is not a canonical path")
+    return normalized
+
+
 def _require_canonical_slurm_container(
     name: str, container: ContainerConfig | None
 ) -> None:
@@ -2208,6 +2621,9 @@ def _require_canonical_slurm_container(
             f"[targets.{name}.container] canonical Slurm target requires "
             "'storage-root'"
         )
+    _validate_canonical_deployment_path(
+        container.storage_root, f"targets.{name}.container storage-root"
+    )
 
 
 def _require_provisioning_mode(target: TargetConfig) -> None:
@@ -2258,38 +2674,7 @@ def _load_target(
             what="cluster id",
         )
 
-    if "node_info" in value and not isinstance(value.get("node_info"), list):
-        raise ConfigError(f"target {name!r} node_info must be a list of strings")
-
-    if "agent" in value and not isinstance(value.get("agent"), (list, tuple)):
-        raise ConfigError(f"target {name!r} agent must be a list of tables")
-
-    native_access = value.get("native_access", False)
-    if type(native_access) is not bool:
-        raise ConfigError(
-            f"target {name!r} native_access must be true or false"
-        )
-
-    # Absent means "let the SSH config alias or local account decide"; an
-    # explicit empty string is treated the same as absent.
-    user = value.get("user", "")
-    has_ssh_targets = "ssh_targets" in value
-    ssh_targets = tuple(value.get("ssh_targets", ()))
-    kind = value.get("transport")
-    if kind is None:
-        # An explicit ssh_targets key (even empty) selects tunnel transport and
-        # is then validated to be non-empty; absence selects direct transport.
-        kind = "tunnel" if has_ssh_targets else "direct"
-    remote_host = value.get("remote_host", "127.0.0.1")
-    remote_port = _int(value.get("remote_port"), f"targets.{name}.remote_port", 2222)
-
-    transport = TransportConfig(
-        kind=kind,
-        remote_host=remote_host,
-        remote_port=remote_port,
-        ssh_targets=ssh_targets,
-        proxy_jump=value.get("proxy_jump"),
-    )
+    common = _load_target_common_fields(name, value)
     node = _load_node_config(name, value.get("node"))
     allocation = _load_allocation_config(name, value.get("allocation"))
     legacy_max_nodes = (
@@ -2303,53 +2688,10 @@ def _load_target(
 
     target = TargetConfig(
         name=name,
-        user=user,
-        transport=transport,
-        container_user=value.get("container_user"),
-        client_key=value.get("client_key"),
-        client_public_key=value.get("client_public_key"),
-        agent_path=value.get("agent_path"),
-        known_hosts=value.get("known_hosts"),
-        host_key_sha256=value.get("host_key_sha256"),
-        route_host_key_sha256=value.get("route_host_key_sha256"),
-        host_key_algorithms=tuple(value.get("host_key_algorithms", ())),
-        host_key_check=value.get("host_key_check", "on"),
-        connect_mode=value.get("connect_mode", "shared"),
-        job_transport=value.get("job_transport", "direct"),
-        sharing=value.get("sharing", "unknown"),
-        node_info=tuple(value.get("node_info", ())),
-        agent=value.get("agent", ()),
-        interactive_auth=bool(value.get("interactive_auth", False)),
-        provision_command=tuple(value.get("provision_command", ())),
-        provision_timeout=_float(
-            value.get("provision_timeout"), "provision_timeout", 900.0
-        ),
-        close_command=tuple(value.get("close_command", ())),
-        close_command_timeout=_float(
-            value.get("close_command_timeout"), "close_command_timeout", 120.0
-        ),
-        connect_command=tuple(value.get("connect_command", ())),
-        connect_command_timeout=_float(
-            value.get("connect_command_timeout"), "connect_command_timeout", 120.0
-        ),
-        connect_command_mode=value.get("connect_command_mode", "on_failure"),
-        auto_connect=bool(value.get("auto_connect", False)),
-        connect_backoff_initial=_float(
-            value.get("connect_backoff_initial"), "connect_backoff_initial", 1.0
-        ),
-        connect_backoff_max=_float(
-            value.get("connect_backoff_max"), "connect_backoff_max", 60.0
-        ),
+        **common,
         node=node,
         allocation=allocation,
         slurm=slurm,
-        container=_load_container_config(name, value.get("container")),
-        bundle=_load_bundle_config(name, value.get("bundle")),
-        native_access=native_access,
-        root_mode=value.get("root_mode", value.get("root-mode", "fakeroot")),
-        clean_home=value.get("clean_home", value.get("clean-home")),
-        home_base=value.get("home_base", value.get("home-base")),
-        idle_stop=_float(value.get("idle_stop"), f"targets.{name}.idle_stop", 0.0),
     )
     if strict and target_cluster_id is not None:
         # Non-Slurm config v2 targets may carry the optional stable cluster id;
@@ -2431,11 +2773,8 @@ def _load_environment(
     if base.home_base:
         raw.pop("home-base", None)
         raw["home_base"] = f"{base.home_base.rstrip('/')}/{name}"
-    return replace(
-        _load_target(name, raw, ssh, strict=strict),
-        login=base.name,
-        idle_stop=_float(raw.get("idle_stop"), f"{where} idle_stop", 0.0),
-    )
+    loaded = _load_target(name, raw, ssh, strict=strict)
+    return replace(loaded, login=base.name)
 
 
 def _validate_pool_memberships(targets: Mapping[str, TargetConfig]) -> None:
@@ -2450,6 +2789,42 @@ def _validate_pool_memberships(targets: Mapping[str, TargetConfig]) -> None:
             raise ConfigError(
                 f"targets sharing cluster_id {cluster_id!r} must reference the "
                 "same resource-pool"
+            )
+
+
+def _validate_pool_partitions(
+    targets: Mapping[str, TargetConfig],
+    pools: Mapping[str, "ResourcePoolPolicy"],
+) -> None:
+    """Reject partition caps that no canonical queue on that pool can reach.
+
+    ``effective_pool_limits`` matches partition caps by exact canonical queue
+    partition name.  A typo would otherwise configure an unreachable cap and
+    silently leave the pool root maximum in force.  Both runnable queue
+    profiles and discovery/test stubs contribute their declared physical
+    partition so legitimate stub partition budgets remain accepted.
+    """
+    used: dict[str, set[str]] = {}
+    referenced: set[str] = set()
+    for target in targets.values():
+        policy = target.slurm_policy
+        if policy is None or policy.resource_pool is None:
+            continue
+        referenced.add(policy.resource_pool)
+        pool_used = used.setdefault(policy.resource_pool, set())
+        for queue in policy.queues.values():
+            pool_used.add(queue.partition)
+    for pool_name, pool in pools.items():
+        if not pool.partitions or pool_name not in referenced:
+            continue
+        known = used.get(pool_name, set())
+        unknown = sorted(set(pool.partitions) - known)
+        if unknown:
+            available = ", ".join(sorted(known)) if known else "<none>"
+            raise ConfigError(
+                f"[resource_pools.{pool_name}.partitions] defines unused "
+                f"partition cap(s): {', '.join(unknown)} "
+                f"(canonical queue partitions on this pool: {available})"
             )
 
 
@@ -2644,6 +3019,12 @@ def _load_clients(
             raise ConfigError(f"[clients.{client_id}] must be a table")
         token_hash = value.get("token_hash")
         token = value.get("token")
+        if token_hash is not None and not isinstance(token_hash, str):
+            raise ConfigError(
+                f"clients.{client_id}.token_hash must be a string"
+            )
+        if token is not None and not isinstance(token, str):
+            raise ConfigError(f"clients.{client_id}.token must be a string")
         if token_hash is None and token is None:
             # Fall back to a token supplied by the external tokens file.
             token_hash = external_hashes.get(client_id)
@@ -2655,14 +3036,14 @@ def _load_clients(
             raise ConfigError(
                 f"[clients.{client_id}] needs token_hash, token, or an entry in the tokens file"
             )
-        if not str(token_hash).startswith("sha256:"):
+        if not isinstance(token_hash, str) or not token_hash.startswith("sha256:"):
             raise ConfigError(
                 f"[clients.{client_id}] token_hash must look like 'sha256:...'"
             )
         targets_raw = value.get("targets", ())
-        if not isinstance(targets_raw, (list, tuple)) or isinstance(targets_raw, str):
-            raise ConfigError(f"[clients.{client_id}] targets must be an array")
-        allowed = tuple(targets_raw)
+        allowed = _require_string_list(
+            targets_raw, f"clients.{client_id}.targets"
+        )
         for target in allowed:
             if target != "*" and target not in targets:
                 raise ConfigError(
@@ -2679,6 +3060,8 @@ def _load_clients(
             client_id, value.get("job_limits"), targets, allow_all, allowed
         )
         label = value.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ConfigError(f"clients.{client_id}.label must be a string")
         previous = seen_hashes.get(token_hash)
         if previous is not None:
             raise ConfigError(
@@ -2691,7 +3074,7 @@ def _load_clients(
             token_sha256=token_hash,
             targets=tuple(t for t in allowed if t != "*"),
             allow_all=allow_all,
-            label=str(label) if label is not None else None,
+            label=label,
             job_limits=job_limits,
             admin=admin,
             config_version=1,
@@ -3022,6 +3405,138 @@ _STRICT_SESSION_KEYS = frozenset(
 )
 _STRICT_AUTH_KEYS = frozenset({"token_file"})
 
+
+def _load_server_config(raw: dict, *, strict: bool) -> ServerConfig:
+    server_raw = _require_table(raw, "server")
+    if strict:
+        _reject_unknown_keys(server_raw, _STRICT_SERVER_KEYS, "server")
+    return ServerConfig(
+        listen=_field_string(
+            server_raw, "listen", "server", default="127.0.0.1"
+        ),
+        port=_field_int(
+            server_raw, "port", "server", default=2222, minimum=1, maximum=65535
+        ),
+        request_timeout=_field_number(
+            server_raw,
+            "request_timeout",
+            "server",
+            default=30.0,
+            minimum=0.0,
+        ),
+        exec_timeout=_field_number(
+            server_raw,
+            "exec_timeout",
+            "server",
+            default=900.0,
+            minimum=0.0,
+        ),
+        max_body_bytes=_field_int(
+            server_raw,
+            "max_body_bytes",
+            "server",
+            default=256 * 1024 * 1024,
+            minimum=1,
+            maximum=MAX_POLICY_COUNT,
+        ),
+        allow_enrollment=_field_bool(
+            server_raw, "allow_enrollment", "server", default=False
+        ),
+        enroll_ttl=_field_number(
+            server_raw, "enroll_ttl", "server", default=600.0, minimum=0.0
+        ),
+        enroll_max_pending=_field_int(
+            server_raw,
+            "enroll_max_pending",
+            "server",
+            default=32,
+            minimum=0,
+            maximum=MAX_POLICY_COUNT,
+        ),
+    )
+
+
+def _load_ssh_config(raw: dict, *, strict: bool) -> SSHConfig:
+    ssh_raw = _require_table(raw, "ssh")
+    if strict:
+        _reject_unknown_keys(ssh_raw, _STRICT_SSH_KEYS, "ssh")
+    ssh = SSHConfig(
+        connect_timeout=_field_number(
+            ssh_raw, "connect_timeout", "ssh", default=10.0, minimum=0.0
+        ),
+        server_alive_interval=_field_int(
+            ssh_raw,
+            "server_alive_interval",
+            "ssh",
+            default=30,
+            minimum=0,
+            maximum=MAX_POLICY_COUNT,
+        ),
+        server_alive_count_max=_field_int(
+            ssh_raw,
+            "server_alive_count_max",
+            "ssh",
+            default=3,
+            minimum=0,
+            maximum=MAX_POLICY_COUNT,
+        ),
+        internal_port_min=_field_int(
+            ssh_raw,
+            "internal_port_min",
+            "ssh",
+            default=31000,
+            minimum=1,
+            maximum=65535,
+        ),
+        internal_port_max=_field_int(
+            ssh_raw,
+            "internal_port_max",
+            "ssh",
+            default=31999,
+            minimum=1,
+            maximum=65535,
+        ),
+        config=_optional_field_string(ssh_raw, "config", "ssh"),
+    )
+    if ssh.internal_port_min > ssh.internal_port_max:
+        raise ConfigError("ssh.internal_port_min cannot exceed internal_port_max")
+    return ssh
+
+
+def _load_sessions_config(raw: dict, *, strict: bool) -> SessionConfig:
+    session_raw = _require_table(raw, "sessions")
+    if strict:
+        _reject_unknown_keys(session_raw, _STRICT_SESSION_KEYS, "sessions")
+    return SessionConfig(
+        idle_timeout=_field_number(
+            session_raw, "idle_timeout", "sessions", default=3600.0, minimum=0.0
+        ),
+        max_per_client=_field_int(
+            session_raw,
+            "max_per_client",
+            "sessions",
+            default=16,
+            minimum=0,
+            maximum=MAX_POLICY_COUNT,
+        ),
+        output_buffer_bytes=_field_int(
+            session_raw,
+            "output_buffer_bytes",
+            "sessions",
+            default=4 * 1024 * 1024,
+            minimum=1,
+            maximum=MAX_POLICY_COUNT,
+        ),
+    )
+
+
+def _load_auth_config(raw: dict, *, strict: bool) -> str | None:
+    auth_raw = _require_table(raw, "auth")
+    if strict:
+        _reject_unknown_keys(auth_raw, _STRICT_AUTH_KEYS, "auth")
+    return _optional_field_string(
+        auth_raw, "token_file", "auth", non_empty=True
+    )
 
 
 def _load_resource_pools(raw: object) -> Mapping[str, "ResourcePoolPolicy"]:
@@ -4277,32 +4792,10 @@ def _load_target_v2_canonical(
             value.get("cluster_id", value.get("cluster-id")),
             what="cluster id",
         )
-    if "node_info" in value and not isinstance(value.get("node_info"), list):
-        raise ConfigError(f"target {name!r} node_info must be a list of strings")
-    if "agent" in value and not isinstance(value.get("agent"), (list, tuple)):
-        raise ConfigError(f"target {name!r} agent must be a list of tables")
-
-    native_access = value.get("native_access", False)
-    if type(native_access) is not bool:
-        raise ConfigError(
-            f"target {name!r} native_access must be true or false"
-        )
-
-    user = value.get("user", "")
-    has_ssh_targets = "ssh_targets" in value
-    ssh_targets = tuple(value.get("ssh_targets", ()))
-    kind = value.get("transport")
-    if kind is None:
-        kind = "tunnel" if has_ssh_targets else "direct"
-    transport = TransportConfig(
-        kind=kind,
-        remote_host=value.get("remote_host", "127.0.0.1"),
-        remote_port=_int(
-            value.get("remote_port"), f"targets.{name}.remote_port", 2222
-        ),
-        ssh_targets=ssh_targets,
-        proxy_jump=value.get("proxy_jump"),
-    )
+    common = _load_target_common_fields(name, value)
+    native_access = common["native_access"]
+    container = common["container"]
+    home_base = common["home_base"]
     node = _load_node_config(name, value.get("node"))
     allocation = _load_allocation_config(name, value.get("allocation"))
     slurm_raw = value.get("slurm")
@@ -4321,13 +4814,22 @@ def _load_target_v2_canonical(
                 f"[targets.{name}] sets cluster id in both the target and slurm tables"
             )
         target_cluster_id = slurm_base.cluster_id
-    container = _load_container_config(name, value.get("container"))
     if not native_access:
-        # Native-access rejection for Slurm targets keeps its dedicated
-        # TargetConfig error below; every non-native canonical target needs
-        # the container runtime and deployment root before queues are built.
+        # Validate and normalize canonical deployment roots before queues and
+        # policy are built; preview later reuses the same safe-path policy.
+        if container is not None and container.storage_root is not None:
+            normalized_root = _validate_canonical_deployment_path(
+                container.storage_root,
+                f"targets.{name}.container storage-root",
+            )
+            container = replace(container, storage_root=normalized_root)
         _require_canonical_slurm_container(name, container)
-    bundle = _load_bundle_config(name, value.get("bundle"))
+        if home_base is not None:
+            home_base = _validate_canonical_deployment_path(
+                home_base, f"targets.{name}.home_base"
+            )
+            common["home_base"] = home_base
+    bundle = common["bundle"]
     recipes = _load_environment_recipes_v2(name, value.get("environments"))
     queues = _load_queues_v2(
         name,
@@ -4340,10 +4842,20 @@ def _load_target_v2_canonical(
         srun_present=srun_present,
         container=container,
         recipes=recipes,
-        target_root_mode=value.get(
-            "root_mode", value.get("root-mode", "fakeroot")
-        ),
+        target_root_mode=common["root_mode"],
     )
+    from .slurm_policy import QueueProfile
+
+    has_runnable_queue = any(
+        isinstance(queue, QueueProfile) for queue in queues.values()
+    )
+    if not native_access and has_runnable_queue and bundle is None:
+        raise ConfigError(
+            f"[targets.{name}] runnable canonical Slurm target requires a "
+            f"[targets.{name}.bundle] block so managed submit/attach/stop use "
+            "the split route/job helper; add bundle.source or limit the "
+            "target to discovery-only stub queues"
+        )
     resource_pool = slurm_base.resource_pool if slurm_base is not None else None
     if resource_pool is None:
         raise ConfigError(
@@ -4367,55 +4879,15 @@ def _load_target_v2_canonical(
         resource_pool=resource_pool,
         cluster_id=target_cluster_id,
     )
+    target_common = dict(common)
+    target_common["container"] = container
+    target_common["bundle"] = bundle
     target = TargetConfig(
         name=name,
-        user=user,
-        transport=transport,
-        container_user=value.get("container_user"),
-        client_key=value.get("client_key"),
-        client_public_key=value.get("client_public_key"),
-        agent_path=value.get("agent_path"),
-        known_hosts=value.get("known_hosts"),
-        host_key_sha256=value.get("host_key_sha256"),
-        route_host_key_sha256=value.get("route_host_key_sha256"),
-        host_key_algorithms=tuple(value.get("host_key_algorithms", ())),
-        host_key_check=value.get("host_key_check", "on"),
-        connect_mode=value.get("connect_mode", "shared"),
-        job_transport=value.get("job_transport", "direct"),
-        sharing=value.get("sharing", "unknown"),
-        node_info=tuple(value.get("node_info", ())),
-        agent=value.get("agent", ()),
-        interactive_auth=bool(value.get("interactive_auth", False)),
-        provision_command=tuple(value.get("provision_command", ())),
-        provision_timeout=_float(
-            value.get("provision_timeout"), "provision_timeout", 900.0
-        ),
-        close_command=tuple(value.get("close_command", ())),
-        close_command_timeout=_float(
-            value.get("close_command_timeout"), "close_command_timeout", 120.0
-        ),
-        connect_command=tuple(value.get("connect_command", ())),
-        connect_command_timeout=_float(
-            value.get("connect_command_timeout"), "connect_command_timeout", 120.0
-        ),
-        connect_command_mode=value.get("connect_command_mode", "on_failure"),
-        auto_connect=bool(value.get("auto_connect", False)),
-        connect_backoff_initial=_float(
-            value.get("connect_backoff_initial"), "connect_backoff_initial", 1.0
-        ),
-        connect_backoff_max=_float(
-            value.get("connect_backoff_max"), "connect_backoff_max", 60.0
-        ),
+        **target_common,
         node=node,
         allocation=allocation,
         slurm=slurm,
-        container=container,
-        bundle=bundle,
-        native_access=native_access,
-        root_mode=value.get("root_mode", value.get("root-mode", "fakeroot")),
-        clean_home=value.get("clean_home", value.get("clean-home")),
-        home_base=value.get("home_base", value.get("home-base")),
-        idle_stop=_float(value.get("idle_stop"), f"targets.{name}.idle_stop", 0.0),
         environment_recipes=recipes,
     )
     from .slurm_policy import TargetSlurmPolicy, validate_target_policy
@@ -4508,6 +4980,7 @@ def _load_targets_v2(
                 full_name, table, target, value, ssh, strict=True
             )
     _validate_pool_memberships(targets)
+    _validate_pool_partitions(targets, pools)
     return targets
 
 
@@ -4548,6 +5021,82 @@ _ACCESS_QUEUE_V2_HINTS = {
     "shared-create": "shared-create belongs on the target access entry",
     "shared_create": "shared-create belongs on the target access entry",
 }
+
+
+def _validate_shared_create_v2(
+    client_id: str,
+    target_name: str,
+    target_config: TargetConfig,
+    policy: object,
+    *,
+    max_jobs: int,
+    shared_create: bool,
+    queues: Mapping[str, object],
+) -> None:
+    """Reject shared-create=true combinations that can never be granted.
+
+    Runtime ``shared_create_granted`` requires a canonical Slurm target with a
+    pinned shared queue, a runnable shared queue with a default environment,
+    positive target/queue grants, ``shared-use = true`` and a named grant for
+    the shared default environment.  Failing at config load keeps capabilities
+    and runtime authorization consistent instead of silently advertising an
+    unusable flag.
+    """
+    if not shared_create:
+        return
+    from .slurm_policy import QueueProfile, _effective_default_environment
+
+    where = f"clients.{client_id}.access.{target_name}"
+    if policy is None or target_config.slurm_policy is None:
+        raise ConfigError(
+            f"[{where}] shared-create = true requires a canonical Slurm target "
+            f"with [targets.{target_name}.slurm] shared-queue"
+        )
+    if max_jobs <= 0:
+        raise ConfigError(
+            f"[{where}] shared-create = true requires positive max-jobs"
+        )
+    shared_queue = getattr(policy, "shared_queue", None)
+    if shared_queue is None:
+        raise ConfigError(
+            f"[{where}] shared-create = true requires "
+            f"[targets.{target_name}.slurm] shared-queue"
+        )
+    profile = getattr(policy, "queues", {}).get(shared_queue)
+    if not isinstance(profile, QueueProfile):
+        raise ConfigError(
+            f"[{where}] shared-create = true requires shared-queue "
+            f"{shared_queue!r} to be a runnable queue"
+        )
+    default_environment = _effective_default_environment(profile)
+    if default_environment is None:
+        raise ConfigError(
+            f"[{where}] shared-create = true requires shared-queue "
+            f"{shared_queue!r} to have a default environment"
+        )
+    entry = queues.get(shared_queue)
+    if entry is None:
+        raise ConfigError(
+            f"[{where}] shared-create = true requires a queue grant for "
+            f"shared-queue {shared_queue!r}"
+        )
+    if not getattr(entry, "shared_use", False):
+        raise ConfigError(
+            f"[{where}.queues.{shared_queue}] shared-create = true requires "
+            "shared-use = true on the shared queue"
+        )
+    queue_max = getattr(entry, "max_jobs", None)
+    if queue_max is not None and queue_max <= 0:
+        raise ConfigError(
+            f"[{where}.queues.{shared_queue}] shared-create = true requires "
+            "a positive queue max-jobs"
+        )
+    if default_environment not in getattr(entry, "environments", ()):
+        raise ConfigError(
+            f"[{where}.queues.{shared_queue}] shared-create = true requires "
+            "a named environment grant for the shared default environment "
+            f"{default_environment!r}"
+        )
 
 
 def _load_client_access_v2(
@@ -4707,6 +5256,15 @@ def _load_client_access_v2(
                     associations=associations,
                     shared_use=shared_use,
                 )
+        _validate_shared_create_v2(
+            client_id,
+            target_name,
+            target_config,
+            policy,
+            max_jobs=max_jobs,
+            shared_create=shared_create,
+            queues=queues,
+        )
         result[target_name] = TargetAccess(
             max_jobs=max_jobs,
             shared_create=shared_create,
@@ -4778,6 +5336,12 @@ def _load_clients_v2(
         )
         token_hash = value.get("token_hash")
         token = value.get("token")
+        if token_hash is not None and not isinstance(token_hash, str):
+            raise ConfigError(
+                f"clients.{client_id}.token_hash must be a string"
+            )
+        if token is not None and not isinstance(token, str):
+            raise ConfigError(f"clients.{client_id}.token must be a string")
         if token_hash is None and token is None:
             token_hash = external_hashes.get(client_id)
         if token_hash is None and token is not None:
@@ -4788,7 +5352,7 @@ def _load_clients_v2(
             raise ConfigError(
                 f"[clients.{client_id}] needs token_hash, token, or an entry in the tokens file"
             )
-        if not str(token_hash).startswith("sha256:"):
+        if not isinstance(token_hash, str) or not token_hash.startswith("sha256:"):
             raise ConfigError(
                 f"[clients.{client_id}] token_hash must look like 'sha256:...'"
             )
@@ -4825,6 +5389,8 @@ def _load_clients_v2(
             )
         validate_client_identity(client_id, admin)
         label = value.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ConfigError(f"clients.{client_id}.label must be a string")
         previous = seen_hashes.get(token_hash)
         if previous is not None:
             raise ConfigError(
@@ -4837,7 +5403,7 @@ def _load_clients_v2(
             token_sha256=token_hash,
             targets=tuple(access.keys()),
             allow_all=False,
-            label=str(label) if label is not None else None,
+            label=label,
             job_limits={},
             slurm_policy=ClientSlurmPolicy(
                 resource_limits=resource_limits,
@@ -4975,71 +5541,9 @@ def _parse_config_v2(
         raw, _STRICT_ROOT_KEYS_V2 | {CONFIG_VERSION_KEY}, "root"
     )
 
-    server_raw = _require_table(raw, "server")
-    _reject_unknown_keys(server_raw, _STRICT_SERVER_KEYS, "server")
-    server = ServerConfig(
-        listen=server_raw.get("listen", "127.0.0.1"),
-        port=_int(server_raw.get("port"), "server.port", 2222),
-        request_timeout=_float(
-            server_raw.get("request_timeout"), "request_timeout", 30.0
-        ),
-        exec_timeout=_float(
-            server_raw.get("exec_timeout"), "exec_timeout", 900.0
-        ),
-        max_body_bytes=_int(
-            server_raw.get("max_body_bytes"),
-            "max_body_bytes",
-            256 * 1024 * 1024,
-        ),
-        allow_enrollment=bool(server_raw.get("allow_enrollment", False)),
-        enroll_ttl=_float(
-            server_raw.get("enroll_ttl"), "server.enroll_ttl", 600.0
-        ),
-        enroll_max_pending=_int(
-            server_raw.get("enroll_max_pending"),
-            "server.enroll_max_pending",
-            32,
-        ),
-    )
-    ssh_raw = _require_table(raw, "ssh")
-    _reject_unknown_keys(ssh_raw, _STRICT_SSH_KEYS, "ssh")
-    ssh = SSHConfig(
-        connect_timeout=_float(
-            ssh_raw.get("connect_timeout"), "connect_timeout", 10.0
-        ),
-        server_alive_interval=_int(
-            ssh_raw.get("server_alive_interval"), "server_alive_interval", 30
-        ),
-        server_alive_count_max=_int(
-            ssh_raw.get("server_alive_count_max"),
-            "server_alive_count_max",
-            3,
-        ),
-        internal_port_min=_int(
-            ssh_raw.get("internal_port_min"), "internal_port_min", 31000
-        ),
-        internal_port_max=_int(
-            ssh_raw.get("internal_port_max"), "internal_port_max", 31999
-        ),
-        config=ssh_raw.get("config"),
-    )
-    if ssh.internal_port_min > ssh.internal_port_max:
-        raise ConfigError("ssh.internal_port_min cannot exceed internal_port_max")
-    session_raw = _require_table(raw, "sessions")
-    _reject_unknown_keys(session_raw, _STRICT_SESSION_KEYS, "sessions")
-    sessions = SessionConfig(
-        idle_timeout=_float(
-            session_raw.get("idle_timeout"), "sessions.idle_timeout", 3600.0
-        ),
-        max_per_client=_int(
-            session_raw.get("max_per_client"), "sessions.max_per_client", 16
-        ),
-        output_buffer_bytes=_int(
-            session_raw.get("output_buffer_bytes"),
-            "sessions.output_buffer_bytes",
-            4 * 1024 * 1024,
-        ),
-    )
+    server = _load_server_config(raw, strict=True)
+    ssh = _load_ssh_config(raw, strict=True)
+    sessions = _load_sessions_config(raw, strict=True)
     pools = _load_resource_pools(raw.get("resource_pools"))
     targets = _load_targets_v2(raw, ssh, pools=pools)
     real_target_names = (
@@ -5051,9 +5555,8 @@ def _parse_config_v2(
         raw, real_target_names=real_target_names
     )
 
-    auth_raw = _require_table(raw, "auth")
-    _reject_unknown_keys(auth_raw, _STRICT_AUTH_KEYS, "auth")
-    token_path = token_file or auth_raw.get("token_file")
+    auth_token_file = _load_auth_config(raw, strict=True)
+    token_path = token_file or auth_token_file
     explicit_token = token_path is not None
     if token_path is None:
         candidate = (
@@ -5139,48 +5642,17 @@ def parse_config(
         )
     _reject_legacy_policy_keys(raw)
 
-    server_raw = _require_table(raw, "server")
-    server = ServerConfig(
-        listen=server_raw.get("listen", "127.0.0.1"),
-        port=_int(server_raw.get("port"), "server.port", 2222),
-        request_timeout=_float(server_raw.get("request_timeout"), "request_timeout", 30.0),
-        exec_timeout=_float(server_raw.get("exec_timeout"), "exec_timeout", 900.0),
-        max_body_bytes=_int(server_raw.get("max_body_bytes"), "max_body_bytes", 256 * 1024 * 1024),
-        allow_enrollment=bool(server_raw.get("allow_enrollment", False)),
-        enroll_ttl=_float(server_raw.get("enroll_ttl"), "server.enroll_ttl", 600.0),
-        enroll_max_pending=_int(
-            server_raw.get("enroll_max_pending"), "server.enroll_max_pending", 32
-        ),
-    )
-
-    ssh_raw = _require_table(raw, "ssh")
-    ssh = SSHConfig(
-        connect_timeout=_float(ssh_raw.get("connect_timeout"), "connect_timeout", 10.0),
-        server_alive_interval=_int(ssh_raw.get("server_alive_interval"), "server_alive_interval", 30),
-        server_alive_count_max=_int(ssh_raw.get("server_alive_count_max"), "server_alive_count_max", 3),
-        internal_port_min=_int(ssh_raw.get("internal_port_min"), "internal_port_min", 31000),
-        internal_port_max=_int(ssh_raw.get("internal_port_max"), "internal_port_max", 31999),
-        config=ssh_raw.get("config"),
-    )
-    if ssh.internal_port_min > ssh.internal_port_max:
-        raise ConfigError("ssh.internal_port_min cannot exceed internal_port_max")
-
-    session_raw = _require_table(raw, "sessions")
-    sessions = SessionConfig(
-        idle_timeout=_float(session_raw.get("idle_timeout"), "sessions.idle_timeout", 3600.0),
-        max_per_client=_int(session_raw.get("max_per_client"), "sessions.max_per_client", 16),
-        output_buffer_bytes=_int(
-            session_raw.get("output_buffer_bytes"), "sessions.output_buffer_bytes", 4 * 1024 * 1024
-        ),
-    )
+    server = _load_server_config(raw, strict=False)
+    ssh = _load_ssh_config(raw, strict=False)
+    sessions = _load_sessions_config(raw, strict=False)
 
     targets = _load_targets(raw, ssh)
 
-    auth_raw = _require_table(raw, "auth")
     # Resolution order: explicit --token-file, then [auth] token_file, then the
     # conventional tokens.toml next to the config when it exists.  A missing
     # default is not an error -- inline client tokens may still be in use.
-    token_path = token_file or auth_raw.get("token_file")
+    auth_token_file = _load_auth_config(raw, strict=False)
+    token_path = token_file or auth_token_file
     explicit_token = token_path is not None
     if token_path is None:
         candidate = (

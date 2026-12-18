@@ -5005,6 +5005,7 @@ async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
                         "short": {
                             "environments": ["development"],
                             "max-jobs": 1,
+                            "shared-use": True,
                         },
                         "long": {"environments": ["development"]},
                     },

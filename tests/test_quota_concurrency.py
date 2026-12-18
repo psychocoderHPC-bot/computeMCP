@@ -50,10 +50,13 @@ def base_managed_raw(*, alias: bool = False) -> dict:
 
     def make_target(queue: str, partition: str) -> dict:
         return {
-            "transport": "direct",
+            "transport": "tunnel",
+            "ssh_targets": ["site"],
             "user": "agent",
             "container_user": "ubuntu",
+            "client_key": "/tmp/does-not-exist-key",
             "cluster_id": "cluster-1",
+            "bundle": {"source": "computemcp-slurm"},
             "container": {
                 "runtime": "apptainer",
                 "storage-root": "/scratch/agent/computemcp",
@@ -117,10 +120,13 @@ def base_managed_raw(*, alias: bool = False) -> dict:
     targets = {}
     # One target with both shared profile queues.
     targets["rosi"] = {
-        "transport": "direct",
+        "transport": "tunnel",
+        "ssh_targets": ["site"],
         "user": "agent",
         "container_user": "ubuntu",
+        "client_key": "/tmp/does-not-exist-key",
         "cluster_id": "cluster-1",
+        "bundle": {"source": "computemcp-slurm"},
         "container": {
             "runtime": "apptainer",
             "storage-root": "/scratch/agent/computemcp",

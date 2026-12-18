@@ -842,43 +842,17 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
         await env.gw.stop()
         await env.harness.close()
 
-    # Missing storage-root is rejected at config load; relative and $HOME
-    # roots fail closed before any scheduler helper call or job record.
-    for index, bad_root in enumerate((None, "$HOME/store", "relative/store")):
+    # Missing, relative and $HOME storage-root values fail at config load
+    # before any scheduler helper call or job record can be created.
+    for bad_root in (None, "$HOME/store", "relative/store"):
         bad_raw = H.managed_raw(tmp_path)
         container = bad_raw["targets"]["rosi"]["container"]
         if bad_root is None:
             container.pop("storage-root")
-            with pytest.raises(ConfigError, match="storage-root"):
-                parse_config(copy.deepcopy(bad_raw))
-            continue
-        container["storage-root"] = bad_root
-        bad_env = await H.open_managed(
-            tmp_path,
-            raw=bad_raw,
-            state_name=f"state-bad-{index}",
-        )
-        try:
-            async with H.running_client(bad_env.gw) as client:
-                resp = await client.post(
-                    "/v1/targets/rosi/sbatch",
-                    headers=H.auth(H.A_TOKEN),
-                    json={
-                        "queue": "short",
-                        "request_id": f"bad-root-{index}",
-                    },
-                )
-                assert resp.status == 422, await resp.text()
-                body = await resp.json()
-                assert body["code"] in (
-                    "managed_settings_invalid",
-                    "plan_invalid",
-                )
-                assert bad_env.helper.submission_requests == 0
-                assert bad_env.gw.job_store.scan() == []
-        finally:
-            await bad_env.gw.stop()
-            await bad_env.harness.close()
+        else:
+            container["storage-root"] = bad_root
+        with pytest.raises(ConfigError, match="storage-root"):
+            parse_config(copy.deepcopy(bad_raw))
 
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):

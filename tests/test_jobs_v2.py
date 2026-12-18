@@ -1043,33 +1043,34 @@ def test_v2_shared_accounting_separate_from_private_and_requirements(tmp_path):
     assert len([r for r in store2.scan() if r.state != jobs.TERMINAL]) == 2
 
     # Shared creation requires shared-create + shared-use + default env grant.
-    for mutate, expected in (
-        (
-            lambda r: r["clients"]["A"]["access"]["site"].__setitem__(
-                "shared-create", False
-            ),
-            (PolicyError, "operation_denied"),
-        ),
+    # Revoking shared-create remains a valid config and fails at policy time;
+    # incomplete grants are rejected already at config load.
+    candidate = v2_raw()
+    candidate["clients"]["A"]["access"]["site"]["shared-create"] = False
+    _, candidate_snapshot = snapshot_for(candidate)
+    with pytest.raises(PolicyError) as shared_exc:
+        resolve_effective_plan(
+            candidate_snapshot, shared_req, mode="shared_create"
+        )
+    assert shared_exc.value.code == "operation_denied"
+    for mutate, match in (
         (
             lambda r: r["clients"]["A"]["access"]["site"]["queues"]["q1"].__setitem__(
                 "shared-use", False
             ),
-            (PolicyError, "operation_denied"),
+            "shared-use",
         ),
         (
             lambda r: r["clients"]["A"]["access"]["site"]["queues"]["q1"].__setitem__(
                 "environments", ["bench"]
             ),
-            (PolicyError, "operation_denied"),
+            "named environment grant",
         ),
     ):
         candidate = v2_raw()
         mutate(candidate)
-        _, candidate_snapshot = snapshot_for(candidate)
-        with pytest.raises(expected[0]):
-            resolve_effective_plan(
-                candidate_snapshot, shared_req, mode="shared_create"
-            )
+        with pytest.raises(ConfigError, match=match):
+            snapshot_for(candidate)
     # Pinned queue/environment: requesting another queue/env/override denies.
     _, snap_base = snapshot_for(v2_raw())
     for req in (
@@ -1823,6 +1824,7 @@ def test_qe21_omission_inherits_and_zero_disables(tmp_path):
 
     # Zero disables new private starts at each scope.
     raw_zero_target = v2_raw()
+    raw_zero_target["clients"]["A"]["access"]["site"]["shared-create"] = False
     raw_zero_target["clients"]["A"]["access"]["site"]["max-jobs"] = 0
     _, snap_zero_target = snapshot_for(raw_zero_target)
     req_z = request("A", queue="q1", environment="dev", request_id="z-target")
@@ -1838,6 +1840,7 @@ def test_qe21_omission_inherits_and_zero_disables(tmp_path):
     assert zero_store.scan() == []
 
     raw_zero_queue = v2_raw()
+    raw_zero_queue["clients"]["A"]["access"]["site"]["shared-create"] = False
     raw_zero_queue["clients"]["A"]["access"]["site"]["queues"]["q1"][
         "max-jobs"
     ] = 0
