@@ -320,11 +320,11 @@ async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         "target-draft",
         "slurm-inspect",
         "approve",
-        "config-migrate-environments",
     ):
         assert command in gateway_help.stdout
+    assert "config-migrate-environments" not in gateway_help.stdout
     for subcommand, flags in (
-        ("target-sbatch", ("--queue", "--environment", "--set", "--preset", "--dry-run")),
+        ("target-sbatch", ("--queue", "--environment", "--set", "--dry-run")),
         (
             "target-sbatch-test",
             ("--queue", "--environment", "--draft-id", "--revision"),
@@ -343,7 +343,6 @@ async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
                 "--access-environment-limit",
             ),
         ),
-        ("config-migrate-environments", ("--config", "--output", "--json")),
     ):
         sub = await H.run_process(
             H._cli_argv("computeMCP-gatewayctl", "compute_mcp.control")
@@ -353,6 +352,7 @@ async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         assert sub.returncode == 0, (subcommand, sub.stderr)
         for flag in flags:
             assert flag in sub.stdout, (subcommand, flag)
+        assert "--preset" not in sub.stdout, subcommand
 
     mcp_help = await _help("computeMCP-mcp", "compute_mcp.mcp_server")
     assert mcp_help.returncode == 0
@@ -379,8 +379,11 @@ async def test_qe14_cli_http_mcp_equal_plans_costs_errors_inventory_help_docs(
         assert view_help.returncode == 0, (view, view_help.stderr)
         assert "--environment" in view_help.stdout, view
 
-    # Existing documentation contract fixture still loads through the real
-    # loader.
+    # The shipped legacy example stays valid as a base non-policy v1 config.
     example_cfg = load_config(REPO / "config.example.toml")
+    assert example_cfg.config_version == 1
     assert example_cfg.clients and example_cfg.targets
     assert example_cfg.policy_snapshot is not None
+    assert all(
+        target.slurm_policy is None for target in example_cfg.targets.values()
+    )

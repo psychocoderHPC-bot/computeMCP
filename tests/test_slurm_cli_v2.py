@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 #
 # SPDX-License-Identifier: ISC
-"""Config v2 interfaces: CLI/MCP/shim selectors, migration and approvals.
+"""Config v2 interfaces: CLI/MCP/shim selectors, approvals and clean start.
 
-Covers legacy compatibility, canonical preset rejection, unsupported gateway
-fail-closed behavior, CLI/HTTP/MCP parity and documented help, migration CLI
-report-only/output/json/exit-status/no-overwrite coverage, config v2 access
-approval flags/JSON, environment/override validation and shim environment
-filtering. Everything runs against in-process fake gateways or a real gateway
-with a fake Slurm transport; no live cluster or network host is contacted.
+Covers base legacy payload compatibility, clean-start rejection of removed
+policy flags and legacy policy request bodies/routes with config-version hints,
+canonical preset alias selectors, unsupported gateway fail-closed behavior,
+CLI/HTTP/MCP parity and documented help, config v2 access approval flags/JSON,
+environment/override validation and shim environment filtering. Everything
+runs against in-process fake gateways or a real gateway with a fake Slurm
+transport; no live cluster or network host is contacted.
 """
 
 from __future__ import annotations
@@ -18,9 +19,6 @@ import argparse
 import contextlib
 import copy
 import json
-import os
-import stat
-from pathlib import Path
 
 import aiohttp
 from aiohttp import web
@@ -102,6 +100,23 @@ async def real_gateway(tmp_path):
     port = site._server.sockets[0].getsockname()[1]
     try:
         yield env, f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
+
+
+@contextlib.asynccontextmanager
+async def running_legacy_gateway(tmp_path):
+    from compute_mcp.gateway import Gateway
+
+    gateway = Gateway(legacy_config(), state_root=tmp_path / "state")
+    app = gateway.create_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield gateway, f"http://127.0.0.1:{port}"
     finally:
         await runner.cleanup()
 
@@ -262,61 +277,40 @@ async def _run_control(monkeypatch, argv: list[str], response: dict):
 # ---------------------------------------------------------------------------
 
 
-async def test_qe12_legacy_cli_preset_preserved_and_canonical_preset_rejected_before_http(
+async def test_qe12_legacy_payload_preserved_and_preset_flag_removed(
     monkeypatch, capsys
 ):
     async with running_gateway() as (gateway, base):
         job = {"job_id": "job-1", "target": "rosi", "state": "pending"}
         gateway.set_response("POST", "/v1/targets/rosi/sbatch", job)
-        # Legacy target: --preset is forwarded with a deprecation notice and
-        # never silently replaced by a default submission.
-        await _run_cli(
-            monkeypatch,
-            base,
-            [
-                "target-sbatch", "rosi", "--queue", "long",
-                "--set", "gpus-per-node=2", "--preset", "legacy-a",
-            ],
-        )
-        assert gateway.requests[-1]["path"] == "/v1/targets/rosi/sbatch"
-        assert gateway.requests[-1]["body"] == {
-            "set": {"gpus-per-node": 2},
-            "queue": "long",
-            "preset": "legacy-a",
-        }
-        err = capsys.readouterr().err
-        assert "deprecated" in err.lower()
-
         # Legacy target without new selectors keeps the exact old payload.
         await _run_cli(
             monkeypatch, base, ["target-sbatch", "rosi", "--set", "nodes=2"]
         )
+        assert gateway.requests[-1]["path"] == "/v1/targets/rosi/sbatch"
         assert gateway.requests[-1]["body"] == {"set": {"nodes": 2}}
 
-        # Canonical v2 target: preset rejected locally before any HTTP call.
+        # Removed --preset flag is rejected locally for legacy and v2 configs
+        # before any HTTP call.
         before = len(gateway.requests)
         v2 = canonical_v2_config()
-        for argv in (
-            [
-                "target-sbatch", "rosi", "--queue", "q-v100",
-                "--environment", "development", "--preset", "legacy-a",
-            ],
-            [
-                "target-sbatch", "rosi", "--environment", "development",
-                "--preset", "legacy-a", "--dry-run",
-            ],
-            [
-                "target-shared", "rosi", "--environment", "development",
-                "--preset", "legacy-a", "--dry-run",
-            ],
-        ):
-            with pytest.raises(SystemExit) as excinfo:
-                await _run_cli(monkeypatch, base, argv, cfg=v2)
-            assert excinfo.value.code == 2
-            payload = json.loads(capsys.readouterr().err)
-            assert payload["code"] == "invalid_request"
-            assert "preset" in payload["message"]
-            assert "canonical" in payload["message"]
+        for cfg in (None, v2):
+            for argv in (
+                ["target-sbatch", "rosi", "--preset", "legacy-a"],
+                [
+                    "target-sbatch", "rosi", "--queue", "q-v100",
+                    "--environment", "development", "--preset", "legacy-a",
+                ],
+                [
+                    "target-shared", "rosi", "--environment", "development",
+                    "--preset", "legacy-a", "--dry-run",
+                ],
+            ):
+                capsys.readouterr()
+                with pytest.raises(SystemExit) as excinfo:
+                    await _run_cli(monkeypatch, base, argv, cfg=cfg)
+                assert excinfo.value.code == 2
+                assert "--preset" in capsys.readouterr().err
         assert len(gateway.requests) == before
 
         # MCP has no preset selector; passing one fails closed locally (schema).
@@ -330,6 +324,85 @@ async def test_qe12_legacy_cli_preset_preserved_and_canonical_preset_rejected_be
                 await server.call_tool(tool, args)
             assert "preset" in str(excinfo.value)
         assert client.calls == []
+
+
+async def test_clean_start_legacy_policy_body_and_routes_reject_with_v2_hint(
+    tmp_path, monkeypatch, capsys
+):
+    async with running_legacy_gateway(tmp_path) as (_gateway, base):
+        for body in (
+            {"queue": "q-v100"},
+            {"environment": "development"},
+            {"walltime": "01:00:00"},
+            {"kind": "private"},
+            {"preset": "legacy-a"},
+            {"presets": ["legacy-a"]},
+            {"bindings": {}},
+        ):
+            status, payload = await _raw_post(
+                base, "/v1/targets/rosi/preview", body, token="x"
+            )
+            assert status == 400, body
+            assert payload["code"] == "invalid_request", body
+            assert "config-version = 2" in payload["message"], body
+
+        status, payload = await _raw_post(
+            base, "/v1/targets/rosi/shared",
+            {"environment": "development"}, token="x",
+        )
+        assert status == 400
+        assert payload["code"] == "invalid_request"
+        assert "config-version = 2" in payload["message"]
+
+        for path, body in (
+            ("/v1/targets/rosi/slurm", {"operation": "partitions"}),
+            ("/v1/targets/rosi/sbatch-test", {}),
+            ("/v1/targets/rosi/drafts", {}),
+        ):
+            status, payload = await _raw_post(base, path, body, token="x")
+            assert status == 409, path
+            assert payload["code"] == "unsupported", path
+            assert "config-version = 2" in payload["message"], path
+
+        # CLI and MCP surfaces forward the same hint without retrying.
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_cli(
+                monkeypatch,
+                base,
+                ["--json", "target-sbatch", "rosi", "--queue", "q-v100",
+                 "--dry-run"],
+                token="x",
+            )
+        assert "config-version = 2" in str(excinfo.value)
+
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as excinfo:
+            await _run_cli(
+                monkeypatch,
+                base,
+                ["--json", "slurm-inspect", "rosi", "partitions"],
+                token="x",
+            )
+        assert excinfo.value.code == 1
+        inspect_err = capsys.readouterr().err
+        assert "unsupported" in inspect_err
+        assert "config-version = 2" in inspect_err
+
+        preview_error = await _call_mcp_error(
+            base,
+            "computeMCP_job_preview",
+            {"target": "rosi", "queue": "q-v100"},
+            token="x",
+        )
+        assert "config-version = 2" in str(preview_error)
+        slurm_error = await _call_mcp_error(
+            base,
+            "computeMCP_slurm",
+            {"target": "rosi", "operation": "partitions"},
+            token="x",
+        )
+        assert "unsupported" in str(slurm_error)
+        assert "config-version = 2" in str(slurm_error)
 
 
 async def test_qe12_unsupported_gateway_fails_closed_never_drops_flags_and_submits(
@@ -637,13 +710,9 @@ def test_qe14_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
             "target-sbatch-test",
             ("--draft-id", "--revision", "--queue", "--environment", "--set"),
         ),
-        ("target-sbatch", ("--queue", "--environment", "--preset", "--dry-run")),
-        ("target-shared", ("--environment", "--preset", "--dry-run")),
+        ("target-sbatch", ("--queue", "--environment", "--dry-run")),
+        ("target-shared", ("--environment", "--dry-run")),
         ("job-diagnose", ("job_id", "--environment")),
-        (
-            "config-migrate-environments",
-            ("--config", "--output", "--json"),
-        ),
         (
             "approve",
             (
@@ -662,14 +731,16 @@ def test_qe14_documented_help_surface_lists_v2_commands_flags_and_tools(capsys):
         help_text = _subparser_help(command)
         for needle in needles:
             assert needle in help_text, (command, needle)
+    assert "--preset" not in _subparser_help("target-sbatch")
+    assert "--preset" not in _subparser_help("target-shared")
+    assert "config-migrate-environments" not in control_mod.build_parser().format_help()
     parse = lambda argv: control_mod.build_parser().parse_args(argv)
     args = parse(
         ["--config", "x.toml", "target-sbatch", "rosi", "--environment", "benchmark"]
     )
     assert args.environment == "benchmark"
-    assert parse(
-        ["--config", "x.toml", "target-sbatch", "rosi", "--preset", "old"]
-    ).preset == "old"
+    with pytest.raises(SystemExit):
+        parse(["--config", "x.toml", "target-sbatch", "rosi", "--preset", "old"])
 
     assert slurm_cli.main(["--help"]) == 0
     shim_help = capsys.readouterr().out
@@ -698,176 +769,12 @@ async def test_qe14_mcp_schemas_expose_environment_additively():
         assert schema.get("additionalProperties") is False, name
         assert "environment" in schema["properties"], name
         assert schema["properties"]["environment"]["default"] is None
-    # No policy/config write, install or migration tool is exposed.
+    # No config mutation, install or migration tool is exposed.
     for name in tools:
         lowered = name.lower()
         assert "migrate" not in lowered
         assert "install" not in lowered
         assert "config" not in lowered
-
-
-# ---------------------------------------------------------------------------
-# config-migrate-environments CLI
-# ---------------------------------------------------------------------------
-
-
-def _legacy_entry(tmp_path: Path) -> Path:
-    from test_slurm_migrate import _managed_raw, _write_single
-
-    return _write_single(tmp_path, _managed_raw())
-
-
-def test_config_migrate_environments_report_only_output_json_and_exit_statuses(
-    tmp_path, capsys, monkeypatch
-):
-    from test_slurm_migrate import CANDIDATE_FILENAME
-
-    entry = _legacy_entry(tmp_path)
-    before = entry.read_bytes()
-
-    # Prove the local migration command never builds a gateway client/token.
-    def forbidden(*args, **kwargs):
-        raise AssertionError("config-migrate-environments must stay offline")
-
-    monkeypatch.setattr(control_mod, "load_config", forbidden)
-    monkeypatch.setattr(control_mod, "_resolve_token", forbidden)
-    monkeypatch.setattr(control_mod, "Control", forbidden)
-
-    # Default report-only (human output), no writes, global --config.
-    rc = control_mod.main(
-        ["--config", str(entry), "config-migrate-environments"]
-    )
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "status: ok" in out
-    assert "writes_performed: false" in out
-    assert "generated_files: -" in out
-    assert "comparisons:" in out
-    assert entry.read_bytes() == before
-    assert not (tmp_path / CANDIDATE_FILENAME).exists()
-
-    # Report-only --json after the subcommand with subcommand --config.
-    rc = control_mod.main(
-        ["config-migrate-environments", "--config", str(entry), "--json"]
-    )
-    assert rc == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["status"] == "ok"
-    assert report["writes_performed"] is False
-    assert report["generated_files"] == []
-    assert report["output_directory"] is None
-    assert report["source_config"] == str(entry)
-    assert any(
-        issue["code"] == "path_relocation" and issue["severity"] == "warning"
-        for issue in report["issues"]
-    )
-    assert "secret-a" not in json.dumps(report)
-    assert entry.read_bytes() == before
-
-    # --output writes a new private directory/candidate via the safe write helper.
-    out_dir = tmp_path / "migrated"
-    rc = control_mod.main(
-        [
-            "config-migrate-environments",
-            "--config", str(entry),
-            "--output", str(out_dir),
-            "--json",
-        ]
-    )
-    assert rc == 0
-    written = json.loads(capsys.readouterr().out)
-    candidate = out_dir / CANDIDATE_FILENAME
-    assert written["status"] == "ok"
-    assert written["writes_performed"] is True
-    assert written["generated_files"] == [str(candidate)]
-    assert candidate.is_file()
-    assert stat.S_IMODE(candidate.stat().st_mode) == 0o600
-    assert entry.read_bytes() == before
-    candidate_text = candidate.read_text(encoding="utf-8")
-    assert "config-version = 2" in candidate_text
-    assert "secret-a" not in candidate_text
-
-    # Existing output directory/file is never overwritten.
-    candidate_before = candidate.read_bytes()
-    rc = control_mod.main(
-        [
-            "config-migrate-environments",
-            "--config", str(entry),
-            "--output", str(out_dir),
-            "--json",
-        ]
-    )
-    assert rc == 1
-    refused = json.loads(capsys.readouterr().out)
-    assert refused["status"] == "blocked"
-    assert refused["writes_performed"] is False
-    assert "unsafe_output_directory" in {
-        issue["code"] for issue in refused["issues"]
-    }
-    assert candidate.read_bytes() == candidate_before
-
-    file_target = tmp_path / "not-a-directory"
-    file_target.write_text("keep", encoding="utf-8")
-    rc = control_mod.main(
-        [
-            "config-migrate-environments",
-            "--config", str(entry),
-            "--output", str(file_target),
-        ]
-    )
-    assert rc == 1
-    assert file_target.read_text(encoding="utf-8") == "keep"
-    assert "status: blocked" in capsys.readouterr().out
-
-    # Blocking input: report-only exits nonzero; --output creates nothing.
-    from test_slurm_migrate import _managed_raw
-    import tomlkit
-
-    blocked_raw = _managed_raw()
-    blocked_raw["clients"]["alpaka"]["targets"] = ["*"]
-    blocked = tmp_path / "blocked.toml"
-    blocked.write_text(tomlkit.dumps(blocked_raw), encoding="utf-8")
-    rc = control_mod.main(
-        ["config-migrate-environments", "--config", str(blocked), "--json"]
-    )
-    assert rc == 1
-    blocked_report = json.loads(capsys.readouterr().out)
-    assert blocked_report["status"] == "blocked"
-    assert blocked_report["writes_performed"] is False
-    assert "wildcard_client_targets" in {
-        issue["code"] for issue in blocked_report["issues"]
-    }
-    assert "secret-a" not in json.dumps(blocked_report)
-
-    blocked_out = tmp_path / "blocked-out"
-    rc = control_mod.main(
-        [
-            "config-migrate-environments",
-            "--config", str(blocked),
-            "--output", str(blocked_out),
-        ]
-    )
-    assert rc == 1
-    out_text = capsys.readouterr().out
-    assert "status: blocked" in out_text
-    assert "wildcard_client_targets" in out_text
-    assert not blocked_out.exists()
-
-    # Unreadable input path returns a blocked report (nonzero, no traceback).
-    rc = control_mod.main(
-        [
-            "config-migrate-environments",
-            "--config", str(tmp_path / "missing.toml"),
-            "--json",
-        ]
-    )
-    assert rc == 1
-    missing_report = json.loads(capsys.readouterr().out)
-    assert missing_report["status"] == "blocked"
-    assert missing_report["writes_performed"] is False
-    assert "config_load_failed" in {
-        issue["code"] for issue in missing_report["issues"]
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -941,7 +848,7 @@ async def test_approve_v2_access_flags_with_leading_dash_request_id(
     ]
 
 
-async def test_approve_v2_access_json_and_legacy_mixing_rejected(monkeypatch):
+async def test_approve_v2_access_json_and_mixing_rejected(monkeypatch):
     rc, calls = await _run_control(
         monkeypatch,
         [
@@ -972,6 +879,19 @@ async def test_approve_v2_access_json_and_legacy_mixing_rejected(monkeypatch):
         ],
         [
             "approve", "req",
+            "--access-json", '{"rosi": {}}',
+            "--access-environment", "rosi:q-v100:development",
+        ],
+    ):
+        with pytest.raises(SystemExit):
+            await _run_control(
+                monkeypatch, argv, {"request_id": "req", "client_id": "alpaka"}
+            )
+
+    parser = control_mod.build_parser()
+    for argv in (
+        [
+            "approve", "req",
             "--shared-create", "rosi=true",
             "--access-target", "rosi=max-jobs=1",
         ],
@@ -982,14 +902,13 @@ async def test_approve_v2_access_json_and_legacy_mixing_rejected(monkeypatch):
         ],
         [
             "approve", "req",
-            "--access-json", '{"rosi": {}}',
-            "--access-environment", "rosi:q-v100:development",
+            "--queue-limit", "rosi:q-v100=1",
+            "--access-target", "rosi=max-jobs=1",
         ],
     ):
-        with pytest.raises(SystemExit):
-            await _run_control(
-                monkeypatch, argv, {"request_id": "req", "client_id": "alpaka"}
-            )
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(["--config", "x.toml"] + argv)
+        assert excinfo.value.code == 2
 
     for argv in (
         ["approve", "req", "--access-json", "not-json"],
@@ -1735,10 +1654,9 @@ def test_validate_overrides_and_build_plan_body_presence_contract():
     assert slurm_cli.build_plan_body(
         overrides={}, supplied={"overrides"}
     ) == {"set": {}}
-    # Legacy preset forwarding remains opt-in only for legacy callers.
-    assert slurm_cli.build_plan_body(preset="legacy-a") == {
-        "preset": "legacy-a"
-    }
+    # The removed preset selector is not accepted by the plan builder.
+    with pytest.raises(TypeError):
+        slurm_cli.build_plan_body(preset="legacy-a")
 
 
 def test_target_selector_validation_accepts_alias_names_rejects_junk():

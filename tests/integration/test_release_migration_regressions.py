@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Release-check and migration regressions through gateway/CLI/MCP/shell.
+"""Release-check regressions through gateway/CLI/MCP/shell on config v2.
 
 Covers build manifest v2 and generation inputs, running job original image,
-atomic generation publication, protected host key, module preflight,
-two-writer migration ownership and mode preservation via CLI/API, and the
+atomic generation publication, protected host key, module preflight, and the
 multi-node admission wording across CLI/MCP.
 """
 
@@ -15,17 +14,12 @@ import json
 import os
 import shutil
 import subprocess
-import threading
 from pathlib import Path
-
-import pytest
 
 import i1_helpers as H
 import qe_helpers as Q
-from compute_mcp import slurm_migrate
 from compute_mcp.bundle import environment_deployment_layout
 from compute_mcp.config import load_config
-from compute_mcp.slurm_migrate import migrate_config
 
 B = Q.bundle_fixture_support()
 D = Q.deployment_support()
@@ -44,14 +38,6 @@ def _build_calls(tools) -> list[str]:
 
 def _manifest(layout) -> dict:
     return json.loads(Path(layout.manifest_path).read_text(encoding="utf-8"))
-
-
-async def _run_migrate_cli(*args: str):
-    argv = H._cli_argv("computeMCP-gatewayctl", "compute_mcp.control") + [
-        "config-migrate-environments",
-        *args,
-    ]
-    return await H.run_process(argv, timeout=30.0)
 
 
 async def test_build_stage_generation_runtime_rules_preview_http_cli_mcp(
@@ -566,95 +552,3 @@ async def test_release_multi_node_scope_wording_cli_mcp(tmp_path):
             assert "first allocated node only" in status.stdout
     finally:
         await env.gw.stop()
-
-
-async def test_migration_cli_modes_and_two_writer_candidate_preserved(
-    tmp_path, monkeypatch
-):
-    raw = Q.v1_managed_raw()
-    fixture = Q.write_v1_split_graph(tmp_path / "mig", raw)
-    input_modes = {
-        path: path.stat().st_mode & 0o777 for path in fixture.files
-    }
-    before = {path: path.read_bytes() for path in fixture.files}
-
-    # CLI write into a caller-supplied empty directory preserves the caller's
-    # directory mode while creating a restrictive candidate file.
-    existing = tmp_path / "mig" / "existing-out"
-    existing.mkdir()
-    os.chmod(existing, 0o750)
-    cli = await _run_migrate_cli(
-        "--config",
-        str(fixture.entry),
-        "--output",
-        str(existing),
-        "--json",
-    )
-    assert cli.returncode == 0, cli.stderr
-    body = json.loads(cli.stdout)
-    assert body["status"] == "ok"
-    assert body["writes_performed"] is True
-    candidate = Path(body["generated_files"][0])
-    assert candidate.name == "gateway.v2.toml"
-    assert (candidate.stat().st_mode & 0o777) == 0o600
-    assert (existing.stat().st_mode & 0o777) == 0o750
-    expected_bytes = candidate.read_bytes()
-    assert {path: path.read_bytes() for path in fixture.files} == before
-    assert {
-        path: path.stat().st_mode & 0o777 for path in fixture.files
-    } == input_modes
-
-    # Two concurrent API writers synchronized after preflight: exactly one
-    # succeeds, the loser never unlinks the winner's candidate or changes the
-    # caller directory mode.
-    out = tmp_path / "mig" / "race-out"
-    out.mkdir()
-    os.chmod(out, 0o740)
-    out_mode = out.stat().st_mode & 0o777
-    original_preflight = slurm_migrate._output_path_problem
-    barrier = threading.Barrier(2, timeout=10)
-
-    def synchronized_preflight(path: Path) -> str | None:
-        problem = original_preflight(path)
-        barrier.wait()
-        return problem
-
-    monkeypatch.setattr(
-        slurm_migrate, "_output_path_problem", synchronized_preflight
-    )
-    results: list[object] = [None, None]
-    errors: list[BaseException] = []
-
-    def run(index: int) -> None:
-        try:
-            results[index] = migrate_config(
-                fixture.entry, output_dir=out, write=True
-            )
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors.append(exc)
-
-    threads = [
-        threading.Thread(target=run, args=(index,)) for index in range(2)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=15)
-    assert not any(thread.is_alive() for thread in threads)
-    assert errors == []
-    statuses = sorted(
-        result.status for result in results if result is not None
-    )
-    assert statuses == ["blocked", "ok"]
-    winner = next(result for result in results if result.status == "ok")
-    loser = next(result for result in results if result.status == "blocked")
-    assert winner.writes_performed is True
-    assert loser.writes_performed is False
-    assert loser.generated_files == ()
-    assert "output_write_failed" in {issue.code for issue in loser.issues}
-    race_candidate = out / "gateway.v2.toml"
-    assert race_candidate.is_file()
-    assert race_candidate.read_bytes() == expected_bytes
-    assert sorted(path.name for path in out.iterdir()) == ["gateway.v2.toml"]
-    assert (out.stat().st_mode & 0o777) == out_mode == 0o740
-    assert {path: path.read_bytes() for path in fixture.files} == before

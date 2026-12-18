@@ -1672,38 +1672,50 @@ async def test_control_job_diagnose_posts_diagnose_and_renders(monkeypatch, caps
     assert "reason: Resources" in out
 
 
-def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
+async def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
     import compute_mcp.control as control_mod
     from compute_mcp.config import load_config
-    from compute_mcp.slurm_draft import installer_apply, installer_preview
+    from test_slurm_draft_v2 import (
+        _render_generic_toml,
+        make_v2_env,
+        raw_without_hooks,
+    )
 
+    raw = raw_without_hooks()
+    env = make_v2_env(tmp_path / "draft-env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
     config = tmp_path / "config.toml"
-    config.write_text(
-        'clients = { admin = { token = "x", targets = ["*"], admin = true } }\n'
-        '[targets.rosi]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\nnative_access = true\n',
-        encoding="utf-8",
-    )
+    config.write_text(_render_generic_toml(raw), encoding="utf-8")
     config.chmod(0o600)
-    fragment_text = (
-        "# draft fragment\n"
-        '[targets.rosi-long]\ntransport = "direct"\nremote_host = "127.0.0.1"\n'
-        'remote_port = 2222\nuser = "agent"\nnative_access = true\n'
-    )
     fragment = tmp_path / "fragment.toml"
-    fragment.write_text(fragment_text, encoding="utf-8")
+    fragment.write_text(full.toml_fragment, encoding="utf-8")
     revision = str(load_config(config).policy_snapshot.revision)
     before = config.read_bytes()
 
     rc = control_mod.main([
         "--config", str(config),
         "installer-preview", "--fragment", str(fragment),
-        "--target", "rosi-long", "--expected-revision", revision,
+        "--target", "rosi-v100", "--expected-revision", revision,
     ])
     assert rc == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["validated"] is True
-    assert preview["target_name"] == "rosi-long"
+    assert preview["target_name"] == "rosi-v100"
     # Preview is strictly read-only.
     assert config.read_bytes() == before
     assert not (tmp_path / "systems").exists()
@@ -1712,19 +1724,19 @@ def test_installer_preview_and_apply_local_commands(tmp_path, capsys):
     rc = control_mod.main([
         "--config", str(config),
         "installer-apply", "--fragment", str(fragment),
-        "--target", "rosi-long", "--expected-revision", revision,
+        "--target", "rosi-v100", "--expected-revision", revision,
         "--confirm-digest", digest,
     ])
     assert rc == 0
     applied = json.loads(capsys.readouterr().out)
     assert applied["status"] == "installed"
-    assert "rosi-long" in load_config(config).targets
+    assert "rosi-v100" in load_config(config).targets
 
     # InstallerError codes are surfaced as structured JSON on stderr.
     rc = control_mod.main([
         "--config", str(tmp_path / "missing-config.toml"),
         "installer-preview", "--fragment", str(fragment),
-        "--target", "rosi-long",
+        "--target", "rosi-v100",
     ])
     assert rc == 1
     err = json.loads(capsys.readouterr().err)
@@ -1752,20 +1764,18 @@ def test_draft_export_command_surfaces_structured_not_found(tmp_path, capsys):
     assert payload["error"]["code"] == "not_found"
 
 
-async def test_control_approve_forwards_slurm_grant_maps(monkeypatch):
+async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatch):
     calls, _ = await _run_control(
         monkeypatch,
         [
             "approve", "req",
-            "--job-limit", "rosi=2",
-            "--allowed-queue", "rosi=short",
-            "--allowed-queue", "rosi=long",
-            "--queue-limit", "rosi=short:1",
-            "--slurm-discovery", "rosi=gpu-long",
-            "--slurm-test", "rosi=gpu-long",
-            "--shared-create", "rosi=false",
+            "--access-target", "rosi=max-jobs=2,shared-create=true",
+            "--access-environment", "rosi:q-v100:development",
+            "--access-environment", "rosi:q-v100:benchmark",
+            "--access-queue-max-jobs", "rosi:q-v100=2",
+            "--access-queue-test", "rosi:q-v100=true",
             "--resource-limit", "rosi-site:max-active-jobs=2",
-            "--resource-limit", "rosi-site:max-total-memory=512000M",
+            "--resource-limit", "rosi-site:max-total-nodes=4",
         ],
         {"request_id": "req", "client_id": "alpaka"},
     )
@@ -1774,16 +1784,23 @@ async def test_control_approve_forwards_slurm_grant_maps(monkeypatch):
             "POST",
             "/v1/enroll-requests/req/approve",
             {
-                "job_limits": {"rosi": 2},
-                "allowed_queues": {"rosi": ["short", "long"]},
-                "queue_limits": {"rosi": {"short": 1}},
-                "slurm_discovery": {"rosi": ["gpu-long"]},
-                "slurm_tests": {"rosi": ["gpu-long"]},
-                "shared_create": {"rosi": False},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 2,
+                        "shared-create": True,
+                        "queues": {
+                            "q-v100": {
+                                "environments": ["development", "benchmark"],
+                                "max-jobs": 2,
+                                "test": True,
+                            }
+                        },
+                    }
+                },
                 "resource_limits": {
                     "rosi-site": {
                         "max-active-jobs": 2,
-                        "max-total-memory": "512000M",
+                        "max-total-nodes": 4,
                     }
                 },
             },
@@ -1791,41 +1808,52 @@ async def test_control_approve_forwards_slurm_grant_maps(monkeypatch):
     ]
 
 
-async def test_control_approve_rejects_malformed_grant_flags(monkeypatch):
-    with pytest.raises(SystemExit):
-        await _run_control(
-            monkeypatch,
-            ["approve", "req", "--queue-limit", "rosi=short"],
-            {"request_id": "req", "client_id": "alpaka"},
-        )
-    with pytest.raises(SystemExit):
-        await _run_control(
-            monkeypatch,
-            ["approve", "req", "--shared-create", "rosi=maybe"],
-            {"request_id": "req", "client_id": "alpaka"},
-        )
-    with pytest.raises(SystemExit):
-        await _run_control(
-            monkeypatch,
-            ["approve", "req", "--resource-limit", "pool-only"],
-            {"request_id": "req", "client_id": "alpaka"},
-        )
+async def test_control_approve_rejects_malformed_and_removed_grant_flags(monkeypatch):
+    parser = build_parser()
+    for flag, value in (
+        ("--allowed-queue", "rosi=short"),
+        ("--queue-limit", "rosi=short"),
+        ("--slurm-discovery", "rosi=gpu-long"),
+        ("--slurm-test", "rosi=gpu-long"),
+        ("--shared-create", "rosi=maybe"),
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(
+                ["--config", "x.toml", "approve", "req", flag, value]
+            )
+        assert excinfo.value.code == 2, flag
+    assert "--allowed-queue" not in _subparser_help("approve")
+    assert "--shared-create" not in _subparser_help("approve")
+
+    for argv in (
+        ["approve", "req", "--resource-limit", "pool-only"],
+        ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
+        ["approve", "req", "--access-target", "rosi=bogus=1"],
+        ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
+        [
+            "approve", "req", "--job-limit", "rosi=2",
+            "--access-target", "rosi=max-jobs=1",
+        ],
+    ):
+        with pytest.raises(SystemExit):
+            await _run_control(
+                monkeypatch, argv, {"request_id": "req", "client_id": "alpaka"}
+            )
 
 
-# -- config v2 interface legacy regressions (U1F) ---------------------------
+# -- config v2 interface: selectors, access and clean-start CLI --------------
 
 
-def test_parser_accepts_v2_environment_preset_and_migration_flags():
+def test_parser_accepts_v2_environment_and_access_flags():
     parser = build_parser()
     base = ["--config", "x.toml"]
     cases = (
         (["target-sbatch", "rosi", "--queue", "q", "--environment", "dev"], {
             "queue": "q", "environment": "dev",
         }),
-        (["target-shared", "rosi", "--environment", "dev", "--preset", "old"], {
-            "environment": "dev", "preset": "old",
+        (["target-shared", "rosi", "--environment", "dev"], {
+            "environment": "dev",
         }),
-        (["target-sbatch", "rosi", "--preset", "old"], {"preset": "old"}),
         (["slurm-inspect", "rosi", "partitions", "--environment", "dev"], {
             "environment": "dev",
         }),
@@ -1843,11 +1871,6 @@ def test_parser_accepts_v2_environment_preset_and_migration_flags():
             "environment": "dev",
         }),
         (
-            ["config-migrate-environments", "--config", "c.toml",
-             "--output", "out", "--json"],
-            {"migrate_config": "c.toml", "output_directory": "out", "json": True},
-        ),
-        (
             ["approve", "req", "--access-target", "rosi=max-jobs=1",
              "--access-queue-test", "rosi:q=true"],
             {"access_target": ["rosi=max-jobs=1"],
@@ -1861,20 +1884,31 @@ def test_parser_accepts_v2_environment_preset_and_migration_flags():
             assert getattr(args, key) == value, (argv, key)
 
 
-async def test_control_legacy_preset_forwarded_with_deprecation_notice(
-    monkeypatch, capsys
-):
+def test_parser_rejects_removed_migration_command_and_preset_flag():
+    parser = build_parser()
+    for argv in (
+        ["config-migrate-environments", "--config", "c.toml"],
+        ["target-sbatch", "rosi", "--preset", "old"],
+        ["target-shared", "rosi", "--preset", "old"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parser.parse_args(["--config", "x.toml"] + argv)
+        assert excinfo.value.code == 2, argv
+    assert "config-migrate-environments" not in parser.format_help()
+    for command in ("target-sbatch", "target-shared"):
+        assert "--preset" not in _subparser_help(command)
+
+
+async def test_control_legacy_target_payload_unchanged(monkeypatch):
     job = {"job_id": "J9", "target": "rosi", "state": "pending"}
     calls, _ = await _run_control(
         monkeypatch,
-        ["target-sbatch", "rosi", "--preset", "legacy-a"],
+        ["target-sbatch", "rosi", "--set", "nodes=2"],
         job,
     )
-    # The legacy selector is forwarded unchanged, not dropped before submit.
     assert calls == [
-        ("POST", "/v1/targets/rosi/sbatch", {"preset": "legacy-a"})
+        ("POST", "/v1/targets/rosi/sbatch", {"set": {"nodes": 2}})
     ]
-    assert "deprecated" in capsys.readouterr().err.lower()
 
 
 async def test_release_multi_node_scope_in_preview_and_submit_confirmation(
@@ -2175,53 +2209,17 @@ async def test_control_alias_accepted_for_private_preview_and_submit(monkeypatch
     assert "selector: rosi-short" in out
 
 
-async def test_control_rejects_legacy_preset_on_alias_and_canonical(
-    monkeypatch, capsys
-):
-    import compute_mcp.control as control_mod
-
-    calls = []
-
-    class NoCall:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def request(self, *a, **k):
-            calls.append((a, k))
-            raise AssertionError("gateway must not be contacted")
-
-        async def job_request(self, *a, **k):
-            return await self.request(*a, **k)
-
-        async def slurm_request(self, *a, **k):
-            return await self.request(*a, **k)
-
-    cfg = _alias_config()
-    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: cfg)
-    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
-    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
-    monkeypatch.setattr(control_mod, "Control", NoCall)
-
+def test_control_rejects_removed_preset_flag_on_alias_and_canonical(capsys):
     for argv in (
         ["target-sbatch", "rosi-short", "--preset", "old", "--dry-run"],
         ["target-shared", "rosi-short", "--preset", "old", "--dry-run"],
+        ["target-sbatch", "rosi", "--preset", "old", "--dry-run"],
     ):
         capsys.readouterr()
-        args = build_parser().parse_args(["--config", "x.toml"] + argv)
         with pytest.raises(SystemExit) as excinfo:
-            await control_mod._run(args)
+            build_parser().parse_args(["--config", "x.toml"] + argv)
         assert excinfo.value.code == 2
-        payload = json.loads(capsys.readouterr().err)
-        assert payload["code"] == "invalid_request"
-        assert "preset" in payload["message"]
-        assert "canonical" in payload["message"]
-    assert calls == []
+        assert "--preset" in capsys.readouterr().err
 
 
 async def test_control_rejects_alias_on_unsupported_surfaces_before_http(

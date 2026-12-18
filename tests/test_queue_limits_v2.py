@@ -1192,7 +1192,7 @@ def test_l08_tighter_bounds_between_reservation_and_dispatch_no_reprice(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# L09: wizard, draft, installer, migration round trips
+# L09: wizard, draft, installer round trips
 # ---------------------------------------------------------------------------
 
 
@@ -1482,55 +1482,6 @@ async def test_l09_draft_installer_nested_limits_and_pending_trust(tmp_path):
         assert key not in stub_queue
     assert stub_draft.artifacts.installer is None
     assert stub_draft.artifacts.trust_status == "pending"
-
-
-def test_l09_migration_writes_nested_limits_equal_pins_and_roundtrip(tmp_path):
-    from test_slurm_migrate import _managed_raw, _write_single
-    from compute_mcp.slurm_migrate import migrate_config, plan_environment_migration
-
-    raw = _managed_raw()
-    entry = _write_single(tmp_path, raw)
-    before = entry.read_bytes()
-    report = plan_environment_migration(entry)
-    assert report.status == "ok"
-    assert all(item.equal for item in report.comparisons)
-    out = tmp_path / "migrated"
-    written = migrate_config(entry, output_dir=out, write=True)
-    assert written.status == "ok"
-    assert entry.read_bytes() == before
-    candidate = Path(written.generated_files[0])
-    parsed = tomllib.loads(candidate.read_text(encoding="utf-8"))
-    queue = parsed["targets"]["rosi"]["queues"]["gpu-v100"]
-    # All old explicit caps (including equal-to-hardware pins) translate to
-    # nested limits; no flat spelling is left behind and default-time stays
-    # a queue scalar.
-    assert queue["limits"] == {
-        "nodes": 2,
-        "time": "12:00:00",
-        "gpus-per-node": 4,
-        "cpus-per-node": 48,
-        "mem-per-node": "300000M",
-    }
-    assert queue["default-time"] == "01:00:00"
-    assert "default-time" not in queue["limits"]
-    for key in FLAT_KEYS:
-        assert key not in queue
-    loaded = load_config(candidate)
-    profile = loaded.policy_snapshot.targets["rosi"].queues["gpu-v100"]
-    assert (
-        profile.max_nodes,
-        profile.max_gpus_per_node,
-        profile.max_cpus_per_node,
-        profile.max_mem_mib_per_node,
-        profile.max_time_minutes,
-    ) == (2, 4, 48, 300000, 720)
-    # Stub with test policy remains a stub with no limits.
-    gpu_extra = parsed["targets"]["rosi"]["queues"].get("gpu-extra")
-    if gpu_extra is not None:
-        assert "limits" not in gpu_extra
-    assert isinstance(
-        loaded.policy_snapshot.targets["rosi"].queues.get("gpu-extra"), StubQueue
-    ) or "gpu-extra" not in loaded.policy_snapshot.targets["rosi"].queues
 
 
 # ---------------------------------------------------------------------------

@@ -3,12 +3,13 @@
 # SPDX-License-Identifier: ISC
 """Documentation/skill contract: names and examples match the implementation.
 
-The managed Slurm design requires the operator docs, configuration examples,
-agent skill and tests to describe the shipped CLI, MCP tools, shim and policy
-schema. These checks parse every documented TOML/JSON snippet, load the
-complete policy example with the real loader, verify CLI flags by parser
-introspection, exercise the C05 worked include with the policy renderer, and
-check internal links and required security/rollback/site-limitation sections.
+The clean-start managed Slurm design requires the operator docs, configuration
+examples, agent skill and tests to describe the shipped CLI, MCP tools, shim
+and config v2 policy schema. These checks parse every documented TOML/JSON
+snippet, load the complete v2 policy example with the real loader, verify CLI
+flags by parser introspection, exercise the C05 worked include with the policy
+renderer, and check internal links and required security/rollback/clean-start/
+site-limitation sections.
 """
 
 from __future__ import annotations
@@ -127,7 +128,7 @@ def test_skill_names_match_mcp_tools():
         "gpus-per-node",
         "fail closed",
         "fake-tested only",
-        "shared_create",
+        "shared-create",
         "draft_id",
         "computeMCP-slurm",
     ):
@@ -172,25 +173,25 @@ def test_documented_toml_and_json_snippets_parse():
     assert loaded.clients
     assert loaded.targets
     assert loaded.policy_snapshot is not None
-    # Managed policy examples are documented as comments in the example file.
+    # Clean-start managed policy examples are documented as v2 comments.
     example_text = (REPO / "config.example.toml").read_text()
     for key in (
+        "config-version = 2",
+        "base legacy non-policy",
         "resource-pool",
         "default-queue",
         "shared-queue",
-        "slurm.queues",
-        "slurm.inspect",
-        "slurm.discovery",
-        "slurm.tests",
+        "queues.gpu-v100",
+        "slurm.inspect.fields",
         "resource_pools",
-        "allowed_queues",
-        "queue_limits",
-        "slurm_discovery",
-        "slurm_tests",
-        "shared_create",
+        "access.",
+        "shared-create",
+        "environment-limits",
         "resource_limits",
+        "presets.",
         "[drafts]",
         "[pagination]",
+        "native_access",
     ):
         assert key in example_text, f"config.example.toml omits {key}"
 
@@ -214,16 +215,28 @@ def test_documented_complete_policy_example_loads_with_real_loader(tmp_path):
     config_path = tmp_path / "config.toml"
     config_path.write_text(body)
     config = load_config(config_path)
+    assert config.config_version == 2
     assert "rosi" in config.targets
     assert "alpaka" in config.clients
     assert config.policy_snapshot is not None
     snapshot = config.policy_snapshot
-    assert set(snapshot.targets["rosi"].queues) == {"short", "long"}
+    assert snapshot.config_version == 2
+    assert set(snapshot.targets["rosi"].queues) == {
+        "gpu-v100",
+        "gpu-debug",
+        "cpu-new",
+    }
     assert snapshot.targets["rosi"].resource_pool == "rosi-site"
     assert "rosi-site" in snapshot.pools
-    assert snapshot.clients["alpaka"].allowed_queues["rosi"] == frozenset(
-        {"short", "long"}
+    alpaka = snapshot.clients["alpaka"].access["rosi"]
+    assert alpaka.max_jobs == 2
+    assert alpaka.shared_create is False
+    assert alpaka.environment_limits["development"] == 1
+    assert alpaka.queues["gpu-v100"].environments == frozenset(
+        {"development", "benchmark"}
     )
+    assert alpaka.queues["gpu-v100"].max_jobs == 2
+    assert alpaka.queues["gpu-debug"].test is True
     assert snapshot.pagination.default == 100
     capabilities = snapshot.capabilities("alpaka", "rosi")
     assert "inspect" in capabilities.operations
@@ -305,11 +318,6 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
         },
         "approve": {
             "--job-limit",
-            "--allowed-queue",
-            "--queue-limit",
-            "--slurm-discovery",
-            "--slurm-test",
-            "--shared-create",
             "--resource-limit",
         },
     }
@@ -317,6 +325,18 @@ def test_documented_cli_commands_and_flags_exist_in_parsers():
         available = _option_strings(subcommands[command])
         missing = flags - available
         assert not missing, f"{command} missing flags {sorted(missing)}"
+    removed_approve_flags = {
+        "--allowed-queue",
+        "--queue-limit",
+        "--slurm-discovery",
+        "--slurm-test",
+        "--shared-create",
+    }
+    available_approve = _option_strings(subcommands["approve"])
+    assert not (removed_approve_flags & available_approve)
+    approve_help = subcommands["approve"].format_help()
+    for flag in removed_approve_flags:
+        assert flag not in approve_help
     # New CLI commands must be documented in operations.md.
     operations = (REPO / "docs" / "operations.md").read_text()
     for flag in (
@@ -497,7 +517,7 @@ def test_security_rollback_and_site_limitation_sections_present():
     for expected in (
         "2-permissions-matrix",
         "9-security-and-threat-model",
-        "11-migration-and-compatibility",
+        "11-compatibility-and-clean-start",
         "12-rollback",
         "13-site-checklist-and-unsupported-cases",
     ):
@@ -526,7 +546,9 @@ def test_security_rollback_and_site_limitation_sections_present():
         assert "docs/slurm-managed-queues.md" in text
     # Rejected legacy/compat notes and permission examples are documented.
     for phrase in (
-        "Legacy unprofiled",
+        "base legacy",
+        "config-version = 2",
+        "no migration tool",
         "raw parameters",
         "Rejected",
         "permission",
@@ -680,7 +702,7 @@ def test_config_v2_docs_snippets_parse():
 def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
     parser = build_control_parser()
     subcommands = _subcommands(parser)
-    assert "config-migrate-environments" in subcommands
+    assert "config-migrate-environments" not in subcommands
     expected = {
         "target-sbatch": {
             "--queue",
@@ -691,7 +713,6 @@ def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
             "--clean-home",
             "--request-id",
             "--dry-run",
-            "--preset",
         },
         "target-shared": {
             "--environment",
@@ -699,13 +720,11 @@ def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
             "--root-mode",
             "--clean-home",
             "--dry-run",
-            "--preset",
         },
         "target-sbatch-test": {"--environment", "--queue", "--set", "--walltime"},
         "target-draft": {"--environment", "--partition", "--name", "--set"},
         "slurm-inspect": {"--environment", "--queue", "--job-id", "--partition", "--cursor"},
         "job-diagnose": {"--environment"},
-        "config-migrate-environments": {"--config", "--output", "--json"},
         "approve": {
             "--access-json",
             "--access",
@@ -726,6 +745,10 @@ def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
         help_text = subcommands[command].format_help()
         for flag in flags:
             assert flag in help_text, f"{command} help omits {flag}"
+        assert "--preset" not in help_text, f"{command} help exposes removed --preset"
+    for command in ("target-sbatch", "target-shared"):
+        assert "--preset" not in _option_strings(subcommands[command])
+    assert "config-migrate-environments" not in parser.format_help()
 
     shim_parser = build_shim_parser()
     views = _subcommands(shim_parser)
@@ -739,17 +762,20 @@ def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
             "--environment",
             "--access-target",
             "--access-environment-limit",
-            "config-migrate-environments",
         ):
             assert flag in text, f"{path.name} omits {flag}"
+        assert "config-migrate-environments" not in text, (
+            f"{path.name} keeps removed migration CLI"
+        )
     skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
     for term in (
-        "config-migrate-environments",
         "--environment",
         "--access-target",
         "--access-environment-limit",
+        "no migration tool",
     ):
         assert term in skill, f"skill omits {term}"
+    assert "config-migrate-environments" not in skill
 
 
 def test_mcp_v2_environment_parameters_exist_in_closed_tool_set():
@@ -804,17 +830,22 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "5-deployment-identity-root-modes-and-homes",
         "6-host-key-trust-accept-new-and-operator-pins",
         "7-cli-mcp-http-and-shim-delta",
-        "8-migration-from-legacy-v1",
+        "8-clean-start-and-authoring-config-v2",
         "9-legacy-compatibility-and-deprecation",
         "10-security-boundaries-and-threat-model",
         "11-limits-and-defaults",
         "12-rollback",
         "13-site-checklist-and-limitations",
+        "14-behavior-coverage-guidance",
     ):
         assert anchor in headings, f"docs/config-v2.md missing anchor {anchor}"
+    assert "migration-from-legacy-v1" not in headings
     lower = text.lower()
     for phrase in (
+        "clean-start",
         "config-version = 2",
+        "no migration tool",
+        "legacy v1 policy schema is removed",
         "entry file",
         "queue-local",
         "no deep merge",
@@ -837,7 +868,6 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "container_user",
         "accept-new",
         "host_key_sha256",
-        "config-migrate-environments",
         "rollback",
         "security",
         "site checklist",
@@ -847,11 +877,14 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "no http route or `gatewayctl` subcommand",
     ):
         assert phrase in lower, f"docs/config-v2.md omits {phrase}"
+    assert "config-migrate-environments" not in lower
 
     skill = (REPO / "skills" / "computeMCP" / "SKILL.md").read_text()
     skill_lower = skill.lower()
     for phrase in (
         "config v2",
+        "clean start",
+        "no migration tool",
         "queue-local environments",
         "environment_support",
         "queue_environments",
@@ -860,7 +893,6 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "shared-create",
         "admin = true",
         "pending trust",
-        "config-migrate-environments",
         "--environment",
         "--access-target",
         "multi-line compute hooks",
@@ -870,13 +902,14 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "hidden/absent names",
     ):
         assert phrase in skill_lower, f"skill omits {phrase}"
-    # Required legacy v1 skill sections and commands remain documented.
+    assert "config-migrate-environments" not in skill_lower
+    # Required base legacy skill guidance and commands remain documented.
     for legacy in (
         "slurm_capabilities",
         "gpus-per-node",
         "fail closed",
         "fake-tested only",
-        "shared_create",
+        "shared-create",
         "draft_id",
         "computeMCP-slurm",
         "slurm-inspect",
@@ -884,12 +917,14 @@ def test_config_v2_docs_and_skill_cover_required_topics():
     ):
         assert legacy.lower() in skill_lower, f"skill lost legacy term {legacy}"
 
-    # Config example comments must document both modes without becoming v2.
+    # Config example comments document base legacy and config v2 clean start
+    # without becoming an active v2 file.
     example = (REPO / "config.example.toml").read_text()
     example_lower = example.lower()
     for phrase in (
         "config-version = 2",
-        "legacy / v1",
+        "base legacy non-policy",
+        "no migration tool",
         "queues.gpu-v100",
         "environments.development",
         "inspect.fields",
@@ -904,37 +939,48 @@ def test_config_v2_docs_and_skill_cover_required_topics():
         "root_mode",
         "accept-new",
         "host_key_sha256",
-        "config-migrate-environments",
         "pending trust",
         "rollback",
         "security boundary",
         "site checklist",
         "unsupported/deferred",
         "multi-line",
+        "presets.",
+        "native_access",
+        "resource_pools",
+        "[drafts]",
+        "[pagination]",
     ):
         assert phrase in example_lower, f"config.example.toml omits v2 note {phrase}"
+    assert "config-migrate-environments" not in example_lower
 
     readme = (REPO / "README.md").read_text()
+    readme_lower = readme.lower()
     for term in (
         "config-v2.example.toml",
         "docs/config-v2.md",
-        "config-migrate-environments",
+        "clean start",
+        "no migration tool",
         "environment-limits",
         "admin = true",
         "environment_support",
         "fake-tested only",
     ):
-        assert term in readme, f"README omits {term}"
+        assert term.lower() in readme_lower, f"README omits {term}"
+    assert "config-migrate-environments" not in readme_lower
     changelog = (REPO / "CHANGELOG.md").read_text()
+    changelog_lower = changelog.lower()
     for term in (
         "config v2",
-        "config-migrate-environments",
+        "clean start",
+        "no migration tool",
         "environment-limits",
         "admin = true",
         "rollback",
         "security",
     ):
-        assert term.lower() in changelog.lower(), f"CHANGELOG omits {term}"
+        assert term.lower() in changelog_lower, f"CHANGELOG omits {term}"
+    assert "config-migrate-environments" not in changelog_lower
 
 
 # ---------------------------------------------------------------------------
@@ -1270,9 +1316,26 @@ _REVIEW_LEFTOVER_PATTERNS = (
     r"\bR-F2[A-Z]?\b",
 )
 _COMMIT_SHA_PATTERN = r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])"
+_CLEAN_START_LEFTOVER_PATTERNS = (
+    r"config-migrate-environments",
+    r"\ballowed_queues\b",
+    r"\bslurm_discovery\b",
+    r"\bslurm_tests\b",
+    r"\[targets\.[^\]]*\.slurm\.queues\b",
+    r"\bT\.slurm\.(?:queues|discovery|tests)\b",
+    r"--allowed-queue\b",
+    r"--queue-limit\b",
+    r"--slurm-discovery\b",
+    r"--slurm-test\b",
+    r"--shared-create\b",
+    r"migration-from-legacy-v1",
+    r"\bshared_create\b(?!_denied)",
+    r"\bqueue_limits\s*=\s*\{",
+    r"parser-v[0-3]\b",
+)
 
 
-def test_no_review_process_leftovers_in_docs_examples_and_config():
+def test_no_review_migration_or_v1_policy_leftovers_in_docs_examples_and_config():
     paths = [
         REPO / "README.md",
         REPO / "CHANGELOG.md",
@@ -1291,6 +1354,10 @@ def test_no_review_process_leftovers_in_docs_examples_and_config():
             for pattern in _REVIEW_LEFTOVER_PATTERNS:
                 assert not re.search(pattern, line, re.IGNORECASE), (
                     f"{where}: review-process leftover matching {pattern!r}: {line.strip()}"
+                )
+            for pattern in _CLEAN_START_LEFTOVER_PATTERNS:
+                assert not re.search(pattern, line, re.IGNORECASE), (
+                    f"{where}: clean-start leftover matching {pattern!r}: {line.strip()}"
                 )
             assert not re.search(_COMMIT_SHA_PATTERN, line), (
                 f"{where}: internal commit SHA in tracked doc/config: {line.strip()}"
