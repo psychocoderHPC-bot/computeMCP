@@ -32,6 +32,7 @@ import shlex
 import stat as stat_module
 import subprocess
 import types
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -3068,7 +3069,16 @@ class TransportClient:
         self._deployed_manifest = deployed_manifest
         self._deployed_manifest_provider = deployed_manifest_provider
         self._deployed_manifest_reader = deployed_manifest_reader
-        self._deployed_manifest_cache: dict[tuple[str, str, int], object] = {}
+        # Keyed by id(connection) with a weak reference guard so a recycled
+        # address after GC can never alias an old connection's cached manifest
+        # or failure.  Unweakrefable connection doubles skip caching.
+        self._deployed_manifest_cache: dict[
+            int,
+            tuple[
+                weakref.ReferenceType,
+                dict[tuple[str, str], object],
+            ],
+        ] = {}
         self._helper_runner = helper_runner
         self._helper_env = dict(helper_env) if helper_env else None
         self._tools_dir = tools_dir
@@ -3431,12 +3441,40 @@ class TransportClient:
             target, connection, deploy_dir
         ), True
 
+    def _deployed_manifest_bucket(
+        self, connection
+    ) -> dict[tuple[str, str], object] | None:
+        """Return the cache bucket owned by this exact connection object."""
+        conn_id = id(connection)
+        cache = self._deployed_manifest_cache
+        entry = cache.get(conn_id)
+        if entry is not None:
+            conn_ref, bucket = entry
+            if conn_ref() is connection:
+                return bucket
+
+        def _evict(ref, *, conn_id=conn_id, cache=cache):
+            current = cache.get(conn_id)
+            if current is not None and current[0] is ref:
+                cache.pop(conn_id, None)
+
+        try:
+            conn_ref = weakref.ref(connection, _evict)
+        except TypeError:
+            # Without weakref support a connection address cannot be safely
+            # distinguished after GC; skip caching rather than risk staleness.
+            return None
+        bucket: dict[tuple[str, str], object] = {}
+        cache[conn_id] = (conn_ref, bucket)
+        return bucket
+
     async def _read_remote_manifest(
         self, target, connection, deploy_dir: str
     ) -> BundleManifest:
         name = self._target_name(target)
-        key = (name, deploy_dir, id(connection))
-        cached = self._deployed_manifest_cache.get(key)
+        key = (name, deploy_dir)
+        bucket = self._deployed_manifest_bucket(connection)
+        cached = bucket.get(key) if bucket is not None else None
         if isinstance(cached, BundleManifest):
             return cached
         if isinstance(cached, Exception):
@@ -3444,11 +3482,15 @@ class TransportClient:
         try:
             manifest = await read_deployed_manifest(connection, deploy_dir)
         except Exception as exc:  # noqa: BLE001 - cached read failure
-            self._deployed_manifest_cache[key] = (
-                exc if isinstance(exc, BundleError) else BundleError(str(exc))
-            )
+            if bucket is not None:
+                bucket[key] = (
+                    exc
+                    if isinstance(exc, BundleError)
+                    else BundleError(str(exc))
+                )
             raise
-        self._deployed_manifest_cache[key] = manifest
+        if bucket is not None:
+            bucket[key] = manifest
         return manifest
 
     async def deployed_capabilities(self, target=None) -> CapabilitySet:

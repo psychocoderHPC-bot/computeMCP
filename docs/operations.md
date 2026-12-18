@@ -796,8 +796,10 @@ the target safety ceiling remains enforced.
   `max_time_minutes`, sourced from the frozen plan profile; requested totals
   remain under `resources`. Discovery stubs and test policies get no
   manufactured limits.
-- Writers and rollout: setup and drafts write nested `limits` preserving
-  explicit pins and never emit both spellings. New config and artifact outputs
+- Writers and rollout: setup and drafts write nested `limits` only and never
+  emit both spellings. Setup preserves explicit pins and the wizard keeps
+  omitted per-node caps omitted to track hardware; drafts write computed caps
+  explicitly (pinned). New config and artifact outputs
   are staged uniquely with no-replace publication; installer apply backs up an
   explicit target before replacement. Deploy the new gateway before installing
   nested-limit configs because older gateways reject `limits`; installed flat
@@ -965,9 +967,12 @@ connections, and reuses the authenticated login connection for the
 close/provision/forward sequence on the legacy path. On a multi-job Slurm
 target it reattaches ready jobs over the existing route. `target-shared` and
 `target-sbatch` likewise run only on an existing route. If the connection is
-gone, all three fail before destructive work and direct you to `target-open`
+gone, all three fail before destructive work; open it with `target-open`
 (multi-job route) or `target-connect` (legacy target), with `--2fa` when the
-target requires it. The token is not accepted on the command line. It is used
+target requires it. On canonical config v2 targets, managed capability checks
+read the deployed manifest over the live route and fail closed until it is
+open; `target-sbatch` also requires the target's bundle and container
+`storage-root`. The token is not accepted on the command line. It is used
 once per fresh login and is never persisted or logged. The gateway submits it
 at most once: if the server asks again in the same connection, the attempt is
 aborted instead of replaying a one-time code, which would count as another

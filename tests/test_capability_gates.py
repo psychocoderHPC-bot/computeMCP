@@ -208,6 +208,88 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
     assert missing_caps.operations == frozenset()
 
 
+class _ReusableConn:
+    """Connection double with an explicitly controllable cache identity."""
+
+    def __init__(self, payload: bytes | None = None, *, missing: bool = False):
+        self.payload = payload
+        self.missing = missing
+        self.commands: list[str] = []
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        if self.missing:
+            return SimpleNamespace(
+                exit_status=1, stdout=b"", stderr=b"No such file"
+            )
+        return SimpleNamespace(
+            exit_status=0, stdout=self.payload, stderr=b""
+        )
+
+
+@pytest.mark.parametrize("first_kind", ["old_manifest", "missing"])
+async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
+    tmp_path, monkeypatch, first_kind
+):
+    import builtins
+    import gc
+
+    from compute_mcp import bundle as bundle_module
+
+    deploy_dir = _deploy_dir(tmp_path)
+    manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
+    old_manifest = json.loads(manifest_bytes)
+    old_manifest.pop("managed_binding_v1")
+    old_bytes = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+
+    real_id = builtins.id
+
+    def colliding_id(obj):
+        if isinstance(obj, _ReusableConn):
+            return 424242
+        return real_id(obj)
+
+    monkeypatch.setattr(bundle_module, "id", colliding_id, raising=False)
+    box: dict[str, object] = {}
+    transport = SlurmOpsTransport(
+        target,
+        connection_provider=lambda _target: box.get("conn"),
+        deploy_dir="/remote/bundle",
+    )
+    first = _ReusableConn(
+        old_bytes if first_kind == "old_manifest" else None,
+        missing=first_kind == "missing",
+    )
+    box["conn"] = first
+    first_caps = await transport.deployed_capabilities(target)
+    if first_kind == "old_manifest":
+        assert first_caps.available is True
+        assert first_caps.managed_binding_v1 is False
+    else:
+        assert first_caps.available is False
+        assert first_caps.reason == "unsupported_capability"
+    assert len(first.commands) == 1
+
+    # Drop the old connection so its address may be recycled; the second
+    # connection gets the same forced id and must not see the cached result.
+    del first
+    box["conn"] = None
+    gc.collect()
+    second = _ReusableConn(manifest_bytes)
+    box["conn"] = second
+    second_caps = await transport.deployed_capabilities(target)
+    assert second_caps.available is True
+    assert second_caps.managed_binding_v1 is True
+    assert len(second.commands) == 1
+
+    # A repeat read on the same live connection still uses the cache.
+    repeat = await transport.deployed_capabilities(target)
+    assert repeat.available is True
+    assert repeat.managed_binding_v1 is True
+    assert len(second.commands) == 1
+
+
 @pytest.mark.parametrize(
     "mutate",
     [

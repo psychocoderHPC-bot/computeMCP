@@ -800,10 +800,12 @@ D/home/shared/                                         default shared home
 - Queue limits and locked presets are operator config only and require no
   helper/mux/bundle protocol change. Config v2 is required for all managed
   Slurm policy; there is no migration tool, so write config v2 fresh. Setup
-  and drafts write nested `[targets.T.queues.Q.limits]` tables preserving
-  explicit pins; the complete five-key flat form stays readable, while
-  mixed/partial forms are rejected. Preset definitions and client grants live
-  only in the v2 entry/root include layer and `[clients.<id>]`; setup can
+  and drafts write nested `[targets.T.queues.Q.limits]` tables only: setup
+  preserves explicit pins (the wizard keeps omitted per-node caps omitted) and
+  drafts write computed caps explicitly. The complete five-key flat form stays
+  readable, while mixed/partial forms are rejected. Preset definitions and
+  client grants live only in the v2 entry/root include layer and
+  `[clients.<id>]`; setup can
   render them optionally, config writers/pin/append paths preserve them or fail
   explicitly, drafts deny alias selectors, and installer fragments reject
   preset tables while preserving root/client tables and comments. Deploy the

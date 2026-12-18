@@ -965,8 +965,12 @@ shared-home mount. `target-shared` requires an already open route
 `--root-mode {fakeroot,clean}`, `--clean-home PATH`, and `--request-id ID` (an
 idempotency key; reusing it with different settings is rejected). It requires
 an already open route (`target-open` first) and never opens a connection.
-Omitting `--queue`, `--environment` and `--walltime` keeps the base legacy
-payload; `--dry-run` calls only the preview route. A config v2 locked-preset
+On a canonical config v2 target, managed submission also requires the target's
+`[bundle]` and `[container]` `storage-root`, and its deployed-manifest
+capability checks read that manifest over the live route, so a disconnected
+target fails closed before any submission. Omitting `--queue`, `--environment`
+and `--walltime` keeps the base legacy payload; `--dry-run` calls only the
+preview route. A config v2 locked-preset
 alias is passed as the existing `target` positional argument on private
 preview/submit (there is no `--preset` flag); aliases are denied on shared,
 test, inspection, draft, connect/open/refresh/stop and admin commands. Other
@@ -1310,9 +1314,11 @@ names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits
 GRES/features only outside parentheses. Mux honors validated `timeout_s` for
-every typed operation and uses the 900 s provision default when omitted. The
-gateway reads the deployed `bundle-manifest.json` with a fixed bounded remote
-`head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
+every typed operation; managed lifecycle requests use the 900 s provision
+default when omitted and all other operations the bounded 15 s transport
+default. The gateway reads the deployed `bundle-manifest.json` with a fixed
+bounded remote `head -c 262145 -- <quoted path>` read (one byte past the
+256 KiB helper
 response bound, failing closed on missing, empty or oversized manifests without
 unbounded buffering), then verifies its capabilities and parser versions per
 typed operation rather than probing helper `--capabilities` at runtime.
@@ -1352,10 +1358,12 @@ Omission tracks the hardware on reload; an explicit equal value is an
 intentional pin. The complete old five-key flat form plus mandatory
 `default-time` remains readable for compatibility, but mixing flat and nested
 spellings or dropping a flat cap is rejected; base legacy non-policy parsing is
-unchanged. Setup and other config writers render nested limits preserving
-explicit pins, and authorized preview carries additive `queue_limits` sourced
-from the frozen profile. Deploy the new gateway before installing nested-limit
-configs because older strict parsers reject `limits`.
+unchanged. Setup and other config writers render nested `limits` only: setup
+preserves explicit pins and the wizard keeps omitted per-node caps omitted,
+while drafts write computed caps explicitly. Authorized preview carries
+additive `queue_limits` sourced from the frozen profile. Deploy the new gateway
+before installing nested-limit configs because older strict parsers reject
+`limits`.
 
 V2 also supports operator-defined locked presets: root `[presets.<alias>]`
 definitions with a closed lock registry (`target`, `queue`, `environment`,

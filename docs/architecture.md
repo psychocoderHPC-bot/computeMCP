@@ -124,8 +124,9 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   malformed rows skipped with bounded warnings; managed rows fail closed),
   bounded comma-separated partition lists, documented node-state suffixes and
   depth-aware GRES splitting. Mux honors validated `timeout_s` for every typed
-  operation (900 s default when omitted). Config v2 jobs dial their frozen
-  `container_user`/pin for direct
+  operation (managed lifecycle requests default to 900 s, all other operations
+  to the bounded 15 s transport default when omitted). Config v2 jobs dial
+  their frozen `container_user`/pin for direct
   and mux rather than a current target default; a configured route policy
   `cluster_id` must match the record's non-None `cluster` or dial and managed
   attach fail closed with `cluster_mismatch` (HTTP 409 / refused attach; unset

@@ -459,9 +459,11 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `computemcp-slurm-ops-parser-v4` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
   `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
-  operation and defaults to 900 s when omitted. The gateway verifies these
-  values from the deployed `bundle-manifest.json` (and response
-  `parser_version` where applicable) rather than probing helper
+  operation; managed lifecycle requests default to the 900 s provision budget
+  when omitted and all other operations to the bounded 15 s transport
+  default. The gateway verifies these values from the deployed
+  `bundle-manifest.json` (and response `parser_version` where applicable)
+  rather than probing helper
   `--capabilities` at runtime. Old helper output or missing capability gates
   fail closed and require a bundle redeploy.
 - Preview/status derive availability and usage from one validated job-store
@@ -581,10 +583,11 @@ max-jobs = 2
   derived independently from node shape when omitted. Omission tracks hardware
   on reload; an explicit equal value is a pin. The complete five-key flat form
   stays readable for compatibility, while mixed/partial forms are rejected.
-  Setup and other config writers write nested limits preserving explicit pins;
-  preview adds `queue_limits` from the frozen profile. Deploy the gateway
-  before installing nested-limit configs because older gateways reject
-  `limits`.
+  Setup and other config writers write nested `limits` only: setup preserves
+  explicit pins and keeps omitted per-node caps omitted, while drafts write
+  computed caps explicitly. Preview adds `queue_limits` from the frozen
+  profile. Deploy the gateway before installing nested-limit configs because
+  older gateways reject `limits`.
 - Locked presets are config v2 root `[presets.<alias>]` definitions (closed
   lock leaves `target`, `queue`, `environment`, allocation counts/mode,
   `slurm.sbatch.time`; optional single-parent `inherits`) and explicit
