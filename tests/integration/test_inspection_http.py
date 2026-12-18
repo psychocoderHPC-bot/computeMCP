@@ -490,6 +490,15 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
             assert bound["partition"] == "gpu"
             assert bound["account"] == "proj"
             assert "user" not in bound
+            accounting_requests = [
+                item
+                for item in env.helper.requests
+                if isinstance(item, dict)
+                and item.get("op") == "INSPECT"
+                and item.get("kind") == "accounting"
+            ]
+            assert accounting_requests
+            assert accounting_requests[-1]["filters"]["cluster"] == "testcluster"
             calls_before = len(env.helper.requests)
             foreign = await client.post(
                 "/v1/targets/rosi/slurm",

@@ -2016,6 +2016,9 @@ class InspectFilters:
     queue: str | None = None
     managed_job_id: str | None = None
     scheduler_id: str | None = None
+    # Additive protocol-1 filter: scope federated accounting to one cluster
+    # (helper omits --local when set).  None keeps the local/default scope.
+    cluster: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2378,6 +2381,7 @@ def _build_inspect_payload(
             queue=filters.get("queue"),
             managed_job_id=filters.get("managed_job_id"),
             scheduler_id=filters.get("scheduler_id"),
+            cluster=filters.get("cluster"),
         )
     if not isinstance(filters, InspectFilters):
         raise _RequestRejected("invalid_filters")
@@ -2392,6 +2396,9 @@ def _build_inspect_payload(
     )
     scheduler_id = _validate_optional_ident(
         filters.scheduler_id, _SCHEDULER_ID_RE, "invalid_scheduler_id"
+    )
+    cluster = _validate_optional_ident(
+        filters.cluster, _IDENT_RE, "invalid_cluster"
     )
     if queue is not None and partition is None:
         raise _RequestRejected("partition_required")
@@ -2413,17 +2420,22 @@ def _build_inspect_payload(
         raise _RequestRejected("missing_required_filter")
     if request.kind == "diagnose" and scheduler_id is None:
         raise _RequestRejected("missing_required_filter")
+    wire_filters: dict[str, object] = {
+        "partition": partition,
+        "queue": queue,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+    }
+    # Keep the legacy four-filter payload when no cluster scope is requested so
+    # deployed helpers predating cluster federation stay wire-compatible.
+    if cluster is not None:
+        wire_filters["cluster"] = cluster
     return {
         "protocol_version": HELPER_PROTOCOL_VERSION,
         "request_id": request.request_id,
         "op": "INSPECT",
         "kind": request.kind,
-        "filters": {
-            "partition": partition,
-            "queue": queue,
-            "managed_job_id": managed_job_id,
-            "scheduler_id": scheduler_id,
-        },
+        "filters": wire_filters,
         "timeout_s": request.timeout_s,
         "max_output_bytes": request.max_output_bytes,
     }
@@ -3591,6 +3603,7 @@ class TransportClient:
                     queue=filters.get("queue"),
                     managed_job_id=filters.get("managed_job_id"),
                     scheduler_id=filters.get("scheduler_id"),
+                    cluster=filters.get("cluster"),
                 )
             request = InspectRequest(
                 request_id=str(request.get("request_id", "")),

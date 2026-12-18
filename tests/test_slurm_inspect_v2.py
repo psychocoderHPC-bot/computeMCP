@@ -2149,3 +2149,89 @@ async def test_inspect_kinds_advertised_by_manifest_are_enforced(tmp_path):
     )
     assert blocked.unavailable is True
     assert empty_transport.calls == []
+
+
+async def test_accounting_inspect_threads_federated_cluster_filter(tmp_path):
+    """Federated accounting scopes sacct to the route/record cluster.
+
+    A target with a configured cluster_id must pass it as filters.cluster so
+    the helper runs sacct --clusters=<cluster> and filters rows by Cluster.
+    Targets without a tracked cluster keep the local/default (--local) scope.
+    """
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    snap = snapshot_for(raw)
+    rec = make_job_record(
+        "alpaka",
+        request_id="federated",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="500",
+    )
+    rec.cluster = "testcluster"
+
+    def handler(target, request):
+        assert request.kind == "accounting"
+        return result(
+            [
+                managed_accounting(
+                    rec, scheduler_id="500", cluster="testcluster"
+                )
+            ]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "federated",
+        snapshot=snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    assert len(page.rows) == 1
+    assert transport.calls[-1].request.kind == "accounting"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    # Local target/record without a tracked cluster keeps filters.cluster None
+    # so the helper defaults to the local scheduler.
+    local_snap = snapshot_for()
+    local_rec = make_job_record(
+        "alpaka",
+        request_id="local",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="501",
+    )
+
+    def local_handler(target, request):
+        assert request.kind == "accounting"
+        return result([managed_accounting(local_rec, scheduler_id="501")])
+
+    local_transport = StubTransport(local_handler)
+    local_env = make_service(
+        tmp_path / "local",
+        snapshot=local_snap,
+        transport=local_transport,
+        store=MemoryStore([local_rec]),
+    )
+    local_page = await local_env.service.inspect(
+        local_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=local_rec.job_id,
+        now=clock.now(),
+    )
+    assert local_page.unavailable is False
+    assert local_transport.calls[-1].request.filters.cluster is None

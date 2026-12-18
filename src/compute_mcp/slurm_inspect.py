@@ -2107,12 +2107,14 @@ def _filters(
     queue: str | None = None,
     managed_job_id: str | None = None,
     scheduler_id: str | None = None,
+    cluster: str | None = None,
 ) -> dict[str, str | None]:
     return {
         "partition": partition,
         "queue": queue,
         "managed_job_id": managed_job_id,
         "scheduler_id": scheduler_id,
+        "cluster": cluster,
     }
 
 
@@ -2328,6 +2330,7 @@ def _default_request_factory(
             queue=filters.get("queue"),
             managed_job_id=filters.get("managed_job_id"),
             scheduler_id=filters.get("scheduler_id"),
+            cluster=filters.get("cluster"),
         ),
         timeout_s=timeout_s,
         max_output_bytes=max_output_bytes,
@@ -3706,8 +3709,13 @@ class SlurmInspectionService:
                 raise _LocalUnavailable()
         expected_partition = expected.partition
         when_value = context["when"]  # type: ignore[assignment]
+        # Federated accounting must query the tracked route/record cluster
+        # instead of letting sacct default to the login node's local cluster.
+        accounting_cluster = target_policy.cluster_id or record.cluster
         filters = _filters(
-            managed_job_id=record.job_id, scheduler_id=scheduler_id
+            managed_job_id=record.job_id,
+            scheduler_id=scheduler_id,
+            cluster=accounting_cluster,
         )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy

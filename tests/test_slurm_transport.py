@@ -1144,6 +1144,64 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
     assert payload["op"] == "INSPECT"
     assert payload["protocol_version"] == 1
     assert payload["request_id"] == "t04-inspect"
+    assert "cluster" not in payload["filters"]
+
+
+async def test_inspect_filters_cluster_payload_validation(tmp_path):
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        captured.append(json.loads(stdin.decode("utf-8")))
+        return SimpleNamespace(
+            exit_status=0, stdout=_ok_response(code="ok", records=[]), stderr=b""
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    scoped = await client.inspect(
+        target,
+        InspectRequest(
+            request_id="federation-scoped",
+            op="INSPECT",
+            kind="accounting",
+            filters=InspectFilters(
+                managed_job_id="job-1",
+                scheduler_id="12345",
+                cluster="testcluster",
+            ),
+        ),
+    )
+    assert scoped.status == "ok", scoped
+    assert captured[-1]["filters"] == {
+        "partition": None,
+        "queue": None,
+        "managed_job_id": "job-1",
+        "scheduler_id": "12345",
+        "cluster": "testcluster",
+    }
+    before = len(captured)
+    rejected = await client.inspect(
+        target,
+        InspectRequest(
+            request_id="federation-invalid",
+            op="INSPECT",
+            kind="accounting",
+            filters=InspectFilters(
+                managed_job_id="job-1",
+                scheduler_id="12345",
+                cluster="bad cluster",
+            ),
+        ),
+    )
+    assert rejected.status == "rejected"
+    assert rejected.code == "invalid_cluster"
+    assert len(captured) == before
 
 
 def test_t04_manifest_validation_rejects_revision_and_file_mismatch():

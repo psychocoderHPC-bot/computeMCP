@@ -144,7 +144,11 @@ def _synthetic_preset_record(*, job_id, owner="restricted", alias="rosi-short"):
         environment="development",
         deployment_id="rosi/queues/q-v100/environments/development",
         deployment_identity={
-            "deployment_id": "rosi/queues/q-v100/environments/development"
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+            "partition": "gpu-v100-int",
+            "deployment_id": "rosi/queues/q-v100/environments/development",
         },
         recipe_build_revision="sha256:" + "5" * 64,
         requested_selectors={
@@ -850,27 +854,9 @@ async def test_retargeted_alias_jobs_use_stored_schema4_identity_gateway(
     gw.job_store = FakeStore([record])
     gw.jobs = SimpleNamespace()
 
-    # Emulate the jobs-worker stored-identity authorization hook: an owner (or
-    # explicit admin with target ACL) keeps access after alias retargeting.
-    def stored_identity_auth(
-        snapshot, candidate, *, principal, admin_control=False, operation="use"
-    ):
-        if not jobcore._preset_record_identity_valid(candidate):
-            return False
-        if candidate.owner_client_id == principal:
-            return True
-        if not admin_control:
-            return False
-        cfg = snapshot.config.clients.get(principal)
-        return bool(
-            cfg is not None
-            and cfg.admin
-            and cfg.may_access(candidate.target)
-        )
-
-    monkeypatch.setattr(
-        jobcore, "preset_job_record_authorized", stored_identity_auth
-    )
+    # The jobs stored-target identity helper authorizes owner/operator access
+    # from the frozen schema-4 identity after the alias is retargeted.
+    assert jobcore._preset_record_stored_target_identity_valid(record)
     # Retarget the alias definition to a different physical target while the
     # durable record still points at "rosi".
     snapshot = gw._policy_snapshot()
