@@ -34,6 +34,9 @@ Design boundaries:
   operator action with locking, revision/digest checks, backups, include-graph
   validation, rollback and idempotent rerun; ACL patches and gateway reloads
   are never applied automatically.
+* Drafts, bounded test-only validation and installer artifacts require a
+  config v2 snapshot (``config-version = 2``); legacy versionless configurations
+  do not carry Slurm policy drafts or queue-local test grants.
 """
 
 from __future__ import annotations
@@ -64,7 +67,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from .config import (
-    ALL_VISIBLE_DISCOVERY,
+    CONFIG_VERSION_V2,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     ConfigError,
     GatewayConfig,
@@ -679,45 +682,14 @@ def _require_draft_source_access(
     render: Mapping[str, object],
 ) -> None:
     _require_source_access(snapshot, principal, source_target)
-    if int(render.get("config_version", 1) or 1) == 2:
-        source_queue = render.get("source_queue")
-        if not isinstance(source_queue, str):
-            raise PolicyError("not_found", "partition not found")
-        _require_v2_queue_discovery(snapshot, principal, source_target, source_queue)
-    else:
-        _require_discovery_partition(
-            snapshot,
-            principal,
-            source_target,
-            str(render.get("partition", "")),
-        )
-
-
-def _discovery_scope(
-    target_policy: TargetSlurmPolicy,
-    client_policy: ClientSlurmPolicy,
-    target: str,
-) -> tuple[bool, frozenset[str] | None] | None:
-    discovery = target_policy.discovery
-    if discovery is None:
-        return None
-    grant = client_policy.slurm_discovery.get(target, frozenset())
-    if not grant:
-        return None
-    client_all = ALL_VISIBLE_DISCOVERY in grant
-    target_all = bool(discovery.all_visible)
-    if client_all and target_all:
-        return True, None
-    if client_all:
-        parts = frozenset(discovery.partitions or ())
-        return (False, parts) if parts else None
-    if target_all:
-        explicit = frozenset(
-            entry for entry in grant if entry != ALL_VISIBLE_DISCOVERY
-        )
-        return (False, explicit) if explicit else None
-    parts = frozenset(grant) & frozenset(discovery.partitions or ())
-    return (False, parts) if parts else None
+    if not _is_v2_snapshot(snapshot):
+        raise _denied("drafts require config-version = 2")
+    if int(render.get("config_version", 0) or 0) != 2:
+        raise _denied("draft revisions require config-version = 2")
+    source_queue = render.get("source_queue")
+    if not isinstance(source_queue, str):
+        raise PolicyError("not_found", "partition not found")
+    _require_v2_queue_discovery(snapshot, principal, source_target, source_queue)
 
 
 def _preset_alias_names(snapshot: PolicySnapshot) -> set[str]:
@@ -863,7 +835,6 @@ def _reject_preset_alias_selector(
     if _client_preset_alias_authorized(snapshot, principal, target):
         raise _denied("preset aliases are not permitted for drafts")
     raise PolicyError("not_found", "target not found")
-    raise PolicyError("not_found", "target not found")
 
 
 def _require_source_access(
@@ -879,30 +850,6 @@ def _require_source_access(
     if client_config is None or not client_config.may_access(target):
         raise _denied("target access denied")
     return target_config
-
-
-def _require_discovery_partition(
-    snapshot: PolicySnapshot,
-    principal: str,
-    target: str,
-    partition: str,
-) -> None:
-    _reject_preset_alias_selector(snapshot, principal, target)
-    target_config = snapshot.config.targets.get(target)
-    if target_config is None:
-        raise PolicyError("not_found", "target not found")
-    client_config = snapshot.config.clients.get(principal)
-    if client_config is None or not client_config.may_access(target):
-        raise _denied("target access denied")
-    target_policy = _target_policy_for(snapshot, target)
-    client_policy = _client_policy_for(snapshot, principal)
-    scope = _discovery_scope(target_policy, client_policy, target)
-    if scope is None:
-        raise _denied("discovery is not permitted")
-    all_visible, allowed = scope
-    if not all_visible:
-        if allowed is None or partition not in allowed:
-            raise PolicyError("not_found", "partition not found")
 
 
 def _validate_partition_name(partition: object) -> str:
@@ -1469,205 +1416,6 @@ def _clean_stage_mapping(
     return cleaned
 
 
-def _render_target_fragment(
-    target_name: str,
-    *,
-    root_scalars: Sequence[tuple[str, object]],
-    bundle_table: Mapping[str, object] | None,
-    container_table: Mapping[str, object] | None,
-    node_table: Mapping[str, object],
-    allocation_table: Mapping[str, object],
-    slurm_scalars: Sequence[tuple[str, object]],
-    sbatch_options: Mapping[str, object],
-    sbatch_map: Mapping[str, object],
-    srun_options: Mapping[str, object],
-    srun_map: Mapping[str, object],
-    inspect_table: Mapping[str, object] | None,
-    queue_alias: str,
-    queue_table: Sequence[tuple[str, object]],
-    pool_name: str | None,
-    pool_table: Mapping[str, object] | None,
-    annotations: Sequence[str],
-    redaction_markers: Sequence[str] = (),
-    unresolved: Sequence[str] = (),
-) -> str:
-    """Render the canonical target fragment (and optional proposed pool)."""
-    target = _toml_table_component(target_name)
-    lines: list[str] = []
-    lines.append(f"# computeMCP draft target fragment for {target_name}.")
-    lines.append(
-        "# Review before installing. Never applied automatically; no ACL or reload is included."
-    )
-    for note in annotations:
-        lines.append(f"# {note}")
-    if redaction_markers:
-        lines.append("# redacted: " + ", ".join(redaction_markers))
-    for item in unresolved:
-        lines.append(f"# unresolved: {item}")
-    lines.append("")
-    lines.append(f"[targets.{target}]")
-    for key, value in root_scalars:
-        if value is None:
-            continue
-        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
-
-    def emit_table(header: str, table: Mapping[str, object] | None) -> None:
-        if not table:
-            return
-        lines.append("")
-        lines.append(f"[{header}]")
-        for key, value in table.items():
-            if value is None:
-                continue
-            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-
-    if bundle_table:
-        emit_table(f"targets.{target}.bundle", bundle_table)
-    if container_table:
-        emit_table(f"targets.{target}.container", container_table)
-    emit_table(f"targets.{target}.node", node_table)
-    emit_table(f"targets.{target}.allocation", allocation_table)
-    lines.append("")
-    lines.append(f"[targets.{target}.slurm]")
-    for key, value in slurm_scalars:
-        if value is None:
-            continue
-        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
-    lines.append("")
-    lines.append(f"[targets.{target}.slurm.sbatch]")
-    for key, value in sbatch_options.items():
-        lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-    if sbatch_map:
-        lines.append("")
-        lines.append(f"[targets.{target}.slurm.sbatch-map]")
-        for key, value in sbatch_map.items():
-            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-    lines.append("")
-    lines.append(f"[targets.{target}.slurm.srun]")
-    for key, value in srun_options.items():
-        lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-    if srun_map:
-        lines.append("")
-        lines.append(f"[targets.{target}.slurm.srun-map]")
-        for key, value in srun_map.items():
-            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-    if inspect_table:
-        emit_table(f"targets.{target}.slurm.inspect", inspect_table)
-    lines.append("")
-    alias = _toml_table_component(queue_alias)
-    lines.append(f"[targets.{target}.slurm.queues.{alias}]")
-    for key, value in queue_table:
-        if value is None:
-            continue
-        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
-    if pool_name is not None and pool_table is not None:
-        pool = _toml_table_component(pool_name)
-        lines.append("")
-        lines.append(
-            "# Proposed resource pool; operator budget decision (not applied automatically)."
-        )
-        lines.append(f"[resource_pools.{pool}]")
-        nested_pools: list[tuple[str, Mapping[str, object]]] = []
-        for key, value in pool_table.items():
-            if value is None:
-                continue
-            if isinstance(value, Mapping):
-                nested_pools.append((str(key), value))
-                continue
-            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-        for nested_name, nested_table in nested_pools:
-            nested_key = _toml_table_component(nested_name)
-            lines.append("")
-            lines.append(f"[resource_pools.{pool}.{nested_key}]")
-            for key, value in nested_table.items():
-                if value is None:
-                    continue
-                if isinstance(value, Mapping):
-                    sub_key = _toml_table_component(str(key))
-                    lines.append("")
-                    lines.append(f"[resource_pools.{pool}.{nested_key}.{sub_key}]")
-                    for sub_k, sub_v in value.items():
-                        if sub_v is None:
-                            continue
-                        lines.append(f"{_toml_key(str(sub_k))} = {_toml_value(sub_v)}")
-                    continue
-                lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
-    return "\n".join(lines) + "\n"
-
-
-def _render_queue_profile_fragment(
-    source_target: str,
-    queue_alias: str,
-    queue_table: Sequence[tuple[str, object]],
-) -> str | None:
-    if not source_target or not queue_alias:
-        return None
-    target = _toml_table_component(source_target)
-    alias = _toml_table_component(queue_alias)
-    lines = [
-        f"# Optional queue-profile alternative on source target {source_target}.",
-        "# Merge into existing target policy; add default-queue/resource-pool if not already present.",
-        f"[targets.{target}.slurm.queues.{alias}]",
-    ]
-    for key, value in queue_table:
-        if value is None:
-            continue
-        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
-    return "\n".join(lines) + "\n"
-
-
-def _render_acl_patch(
-    *,
-    principal: str,
-    target_name: str,
-    queue_alias: str,
-    source_client: object,
-) -> str:
-    client_id = _toml_table_component(principal)
-    existing_targets: list[str] = []
-    allow_all = bool(getattr(source_client, "allow_all", False))
-    if allow_all:
-        existing_targets = ["*"]
-    else:
-        for name in sorted(getattr(source_client, "targets", ()) or ()):
-            existing_targets.append(str(name))
-    if target_name not in existing_targets and "*" not in existing_targets:
-        existing_targets.append(target_name)
-    job_limits = {
-        str(t): int(limit)
-        for t, limit in sorted((getattr(source_client, "job_limits", {}) or {}).items())
-    }
-    job_limits.setdefault(target_name, 1)
-    client_policy = getattr(source_client, "slurm_policy", None)
-    allowed_queues: dict[str, list[str]] = {}
-    if client_policy is not None:
-        for t, queues in sorted(client_policy.allowed_queues.items()):
-            allowed_queues[str(t)] = sorted(str(q) for q in queues)
-    allowed_queues[target_name] = sorted(
-        set(allowed_queues.get(target_name, [])) | {queue_alias}
-    )
-    queue_limits: dict[str, dict[str, int]] = {}
-    if client_policy is not None:
-        for t, limits in sorted(client_policy.queue_limits.items()):
-            queue_limits[str(t)] = {
-                str(q): int(v) for q, v in sorted(limits.items())
-            }
-    queue_limits.setdefault(target_name, {queue_alias: 1})
-    lines = [
-        f"# Proposed ACL patch for principal {principal!r} on target {target_name!r}.",
-        "# Separate from the target fragment; never applied automatically.",
-        "# Merge additively into the existing client table; do not overwrite existing grants.",
-        "# No slurm_discovery or slurm_tests grant is added by this patch.",
-        "# Confirm the job_limits budget before use.",
-        f"[clients.{client_id}]",
-        f"targets = {_toml_value(existing_targets)}",
-        f"job_limits = {_toml_value(job_limits)}",
-        f"allowed_queues = {_toml_value(allowed_queues)}",
-        f"queue_limits = {_toml_value(queue_limits)}",
-    ]
-    return "\n".join(lines) + "\n"
-
-
 def _render_v2_acl_patch(
     *,
     principal: str,
@@ -1685,7 +1433,7 @@ def _render_v2_acl_patch(
         f"# Proposed v2 ACL patch for principal {principal!r} on target {target_name!r}.",
         "# Separate from the target fragment; never applied automatically.",
         "# Merge additively into the existing client access tree; do not overwrite existing grants.",
-        "# Contains no credentials, host hooks, pins or legacy grant keys.",
+        "# Contains no credentials, host hooks, pins or client grant keys.",
         "# No gateway reload is performed by this artifact.",
     ]
     if non_submittable:
@@ -2135,76 +1883,6 @@ def _build_artifacts(
 # ---------------------------------------------------------------------------
 
 
-def _candidate_config_raw(
-    *,
-    fragment_text: str,
-    target_name: str,
-    queue_alias: str,
-    principal: str,
-    test_policy_raw: Mapping[str, object] | None,
-    pool_name: str | None,
-    pool_raw: Mapping[str, object] | None,
-) -> dict[str, Any]:
-    try:
-        parsed = tomllib.loads(fragment_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise PolicyError("plan_invalid", "generated candidate is not valid TOML") from exc
-    if "presets" in parsed:
-        raise PlanInvalid("draft fragment must not carry preset tables")
-    fragment_targets = parsed.get("targets")
-    if not isinstance(fragment_targets, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate has no target")
-    target_raw = fragment_targets.get(target_name)
-    if not isinstance(target_raw, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate target is missing")
-    if any(
-        marker in target_raw
-        for marker in ("preset", "presets", "default-preset", "bindings")
-    ):
-        raise PlanInvalid("draft fragment must not carry preset tables")
-    target = copy.deepcopy(dict(target_raw))
-    slurm_raw = target.get("slurm")
-    if not isinstance(slurm_raw, Mapping):
-        raise PolicyError("plan_invalid", "generated candidate has no slurm block")
-    slurm_copy = copy.deepcopy(dict(slurm_raw))
-    test_partition: str | None = None
-    if test_policy_raw is not None:
-        tests = slurm_copy.get("tests")
-        tests_map = dict(tests) if isinstance(tests, Mapping) else {}
-        partition = test_policy_raw.get("_partition")
-        if isinstance(partition, str):
-            test_partition = partition
-            policy_body = {
-                k: v for k, v in test_policy_raw.items() if k != "_partition"
-            }
-            tests_map[partition] = policy_body
-        slurm_copy["tests"] = tests_map
-    target["slurm"] = slurm_copy
-    pools: dict[str, Any] = {}
-    fragment_pools = parsed.get("resource_pools")
-    if isinstance(fragment_pools, Mapping):
-        for name, table in fragment_pools.items():
-            if isinstance(table, Mapping):
-                pools[str(name)] = copy.deepcopy(dict(table))
-    if pool_name is not None and pool_raw is not None and pool_name not in pools:
-        pools[pool_name] = copy.deepcopy(dict(pool_raw))
-    client_raw: dict[str, Any] = {
-        "token": "draft-offline-validation-token",
-        "targets": [target_name],
-        "job_limits": {target_name: 1},
-        "allowed_queues": {target_name: [queue_alias]},
-    }
-    if test_partition is not None:
-        client_raw["slurm_tests"] = {target_name: [test_partition]}
-    raw: dict[str, Any] = {
-        "clients": {principal: client_raw},
-        "targets": {target_name: target},
-    }
-    if pools:
-        raw["resource_pools"] = pools
-    return raw
-
-
 def _candidate_config_raw_v2(
     *,
     fragment_text: str,
@@ -2284,33 +1962,19 @@ def _load_candidate_config(
     target_name: str,
     queue_alias: str,
     principal: str,
-    test_policy_raw: Mapping[str, object] | None,
     pool_name: str | None,
     pool_raw: Mapping[str, object] | None,
-    config_version: int = 1,
     environment: str | None = None,
 ) -> GatewayConfig:
-    if config_version == 2:
-        env_name = environment or "default"
-        raw = _candidate_config_raw_v2(
-            fragment_text=fragment_text,
-            target_name=target_name,
-            queue_alias=queue_alias,
-            principal=principal,
-            environment=env_name,
-            pool_name=pool_name,
-            pool_raw=pool_raw,
-        )
-    else:
-        raw = _candidate_config_raw(
-            fragment_text=fragment_text,
-            target_name=target_name,
-            queue_alias=queue_alias,
-            principal=principal,
-            test_policy_raw=test_policy_raw,
-            pool_name=pool_name,
-            pool_raw=pool_raw,
-        )
+    raw = _candidate_config_raw_v2(
+        fragment_text=fragment_text,
+        target_name=target_name,
+        queue_alias=queue_alias,
+        principal=principal,
+        environment=environment or "default",
+        pool_name=pool_name,
+        pool_raw=pool_raw,
+    )
     text = _render_generic_toml(raw)
     temp_dir = tempfile.mkdtemp(prefix="computemcp-draft-validate-")
     try:
@@ -2334,7 +1998,6 @@ def _load_candidate_config(
 
 def _candidate_plan_kwargs(render: Mapping[str, object]) -> dict[str, object]:
     return {
-        "config_version": int(render.get("config_version", 1) or 1),
         "environment": (
             None
             if render.get("candidate_environment") is None
@@ -2349,13 +2012,11 @@ def _resolve_candidate_plan(
     target_name: str,
     queue_alias: str,
     principal: str,
-    test_policy_raw: Mapping[str, object] | None,
     pool_name: str | None,
     pool_raw: Mapping[str, object] | None,
     overrides: Mapping[str, object],
     walltime: str | None,
     mode: str,
-    config_version: int = 1,
     environment: str | None = None,
 ) -> EffectivePlan:
     config = _load_candidate_config(
@@ -2363,10 +2024,8 @@ def _resolve_candidate_plan(
         target_name=target_name,
         queue_alias=queue_alias,
         principal=principal,
-        test_policy_raw=test_policy_raw,
         pool_name=pool_name,
         pool_raw=pool_raw,
-        config_version=config_version,
         environment=environment,
     )
     snapshot = config.policy_snapshot
@@ -2377,7 +2036,7 @@ def _resolve_candidate_plan(
         target=target_name,
         kind="private",
         queue=queue_alias,
-        environment=environment if config_version == 2 else None,
+        environment=environment,
         walltime=walltime,
         overrides=dict(overrides),
     )
@@ -2390,14 +2049,6 @@ def _shape_label(plan: EffectivePlan) -> str:
         f"cpus={plan.resources.cpus},memory_mib={plan.resources.memory_mib},"
         f"time_minutes={plan.walltime_minutes}"
     )
-
-
-def _draft_queue_alias(name: str, partition: str) -> str:
-    try:
-        validate_target_name(partition)
-        return partition
-    except ConfigError:
-        return name
 
 
 def _is_gpu_representation_rejection(evidence: Mapping[str, object] | None) -> bool:
@@ -3499,903 +3150,12 @@ def _v2_candidate_render_context(
         "test_context": {
             "pool_name": pool_name,
             "pool_raw": pool_raw,
-            "test_policy_raw": None,
             "principal": principal,
             "cluster_id": cluster_id,
         },
         "validation_lines": validation_lines,
         "annotations": annotations,
     }
-
-
-def _build_candidate_render_context(
-    *,
-    snapshot: PolicySnapshot,
-    principal: str,
-    source_target: str,
-    partition: str,
-    name: str,
-    inventory_row: Mapping[str, object],
-    observed_at: str,
-    test_policy: TestPolicy | None,
-    overrides: Mapping[str, object],
-    walltime: str | None,
-    walltime_minutes: int | None,
-    association_arg: Association | None,
-    association_candidates: Sequence[tuple[str, str]],
-    association_provenance: str,
-    own_association_unavailable: bool,
-    previous_mapping: str | None,
-    previous_evidence: Mapping[str, object] | None,
-) -> dict[str, object]:
-    source_target_config = snapshot.config.targets[source_target]
-    source_policy = _target_policy_for(snapshot, source_target)
-    source_client = snapshot.config.clients[principal]
-
-    blocking: list[str] = []
-    operator_unresolved: list[str] = []
-    redaction_markers: list[str] = []
-    annotations: list[str] = []
-    questions: list[str] = []
-    observed_lines: list[str] = []
-    proposed_lines: list[str] = []
-    association_lines: list[str] = []
-    validation_lines: list[str] = []
-
-    # --- node shape selection from the observed inventory ------------------
-    shapes_raw = inventory_row.get("node_shapes")
-    shapes = [
-        dict(item)
-        for item in (shapes_raw if isinstance(shapes_raw, (list, tuple)) else ())
-        if isinstance(item, Mapping)
-    ]
-    if not shapes:
-        raise PolicyError("unavailable", "no observed node shapes are available")
-
-    def _shape_sort_int(value: object, default: int = 0) -> int:
-        if isinstance(value, bool) or not isinstance(value, int):
-            return default
-        return value
-
-    shapes_sorted = sorted(
-        shapes,
-        key=lambda item: (
-            _shape_sort_int(item.get("gpu_count")),
-            _shape_sort_int(item.get("cpus")),
-            1 if item.get("memory_mib") is None else 0,
-            _shape_sort_int(item.get("memory_mib")),
-            json.dumps(item, sort_keys=True, default=str),
-        ),
-    )
-    heterogeneous = len(shapes_sorted) > 1
-    if heterogeneous:
-        blocking.append("heterogeneous_node_shapes")
-        questions.append(
-            f"partition {partition} exposes {len(shapes_sorted)} distinct node shapes; "
-            "provide a verified selector or confirm which shape to target"
-        )
-        annotations.append(
-            f"unresolved: heterogeneous node shapes ({len(shapes_sorted)} kinds); "
-            "one shape selected deterministically, do not treat as combined maxima"
-        )
-    chosen = shapes_sorted[0]
-
-    def _shape_int(value: object, *, minimum: int = 0) -> int | None:
-        if isinstance(value, bool) or not isinstance(value, int):
-            return None
-        if value < minimum:
-            return None
-        return value
-
-    shape_cpus = _shape_int(chosen.get("cpus"), minimum=1)
-    shape_gpu_count = _shape_int(chosen.get("gpu_count"), minimum=0)
-    if shape_gpu_count is None:
-        gpu_entries = chosen.get("gpus")
-        total = 0
-        valid = isinstance(gpu_entries, (list, tuple))
-        if valid:
-            for entry in gpu_entries:
-                if not isinstance(entry, Mapping):
-                    valid = False
-                    break
-                count = _shape_int(entry.get("count"), minimum=0)
-                if count is None:
-                    valid = False
-                    break
-                total += count
-        shape_gpu_count = total if valid else 0
-    if shape_cpus is None:
-        blocking.append("missing_cpu_count")
-        shape_cpus = 1
-    shape_memory = _shape_int(chosen.get("memory_mib"), minimum=1)
-    memory_missing = shape_memory is None
-    if memory_missing:
-        blocking.append("missing_memory")
-        questions.append(
-            f"partition {partition} does not report allocatable memory for the selected shape"
-        )
-        if test_policy is not None:
-            shape_memory = test_policy.max_mem_mib_per_node
-        else:
-            shape_memory = 1024
-            annotations.append(
-                "unresolved: memory unknown; 1024 MiB placeholder used for parsing only"
-            )
-    assert shape_memory is not None
-    observed_lines.append(
-        f"partition={partition} state={_safe_token(inventory_row.get('partition_state'), 'unknown')} "
-        f"partition_unavailable={inventory_row.get('partition_unavailable') is True}"
-    )
-    observed_lines.append(
-        "nodes total={} idle={} mixed={} allocated={} unavailable={} unknown={}".format(
-            _safe_int(inventory_row.get("total_nodes")),
-            _safe_int(inventory_row.get("idle_nodes")),
-            _safe_int(inventory_row.get("mixed_nodes")),
-            _safe_int(inventory_row.get("allocated_nodes")),
-            _safe_int(inventory_row.get("unavailable_nodes")),
-            _safe_int(inventory_row.get("unknown_nodes")),
-        )
-    )
-    observed_lines.append(
-        f"selected_shape cpus={shape_cpus} gpus={shape_gpu_count} "
-        f"memory_mib={'unknown' if memory_missing else shape_memory} "
-        f"observed_count={_safe_int(chosen.get('count'))}"
-    )
-    if heterogeneous:
-        for index, shape in enumerate(shapes_sorted[:8]):
-            observed_lines.append(
-                f"shape[{index}] cpus={_safe_int(shape.get('cpus'))} "
-                f"gpu_count={_safe_int(shape.get('gpu_count'))} "
-                f"memory_mib={_safe_int(shape.get('memory_mib'))} "
-                f"count={_safe_int(shape.get('count'))}"
-            )
-
-    # --- policy bounds ----------------------------------------------------
-    source_alloc = source_target_config.allocation
-    source_max_nodes = (
-        source_alloc.max_nodes
-        if source_alloc is not None
-        and isinstance(source_alloc.max_nodes, int)
-        and not isinstance(source_alloc.max_nodes, bool)
-        and source_alloc.max_nodes > 0
-        else 1
-    )
-    max_nodes = source_max_nodes
-    if test_policy is not None:
-        max_nodes = min(max_nodes, test_policy.max_nodes)
-    max_nodes = max(1, max_nodes)
-    max_gpus = shape_gpu_count
-    max_cpus = shape_cpus
-    max_mem = shape_memory
-    if test_policy is not None:
-        max_gpus = min(max_gpus, test_policy.max_gpus_per_node)
-        max_cpus = min(max_cpus, test_policy.max_cpus_per_node)
-        max_mem = min(max_mem, test_policy.max_mem_mib_per_node)
-    max_gpus = max(0, max_gpus)
-    max_cpus = max(1, max_cpus)
-    max_mem = max(1, max_mem)
-
-    observed_limit = _shape_int(
-        inventory_row.get("time_limit_minutes"), minimum=1
-    )
-    if inventory_row.get("time_limit_unlimited") is True:
-        observed_limit = None
-    time_bounds: list[int] = []
-    if observed_limit is not None:
-        time_bounds.append(observed_limit)
-    if test_policy is not None:
-        time_bounds.append(test_policy.max_time_minutes)
-    if time_bounds:
-        max_time = min(time_bounds)
-    else:
-        source_time_text = None
-        if source_target_config.slurm is not None:
-            raw_time = source_target_config.slurm.sbatch.options.get("time")
-            if isinstance(raw_time, str):
-                source_time_text = raw_time
-        source_time = None
-        if source_time_text is not None:
-            try:
-                source_time = parse_duration_minutes_exact(
-                    source_time_text, where="source time"
-                )
-            except ConfigError:
-                source_time = None
-        if source_time is not None and source_time > 0:
-            max_time = source_time
-        else:
-            max_time = 60
-        blocking.append("time_limit_unknown")
-        questions.append(
-            f"partition {partition} does not advertise a bounded time limit; "
-            "confirm the queue max-time budget"
-        )
-    max_time = max(1, max_time)
-    if walltime_minutes is not None:
-        if walltime_minutes > max_time:
-            raise PlanInvalid(
-                "requested duration exceeds the permitted queue bounds"
-            )
-        default_time = walltime_minutes
-    else:
-        default_time = min(10, max_time)
-    default_time = max(1, default_time)
-
-    # --- resource pool selection / proposal ------------------------------
-    pool_name: str | None = None
-    pool_raw: dict[str, object] | None = None
-    if source_policy.resource_pool is not None:
-        pool_name = source_policy.resource_pool
-        pool_obj = snapshot.pools.get(pool_name)
-        if pool_obj is None:
-            blocking.append("resource_pool_missing")
-            questions.append(
-                f"source resource pool {pool_name!r} is not present in the policy snapshot"
-            )
-        else:
-            pool_raw = _resource_pool_to_raw(pool_obj)
-        annotations.append(f"inherited resource-pool {pool_name!r} from source target")
-    else:
-        proposed_pool = f"{name}-pool"
-        if proposed_pool in snapshot.pools:
-            proposed_pool = f"{name}-draft-pool"
-        pool_name = proposed_pool
-        pool_raw = {
-            "max-active-jobs": 1,
-            "max-total-nodes": max_nodes,
-            "max-total-gpus": max_nodes * max_gpus,
-            "max-total-cpus": max_nodes * max_cpus,
-            "max-total-memory": f"{max_nodes * max_mem}M",
-            "max-submissions-per-minute": 10,
-            "max-inspections-per-minute": 30,
-            "max-tests-per-minute": 4,
-        }
-        operator_unresolved.append("resource_pool_budget_proposed")
-        annotations.append(
-            f"proposed resource-pool {pool_name!r}; operator must confirm aggregate budget"
-        )
-        if source_policy.cluster_id is not None:
-            operator_unresolved.append("resource_pool_membership")
-            questions.append(
-                "a new resource pool is proposed on the same cluster; assign the "
-                "source target to the same pool or change the pool/cluster policy"
-            )
-
-    cluster_id = source_policy.cluster_id
-    if cluster_id is None:
-        blocking.append("cluster_id_missing")
-        cluster_id = "UNRESOLVED-CLUSTER"
-        questions.append("a stable operator-assigned cluster_id is required")
-    else:
-        annotations.append(f"inherited cluster_id {cluster_id!r} from source target")
-
-    # --- association selection -------------------------------------------
-    placeholder_assoc = Association(
-        account="UNRESOLVED-ACCOUNT",
-        use_site_account=False,
-        qos="UNRESOLVED-QOS",
-        use_site_qos=False,
-    )
-    chosen_assoc: Association
-    if association_arg is not None:
-        if test_policy is not None and not _association_allowed_by_test_policy(
-            test_policy, association_arg
-        ):
-            raise _denied("association is not approved for this partition")
-        chosen_assoc = association_arg
-        association_provenance = "operator-provided association"
-        association_lines.append(
-            "association=operator-provided; rechecked against the test policy at probe time"
-        )
-        if test_policy is None:
-            association_lines.append(
-                "association_source=operator input (no partition test policy configured)"
-            )
-    else:
-        if association_candidates:
-            if len(association_candidates) == 1:
-                account, qos = association_candidates[0]
-                chosen_assoc = Association(
-                    account=account,
-                    use_site_account=False,
-                    qos=qos,
-                    use_site_qos=False,
-                )
-                association_lines.append(
-                    f"association_source={association_provenance}"
-                )
-                if own_association_unavailable:
-                    association_lines.append(
-                        "own_associations=unavailable; using the unique approved candidate"
-                    )
-                association_lines.append(f"association={account}/{qos}")
-            else:
-                chosen_assoc = placeholder_assoc
-                blocking.append("ambiguous_association")
-                association_lines.append(
-                    f"association_source={association_provenance}; multiple approved "
-                    f"candidates ({len(association_candidates)}) require operator choice"
-                )
-                if own_association_unavailable:
-                    association_lines.append(
-                        "own_associations=unavailable; no billing choice fabricated"
-                    )
-                for account, qos in association_candidates[:8]:
-                    association_lines.append(f"candidate={account}/{qos}")
-                questions.append(
-                    "multiple approved account/QoS combinations remain; choose one explicitly"
-                )
-        else:
-            chosen_assoc = placeholder_assoc
-            blocking.append("missing_association")
-            association_lines.append(
-                "association_source=unresolved; no approved or observed association"
-            )
-            if own_association_unavailable:
-                association_lines.append(
-                    "own_associations=unavailable; no billing choice fabricated"
-                )
-            questions.append(
-                "provide an approved account and QoS pair (or explicit site-default selection)"
-            )
-    if chosen_assoc is placeholder_assoc:
-        association_lines.append(
-            "association_placeholder=UNRESOLVED-ACCOUNT/UNRESOLVED-QOS (not deployable)"
-        )
-    elif chosen_assoc.use_site_account or chosen_assoc.use_site_qos:
-        association_lines.append(
-            "association_site_default=explicit; operator verification required"
-        )
-
-    # --- stage mapping / representation ----------------------------------
-    source_slurm = source_target_config.slurm
-    source_sbatch_options = (
-        source_slurm.sbatch.options if source_slurm is not None else {}
-    )
-    source_srun_options = (
-        source_slurm.srun.options if source_slurm is not None else {}
-    )
-    source_sbatch_map = (
-        source_slurm.sbatch.mapping if source_slurm is not None else {}
-    )
-    source_srun_map = (
-        source_slurm.srun.mapping if source_slurm is not None else {}
-    )
-    sbatch_options_clean = _clean_stage_options(source_sbatch_options)
-    srun_options_clean = _clean_stage_options(source_srun_options)
-    if not sbatch_options_clean:
-        sbatch_options_clean = {"ntasks-per-node": 1}
-    if not srun_options_clean:
-        srun_options_clean = {"ntasks-per-node": 1}
-    cleaned_sbatch_map = _clean_stage_mapping(source_sbatch_map)
-    cleaned_srun_map = _clean_stage_mapping(source_srun_map)
-
-    mapping_representation: str | None = None
-    if shape_gpu_count > 0:
-        preferred = cleaned_sbatch_map.get("gpus-per-node")
-        if preferred not in ("gres", "gpus-per-node"):
-            preferred = "gres"
-        if (
-            previous_evidence is not None
-            and previous_mapping in ("gres", "gpus-per-node")
-            and _is_gpu_representation_rejection(previous_evidence)
-        ):
-            alternate = "gpus-per-node" if previous_mapping == "gres" else "gres"
-            if alternate != previous_mapping:
-                mapping_representation = alternate
-                annotations.append(
-                    "proposed: switched GPU representation after previous scheduler "
-                    f"rejection ({previous_mapping} -> {alternate}) within policy"
-                )
-            else:
-                mapping_representation = preferred
-        else:
-            mapping_representation = preferred
-        if mapping_representation == "gres":
-            annotations.append(
-                "proposed: GPU request uses --gres mapping; alternate --gpus-per-node "
-                "remains available for a new revision if evidence requires"
-            )
-    else:
-        annotations.append("observed: CPU-only shape; no GPU mapping is emitted")
-
-    sbatch_map: dict[str, str] = {
-        "nodes": "nodes",
-        "cpus-per-node": "cpus-per-task",
-        "memory-per-node": "mem",
-    }
-    for key, value in cleaned_sbatch_map.items():
-        if key == "gpus-per-node":
-            continue
-        sbatch_map[key] = value
-    if mapping_representation is not None:
-        sbatch_map["gpus-per-node"] = mapping_representation
-    srun_map: dict[str, str] = {
-        "nodes": "nodes",
-        "cpus-per-node": "cpus-per-task",
-    }
-    for key, value in cleaned_srun_map.items():
-        srun_map[key] = value
-
-    # --- paths / roots (distinct and collision-checked) -------------------
-    existing_paths: dict[str, str] = {}
-    for tname, tconf in snapshot.config.targets.items():
-        if tname == source_target:
-            continue
-        candidates = {
-            "home_base": tconf.home_base,
-            "container.storage_root": (
-                tconf.container.storage_root if tconf.container is not None else None
-            ),
-            "container.host_home": (
-                tconf.container.host_home if tconf.container is not None else None
-            ),
-            "bundle.deploy_dir": (
-                tconf.bundle.deploy_dir if tconf.bundle is not None else None
-            ),
-        }
-        for field_name, value in candidates.items():
-            if isinstance(value, str) and value:
-                existing_paths[value] = tname
-
-    def _distinct_path(value: str | None, field_name: str) -> str | None:
-        if not isinstance(value, str) or not value:
-            return None
-        proposed = f"{value.rstrip('/')}/{name}"
-        if proposed in existing_paths:
-            operator_unresolved.append(f"path_collision:{field_name}")
-            questions.append(
-                f"derived {field_name} path collides with another target; choose a unique path"
-            )
-            annotations.append(
-                f"unresolved: {field_name} path collision with target "
-                f"{existing_paths[proposed]!r}"
-            )
-        return proposed
-
-    source_container = source_target_config.container
-    source_bundle = source_target_config.bundle
-    home_base = _distinct_path(source_target_config.home_base, "home_base")
-    storage_root = _distinct_path(
-        source_container.storage_root if source_container is not None else None,
-        "container.storage_root",
-    )
-    host_home = _distinct_path(
-        source_container.host_home if source_container is not None else None,
-        "container.host_home",
-    )
-    deploy_dir = _distinct_path(
-        source_bundle.deploy_dir if source_bundle is not None else None,
-        "bundle.deploy_dir",
-    )
-
-    # --- route/transport template -----------------------------------------
-    transport = source_target_config.transport
-    trust_values_full: dict[str, object] = {}
-    trust_values_public: dict[str, object] = {}
-    for field_name in (
-        "client_key",
-        "client_public_key",
-        "agent_path",
-        "known_hosts",
-        "host_key_sha256",
-        "route_host_key_sha256",
-    ):
-        value = getattr(source_target_config, field_name)
-        if isinstance(value, str) and value:
-            trust_values_full[field_name] = value
-            trust_values_public[field_name] = _REDACTED_PLACEHOLDERS[field_name]
-            redaction_markers.append(field_name)
-    if source_target_config.host_key_algorithms:
-        algos = list(source_target_config.host_key_algorithms)
-        trust_values_full["host_key_algorithms"] = algos
-        trust_values_public["host_key_algorithms"] = algos
-    if source_target_config.host_key_check != "on":
-        trust_values_full["host_key_check"] = source_target_config.host_key_check
-        trust_values_public["host_key_check"] = source_target_config.host_key_check
-    if (
-        source_target_config.provision_command
-        or source_target_config.close_command
-        or source_target_config.connect_command
-    ):
-        operator_unresolved.append("provision_commands_omitted")
-        annotations.append(
-            "unresolved: source provision/close/connect commands were not copied; "
-            "operator must re-add reviewed commands"
-        )
-    if source_bundle is not None and source_bundle.provision_env:
-        operator_unresolved.append("provision_env_omitted")
-        annotations.append(
-            "unresolved: raw provision-env hooks were not copied; operator must review"
-        )
-
-    source_root_values = {
-        "user": source_target_config.user or None,
-        "container_user": source_target_config.container_user,
-        "job_transport": source_target_config.job_transport,
-        "sharing": source_target_config.sharing,
-        "auto_connect": (
-            source_target_config.auto_connect
-            if source_target_config.auto_connect
-            else None
-        ),
-        "root_mode": (
-            source_target_config.root_mode
-            if source_target_config.root_mode != "fakeroot"
-            else None
-        ),
-        "home_base": home_base,
-        "clean_home": source_target_config.clean_home,
-        "connect_mode": (
-            source_target_config.connect_mode
-            if source_target_config.connect_mode != "shared"
-            else None
-        ),
-        "provision_timeout": (
-            source_target_config.provision_timeout
-            if source_target_config.provision_timeout != 900.0
-            else None
-        ),
-        "connect_command_mode": (
-            source_target_config.connect_command_mode
-            if source_target_config.connect_command_mode != "on_failure"
-            else None
-        ),
-        "interactive_auth": (
-            source_target_config.interactive_auth
-            if source_target_config.interactive_auth
-            else None
-        ),
-        "node_info": (
-            list(source_target_config.node_info)
-            if source_target_config.node_info
-            else None
-        ),
-    }
-
-    def _root_scalars(public: bool) -> list[tuple[str, object]]:
-        trust = trust_values_public if public else trust_values_full
-        items: list[tuple[str, object]] = []
-        if transport.kind == "direct":
-            items.append(("transport", "direct"))
-            items.append(("remote_host", transport.remote_host))
-            items.append(("remote_port", transport.remote_port))
-        else:
-            items.append(("ssh_targets", list(transport.ssh_targets)))
-            if transport.proxy_jump:
-                items.append(("proxy_jump", transport.proxy_jump))
-        for key in (
-            "user",
-            "container_user",
-            "client_key",
-            "client_public_key",
-            "agent_path",
-            "known_hosts",
-            "host_key_sha256",
-            "route_host_key_sha256",
-            "host_key_algorithms",
-            "host_key_check",
-        ):
-            if key in trust:
-                items.append((key, trust[key]))
-            elif source_root_values.get(key) is not None:
-                items.append((key, source_root_values[key]))
-        for key in (
-            "job_transport",
-            "sharing",
-            "auto_connect",
-            "root_mode",
-            "home_base",
-            "clean_home",
-            "connect_mode",
-            "provision_timeout",
-            "connect_command_mode",
-            "interactive_auth",
-            "node_info",
-        ):
-            value = source_root_values.get(key)
-            if value is not None:
-                items.append((key, value))
-        items.append(("cluster_id", cluster_id))
-        return items
-
-    bundle_full: dict[str, object] | None = None
-    bundle_public: dict[str, object] | None = None
-    if source_bundle is not None:
-        bundle_full = {"source": source_bundle.source}
-        if deploy_dir is not None:
-            bundle_full["deploy-dir"] = deploy_dir
-        if source_bundle.auto_deploy is False:
-            bundle_full["auto-deploy"] = False
-        bundle_public = dict(bundle_full)
-
-    container_full: dict[str, object] | None = None
-    container_public: dict[str, object] | None = None
-    if source_container is not None:
-        container_full = {"runtime": source_container.runtime}
-        if storage_root is not None:
-            container_full["storage-root"] = storage_root
-        if source_container.image:
-            container_full["image"] = source_container.image
-        if source_container.gpus:
-            container_full["gpus"] = list(source_container.gpus)
-        if host_home is not None:
-            container_full["host-home"] = host_home
-        if source_container.sandbox:
-            container_full["sandbox"] = True
-        if source_container.build_location != "login":
-            container_full["build-location"] = source_container.build_location
-        if source_container.cpus is not None:
-            container_full["cpus"] = source_container.cpus
-        if source_container.memory_mib is not None:
-            container_full["memory"] = f"{source_container.memory_mib}M"
-        container_public = dict(container_full)
-
-    node_table: dict[str, object] = {"cpus": shape_cpus}
-    if shape_gpu_count > 0:
-        node_table["gpus"] = shape_gpu_count
-    node_table["memory"] = f"{shape_memory}M"
-
-    single_node = "gpu-proportional" if shape_gpu_count > 0 else "cpu-proportional"
-    multi_node = "full"
-    if source_alloc is not None:
-        if source_alloc.single_node is not None and (
-            shape_gpu_count > 0 or source_alloc.single_node != "gpu-proportional"
-        ):
-            single_node = source_alloc.single_node
-        if source_alloc.multi_node is not None:
-            multi_node = source_alloc.multi_node
-    allocation_table: dict[str, object] = {
-        "single-node": single_node,
-        "multi-node": multi_node,
-        "max-nodes": max_nodes,
-    }
-
-    queue_alias = _draft_queue_alias(name, partition)
-    slurm_scalars: list[tuple[str, object]] = [
-        ("resource-pool", pool_name),
-        ("default-queue", queue_alias),
-    ]
-    inspect_table: dict[str, object] | None = None
-    if source_policy.inspect is not None:
-        inspect_table = {
-            "operations": sorted(source_policy.inspect.operations),
-            "timeout-seconds": source_policy.inspect.timeout_seconds,
-            "max-output-bytes": source_policy.inspect.max_output_bytes,
-            "cache-seconds": source_policy.inspect.cache_seconds,
-        }
-        if (
-            source_policy.inspect.accounting_lookback_seconds
-            != DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
-        ):
-            inspect_table["accounting-lookback-seconds"] = (
-                source_policy.inspect.accounting_lookback_seconds
-            )
-        annotations.append("inherited inspect policy from source target")
-
-    queue_table: list[tuple[str, object]] = [("partition", partition)]
-    if chosen_assoc.use_site_account:
-        queue_table.append(("use-site-account", True))
-    else:
-        queue_table.append(("account", chosen_assoc.account))
-    if chosen_assoc.use_site_qos:
-        queue_table.append(("use-site-qos", True))
-    else:
-        queue_table.append(("qos", chosen_assoc.qos))
-    queue_table.extend(
-        [
-            ("max-nodes", max_nodes),
-            ("max-gpus-per-node", max_gpus),
-            ("max-cpus-per-node", max_cpus),
-            ("max-mem-per-node", f"{max_mem}M"),
-            ("max-time", format_duration_minutes(max_time)),
-            ("default-time", format_duration_minutes(default_time)),
-        ]
-    )
-
-    annotations.insert(
-        0,
-        f"observed: node shape from authorized inventory at {observed_at} (partition {partition})",
-    )
-    if (
-        source_container is not None
-        or source_bundle is not None
-        or source_slurm is not None
-    ):
-        annotations.insert(
-            1,
-            f"inherited: compatible route/transport/stages and runtime from source target {source_target}",
-        )
-    annotations.append(
-        "proposed: queue caps and default-time are candidates; operator must confirm budget"
-    )
-    annotations.append(
-        "not included: tests/discovery grants and raw hook scripts; apply separately"
-    )
-
-    # --- report data ------------------------------------------------------
-    proposed_lines.append(
-        f"target={name} queue_alias={queue_alias} partition={partition}"
-    )
-    proposed_lines.append(
-        f"node cpus={shape_cpus} gpus={shape_gpu_count} memory_mib={shape_memory}"
-    )
-    proposed_lines.append(
-        "queue bounds: max-nodes={} max-gpus-per-node={} max-cpus-per-node={} "
-        "max-mem-per-node={}M max-time={} default-time={}".format(
-            max_nodes,
-            max_gpus,
-            max_cpus,
-            max_mem,
-            format_duration_minutes(max_time),
-            format_duration_minutes(default_time),
-        )
-    )
-    proposed_lines.append(
-        f"request spec: overrides={dict(sorted(overrides.items()))} walltime={walltime}"
-    )
-    if mapping_representation is not None:
-        proposed_lines.append(f"gpu representation: {mapping_representation}")
-    observed_lines.append(
-        "requested cpus={} gpus={} memory_mib={} mode={}".format(
-            overrides.get("cpus-per-node", "auto"),
-            overrides.get("gpus-per-node", "auto"),
-            overrides.get("mem-per-node", "auto"),
-            overrides.get("mode", "auto"),
-        )
-    )
-
-    public_root = _root_scalars(True)
-    full_root = _root_scalars(False)
-    redaction_markers = sorted(set(redaction_markers))
-    pool_in_fragment = source_policy.resource_pool is None
-    public_fragment = _render_target_fragment(
-        name,
-        root_scalars=public_root,
-        bundle_table=bundle_public,
-        container_table=container_public,
-        node_table=node_table,
-        allocation_table=allocation_table,
-        slurm_scalars=slurm_scalars,
-        sbatch_options=sbatch_options_clean,
-        sbatch_map=sbatch_map,
-        srun_options=srun_options_clean,
-        srun_map=srun_map,
-        inspect_table=inspect_table,
-        queue_alias=queue_alias,
-        queue_table=queue_table,
-        pool_name=pool_name if pool_in_fragment else None,
-        pool_table=pool_raw if pool_in_fragment else None,
-        annotations=annotations,
-        redaction_markers=redaction_markers,
-        unresolved=blocking
-        + operator_unresolved
-        + [f"redacted:{m}" for m in redaction_markers],
-    )
-    full_fragment = _render_target_fragment(
-        name,
-        root_scalars=full_root,
-        bundle_table=bundle_full,
-        container_table=container_public,
-        node_table=node_table,
-        allocation_table=allocation_table,
-        slurm_scalars=slurm_scalars,
-        sbatch_options=sbatch_options_clean,
-        sbatch_map=sbatch_map,
-        srun_options=srun_options_clean,
-        srun_map=srun_map,
-        inspect_table=inspect_table,
-        queue_alias=queue_alias,
-        queue_table=queue_table,
-        pool_name=pool_name if pool_in_fragment else None,
-        pool_table=pool_raw if pool_in_fragment else None,
-        annotations=annotations,
-        redaction_markers=[],
-        unresolved=blocking + operator_unresolved,
-    )
-    queue_profile_fragment = (
-        _render_queue_profile_fragment(source_target, queue_alias, queue_table)
-        if source_policy.resource_pool is not None
-        else None
-    )
-    acl_patch = _render_acl_patch(
-        principal=principal,
-        target_name=name,
-        queue_alias=queue_alias,
-        source_client=source_client,
-    )
-    test_policy_raw: dict[str, object] | None = None
-    if test_policy is not None:
-        test_policy_raw = _test_policy_to_raw(test_policy)
-        test_policy_raw["_partition"] = partition
-    source_rev = _source_revision_for(source_target_config, source_policy)
-    policy_revision = str(snapshot.revision)
-    digest_payload = {
-        "source_target": source_target,
-        "partition": partition,
-        "name": name,
-        "queue_alias": queue_alias,
-        "observed_at": observed_at,
-        "source_revision": source_rev,
-        "policy_revision": policy_revision,
-        "overrides": dict(sorted(overrides.items())),
-        "walltime": walltime,
-        "walltime_minutes": walltime_minutes,
-        "association": _association_to_dict(chosen_assoc),
-        "mapping_representation": mapping_representation,
-        "full_fragment": full_fragment,
-        "fragment_public_digest": _sha256_text(public_fragment),
-        "queue_profile_fragment": queue_profile_fragment,
-        "pool_name": pool_name,
-        "pool_raw": pool_raw,
-    }
-    digest = _digest_value(digest_payload)
-    unresolved_all = (
-        blocking
-        + operator_unresolved
-        + [f"redacted:{m}" for m in redaction_markers]
-    )
-    report_data: dict[str, object] = {
-        "source_target": source_target,
-        "partition": partition,
-        "name": name,
-        "queue_alias": queue_alias,
-        "observed_at": observed_at,
-        "source_revision": source_rev,
-        "policy_revision": policy_revision,
-        "digest": digest,
-        "redaction_markers": redaction_markers,
-        "unresolved": unresolved_all,
-        "observed_lines": observed_lines,
-        "annotations": annotations,
-        "proposed_lines": proposed_lines,
-        "association_lines": association_lines,
-        "validation_lines": validation_lines,
-        "questions": questions,
-        "untested_shapes": (),
-    }
-    return {
-        "target_name": name,
-        "source_target": source_target,
-        "queue_alias": queue_alias,
-        "partition": partition,
-        "fragment_public": public_fragment,
-        "fragment_public_digest": _sha256_text(public_fragment),
-        "fragment_full": full_fragment,
-        "queue_profile_fragment": queue_profile_fragment,
-        "acl_patch": acl_patch,
-        "redaction_markers": redaction_markers,
-        "blocking_unresolved": blocking,
-        "operator_unresolved": operator_unresolved,
-        "unresolved": unresolved_all,
-        "report_data": report_data,
-        "digest": digest,
-        "source_revision": source_rev,
-        "policy_revision": policy_revision,
-        "observed_at": observed_at,
-        "association": _association_to_dict(chosen_assoc),
-        "digest_payload": digest_payload,
-        "mapping_representation": mapping_representation,
-        "spec": {
-            "overrides": dict(sorted(overrides.items())),
-            "walltime": walltime,
-            "walltime_minutes": walltime_minutes,
-        },
-        "test_context": {
-            "pool_name": pool_name,
-            "pool_raw": pool_raw,
-            "test_policy_raw": test_policy_raw,
-            "principal": principal,
-            "cluster_id": cluster_id,
-        },
-        "validation_lines": validation_lines,
-        "annotations": annotations,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Scheduler test result sanitization
-# ---------------------------------------------------------------------------
 
 
 _KNOWN_DIAGNOSTIC_CODES = frozenset(
@@ -5046,6 +3806,10 @@ class SlurmDraftService:
         digest = rev.get("digest")
         if not isinstance(render, Mapping) or not isinstance(digest, str):
             raise PolicyError("stale_draft", "draft revision is corrupted")
+        if int(render.get("config_version", 0) or 0) != 2:
+            raise PolicyError(
+                "stale_draft", "draft revision requires config-version = 2"
+            )
         if render.get("digest") != digest:
             raise PolicyError("stale_draft", "draft revision digest mismatch")
         payload = rev.get("digest_payload")
@@ -5141,64 +3905,37 @@ class SlurmDraftService:
         if str(snapshot.revision) != str(record.get("policy_revision")):
             return False, "stale_policy"
         render = rev["render"]
-        if _is_v2_snapshot(snapshot):
-            try:
-                _require_source_access(
-                    snapshot, record["principal"], record["source_target"]
-                )
-            except PolicyError:
-                return False, "revoked"
-            source_queue = render.get("source_queue") or record.get("source_queue")
-            if not isinstance(source_queue, str) or not source_queue:
-                return False, "test_grant_revoked"
-            target_policy = _target_policy_for(snapshot, record["source_target"])
-            if (
-                source_queue not in target_policy.queues
-                or not queue_visible(
-                    snapshot,
-                    record["principal"],
-                    record["source_target"],
-                    source_queue,
-                )
-            ):
-                return False, "revoked"
-            test_policy, denial = _v2_source_test_policy(
+        if not _is_v2_snapshot(snapshot):
+            return False, "test_grant_revoked"
+        try:
+            _require_source_access(
+                snapshot, record["principal"], record["source_target"]
+            )
+        except PolicyError:
+            return False, "revoked"
+        source_queue = render.get("source_queue") or record.get("source_queue")
+        if not isinstance(source_queue, str) or not source_queue:
+            return False, "test_grant_revoked"
+        target_policy = _target_policy_for(snapshot, record["source_target"])
+        if (
+            source_queue not in target_policy.queues
+            or not queue_visible(
                 snapshot,
                 record["principal"],
                 record["source_target"],
                 source_queue,
             )
-            if denial == "not_found":
-                return False, "revoked"
-            if test_policy is None:
-                return False, "test_grant_revoked"
-            association = _association_from_dict(render["association"])
-            if not _association_allowed_by_test_policy(test_policy, association):
-                return False, "association_revoked"
-            if not evidence.get("plan_digest"):
-                return False, "missing_digest"
-            return True, ""
-        try:
-            _require_source_access(
-                snapshot, record["principal"], record["source_target"]
-            )
-            _require_discovery_partition(
-                snapshot,
-                record["principal"],
-                record["source_target"],
-                render["partition"],
-            )
-        except PolicyError:
-            return False, "revoked"
-        target_policy = _target_policy_for(snapshot, record["source_target"])
-        partition = render["partition"]
-        test_policy = target_policy.tests.get(partition)
-        client_policy = _client_policy_for(snapshot, record["principal"])
-        if test_policy is None:
-            return False, "test_grant_revoked"
-        if partition not in client_policy.slurm_tests.get(
-            record["source_target"], frozenset()
         ):
+            return False, "revoked"
+        test_policy, denial = _v2_source_test_policy(
+            snapshot,
+            record["principal"],
+            record["source_target"],
+            source_queue,
+        )
+        if denial == "not_found":
+            return False, "revoked"
+        if test_policy is None:
             return False, "test_grant_revoked"
         association = _association_from_dict(render["association"])
         if not _association_allowed_by_test_policy(test_policy, association):
@@ -5243,6 +3980,10 @@ class SlurmDraftService:
         full_operator: bool = False,
     ) -> DraftRevision:
         render = rev["render"]
+        if int(render.get("config_version", 0) or 0) != 2:
+            raise PolicyError(
+                "stale_draft", "draft revision requires config-version = 2"
+            )
         status = str(rev.get("status", "complete"))
         if status not in ("complete", "incomplete"):
             status = "incomplete"
@@ -5433,52 +4174,35 @@ class SlurmDraftService:
         overrides_v = _normalize_overrides(overrides)
         walltime_v, walltime_minutes = _parse_walltime(walltime)
         association_v = _normalize_association_input(association)
-        is_v2 = _is_v2_snapshot(snapshot)
+        if not _is_v2_snapshot(snapshot):
+            raise _denied("drafts require config-version = 2")
         target_policy = _target_policy_for(snapshot, source_target)
-        draft_source_queue: str | None = None
-        environment_v: str | None = None
-        if is_v2:
-            environment_v = _validate_environment_selector(environment)
-            if not target_policy.queues:
-                raise _denied("target has no canonical Slurm queues")
-            draft_source_queue, source_profile = _v2_source_queue_for(
-                snapshot, principal, source_target, partition_v
-            )
-            if environment_v is not None:
-                if not isinstance(source_profile, QueueProfile):
-                    raise PlanInvalid("queue does not provide environments")
-                if (
-                    environment_v not in source_profile.environments
-                    or not environment_granted(
-                        _client_policy_for(snapshot, principal),
-                        source_target,
-                        draft_source_queue,
-                        environment_v,
-                    )
-                ):
-                    raise PolicyError("not_found", "environment not found")
-            draft_partition = source_profile.partition
-            test_policy = source_profile.test
-            if association_v is not None and test_policy is not None:
-                if not _association_allowed_by_test_policy(
-                    test_policy, association_v
-                ):
-                    raise _denied("association is not approved for this partition")
-        else:
-            if environment is not None:
-                raise _invalid(
-                    "environment selection is not supported for this target"
+        environment_v = _validate_environment_selector(environment)
+        if not target_policy.queues:
+            raise _denied("target has no canonical Slurm queues")
+        draft_source_queue, source_profile = _v2_source_queue_for(
+            snapshot, principal, source_target, partition_v
+        )
+        if environment_v is not None:
+            if not isinstance(source_profile, QueueProfile):
+                raise PlanInvalid("queue does not provide environments")
+            if (
+                environment_v not in source_profile.environments
+                or not environment_granted(
+                    _client_policy_for(snapshot, principal),
+                    source_target,
+                    draft_source_queue,
+                    environment_v,
                 )
-            draft_partition = partition_v
-            _require_discovery_partition(
-                snapshot, principal, source_target, partition_v
-            )
-            test_policy = target_policy.tests.get(partition_v)
-            if association_v is not None and test_policy is not None:
-                if not _association_allowed_by_test_policy(
-                    test_policy, association_v
-                ):
-                    raise _denied("association is not approved for this partition")
+            ):
+                raise PolicyError("not_found", "environment not found")
+        draft_partition = source_profile.partition
+        test_policy = source_profile.test
+        if association_v is not None and test_policy is not None:
+            if not _association_allowed_by_test_policy(
+                test_policy, association_v
+            ):
+                raise _denied("association is not approved for this partition")
 
         previous_id: str | None = None
         previous_revision: int | None = None
@@ -5529,7 +4253,7 @@ class SlurmDraftService:
                 raise _invalid(
                     "previous draft identity must match source, partition and name"
                 )
-            if is_v2 and draft_source_queue != prev_record.get("source_queue"):
+            if draft_source_queue != prev_record.get("source_queue"):
                 raise _invalid(
                     "previous draft identity must match source queue"
                 )
@@ -5542,221 +4266,107 @@ class SlurmDraftService:
             prev_evidence = prev_latest.get("test_evidence")
 
         # Discovery inventory only (no allocation, test or submit).
-        if is_v2:
-            assert draft_source_queue is not None
-            inventory = await self._inspection.inventory(
-                snapshot,
-                principal,
-                source_target,
-                partition=draft_source_queue,
-                environment=environment_v,
-                now=when,
-            )
-            if inventory.observed_at is None:
-                raise PolicyError("unavailable", "scheduler inventory is unavailable")
-            row = next(
-                (
-                    item
-                    for item in inventory.partitions
-                    if isinstance(item, Mapping)
-                    and item.get("partition") == draft_partition
-                ),
-                None,
-            )
-            if row is None:
-                raise PolicyError("not_found", "partition not found")
-            observed_at = str(inventory.observed_at)
-            queue_metadata: dict[str, object] = {}
-            raw_qm = row.get("queue_metadata")
-            if isinstance(raw_qm, Mapping) and isinstance(
-                raw_qm.get(draft_source_queue), Mapping
+        inventory = await self._inspection.inventory(
+            snapshot,
+            principal,
+            source_target,
+            partition=draft_source_queue,
+            environment=environment_v,
+            now=when,
+        )
+        if inventory.observed_at is None:
+            raise PolicyError("unavailable", "scheduler inventory is unavailable")
+        row = next(
+            (
+                item
+                for item in inventory.partitions
+                if isinstance(item, Mapping)
+                and item.get("partition") == draft_partition
+            ),
+            None,
+        )
+        if row is None:
+            raise PolicyError("not_found", "partition not found")
+        observed_at = str(inventory.observed_at)
+        queue_metadata: dict[str, object] = {}
+        raw_qm = row.get("queue_metadata")
+        if isinstance(raw_qm, Mapping) and isinstance(
+            raw_qm.get(draft_source_queue), Mapping
+        ):
+            queue_metadata = dict(raw_qm[draft_source_queue])
+        elif isinstance(inventory.selection, Mapping):
+            sel_queues = inventory.selection.get("queues")
+            if isinstance(sel_queues, Mapping) and isinstance(
+                sel_queues.get(draft_source_queue), Mapping
             ):
-                queue_metadata = dict(raw_qm[draft_source_queue])
-            elif isinstance(inventory.selection, Mapping):
-                sel_queues = inventory.selection.get("queues")
-                if isinstance(sel_queues, Mapping) and isinstance(
-                    sel_queues.get(draft_source_queue), Mapping
-                ):
-                    queue_metadata = dict(sel_queues[draft_source_queue])
-            candidates = []
-            provenance = ""
-            own_unavailable = False
-            if association_v is None:
-                candidates = _test_policy_candidates(test_policy)
-                if test_policy is not None and candidates:
-                    provenance = "operator-approved test policy"
-                client_policy_v2 = _client_policy_for(snapshot, principal)
-                qacc = queue_access(client_policy_v2, source_target, draft_source_queue)
-                inspect_policy = target_policy.inspect
-                allow_own = (
-                    inspect_policy is not None
-                    and "own-associations" in inspect_policy.fields
-                    and qacc is not None
-                    and qacc.associations
-                )
-                if allow_own:
-                    rows: Sequence[Mapping[str, object]] | None = None
-                    try:
-                        page = await self._inspection.inspect(
-                            snapshot,
-                            principal,
-                            source_target,
-                            "own_associations",
-                            partition=draft_source_queue,
-                            now=when,
-                        )
-                        if page.unavailable:
-                            own_unavailable = True
-                        else:
-                            rows = page.rows
-                    except PolicyError:
-                        own_unavailable = True
-                    pairs: set[tuple[str, str]] = set()
-                    if rows:
-                        for assoc_row in rows:
-                            if not isinstance(assoc_row, Mapping):
-                                continue
-                            rpart = assoc_row.get("partition")
-                            if rpart not in (
-                                None,
-                                "",
-                                draft_partition,
-                                draft_source_queue,
-                            ):
-                                continue
-                            acct_raw = assoc_row.get("account")
-                            qos_raw = assoc_row.get("qos") or assoc_row.get(
-                                "default_qos"
-                            )
-                            if not isinstance(acct_raw, str) or not isinstance(
-                                qos_raw, str
-                            ):
-                                continue
-                            try:
-                                acct = validate_literal_name(
-                                    acct_raw, what="account name"
-                                )
-                                qos = validate_literal_name(qos_raw, what="qos name")
-                            except ConfigError:
-                                continue
-                            if (
-                                test_policy is not None
-                                and not _association_allowed_by_test_policy(
-                                    test_policy,
-                                    Association(acct, False, qos, False),
-                                )
-                            ):
-                                continue
-                            pairs.add((acct, qos))
-                    if pairs:
-                        candidates = sorted(pairs)
-                        provenance = (
-                            "observed own-associations intersected with approved policy"
-                            if test_policy is not None
-                            else "observed own-associations"
-                        )
-                    elif test_policy is not None:
-                        candidates = _test_policy_candidates(test_policy)
-                        provenance = "operator-approved test policy"
-                    else:
-                        candidates = []
-                        provenance = "unresolved"
-                elif test_policy is None:
-                    provenance = "unresolved"
-            context = _v2_candidate_render_context(
-                snapshot=snapshot,
-                principal=principal,
-                source_target=source_target,
-                source_queue=draft_source_queue,
-                partition=draft_partition,
-                name=name_v,
-                inventory_row=row,
-                queue_metadata=queue_metadata,
-                observed_at=observed_at,
-                test_policy=test_policy,
-                environment_name=environment_v,
-                overrides=overrides_v,
-                walltime=walltime_v,
-                walltime_minutes=walltime_minutes,
-                association_arg=association_v,
-                association_candidates=candidates,
-                association_provenance=provenance,
-                own_association_unavailable=own_unavailable,
-                previous_mapping=prev_mapping,
-                previous_evidence=prev_evidence,
+                queue_metadata = dict(sel_queues[draft_source_queue])
+        candidates = []
+        provenance = ""
+        own_unavailable = False
+        if association_v is None:
+            candidates = _test_policy_candidates(test_policy)
+            if test_policy is not None and candidates:
+                provenance = "operator-approved test policy"
+            client_policy_v2 = _client_policy_for(snapshot, principal)
+            qacc = queue_access(client_policy_v2, source_target, draft_source_queue)
+            inspect_policy = target_policy.inspect
+            allow_own = (
+                inspect_policy is not None
+                and "own-associations" in inspect_policy.fields
+                and qacc is not None
+                and qacc.associations
             )
-        else:
-            inventory = await self._inspection.inventory(
-                snapshot, principal, source_target, partition=partition_v, now=when
-            )
-            if inventory.observed_at is None:
-                raise PolicyError("unavailable", "scheduler inventory is unavailable")
-            row = next(
-                (
-                    item
-                    for item in inventory.partitions
-                    if isinstance(item, Mapping)
-                    and item.get("partition") == partition_v
-                ),
-                None,
-            )
-            if row is None:
-                raise PolicyError("not_found", "partition not found")
-            observed_at = str(inventory.observed_at)
-
-            candidates = []
-            provenance = ""
-            own_unavailable = False
-            if association_v is None:
-                scope = _discovery_scope(
-                    target_policy,
-                    _client_policy_for(snapshot, principal),
-                    source_target,
-                )
-                allow_own = (
-                    scope is not None
-                    and target_policy.discovery is not None
-                    and "own-associations" in (target_policy.discovery.fields or ())
-                )
+            if allow_own:
                 rows: Sequence[Mapping[str, object]] | None = None
-                if allow_own:
-                    try:
-                        page = await self._inspection.inspect(
-                            snapshot,
-                            principal,
-                            source_target,
-                            "own_associations",
-                            partition=partition_v,
-                            now=when,
-                        )
-                        if page.unavailable:
-                            own_unavailable = True
-                        else:
-                            rows = page.rows
-                    except PolicyError:
+                try:
+                    page = await self._inspection.inspect(
+                        snapshot,
+                        principal,
+                        source_target,
+                        "own_associations",
+                        partition=draft_source_queue,
+                        now=when,
+                    )
+                    if page.unavailable:
                         own_unavailable = True
-                pairs = set()
+                    else:
+                        rows = page.rows
+                except PolicyError:
+                    own_unavailable = True
+                pairs: set[tuple[str, str]] = set()
                 if rows:
                     for assoc_row in rows:
                         if not isinstance(assoc_row, Mapping):
                             continue
                         rpart = assoc_row.get("partition")
-                        if rpart not in (None, "", partition_v):
+                        if rpart not in (
+                            None,
+                            "",
+                            draft_partition,
+                            draft_source_queue,
+                        ):
                             continue
                         acct_raw = assoc_row.get("account")
-                        qos_raw = assoc_row.get("qos") or assoc_row.get("default_qos")
+                        qos_raw = assoc_row.get("qos") or assoc_row.get(
+                            "default_qos"
+                        )
                         if not isinstance(acct_raw, str) or not isinstance(
                             qos_raw, str
                         ):
                             continue
                         try:
-                            acct = validate_literal_name(acct_raw, what="account name")
+                            acct = validate_literal_name(
+                                acct_raw, what="account name"
+                            )
                             qos = validate_literal_name(qos_raw, what="qos name")
                         except ConfigError:
                             continue
-                        if test_policy is not None and not _association_allowed_by_test_policy(
-                            test_policy,
-                            Association(acct, False, qos, False),
+                        if (
+                            test_policy is not None
+                            and not _association_allowed_by_test_policy(
+                                test_policy,
+                                Association(acct, False, qos, False),
+                            )
                         ):
                             continue
                         pairs.add((acct, qos))
@@ -5773,27 +4383,30 @@ class SlurmDraftService:
                 else:
                     candidates = []
                     provenance = "unresolved"
-
-            context = _build_candidate_render_context(
-                snapshot=snapshot,
-                principal=principal,
-                source_target=source_target,
-                partition=partition_v,
-                name=name_v,
-                inventory_row=row,
-                observed_at=observed_at,
-                test_policy=test_policy,
-                overrides=overrides_v,
-                walltime=walltime_v,
-                walltime_minutes=walltime_minutes,
-                association_arg=association_v,
-                association_candidates=candidates,
-                association_provenance=provenance,
-                own_association_unavailable=own_unavailable,
-                previous_mapping=prev_mapping,
-                previous_evidence=prev_evidence,
-            )
-
+            elif test_policy is None:
+                provenance = "unresolved"
+        context = _v2_candidate_render_context(
+            snapshot=snapshot,
+            principal=principal,
+            source_target=source_target,
+            source_queue=draft_source_queue,
+            partition=draft_partition,
+            name=name_v,
+            inventory_row=row,
+            queue_metadata=queue_metadata,
+            observed_at=observed_at,
+            test_policy=test_policy,
+            environment_name=environment_v,
+            overrides=overrides_v,
+            walltime=walltime_v,
+            walltime_minutes=walltime_minutes,
+            association_arg=association_v,
+            association_candidates=candidates,
+            association_provenance=provenance,
+            own_association_unavailable=own_unavailable,
+            previous_mapping=prev_mapping,
+            previous_evidence=prev_evidence,
+        )
         test_ctx = context["test_context"]
         spec = context["spec"]
         blocking = list(context["blocking_unresolved"])
@@ -5809,7 +4422,6 @@ class SlurmDraftService:
                 target_name=name_v,
                 queue_alias=str(context["queue_alias"]),
                 principal=principal,
-                test_policy_raw=test_ctx.get("test_policy_raw"),
                 pool_name=test_ctx.get("pool_name"),
                 pool_raw=test_ctx.get("pool_raw"),
                 overrides=spec["overrides"],
@@ -5823,7 +4435,6 @@ class SlurmDraftService:
                     target_name=name_v,
                     queue_alias=str(context["queue_alias"]),
                     principal=principal,
-                    test_policy_raw=test_ctx.get("test_policy_raw"),
                     pool_name=test_ctx.get("pool_name"),
                     pool_raw=test_ctx.get("pool_raw"),
                     overrides={},
@@ -5915,7 +4526,7 @@ class SlurmDraftService:
                     raise _invalid(
                         "previous draft identity must match source, partition and name"
                     )
-                if is_v2 and draft_source_queue != record.get("source_queue"):
+                if draft_source_queue != record.get("source_queue"):
                     raise _invalid(
                         "previous draft identity must match source queue"
                     )
@@ -6153,7 +4764,6 @@ class SlurmDraftService:
                     target_name=str(render["target_name"]),
                     queue_alias=str(render["queue_alias"]),
                     principal=str(record["principal"]),
-                    test_policy_raw=test_ctx.get("test_policy_raw"),
                     pool_name=test_ctx.get("pool_name"),
                     pool_raw=test_ctx.get("pool_raw"),
                     overrides=spec["overrides"],
@@ -6168,7 +4778,6 @@ class SlurmDraftService:
                         target_name=str(render["target_name"]),
                         queue_alias=str(render["queue_alias"]),
                         principal=str(record["principal"]),
-                        test_policy_raw=test_ctx.get("test_policy_raw"),
                         pool_name=test_ctx.get("pool_name"),
                         pool_raw=test_ctx.get("pool_raw"),
                         overrides={},
@@ -6266,6 +4875,8 @@ class SlurmDraftService:
             raise _invalid("snapshot must be a PolicySnapshot")
         if not isinstance(target, str):
             raise _invalid("target must be a string")
+        if not _is_v2_snapshot(snapshot):
+            raise _denied("drafts require config-version = 2")
         target_config = _require_source_access(snapshot, principal, target)
         if (
             isinstance(revision, bool)
@@ -6291,84 +4902,55 @@ class SlurmDraftService:
         if revision != int(record.get("latest_revision", 0)):
             raise PolicyError("stale_draft", "draft revision is not current")
         render = rev["render"]
-        is_v2 = int(render.get("config_version", 1) or 1) == 2
+        if int(render.get("config_version", 0) or 0) != 2:
+            raise _denied("draft revisions require config-version = 2")
         partition = str(render["partition"])
         target_policy = _target_policy_for(snapshot, target)
         test_policy: TestPolicy | None = None
-        if is_v2:
-            source_queue = render.get("source_queue") or record.get("source_queue")
-            if (
-                not isinstance(source_queue, str)
-                or source_queue not in target_policy.queues
-                or not queue_visible(snapshot, principal, target, source_queue)
-            ):
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="discovery_revoked",
-                    when=when,
-                )
-                raise PolicyError("not_found", "partition not found")
-            try:
-                _require_source_access(snapshot, principal, target)
-            except PolicyError:
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="discovery_revoked",
-                    when=when,
-                )
-                raise
-            test_policy, denial = _v2_source_test_policy(
-                snapshot, principal, target, source_queue
+        source_queue = render.get("source_queue") or record.get("source_queue")
+        if (
+            not isinstance(source_queue, str)
+            or source_queue not in target_policy.queues
+            or not queue_visible(snapshot, principal, target, source_queue)
+        ):
+            self._invalidate_success(
+                draft_id,
+                revision,
+                reason="discovery_revoked",
+                when=when,
             )
-            if denial == "not_found":
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="discovery_revoked",
-                    when=when,
-                )
-                raise PolicyError("not_found", "partition not found")
-            if test_policy is None:
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="test_grant_revoked",
-                    when=when,
-                )
-                if denial == "test_disabled":
-                    raise _denied("scheduler testing is not enabled")
-                raise _denied("scheduler testing is not permitted")
-        else:
-            test_policy = target_policy.tests.get(partition)
-            try:
-                _require_discovery_partition(snapshot, principal, target, partition)
-            except PolicyError:
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="discovery_revoked",
-                    when=when,
-                )
-                raise
-            if test_policy is None:
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="test_grant_revoked",
-                    when=when,
-                )
+            raise PolicyError("not_found", "partition not found")
+        try:
+            _require_source_access(snapshot, principal, target)
+        except PolicyError:
+            self._invalidate_success(
+                draft_id,
+                revision,
+                reason="discovery_revoked",
+                when=when,
+            )
+            raise
+        test_policy, denial = _v2_source_test_policy(
+            snapshot, principal, target, source_queue
+        )
+        if denial == "not_found":
+            self._invalidate_success(
+                draft_id,
+                revision,
+                reason="discovery_revoked",
+                when=when,
+            )
+            raise PolicyError("not_found", "partition not found")
+        if test_policy is None:
+            self._invalidate_success(
+                draft_id,
+                revision,
+                reason="test_grant_revoked",
+                when=when,
+            )
+            if denial == "test_disabled":
                 raise _denied("scheduler testing is not enabled")
-            client_policy = _client_policy_for(snapshot, principal)
-            if partition not in client_policy.slurm_tests.get(target, frozenset()):
-                self._invalidate_success(
-                    draft_id,
-                    revision,
-                    reason="test_grant_revoked",
-                    when=when,
-                )
-                raise _denied("scheduler testing is not permitted")
+            raise _denied("scheduler testing is not permitted")
         if render.get("blocking_unresolved"):
             raise PolicyError(
                 "draft_incomplete",
@@ -6410,7 +4992,6 @@ class SlurmDraftService:
             target_name=str(render["target_name"]),
             queue_alias=str(render["queue_alias"]),
             principal=principal,
-            test_policy_raw=test_ctx.get("test_policy_raw"),
             pool_name=test_ctx.get("pool_name"),
             pool_raw=test_ctx.get("pool_raw"),
             overrides=spec["overrides"],
@@ -6436,7 +5017,7 @@ class SlurmDraftService:
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
             target_config,
-            require_environment_support=bool(is_v2 and plan.environment is not None),
+            require_environment_support=bool(plan.environment is not None),
         )
         if not allowed:
             self._invalidate_success(
@@ -6576,7 +5157,6 @@ class SlurmDraftService:
                     target_name=str(render["target_name"]),
                     queue_alias=str(render["queue_alias"]),
                     principal=principal,
-                    test_policy_raw=test_ctx.get("test_policy_raw"),
                     pool_name=test_ctx.get("pool_name"),
                     pool_raw=test_ctx.get("pool_raw"),
                     overrides=spec["overrides"],
@@ -6652,13 +5232,12 @@ class SlurmDraftService:
             validate_target_name(queue)
         except ConfigError as exc:
             raise _invalid("invalid queue alias") from exc
+        if not _is_v2_snapshot(snapshot):
+            raise _denied("scheduler testing requires config-version = 2")
         target_config = _require_source_access(snapshot, principal, target)
         overrides_v = _normalize_overrides(overrides)
         walltime_v, _minutes = _parse_walltime(walltime)
-        is_v2 = _is_v2_snapshot(snapshot)
         environment_v = _validate_environment_selector(environment)
-        if environment_v is not None and not is_v2:
-            raise _invalid("environment selection is not supported for this target")
         plan = resolve_effective_plan(
             snapshot,
             PlanInput(
@@ -6666,39 +5245,26 @@ class SlurmDraftService:
                 target=target,
                 kind="private",
                 queue=queue,
-                environment=environment_v if is_v2 else None,
+                environment=environment_v,
                 walltime=walltime_v,
                 overrides=overrides_v,
             ),
             mode="test",
         )
         target_policy = _target_policy_for(snapshot, target)
-        if is_v2:
-            profile = target_policy.queues.get(plan.queue)
-            if profile is None:
-                raise PolicyError("not_found", "queue not found")
-            test_policy = profile.test
-            if test_policy is None:
-                raise _denied("scheduler testing is not enabled")
-            if plan.environment is not None and not environment_granted(
-                _client_policy_for(snapshot, principal),
-                target,
-                plan.queue,
-                plan.environment,
-            ):
-                raise _denied("scheduler testing is not permitted")
-        else:
-            _require_discovery_partition(snapshot, principal, target, plan.partition)
-            test_policy = target_policy.tests.get(plan.partition)
-            if test_policy is None:
-                raise _denied("scheduler testing is not enabled")
-            client_policy = _client_policy_for(snapshot, principal)
-            if plan.partition not in client_policy.slurm_tests.get(
-                target, frozenset()
-            ):
-                raise _denied("scheduler testing is not permitted")
-            if not _association_allowed_by_test_policy(test_policy, plan.association):
-                raise _denied("scheduler testing is not permitted for this association")
+        profile = target_policy.queues.get(plan.queue)
+        if profile is None:
+            raise PolicyError("not_found", "queue not found")
+        test_policy = profile.test
+        if test_policy is None:
+            raise _denied("scheduler testing is not enabled")
+        if plan.environment is not None and not environment_granted(
+            _client_policy_for(snapshot, principal),
+            target,
+            plan.queue,
+            plan.environment,
+        ):
+            raise _denied("scheduler testing is not permitted")
         rendered = plan.rendered
         transport = self._transport_for()
         if transport is None:
@@ -6711,7 +5277,7 @@ class SlurmDraftService:
         allowed, expected_parser = await _capability_allows_test_async(
             transport,
             target_config,
-            require_environment_support=bool(is_v2 and plan.environment is not None),
+            require_environment_support=bool(plan.environment is not None),
         )
         if not allowed:
             return _test_result_from_code(
@@ -7130,7 +5696,7 @@ def _redact_line(line: str) -> str:
 def _fragment_trust_status(
     parsed_fragment: object, target_name: str
 ) -> str | None:
-    """Return v2 queue-local environment trust status (None for legacy)."""
+    """Return v2 queue-local environment trust status (None without queues)."""
     if not isinstance(parsed_fragment, Mapping):
         return None
     targets = parsed_fragment.get("targets")
@@ -7260,6 +5826,11 @@ def _stage_validate_candidate(
                 "validation_failed",
                 "candidate configuration does not pass the configuration loader",
             ) from exc
+        if getattr(config, "config_version", 1) != CONFIG_VERSION_V2:
+            raise InstallerError(
+                "validation_failed",
+                "candidate configuration requires config-version = 2",
+            )
         if target_name not in config.targets:
             raise InstallerError(
                 "validation_failed", "candidate fragment does not define the target"
@@ -7302,6 +5873,11 @@ def _prepare_install_state(
         raise InstallerError(
             "invalid_config", "current configuration does not load"
         ) from exc
+    if getattr(current_config, "config_version", 1) != CONFIG_VERSION_V2:
+        raise InstallerError(
+            "invalid_config",
+            "installer requires config-version = 2 in the entry configuration",
+        )
     current_revision = str(current_config.policy_snapshot.revision)
     # The fragment must itself be valid TOML and define the requested target.
     try:

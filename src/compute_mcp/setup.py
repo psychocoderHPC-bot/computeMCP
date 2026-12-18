@@ -9,6 +9,11 @@ auth, one client, and optionally one or more targets) and writes a hashed client
 token. ``computeMCP-gatewayctl --add-target`` appends a target to an existing
 configuration.
 
+Config v1 output stays limited to the base legacy non-policy target and client
+schema.  Slurm policy, queues, environments, presets, queue limits, resource
+pools, inspection and accounting are config v2 features and require
+``config-version = 2`` in the generated entry configuration.
+
 The wizard is deliberately dependency-free: it writes the same TOML the loader
 validates, re-reads and validates it before declaring success, and rolls back an
 append that would not load.  Every question prints a short description, and
@@ -41,13 +46,11 @@ from .config import (
     ROOT_MODES,
     ConfigError,
     _atomic_write,
-    _normalize_append_slurm_grants,
     _toml_inline,
     _toml_key_path,
     _toml_quote,
     _validate_positive_int,
     _validate_v2_build_revision,
-    ALL_VISIBLE_DISCOVERY,
     append_include,
     append_token_hash,
     default_token_path,
@@ -108,10 +111,9 @@ class QueueEnvironmentAnswers:
 
 @dataclass
 class QueueProfileAnswers:
-    """Operator-approved values for one queue profile.
+    """Operator-approved values for one config v2 queue profile.
 
-    For config v1 these render ``[targets.X.slurm.queues.<alias>]``.  For
-    config v2 the same type renders ``[targets.X.queues.<alias>]`` plus the
+    Renders ``[targets.X.queues.<alias>]`` with nested ``.limits`` plus the
     trailing queue-local environment/default-environment/test/provision-env
     fields (``stub=True`` renders a discovery-only stub instead).
     """
@@ -131,12 +133,12 @@ class QueueProfileAnswers:
     # Optional config v2 per-node queue ceilings.  ``None`` omits the key so
     # the loader tracks the resolved physical node on reload; an explicit
     # value (including zero GPUs or a value equal to today's hardware) pins an
-    # absolute ceiling.  The legacy v1 renderer keeps using the numeric
-    # max_* fields above unchanged.
+    # absolute ceiling.  The numeric max_* fields above remain discovery hints
+    # for commented defaults and never render flat queue caps.
     limits_gpus_per_node: int | None = None
     limits_cpus_per_node: int | None = None
     limits_mem_per_node: str | None = None
-    # Config v2 queue-local fields (ignored by the legacy v1 renderer).
+    # Config v2 queue-local fields.
     default_environment: str | None = None
     environments: tuple[QueueEnvironmentAnswers, ...] = ()
     test: TestPolicyAnswers | None = None
@@ -159,7 +161,10 @@ class QueueProfileAnswers:
 
 @dataclass
 class TestPolicyAnswers:
-    """Operator-approved values for one ``[targets.X.slurm.tests.<partition>]``."""
+    """Operator-approved values for one config v2 queue-local test policy.
+
+    Renders ``[targets.X.queues.<alias>.test]`` (or a stub's `.test` table).
+    """
 
     __test__ = False  # not a pytest test class
 
@@ -178,7 +183,7 @@ class TestPolicyAnswers:
 
 @dataclass
 class ResourcePoolAnswers:
-    """Operator-approved values for one ``[resource_pools.<name>]`` table."""
+    """Operator-approved values for one config v2 ``[resource_pools.<name>]``."""
 
     name: str
     max_active_jobs: int = 8
@@ -248,24 +253,20 @@ class TargetAnswers:
     sbatch_time: str | None = None
     sbatch_account: str | None = None
     srun_cpu_bind: str | None = None
-    # Optional managed Slurm policy.  These are never populated by the
-    # interactive prompts without an operator decision; leaving them unset
-    # renders comments-only schema defaults that preserve legacy behavior.
+    # Optional config v2 Slurm policy fields.  Base legacy targets
+    # (``config_version=1``) reject these with a config v2 hint.
     cluster_id: str | None = None
     resource_pool: str | None = None
     default_queue: str | None = None
     shared_queue: str | None = None
-    shared_create: bool = False
     queue_profiles: tuple[QueueProfileAnswers, ...] = ()
     inspect_operations: tuple[str, ...] = ()
     inspect_timeout_seconds: int | None = None
     inspect_max_output_bytes: int | None = None
     inspect_cache_seconds: int | None = None
-    discovery_partitions: tuple[str, ...] = ()
     discovery_fields: tuple[str, ...] = ()
-    test_policies: tuple[TestPolicyAnswers, ...] = ()
-    # Config schema used when rendering this target.  ``1`` keeps the legacy
-    # snippets byte-compatible; ``2`` renders canonical queue-local
+    # Config schema used when rendering this target.  ``1`` renders the base
+    # legacy non-policy target; ``2`` renders canonical config v2 queue-local
     # environments (never emitting config-version in an include fragment).
     config_version: int = 1
     environment_recipes: tuple[QueueEnvironmentAnswers, ...] = ()
@@ -871,25 +872,11 @@ TARGET_MAPPING_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("memory-per-node", "mem", "whole MiB M unit"),
     ("exclusive", "exclusive", "emitted only when the plan is exclusive"),
 )
-TARGET_SLURM_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("cluster_id", "example-cluster", "stable cluster id for pooled/discovery targets"),
-    ("resource-pool", "rosi-site", "shared physical resource pool"),
-    ("default-queue", "short", "named queue used when none is requested"),
-    ("shared-queue", "short", "fixed shared queue; omit to disable shared access"),
-    ("shared-create", False, "legacy target-level shared-create default"),
-)
 TARGET_SLURM_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("cluster_id", "example-cluster", "stable cluster id; root or slurm table"),
     ("resource-pool", "rosi-site", "shared physical resource pool"),
     ("default-queue", "short", "named queue used when none is requested"),
     ("shared-queue", "short", "fixed shared queue; omit to disable shared access"),
-)
-TARGET_INSPECT_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("operations", ["partitions", "jobs", "accounting", "diagnose"], "allowed inspect views"),
-    ("timeout-seconds", 10, "inspect command timeout"),
-    ("max-output-bytes", 262144, "inspect output cap"),
-    ("cache-seconds", 30, "inspect cache lifetime; 0 disables"),
-    ("accounting-lookback-seconds", 86400, "sacct binding-recovery lookback"),
 )
 TARGET_INSPECT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("operations", ["partitions", "jobs", "accounting", "diagnose"], "allowed inspect views"),
@@ -898,10 +885,6 @@ TARGET_INSPECT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("max-output-bytes", 262144, "inspect output cap"),
     ("cache-seconds", 30, "inspect cache lifetime; 0 disables"),
     ("accounting-lookback-seconds", 86400, "sacct binding-recovery lookback"),
-)
-TARGET_DISCOVERY_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("partitions", ["gpu-debug", "gpu-long"], "visible partitions or @all-visible"),
-    ("fields", ["partition-limits", "node-shapes", "gpu-types", "own-associations"], "discovery fields"),
 )
 TARGET_TEST_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("pairs", [("account", "qos")], "account/QoS pairs; use instead of accounts and qos"),
@@ -914,19 +897,6 @@ TARGET_TEST_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("max-time", "00:30:00", "bounded test walltime"),
     ("max-attempts-per-draft", 5, "draft attempt budget"),
     ("min-interval-seconds", 15, "minimum seconds between attempts"),
-)
-TARGET_QUEUE_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("partition", "gpu-debug", "physical Slurm partition"),
-    ("account", "proj", "scheduler account or use-site-account"),
-    ("qos", "debug", "scheduler QoS or use-site-qos"),
-    ("use-site-account", True, "explicit site default account; mutually exclusive with account"),
-    ("use-site-qos", True, "explicit site default QoS; mutually exclusive with qos"),
-    ("max-nodes", 1, "queue node ceiling"),
-    ("max-gpus-per-node", 1, "queue GPU-per-node ceiling"),
-    ("max-cpus-per-node", 24, "queue CPU-per-node ceiling"),
-    ("max-mem-per-node", "64000M", "queue memory-per-node ceiling"),
-    ("max-time", "00:30:00", "queue walltime ceiling"),
-    ("default-time", "00:10:00", "default walltime; must not exceed max-time"),
 )
 TARGET_QUEUE_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("partition", "gpu-debug", "physical Slurm partition"),
@@ -1050,16 +1020,10 @@ PAGINATION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
 CLIENT_V1_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
     ("token_hash", "sha256:REPLACE_WITH_64_HEX", "hashed token instead of inline token"),
-    ("targets", ["REPLACE_WITH_TARGET"], "legacy target list; wildcard grants target access only"),
+    ("targets", ["REPLACE_WITH_TARGET"], "target list; wildcard grants target access only"),
     ("label", "project label", "display label"),
     ("admin", False, "explicit operator administrator; never implied by targets"),
     ("job_limits", {}, "per-target private job caps"),
-    ("allowed_queues", {}, "legacy allowed named queues per target"),
-    ("queue_limits", {}, "legacy per-target queue concurrency limits"),
-    ("slurm_discovery", {}, "legacy discovery partition grants per target"),
-    ("slurm_tests", {}, "legacy test-only partition grants per target"),
-    ("shared_create", {}, "legacy shared-create grants per target"),
-    ("resource_limits", {}, "cross-target pool budgets"),
 )
 CLIENT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("token", "REPLACE_WITH_PROJECT_TOKEN", "inline token; hashed on load"),
@@ -1111,13 +1075,9 @@ SCHEMA_OPTIONAL_KEYS: dict[str, tuple[tuple[str, object, str], ...]] = {
     "target_slurm_sbatch": TARGET_SLURM_STAGE_SBATCH_OPTIONALS,
     "target_slurm_srun": TARGET_SLURM_STAGE_SRUN_OPTIONALS,
     "target_slurm_mapping": TARGET_MAPPING_OPTIONALS,
-    "target_slurm_v1": TARGET_SLURM_V1_OPTIONALS,
     "target_slurm_v2": TARGET_SLURM_V2_OPTIONALS,
-    "target_inspect_v1": TARGET_INSPECT_V1_OPTIONALS,
     "target_inspect_v2": TARGET_INSPECT_V2_OPTIONALS,
-    "target_discovery_v1": TARGET_DISCOVERY_V1_OPTIONALS,
     "target_test": TARGET_TEST_OPTIONALS,
-    "target_queue_v1": TARGET_QUEUE_V1_OPTIONALS,
     "target_queue_v2": TARGET_QUEUE_V2_OPTIONALS,
     "target_queue_v2_limits": TARGET_QUEUE_V2_LIMITS_OPTIONALS,
     "target_queue_v2_provision": TARGET_QUEUE_V2_PROVISION_OPTIONALS,
@@ -1168,15 +1128,6 @@ def _commented_defaults(
 # ---------------------------------------------------------------------------
 # Managed Slurm policy snippets (documented new schema names)
 # ---------------------------------------------------------------------------
-_CLIENT_GRANT_KEYS = (
-    "allowed_queues",
-    "queue_limits",
-    "slurm_discovery",
-    "slurm_tests",
-    "shared_create",
-    "resource_limits",
-)
-
 _POOL_PARTITION_KEYS = (
     "max-active-jobs",
     "max-total-nodes",
@@ -1203,92 +1154,6 @@ def _literal(value: object, what: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"{what} must be a string")
     return validate_literal_name(value, what=what)
-
-
-def _string_list(
-    values: object, where: str, *, allow_all_visible: bool = False
-) -> list[str]:
-    if not isinstance(values, (list, tuple)):
-        raise ConfigError(f"{where} must be an array of strings")
-    if not values:
-        raise ConfigError(f"{where} must not be empty")
-    items = list(values)
-    if all(isinstance(item, str) for item in items) and ALL_VISIBLE_DISCOVERY in items:
-        if not allow_all_visible:
-            raise ConfigError(
-                f"{where}: {ALL_VISIBLE_DISCOVERY!r} is not allowed here"
-            )
-        if len(items) != 1:
-            raise ConfigError(
-                f"{where}: {ALL_VISIBLE_DISCOVERY!r} must be the sole list element"
-            )
-        return items
-    return [_literal(item, f"{where} entry") for item in items]
-
-
-def _queue_profile_policy_lines(
-    alias: str, profile: QueueProfileAnswers
-) -> list[str]:
-    lines = [f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}"]
-    if profile.use_site_account and profile.account is not None:
-        raise ConfigError(
-            f"queue {alias!r} sets both account and use-site-account"
-        )
-    if profile.use_site_account:
-        lines.append("use-site-account = true")
-        lines.append('# account = "REPLACE_WITH_ACCOUNT"  # alternative to use-site-account')
-    elif profile.account is not None:
-        lines.append(f"account = {_toml_str(_literal(profile.account, 'account name'))}")
-        lines.append(
-            "# use-site-account = true  # explicit site default; mutually exclusive with account"
-        )
-    else:
-        raise ConfigError(
-            f"queue {alias!r} requires account or use-site-account = true"
-        )
-    if profile.use_site_qos and profile.qos is not None:
-        raise ConfigError(f"queue {alias!r} sets both qos and use-site-qos")
-    if profile.use_site_qos:
-        lines.append("use-site-qos = true")
-        lines.append('# qos = "REPLACE_WITH_QOS"  # alternative to use-site-qos')
-    elif profile.qos is not None:
-        lines.append(f"qos = {_toml_str(_literal(profile.qos, 'qos name'))}")
-        lines.append(
-            "# use-site-qos = true  # explicit site default; mutually exclusive with qos"
-        )
-    else:
-        raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
-    max_nodes = _validate_positive_int(
-        profile.max_nodes, f"queue {alias!r} max-nodes"
-    )
-    max_gpus = _validate_positive_int(
-        profile.max_gpus_per_node,
-        f"queue {alias!r} max-gpus-per-node",
-        allow_zero=True,
-    )
-    max_cpus = _validate_positive_int(
-        profile.max_cpus_per_node, f"queue {alias!r} max-cpus-per-node"
-    )
-    parse_memory_mib_exact(
-        profile.max_mem_per_node, where=f"queue {alias!r} max-mem-per-node"
-    )
-    max_time = parse_duration_minutes_exact(
-        profile.max_time, where=f"queue {alias!r} max-time"
-    )
-    default_time = parse_duration_minutes_exact(
-        profile.default_time, where=f"queue {alias!r} default-time"
-    )
-    if default_time > max_time:
-        raise ConfigError(f"queue {alias!r} default-time must not exceed max-time")
-    lines += [
-        f"max-nodes = {max_nodes}",
-        f"max-gpus-per-node = {max_gpus}",
-        f"max-cpus-per-node = {max_cpus}",
-        f"max-mem-per-node = {_toml_str(profile.max_mem_per_node)}",
-        f"max-time = {_toml_str(profile.max_time)}",
-        f"default-time = {_toml_str(profile.default_time)}",
-    ]
-    return lines
 
 
 def _v2_queue_scalar_lines(
@@ -1428,17 +1293,6 @@ def _v2_queue_limits_lines(
     return lines
 
 
-def render_queue_profile_block(
-    target_name: str, profile: QueueProfileAnswers
-) -> str:
-    """Render one operator-approved v1 queue profile (documented schema names)."""
-    target = validate_target_name(target_name)
-    alias = validate_target_name(profile.name)
-    lines = [f"[targets.{target}.slurm.queues.{alias}]"]
-    lines += _queue_profile_policy_lines(alias, profile)
-    return "\n".join(lines) + "\n"
-
-
 def render_inspect_block(
     target_name: str,
     operations: Sequence[str],
@@ -1448,10 +1302,10 @@ def render_inspect_block(
     cache_seconds: int | None = None,
     fields: Sequence[str] | None = None,
 ) -> str:
-    """Render an operator-approved ``[targets.X.slurm.inspect]`` table.
+    """Render an operator-approved config v2 ``[targets.X.slurm.inspect]`` table.
 
-    ``fields`` adds the config v2 discovery fields (``inspect.fields``); it is
-    omitted from legacy output when ``None``.
+    ``fields`` carries the config v2 discovery fields; it is omitted when
+    ``None``.
     """
     target = validate_target_name(target_name)
     ops = list(operations)
@@ -1464,6 +1318,7 @@ def render_inspect_block(
         f"[targets.{target}.slurm.inspect]",
         f"operations = {_toml_array(tuple(ops))}",
     ]
+    inspect_active = {"operations"}
     if fields is not None:
         field_list = [_literal(item, "inspect field") for item in fields]
         if not field_list or len(field_list) != len(set(field_list)):
@@ -1472,42 +1327,25 @@ def render_inspect_block(
             if field not in DISCOVERY_FIELDS:
                 raise ConfigError(f"unsupported inspect field {field!r}")
         lines.append(f"fields = {_toml_array(tuple(field_list))}")
+        inspect_active.add("fields")
     if timeout_seconds is not None:
         lines.append(
             f"timeout-seconds = {_validate_positive_int(timeout_seconds, 'inspect timeout-seconds')}"
         )
+        inspect_active.add("timeout-seconds")
     if max_output_bytes is not None:
         lines.append(
             f"max-output-bytes = {_validate_positive_int(max_output_bytes, 'inspect max-output-bytes')}"
         )
+        inspect_active.add("max-output-bytes")
     if cache_seconds is not None:
         lines.append(
             f"cache-seconds = {_validate_positive_int(cache_seconds, 'inspect cache-seconds', allow_zero=True)}"
         )
-    return "\n".join(lines) + "\n"
-
-
-def render_discovery_block(
-    target_name: str,
-    partitions: Sequence[str],
-    fields: Sequence[str],
-) -> str:
-    """Render an operator-approved ``[targets.X.slurm.discovery]`` table."""
-    target = validate_target_name(target_name)
-    parts = _string_list(partitions, "discovery partitions", allow_all_visible=True)
-    if len(parts) != len(set(parts)):
-        raise ConfigError("discovery partitions contains duplicates")
-    field_list = _string_list(fields, "discovery fields")
-    if len(field_list) != len(set(field_list)):
-        raise ConfigError("discovery fields contains duplicates")
-    for field in field_list:
-        if field not in DISCOVERY_FIELDS:
-            raise ConfigError(f"unsupported discovery field {field!r}")
-    lines = [
-        f"[targets.{target}.slurm.discovery]",
-        f"partitions = {_toml_array(tuple(parts))}",
-        f"fields = {_toml_array(tuple(field_list))}",
-    ]
+        inspect_active.add("cache-seconds")
+    lines += _commented_defaults(
+        TARGET_INSPECT_V2_OPTIONALS, skip=tuple(inspect_active)
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -1564,21 +1402,8 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
     ]
 
 
-def render_tests_block(
-    target_name: str, policy: TestPolicyAnswers
-) -> str:
-    """Render an operator-approved v1 ``[targets.X.slurm.tests.<partition>]``."""
-    target = validate_target_name(target_name)
-    partition = _literal(policy.partition, "partition name")
-    lines = [
-        f"[targets.{target}.slurm.tests.{partition}]",
-        *_test_policy_field_lines(policy),
-    ]
-    return "\n".join(lines) + "\n"
-
-
 def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
-    """Render one operator-approved ``[resource_pools.<name>]`` table."""
+    """Render one operator-approved config v2 ``[resource_pools.<name>]``."""
     name = _literal(pool.name, "resource pool name")
     parse_memory_mib_exact(pool.max_total_memory, where="pool max-total-memory")
     lines = [
@@ -1631,55 +1456,6 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
         lines += _commented_defaults(
             RESOURCE_POOL_PARTITION_OPTIONALS, skip=tuple(partition_active)
         )
-    return "\n".join(lines) + "\n"
-
-
-def render_client_grant_lines(
-    client_id: str,
-    *,
-    allowed_queues: object = None,
-    queue_limits: object = None,
-    slurm_discovery: object = None,
-    slurm_tests: object = None,
-    shared_create: object = None,
-    resource_limits: object = None,
-) -> list[str]:
-    """Render operator-approved client grant fields using the loader's writer."""
-    validate_target_name(client_id)
-    return _normalize_append_slurm_grants(
-        client_id,
-        allowed_queues=allowed_queues,
-        queue_limits=queue_limits,
-        slurm_discovery=slurm_discovery,
-        slurm_tests=slurm_tests,
-        shared_create=shared_create,
-        resource_limits=resource_limits,
-    )
-
-
-def render_client_grants_block(
-    client_id: str,
-    *,
-    allowed_queues: object = None,
-    queue_limits: object = None,
-    slurm_discovery: object = None,
-    slurm_tests: object = None,
-    shared_create: object = None,
-    resource_limits: object = None,
-) -> str:
-    """Render a standalone client block carrying only operator-approved grants."""
-    lines = [f"[clients.{client_id}]"]
-    lines.extend(
-        render_client_grant_lines(
-            client_id,
-            allowed_queues=allowed_queues,
-            queue_limits=queue_limits,
-            slurm_discovery=slurm_discovery,
-            slurm_tests=slurm_tests,
-            shared_create=shared_create,
-            resource_limits=resource_limits,
-        )
-    )
     return "\n".join(lines) + "\n"
 
 
@@ -2446,57 +2222,10 @@ def render_effective_rights(snapshot, principal: str) -> str:
     return "\n".join(render_effective_rights_lines(snapshot, principal)) + "\n"
 
 
-def _commented_policy_snippet(target_name: str) -> list[str]:
-    """Comments-only discovery defaults for the new Slurm schema.
-
-    Every line is a comment, so a legacy config keeps its old behavior until an
-    operator explicitly uncomments and edits the block.  No secret and no client
-    grant is included; client grant defaults live in the main config and are
-    always empty.
-    """
-    target = validate_target_name(target_name)
-    return [
-        f"# [targets.{target}.slurm]",
-        '# cluster_id = "rosi-cluster"  # stable cluster id for pooled/discovery targets',
-        '# resource-pool = "rosi-site"',
-        '# default-queue = "short"',
-        '# shared-queue = "short"',
-        "# shared-create = false  # legacy target-level shared-create default",
-        f"# [targets.{target}.slurm.inspect]",
-        '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
-        "# timeout-seconds = 10",
-        "# max-output-bytes = 262144",
-        "# cache-seconds = 30",
-        "# accounting-lookback-seconds = 86400",
-        f"# [targets.{target}.slurm.discovery]",
-        '# partitions = ["gpu-debug", "gpu-long"]',
-        '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
-        f"# [targets.{target}.slurm.queues.short]",
-        '# partition = "gpu-debug"',
-        '# account = "proj"',
-        '# qos = "debug"',
-        "# max-nodes = 1  # legacy v1 flat queue caps",
-        "# max-gpus-per-node = 1",
-        "# max-cpus-per-node = 24",
-        '# max-mem-per-node = "378000M"',
-        '# max-time = "00:30:00"',
-        '# default-time = "00:10:00"',
-        f"# [targets.{target}.slurm.tests.gpu-debug]",
-        '# accounts = ["proj"]',
-        '# qos = ["debug"]',
-        "# max-nodes = 1",
-        "# max-gpus-per-node = 1",
-        "# max-cpus-per-node = 24",
-        '# max-mem-per-node = "378000M"',
-        '# max-time = "00:30:00"',
-        "# max-attempts-per-draft = 5",
-        "# min-interval-seconds = 15",
-    ]
-
-
 _COMMENTED_POOL_SNIPPET = [
-    "# Resource pool policy (comments only; required for named queues and tests).",
-    "# Optional partition narrowing follows; omitted dimensions inherit the pool value.",
+    "# Config v2 resource pool policy (comments only; add config-version = 2).",
+    "# Required for named queues and tests; optional partition narrowing follows;",
+    "# omitted dimensions inherit the pool value.",
     "# [resource_pools.rosi-site]",
     *_commented_defaults(RESOURCE_POOL_OPTIONALS),
     "#",
@@ -2507,7 +2236,7 @@ _COMMENTED_POOL_SNIPPET = [
 
 def _commented_drafts_snippet() -> list[str]:
     return [
-        "# Optional global draft defaults (comments only).",
+        "# Optional config v2 global draft defaults (comments only; add config-version = 2).",
         "# [drafts]",
         *_commented_defaults(DRAFTS_OPTIONALS),
     ]
@@ -2515,7 +2244,7 @@ def _commented_drafts_snippet() -> list[str]:
 
 def _commented_pagination_snippet() -> list[str]:
     return [
-        "# Optional inspection/job pagination defaults (comments only).",
+        "# Optional config v2 inspection/job pagination defaults (comments only; add config-version = 2).",
         "# [pagination]",
         *_commented_defaults(PAGINATION_OPTIONALS),
     ]
@@ -2539,14 +2268,40 @@ def render_target_block(
     """Render one target as a commented TOML block ending in a newline.
 
     ``config_version`` defaults to ``answers.config_version``.  Version 1 is
-    the historical output (byte-compatible); version 2 renders the canonical
-    queue-local environment schema without ever writing ``config-version`` into
-    an include fragment (the entry file owns that key).
+    the base legacy non-policy target schema and rejects the config v2 policy
+    fields.  Version 2 renders the canonical queue-local environment schema
+    without ever writing ``config-version`` into an include fragment (the entry
+    file owns that key).
     """
     version = answers.config_version if config_version is None else config_version
     if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
         raise ConfigError(f"unsupported target config_version {version!r}")
     v2 = version == CONFIG_VERSION_V2
+    policy_fields = [
+        name
+        for name, present in (
+            ("cluster_id", bool(answers.cluster_id)),
+            ("resource_pool", bool(answers.resource_pool)),
+            ("default_queue", bool(answers.default_queue)),
+            ("shared_queue", bool(answers.shared_queue)),
+            ("queue_profiles", bool(answers.queue_profiles)),
+            ("inspect_operations", bool(answers.inspect_operations)),
+            ("inspect_timeout_seconds", answers.inspect_timeout_seconds is not None),
+            ("inspect_max_output_bytes", answers.inspect_max_output_bytes is not None),
+            ("inspect_cache_seconds", answers.inspect_cache_seconds is not None),
+            ("discovery_fields", bool(answers.discovery_fields)),
+            ("environment_recipes", bool(answers.environment_recipes)),
+        )
+        if present
+    ]
+    if not v2 and policy_fields:
+        raise ConfigError(
+            f"target {answers.name!r} uses config v2 policy field(s) "
+            f"{', '.join(policy_fields)}; base legacy targets cannot carry "
+            "policy. Set config_version=2 and write config-version = 2 in the "
+            "entry file"
+        )
+    policy_active = bool(policy_fields)
     lines: list[str] = ["", f"[targets.{answers.name}]"]
     if answers.transport == "direct":
         lines.append('transport = "direct"')
@@ -2694,19 +2449,6 @@ def render_target_block(
                 value = "ubuntu:24.04"
             container_entries.append((key, value, hint))
         lines += _commented_defaults(container_entries, skip=tuple(container_active))
-    policy_active = bool(
-        answers.cluster_id
-        or answers.resource_pool
-        or answers.default_queue
-        or answers.shared_queue
-        or answers.shared_create
-        or answers.queue_profiles
-        or answers.inspect_operations
-        or answers.discovery_partitions
-        or answers.discovery_fields
-        or answers.test_policies
-        or answers.environment_recipes
-    )
     slurm_configured = bool(
         answers.use_slurm
         or answers.node_cpus is not None
@@ -2784,16 +2526,10 @@ def render_target_block(
             TARGET_ALLOCATION_OPTIONALS, skip=tuple(allocation_active)
         )
 
-        if v2 and answers.shared_create:
-            raise ConfigError(
-                "config v2 does not support target-level shared-create; grant "
-                "shared-create in a client access tree"
-            )
-        if (
+        if v2 and (
             answers.resource_pool
             or answers.default_queue
             or answers.shared_queue
-            or (answers.shared_create and not v2)
         ):
             lines.append("")
             lines.append(f"[targets.{answers.name}.slurm]")
@@ -2809,8 +2545,6 @@ def render_target_block(
                 lines.append(
                     f"shared-queue = {_toml_str(validate_target_name(answers.shared_queue))}"
                 )
-            if answers.shared_create and not v2:
-                lines.append("shared-create = true")
 
         lines.append("")
         lines.append(f"[targets.{answers.name}.slurm.sbatch]")
@@ -2847,11 +2581,7 @@ def render_target_block(
         )
         lines.append(f"# [targets.{answers.name}.slurm.srun-map]")
         lines += _commented_defaults(TARGET_MAPPING_OPTIONALS)
-        if v2 and answers.environment_recipes and not slurm_configured:
-            raise ConfigError(
-                "config v2 environment recipes belong to a canonical Slurm target"
-            )
-        if v2 and slurm_configured:
+        if v2:
             if not answers.resource_pool:
                 raise ConfigError(
                     "config v2 canonical Slurm targets require a resource pool"
@@ -2860,21 +2590,10 @@ def render_target_block(
                 raise ConfigError(
                     "config v2 with a full queue requires default_queue"
                 )
-            if answers.discovery_partitions:
-                raise ConfigError(
-                    "config v2 discovery uses slurm.inspect.fields and client "
-                    "queue access entries, not discovery_partitions"
-                )
-            if answers.test_policies:
-                raise ConfigError(
-                    "config v2 test policy is queue-local; set "
-                    "QueueProfileAnswers.test instead of test_policies"
-                )
             if answers.discovery_fields and not answers.inspect_operations:
                 raise ConfigError(
                     "config v2 inspect fields require inspect_operations"
                 )
-        if policy_active and v2:
             recipe_names: list[str] = []
             for recipe in answers.environment_recipes:
                 if not isinstance(recipe, QueueEnvironmentAnswers):
@@ -2915,72 +2634,15 @@ def render_target_block(
                     .rstrip("\n")
                     .splitlines()
                 )
-        elif policy_active:
-            for profile in answers.queue_profiles:
-                lines.append("")
-                lines.extend(
-                    render_queue_profile_block(answers.name, profile)
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            if answers.inspect_operations:
-                lines.append("")
-                lines.extend(
-                    render_inspect_block(
-                        answers.name,
-                        answers.inspect_operations,
-                        timeout_seconds=answers.inspect_timeout_seconds,
-                        max_output_bytes=answers.inspect_max_output_bytes,
-                        cache_seconds=answers.inspect_cache_seconds,
-                    )
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            if answers.discovery_partitions or answers.discovery_fields:
-                if not (answers.discovery_partitions and answers.discovery_fields):
-                    raise ConfigError("discovery requires both partitions and fields")
-                lines.append("")
-                lines.extend(
-                    render_discovery_block(
-                        answers.name,
-                        answers.discovery_partitions,
-                        answers.discovery_fields,
-                    )
-                    .rstrip("\n")
-                    .splitlines()
-                )
-            for test_policy in answers.test_policies:
-                lines.append("")
-                lines.extend(
-                    render_tests_block(answers.name, test_policy)
-                    .rstrip("\n")
-                    .splitlines()
-                )
         else:
             lines.append("")
-            if v2:
-                lines.append(
-                    "# Managed Slurm policy snippets (config v2; comments only)."
-                )
-                lines.append(
-                    "# Uncomment and edit to opt in; config-version = 2 lives in"
-                )
-                lines.append(
-                    "# the entry file, and client grants live in access trees."
-                )
-                lines.extend(_commented_v2_policy_snippet(answers.name))
-            else:
-                lines.append(
-                    "# Managed Slurm policy snippets (comments only).  Uncomment and"
-                )
-                lines.append(
-                    "# edit to opt in; any active new policy key switches the whole"
-                )
-                lines.append(
-                    "# configuration to strict validation.  Legacy targets stay"
-                )
-                lines.append("# unchanged while these remain comments.")
-                lines.extend(_commented_policy_snippet(answers.name))
+            lines.append(
+                "# Base legacy target: Slurm policy, queues, environments,"
+            )
+            lines.append(
+                "# inspection, presets and resource pools require config-version = 2"
+            )
+            lines.append("# in the entry file; see docs/config-v2.md.")
     return "\n".join(lines) + "\n"
 
 
@@ -3232,6 +2894,52 @@ def _render_client_presets_lines(
     return lines
 
 
+_CLIENT_RESOURCE_LIMIT_KEYS = (
+    "max-active-jobs",
+    "max-total-nodes",
+    "max-total-gpus",
+    "max-total-cpus",
+    "max-total-memory",
+)
+
+
+def _render_client_resource_limits_lines(
+    client_id: str, resource_limits: Mapping[str, object] | None
+) -> list[str]:
+    """Render operator-approved config v2 per-pool client budgets."""
+    validate_target_name(client_id)
+    if resource_limits is None:
+        return []
+    if not isinstance(resource_limits, Mapping):
+        raise ConfigError("client_resource_limits must be a mapping")
+    normalized: dict[str, dict[str, int]] = {}
+    for raw_pool, raw_table in resource_limits.items():
+        if not isinstance(raw_pool, str):
+            raise ConfigError("client_resource_limits keys must be pool names")
+        pool = validate_literal_name(raw_pool, what="resource pool name")
+        if not isinstance(raw_table, Mapping):
+            raise ConfigError("client_resource_limits must map pool -> table")
+        inner: dict[str, int] = {}
+        for raw_dim, raw_value in raw_table.items():
+            if not isinstance(raw_dim, str) or raw_dim not in _CLIENT_RESOURCE_LIMIT_KEYS:
+                raise ConfigError(
+                    f"client_resource_limits has unsupported key {raw_dim!r}"
+                )
+            inner[raw_dim] = _validate_positive_int(
+                raw_value,
+                f"client_resource_limits[{pool!r}].{raw_dim}",
+                allow_zero=True,
+            )
+        normalized[pool] = inner
+    if not normalized:
+        return []
+    rendered = ", ".join(
+        f"{_toml_quote(pool)} = {_toml_inline(dict(sorted(table.items())))}"
+        for pool, table in sorted(normalized.items())
+    )
+    return [f"resource_limits = {{ {rendered} }}"]
+
+
 def render_gateway_config(
     *,
     listen: str,
@@ -3256,17 +2964,19 @@ def render_gateway_config(
     Targets live in their own include files (see :func:`target_relative_path`);
     the main file only lists them under ``include``.
 
-    Config v1 (the default when ``config_version`` is omitted) keeps the
-    historical output: ``client_grants`` and ``resource_pools`` are
-    operator-approved additions, and omitted grants render comments-only empty
-    defaults plus an illustrative pool snippet so uncommenting grants nothing.
+    Config v1 (the default when ``config_version`` is omitted) renders the
+    base legacy non-policy configuration: clients carry a ``targets`` list and
+    no Slurm policy, queue, inspection, preset or resource-pool fields.  Policy
+    arguments (``client_grants``, ``resource_pools``, presets, access trees)
+    require ``config_version=2`` and are rejected for v1.
 
     Config v2 (``config_version=2``) writes ``config-version = 2`` in this
     entry file only.  Clients carry no ``targets`` list; ``client_access`` is
     the operator-approved access tree rendered as ``[clients.<id>.access.*]``
     tables and omitted access renders an active empty access table (which
-    grants nothing) plus comments-only examples.  Legacy grant maps are
-    rejected; no token or secret is ever rendered.
+    grants nothing) plus comments-only examples.  ``client_resource_limits``
+    renders the v2 per-pool budgets.  Legacy grant maps are rejected; no token
+    or secret is ever rendered.
 
     ``client_admin`` is rendered as an explicit ``admin = true/false`` boolean
     in both schemas (default ``false``).  Bootstrap sets it for the operator
@@ -3309,14 +3019,22 @@ def render_gateway_config(
                 preset_defs if preset_definitions is not None else None,
             )
     else:
+        if client_grants is not None:
+            raise ConfigError(
+                "client_grants is not supported for config v1; policy grants "
+                "require config_version=2 and client_access"
+            )
+        if resource_pools is not None:
+            raise ConfigError(
+                "resource_pools requires config_version=2"
+            )
         if client_access is not None:
             raise ConfigError(
                 "client_access requires config_version=2"
             )
         if client_resource_limits is not None:
             raise ConfigError(
-                "client_resource_limits requires config_version=2; use "
-                "client_grants resource_limits"
+                "client_resource_limits requires config_version=2"
             )
         if preset_definitions is not None:
             raise ConfigError(
@@ -3384,20 +3102,11 @@ def render_gateway_config(
         if client_label:
             lines.append(f"label = {_toml_str(client_label)}")
         lines.append(admin_line)
-        if client_resource_limits is not None:
-            if not isinstance(client_resource_limits, Mapping):
-                raise ConfigError("client_resource_limits must be a mapping")
-            lines.extend(
-                _normalize_append_slurm_grants(
-                    client_id,
-                    allowed_queues=None,
-                    queue_limits=None,
-                    slurm_discovery=None,
-                    slurm_tests=None,
-                    shared_create=None,
-                    resource_limits=client_resource_limits,
-                )
+        lines.extend(
+            _render_client_resource_limits_lines(
+                client_id, client_resource_limits
             )
+        )
         if not client_access:
             lines.append(
                 f"[{_toml_key_path(('clients', client_id, 'access'))}]"
@@ -3419,38 +3128,21 @@ def render_gateway_config(
         if client_label:
             lines.append(f"label = {_toml_str(client_label)}")
         lines.append(admin_line)
-        active_grant_lines: list[str] = []
-        if client_grants is not None:
-            if not isinstance(client_grants, Mapping):
-                raise ConfigError("client_grants must be a mapping")
-            unknown = sorted(set(client_grants) - set(_CLIENT_GRANT_KEYS))
-            if unknown:
-                raise ConfigError(
-                    f"client_grants has unknown key(s): {', '.join(unknown)}"
-                )
-            active_grant_lines = render_client_grant_lines(
-                client_id,
-                **{
-                    key: client_grants.get(key)
-                    for key in _CLIENT_GRANT_KEYS
-                    if key in client_grants
-                },
-            )
-        lines.extend(active_grant_lines)
-        rendered_grant_keys = {
-            line.split("=", 1)[0].strip() for line in active_grant_lines
-        }
-        pre_grant_keys = {"label", "token_hash", "job_limits"}
+        client_comment_keys = {"label", "token_hash", "job_limits"}
         lines += _commented_defaults(
-            [entry for entry in CLIENT_V1_OPTIONALS if entry[0] in pre_grant_keys],
+            [
+                entry
+                for entry in CLIENT_V1_OPTIONALS
+                if entry[0] in client_comment_keys
+            ],
             skip=("label",) if client_label else (),
         )
+        lines.append("")
         lines.append(
-            "# Slurm policy grants (comments only; empty defaults grant nothing)."
+            "# Config v2 policy grants, queues, environments and resource pools"
         )
-        lines += _commented_defaults(
-            [entry for entry in CLIENT_V1_OPTIONALS if entry[0] in _CLIENT_GRANT_KEYS],
-            skip=tuple(rendered_grant_keys),
+        lines.append(
+            "# require config-version = 2 in this entry file; see docs/config-v2.md."
         )
     lines.append("")
     lines.extend(_commented_drafts_snippet())
@@ -3459,7 +3151,7 @@ def render_gateway_config(
     if v2:
         lines.append("")
         lines.extend(_commented_v2_preset_notes())
-    if resource_pools is not None:
+    if v2 and resource_pools is not None:
         for pool in resource_pools:
             if not isinstance(pool, ResourcePoolAnswers):
                 raise ConfigError("resource_pools entries must be ResourcePoolAnswers")
@@ -3582,9 +3274,11 @@ def collect_target(
 ) -> TargetAnswers:
     """Ask every question for one target; optional block when applicable.
 
-    When adding to an existing config v2 file, ``config_version=2`` also asks
-    for the canonical queue/local-environment fields (operator-confirmed) so
-    the rendered include file matches the active schema.
+    ``config_version=1`` asks only the base legacy non-policy target questions.
+    ``config_version=2`` (bootstrap with config v2 or adding to a config v2
+    entry file) also asks for the canonical queue/local-environment fields
+    (operator-confirmed) so the rendered include file matches the active
+    schema.
     """
     if isinstance(config_version, bool) or config_version not in (1, CONFIG_VERSION_V2):
         raise WizardAbort(f"unsupported config version {config_version!r}")
@@ -4000,7 +3694,7 @@ def collect_target(
                 account=account or None,
                 qos=qos,
                 max_nodes=1,
-                # Keep the legacy numeric fields aligned with the node for
+                # Keep the numeric max_* fields aligned with the node for
                 # commented discovery defaults; v2 rendering omits the actual
                 # limits_gpus/cpus/mem pins so omitted costs still track the
                 # resolved hardware node.
@@ -4071,7 +3765,8 @@ def run_bootstrap(
 
     ``config_version=2`` writes the canonical queue-local environment schema
     with an operator-approved (or empty, grant-nothing) access tree.  Omitted
-    or ``1`` keeps the historical legacy output.
+    or ``1`` renders the base legacy non-policy target and client schema, which
+    rejects policy/queue/environment/preset/resource-pool fields.
 
     ``answers`` supplies an ordered answer sequence/file for deterministic
     non-interactive generation (the same validators and renderers run).  When a
@@ -4084,6 +3779,8 @@ def run_bootstrap(
         raise WizardAbort(f"unsupported config version {version!r}")
     if version != CONFIG_VERSION_V2 and client_access is not None:
         raise WizardAbort("client_access requires config_version=2")
+    if version != CONFIG_VERSION_V2 and resource_pools is not None:
+        raise WizardAbort("resource_pools requires config_version=2")
     if wizard is not None and answers is not None:
         raise WizardAbort("pass either wizard or answers, not both")
     if wizard is None:
@@ -4138,11 +3835,14 @@ def run_bootstrap(
             if not isinstance(pool, ResourcePoolAnswers):
                 raise WizardAbort("resource_pools entries must be ResourcePoolAnswers")
             rendered_pools.append(pool)
-    pool_names = {pool.name for pool in rendered_pools}
-    for target in targets:
-        if target.resource_pool and target.resource_pool not in pool_names:
-            rendered_pools.append(ResourcePoolAnswers(name=target.resource_pool))
-            pool_names.add(target.resource_pool)
+    if version == CONFIG_VERSION_V2:
+        pool_names = {pool.name for pool in rendered_pools}
+        for target in targets:
+            if target.resource_pool and target.resource_pool not in pool_names:
+                rendered_pools.append(
+                    ResourcePoolAnswers(name=target.resource_pool)
+                )
+                pool_names.add(target.resource_pool)
     if version == CONFIG_VERSION_V2:
         text = render_gateway_config(
             listen=listen,
@@ -4169,7 +3869,6 @@ def run_bootstrap(
             token_file=str(token_path),
             include=include,
             client_admin=True,
-            resource_pools=rendered_pools or None,
         )
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -4237,10 +3936,12 @@ def run_add_target(
 ) -> int:
     """Add one target to an existing configuration as its own include file.
 
-    The existing entry file's schema version (legacy v1 or config v2) is
-    detected and the new include fragment is rendered in that schema; existing
-    clients and grants are never modified.  ``answers`` supplies an ordered
-    answer sequence/file for deterministic non-interactive generation.
+    The existing entry file's schema version (base legacy v1 or config v2) is
+    detected and the new include fragment is rendered in that schema; a v1
+    entry accepts only base non-policy targets while v2 accepts canonical queue
+    targets.  Existing clients and grants are never modified.  ``answers``
+    supplies an ordered answer sequence/file for deterministic non-interactive
+    generation.
     """
     if wizard is not None and answers is not None:
         raise WizardAbort("pass either wizard or answers, not both")
