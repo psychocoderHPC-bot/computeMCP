@@ -717,3 +717,31 @@ def test_legacy_installer_accepts_fragment_trust_absent_and_rejects_mixed_payloa
     assert version_fragment.value.code == "invalid_fragment"
     assert config2.read_bytes() == before
     assert not (fresh / "systems").exists()
+
+
+def test_installer_rejects_root_presets_in_target_fragment(tmp_path):
+    config_path = write_config(tmp_path)
+    revision = current_revision(config_path)
+    before = config_path.read_bytes()
+    with pytest.raises(InstallerError) as rejected:
+        installer_preview(
+            config_path,
+            FRAGMENT
+            + '\n[presets.rosi-short]\n'
+            + 'target = "rosi"\n',
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert rejected.value.code == "invalid_fragment"
+    with pytest.raises(InstallerError) as client_rejected:
+        installer_preview(
+            config_path,
+            FRAGMENT
+            + '\n[clients.ci.presets.rosi-short]\n'
+            + 'max-jobs = 1\n',
+            target_name="rosi-long",
+            expected_revision=revision,
+        )
+    assert client_rejected.value.code == "acl_not_in_fragment"
+    assert config_path.read_bytes() == before
+    assert not (tmp_path / "systems").exists()

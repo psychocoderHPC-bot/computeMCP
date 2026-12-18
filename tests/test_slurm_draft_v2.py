@@ -1441,3 +1441,236 @@ async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(
     assert env.helper.real_submissions == 0
     assert env.helper.submission_requests == 0
     assert_no_job_records(env.store)
+
+
+# ---------------------------------------------------------------------------
+# Locked presets: draft alias denial and installer preservation
+# ---------------------------------------------------------------------------
+
+async def test_presets_draft_denies_alias_selectors_and_emits_no_presets(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    config = env.snapshot.config
+    # This base does not yet carry the config v2 preset loader; seed the
+    # authoritative raw/config view directly so the denial path is exercised
+    # identically to the integrated loader/snapshot contract.
+    raw_view = config.raw
+    raw_view["presets"] = {
+        "rosi-short": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+        }
+    }
+    raw_view["clients"]["alpaka"]["presets"] = {
+        "rosi-short": {"max-jobs": 1}
+    }
+
+    # Physical draft works and never emits preset definitions or grants.
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    assert "presets" not in draft.artifacts.toml_fragment
+    parsed_fragment = tomllib.loads(draft.artifacts.toml_fragment)
+    assert "presets" not in parsed_fragment
+    assert "clients" not in parsed_fragment
+    assert "presets" not in draft.artifacts.acl_patch
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert "presets" not in full.toml_fragment
+    assert "clients" not in tomllib.loads(full.toml_fragment)
+
+    # Authorized alias selector on draft/test surfaces is denied.
+    calls_before = env.helper.test_only_requests
+    with pytest.raises(PolicyError) as granted_create:
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi-short",
+            "q-v100",
+            "alias-target",
+            now=env.clock.now(),
+        )
+    assert granted_create.value.code == "operation_denied"
+    with pytest.raises(PolicyError) as ungranted_create:
+        await env.service.create(
+            env.snapshot,
+            "restricted",
+            "rosi-short",
+            "q-v100",
+            "alias-target",
+            now=env.clock.now(),
+        )
+    assert ungranted_create.value.code == "not_found"
+    with pytest.raises(PolicyError) as granted_test:
+        await env.service.test_queue(
+            env.snapshot,
+            "alpaka",
+            "rosi-short",
+            "q-v100",
+            now=env.clock.now(),
+        )
+    assert granted_test.value.code == "operation_denied"
+    with pytest.raises(PolicyError) as outside_alias:
+        await env.service.test_draft(
+            env.snapshot,
+            "alpaka",
+            "rosi-short",
+            draft.draft_id,
+            1,
+            now=env.clock.now(),
+        )
+    assert outside_alias.value.code == "operation_denied"
+    assert env.helper.test_only_requests == calls_before
+
+    # Installer candidates never carry presets and target fragments reject
+    # root preset definitions explicitly.
+    root_dir = tmp_path / "preset-install"
+    root_dir.mkdir()
+    config_path = root_dir / "config.toml"
+    config_path.write_text(
+        _render_generic_toml(raw_without_hooks()), encoding="utf-8"
+    )
+    config_path.chmod(0o600)
+    before = config_path.read_bytes()
+    revision = str(load_config(config_path).policy_snapshot.revision)
+    bad_fragment = (
+        full.toml_fragment
+        + "\n[presets.injected]\n"
+        + 'target = "rosi"\n'
+    )
+    with pytest.raises(InstallerError) as rejected:
+        installer_preview(
+            config_path,
+            bad_fragment,
+            target_name="rosi-v100",
+            expected_revision=revision,
+        )
+    assert rejected.value.code == "invalid_fragment"
+    assert config_path.read_bytes() == before
+    assert not (root_dir / "systems").exists()
+
+
+def test_presets_installer_include_insert_preserves_root_tables_and_comments():
+    original = (
+        "# operator header\n"
+        "config-version = 2\n"
+        "\n"
+        "# preset comment preserved\n"
+        "[presets.rosi-short]\n"
+        'inherits = "rosi-base"\n'
+        'slurm.sbatch.time = "00:30:00"\n'
+        "\n"
+        "[clients.alpaka.presets.rosi-short]\n"
+        "max-jobs = 1  # keep trailing comment\n"
+        "\n"
+        "[clients.alpaka]\n"
+        'token_hash = "sha256:' + "a" * 64 + '"\n'
+        "\n"
+        "[clients.alpaka.access]\n"
+    )
+    updated = draft_module._insert_include_text(
+        original, "systems/rosi-v100.toml"
+    )
+    assert "# operator header" in updated
+    assert "# preset comment preserved" in updated
+    assert '[presets.rosi-short]\ninherits = "rosi-base"\n' in updated
+    assert "max-jobs = 1  # keep trailing comment" in updated
+    assert 'include = ["systems/rosi-v100.toml"]' in updated
+    parsed = tomllib.loads(updated)
+    assert parsed["presets"]["rosi-short"]["inherits"] == "rosi-base"
+    assert parsed["clients"]["alpaka"]["presets"]["rosi-short"]["max-jobs"] == 1
+
+
+async def test_presets_installer_root_roundtrip_when_config_loader_supports_presets(
+    tmp_path,
+):
+    raw = copy.deepcopy(raw_without_hooks())
+    raw["presets"] = {
+        "rosi-short": {
+            "target": "rosi",
+            "queue": "q-v100",
+            "environment": "development",
+        }
+    }
+    raw["clients"]["alpaka"]["presets"] = {
+        "rosi-short": {"max-jobs": 1}
+    }
+    try:
+        parse_config(copy.deepcopy(raw))
+    except Exception:
+        pytest.skip(
+            "config v2 preset loader (Task B) is not present in this checkout"
+        )
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    fragment = full.toml_fragment
+    assert "presets" not in fragment
+    root_dir = tmp_path / "preset-roundtrip"
+    root_dir.mkdir()
+    config_path = root_dir / "config.toml"
+    base_text = _render_generic_toml(raw)
+    marked = (
+        "# root preset comment\n"
+        + base_text.replace(
+            "[presets.rosi-short]\n",
+            "# inline preset comment\n[presets.rosi-short]\n",
+            1,
+        )
+        + "\n# trailing comment\n"
+    )
+    assert "[presets.rosi-short]" in marked
+    assert "# inline preset comment" in marked
+    config_path.write_text(marked, encoding="utf-8")
+    config_path.chmod(0o600)
+    revision = str(load_config(config_path).policy_snapshot.revision)
+    preview = installer_preview(
+        config_path,
+        fragment,
+        target_name="rosi-v100",
+        expected_revision=revision,
+    )
+    assert preview.status == "ready"
+    confirm = _sha256_text(fragment)
+    applied = installer_apply(
+        config_path,
+        fragment,
+        target_name="rosi-v100",
+        expected_revision=revision,
+        confirm_digest=confirm,
+    )
+    assert applied.status == "installed"
+    after = config_path.read_text(encoding="utf-8")
+    assert "# root preset comment" in after
+    assert "# inline preset comment" in after
+    assert "# trailing comment" in after
+    assert after.count("[presets.rosi-short]") == 1
+    assert after.count("[clients.alpaka.presets.rosi-short]") == 1
+    loaded = load_config(config_path)
+    assert "rosi-v100" in loaded.targets

@@ -340,9 +340,61 @@ def _sanitize(text: object, secrets: Iterable[str]) -> str:
     return result
 
 
+def _scan_preset_tables(
+    raw: Mapping[str, Any],
+    problems: _Problems,
+    path: str,
+    *,
+    v2: bool,
+) -> None:
+    """Report config v2 preset tables instead of copying or translating them.
+
+    Legacy queue/target/environment/client preset keys remain blocked by the
+    existing legacy-key scans.  Config v2 ``[presets]`` definitions and
+    ``[clients.<id>.presets]`` grants are a different schema: migration never
+    translates them, copies them into a candidate or invents aliases.  An
+    already-v2 input is rejected before generation, preserving dry-run and
+    no-overwrite behavior while naming the unsupported preset conversion.
+    """
+    if "presets" in raw:
+        problems.add(
+            "unsupported_preset_conversion",
+            "blocking",
+            "[presets] declares config v2 locked preset definitions; migration "
+            "never translates, copies or auto-creates preset aliases, locks or "
+            "client grants",
+            path=f"{path}#presets",
+            hint=(
+                "keep the source configuration active; author config v2 presets "
+                "explicitly after reviewing the migrated targets and ACL"
+            ),
+        )
+    if not v2:
+        return
+    clients = raw.get("clients")
+    if isinstance(clients, dict):
+        for client_id, client in clients.items():
+            if not isinstance(client, dict) or "presets" not in client:
+                continue
+            problems.add(
+                "unsupported_preset_conversion",
+                "blocking",
+                f"[clients.{client_id}.presets] declares config v2 locked "
+                "preset grants; migration never translates, copies or "
+                "auto-creates preset grants",
+                client=str(client_id),
+                path=f"{path}#clients.{client_id}.presets",
+                hint=(
+                    "keep the existing config v2 file and review its preset "
+                    "grants directly; no candidate is written"
+                ),
+            )
+
+
 def _raw_unsupported_scan(
     raw: Mapping[str, Any], problems: _Problems, path: str
 ) -> None:
+    _scan_preset_tables(raw, problems, path, v2=False)
     targets = raw.get("targets")
     if isinstance(targets, dict):
         for target_name, target in targets.items():
@@ -1911,6 +1963,7 @@ def _run_migration(
                 "and keep v1 migration inputs versionless"
             ),
         )
+        _scan_preset_tables(raw, problems, source_text, v2=True)
         return finish()
 
     _raw_unsupported_scan(raw, problems, source_text)

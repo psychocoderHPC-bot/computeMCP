@@ -2158,6 +2158,254 @@ def render_target_block(
     return "\n".join(lines) + "\n"
 
 
+def _preset_raw_leaf(table: Mapping[str, object], parts: tuple[str, ...]) -> tuple[object, bool]:
+    current: object = table
+    for part in parts[:-1]:
+        if not isinstance(current, Mapping) or part not in current:
+            return None, False
+        current = current[part]
+        if not isinstance(current, Mapping):
+            return None, False
+    key = parts[-1]
+    if isinstance(current, Mapping) and key in current:
+        return current[key], True
+    return None, False
+
+
+def _normalize_preset_definitions_for_setup(
+    preset_definitions: Mapping[str, object] | None,
+) -> tuple[dict[str, object], dict[str, Mapping[str, object]]]:
+    """Validate explicitly supplied v2 preset definitions for rendering.
+
+    Accepts ``PresetDefinition`` objects from an existing validated config or
+    strict raw ``[presets.<alias>]`` tables.  Raw tables keep their original
+    scalar spelling in the rendered TOML; validated objects are formatted from
+    their canonical typed lock values.  Malformed, cyclic or unknown input is
+    rejected with ``ConfigError`` instead of being dropped.
+    """
+    from . import presets as presets_module
+
+    if preset_definitions is None:
+        return {}, {}
+    if not isinstance(preset_definitions, Mapping):
+        raise ConfigError("preset_definitions must be a mapping")
+    if not preset_definitions:
+        return {}, {}
+
+    definitions: dict[str, object] = {}
+    raw_tables: dict[str, Mapping[str, object]] = {}
+    raw_defs: dict[str, Mapping[str, object]] = {}
+    for alias, value in preset_definitions.items():
+        if not isinstance(alias, str) or not alias:
+            raise ConfigError("preset definition alias must be a non-empty string")
+        validate_target_name(alias)
+        if isinstance(value, presets_module.PresetDefinition):
+            if value.alias != alias:
+                raise ConfigError(
+                    f"presets.{alias}: definition alias does not match its map key"
+                )
+            definitions[alias] = value
+        elif isinstance(value, Mapping):
+            raw_defs[alias] = value
+        else:
+            raise ConfigError(f"presets.{alias} must be a table or PresetDefinition")
+    if raw_defs:
+        referenced_targets: set[str] = set()
+        for table in raw_defs.values():
+            target = table.get("target")
+            if isinstance(target, str):
+                referenced_targets.add(target)
+        parsed = presets_module.parse_preset_definitions_v2(
+            raw_defs,
+            real_target_names=frozenset(referenced_targets),
+        )
+        definitions.update(parsed)
+        raw_tables.update(raw_defs)
+    # Validate the complete graph (unknown parent, cycle, depth, queue-change
+    # environment rule) before rendering anything.
+    presets_module.resolve_preset_definitions(definitions)
+    return definitions, raw_tables
+
+
+_PRESET_ALLOCATION_ORDER = (
+    "allocation.nodes",
+    "allocation.mode",
+    "allocation.gpus-per-node",
+    "allocation.cpus-per-node",
+    "allocation.mem-per-node",
+)
+
+
+def _preset_display_value(path: str, value: object) -> object:
+    from .config import format_duration_minutes
+
+    if path == "slurm.sbatch.time":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError("preset slurm.sbatch.time must be canonical minutes")
+        return format_duration_minutes(value)
+    if path == "allocation.mem-per-node" and isinstance(value, int):
+        if isinstance(value, bool):
+            raise ConfigError("preset allocation.mem-per-node must be MiB")
+        return f"{value}M"
+    return value
+
+
+def _render_preset_definition_lines(
+    alias: str,
+    definition: object,
+    raw_table: Mapping[str, object] | None = None,
+) -> list[str]:
+    from . import presets as presets_module
+
+    assert isinstance(definition, presets_module.PresetDefinition)
+    locks = dict(definition.explicit_locks)
+    raw_values: dict[str, object] = {}
+    for path in locks:
+        if raw_table is not None:
+            spec = presets_module.PRESET_LEAF_REGISTRY[path]
+            extracted, found = _preset_raw_leaf(raw_table, spec.toml_parts)
+            if found:
+                raw_values[path] = extracted
+                continue
+        raw_values[path] = _preset_display_value(path, locks[path])
+
+    lines = [f"[{_toml_key_path(('presets', alias))}]"]
+    if definition.target is not None:
+        lines.append(f"target = {_toml_str(definition.target)}")
+    if definition.inherits is not None:
+        lines.append(f"inherits = {_toml_str(definition.inherits)}")
+    if "queue" in raw_values:
+        lines.append(f"queue = {_toml_value(raw_values['queue'])}")
+    if "environment" in raw_values:
+        lines.append(f"environment = {_toml_value(raw_values['environment'])}")
+    allocation_paths = [p for p in _PRESET_ALLOCATION_ORDER if p in raw_values]
+    if allocation_paths:
+        lines.append("")
+        lines.append(f"[{_toml_key_path(('presets', alias, 'allocation'))}]")
+        for path in allocation_paths:
+            key = path.split(".", 1)[1]
+            lines.append(f"{key} = {_toml_value(raw_values[path])}")
+    if "slurm.sbatch.time" in raw_values:
+        lines.append("")
+        lines.append(
+            f"[{_toml_key_path(('presets', alias, 'slurm', 'sbatch'))}]"
+        )
+        lines.append(f"time = {_toml_value(raw_values['slurm.sbatch.time'])}")
+    return lines
+
+
+def _normalize_client_presets_for_setup(
+    client_id: str,
+    client_presets: Mapping[str, object] | None,
+    definitions: Mapping[str, object] | None,
+) -> list[tuple[str, int]]:
+    from . import presets as presets_module
+    from .config import MAX_POLICY_COUNT
+
+    if client_presets is None:
+        return []
+    if not isinstance(client_presets, Mapping):
+        raise ConfigError("client_presets must be a mapping")
+    if not client_presets:
+        return []
+
+    def _grant_like(value: object) -> bool:
+        if isinstance(value, presets_module.PresetGrant):
+            return True
+        return isinstance(value, Mapping) and set(value) <= {"max-jobs"}
+
+    def _client_map() -> bool:
+        for key, value in client_presets.items():
+            if not isinstance(value, Mapping):
+                return False
+            if not value:
+                if key != client_id:
+                    return False
+                continue
+            for grant in value.values():
+                if not _grant_like(grant):
+                    return False
+        return True
+
+    if _client_map():
+        extra_clients = sorted(
+            str(key) for key in client_presets if key != client_id
+        )
+        if extra_clients:
+            raise ConfigError(
+                "client_presets renders only the configured client; "
+                f"unexpected client(s): {', '.join(extra_clients)}"
+            )
+        alias_grants = client_presets.get(client_id, {})
+        if not isinstance(alias_grants, Mapping):
+            raise ConfigError("client_presets entries must map alias -> grant table")
+    else:
+        alias_grants = client_presets
+
+    normalized: list[tuple[str, int]] = []
+    for raw_alias, raw_grant in alias_grants.items():
+        if not isinstance(raw_alias, str) or not raw_alias:
+            raise ConfigError("client preset alias must be a non-empty string")
+        alias = validate_target_name(raw_alias)
+        if definitions is not None and alias not in definitions:
+            raise ConfigError(
+                f"clients.{client_id}.presets.{alias} references unknown preset alias"
+            )
+        if isinstance(raw_grant, presets_module.PresetGrant):
+            if raw_grant.alias != alias:
+                raise ConfigError(
+                    f"clients.{client_id}.presets.{alias} grant alias mismatch"
+                )
+            if raw_grant.client_id != client_id:
+                raise ConfigError(
+                    f"clients.{client_id}.presets.{alias} grant client mismatch"
+                )
+            max_jobs = raw_grant.max_jobs
+        elif isinstance(raw_grant, Mapping):
+            unknown = sorted(str(key) for key in raw_grant if key != "max-jobs")
+            if unknown:
+                raise ConfigError(
+                    f"clients.{client_id}.presets.{alias} has unsupported key(s): "
+                    f"{', '.join(unknown)}"
+                )
+            if "max-jobs" not in raw_grant:
+                raise ConfigError(
+                    f"clients.{client_id}.presets.{alias}.max-jobs is required"
+                )
+            max_jobs = raw_grant["max-jobs"]
+        else:
+            raise ConfigError(
+                f"clients.{client_id}.presets.{alias} must be a grant table"
+            )
+        if (
+            isinstance(max_jobs, bool)
+            or not isinstance(max_jobs, int)
+            or max_jobs < 1
+            or max_jobs > MAX_POLICY_COUNT
+        ):
+            raise ConfigError(
+                f"clients.{client_id}.presets.{alias}.max-jobs must be a "
+                "positive integer"
+            )
+        normalized.append((alias, max_jobs))
+    normalized.sort(key=lambda item: item[0])
+    return normalized
+
+
+def _render_client_presets_lines(
+    client_id: str, grants: Sequence[tuple[str, int]]
+) -> list[str]:
+    lines: list[str] = []
+    for alias, max_jobs in grants:
+        if lines:
+            lines.append("")
+        lines.append(
+            f"[{_toml_key_path(('clients', client_id, 'presets', alias))}]"
+        )
+        lines.append(f"max-jobs = {max_jobs}")
+    return lines
+
+
 def render_gateway_config(
     *,
     listen: str,
@@ -2174,6 +2422,8 @@ def render_gateway_config(
     client_access: Mapping[str, object] | None = None,
     client_resource_limits: Mapping[str, object] | None = None,
     client_admin: bool = False,
+    preset_definitions: Mapping[str, object] | None = None,
+    client_presets: Mapping[str, object] | None = None,
 ) -> str:
     """Render the whole gateway configuration as commented TOML.
 
@@ -2195,6 +2445,13 @@ def render_gateway_config(
     ``client_admin`` is rendered as an explicit ``admin = true/false`` boolean
     in both schemas (default ``false``).  Bootstrap sets it for the operator
     client; wildcard target access never implies administrator privileges.
+
+    Optional keyword-only ``preset_definitions`` and ``client_presets`` render
+    strict config v2 ``[presets.<alias>]`` definitions and
+    ``[clients.<id>.presets.<alias>]`` grants for an existing validated config;
+    both are rejected for config v1, and omitted or malformed input is never
+    synthesized or dropped.  Default output without presets is unchanged and
+    bootstrap never creates preset aliases automatically.
     """
     if type(client_admin) is not bool:
         raise ConfigError("client_admin must be true or false")
@@ -2202,6 +2459,9 @@ def render_gateway_config(
     if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
         raise ConfigError(f"unsupported config_version {version!r}")
     v2 = version == CONFIG_VERSION_V2
+    preset_defs: dict[str, object] = {}
+    raw_preset_tables: dict[str, Mapping[str, object]] = {}
+    preset_grants: list[tuple[str, int]] = []
     if v2:
         if client_grants is not None:
             raise ConfigError(
@@ -2212,6 +2472,16 @@ def render_gateway_config(
                 "config v2 clients do not carry target lists; express grants "
                 "in client_access (pass client_targets=())"
             )
+        if preset_definitions is not None:
+            preset_defs, raw_preset_tables = (
+                _normalize_preset_definitions_for_setup(preset_definitions)
+            )
+        if client_presets is not None:
+            preset_grants = _normalize_client_presets_for_setup(
+                client_id,
+                client_presets,
+                preset_defs if preset_definitions is not None else None,
+            )
     else:
         if client_access is not None:
             raise ConfigError(
@@ -2221,6 +2491,14 @@ def render_gateway_config(
             raise ConfigError(
                 "client_resource_limits requires config_version=2; use "
                 "client_grants resource_limits"
+            )
+        if preset_definitions is not None:
+            raise ConfigError(
+                "preset_definitions requires config_version=2"
+            )
+        if client_presets is not None:
+            raise ConfigError(
+                "client_presets requires config_version=2"
             )
     lines = [
         "# computeMCP gateway configuration.",
@@ -2239,6 +2517,18 @@ def render_gateway_config(
         for entry in include:
             lines.append(f"    {_toml_str(entry)},")
         lines.append("]")
+    if preset_defs:
+        lines.append("")
+        for index, alias in enumerate(sorted(preset_defs)):
+            if index:
+                lines.append("")
+            lines.extend(
+                _render_preset_definition_lines(
+                    alias,
+                    preset_defs[alias],
+                    raw_preset_tables.get(alias),
+                )
+            )
     lines += [
         "",
         "[server]",
@@ -2308,6 +2598,9 @@ def render_gateway_config(
         else:
             lines.append("")
             lines.extend(render_v2_access_lines(client_id, client_access))
+        if preset_grants:
+            lines.append("")
+            lines.extend(_render_client_presets_lines(client_id, preset_grants))
     else:
         lines.append(f"targets = {_toml_array(client_targets)}")
         if client_label:

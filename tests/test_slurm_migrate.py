@@ -1099,3 +1099,141 @@ def test_migration_validation_failure_removes_only_owned_candidate(
     assert list(out.iterdir()) == []
     assert out.is_dir()
     assert (out.stat().st_mode & 0o777) == out_mode == 0o750
+
+
+# ---------------------------------------------------------------------------
+# Locked preset preservation / rejection
+# ---------------------------------------------------------------------------
+
+def test_presets_migration_v1_to_v2_never_invents_or_copies_presets(tmp_path):
+    raw = _managed_raw()
+    entry = _write_single(tmp_path, raw)
+    out = tmp_path / "no-presets-out"
+    report = migrate_config(entry, output_dir=out, write=True)
+    assert report.status == "ok"
+    candidate = Path(report.generated_files[0])
+    text = candidate.read_text(encoding="utf-8")
+    assert "[presets" not in text
+    assert ".presets." not in text
+    parsed = tomllib.loads(text)
+    assert "presets" not in parsed
+    for client in parsed["clients"].values():
+        assert "presets" not in client
+    # Queue-limits nested schema remains authoritative and no preset locks are
+    # copied into queue limits.
+    queue = parsed["targets"]["rosi"]["queues"]["gpu-v100"]
+    assert queue["limits"]["nodes"] == 2
+    assert queue["limits"]["time"] == "12:00:00"
+    for old_key in (
+        "max-nodes",
+        "max-time",
+        "max-gpus-per-node",
+        "max-cpus-per-node",
+        "max-mem-per-node",
+    ):
+        assert old_key not in queue
+    loaded = load_config(candidate)
+    assert getattr(loaded, "preset_definitions", {}) == {}
+    assert all(
+        getattr(client, "preset_grants", {}) == {}
+        for client in loaded.clients.values()
+    )
+
+
+def test_presets_migration_blocks_v2_root_and_client_preset_tables(tmp_path):
+    root_raw = copy.deepcopy(_managed_raw())
+    root_raw["presets"] = {
+        "rosi-short": {
+            "target": "rosi",
+            "queue": "gpu-v100",
+            "environment": "development",
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+        }
+    }
+    root_entry = _write_single(tmp_path, root_raw, "root-presets.toml")
+    before = root_entry.read_bytes()
+    root_report = plan_environment_migration(root_entry)
+    assert root_report.status == "blocked"
+    codes = {issue.code for issue in root_report.issues}
+    assert "unsupported_preset_conversion" in codes
+    assert root_report.writes_performed is False
+    assert root_report.generated_files == ()
+    combined = " ".join(
+        f"{issue.message} {issue.hint or ''}" for issue in root_report.issues
+    ).lower()
+    assert "preset" in combined
+    assert "auto-create" in combined or "never" in combined
+    out = tmp_path / "root-presets-out"
+    blocked = migrate_config(root_entry, output_dir=out, write=True)
+    assert blocked.status == "blocked"
+    assert not out.exists()
+    assert root_entry.read_bytes() == before
+
+    # A legacy client presets key stays blocked by the existing legacy scan;
+    # no grant/alias is translated.
+    client_raw = copy.deepcopy(_managed_raw())
+    client_raw["clients"]["alpaka"]["presets"] = {
+        "rosi-short": {"max-jobs": 1}
+    }
+    client_entry = _write_single(tmp_path, client_raw, "client-presets.toml")
+    client_report = plan_environment_migration(client_entry)
+    assert client_report.status == "blocked"
+    assert "unsupported_legacy_client_key" in {
+        issue.code for issue in client_report.issues
+    }
+    client_out = tmp_path / "client-presets-out"
+    assert migrate_config(
+        client_entry, output_dir=client_out, write=True
+    ).status == "blocked"
+    assert not client_out.exists()
+
+
+def test_presets_migration_already_v2_reports_unsupported_conversion_no_write(tmp_path):
+    entry = tmp_path / "already-v2.toml"
+    entry.write_text(
+        "\n".join(
+            [
+                "config-version = 2",
+                "",
+                "[presets.rosi-short]",
+                'target = "rosi"',
+                "",
+                "[clients.ci.presets.rosi-short]",
+                "max-jobs = 1",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    before = entry.read_bytes()
+    out = tmp_path / "already-v2-out"
+    report = migrate_config(entry, output_dir=out, write=True)
+    assert report.status == "blocked"
+    assert report.writes_performed is False
+    assert report.generated_files == ()
+    assert not out.exists()
+    assert entry.read_bytes() == before
+    codes = [issue.code for issue in report.issues]
+    assert "unsupported_config_version" in codes
+    preset_issues = [
+        issue
+        for issue in report.issues
+        if issue.code == "unsupported_preset_conversion"
+    ]
+    assert preset_issues
+    paths = {issue.path for issue in preset_issues}
+    assert any(path and path.endswith("#presets") for path in paths)
+    assert any(path and "clients.ci.presets" in path for path in paths)
+    assert all(issue.severity == "blocking" for issue in preset_issues)
+    combined = " ".join(
+        f"{issue.message} {issue.hint or ''}" for issue in preset_issues
+    ).lower()
+    assert "preset" in combined
+    assert "candidate" in combined or "copies" in combined
+
+    # Already-v2 without preset tables keeps the existing single blocker.
+    plain_entry = tmp_path / "already-v2-plain.toml"
+    plain_entry.write_text("config-version = 2\n", encoding="utf-8")
+    plain = plan_environment_migration(plain_entry)
+    assert plain.status == "blocked"
+    assert {issue.code for issue in plain.issues} == {"unsupported_config_version"}

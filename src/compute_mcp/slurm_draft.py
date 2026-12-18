@@ -720,43 +720,149 @@ def _discovery_scope(
     return (False, parts) if parts else None
 
 
-def _reject_preset_alias_source(
+def _preset_alias_names(snapshot: PolicySnapshot) -> set[str]:
+    """Alias selectors known to the frozen snapshot/config (never physical)."""
+    names: set[str] = set()
+    preset_policy = getattr(snapshot, "presets", None)
+    definitions = getattr(preset_policy, "definitions", None)
+    if isinstance(definitions, Mapping):
+        names.update(str(alias) for alias in definitions)
+    config = getattr(snapshot, "config", None)
+    config_defs = getattr(config, "preset_definitions", None)
+    if isinstance(config_defs, Mapping):
+        names.update(str(alias) for alias in config_defs)
+    raw = getattr(config, "raw", None)
+    if isinstance(raw, Mapping):
+        raw_presets = raw.get("presets")
+        if isinstance(raw_presets, Mapping):
+            names.update(str(alias) for alias in raw_presets)
+    return names
+
+
+def _client_preset_alias_authorized(
+    snapshot: PolicySnapshot, principal: str, alias: str
+) -> bool:
+    """Whether a grant + physical anchor authorize using this alias.
+
+    Authorized aliases receive the standard surface denial; unknown or
+    ungranted aliases stay non-enumerating ``not_found``.  The frozen
+    policy resolver is authoritative when the snapshot carries alias
+    definitions; the config/raw fallback keeps defensive behavior for
+    snapshots built before preset resolution.
+    """
+    preset_policy = getattr(snapshot, "presets", None)
+    definitions = getattr(preset_policy, "definitions", None)
+    if isinstance(definitions, Mapping) and alias in definitions:
+        from .slurm_policy import resolve_selector
+
+        try:
+            resolve_selector(
+                snapshot,
+                principal,
+                alias,
+                kind="draft",
+                mode="inspect",
+                operation="inspect",
+            )
+        except PolicyDenied:
+            return True
+        except PolicyError:
+            return False
+        return False
+    config = getattr(snapshot, "config", None)
+    resolved_target: object = None
+    config_defs = getattr(config, "preset_definitions", None)
+    if isinstance(config_defs, Mapping) and alias in config_defs:
+        resolved_target = getattr(config_defs[alias], "target", None)
+    raw = getattr(config, "raw", None)
+    if resolved_target is None and isinstance(raw, Mapping):
+        raw_presets = raw.get("presets")
+        if isinstance(raw_presets, Mapping):
+            raw_def = raw_presets.get(alias)
+            if isinstance(raw_def, Mapping):
+                resolved_target = raw_def.get("target")
+    if not isinstance(resolved_target, str) or not resolved_target:
+        return False
+    max_jobs: object = None
+    get_grant = getattr(preset_policy, "get_grant", None)
+    if callable(get_grant):
+        try:
+            grant = get_grant(principal, alias)
+        except Exception:  # noqa: BLE001 - fail closed as no grant
+            grant = None
+        if grant is not None:
+            max_jobs = getattr(grant, "max_jobs", 0)
+    if max_jobs is None:
+        clients = getattr(config, "clients", None)
+        client = clients.get(principal) if isinstance(clients, Mapping) else None
+        grants = getattr(client, "preset_grants", None)
+        if isinstance(grants, Mapping) and alias in grants:
+            max_jobs = getattr(grants[alias], "max_jobs", 0)
+    if max_jobs is None and isinstance(raw, Mapping):
+        raw_clients = raw.get("clients")
+        raw_client = (
+            raw_clients.get(principal)
+            if isinstance(raw_clients, Mapping)
+            else None
+        )
+        if isinstance(raw_client, Mapping):
+            raw_grants = raw_client.get("presets")
+            raw_grant = (
+                raw_grants.get(alias)
+                if isinstance(raw_grants, Mapping)
+                else None
+            )
+            if isinstance(raw_grant, Mapping):
+                max_jobs = raw_grant.get("max-jobs")
+    if (
+        isinstance(max_jobs, bool)
+        or not isinstance(max_jobs, int)
+        or max_jobs <= 0
+    ):
+        return False
+    client_policy = snapshot.clients.get(principal)
+    access_map = (
+        getattr(client_policy, "access", None)
+        if client_policy is not None
+        else None
+    )
+    entry = (
+        access_map.get(resolved_target)
+        if isinstance(access_map, Mapping)
+        else None
+    )
+    if entry is None:
+        return False
+    ceiling = getattr(entry, "max_jobs", None)
+    if ceiling is None:
+        ceiling = 1
+    if (
+        isinstance(ceiling, bool)
+        or not isinstance(ceiling, int)
+        or ceiling <= 0
+    ):
+        return False
+    return max_jobs <= ceiling
+
+
+def _reject_preset_alias_selector(
     snapshot: PolicySnapshot, principal: str, target: str
 ) -> None:
-    """Drafts and raw source inspection never address a preset alias."""
-    presets = getattr(snapshot, "presets", None)
-    definitions = getattr(presets, "definitions", None)
-    if not isinstance(definitions, Mapping) or target not in definitions:
-        return
-    if target in snapshot.config.targets:
-        return
-    grants = getattr(presets, "grants", None)
-    grant = grants.get((principal, target)) if isinstance(grants, Mapping) else None
-    authorized = False
-    if grant is not None:
-        max_jobs = getattr(grant, "max_jobs", 0)
-        if (
-            not isinstance(max_jobs, bool)
-            and isinstance(max_jobs, int)
-            and max_jobs > 0
-        ):
-            try:
-                from .slurm_policy import effective_target_max_jobs
+    """Draft surfaces require physical permissions; alias selectors are denied.
 
-                resolved = definitions[target]
-                physical = getattr(resolved, "target", None)
-                client_policy = _client_policy_for(snapshot, principal)
-                if isinstance(physical, str) and physical:
-                    authorized = (
-                        int(effective_target_max_jobs(client_policy, physical)) > 0
-                    )
-            except Exception:  # noqa: BLE001 - fail closed
-                authorized = False
-    if authorized:
-        raise PolicyDenied(
-            "presets are not supported for drafts",
-            code="operation_denied",
-        )
+    Authorized aliases receive the standard surface denial; unknown or
+    ungranted aliases stay non-enumerating ``not_found``.  Alias grants never
+    derive draft, testing or inspection rights.
+    """
+    config = getattr(snapshot, "config", None)
+    targets = getattr(config, "targets", None)
+    if isinstance(targets, Mapping) and target in targets:
+        return
+    if target not in _preset_alias_names(snapshot):
+        return
+    if _client_preset_alias_authorized(snapshot, principal, target):
+        raise _denied("preset aliases are not permitted for drafts")
+    raise PolicyError("not_found", "target not found")
     raise PolicyError("not_found", "target not found")
 
 
@@ -765,7 +871,7 @@ def _require_source_access(
 ) -> TargetConfig:
     if not isinstance(snapshot, PolicySnapshot):
         raise _invalid("snapshot must be a PolicySnapshot")
-    _reject_preset_alias_source(snapshot, principal, target)
+    _reject_preset_alias_selector(snapshot, principal, target)
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise PolicyError("not_found", "target not found")
@@ -781,7 +887,7 @@ def _require_discovery_partition(
     target: str,
     partition: str,
 ) -> None:
-    _reject_preset_alias_source(snapshot, principal, target)
+    _reject_preset_alias_selector(snapshot, principal, target)
     target_config = snapshot.config.targets.get(target)
     if target_config is None:
         raise PolicyError("not_found", "target not found")
@@ -7211,6 +7317,11 @@ def _prepare_install_state(
         raise InstallerError(
             "acl_not_in_fragment",
             "ACL patch must remain separate; the target fragment cannot contain clients",
+        )
+    if "presets" in parsed_fragment:
+        raise InstallerError(
+            "invalid_fragment",
+            "preset definitions belong in the root/entry configuration, not a target include fragment",
         )
     fragment_targets = parsed_fragment.get("targets")
     if not isinstance(fragment_targets, Mapping) or target_name not in fragment_targets:

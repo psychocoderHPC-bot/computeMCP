@@ -2805,3 +2805,199 @@ def test_qe04_v2_effective_rights_unknown_principal_and_legacy_render_preserved(
     assert "# [targets.rosi.slurm.discovery]" in legacy
     parsed_legacy = tomllib.loads(legacy)
     assert "queues" not in parsed_legacy["targets"]["rosi"]
+
+
+# ---------------------------------------------------------------------------
+# Locked preset rendering (config v2)
+# ---------------------------------------------------------------------------
+
+def _preset_render_base(tmp_path):
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "sha256:' + "a" * 64 + '"\n')
+    return dict(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_label=None,
+        token_file=str(tokens),
+    )
+
+
+def test_presets_setup_renderer_optional_v2_roundtrip_and_default_stable(tmp_path):
+    from compute_mcp import presets as presets_module
+
+    base = _preset_render_base(tmp_path)
+    common = dict(
+        **base,
+        client_targets=(),
+        config_version=2,
+        client_access={"rosi": {"max-jobs": 2}},
+    )
+    plain = render_gateway_config(**common)
+    plain_parsed = tomllib.loads(plain)
+    assert "presets" not in plain_parsed
+    assert "presets" not in plain_parsed["clients"]["alpaka"]
+    assert "[presets" not in plain
+    assert render_gateway_config(
+        **common, preset_definitions={}, client_presets={}
+    ) == plain
+
+    definitions = {
+        "rosi-base": {
+            "target": "rosi",
+            "queue": "gpu-v100",
+            "environment": "development",
+            "allocation": {"mem-per-node": "2048M"},
+            "slurm": {"sbatch": {"time": "02:00:00"}},
+        },
+        "rosi-short": {
+            "inherits": "rosi-base",
+            "allocation": {"nodes": 1, "gpus-per-node": 1},
+            "slurm": {"sbatch": {"time": "00:30:00"}},
+        },
+        "rosi.quick": {
+            "target": "rosi",
+            "allocation": {"mode": "gpu-proportional"},
+            "slurm": {"sbatch": {"time": "00:15:00"}},
+        },
+    }
+    grants = {
+        "alpaka": {
+            "rosi-short": {"max-jobs": 1},
+            "rosi.quick": {"max-jobs": 2},
+        }
+    }
+    text = render_gateway_config(
+        **common,
+        preset_definitions=definitions,
+        client_presets=grants,
+    )
+    parsed = tomllib.loads(text)
+    assert parsed["presets"] == definitions
+    assert parsed["clients"]["alpaka"]["presets"] == {
+        "rosi-short": {"max-jobs": 1},
+        "rosi.quick": {"max-jobs": 2},
+    }
+    # Literal dotted aliases stay quoted TOML components, not nested tables.
+    assert '[presets."rosi.quick"]' in text
+    assert '[clients.alpaka.presets."rosi.quick"]' in text
+    # The rendered access table is still present and precedes preset grants.
+    assert text.index("[clients.alpaka.access.rosi]") < text.index(
+        "[clients.alpaka.presets.rosi-short]"
+    )
+    # Round-trip the rendered definitions through the pure registry/resolver.
+    parsed_defs = presets_module.parse_preset_definitions_v2(
+        parsed["presets"], real_target_names=frozenset({"rosi"})
+    )
+    resolved = presets_module.resolve_preset_definitions(parsed_defs)
+    assert resolved["rosi-short"].locks["slurm.sbatch.time"] == 30
+    assert resolved["rosi-short"].locks["allocation.mem-per-node"] == 2048
+    parsed_grants = presets_module.parse_client_preset_grants_v2(
+        "alpaka",
+        parsed["clients"]["alpaka"]["presets"],
+        parsed_defs,
+        target_access={"rosi": {"max-jobs": 2}},
+        effective_target_max_jobs=lambda _target: 2,
+    )
+    assert parsed_grants["rosi-short"].max_jobs == 1
+
+    # Validated PresetDefinition/PresetGrant objects render canonically too.
+    definition_objects = presets_module.parse_preset_definitions_v2(
+        definitions, real_target_names=frozenset({"rosi"})
+    )
+    grant_objects = presets_module.parse_client_preset_grants_v2(
+        "alpaka",
+        {"rosi-short": {"max-jobs": 1}},
+        definition_objects,
+        target_access={"rosi": {"max-jobs": 2}},
+        effective_target_max_jobs=lambda _target: 2,
+    )
+    object_text = render_gateway_config(
+        **common,
+        preset_definitions=definition_objects,
+        client_presets={"alpaka": grant_objects},
+    )
+    object_parsed = tomllib.loads(object_text)
+    assert object_parsed["presets"] == definitions
+    assert object_parsed["clients"]["alpaka"]["presets"] == {
+        "rosi-short": {"max-jobs": 1}
+    }
+
+
+def test_presets_setup_renderer_rejects_v1_malformed_and_unsupported_inputs(tmp_path):
+    from compute_mcp.setup import render_v2_access_block
+
+    base = _preset_render_base(tmp_path)
+    v1 = dict(**base, client_targets=("*",))
+    valid_definition = {"rosi-short": {"target": "rosi"}}
+    with pytest.raises(ConfigError, match="config_version=2"):
+        render_gateway_config(**v1, preset_definitions=valid_definition)
+    with pytest.raises(ConfigError, match="config_version=2"):
+        render_gateway_config(**v1, client_presets={"rosi-short": {"max-jobs": 1}})
+
+    v2 = dict(
+        **base,
+        client_targets=(),
+        config_version=2,
+        client_access={"rosi": {"max-jobs": 2}},
+    )
+    invalid_definitions = [
+        {"bad": {"target": "rosi", "limits": {"nodes": 1}}},
+        {"bad": {"target": "rosi", "allocation": {"nodes": True}}},
+        {"bad": {"target": "rosi", "allocation": {"nodes": "1"}}},
+        {"bad": {"target": "rosi", "slurm": {"sbatch": {"wrap": "bash"}}}},
+        {"bad": {"queue": "gpu-v100"}},
+        {"bad": {"target": "rosi", "inherits": "base"}},
+        {"bad": {"inherits": "missing-parent"}},
+        {"bad": {"target": "rosi", "slurm.sbatch.time": "01:00:00"}},
+        {"bad": {"target": "rosi", "environment": "development"}},
+    ]
+    for definitions in invalid_definitions:
+        with pytest.raises(ConfigError):
+            render_gateway_config(**v2, preset_definitions=definitions)
+
+    valid_defs = {"rosi-short": {"target": "rosi", "queue": "gpu-v100"}}
+    invalid_grants = [
+        {"alpaka": {"missing": {"max-jobs": 1}}},
+        {"alpaka": {"rosi-short": {}}},
+        {"alpaka": {"rosi-short": {"max-jobs": True}}},
+        {"alpaka": {"rosi-short": {"max-jobs": 0}}},
+        {"alpaka": {"rosi-short": {"max-jobs": 1, "extra": 1}}},
+        {"other": {"rosi-short": {"max-jobs": 1}}},
+        {"rosi-short": "not-a-table"},
+    ]
+    for grants in invalid_grants:
+        with pytest.raises(ConfigError):
+            render_gateway_config(
+                **v2, preset_definitions=valid_defs, client_presets=grants
+            )
+    # Access rendering remains access-only and rejects nested preset input.
+    with pytest.raises(ConfigError):
+        render_v2_access_block("alpaka", {"rosi": {"presets": {}}})
+
+
+def test_presets_bootstrap_never_creates_aliases(tmp_path):
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(
+        config_path,
+        config_version=2,
+        client_access={},
+        wizard=_wizard(["127.0.0.1", "2222", "n", "n"]),
+    )
+    assert rc == 0
+    text = config_path.read_text()
+    parsed = tomllib.loads(text)
+    assert "presets" not in parsed
+    assert all(
+        "presets" not in client for client in parsed["clients"].values()
+    )
+    assert "[presets" not in text
+    assert "--preset" not in text
+    cfg = load_config(config_path)
+    assert cfg.config_version == 2
+    assert getattr(cfg, "preset_definitions", {}) == {}
+    assert all(
+        getattr(client, "preset_grants", {}) == {}
+        for client in cfg.clients.values()
+    )
