@@ -6396,6 +6396,12 @@ class Gateway:
             )
         async with self._lock(name):
             target = self._target(name)
+            target_policy = getattr(target, "slurm_policy", None)
+            route_cluster = (
+                getattr(target_policy, "cluster_id", None)
+                if target_policy is not None
+                else None
+            )
             _profile, _env_obj = self._environment_host_trust_context(
                 name, queue, environment, None
             )
@@ -6443,11 +6449,13 @@ class Gateway:
                     "job deployment does not match the selected environment",
                 )
             # Validate the exact frozen deployment identity (excluding only the
-            # pin) and active/pending state before touching configuration.
+            # pin), route cluster and active/pending state before touching
+            # configuration.
             jobcore.bind_pending_host_key(
                 record,
                 fingerprint=normalized,
                 expected_identity=expected_identity,
+                expected_cluster=route_cluster,
             )
             if config_pin is None:
                 await self._commit_environment_host_pin_locked(
@@ -6458,6 +6466,7 @@ class Gateway:
                     job_id,
                     fingerprint=normalized,
                     expected_identity=expected_identity,
+                    expected_cluster=route_cluster,
                 )
             except jobcore.ManagedBindingError:
                 raise

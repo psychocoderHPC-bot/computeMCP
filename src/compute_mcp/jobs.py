@@ -1668,6 +1668,7 @@ def bind_pending_host_key(
     *,
     fingerprint: str,
     expected_identity: Mapping[str, object] | None = None,
+    expected_cluster: str | None = None,
     now: float | None = None,
 ) -> JobRecord:
     """Return a record with the verified pin atomically bound once.
@@ -1676,6 +1677,8 @@ def bind_pending_host_key(
     returned record with :meth:`JobStore.mutate_record` under its revision
     guard.  It never copies a pin onto a stale/conflicting identity, never
     relaxes host-key verification and never changes the scheduler binding.
+    When *expected_cluster* names the current route policy cluster, a non-None
+    record cluster must agree with it before any pin is bound.
     """
     if not isinstance(record, JobRecord):
         raise ManagedBindingError("invalid_record", "binding requires a JobRecord")
@@ -1701,6 +1704,16 @@ def bind_pending_host_key(
         )
     # Validate frozen target/partition/deployment consistency.
     managed_binding_expectation(record)
+    if expected_cluster is not None:
+        if not isinstance(expected_cluster, str) or not expected_cluster.strip():
+            raise ManagedBindingError(
+                "cluster_mismatch", "invalid target cluster id"
+            )
+        route_cluster = expected_cluster.strip()
+        if record.cluster is not None and record.cluster != route_cluster:
+            raise ManagedBindingError(
+                "cluster_mismatch", "cluster context mismatch"
+            )
     pin = _validate_pending_fingerprint(fingerprint)
     when = _now() if now is None else float(now)
     identity = dict(record.deployment_identity)
@@ -1779,6 +1792,7 @@ def pending_host_key_binding_update(
     *,
     fingerprint: str,
     expected_identity: Mapping[str, object] | None = None,
+    expected_cluster: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Sanitized field update for the gateway operator binding flow.
@@ -1790,6 +1804,7 @@ def pending_host_key_binding_update(
         record,
         fingerprint=fingerprint,
         expected_identity=expected_identity,
+        expected_cluster=expected_cluster,
         now=now,
     )
     return {
@@ -5617,6 +5632,7 @@ class JobManager:
         *,
         fingerprint: str,
         expected_identity: Mapping[str, object] | None = None,
+        expected_cluster: str | None = None,
         now: float | None = None,
     ) -> JobRecord:
         """CAS wrapper for the operator-only pending-trust pin binding."""
@@ -5628,6 +5644,7 @@ class JobManager:
                 current,
                 fingerprint=fingerprint,
                 expected_identity=expected_identity,
+                expected_cluster=expected_cluster,
                 now=when,
             )
 

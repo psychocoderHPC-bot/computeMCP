@@ -51,6 +51,16 @@ def _fixture(tmp_path: Path, **kwargs):
     return path, config, target, tokens
 
 
+def _set_route_cluster(config_path: Path, cluster_id: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    marker = "[targets.site]\n"
+    assert marker in text
+    config_path.write_text(
+        text.replace(marker, marker + f'cluster_id = "{cluster_id}"\n', 1),
+        encoding="utf-8",
+    )
+
+
 def _fixture_with_q1_test(tmp_path: Path, **kwargs):
     path = B._write_config(tmp_path, **kwargs)
     text = path.read_text(encoding="utf-8")
@@ -2143,5 +2153,262 @@ async def test_remediation_07_pending_pin_binding_exact_generation_stale_conflic
                     ).deployment_identity["host_key_sha256"] is None
             finally:
                 await env2.gw.stop()
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_pending_adoption_rejects_stale_record_cluster_without_writes(
+    tmp_path,
+):
+    path, _cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    _set_route_cluster(path, "testcluster")
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "cluster-mismatch-pending",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.cluster == "testcluster"
+            assert record.deployment_identity["host_key_sha256"] is None
+
+            def _stale_cluster(current):
+                current.cluster = "foreign-cluster"
+                return current
+
+            stale_update = env.gw.job_store.mutate_record(
+                job_id,
+                expected_revision=record.revision,
+                mutate=_stale_cluster,
+            )
+            assert stale_update.applied
+            assert stale_update.record.cluster == "foreign-cluster"
+
+            record_path = env.gw.job_store.job_dir(job_id) / "job.json"
+            before_config = path.read_bytes()
+            before_record = record_path.read_bytes()
+            with pytest.raises(jobcore.ManagedBindingError) as exc:
+                await env.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=_admin_client(env.gw),
+                )
+            assert exc.value.code == "cluster_mismatch"
+            assert path.read_bytes() == before_config
+            assert record_path.read_bytes() == before_record
+            assert fingerprint.encode() not in before_config
+            unchanged = env.gw.job_store.load_record(job_id)
+            assert unchanged.deployment_identity["host_key_sha256"] is None
+            assert unchanged.host_key_adopted_fingerprint is None
+            assert unchanged.cluster == "foreign-cluster"
+            assert transport.cancel_calls == []
+            observation = await env.gw._managed_observe_dispatch(unchanged)
+            assert observation.code == "cluster_mismatch"
+    finally:
+        await env.gw.stop()
+
+
+@pytest.mark.parametrize("frozen_cluster", ["testcluster", None])
+async def test_remediation_pending_adoption_matching_or_absent_record_cluster_succeeds(
+    tmp_path, frozen_cluster
+):
+    path, _cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    _set_route_cluster(path, "testcluster")
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    backend_calls, _disconnected = _install_backend_spies(env.gw)
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "cluster-compatible-pending",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.cluster == "testcluster"
+            if frozen_cluster is None:
+                def _absent_cluster(current):
+                    current.cluster = None
+                    return current
+
+                dropped = env.gw.job_store.mutate_record(
+                    job_id,
+                    expected_revision=record.revision,
+                    mutate=_absent_cluster,
+                )
+                assert dropped.applied
+                record = dropped.record
+                assert record.cluster is None
+            else:
+                assert record.cluster == frozen_cluster
+
+            env.gw.runtimes["site"].tunnel.mux = _FakeMux()
+            bound = await env.gw.adopt_pending_job_host_key(
+                "site",
+                "q1",
+                "dev",
+                job_id,
+                fingerprint,
+                client=_admin_client(env.gw),
+            )
+            assert bound.deployment_identity["host_key_sha256"] == fingerprint
+            assert bound.host_key_adopted_fingerprint == fingerprint
+            assert bound.cluster == record.cluster
+            assert path.read_text(encoding="utf-8").count(fingerprint) == 1
+            assert env.cfg.targets["site"].host_key_sha256 is None
+            await env.gw._job_connection(bound)
+            call = backend_calls[-1]
+            assert call["target"].container_user == "developer"
+            assert call["target"].host_key_sha256 == fingerprint
+            dialed = env.gw.job_store.load_record(job_id)
+            assert dialed.auth_verified is True
+            assert jobcore.job_readiness(dialed).authenticated_ready is True
+            assert len(transport.submits) == 1
+            await env.gw.backend.disconnect_job(job_id)
+    finally:
+        await env.gw.stop()
+
+
+async def test_remediation_pending_adoption_route_cluster_stale_and_conflict_intact(
+    tmp_path,
+):
+    path, _cfg, _target, tokens = _fixture(
+        tmp_path / "cfg",
+        host_key_check="accept-new",
+        target_pin=False,
+        local_dev_pin=False,
+        accept_new_env_pin=True,
+    )
+    _set_route_cluster(path, "testcluster")
+    fingerprint = "SHA256:" + "E" * 43
+    transport = _BindingQETransport()
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg",
+        config_path=path,
+        tokens_path=tokens,
+        target="site",
+        transport=transport,
+    )
+    try:
+        async with Q.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=Q.auth("token-alpaka"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": "cluster-stale-conflict",
+                },
+            )
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record(job_id)
+            assert record.state == jobcore.READY
+            assert record.cluster == "testcluster"
+            record_path = env.gw.job_store.job_dir(job_id) / "job.json"
+            original_config = path.read_text(encoding="utf-8")
+
+            stale_config = original_config.replace(
+                'container_user = "developer"', 'container_user = "newdev"'
+            )
+            path.write_text(stale_config, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            record_before = record_path.read_bytes()
+            with pytest.raises(jobcore.ManagedBindingError) as exc:
+                await env.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=_admin_client(env.gw),
+                )
+            assert exc.value.code == "stale_generation"
+            assert path.read_text(encoding="utf-8") == stale_config
+            assert fingerprint not in stale_config
+            assert record_path.read_bytes() == record_before
+
+            dev_env_marker = (
+                '[targets.site.queues.q1.environments.dev]\n'
+                'architecture = "x86_64"\n'
+            )
+            assert dev_env_marker in original_config
+            conflict_config = original_config.replace(
+                dev_env_marker,
+                dev_env_marker + f'host_key_sha256 = "{Q.PIN_A}"\n',
+                1,
+            )
+            path.write_text(conflict_config, encoding="utf-8")
+            await env.gw.apply_config(
+                load_config(path, token_file=str(tokens))
+            )
+            record_before = record_path.read_bytes()
+            with pytest.raises(jobcore.ManagedBindingError) as exc2:
+                await env.gw.adopt_pending_job_host_key(
+                    "site",
+                    "q1",
+                    "dev",
+                    job_id,
+                    fingerprint,
+                    client=_admin_client(env.gw),
+                )
+            assert exc2.value.code == "binding_conflict"
+            assert path.read_text(encoding="utf-8") == conflict_config
+            assert fingerprint not in conflict_config
+            assert record_path.read_bytes() == record_before
+            assert env.gw.job_store.load_record(
+                job_id
+            ).deployment_identity["host_key_sha256"] is None
     finally:
         await env.gw.stop()

@@ -2420,6 +2420,37 @@ def test_remediation_07_identity_binding_digest_revision_and_one_time_flag(tmp_p
         )
     assert excinfo.value.code == "invalid_fingerprint"
 
+    # A conflicting route cluster fails closed; matching or absent clusters
+    # still bind.
+    mismatched_cluster = copy.deepcopy(record)
+    mismatched_cluster.cluster = "cluster-other"
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        jobs.bind_pending_host_key(
+            mismatched_cluster,
+            fingerprint=PIN_A,
+            expected_identity=identity,
+            expected_cluster="cluster-1",
+        )
+    assert excinfo.value.code == "cluster_mismatch"
+    matching_cluster = copy.deepcopy(record)
+    matching_cluster.cluster = "cluster-1"
+    matched = jobs.bind_pending_host_key(
+        matching_cluster,
+        fingerprint=PIN_A,
+        expected_identity=identity,
+        expected_cluster="cluster-1",
+    )
+    assert matched.deployment_identity["host_key_sha256"] == PIN_A
+    assert matched.cluster == "cluster-1"
+    absent = jobs.bind_pending_host_key(
+        record,
+        fingerprint=PIN_A,
+        expected_identity=identity,
+        expected_cluster="cluster-1",
+    )
+    assert absent.deployment_identity["host_key_sha256"] == PIN_A
+    assert absent.cluster is None
+
     bound = asyncio.run(
         manager.bind_pending_host_key(
             record.job_id,
