@@ -241,15 +241,6 @@ def validate_target_selector(value: object, field: str = "target") -> str:
         raise _invalid(f"'{field}' must be a valid target or alias name") from exc
 
 
-def _validate_preset(value: object) -> str | None:
-    """Validate a legacy preset selector (legacy non-v2 targets only)."""
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value or "*" in value:
-        raise _invalid("preset must be a non-empty literal name")
-    return value
-
-
 def validate_overrides(overrides: object) -> dict[str, object] | None:
     """Strict structural validation of typed allocation overrides.
 
@@ -414,17 +405,14 @@ def build_plan_body(
     walltime: str | None = None,
     request_id: str | None = None,
     kind: str | None = None,
-    preset: str | None = None,
     supplied: object = None,
 ) -> dict[str, object] | None:
-    """Build the legacy preview/sbatch/shared body with queue/walltime added.
+    """Build the preview/sbatch/shared body with the managed selectors added.
 
-    The legacy override key stays ``set`` so old gateway payload contracts are
-    byte-for-byte preserved when the new options are omitted.  ``environment``
-    is additive and validated with the literal name grammar; ``preset`` is the
-    legacy selector forwarded only for legacy targets (canonical targets and
-    preset aliases reject it before dispatch; closed v2 builders never emit
-    it).
+    The override key stays ``set`` so legacy non-policy gateway payload
+    contracts are byte-for-byte preserved when the managed options are
+    omitted.  ``queue``, ``environment`` and ``walltime`` select a managed
+    config v2 target; the gateway rejects them clearly on a legacy target.
 
     ``supplied`` carries the caller's authoritative set of explicitly supplied
     field names (for example from MCP presence-aware argument models).  A
@@ -485,9 +473,6 @@ def build_plan_body(
         body["kind"] = kind
     elif kind is None and was_supplied("kind"):
         body["kind"] = None
-    preset_v = _validate_preset(preset)
-    if preset_v is not None:
-        body["preset"] = preset_v
     return body or None
 
 

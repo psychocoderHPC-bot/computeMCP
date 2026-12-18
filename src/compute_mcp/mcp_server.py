@@ -793,8 +793,9 @@ def build_server(client: GatewayClient) -> MCPServer:
         per-node container steps and system MPI are deferred (the allocation
         still charges all requested nodes).
         Optional `queue` and `environment` select an authorized managed queue
-        and queue-local environment; optional `walltime` requests a managed
-        duration. Omitting all selectors keeps the legacy payload byte-for-byte.
+        and queue-local environment on a config v2 canonical target; optional
+        `walltime` requests a managed duration. Omitting all selectors keeps
+        the legacy non-policy target payload byte-for-byte.
         `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
         subdirectory for a private job. `request_id` is an idempotency key.
         Queues and environments hidden from this client return the same
@@ -807,7 +808,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         The target route must already be open; neither shared nor private
         start opens a connection or accepts a second factor. New route errors
         carry a stable code and safe message; shared/private submissions on a
-        policy-enabled target never honor raw or nested parameters.
+        managed config v2 target never honor raw or nested parameters.
         """
         supplied = _take_supplied_fields()
         selector = _local_validate(
@@ -886,12 +887,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         multi-node preview reserves all requested nodes; the container and
         relay launch on the first allocated node only (per-node container steps
         and system MPI are deferred). Optional
-        `queue`/`environment`/`walltime` select a managed profile; omitting
-        them preserves the legacy preview. `kind` must be `private` or
-        `shared`. A preview never opens a route, allocates capacity, creates a
-        job or changes configuration. Queue-local environments are resolved by
-        the gateway policy; hidden names are indistinguishable from absent
-        ones.
+        `queue`/`environment`/`walltime` select a managed config v2 target;
+        omitting them preserves the legacy non-policy preview. `kind` must be
+        `private` or `shared`. A preview never opens a route, allocates
+        capacity, creates a job or changes configuration. Queue-local
+        environments are resolved by the gateway policy; hidden names are
+        indistinguishable from absent ones.
 
         `target` may be a physical target name or a granted locked preset
         alias. Only private preview/submit accepts alias selectors; a shared
@@ -962,7 +963,8 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Run one closed, read-only managed Slurm inspection operation.
 
-        `operation` is a closed enum. `queue` is always a configured queue
+        Requires a config-version = 2 canonical Slurm target. `operation` is a
+        closed enum. `queue` is always a configured queue
         alias filter (never a physical partition name); `partition` is always
         a physical Slurm partition name or inventory selector and is accepted
         only by `discover_partitions` and `own_associations`. Any selector not
@@ -1024,9 +1026,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Drafts are generated deterministically by the gateway from a sanitized
         template using authorized discovery inventory; no live configuration
-        is written and no scheduler job is submitted. Optional `environment`
-        selects a permitted v2 source environment; it is rejected on legacy
-        targets. `association` is a closed selector object with one of
+        is written and no scheduler job is submitted. Drafts require a
+        config-version = 2 canonical Slurm source target; optional
+        `environment` selects a permitted source environment.
+        `association` is a closed selector object with one of
         `account`/`use-site-account` and one of `qos`/`use-site-qos`.
         `previous` is a prior draft id (or `{draft_id, revision}` reference)
         for a new immutable revision. Redacted host/key references stay marked

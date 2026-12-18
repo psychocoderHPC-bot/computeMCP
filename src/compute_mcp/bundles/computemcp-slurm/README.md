@@ -68,11 +68,14 @@ fixed interface; there is no generic `EXEC` operation.
 * Scheduler parsing accepts bounded Slurm hostlists (`gpu[01-02,06]`,
   multi-group lists) without expanding ranges, separates `%r` reason text from
   the `%N` node list, and parses then isolates unrelated valid array/step rows
-  (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v3` includes the
+  (`42_1`, `42_[1-9]`, `42.batch`).  `squeue-delimited-v4` and
+  `squeue-binding-v3` use the ASCII unit separator for their fixed projections
+  so pipes in job names or comments cannot shift fields; both include the
   bounded `%k` comment needed to verify durable managed bindings on general
-  `jobs`/`diagnose` rows; `sacct-delimited-v2`, `squeue-binding-v2` and
-  `sacct-binding-v2` complete the v2/v3 projection parser set that replaces
-  the v1 combined-projection parsers.  State normalization maps leading tokens,
+  `jobs`/`diagnose` and binding-recovery rows.  `sinfo-delimited-v2` and
+  `sacct-delimited-v3` cover inventory and accounting, `sacctmgr-delimited-v1`
+  covers association inventory and `sbatch-delimited-v1` covers submission
+  acknowledgment parsing.  State normalization maps leading tokens,
   strips `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`, with
   terminal states `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`, `NODE_FAIL`,
   `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE`; requeue/suspend and
@@ -106,16 +109,17 @@ fixed interface; there is no generic `EXEC` operation.
   acknowledgments and timeouts are inconclusive and never retried.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v1`) and parser version
-  (`computemcp-slurm-ops-parser-v3`) consumed by the gateway, plus
+  (`computemcp-slurm-ops-parser-v4`) consumed by the gateway, plus
   `parser_versions`.  The additive manifest/`--capabilities` fields
   `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2` advertise optional helper
   behavior; `bundle_revision`,
   `helper_protocol` and `min_helper_protocol` stay `1` so legacy helpers,
-  gateways and v1 targets remain compatible.  The gateway verifies the deployed
-  `bundle-manifest.json` over the route connection and rejects an operation
-  whose required capability or parser version is missing/false or mismatched
-  instead of falling back to legacy behavior; `--capabilities` is an operator
+  gateways and legacy non-policy targets remain compatible.  The gateway
+  verifies the deployed `bundle-manifest.json` over the route connection and
+  rejects an operation whose required capability or parser version is
+  missing/false or mismatched instead of falling back to legacy behavior;
+  `--capabilities` is an operator
   diagnostic, not a gateway runtime probe.
 
 ## Queue-local environment deployments (config v2)

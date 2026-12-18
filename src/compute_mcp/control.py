@@ -176,25 +176,6 @@ def _resolve_timeout(
     return DEFAULT_TIMEOUT
 
 
-def _parse_target_value(entry: str, what: str) -> tuple[str, str]:
-    target, sep, value = entry.partition("=")
-    target = target.strip()
-    value = value.strip()
-    if not sep or not target or not value:
-        raise SystemExit(
-            f"malformed {what} {entry!r}: expected TARGET=VALUE"
-        )
-    return target, value
-
-
-def _append_grant_list(
-    bucket: dict, target: str, value: str
-) -> None:
-    bucket.setdefault(target, [])
-    if value not in bucket[target]:
-        bucket[target].append(value)
-
-
 def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
     resource_limits: dict = {}
     for entry in getattr(args, "resource_limits", None) or ():
@@ -215,75 +196,8 @@ def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
     return resource_limits or None
 
 
-def _parse_approval_grants(args: argparse.Namespace) -> dict | None:
-    grants: dict = {}
-    allowed: dict = {}
-    for entry in getattr(args, "allowed_queues", None) or ():
-        target, value = _parse_target_value(entry, "--allowed-queue")
-        _append_grant_list(allowed, target, value)
-    if allowed:
-        grants["allowed_queues"] = allowed
-    queue_limits: dict = {}
-    for entry in getattr(args, "queue_limits", None) or ():
-        target, rest = _parse_target_value(entry, "--queue-limit")
-        queue, sep, raw = rest.rpartition(":")
-        queue = queue.strip()
-        if not sep or not queue:
-            raise SystemExit(
-                f"malformed --queue-limit {entry!r}: expected TARGET=QUEUE=N"
-            )
-        try:
-            limit = int(raw.strip())
-        except ValueError:
-            raise SystemExit(
-                f"malformed --queue-limit {entry!r}: limit must be an integer"
-            ) from None
-        if limit < 0:
-            raise SystemExit(
-                f"malformed --queue-limit {entry!r}: limit must be non-negative"
-            )
-        queue_limits.setdefault(target, {})[queue] = limit
-    if queue_limits:
-        grants["queue_limits"] = queue_limits
-    for body_key, args_attr, flag in (
-        ("slurm_discovery", "slurm_discovery", "--slurm-discovery"),
-        ("slurm_tests", "slurm_tests", "--slurm-test"),
-    ):
-        bucket: dict = {}
-        for entry in getattr(args, args_attr, None) or ():
-            target, value = _parse_target_value(entry, flag)
-            _append_grant_list(bucket, target, value)
-        if bucket:
-            grants[body_key] = bucket
-    shared: dict = {}
-    for entry in getattr(args, "shared_create", None) or ():
-        target, value = _parse_target_value(entry, "--shared-create")
-        lowered = value.lower()
-        if lowered not in ("true", "false"):
-            raise SystemExit(
-                f"malformed --shared-create {entry!r}: expected TARGET=true|false"
-            )
-        shared[target] = lowered == "true"
-    if shared:
-        grants["shared_create"] = shared
-    resource_limits = _parse_resource_limits(args)
-    if resource_limits:
-        grants["resource_limits"] = resource_limits
-    return grants or None
-
-
-def _has_legacy_grant_flags(args: argparse.Namespace) -> bool:
-    return any(
-        bool(getattr(args, attr, None))
-        for attr in (
-            "job_limit",
-            "allowed_queues",
-            "queue_limits",
-            "slurm_discovery",
-            "slurm_tests",
-            "shared_create",
-        )
-    )
+def _has_job_limit_flag(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "job_limit", None))
 
 
 _ACCESS_FLAG_ATTRS = (
@@ -792,45 +706,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--job-limit", dest="job_limit", action="append", default=None,
         metavar="TARGET=N",
-        help="per-target private-job limit for the approved client "
-        "(repeatable), e.g. --job-limit frontier=2 --job-limit juwels=0",
-    )
-    p.add_argument(
-        "--allowed-queue", dest="allowed_queues", action="append", default=None,
-        metavar="TARGET=QUEUE",
-        help="allow a configured queue alias for the approved client (repeatable)",
-    )
-    p.add_argument(
-        "--queue-limit", dest="queue_limits", action="append", default=None,
-        metavar="TARGET=QUEUE=N",
-        help="per-target/per-queue job limit for the approved client (repeatable)",
-    )
-    p.add_argument(
-        "--slurm-discovery", dest="slurm_discovery", action="append", default=None,
-        metavar="TARGET=PARTITION",
-        help="discovery grant for a physical partition (repeatable)",
-    )
-    p.add_argument(
-        "--slurm-test", dest="slurm_tests", action="append", default=None,
-        metavar="TARGET=PARTITION",
-        help="scheduler TEST_ONLY grant for a physical partition (repeatable)",
-    )
-    p.add_argument(
-        "--shared-create", dest="shared_create", action="append", default=None,
-        metavar="TARGET=BOOL",
-        help="explicit shared-job creation grant true|false (repeatable)",
+        help="per-target private-job limit for a legacy (config v1) approved "
+        "client (repeatable), e.g. --job-limit frontier=2 --job-limit "
+        "juwels=0; config v2 approvals use the access tree instead",
     )
     p.add_argument(
         "--resource-limit", dest="resource_limits", action="append", default=None,
         metavar="POOL:KEY=VALUE",
-        help="client resource-pool limit (repeatable), e.g. "
-        "--resource-limit rosi-site:max-active-jobs=2",
+        help="config v2 client resource-pool limit, used with access flags "
+        "(repeatable), e.g. --resource-limit rosi-site:max-active-jobs=2",
     )
     p.add_argument(
         "--access-json", "--access", dest="access_json", default=None,
         metavar="JSON",
-        help="config v2 access tree as a JSON object (cannot mix with legacy "
-        "Slurm grant flags or other --access-* flags)",
+        help="config v2 access tree as a JSON object (cannot mix with "
+        "--job-limit or other --access-* flags)",
     )
     p.add_argument(
         "--access-target", dest="access_target", action="append", default=None,
@@ -977,11 +867,6 @@ def build_parser() -> argparse.ArgumentParser:
         "default environment)",
     )
     p.add_argument(
-        "--preset", default=None, metavar="PRESET",
-        help="deprecated legacy preset selector (legacy targets only; "
-        "rejected on canonical v2 targets)",
-    )
-    p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
         help="root filesystem mode for the shared job",
     )
@@ -1011,16 +896,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--queue", default=None, metavar="QUEUE",
-        help="managed queue alias (policy-enabled/profiled targets)",
+        help="managed queue alias (config v2 canonical targets)",
     )
     p.add_argument(
         "--environment", default=None, metavar="ENVIRONMENT",
         help="queue-local environment (config v2 canonical targets)",
-    )
-    p.add_argument(
-        "--preset", default=None, metavar="PRESET",
-        help="deprecated legacy preset selector (legacy targets only; "
-        "rejected on canonical v2 targets)",
     )
     p.add_argument(
         "--walltime", default=None, metavar="HH:MM:SS",
@@ -1264,26 +1144,6 @@ def build_parser() -> argparse.ArgumentParser:
             "redacted placeholders in the fragment are always rejected)",
         )
 
-    p = sub.add_parser(
-        "config-migrate-environments",
-        help="offline report/candidate generator for config v2 queue-local "
-        "environment migration (no gateway, network or reload)",
-    )
-    p.add_argument(
-        "--config", dest="migrate_config", default=None, metavar="PATH",
-        help="gateway config.toml to analyze (default: global --config)",
-    )
-    p.add_argument(
-        "--output", dest="output_directory", default=None,
-        metavar="NEW_DIRECTORY",
-        help="write the validated candidate gateway.v2.toml into this new or "
-        "empty directory (never overwrites)",
-    )
-    p.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS,
-        help="emit the sanitized migration report as JSON",
-    )
-
     for name, help_ in (
         ("client-connect", "connect every target a client may access"),
         ("client-refresh", "refresh every target a client may access"),
@@ -1402,10 +1262,10 @@ async def _structured_request(
 def _config_preset_aliases(config: GatewayConfig) -> set[str]:
     """Return alias names the loaded local config knows about.
 
-    Works with the Task B/C config objects when present (``preset_definitions``
-    and the frozen snapshot ``presets.definitions``/``grants``) and degrades to
-    an empty set on pre-preset configs.  Only names are read; values and
-    hidden grants are never displayed.
+    Reads names from config v2 preset definitions and the frozen snapshot
+    ``presets.definitions``/``grants``; configurations without presets yield
+    an empty set.  Only names are read; values and hidden grants are never
+    displayed.
     """
     aliases: set[str] = set()
     definitions = getattr(config, "preset_definitions", None)
@@ -1544,55 +1404,6 @@ def _reject_alias_target_keys(
             )
 
 
-def _target_is_canonical_v2(config: GatewayConfig, target: str) -> bool:
-    """True when the loaded local config declares ``target`` as canonical v2.
-
-    Used only to reject legacy preset selectors before any gateway request;
-    the gateway remains the authority for the live configuration.
-    """
-    if getattr(config, "config_version", 1) != 2:
-        return False
-    snapshot = getattr(config, "policy_snapshot", None)
-    targets = getattr(snapshot, "targets", None)
-    if targets is None:
-        return False
-    try:
-        policy = targets.get(target)
-    except AttributeError:
-        return False
-    return bool(policy is not None and getattr(policy, "queues", None))
-
-
-def _reject_canonical_preset(
-    config: GatewayConfig, target: str, preset: str | None
-) -> None:
-    """Reject a legacy preset on a canonical v2 target before HTTP dispatch.
-
-    On legacy targets the selector is forwarded unchanged with a deprecation
-    notice; it is never dropped and replaced by a default submission.
-    """
-    if preset is None:
-        return
-    if _target_is_canonical_v2(config, target) or _is_alias_selector(
-        config, target
-    ):
-        _fail_structured(
-            {
-                "code": "invalid_request",
-                "message": (
-                    "preset selectors are not supported on canonical targets "
-                    "or preset aliases; use --queue and --environment or a "
-                    "granted alias selector"
-                ),
-            },
-            code=2,
-        )
-    print(
-        "warning: --preset is deprecated; legacy preset selector preserved",
-        file=sys.stderr,
-    )
-
-
 def _checked_selector(value: object, field: str = "target") -> str:
     try:
         return validate_target_selector(value, field)
@@ -1643,16 +1454,19 @@ async def _run(args: argparse.Namespace) -> int:
             _emit(args, body, _render_enrollments)
         elif cmd == "approve":
             access_present = _has_access_grant_flags(args)
-            if access_present and _has_legacy_grant_flags(args):
+            if access_present and _has_job_limit_flag(args):
                 raise SystemExit(
-                    "cannot mix config v2 access grant flags with legacy "
-                    "Slurm grant flags"
+                    "cannot mix config v2 access grant flags with --job-limit"
+                )
+            resource_limits = _parse_resource_limits(args)
+            if not access_present and resource_limits is not None:
+                raise SystemExit(
+                    "--resource-limit requires config v2 access grant flags"
                 )
             payload: dict = {}
             if access_present:
                 from .enrollment import EnrollmentError, normalize_enrollment_grants
 
-                resource_limits = _parse_resource_limits(args)
                 access_tree = _parse_access_flags(args)
                 try:
                     normalized = normalize_enrollment_grants(
@@ -1669,20 +1483,9 @@ async def _run(args: argparse.Namespace) -> int:
                     limits = parse_job_limits(args.job_limit)
                 except ConfigError as exc:
                     raise SystemExit(str(exc)) from None
-                grants = _parse_approval_grants(args)
                 if limits:
                     payload["job_limits"] = limits
-                if grants:
-                    payload.update(grants)
-            for key in (
-                "access",
-                "job_limits",
-                "allowed_queues",
-                "queue_limits",
-                "slurm_discovery",
-                "slurm_tests",
-                "shared_create",
-            ):
+            for key in ("access", "job_limits"):
                 _reject_alias_target_keys(
                     config,
                     payload.get(key),
@@ -1779,9 +1582,6 @@ async def _run(args: argparse.Namespace) -> int:
                 _emit_route(args, body)
         elif cmd == "target-shared":
             target = _checked_selector(args.target)
-            _reject_canonical_preset(
-                config, target, getattr(args, "preset", None)
-            )
             _reject_alias_surface(
                 config, target, command=cmd,
                 client_id=getattr(args, "client", None),
@@ -1792,7 +1592,6 @@ async def _run(args: argparse.Namespace) -> int:
                     shared_preview = _preview_body(
                         overrides, args.root_mode, args.clean_home,
                         environment=getattr(args, "environment", None),
-                        preset=getattr(args, "preset", None),
                     )
                     shared_submit = None
                 else:
@@ -1800,7 +1599,6 @@ async def _run(args: argparse.Namespace) -> int:
                     shared_submit = _submit_body(
                         None, overrides, args.root_mode, args.clean_home, None,
                         environment=getattr(args, "environment", None),
-                        preset=getattr(args, "preset", None),
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -1824,9 +1622,6 @@ async def _run(args: argparse.Namespace) -> int:
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
             target = _checked_selector(args.target)
-            _reject_canonical_preset(
-                config, target, getattr(args, "preset", None)
-            )
             overrides = _parse_overrides(args.overrides)
             try:
                 if args.dry_run:
@@ -1835,7 +1630,6 @@ async def _run(args: argparse.Namespace) -> int:
                         queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
-                        preset=getattr(args, "preset", None),
                     )
                 else:
                     payload = _submit_body(
@@ -1843,7 +1637,6 @@ async def _run(args: argparse.Namespace) -> int:
                         args.request_id, queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
-                        preset=getattr(args, "preset", None),
                     )
             except InterfaceError as exc:
                 _fail_structured(exc.to_dict(), code=2)
@@ -2107,7 +1900,6 @@ def _submit_body(
     queue: str | None = None,
     environment: str | None = None,
     walltime: str | None = None,
-    preset: str | None = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
@@ -2122,7 +1914,6 @@ def _submit_body(
         environment=environment,
         walltime=walltime,
         request_id=request_id,
-        preset=preset,
     )
     result = dict(body) if body else {}
     if factor is not None:
@@ -2138,7 +1929,6 @@ def _preview_body(
     queue: str | None = None,
     environment: str | None = None,
     walltime: str | None = None,
-    preset: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
@@ -2154,7 +1944,6 @@ def _preview_body(
         queue=queue,
         environment=environment,
         walltime=walltime,
-        preset=preset,
     )
 
 
@@ -2934,105 +2723,8 @@ def _run_installer_local(args: argparse.Namespace) -> int:
     return 0
 
 
-def _migration_text(value: object) -> str:
-    """Strip terminal control characters from a report field for display."""
-    text = "" if value is None else str(value)
-    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
-
-
-def _render_migration_report(report) -> str:
-    lines = [
-        f"status: {report.status}",
-        f"source_config: {_migration_text(report.source_config)}",
-    ]
-    if report.output_directory is not None:
-        lines.append(
-            f"output_directory: {_migration_text(report.output_directory)}"
-        )
-    lines.append(
-        f"writes_performed: {'true' if report.writes_performed else 'false'}"
-    )
-    if report.generated_files:
-        lines.append("generated_files:")
-        for path in report.generated_files:
-            lines.append(f"  {_migration_text(path)}")
-    else:
-        lines.append("generated_files: -")
-    if report.issues:
-        lines.append("issues:")
-        for issue in report.issues:
-            location = []
-            for key in ("target", "client", "queue", "environment", "path"):
-                value = getattr(issue, key, None)
-                if value:
-                    location.append(f"{key}={_migration_text(value)}")
-            suffix = f" ({', '.join(location)})" if location else ""
-            lines.append(
-                f"  [{issue.severity}] {issue.code}: "
-                f"{_migration_text(issue.message)}{suffix}"
-            )
-            hint = getattr(issue, "hint", None)
-            if hint:
-                lines.append(f"    hint: {_migration_text(hint)}")
-    else:
-        lines.append("issues: -")
-    if report.comparisons:
-        lines.append("comparisons:")
-        for item in report.comparisons:
-            lines.append(
-                f"  client={_migration_text(item.client)} "
-                f"target={_migration_text(item.target)} "
-                f"queue={_migration_text(item.queue or '-')} "
-                f"environment={_migration_text(item.environment or '-')} "
-                f"equal={'yes' if item.equal else 'no'} "
-                f"old_plan_digest={_migration_text(item.old_plan_digest or '-')} "
-                f"new_plan_digest={_migration_text(item.new_plan_digest or '-')}"
-            )
-            for difference in item.differences:
-                lines.append(
-                    f"    difference: {_migration_text(difference)}"
-                )
-            for change in item.path_changes:
-                lines.append(f"    path_change: {_migration_text(change)}")
-    else:
-        lines.append("comparisons: -")
-    return "\n".join(lines)
-
-
-def _run_config_migrate(args: argparse.Namespace) -> int:
-    """Offline v1 -> v2 migration report/candidate generator (no gateway)."""
-    from .slurm_migrate import migrate_config, plan_environment_migration
-
-    config_path = getattr(args, "migrate_config", None) or args.config
-    output = getattr(args, "output_directory", None)
-    try:
-        if output is not None:
-            report = migrate_config(
-                Path(config_path), output_dir=Path(output), write=True
-            )
-        else:
-            report = plan_environment_migration(Path(config_path))
-    except (ConfigError, ValueError, OSError) as exc:
-        code = "invalid_config" if isinstance(exc, ConfigError) else "migration_failed"
-        print(
-            json.dumps(
-                {"error": {"code": code, "message": str(exc)[:500]}},
-                sort_keys=True,
-            ),
-            file=sys.stderr,
-        )
-        return 1
-    if getattr(args, "json", False):
-        print(json.dumps(report.to_dict(), sort_keys=True))
-    else:
-        print(_render_migration_report(report))
-    return 0 if report.status == "ok" else 1
-
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if getattr(args, "command", None) == "config-migrate-environments":
-        return _run_config_migrate(args)
     if getattr(args, "command", None) == "draft-export":
         return _run_draft_export(args)
     if getattr(args, "command", None) in ("installer-preview", "installer-apply"):

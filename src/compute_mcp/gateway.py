@@ -163,6 +163,17 @@ _AUDITED_SUFFIXES = (
     "/connect",
     "/refresh",
 )
+_LEGACY_POLICY_BODY_KEYS = (
+    "queue",
+    "environment",
+    "walltime",
+    "kind",
+    "preset",
+    "presets",
+    "default-preset",
+    "default_preset",
+    "bindings",
+)
 
 _SLURM_REMOTE_AUDIT: contextvars.ContextVar[dict[str, Any] | None] = (
     contextvars.ContextVar("compute_mcp_slurm_remote_audit", default=None)
@@ -1941,16 +1952,14 @@ class Gateway:
     def _policy_enabled_target(self, name: str) -> bool:
         """Whether this target uses managed submission/shared semantics.
 
-        Targets with only read-only policy fields (inspection, discovery,
-        tests, cluster identity) keep the legacy submit and shared-job path.
+        Policy-managed behavior requires ``config-version = 2``; legacy
+        non-policy targets keep the upstream submit and shared-job path.
         """
+        if not self._is_v2_config():
+            return False
         target = self.config.targets.get(name)
         if target is None:
             return False
-        if policy_enables_managed_submit(
-            getattr(target, "slurm_policy", None)
-        ):
-            return True
         policy = self._policy_snapshot().targets.get(name)
         if policy_enables_managed_submit(policy):
             return True
@@ -2239,24 +2248,24 @@ class Gateway:
         if name not in self.config.targets:
             raise web.HTTPNotFound(text="unknown target")
 
-    def _reject_canonical_preset(
-        self, name: str, body: Mapping[str, Any]
-    ) -> None:
-        """Reject legacy preset selectors on canonical v2 targets pre-dispatch."""
-        if not self._is_canonical_v2_target(name):
-            return
-        for marker in ("preset", "presets", "default-preset", "default_preset"):
-            if marker in body:
+    def _reject_legacy_policy_body(self, body: Mapping[str, Any]) -> None:
+        """Reject policy-only request keys on a legacy non-policy target."""
+        for key in _LEGACY_POLICY_BODY_KEYS:
+            if key in body and body[key] is not None:
                 raise PolicyError(
                     "invalid_request",
-                    "preset selectors are not supported on canonical targets",
+                    f"'{key}' requires config-version = 2 "
+                    "(managed Slurm policy is available only in config v2)",
                 )
-        bindings = body.get("bindings")
-        if bindings is not None or "bindings" in body:
-            raise PolicyError(
-                "invalid_request",
-                "legacy bindings are not supported on canonical targets",
-            )
+
+    def _require_managed_slurm_target(self, name: str, feature: str) -> None:
+        """Reject policy-only Slurm routes on a legacy non-policy target."""
+        if self._is_canonical_v2_target(name):
+            return
+        raise PolicyError(
+            "unsupported",
+            f"{feature} requires a config-version = 2 canonical Slurm target",
+        )
 
     @staticmethod
     def _body_environment(body: Mapping[str, Any]) -> str | None:
@@ -2404,42 +2413,26 @@ class Gateway:
             override_map = {}
         else:
             raise PolicyError("invalid_request", "overrides must be an object")
-        canonical = self._is_canonical_v2_target(name)
-        if canonical:
-            # The canonical resolver owns the effective root mode, account and
-            # deployment home layout.  Never inject target defaults as request
-            # overrides (a local/recipe fixed root mode would conflict) and
-            # validate a clean_home selection as a relative private subpath.
-            if kind == "shared":
-                plan_root = root_mode
-                plan_home = (
-                    self._resolve_clean_home(clean_home)
-                    if clean_home is not None
-                    else None
-                )
-            else:
-                plan_root = root_mode
-                source_home = (
-                    clean_home if clean_home is not None else target.clean_home
-                )
-                plan_home = (
-                    self._resolve_clean_home(source_home)
-                    if source_home is not None
-                    else None
-                )
-        elif kind == "shared":
+        # The canonical v2 resolver owns the effective root mode, account and
+        # deployment home layout.  Never inject target defaults as request
+        # overrides (a local/recipe fixed root mode would conflict) and
+        # validate a clean_home selection as a relative private subpath.
+        if kind == "shared":
             plan_root = root_mode
-            if clean_home is not None:
-                plan_home = self._resolve_clean_home(
-                    clean_home, target=target, client_id=principal
-                )
-            else:
-                plan_home = None
+            plan_home = (
+                self._resolve_clean_home(clean_home)
+                if clean_home is not None
+                else None
+            )
         else:
-            plan_root = root_mode if root_mode is not None else target.root_mode
-            source_home = clean_home if clean_home is not None else target.clean_home
-            plan_home = self._resolve_clean_home(
-                source_home, target=target, client_id=principal
+            plan_root = root_mode
+            source_home = (
+                clean_home if clean_home is not None else target.clean_home
+            )
+            plan_home = (
+                self._resolve_clean_home(source_home)
+                if source_home is not None
+                else None
             )
         extra = self._preset_plan_extra_kwargs(supplied_fields, raw_supplied)
         return PlanInput(
@@ -2670,57 +2663,40 @@ class Gateway:
         )
         if client_policy is None:
             return False
-        if getattr(snapshot, "config_version", 1) == 2:
-            if record.target not in getattr(client_policy, "access", {}):
-                return False
-            if policy is None or not policy.queues:
-                return True
-            environment = getattr(record, "environment", None)
-            if record.queue is not None:
-                if not queue_visible(
-                    snapshot, client.client_id, record.target, record.queue
-                ):
-                    return False
-                if environment is not None and not environment_granted(
-                    client_policy, record.target, record.queue, environment
-                ):
-                    return False
-                return True
-            if record.partition is not None:
-                aliases = [
-                    alias
-                    for alias in policy.queues
-                    if queue_visible(
-                        snapshot, client.client_id, record.target, alias
-                    )
-                    and policy.queues[alias].partition == record.partition
-                ]
-                if not aliases:
-                    return False
-                if environment is not None:
-                    return any(
-                        environment_granted(
-                            client_policy, record.target, alias, environment
-                        )
-                        for alias in aliases
-                    )
-                return True
+        if record.target not in getattr(client_policy, "access", {}):
             return False
-        if policy is None:
-            return False
-        if not policy.queues:
+        if policy is None or not policy.queues:
             return True
-        allowed = client_policy.allowed_queues.get(record.target, frozenset())
-        if not allowed:
-            return False
+        environment = getattr(record, "environment", None)
         if record.queue is not None:
-            return record.queue in allowed and record.queue in policy.queues
+            if not queue_visible(
+                snapshot, client.client_id, record.target, record.queue
+            ):
+                return False
+            if environment is not None and not environment_granted(
+                client_policy, record.target, record.queue, environment
+            ):
+                return False
+            return True
         if record.partition is not None:
-            return any(
-                alias in policy.queues
+            aliases = [
+                alias
+                for alias in policy.queues
+                if queue_visible(
+                    snapshot, client.client_id, record.target, alias
+                )
                 and policy.queues[alias].partition == record.partition
-                for alias in allowed
-            )
+            ]
+            if not aliases:
+                return False
+            if environment is not None:
+                return any(
+                    environment_granted(
+                        client_policy, record.target, alias, environment
+                    )
+                    for alias in aliases
+                )
+            return True
         return False
 
     def _job_record_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
@@ -2733,31 +2709,25 @@ class Gateway:
                 return False
             snapshot = self._policy_snapshot()
             policy = snapshot.targets.get(record.target)
-            if getattr(snapshot, "config_version", 1) == 2:
-                client_policy = snapshot.clients.get(
-                    client.client_id if client is not None else ""
-                )
-                if client_policy is None:
-                    return False
-                if policy is None or not policy.queues:
-                    return True
-                if policy.shared_queue is None:
-                    return False
-                if record.queue != policy.shared_queue:
-                    return False
-                if not shared_use_granted(
-                    client_policy, record.target, policy.shared_queue
-                ):
-                    return False
-                environment = getattr(record, "environment", None)
-                if environment is not None and not environment_granted(
-                    client_policy, record.target, policy.shared_queue, environment
-                ):
-                    return False
+            client_policy = snapshot.clients.get(
+                client.client_id if client is not None else ""
+            )
+            if client_policy is None:
+                return False
+            if policy is None or not policy.queues:
                 return True
-            if policy is not None and policy.queues and policy.shared_queue is not None:
-                if record.queue is not None:
-                    return record.queue == policy.shared_queue
+            if policy.shared_queue is None:
+                return False
+            if record.queue != policy.shared_queue:
+                return False
+            if not shared_use_granted(
+                client_policy, record.target, policy.shared_queue
+            ):
+                return False
+            environment = getattr(record, "environment", None)
+            if environment is not None and not environment_granted(
+                client_policy, record.target, policy.shared_queue, environment
+            ):
                 return False
             return True
         return self._private_job_visible(client, record)
@@ -2798,7 +2768,11 @@ class Gateway:
     def _quota_remaining(
         self, snapshot, principal: str, plan, *, records: Any = None
     ) -> dict[str, Any]:
-        client_cfg = snapshot.config.clients.get(principal)
+        if getattr(snapshot, "config_version", 1) != 2:
+            raise PolicyError(
+                "invalid_request",
+                "managed quota calculation requires config-version = 2",
+            )
         if records is None:
             records_list: list[Any]
             if self.job_store is not None:
@@ -2824,106 +2798,78 @@ class Gateway:
             if record.state != jobcore.TERMINAL and getattr(record, "charged", True)
         ]
         result: dict[str, Any] = {}
-        is_v2 = getattr(snapshot, "config_version", 1) == 2
+        from .slurm_policy import queue_access
+
         client_policy = snapshot.clients.get(principal)
         preset_alias = getattr(plan, "preset_alias", None)
         if not isinstance(preset_alias, str) or not preset_alias:
             preset_alias = None
-        if is_v2:
-            from .slurm_policy import queue_access
-
-            limit = (
-                effective_target_max_jobs(client_policy, plan.target)
-                if client_policy is not None
-                else 0
-            )
-            used = sum(
-                1
-                for record in active
-                if record.kind == "private"
-                and record.owner_client_id == principal
-                and record.target == plan.target
-            )
-            result["job_slots"] = max(0, int(limit) - int(used))
-            if preset_alias is not None:
-                grant = self._preset_grant(snapshot, principal, preset_alias)
-                if grant is not None:
-                    alias_used = sum(
-                        1
-                        for record in active
-                        if record.kind == "private"
-                        and record.owner_client_id == principal
-                        and getattr(record, "preset_alias", None)
-                        == preset_alias
-                    )
-                    max_jobs = int(getattr(grant, "max_jobs", 0))
-                    result["preset_slots"] = {
-                        "alias": preset_alias,
-                        "max_jobs": max_jobs,
-                        "used": int(alias_used),
-                        "remaining": max(0, max_jobs - int(alias_used)),
-                    }
-            if plan.queue is not None and client_policy is not None:
-                direct_queue_entry = (
-                    queue_access(client_policy, plan.target, plan.queue)
-                    if preset_alias is not None
-                    else True
+        limit = (
+            effective_target_max_jobs(client_policy, plan.target)
+            if client_policy is not None
+            else 0
+        )
+        used = sum(
+            1
+            for record in active
+            if record.kind == "private"
+            and record.owner_client_id == principal
+            and record.target == plan.target
+        )
+        result["job_slots"] = max(0, int(limit) - int(used))
+        if preset_alias is not None:
+            grant = self._preset_grant(snapshot, principal, preset_alias)
+            if grant is not None:
+                alias_used = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and getattr(record, "preset_alias", None)
+                    == preset_alias
                 )
-                if preset_alias is None or direct_queue_entry is not None:
-                    qlimit = effective_queue_max_jobs(
-                        client_policy, plan.target, plan.queue
-                    )
-                    used_q = sum(
-                        1
-                        for record in active
-                        if record.kind == "private"
-                        and record.owner_client_id == principal
-                        and record.target == plan.target
-                        and record.queue == plan.queue
-                    )
-                    result["queue_slots"] = max(0, int(qlimit) - int(used_q))
-                if plan.environment is not None:
-                    elimit = environment_limit(
-                        client_policy, plan.target, plan.environment
-                    )
-                    if elimit is not None:
-                        used_e = sum(
-                            1
-                            for record in active
-                            if record.kind == "private"
-                            and record.owner_client_id == principal
-                            and record.target == plan.target
-                            and getattr(record, "environment", None)
-                            == plan.environment
-                        )
-                        result["environment_slots"] = max(
-                            0, int(elimit) - int(used_e)
-                        )
-        else:
-            if client_cfg is not None:
-                limit = client_cfg.job_limit(plan.target)
-                used = sum(
+                max_jobs = int(getattr(grant, "max_jobs", 0))
+                result["preset_slots"] = {
+                    "alias": preset_alias,
+                    "max_jobs": max_jobs,
+                    "used": int(alias_used),
+                    "remaining": max(0, max_jobs - int(alias_used)),
+                }
+        if plan.queue is not None and client_policy is not None:
+            direct_queue_entry = (
+                queue_access(client_policy, plan.target, plan.queue)
+                if preset_alias is not None
+                else True
+            )
+            if preset_alias is None or direct_queue_entry is not None:
+                qlimit = effective_queue_max_jobs(
+                    client_policy, plan.target, plan.queue
+                )
+                used_q = sum(
                     1
                     for record in active
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
+                    and record.queue == plan.queue
                 )
-                result["job_slots"] = max(0, int(limit) - int(used))
-            if plan.queue is not None and client_policy is not None:
-                qlimit = client_policy.queue_limits.get(plan.target, {}).get(
-                    plan.queue
+                result["queue_slots"] = max(0, int(qlimit) - int(used_q))
+            elimit = environment_limit(
+                client_policy, plan.target, plan.environment
+            )
+            if elimit is not None:
+                used_e = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and getattr(record, "environment", None)
+                    == plan.environment
                 )
-                if qlimit is not None:
-                    used_q = sum(
-                        1
-                        for record in active
-                        if record.kind == "private"
-                        and record.owner_client_id == principal
-                        and record.target == plan.target
-                        and record.queue == plan.queue
-                    )
-                    result["queue_slots"] = max(0, int(qlimit) - int(used_q))
+                result["environment_slots"] = max(
+                    0, int(elimit) - int(used_e)
+                )
         policy = snapshot.targets.get(plan.target)
         pool_id = policy.resource_pool if policy is not None else None
         if pool_id:
@@ -2948,7 +2894,7 @@ class Gateway:
                         if getattr(record, "legacy", False) or getattr(record, "resources", None) is None:
                             unpriced = True
                             break
-                        if is_v2 and (
+                        if (
                             getattr(record, "schema_version", 2) < 3
                             or getattr(record, "environment", None) is None
                         ):
@@ -3058,12 +3004,6 @@ class Gateway:
                 and int(remaining["environment_slots"]) <= 0
             ):
                 return False
-        elif getattr(plan, "environment", None) is None:
-            # Legacy profiled shared jobs consume the legacy queue limit;
-            # canonical v2 shared jobs count physically only and stay separate
-            # from the displayed private max-jobs counters.
-            if "queue_slots" in remaining and int(remaining["queue_slots"]) <= 0:
-                return False
         pool = remaining.get("pool")
         if isinstance(pool, Mapping):
             rem = pool.get("remaining")
@@ -3110,18 +3050,17 @@ class Gateway:
         else:
             env = {"COMPUTEMCP_SYSTEM": target.name}
             env.update(_container_env_fields(target))
-        if getattr(plan, "environment", None) is not None:
-            extra = self._environment_settings_for_plan(
-                derived,
-                plan,
-                principal=(
-                    principal
-                    if principal is not None
-                    else getattr(plan, "principal", None)
-                ),
-                kind=kind if kind is not None else getattr(plan, "kind", None),
-            )
-            env.update(extra)
+        extra = self._environment_settings_for_plan(
+            derived,
+            plan,
+            principal=(
+                principal
+                if principal is not None
+                else getattr(plan, "principal", None)
+            ),
+            kind=kind if kind is not None else getattr(plan, "kind", None),
+        )
+        env.update(extra)
         return env
 
     def _sanitized_preview_env(
@@ -3135,17 +3074,12 @@ class Gateway:
                 kind=getattr(plan, "kind", None),
             )
         )
-        if getattr(plan, "environment", None) is not None:
-            # Protected v2 layout paths, operator hooks and raw storage/home
-            # roots never reach agents through previews.
-            env = sanitize_environment_settings(env, keep_hooks=False)
-            for key in ("COMPUTEMCP_STORAGE_ROOT", "COMPUTEMCP_HOST_HOME"):
-                if key in env:
-                    env[key] = ""
-            return env
-        # Raw operator provisioning hooks are never exposed in previews.
-        if env.get("COMPUTEMCP_PROVISION_ENV"):
-            env["COMPUTEMCP_PROVISION_ENV"] = ""
+        # Protected v2 layout paths, operator hooks and raw storage/home
+        # roots never reach agents through previews.
+        env = sanitize_environment_settings(env, keep_hooks=False)
+        for key in ("COMPUTEMCP_STORAGE_ROOT", "COMPUTEMCP_HOST_HOME"):
+            if key in env:
+                env[key] = ""
         return env
 
     def _register_managed_plan(
@@ -3296,24 +3230,23 @@ class Gateway:
                 "plan_invalid",
                 "managed provisioning environment is incomplete",
             )
-        if getattr(plan, "environment", None) is not None:
-            required_v2 = (
-                "COMPUTEMCP_QUEUE",
-                "COMPUTEMCP_ENVIRONMENT",
-                "COMPUTEMCP_DEPLOYMENT_ID",
-                "COMPUTEMCP_RECIPE_BUILD_REVISION",
-                "COMPUTEMCP_ENVIRONMENT_DIR",
-                "COMPUTEMCP_IMAGE_DIR",
-                "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
-                "COMPUTEMCP_HOME_BASE",
-                "COMPUTEMCP_SSH_USER",
-                "COMPUTEMCP_ROOT_MODE",
+        required_v2 = (
+            "COMPUTEMCP_QUEUE",
+            "COMPUTEMCP_ENVIRONMENT",
+            "COMPUTEMCP_DEPLOYMENT_ID",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION",
+            "COMPUTEMCP_ENVIRONMENT_DIR",
+            "COMPUTEMCP_IMAGE_DIR",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+            "COMPUTEMCP_HOME_BASE",
+            "COMPUTEMCP_SSH_USER",
+            "COMPUTEMCP_ROOT_MODE",
+        )
+        if any(key not in env for key in required_v2):
+            raise PolicyError(
+                "managed_settings_invalid",
+                "environment provisioning settings are incomplete",
             )
-            if any(key not in env for key in required_v2):
-                raise PolicyError(
-                    "managed_settings_invalid",
-                    "environment provisioning settings are incomplete",
-                )
         settings = {str(key): str(value) for key, value in env.items()}
         system = target.name
         state_dir = f"{storage_root}/{system}/state/jobs/{record.job_id}"
@@ -3335,17 +3268,16 @@ class Gateway:
                 "COMPUTEMCP_SYSTEM": system,
             }
         )
-        if getattr(plan, "environment", None) is not None:
-            # The resolved queue-local deployment settings win over the legacy
-            # target defaults above (account, root mode, clean image, paths).
-            settings.update(
-                self._environment_settings_for_plan(
-                    target,
-                    plan,
-                    principal=record.owner_client_id,
-                    kind=record.kind,
-                )
+        # The resolved queue-local deployment settings win over the base
+        # target defaults above (account, root mode, clean image, paths).
+        settings.update(
+            self._environment_settings_for_plan(
+                target,
+                plan,
+                principal=record.owner_client_id,
+                kind=record.kind,
             )
+        )
         for key, value in settings.items():
             if "\x00" in key or "\x00" in value or "\r" in value:
                 raise PolicyError(
@@ -3635,15 +3567,14 @@ class Gateway:
             self._policy_snapshot().revision
         ):
             raise jobcore.SchedulerRejected("stale_policy")
-        if getattr(plan, "environment", None) is not None:
-            try:
-                await self._require_environment_support(record.target, plan)
-                if self._settings_require_build_manifest_v2(record.settings):
-                    await self._require_build_manifest_support(
-                        record.target, plan
-                    )
-            except PolicyError as exc:
-                raise jobcore.SchedulerRejected("operator_action_required") from exc
+        try:
+            await self._require_environment_support(record.target, plan)
+            if self._settings_require_build_manifest_v2(record.settings):
+                await self._require_build_manifest_support(
+                    record.target, plan
+                )
+        except PolicyError as exc:
+            raise jobcore.SchedulerRejected("operator_action_required") from exc
         try:
             await self._require_stdout_stderr_capability(record.target)
         except PolicyError as exc:
@@ -6299,29 +6230,17 @@ class Gateway:
                     "preset_lock_digest": preset_lock_digest,
                 }
             )
-        canonical = self._is_canonical_v2_target(physical_name)
-        effective_root = (
-            (plan.root_mode or target.root_mode)
-            if plan.environment is not None
-            else (root_mode or target.root_mode)
-        )
-        if canonical:
-            if kind == "shared":
-                home = None
-            else:
-                source_home = (
-                    clean_home if clean_home is not None else target.clean_home
-                )
-                home = (
-                    self._resolve_clean_home(source_home)
-                    if source_home is not None
-                    else None
-                )
+        effective_root = plan.root_mode or target.root_mode
+        if kind == "shared":
+            home = None
         else:
-            home = self._resolve_clean_home(
-                clean_home if clean_home is not None else target.clean_home,
-                target=target,
-                client_id=plan.principal,
+            source_home = (
+                clean_home if clean_home is not None else target.clean_home
+            )
+            home = (
+                self._resolve_clean_home(source_home)
+                if source_home is not None
+                else None
             )
         store_snapshot: jobcore.JobStoreSnapshot | None = None
         state_unavailable = False
@@ -6373,26 +6292,24 @@ class Gateway:
             if isinstance(remaining.get("preset_slots"), Mapping)
             else None
         )
-        usage: dict[str, Any] | None = None
-        if plan.environment is not None:
-            if state_unavailable:
-                usage = jobcore.unavailable_usage_report()
-            elif store_snapshot is not None:
-                usage_records = (
-                    store_snapshot
-                    if isinstance(store_snapshot, jobcore.JobStoreSnapshot)
-                    else record_list
-                )
-                usage = jobcore.usage_report(
-                    snapshot,
-                    usage_records,
-                    plan.principal,
-                    physical_name,
-                )
-            else:
-                usage = jobcore.usage_report(
-                    snapshot, [], plan.principal, physical_name
-                )
+        if state_unavailable:
+            usage = jobcore.unavailable_usage_report()
+        elif store_snapshot is not None:
+            usage_records = (
+                store_snapshot
+                if isinstance(store_snapshot, jobcore.JobStoreSnapshot)
+                else record_list
+            )
+            usage = jobcore.usage_report(
+                snapshot,
+                usage_records,
+                plan.principal,
+                physical_name,
+            )
+        else:
+            usage = jobcore.usage_report(
+                snapshot, [], plan.principal, physical_name
+            )
         rendered = plan.rendered
         script = rendered.sbatch_script or b""
         allocation_args = summary.get("args") or {}
@@ -6449,20 +6366,19 @@ class Gateway:
         }
         if "queue_limits" in summary:
             result["queue_limits"] = summary["queue_limits"]
-        if plan.environment is not None:
-            result.update(
-                {
-                    "environment": plan.environment,
-                    "deployment_id": plan.deployment_id,
-                    "deployment_digest": plan.deployment_digest,
-                    "recipe_build_revision": plan.recipe_build_revision,
-                    "defaults_origin": dict(plan.defaults_origin),
-                    "requested_selectors": summary.get(
-                        "requested_selectors", {}
-                    ),
-                    "usage": usage,
-                }
-            )
+        result.update(
+            {
+                "environment": plan.environment,
+                "deployment_id": plan.deployment_id,
+                "deployment_digest": plan.deployment_digest,
+                "recipe_build_revision": plan.recipe_build_revision,
+                "defaults_origin": dict(plan.defaults_origin),
+                "requested_selectors": summary.get(
+                    "requested_selectors", {}
+                ),
+                "usage": usage,
+            }
+        )
         return result
 
     def preview_target(
@@ -6521,25 +6437,17 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
             )
-        if environment is not None:
-            raise PolicyError(
-                "invalid_request",
-                "environment selection is not supported for this target",
-            )
-        if queue is not None or walltime is not None:
-            principal = self._principal_for_managed(client)
-            resolve_effective_plan(
-                self._policy_snapshot(),
-                PlanInput(
-                    principal=principal,
-                    target=name,
-                    kind="private",
-                    queue=queue,
-                    walltime=walltime,
-                    overrides=dict(overrides or {}),
-                ),
-                mode="preview",
-            )
+        for key, value in (
+            ("queue", queue),
+            ("environment", environment),
+            ("walltime", walltime),
+        ):
+            if value is not None:
+                raise PolicyError(
+                    "invalid_request",
+                    f"'{key}' requires config-version = 2 "
+                    "(managed Slurm policy is available only in config v2)",
+                )
         plan, provision_env = self._resolve_allocation(target, overrides)
         sbatch, srun = render_args(target, plan)
         summary = plan_summary(target, plan)
@@ -7389,9 +7297,10 @@ class Gateway:
     ) -> TargetConfig:
         """Serialize first contact with route changes and concurrent dedicated dials.
 
-        Legacy/v1 targets write the target-table pin exactly as before.  For
-        config v2 canonical targets the pin is written only to the explicitly
-        selected queue-local environment table through the C1F write-back API;
+        Legacy non-policy targets write the target-table pin exactly as
+        before.  For config v2 canonical targets the pin is written only to the
+        explicitly selected queue-local environment table through the C1F
+        write-back API;
         missing or ambiguous context fails closed and never falls back to a
         target/recipe pin.
         """
@@ -8218,12 +8127,15 @@ class Gateway:
             )
         if queue is not None:
             raise PolicyError(
-                "not_found", "the requested object is not available"
+                "invalid_request",
+                "'queue' requires config-version = 2 "
+                "(managed Slurm policy is available only in config v2)",
             )
         if environment is not None:
             raise PolicyError(
                 "invalid_request",
-                "environment selection is not supported for this target",
+                "'environment' requires config-version = 2 "
+                "(managed Slurm policy is available only in config v2)",
             )
         self._require_live_route(name, "target-shared")
         manager = self._ensure_jobs()
@@ -8475,7 +8387,8 @@ class Gateway:
         if queue is not None or walltime is not None or environment is not None:
             raise PolicyError(
                 "invalid_request",
-                "queue/environment/walltime are only available on managed Slurm targets",
+                "queue/environment/walltime require config-version = 2 on a "
+                "managed Slurm target",
             )
         self._require_live_route(name, "target-sbatch")
         manager = self._ensure_jobs()
@@ -8904,8 +8817,6 @@ class Gateway:
         self, name: str, plan: Any
     ) -> None:
         """Reject a canonical queue-local environment flow on an old helper."""
-        if getattr(plan, "environment", None) is None:
-            return
         target = self.config.targets.get(name)
         if target is None:
             return
@@ -8921,8 +8832,6 @@ class Gateway:
         self, name: str, plan: Any
     ) -> None:
         """Reject a new canonical build when the helper lacks manifest v2."""
-        if getattr(plan, "environment", None) is None:
-            return
         target = self.config.targets.get(name)
         if target is None:
             return
@@ -9157,7 +9066,6 @@ class Gateway:
         if name in self.config.targets and self._policy_enabled_target(name):
             self._begin_audit(request, client, name, "connect")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             _require_allowed_fields(body, {"factor"})
             factor = body.get("factor")
             if factor is not None and not isinstance(factor, str):
@@ -9171,6 +9079,7 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
@@ -9204,7 +9113,6 @@ class Gateway:
         if managed:
             self._begin_audit(request, client, name, "refresh")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             if "factor" in body:
                 raise PolicyError(
                     "invalid_request",
@@ -9220,6 +9128,7 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on refresh; use target-open or "
@@ -9245,7 +9154,6 @@ class Gateway:
         ):
             self._begin_audit(request, client, name, "preview")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             _require_allowed_fields(
                 body,
                 {
@@ -9312,16 +9220,8 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         overrides = self._body_overrides(body)
-        queue = body.get("queue")
-        walltime = body.get("walltime")
-        kind = body.get("kind", "private")
-        if "environment" in body and body.get("environment") is not None:
-            self._body_environment(body)
-            raise PolicyError(
-                "invalid_request",
-                "environment selection is not supported for this target",
-            )
         return web.json_response(
             self.preview_target(
                 name,
@@ -9329,9 +9229,6 @@ class Gateway:
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
                 client=client,
-                queue=queue,
-                walltime=walltime,
-                kind=kind if isinstance(kind, str) else "private",
             )
         )
 
@@ -9362,7 +9259,6 @@ class Gateway:
         if self._policy_enabled_target(name):
             self._begin_audit(request, client, name, "open")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             _require_allowed_fields(body, {"factor"})
             factor = body.get("factor")
             if factor is not None and not isinstance(factor, str):
@@ -9376,6 +9272,7 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
@@ -9395,7 +9292,6 @@ class Gateway:
         if self._policy_enabled_target(name):
             self._begin_audit(request, client, name, "shared")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             if "factor" in body:
                 raise PolicyError(
                     "invalid_request",
@@ -9451,18 +9347,13 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-shared; run "
                 "target-open first to establish a connection"
             )
-        if "environment" in body and body.get("environment") is not None:
-            raise PolicyError(
-                "invalid_request",
-                "environment selection is not supported for this target",
-            )
         overrides = self._body_overrides(body)
-        queue = body.get("queue") if "queue" in body else None
         return web.json_response(
             await self.target_shared(
                 name,
@@ -9471,7 +9362,6 @@ class Gateway:
                 parameters=self._body_parameters(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
-                queue=queue,
             )
         )
 
@@ -9492,7 +9382,6 @@ class Gateway:
         ):
             self._begin_audit(request, client, name, "sbatch")
             body = await _read_closed_json(request)
-            self._reject_canonical_preset(name, body)
             if "factor" in body:
                 raise PolicyError(
                     "invalid_request",
@@ -9569,15 +9458,11 @@ class Gateway:
                 result, correlation_id=request.get("correlation_id")
             )
         body = await self._request_json(request)
+        self._reject_legacy_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-sbatch; run "
                 "target-open first to establish a connection"
-            )
-        if "environment" in body and body.get("environment") is not None:
-            raise PolicyError(
-                "invalid_request",
-                "environment selection is not supported for this target",
             )
         return web.json_response(
             await self.target_sbatch(
@@ -9588,8 +9473,6 @@ class Gateway:
                 overrides=self._body_overrides(body),
                 root_mode=self._body_root_mode(body),
                 clean_home=self._body_clean_home(body),
-                queue=body.get("queue") if "queue" in body else None,
-                walltime=body.get("walltime") if "walltime" in body else None,
             )
         )
 
@@ -9623,8 +9506,8 @@ class Gateway:
         self._begin_audit(request, client, name, "slurm")
         self._require_policy_target_access(client, name)
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "Slurm inspection and accounting")
         body = await _read_closed_json(request)
-        self._reject_canonical_preset(name, body)
         _require_allowed_fields(
             body,
             {
@@ -9693,8 +9576,8 @@ class Gateway:
         self._begin_audit(request, client, name, "sbatch-test")
         self._require_policy_target_access(client, name)
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "scheduler test")
         body = await _read_closed_json(request)
-        self._reject_canonical_preset(name, body)
         validated = validate_sbatch_test_request(body)
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
@@ -9760,8 +9643,8 @@ class Gateway:
         self._begin_audit(request, client, name, "drafts")
         self._require_policy_target_access(client, name)
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft creation")
         body = await _read_closed_json(request)
-        self._reject_canonical_preset(name, body)
         _require_allowed_fields(
             body,
             {
@@ -9819,6 +9702,7 @@ class Gateway:
         self._begin_audit(request, client, name, "drafts")
         self._require_policy_target_access(client, name)
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft lookup")
         revision = self._query_revision(request)
         _inspection, draft = self._ensure_slurm_services()
         snapshot = self._policy_snapshot()
@@ -9850,6 +9734,7 @@ class Gateway:
         self._begin_audit(request, client, name, "drafts")
         self._require_policy_target_access(client, name)
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft revocation")
         body = await _read_closed_json(request)
         _require_allowed_fields(body, set())
         _inspection, draft = self._ensure_slurm_services()
@@ -9879,6 +9764,7 @@ class Gateway:
         self._begin_audit(request, client, name, "drafts")
         client.require_admin()
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft export")
         body = await _read_closed_json(request)
         _require_allowed_fields(body, {"revision"})
         revision = body.get("revision")
@@ -9927,6 +9813,7 @@ class Gateway:
         )
         client.require_admin()
         self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft installer")
         body = await _read_closed_json(request)
         if apply:
             _require_allowed_fields(
@@ -10035,6 +9922,7 @@ class Gateway:
             record = self._authorized_job(client, job_id)
         except web.HTTPNotFound:
             raise
+        self._require_managed_slurm_target(record.target, "job diagnosis")
         if environment is not None:
             record_environment = getattr(record, "environment", None)
             if record_environment is None:
@@ -10656,13 +10544,8 @@ class Gateway:
     @staticmethod
     def _body_enroll_grants(body: dict) -> dict[str, object]:
         return normalize_enrollment_grants(
-            allowed_queues=body.get("allowed_queues"),
-            queue_limits=body.get("queue_limits"),
-            slurm_discovery=body.get("slurm_discovery"),
-            slurm_tests=body.get("slurm_tests"),
-            shared_create=body.get("shared_create"),
-            resource_limits=body.get("resource_limits"),
             access=body.get("access"),
+            resource_limits=body.get("resource_limits"),
         )
 
     async def approve_enrollment(
@@ -10670,57 +10553,28 @@ class Gateway:
         request_id: str,
         *,
         job_limits: dict[str, int] | None = None,
-        allowed_queues: object = None,
-        queue_limits: object = None,
-        slurm_discovery: object = None,
-        slurm_tests: object = None,
-        shared_create: object = None,
         resource_limits: object = None,
         access: object = None,
     ) -> PendingEnrollment:
         """Operator action: mint a token, append the client, reload, approve.
 
-        ``job_limits`` is the already-validated operator quota map.  The six
-        Slurm grant maps are validated before anything is persisted and then
-        written to the client block together with the token hash, so a reload
-        applies them atomically and never widens an existing grant.  Config v2
-        approvals pass the validated ``access`` tree instead and append the
-        client in v2 schema (legacy fields and access trees never mix).
+        A legacy config v1 approval accepts only the optional ``job_limits``
+        map and appends the requested target ACL.  A config v2 approval
+        requires the validated ``access`` tree (with optional pool
+        ``resource_limits``) and appends the client in v2 schema.
         """
         path = self.config.config_path
         if not path:
             raise ConfigError("no config path recorded; cannot enroll")
-        if isinstance(access, Mapping):
-            policy = self._preset_policy_for(self._policy_snapshot())
-            definitions = (
-                getattr(policy, "definitions", None)
-                if policy is not None
-                else None
-            )
-            if isinstance(definitions, Mapping):
-                for target_name in access:
-                    if (
-                        isinstance(target_name, str)
-                        and target_name in definitions
-                        and target_name not in self.config.targets
-                    ):
-                        raise ConfigError(
-                            "preset aliases cannot be granted through enrollment"
-                        )
-        grants = normalize_enrollment_grants(
-            allowed_queues=allowed_queues,
-            queue_limits=queue_limits,
-            slurm_discovery=slurm_discovery,
-            slurm_tests=slurm_tests,
-            shared_create=shared_create,
-            resource_limits=resource_limits,
-            access=access,
-        )
         is_v2 = self._is_v2_config()
+        if resource_limits is not None and access is None:
+            raise EnrollmentError(
+                "config v2 enrollment approval requires an access tree for "
+                "resource_limits"
+            )
         if access is not None and job_limits is not None:
             raise EnrollmentError(
-                "cannot mix config v2 access with legacy Slurm grant field(s) "
-                "job_limits"
+                "cannot mix config v2 access with legacy job_limits"
             )
         if is_v2 and access is None:
             raise EnrollmentError(
@@ -10728,7 +10582,30 @@ class Gateway:
             )
         if not is_v2 and access is not None:
             raise EnrollmentError(
-                "config v1 does not accept a config v2 access tree"
+                "config-version = 2 is required for an access tree"
+            )
+        grants: dict[str, object] | None = None
+        if access is not None:
+            if isinstance(access, Mapping):
+                policy = self._preset_policy_for(self._policy_snapshot())
+                definitions = (
+                    getattr(policy, "definitions", None)
+                    if policy is not None
+                    else None
+                )
+                if isinstance(definitions, Mapping):
+                    for target_name in access:
+                        if (
+                            isinstance(target_name, str)
+                            and target_name in definitions
+                            and target_name not in self.config.targets
+                        ):
+                            raise ConfigError(
+                                "preset aliases cannot be granted through enrollment"
+                            )
+            grants = normalize_enrollment_grants(
+                access=access,
+                resource_limits=resource_limits,
             )
         pending = self.enrollments.get_by_id(request_id)
         if pending.status != PENDING:
@@ -10736,19 +10613,6 @@ class Gateway:
         if pending.client_id in self.config.clients:
             self.enrollments.deny(request_id)
             raise ConfigError(f"client {pending.client_id!r} already exists")
-        if is_v2 and (
-            pending.job_limits
-            or pending.allowed_queues
-            or pending.queue_limits
-            or pending.slurm_discovery
-            or pending.slurm_tests
-            or pending.shared_create
-        ):
-            raise EnrollmentError(
-                "pending request already carries legacy grants; cannot mix "
-                "config v2 access"
-            )
-
         # Mint the token with the same generator the CLI uses, so the hash is
         # consistent; the plaintext is written nowhere but returned later.
         from .auth import new_token
@@ -10761,6 +10625,7 @@ class Gateway:
         append_token_hash(token_path, pending.client_id, token)
         try:
             if is_v2:
+                assert grants is not None
                 append_client(
                     path,
                     pending.client_id,
@@ -10777,7 +10642,6 @@ class Gateway:
                     pending.targets,
                     pending.label,
                     job_limits=job_limits,
-                    **grants,
                 )
         except Exception:
             self._rollback_token(token_path, pending.client_id)
@@ -10785,15 +10649,14 @@ class Gateway:
 
         await self.reload()
         if is_v2:
+            assert grants is not None
             self.enrollments.approve(
                 request_id,
                 access=grants["access"],
                 resource_limits=grants.get("resource_limits"),
             )
         else:
-            self.enrollments.approve(
-                request_id, job_limits=job_limits, **grants
-            )
+            self.enrollments.approve(request_id, job_limits=job_limits)
         pending.token = token
         log.info(
             "approved enrollment %s: client %r -> targets %s",
@@ -10824,8 +10687,9 @@ class Gateway:
     async def h_enroll_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         client.require_admin()
-        pending = [
-            {
+        pending = []
+        for r in self.enrollments.list_pending():
+            entry: dict[str, object] = {
                 "request_id": r.request_id,
                 "client_id": r.client_id,
                 "targets": list(r.targets),
@@ -10834,10 +10698,10 @@ class Gateway:
                 "status": r.status,
                 "created_at": r.created_at,
                 "expires_at": r.expires_at,
-                **r.client_grant_kwargs(),
             }
-            for r in self.enrollments.list_pending()
-        ]
+            if r.access is not None:
+                entry.update(r.client_grant_kwargs())
+            pending.append(entry)
         return web.json_response({"pending": pending})
 
     async def h_enroll_approve(self, request: web.Request) -> web.Response:
@@ -10848,60 +10712,74 @@ class Gateway:
             raise web.HTTPBadRequest(
                 text="'admin' cannot be granted or elevated through enrollment approval"
             )
-        if body.get("access") is not None and not self._is_v2_config():
+        is_v2 = self._is_v2_config()
+        dead_fields = (
+            "allowed_queues",
+            "queue_limits",
+            "slurm_discovery",
+            "slurm_tests",
+            "shared_create",
+        )
+        present = [key for key in dead_fields if body.get(key) is not None]
+        if present:
             raise web.HTTPBadRequest(
-                text="config v1 does not accept a config v2 access tree"
+                text=(
+                    "enrollment approval grant field(s) "
+                    + ", ".join(sorted(present))
+                    + " belong to the removed config v1 Slurm policy schema; "
+                    "use config-version = 2 access grants instead"
+                )
             )
-        if self._is_v2_config() and body.get("access") is None:
+        if not is_v2 and body.get("resource_limits") is not None:
+            raise web.HTTPBadRequest(
+                text="config v1 enrollment approval does not accept "
+                "resource_limits; use config-version = 2 access grants"
+            )
+        if body.get("access") is not None and not is_v2:
+            raise web.HTTPBadRequest(
+                text="config v1 does not accept a config v2 access tree; set "
+                "config-version = 2 in the entry config file"
+            )
+        if is_v2 and body.get("access") is None:
             raise web.HTTPBadRequest(
                 text="config v2 enrollment approval requires an access tree"
             )
-        if body.get("access") is not None:
-            legacy_present = [
-                key
-                for key in (
-                    "job_limits",
-                    "allowed_queues",
-                    "queue_limits",
-                    "slurm_discovery",
-                    "slurm_tests",
-                    "shared_create",
-                )
-                if body.get(key) is not None
-            ]
-            if legacy_present:
-                raise web.HTTPBadRequest(
-                    text=(
-                        "cannot mix config v2 access with legacy Slurm grant "
-                        "field(s) " + ", ".join(sorted(legacy_present))
-                    )
-                )
-        job_limits = self._body_job_limits(body)
-        try:
-            grants = self._body_enroll_grants(body)
-        except EnrollmentError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+        if body.get("access") is not None and body.get("job_limits") is not None:
+            raise web.HTTPBadRequest(
+                text="cannot mix config v2 access with legacy job_limits"
+            )
+        approve_kwargs: dict[str, object] = {}
+        if is_v2:
+            try:
+                grants = self._body_enroll_grants(body)
+            except EnrollmentError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from exc
+            approve_kwargs = {
+                "access": grants["access"],
+                "resource_limits": grants.get("resource_limits"),
+            }
+        else:
+            approve_kwargs = {"job_limits": self._body_job_limits(body)}
         try:
             pending = await self.approve_enrollment(
                 request.match_info["request"],
-                job_limits=job_limits,
-                **grants,
+                **approve_kwargs,
             )
         except EnrollmentError as exc:
             # An unknown or expired id, and a request already consumed, all
             # share one message after _expire(), so 404 is the honest status
             # here, mirroring h_enroll_deny.
             raise web.HTTPNotFound(text=str(exc)) from exc
-        return web.json_response(
-            {
-                "request_id": pending.request_id,
-                "client_id": pending.client_id,
-                "targets": list(pending.targets),
-                "job_limits": dict(pending.job_limits),
-                "status": pending.status,
-                **pending.client_grant_kwargs(),
-            }
-        )
+        payload: dict[str, object] = {
+            "request_id": pending.request_id,
+            "client_id": pending.client_id,
+            "targets": list(pending.targets),
+            "job_limits": dict(pending.job_limits),
+            "status": pending.status,
+        }
+        if pending.access is not None:
+            payload.update(pending.client_grant_kwargs())
+        return web.json_response(payload)
 
     async def h_enroll_deny(self, request: web.Request) -> web.Response:
         client = self._auth(request)
