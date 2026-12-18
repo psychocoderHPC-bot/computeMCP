@@ -37,6 +37,7 @@ from compute_mcp.config import (
 from compute_mcp.gateway import (
     JOB_NOT_FOUND_TEXT,
     Gateway,
+    JobNotReady,
     SlurmProvisioner,
 )
 
@@ -2808,3 +2809,203 @@ async def test_r13_restart_redispatch_rejects_tampered_or_incomplete_binding(
     finally:
         await env2.gw.stop()
         await env2.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# R5-A: non-canonical/v1 route cluster drift fails closed on dial/exec/attach
+# ---------------------------------------------------------------------------
+async def test_r5a_v1_route_cluster_drift_fails_closed_on_dial_and_exec(
+    tmp_path, monkeypatch
+):
+    provisioner = FakeProvisioner()
+    raw = managed_raw()
+    raw_snapshot = copy.deepcopy(raw)
+    cfg = parse_config(raw)
+    # managed_raw is a versionless v1 managed config: non-canonical for the v2
+    # per-job frozen-identity dial path, but with a configured route cluster.
+    assert cfg.targets["rosi"].slurm_policy.cluster_id == "testcluster"
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        provisioner=provisioner,
+        job_poll_interval=0.02,
+    )
+    assert not gw._is_v2_config()
+    # Keep the background job monitor out of this test; explicit polls below
+    # exercise the drift guards deterministically.
+    monkeypatch.setattr(gw, "_start_job_monitor", lambda: None)
+
+    forwards = []
+
+    class DirectSpyTunnel(_FakeTunnel):
+        def __init__(self, target, route):
+            super().__init__(target, route)
+            self.mux = None
+
+        async def forward_job(self, job_id, host, port, *, generation=0):
+            forwards.append((job_id, host, port, generation))
+            return "127.0.0.1", 4500 + len(forwards)
+
+        async def close_job_forward(self, job_id, *, generation=None):
+            return None
+
+    tunnel = DirectSpyTunnel(None, None)
+
+    async def opener(target, route, factor):
+        tunnel.target = target
+        tunnel.route = route
+        return tunnel
+
+    gw.route_opener = opener
+
+    dials = []
+
+    async def fake_job_connection(
+        target, job_id, host, port, *, generation=0, transport=None, prompter=None
+    ):
+        dials.append(
+            {
+                "target": target.name,
+                "job_id": job_id,
+                "host": host,
+                "port": port,
+                "generation": generation,
+                "transport": transport,
+            }
+        )
+        return object()
+
+    runs = []
+
+    async def fake_run(conn, command, **kwargs):
+        runs.append((conn, command, kwargs))
+        return SimpleNamespace(exit_status=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(gw.backend, "job_connection", fake_job_connection)
+    monkeypatch.setattr(gw.backend, "run", fake_run)
+
+    await gw.open_target("rosi")
+    manager = gw._ensure_jobs()
+    queued = await manager.submit(
+        jobs.JobRequest(client_id="A", target="rosi", request_id="r5a-v1")
+    )
+    # A real managed v1 record carries its resolved queue/partition; set the
+    # policy queue on this provisioner-created v1 record so client A can see it.
+    queued.queue = "short"
+    queued.partition = "gpu-debug"
+    gw.job_store.save_record(queued)
+    assert queued.cluster == "testcluster"
+    slurm_id = queued.slurm_job_id
+    provisioner.set_state(slurm_id, "RUNNING")
+    provisioner.ready_payload[slurm_id] = {
+        "node": "cn1",
+        "container_endpoint": "cn1:2222",
+        "relay_endpoint": "127.0.0.1:4100",
+        "generation": 2,
+    }
+    await gw.poll_jobs_once()
+    ready = gw.job_store.load_record(queued.job_id)
+    assert ready.state == jobs.READY
+    assert ready.cluster == "testcluster"
+    assert not gw._is_canonical_v2_target("rosi")
+
+    # Matching route cluster dials and forwards once.
+    assert await gw._job_connection(ready) is not None
+    assert len(dials) == 1
+    assert len(forwards) == 1
+    assert runs == []
+
+    # A second job sits before attach so drift can prove attach is skipped too.
+    second = await manager.submit(
+        jobs.JobRequest(client_id="A", target="rosi", request_id="r5a-v1-attach")
+    )
+    second.queue = "short"
+    second.partition = "gpu-debug"
+    gw.job_store.save_record(second)
+    assert second.cluster == "testcluster"
+    second_slurm = second.slurm_job_id
+    provisioner.set_state(second_slurm, "RUNNING")
+    provisioner.ready_payload[second_slurm] = {
+        "node": "cn2",
+        "container_endpoint": "cn2:2223",
+        "relay_endpoint": "127.0.0.1:4200",
+        "generation": 1,
+    }
+
+    client = await managed_client(gw)
+    try:
+        record_path = gw.job_store.job_dir(ready.job_id) / "job.json"
+        record_before = record_path.read_bytes()
+        attach_before = provisioner.attach_calls
+
+        drifted = managed_raw()
+        drifted["targets"]["rosi"]["cluster_id"] = "drifted-cluster"
+        await gw.apply_config(parse_config(drifted))
+        revision_before = gw._policy_snapshot().revision
+        assert (
+            gw.config.targets["rosi"].slurm_policy.cluster_id
+            == "drifted-cluster"
+        )
+        drift_record = gw.job_store.load_record(ready.job_id)
+
+        with pytest.raises(JobNotReady) as dial_exc:
+            await gw._job_dial_target(drift_record)
+        assert dial_exc.value.state == "cluster_mismatch"
+        with pytest.raises(JobNotReady) as conn_exc:
+            await gw._job_connection(drift_record)
+        assert conn_exc.value.state == "cluster_mismatch"
+        with pytest.raises(JobNotReady) as prov_exc:
+            await gw._job_connection_provider("rosi", ready.job_id)
+        assert prov_exc.value.state == "cluster_mismatch"
+        assert await gw._managed_attach_dispatch(drift_record) is None
+
+        exec_resp = await client.post(
+            "/v1/exec",
+            headers=auth("tok-a"),
+            json={
+                "target": "rosi",
+                "job_id": ready.job_id,
+                "command": "true",
+            },
+        )
+        assert exec_resp.status == 409
+        assert "cluster_mismatch" in await exec_resp.text()
+
+        # No backend dial, forward, run or attach happened under drift; neither
+        # the drifted config nor the durable record changed.
+        assert len(dials) == 1
+        assert len(forwards) == 1
+        assert runs == []
+        assert provisioner.attach_calls == attach_before
+        assert record_path.read_bytes() == record_before
+        assert raw == raw_snapshot
+        assert (
+            gw.config.targets["rosi"].slurm_policy.cluster_id
+            == "drifted-cluster"
+        )
+        assert gw._policy_snapshot().revision == revision_before
+        unchanged = gw.job_store.load_record(ready.job_id)
+        assert unchanged.cluster == "testcluster"
+        assert unchanged.state == jobs.READY
+
+        # Legacy attach during polling also refuses under route cluster drift.
+        await gw._poll_one_locked(second.job_id)
+        assert provisioner.attach_calls == attach_before
+        second_drift = gw.job_store.load_record(second.job_id)
+        assert second_drift.state == jobs.STARTING
+
+        # Restoring the matching route cluster makes the same job dialable and
+        # lets the pending attach complete again.
+        await gw.apply_config(parse_config(copy.deepcopy(raw)))
+        restored = gw.job_store.load_record(ready.job_id)
+        assert await gw._job_connection(restored) is not None
+        assert len(dials) == 2
+        assert len(forwards) == 2
+        await gw._poll_one_locked(second.job_id)
+        assert provisioner.attach_calls == attach_before + 1
+        second_ready = gw.job_store.load_record(second.job_id)
+        assert second_ready.state == jobs.READY
+        assert runs == []
+    finally:
+        await client.close()
+        await gw.stop()

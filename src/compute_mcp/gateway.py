@@ -4267,6 +4267,8 @@ class Gateway:
         """
         base = self._target(record.target)
         if not self._is_canonical_v2_target(record.target):
+            if self._route_cluster_mismatch(record, base):
+                raise JobNotReady(record.job_id, "cluster_mismatch")
             return base
         if not self._managed_record_complete(record):
             raise JobNotReady(record.job_id, "incomplete_binding")
@@ -4320,9 +4322,7 @@ class Gateway:
             # Fail closed: never dial a managed endpoint whose frozen
             # settings/binding is missing or incomplete.
             raise JobNotReady(record.job_id, "incomplete_binding")
-        target = self._target(record.target)
-        if self._is_canonical_v2_target(record.target):
-            target = await self._job_dial_target(record)
+        target = await self._job_dial_target(record)
         tunnel = await self._job_route_tunnel(record.target)
         mux = getattr(tunnel, "mux", None) if tunnel is not None else None
         if mux is not None:
@@ -4395,6 +4395,14 @@ class Gateway:
                 else:
                     if not self._provisioner_available():
                         continue
+                    if self._route_cluster_mismatch(
+                        current, self.config.targets.get(name)
+                    ):
+                        log.debug(
+                            "job %s: refusing reattach: cluster_mismatch",
+                            current.job_id,
+                        )
+                        continue
                     try:
                         payload = await _maybe_await(
                             self._provisioner_for_target(name).attach(current)
@@ -4454,11 +4462,7 @@ class Gateway:
     async def _job_connection_provider(self, name: str, job_id: str):
         """SessionManager job provider: (job dial target, job connection)."""
         record = self._job_record(name, job_id)
-        target = (
-            await self._job_dial_target(record)
-            if self._is_canonical_v2_target(record.target)
-            else self._target(name)
-        )
+        target = await self._job_dial_target(record)
         return target, await self._job_connection(record)
 
     async def _session_job_authorizer(self, target: str, job_id: str) -> bool:
@@ -4881,15 +4885,23 @@ class Gateway:
                     # Plan-bound typed attach only; never the legacy stage.
                     payload = await self._managed_attach_dispatch(updated)
                 elif self._provisioner_available():
-                    try:
-                        payload = await _maybe_await(
-                            self._provisioner_for_target(updated.target).attach(
-                                updated
-                            )
+                    if self._route_cluster_mismatch(
+                        updated, self.config.targets.get(updated.target)
+                    ):
+                        log.debug(
+                            "job %s: refusing attach: cluster_mismatch",
+                            updated.job_id,
                         )
-                    except Exception as exc:  # noqa: BLE001 - keep polling others
-                        log.debug("job %s: attach failed: %s", job_id, exc)
-                        payload = None
+                    else:
+                        try:
+                            payload = await _maybe_await(
+                                self._provisioner_for_target(updated.target).attach(
+                                    updated
+                                )
+                            )
+                        except Exception as exc:  # noqa: BLE001 - keep polling others
+                            log.debug("job %s: attach failed: %s", job_id, exc)
+                            payload = None
                 if payload:
                     try:
                         updated = await manager.mark_ready(
