@@ -86,9 +86,9 @@ semantic versioning.
   for explicit operator enrollment (no HTTP route/CLI subcommand at this
   revision). Missing/stale pins fail closed; manifests exclude host pins.
 - Config v2 schema-3 and schema-4 job records: schema 3 freezes `environment`,
-  `deployment_id`, `deployment_identity`, `recipe_build_revision` and
-  requested/omitted selectors; schema 4 adds preset selector/binding digests
-  and parent-chain provenance. Accounting uses canonical tuple keys including
+  `deployment_id`, `deployment_identity`, `recipe_build_revision` (the
+  operator `build-revision` token) and requested/omitted selectors; schema 4
+  adds preset selector/binding digests and parent-chain provenance. Accounting uses canonical tuple keys including
   target-wide `environment-limits` and `(client, alias)` preset slots, with
   replay across reload/migration and no quota release on uncertainty.
 - Native host access is now an explicit opt-in: strict boolean
@@ -263,13 +263,15 @@ semantic versioning.
 - Version-2 job records add pool, queue, partition, resource vector, walltime,
   intent/plan digests, policy revision, scheduler binding, charge state,
   uncertainty code, owner bucket and shared flag; schema-3/4 add canonical
-  environment/deployment identity and preset binding provenance. Older records
-  load with legacy defaults and are never relabeled.
+  environment/deployment identity, `managed_binding_v1` record binding and
+  preset binding provenance. Older records load with legacy defaults and are
+  never relabeled.
 - Mux protocol version 3 keeps minimum compatible version 2; version-2 peers
   retain legacy relay and report typed operations as unsupported without
   downgrading TEST_ONLY or opening a second login. Old bundle helpers and legacy
-  stages are unchanged; upgrading the bundle redeploys the manifest/helper
-  through the existing content-marker mechanism.
+  stages are unchanged; upgrading the bundle redeploys the
+  `build_manifest_v2` manifest/helper through the existing content-marker
+  mechanism.
 - Multi-node plans, bounds and previews are computed, and the typed helper
   accepts a bounded node count up to the configured ceiling. The provisioning
   lifecycle still starts the container and relay on the first allocated node
@@ -306,9 +308,9 @@ semantic versioning.
   verify-to-cancel race documented); public results never expose
   comment/correlation tokens; per-job dials use frozen `container_user`/pin
   with no target-default fallback; a missing pin fails closed with
-  `pending_trust` and pending-trust adoption is an atomic one-time
-  operator/admin-only API with no HTTP/CLI/MCP route and no relaxed host-key
-  checking; fakeroot Dropbear host identity lives in an operator-only
+  `pending_trust` and pending-trust adoption (`adopt_pending_job_host_key`) is
+  an atomic one-time operator/admin-only API with no HTTP/CLI/MCP route and no
+  relaxed host-key checking; fakeroot Dropbear host identity lives in an operator-only
   `0700`/`0600` directory outside writable layers at
   `<image-dir>/identity/dropbear_ed25519_host_key`, bound read-only at
   `/computemcp-identity` (fail closed when unsafe; sites unable to guarantee it
