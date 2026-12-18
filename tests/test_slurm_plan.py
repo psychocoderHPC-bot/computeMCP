@@ -853,3 +853,28 @@ def test_cr2_managed_settings_path_validation():
     ):
         with pytest.raises(PlanInvalid):
             managed_settings_path({**settings, **bad})
+
+
+def test_legacy_plan_multinode_total_ntasks_uses_node_count():
+    raw = legacy_raw()
+    raw["targets"]["legacy"]["slurm"]["sbatch"].pop("ntasks-per-node")
+    raw["targets"]["legacy"]["slurm"]["sbatch"]["ntasks"] = 2
+    _, snap = snapshot_for(raw)
+    plan = plan_for(snap, overrides={"nodes": 2})
+    assert "--ntasks=2" in plan.rendered.sbatch_argv
+    assert "--nodes=2" in plan.rendered.sbatch_argv
+    assert "--cpus-per-task=96" in plan.rendered.sbatch_argv
+    assert "--ntasks-per-node=1" not in plan.rendered.sbatch_argv
+    # The same total on one node is two tasks per node and invalid for the
+    # cpus-per-node mapping.
+    with pytest.raises(PolicyError, match="one task per node"):
+        plan_for(snap, overrides={"nodes": 1})
+
+
+def test_legacy_plan_multinode_total_ntasks_one_is_not_per_node():
+    raw = legacy_raw()
+    raw["targets"]["legacy"]["slurm"]["sbatch"].pop("ntasks-per-node")
+    raw["targets"]["legacy"]["slurm"]["sbatch"]["ntasks"] = 1
+    _, snap = snapshot_for(raw)
+    with pytest.raises(PolicyError, match="divisible"):
+        plan_for(snap, overrides={"nodes": 2})

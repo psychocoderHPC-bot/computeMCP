@@ -1447,3 +1447,94 @@ def test_c04_legacy_compute_plan_and_render_unchanged_by_merge_helpers():
     multi = compute_plan(target, {"nodes": 2})
     assert (multi.nodes, multi.gpus_per_node, multi.cpus_per_node) == (2, 4, 24)
     assert multi.memory_per_node_mib == 378000
+
+
+def _multi_node_ntasks_target(*, options, mapping=None):
+    return make_target(
+        node=ROSI_NODE,
+        alloc=AllocationConfig(
+            single_node="gpu-proportional",
+            multi_node="full",
+            max_nodes=2,
+        ),
+        slurm=SlurmConfig(
+            sbatch=SlurmStageConfig(
+                options=dict(options), mapping=dict(mapping or {})
+            ),
+            srun=SlurmStageConfig(),
+        ),
+    )
+
+
+def test_multinode_total_ntasks_is_divided_by_nodes_for_task_layout():
+    target = _multi_node_ntasks_target(
+        options={"ntasks": 2},
+        mapping={"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    )
+    validate_conflicts(target, nodes=2)
+    plan = compute_plan(target, {"nodes": 2})
+    sbatch, srun = render_args(target, plan)
+    assert sbatch == (
+        "--ntasks=2",
+        "--nodes=2",
+        "--cpus-per-task=24",
+        "--gpus-per-node=4",
+        "--mem=378000M",
+    )
+    assert srun == ()
+    assert plan_summary(target, plan)["args"]["sbatch"] == list(sbatch)
+
+
+def test_multinode_total_ntasks_matches_default_cpu_layout():
+    target = _multi_node_ntasks_target(options={"ntasks": 2})
+    plan = compute_plan(target, {"nodes": 2})
+    sbatch, _ = render_args(target, plan)
+    assert sbatch == (
+        "--ntasks=2",
+        "--nodes=2",
+        "--gpus-per-node=4",
+        "--cpus-per-task=24",
+        "--mem=378000M",
+    )
+    assert "--ntasks-per-node=1" not in sbatch
+
+
+def test_multinode_total_ntasks_indivisible_or_one_rejected():
+    # ntasks=1 across two nodes is not one task per node and cannot be
+    # mistaken for a per-node count.
+    mapped = _multi_node_ntasks_target(
+        options={"ntasks": 1},
+        mapping={"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    )
+    with pytest.raises(ConfigError, match="divisible"):
+        compute_plan(mapped, {"nodes": 2})
+    default = _multi_node_ntasks_target(options={"ntasks": 1})
+    plan = compute_plan(default, {"nodes": 2})
+    with pytest.raises(ConfigError, match="divisible"):
+        render_args(default, plan)
+
+
+def test_multinode_total_ntasks_multiple_tasks_per_node_rejected():
+    mapped = _multi_node_ntasks_target(
+        options={"ntasks": 4},
+        mapping={"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    )
+    with pytest.raises(ConfigError, match="one task per node"):
+        compute_plan(mapped, {"nodes": 2})
+    default = _multi_node_ntasks_target(options={"ntasks": 4})
+    plan = compute_plan(default, {"nodes": 2})
+    with pytest.raises(ConfigError, match="multi-task layout"):
+        render_args(default, plan)
+
+
+def test_single_node_total_ntasks_semantics_unchanged():
+    mapped = _multi_node_ntasks_target(
+        options={"ntasks": 2},
+        mapping={"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
+    )
+    with pytest.raises(ConfigError, match="one task per node"):
+        compute_plan(mapped, {"nodes": 1})
+    default = _multi_node_ntasks_target(options={"ntasks": 2})
+    plan = compute_plan(default, {"nodes": 1})
+    with pytest.raises(ConfigError, match="multi-task layout"):
+        render_args(default, plan)

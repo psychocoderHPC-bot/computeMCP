@@ -51,8 +51,9 @@ Closed-schema validation applies in config v2: unknown keys, duplicate table
 leaves, duplicate option aliases, inconsistent alias spellings and invalid
 references fail the load or reload atomically. Base legacy non-policy configs
 keep the historical permissive parser. Managed-stage validation (prohibited
-stage options such as `export` or `reservation`, exact whole-minute stage
-times) applies to config v2 targets with canonical queue stages. `proxy_jump`
+stage options such as `export` or `reservation`, unsupported `slurm.sbatch`
+option names outside the provisioning helper allowlist, exact whole-minute
+stage times) applies to config v2 targets with canonical queue stages. `proxy_jump`
 is accepted for tunnel transport only. Target-level `idle_stop` is inherited by
 environment targets only; the declaring target keeps its default container out
 of the idle watcher. Containerless host access requires explicit
@@ -1798,7 +1799,8 @@ Compatibility and rejected changes:
   partition, account or QoS names; nonpositive limits (except zero GPU capacity
   and zero job quotas); unlimited or lossy times/memory; impossible defaults or
   caps above node shape; partial node/allocation/stage replacements; queue-local
-  reserved stage options; mixed test `pairs` with `accounts`/`qos`; shared
+  reserved stage options; unsupported `slurm.sbatch` options outside the
+  provisioning helper allowlist; mixed test `pairs` with `accounts`/`qos`; shared
   overrides or queue switching; raw or nested parameters on managed paths;
   partial or mixed flat/nested queue limits; preset leaf/registry violations,
   locks that cannot be compared or rendered exactly, contradictory fixed-alias

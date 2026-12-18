@@ -56,6 +56,7 @@ from .config import (
     ConfigError,
     GatewayConfig,
     ROOT_MODES,
+    SUPPORTED_SBATCH_OPTIONS,
     SlurmConfig,
     SlurmStageConfig,
     TargetConfig,
@@ -6032,7 +6033,11 @@ def _canonical_opt_name(name: str) -> str:
 
 
 def _validate_argv(
-    argv: tuple[str, ...], *, stage: str, mode: RenderMode
+    argv: tuple[str, ...],
+    *,
+    stage: str,
+    mode: RenderMode,
+    managed: bool = False,
 ) -> None:
     if not isinstance(argv, tuple):
         raise PlanInvalid(f"{stage} argv must be a tuple")
@@ -6053,6 +6058,18 @@ def _validate_argv(
         canonical = _canonical_opt_name(name)
         if canonical in PROHIBITED_RENDER_OPTIONS:
             raise PlanInvalid(f"{stage} argv contains a prohibited scheduler option")
+        if (
+            managed
+            and stage == "sbatch"
+            and canonical not in SUPPORTED_SBATCH_OPTIONS
+            and canonical not in ("parsable", "test-only")
+        ):
+            raise PlanInvalid(
+                f"sbatch argv contains an option {canonical!r} that is not "
+                "permitted: unsupported sbatch option (not supported by the "
+                "provisioning helper); the helper accepts only the supported "
+                "allocation option allowlist"
+            )
         if name == "test-only" or canonical == "test-only":
             test_only_count += 1
         if canonical == "parsable":
@@ -6413,10 +6430,22 @@ def _validated_plan_render_inputs(
     target, resolved = _reconstruct_target_and_resolved(plan)
     managed = managed or _target_is_managed(target)
     _check_plan_consistency(plan, target, resolved, managed)
+    if managed:
+        sbatch_stage = plan.stages.get("sbatch")
+        if isinstance(sbatch_stage, SlurmStageConfig):
+            for key in sbatch_stage.options:
+                key_text = str(key)
+                if key_text not in SUPPORTED_SBATCH_OPTIONS:
+                    raise PlanInvalid(
+                        f"sbatch stage contains an option {key_text!r} that is "
+                        "not permitted: unsupported sbatch option (not "
+                        "supported by the provisioning helper); the helper "
+                        "accepts only the supported allocation option allowlist"
+                    )
     try:
         if managed:
             allocation_module.validate_managed_stages(target)
-        allocation_module.validate_conflicts(target)
+        allocation_module.validate_conflicts(target, nodes=resolved.nodes)
     except ConfigError as exc:
         raise PlanInvalid(str(exc)) from exc
     return target, resolved, managed
@@ -7426,10 +7455,12 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
         mode = "test_only" if TEST_ONLY_FLAG in rendered.sbatch_argv else "submit"
     if mode not in ("submit", "test_only"):
         raise PlanInvalid("rendered plan has an invalid mode")
-    _validate_argv(rendered.sbatch_argv, stage="sbatch", mode=mode)
+    target, _resolved, managed = _validated_plan_render_inputs(plan)
+    _validate_argv(
+        rendered.sbatch_argv, stage="sbatch", mode=mode, managed=managed
+    )
     _validate_argv(rendered.srun_argv, stage="srun", mode="submit")
     _validate_script(rendered.sbatch_script)
-    target, _resolved, managed = _validated_plan_render_inputs(plan)
     has_binding = (
         rendered.managed_job_id is not None
         or rendered.correlation_token is not None

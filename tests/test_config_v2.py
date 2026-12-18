@@ -2581,3 +2581,88 @@ def test_presets_v2_empty_outer_tables_noop_and_v1_rejects_new_tables():
     raw_v1["clients"]["alpaka"]["presets"] = {"short": {"max-jobs": 1}}
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(raw_v1)
+
+
+def _load_shipped_sbatch_helper():
+    import importlib.util
+
+    helper_path = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "compute_mcp"
+        / "bundles"
+        / "computemcp-slurm"
+        / "computemcp-slurm-ops.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_sbatch_allowlist", str(helper_path)
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
+    import compute_mcp.config as config_module
+
+    helper = _load_shipped_sbatch_helper()
+    assert (
+        config_module.ALLOCATION_SBATCH_OPTIONS
+        == helper.ALLOCATION_SBATCH_OPTIONS
+    )
+    assert config_module.SUPPORTED_SBATCH_OPTIONS == (
+        helper.SUBMIT_SBATCH_OPTIONS - frozenset({"parsable"})
+    )
+    assert not (
+        config_module.SUPPORTED_SBATCH_OPTIONS
+        & helper.FORBIDDEN_SBATCH_OPTIONS
+    )
+
+    # Supported helper options load through config v2.
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["sbatch"] = {
+        "ntasks-per-node": 1,
+        "constraint": "gpu",
+        "threads-per-core": 1,
+        "comment": "fixed",
+    }
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].slurm.sbatch.options["constraint"] == "gpu"
+
+    # Valid Slurm options outside the helper allowlist fail at config load.
+    for name, value in (
+        ("requeue", True),
+        ("mail-type", "END"),
+        ("chdir", "/tmp"),
+    ):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"]["sbatch"] = {
+            "ntasks-per-node": 1,
+            name: value,
+        }
+        with pytest.raises(ConfigError, match="not permitted|unsupported"):
+            parse_config(raw)
+
+    # The same unsupported argv fails in the real helper, while supported
+    # options survive its SUBMIT/TEST_ONLY parsers.
+    for bad in ("--requeue", "--mail-type=END", "--chdir=/tmp"):
+        with pytest.raises(helper.RequestRejected) as excinfo:
+            helper.parse_sbatch_options(
+                ["--ntasks-per-node=1", "--parsable", bad],
+                helper.SUBMIT_SBATCH_OPTIONS,
+                mode="submit",
+            )
+        assert excinfo.value.code == "forbidden_option"
+    parsed = helper.parse_sbatch_options(
+        ["--ntasks-per-node=1", "--constraint=gpu", "--parsable"],
+        helper.SUBMIT_SBATCH_OPTIONS,
+        mode="submit",
+    )
+    assert parsed["constraint"] == "gpu"
+    parsed_test = helper.parse_sbatch_options(
+        ["--ntasks-per-node=1", "--constraint=gpu", "--test-only"],
+        helper.TEST_ONLY_SBATCH_OPTIONS,
+        mode="test_only",
+    )
+    assert parsed_test["constraint"] == "gpu"

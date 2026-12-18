@@ -45,10 +45,12 @@ from .config import (
     MAX_POLICY_MEMORY_MIB,
     MAX_POLICY_MINUTES,
     MULTI_NODE_MODES,
+    SUPPORTED_SBATCH_OPTIONS,
     ConfigError,
     SlurmConfig,
     SlurmStageConfig,
     TargetConfig,
+    effective_tasks_per_node,
     parse_duration_minutes_exact,
     parse_memory_mib_exact,
     validate_target_name,
@@ -120,9 +122,6 @@ _MEMORY_CONFLICT_KEYS = ("mem", "mem-per-cpu")
 
 #: Manual option names conflicting with an enabled ``nodes`` mapping.
 _NODES_CONFLICT_KEYS = ("nodes", "n")
-
-#: Task-layout option names that pin the effective task count of a stage.
-_TASK_OPTION_NAMES = ("ntasks-per-node", "ntasks")
 
 #: Order in which the implicit sbatch defaults are emitted.  Explicit mapping
 #: entries keep their configured order and come first; the defaults for every
@@ -232,23 +231,93 @@ def _positive_int(value: Any, where: str) -> int:
     return value
 
 
-def _effective_tasks_per_node(options: Mapping[str, Any]) -> int:
-    """Effective task count of a stage from its manual options (0 = unset).
+def _target_is_managed_target(target: TargetConfig) -> bool:
+    """Whether the target uses the managed gateway/helper submission path."""
+    policy = getattr(target, "slurm_policy", None)
+    if policy is not None and bool(
+        getattr(policy, "resource_pool", None) is not None
+        or getattr(policy, "default_queue", None) is not None
+        or getattr(policy, "shared_queue", None) is not None
+        or getattr(policy, "queues", None)
+    ):
+        return True
+    slurm = target.slurm
+    if slurm is None:
+        return False
+    return bool(
+        slurm.resource_pool is not None
+        or slurm.default_queue is not None
+        or slurm.shared_queue is not None
+        or slurm.queues
+    )
 
-    ``ntasks-per-node`` wins; the total ``ntasks`` count equals the per-node
-    count in the one-task-per-node layout and is a valid pinning.  Returns 0
-    when neither is set (the mapping precondition then fails with an
-    actionable hint).
-    """
-    for key in _TASK_OPTION_NAMES:
-        if key in options:
-            raw = options[key]
-            if isinstance(raw, (list, tuple)):
-                raw = raw[0] if raw else None
-            if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
-                raise ConfigError(f"slurm {key} must be a positive integer when set")
+
+def _manual_nodes_count(options: Mapping[str, Any]) -> int | None:
+    """Positive integer manual ``nodes``/``n`` option value, if concrete."""
+    for key in _NODES_CONFLICT_KEYS:
+        if key not in options:
+            continue
+        raw = options[key]
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int) and raw > 0:
             return raw
-    return 0
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.isdigit() and int(text) > 0:
+                return int(text)
+        return None
+    return None
+
+
+def _configured_max_nodes(target: TargetConfig) -> int:
+    """Largest node count the target/queues can request (legacy default 1)."""
+    candidates: list[int] = []
+    allocation = target.allocation
+    if (
+        allocation is not None
+        and isinstance(allocation.max_nodes, int)
+        and not isinstance(allocation.max_nodes, bool)
+        and allocation.max_nodes > 0
+    ):
+        candidates.append(allocation.max_nodes)
+    policy = getattr(target, "slurm_policy", None)
+    if policy is not None:
+        queues = getattr(policy, "queues", None)
+        if isinstance(queues, Mapping):
+            for profile in queues.values():
+                max_nodes = getattr(profile, "max_nodes", None)
+                if (
+                    isinstance(max_nodes, int)
+                    and not isinstance(max_nodes, bool)
+                    and max_nodes > 0
+                ):
+                    profile_alloc = getattr(profile, "allocation", None)
+                    profile_max = (
+                        getattr(profile_alloc, "max_nodes", None)
+                        if profile_alloc is not None
+                        else None
+                    )
+                    if (
+                        isinstance(profile_max, int)
+                        and not isinstance(profile_max, bool)
+                        and profile_max > 0
+                    ):
+                        max_nodes = min(max_nodes, profile_max)
+                    candidates.append(max_nodes)
+    return max(candidates) if candidates else 1
+
+
+def _effective_stage_tasks_per_node(
+    options: Mapping[str, Any], plan_nodes: int
+) -> int:
+    """Effective per-node task count using the actual rendered node count."""
+    nodes = _manual_nodes_count(options)
+    if nodes is None:
+        nodes = plan_nodes
+    return effective_tasks_per_node(options, nodes)
 
 
 def _manual_owner(options: Mapping[str, Any], field: str) -> str | None:
@@ -323,18 +392,22 @@ def _default_present(field: str, plan: ResolvedPlan) -> bool:
     raise AssertionError(f"no default predicate for field {field!r}")
 
 
-def validate_conflicts(target: TargetConfig) -> None:
+def validate_conflicts(
+    target: TargetConfig, *, nodes: int | None = None
+) -> None:
     """Refuse enabled mappings that collide with manual options in the stage.
 
     An enabled mapping and a conflicting manual option is always an error,
     never a silent precedence rule: the error names the target, the calculated
     field and the manual key.  ``cpus-per-node -> cpus-per-task`` additionally
-    requires a one-task-per-node layout (``ntasks-per-node`` or ``ntasks`` ==
-    1), re-checked from the stage's manual options (T1 validates it at load
-    time; this re-run keeps plan-time and config-time semantics locked).
-    Stages are checked independently: only a manual option in the *same* stage
-    conflicts, which is also why the two stages can map the same calculated
-    value differently.
+    requires exactly one task per node: ``ntasks-per-node`` is a per-node
+    count, while a total ``ntasks`` is divided by the node count and must
+    divide evenly and equal the node count.  When ``nodes`` is supplied (plan
+    time) the exact layout is checked; without it (startup/config validation)
+    a total ``ntasks`` is checked against the configured node-count range and
+    exact validation is deferred to planning.  Stages are checked
+    independently: only a manual option in the *same* stage conflicts, which is
+    also why the two stages can map the same calculated value differently.
     """
     slurm = target.slurm
     if slurm is None:
@@ -342,14 +415,32 @@ def validate_conflicts(target: TargetConfig) -> None:
     for stage_name, stage in (("sbatch", slurm.sbatch), ("srun", slurm.srun)):
         if stage is None:
             continue
-        _check_stage_conflicts(target, stage_name, stage)
+        _check_stage_conflicts(target, stage_name, stage, nodes=nodes)
 
 
 def _check_stage_conflicts(
-    target: TargetConfig, stage_name: str, stage: SlurmStageConfig
+    target: TargetConfig,
+    stage_name: str,
+    stage: SlurmStageConfig,
+    *,
+    nodes: int | None = None,
 ) -> None:
     options = stage.options
     prefix = f"target {target.name!r}, stage {stage_name!r}"
+
+    if (
+        stage_name == "sbatch"
+        and _target_is_managed_target(target)
+    ):
+        for key in options:
+            key_text = str(key)
+            if key_text not in SUPPORTED_SBATCH_OPTIONS:
+                raise ConfigError(
+                    f"{prefix}: option {key_text!r} is not permitted: "
+                    "unsupported sbatch option (not supported by the "
+                    "provisioning helper); supported options: "
+                    f"{', '.join(sorted(SUPPORTED_SBATCH_OPTIONS))}"
+                )
 
     families = (
         ("nodes", _NODES_CONFLICT_KEYS),
@@ -365,16 +456,56 @@ def _check_stage_conflicts(
                 raise _conflict(prefix, calculated, key)
 
     # cpus-per-task is a translation, not a free-form option name: it is only
-    # safe with exactly one task per node (T1 load-time rule, re-checked here).
+    # safe with exactly one task per node.
     if "cpus-per-node" in stage.mapping:
-        effective = _effective_tasks_per_node(options)
-        if effective != 1:
+        _check_cpus_task_layout(target, stage_name, options, prefix, nodes)
+
+
+def _check_cpus_task_layout(
+    target: TargetConfig,
+    stage_name: str,
+    options: Mapping[str, Any],
+    prefix: str,
+    nodes: int | None,
+) -> None:
+    def reject(found: str) -> None:
+        raise ConfigError(
+            f"{prefix}: mapping cpus-per-node -> cpus-per-task is only "
+            "valid with exactly one task per node; set "
+            f"ntasks-per-node = 1 (or ntasks = <node count>) in the "
+            f"{stage_name!r} stage (found {found})"
+        )
+
+    manual_nodes = _manual_nodes_count(options)
+    if nodes is not None or manual_nodes is not None:
+        effective_nodes = manual_nodes if manual_nodes is not None else nodes
+        assert effective_nodes is not None
+        try:
+            effective = effective_tasks_per_node(options, effective_nodes)
+        except ConfigError as exc:
             raise ConfigError(
-                f"{prefix}: mapping cpus-per-node -> cpus-per-task is only "
-                "valid with exactly one task per node; set "
-                f"ntasks-per-node = 1 (or ntasks = 1) in the {stage_name!r} "
-                f"stage (found an effective task count of {effective})"
+                f"{prefix}: {exc}; mapping cpus-per-node -> cpus-per-task "
+                "requires exactly one task per node"
+            ) from exc
+        if effective != 1:
+            reject(f"an effective task count of {effective}")
+        return
+
+    if "ntasks-per-node" in options:
+        effective = effective_tasks_per_node(options, 1)
+        if effective != 1:
+            reject(f"an effective task count of {effective}")
+        return
+    if "ntasks" in options:
+        total = effective_tasks_per_node(options, 1)
+        max_nodes = _configured_max_nodes(target)
+        if not (1 <= total <= max_nodes):
+            reject(
+                f"ntasks = {total}, which cannot equal a node count in "
+                f"1..{max_nodes}"
             )
+        return
+    reject("an effective task count of 0")
 
 
 def _conflict(prefix: str, calculated: str, key: str) -> ConfigError:
@@ -914,7 +1045,6 @@ def compute_plan(
     allocation = target.allocation
     node = target.node
     parsed = _parse_overrides(target, overrides)
-    validate_conflicts(target)
 
     # An override that a manual sbatch option owns would be silently ignored
     # once the implicit default is suppressed (design §8).  An explicit mapping
@@ -960,6 +1090,8 @@ def compute_plan(
             f"target {target.name!r}: requested {nodes} nodes exceed "
             f"max-nodes = {max_nodes}"
         )
+
+    validate_conflicts(target, nodes=nodes)
 
     defaults_used = False
     if "nodes" not in parsed:
@@ -1210,6 +1342,17 @@ def _render_manual(
                 f"protocol option owned by the provisioning helper; do not "
                 f"set it under slurm.{stage_name}"
             )
+        if (
+            stage_name == "sbatch"
+            and _target_is_managed_target(target)
+            and key not in SUPPORTED_SBATCH_OPTIONS
+        ):
+            raise ConfigError(
+                f"{_ctx(target, stage_name)}: option {key!r} is not permitted: "
+                "unsupported sbatch option (not supported by the provisioning "
+                "helper); supported options: "
+                f"{', '.join(sorted(SUPPORTED_SBATCH_OPTIONS))}"
+            )
         if isinstance(value, bool):
             if value:
                 args.append(f"--{key}")
@@ -1274,6 +1417,23 @@ def _render_mapped(
         elif key == "cpus-per-node":
             if plan.cpus_per_node is None or plan.cpus_per_node < 1:
                 continue
+            try:
+                effective = _effective_stage_tasks_per_node(
+                    stage.options, plan.nodes
+                )
+            except ConfigError as exc:
+                raise ConfigError(
+                    f"{_ctx(target, stage_name)}: {exc}; mapping "
+                    "cpus-per-node -> cpus-per-task requires exactly one task "
+                    "per node"
+                ) from exc
+            if effective != 1:
+                raise ConfigError(
+                    f"{_ctx(target, stage_name)}: mapping cpus-per-node -> "
+                    "cpus-per-task is only valid with exactly one task per "
+                    "node; set ntasks-per-node = 1 (or ntasks = <node count>) "
+                    f"(found an effective task count of {effective})"
+                )
             values.append(f"--cpus-per-task={plan.cpus_per_node}")
         elif key == "memory-per-node":
             if plan.memory_per_node_mib is None or plan.memory_per_node_mib <= 0:
@@ -1324,13 +1484,19 @@ def _default_args(
     if field == "gpus-per-node":
         return [f"--gpus-per-node={plan.gpus_per_node}"]
     if field == "cpus-per-node":
-        effective = _effective_tasks_per_node(options)
+        try:
+            effective = _effective_stage_tasks_per_node(options, plan.nodes)
+        except ConfigError as exc:
+            raise ConfigError(
+                f"{_ctx(target, stage_name)}: {exc}"
+            ) from exc
         if effective > 1:
             raise ConfigError(
                 f"{_ctx(target, stage_name)}: the implicit --cpus-per-task "
                 f"default is incompatible with a multi-task layout "
                 f"(effective task count {effective}); set exactly one task per "
-                "node (ntasks-per-node = 1) or override/map the CPUs explicitly"
+                "node (ntasks-per-node = 1 or ntasks = <node count>) or "
+                "override/map the CPUs explicitly"
             )
         prefix = ["--ntasks-per-node=1"] if effective == 0 else []
         return prefix + [f"--cpus-per-task={plan.cpus_per_node}"]

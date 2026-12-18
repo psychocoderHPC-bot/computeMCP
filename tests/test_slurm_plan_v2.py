@@ -1098,3 +1098,52 @@ def test_qe03_stub_render_matches_policy_render_verify_for_equivalent_canonical(
         assert legacy.rendered.srun_argv == stub.srun_argv
         assert legacy.resources == stub.resources
         verify_rendered_plan(legacy, legacy.rendered)
+
+
+def test_canonical_plan_accepts_supported_sbatch_option_and_verifies():
+    raw = _canonical_example_a_raw()
+    raw["targets"]["rosi"]["slurm"]["sbatch"]["constraint"] = "gpu"
+    raw["targets"]["rosi"]["slurm"]["sbatch"]["threads-per-core"] = 1
+    snapshot = parse_config(raw).policy_snapshot
+    assert snapshot is not None
+    plan = resolve_effective_plan(
+        snapshot,
+        PlanInput(principal="alpaka", target="rosi", kind="private", queue="gpu-v100"),
+        mode="preview",
+    )
+    assert "--constraint=gpu" in plan.rendered.sbatch_argv
+    assert "--threads-per-core=1" in plan.rendered.sbatch_argv
+    verify_rendered_plan(plan, plan.rendered)
+
+
+def test_canonical_preview_and_verify_reject_unsupported_sbatch_option():
+    raw = _canonical_example_a_raw()
+    cfg = parse_config(raw)
+    target = cfg.targets["rosi"]
+    # Programmatic preview path (bypassing config load) must reject the same
+    # option the provisioning helper would reject.
+    bad_sbatch = replace(
+        target.slurm.sbatch,
+        options={**target.slurm.sbatch.options, "mail-type": "END"},
+    )
+    bad_target = replace(
+        target, slurm=replace(target.slurm, sbatch=bad_sbatch)
+    )
+    with pytest.raises(ConfigError, match="mail-type.*not permitted|unsupported"):
+        compute_plan(bad_target)
+
+    snapshot = cfg.policy_snapshot
+    assert snapshot is not None
+    plan = resolve_effective_plan(
+        snapshot,
+        PlanInput(principal="alpaka", target="rosi", kind="private", queue="gpu-v100"),
+        mode="preview",
+    )
+    bad_rendered = replace(
+        plan.rendered,
+        sbatch_argv=plan.rendered.sbatch_argv[:-1]
+        + ("--requeue",)
+        + plan.rendered.sbatch_argv[-1:],
+    )
+    with pytest.raises(PlanInvalid, match="requeue|unsupported|not permitted"):
+        verify_rendered_plan(plan, bad_rendered)

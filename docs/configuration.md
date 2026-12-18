@@ -606,8 +606,25 @@ Expected values:
 - The reserved protocol options `parsable`, `quiet`, `wrap` (matched
   case-insensitively) are owned by the provisioning helper and are rejected in
   manual options: the helper supplies its own `sbatch --parsable` etc.
+- **Managed `slurm.sbatch` option allowlist.** Managed sbatch stages (config
+  v2 canonical queue stages, including inherited base stages) accept only the
+  allocation option names enforced by the provisioning helper: `account`,
+  `partition`, `qos`, `time`, `nodes`, `ntasks`, `ntasks-per-node`,
+  `cpus-per-task`, `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`,
+  `gpus-per-task`, `mem`, `mem-per-cpu`, `mem-per-gpu`, `exclusive`,
+  `constraint`, `threads-per-core`, `ntasks-per-core`, `cpu-bind`, `mincpus`,
+  `temporary-disk`, `tmp`, plus the submission-only options `comment`,
+  `job-name`, `output`, `error` (the renderer strips those four for the
+  test-only variant). Unsupported names, including valid Slurm options such
+  as `requeue`, `mail-type` and `chdir`, fail at configuration load and are
+  re-checked by preview/policy plan verification with an error naming the
+  option; the helper would otherwise reject them as `forbidden_option`. Base
+  legacy non-policy targets keep their historical permissive sbatch syntax
+  (`export`, `reservation`, range `time`, etc.) and submit through the legacy
+  provisioner rather than the managed helper.
 
-Realistic examples (not exhaustive, not a Slurm man page):
+Realistic examples (representative, not a Slurm man page; managed `sbatch`
+keys are limited to the allowlist above):
 
 ```toml
 [targets.myTargetHost.slurm.sbatch]
@@ -652,7 +669,7 @@ allocation.
 |---|---|
 | Positive node count | `--nodes=N` |
 | Positive GPU count per node | `--gpus-per-node=N` |
-| CPUs per node | `--cpus-per-task=N`. When the task layout is unspecified, the gateway also emits `--ntasks-per-node=1`. An explicitly multi-task layout is refused. |
+| CPUs per node | `--cpus-per-task=N`. When the task layout is unspecified, the gateway also emits `--ntasks-per-node=1`. An explicitly multi-task layout, or a total `ntasks` that does not divide evenly by the node count to one task per node, is refused. |
 | Memory per node in MiB | `--mem=NM` |
 | Exclusive allocation requested | `--exclusive` |
 
@@ -675,12 +692,20 @@ Four GPUs then emit `--gres=gpu:4`, and the other fields keep their defaults.
 
 **`cpus-per-node` → `cpus-per-task` precondition.** `--cpus-per-task` pins one
 task per node. The mapping is therefore only admitted when the stage's manual
-options declare exactly one task per node: the effective task count is read
-from `ntasks-per-node` (first) then `ntasks` (fallback); an absent or invalid
-value fails with an actionable message naming the option to set. The rule is
-validated at load time and re-checked from the stage's own manual options by
-`validate_conflicts` at start and every reload, so plan-time and config-time
-semantics are locked.
+options declare exactly one task per node:
+
+- `ntasks-per-node` is already a per-node count and must be `1`.
+- `ntasks` is Slurm's total task count across all allocated nodes. It is
+  divided by the node count and must divide evenly and yield one task per node
+  (so `ntasks = 1` on one node, or `ntasks = <nodes>` on multiple nodes). A
+  non-divisible total or a different per-node count is rejected with an
+  actionable message.
+
+An absent or invalid value fails with a message naming the option to set. At
+load time a total `ntasks` is checked against the permitted node-count range
+when a bound is known (`max-nodes` / queue limits); the exact requested node
+count is enforced by `validate_conflicts` at start, every reload and every
+plan, so rendered arguments and validation stay consistent.
 
 **Same-stage conflict rules.** An enabled mapping and a conflicting manual
 option in the **same stage** is always an error, never a silent precedence
@@ -710,9 +735,9 @@ partial GPU/CPU override conflicts with `multi-node = "full"`.
 
 `proxy_jump` is accepted for tunnel transport only; direct transport with
 `proxy_jump` is rejected. Managed-stage restrictions (for example no
-`export`/`reservation` and whole-minute `time`) apply to config v2 targets with
-canonical queues. Base legacy non-policy targets keep their legacy stage
-syntax.
+`export`/`reservation`, whole-minute `time`, and the supported `slurm.sbatch`
+option allowlist) apply to config v2 targets with canonical queues. Base
+legacy non-policy targets keep their legacy stage syntax.
 
 ## 12. `[targets.<name>.container]`
 
@@ -839,13 +864,16 @@ provisioner contract; see [Gateway to provisioner contract](#18-gateway-to-provi
   `client.targets` (target names plus `"*"`), `host_key_algorithms`
   (negotiated strings), `ssh_targets` (alias strings). Everything else is
   unrestricted and examples above are illustrative.
-- **Open-ended manual Slurm options.** `slurm.sbatch` and `slurm.srun` are the
-  one place in the configuration where the key set is *not* exhaustive: any
-  valid Slurm option name (without leading `--`) is accepted, subject to the
-  rendering rules in [Slurm stages](#11-slurm-stages-sbatch-srun-and-their-maps) and the protocol-option rejection list. The two
-  dictionary entries above (`ntasks-per-node`, `partition`, `gres`, `mem`,
-  `account`, etc.) are representative; this reference does not enumerate the
-  Slurm manual options.
+- **Manual Slurm options.** `slurm.srun`, and `slurm.sbatch` on base legacy
+  non-policy targets, keep an open-ended key set (option names without leading
+  `--`), subject to the rendering rules in [Slurm stages](#11-slurm-stages-sbatch-srun-and-their-maps) and the protocol-option rejection list. Managed `slurm.sbatch` (config v2
+  canonical queues) is restricted to the helper allocation allowlist
+  described in [Manual options](#manual-options-rendering-rules); valid Slurm
+  options outside it (for example `requeue`, `mail-type`, `chdir`) are
+  configuration errors at load, preview and policy planning. The dictionary
+  entries above (`ntasks-per-node`, `partition`, `gres`, `mem`, `account`,
+  etc.) are representative; this reference does not enumerate the Slurm
+  manual options.
 - **Pass-through vs. concrete default.** Most keys have no default: absent
   means the dataclass field takes its annotation default (e.g.
   `container_user = None`, `client_key = None`), which the loader records as

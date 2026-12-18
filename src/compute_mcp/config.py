@@ -447,6 +447,52 @@ MAPPING_VOCABULARY: dict[str, frozenset[str]] = {
     "exclusive": frozenset({"exclusive"}),
 }
 
+#: Manual ``slurm.sbatch`` allocation option allowlist.  This mirrors the
+#: shipped provisioning helper's ``ALLOCATION_SBATCH_OPTIONS`` (the helper
+#: rejects every other name in ``parse_sbatch_options``).  Managed plans are
+#: validated against this set at config load, preview/plan time and render
+#: verification so a valid-looking plan cannot pass preview and then fail with
+#: the helper's ``forbidden_option``.
+ALLOCATION_SBATCH_OPTIONS: frozenset[str] = frozenset(
+    {
+        "account",
+        "partition",
+        "qos",
+        "time",
+        "nodes",
+        "ntasks",
+        "ntasks-per-node",
+        "cpus-per-task",
+        "cpus-per-gpu",
+        "gres",
+        "gpus",
+        "gpus-per-node",
+        "gpus-per-task",
+        "mem",
+        "mem-per-cpu",
+        "mem-per-gpu",
+        "exclusive",
+        "constraint",
+        "threads-per-core",
+        "ntasks-per-core",
+        "cpu-bind",
+        "mincpus",
+        "temporary-disk",
+        "tmp",
+    }
+)
+#: Submission-only options the operator may set in a stage.  The helper
+#: accepts them in ``SUBMIT`` mode and the renderer strips them for the
+#: ``test-only`` variant.  ``parsable`` is helper-owned protocol and is
+#: rejected as a manual option instead.
+SBATCH_SUBMISSION_OPTIONS: frozenset[str] = frozenset(
+    {"comment", "job-name", "output", "error"}
+)
+#: All option names accepted in a managed ``slurm.sbatch`` stage.
+SUPPORTED_SBATCH_OPTIONS: frozenset[str] = (
+    ALLOCATION_SBATCH_OPTIONS | SBATCH_SUBMISSION_OPTIONS
+)
+
 # Root-mode contract for Slurm/Apptainer jobs.  ``fakeroot`` is the current
 # behaviour and the default; ``clean`` derives a writable root from a known
 # base image.  Non-Slurm Docker targets keep their own behaviour.
@@ -853,6 +899,127 @@ class EnvironmentRecipe:
             )
 
 
+def _task_option_positive_int(options: Mapping[str, Any], key: str) -> int:
+    raw = options[key]
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ConfigError(f"slurm {key} must be a positive integer when set")
+    return raw
+
+
+def effective_tasks_per_node(
+    options: Mapping[str, Any], nodes: int
+) -> int:
+    """Effective per-node task count from manual options and a node count.
+
+    ``ntasks-per-node`` is already a per-node count.  ``ntasks`` is Slurm's
+    total task count across all allocated nodes and is therefore divided by
+    ``nodes``; a non-divisible total cannot describe a uniform per-node task
+    layout and is rejected.  Returns 0 when neither option is set.
+    """
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes <= 0:
+        raise ConfigError("node count must be a positive integer")
+    if "ntasks-per-node" in options:
+        return _task_option_positive_int(options, "ntasks-per-node")
+    if "ntasks" in options:
+        total = _task_option_positive_int(options, "ntasks")
+        if total % nodes != 0:
+            raise ConfigError(
+                f"slurm ntasks = {total} is not divisible by the node count "
+                f"{nodes}; cannot derive an integer per-node task count for "
+                "--cpus-per-task"
+            )
+        return total // nodes
+    return 0
+
+
+def _manual_layout_nodes(options: Mapping[str, Any]) -> int | None:
+    """Concrete positive manual ``nodes``/``n`` value, if present."""
+    for key in ("nodes", "n"):
+        if key not in options:
+            continue
+        raw = options[key]
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else None
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int) and raw > 0:
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.isdigit() and int(text) > 0:
+                return int(text)
+        return None
+    return None
+
+
+def _validate_cpus_mapping_task_layout(
+    mapping: Mapping[str, Any],
+    options: Mapping[str, Any],
+    *,
+    base: str,
+    stage: str,
+    where: str,
+    nodes: int | None = None,
+    max_nodes: int | None = None,
+) -> None:
+    """Validate the one-task-per-node precondition of a cpus mapping.
+
+    At config load the actual requested node count may be unknown: a total
+    ``ntasks`` is then checked against the permitted node-count range
+    ``1..max_nodes`` when a bound is known, and exact plan-time validation is
+    deferred to :func:`compute_plan`/``validate_conflicts``.  ``ntasks`` must
+    be exactly the node count to yield one task per node.
+    """
+    if "cpus-per-node" not in mapping:
+        return
+
+    def reject(found: str) -> None:
+        raise ConfigError(
+            f"{where}: mapping cpus-per-node -> cpus-per-task is only "
+            "valid with exactly one task per node; set ntasks-per-node = 1 "
+            f"(or ntasks = <node count>) in [{base}.{stage}] "
+            f"(found {found})"
+        )
+
+    if "ntasks-per-node" in options:
+        effective = _task_option_positive_int(options, "ntasks-per-node")
+        if effective != 1:
+            reject(f"an effective task count of {effective}")
+        return
+    if "ntasks" in options:
+        total = _task_option_positive_int(options, "ntasks")
+        exact_nodes = nodes if nodes is not None else _manual_layout_nodes(options)
+        if exact_nodes is not None:
+            if (
+                isinstance(exact_nodes, bool)
+                or not isinstance(exact_nodes, int)
+                or exact_nodes <= 0
+            ):
+                raise ConfigError(f"{where}: node count must be a positive integer")
+            if total % exact_nodes != 0:
+                raise ConfigError(
+                    f"{where}: slurm ntasks = {total} is not divisible by the "
+                    f"node count {exact_nodes}; mapping cpus-per-node -> "
+                    "cpus-per-task requires exactly one task per node"
+                )
+            effective = total // exact_nodes
+            if effective != 1:
+                reject(f"an effective task count of {effective}")
+            return
+        if max_nodes is not None:
+            if 1 <= total <= max_nodes:
+                return
+            reject(
+                f"ntasks = {total}, which cannot equal a node count in "
+                f"1..{max_nodes}"
+            )
+        # No node-count bound is known at this point; defer exact validation.
+        return
+    reject("an effective task count of 0")
+
+
 def _validate_slurm_mapping(
     mapping: dict,
     stage: str,
@@ -860,13 +1027,14 @@ def _validate_slurm_mapping(
     target: str,
     *,
     where_prefix: str | None = None,
+    max_nodes: int | None = None,
 ) -> None:
     """Validate a stage mapping against the bounded vocabulary.
 
     ``cpus-per-node -> cpus-per-task`` additionally requires the stage's manual
-    options to declare exactly one task per node (``ntasks-per-node = 1`` or
-    ``ntasks = 1``); a mismatched task layout is an error, not a silent
-    translation.
+    options to declare exactly one task per node (``ntasks-per-node = 1`` or a
+    total ``ntasks`` equal to the node count); a mismatched or indivisible task
+    layout is an error, not a silent translation.
     """
     base = where_prefix or f"targets.{target}.slurm"
     where = f"{base}.{stage}-map"
@@ -884,35 +1052,9 @@ def _validate_slurm_mapping(
                 f"{where}: mapping for {key!r} must be one of "
                 f"{', '.join(sorted(allowed))}"
             )
-        if key == "cpus-per-node":
-            effective = _effective_tasks_per_node(options)
-            if effective == 0 or effective > 1:
-                raise ConfigError(
-                    f"{where}: mapping cpus-per-node -> cpus-per-task is only "
-                    "valid with exactly one task per node; set ntasks-per-node = 1 "
-                    f"(or ntasks = 1) in [{base}.{stage}] "
-                    f"(found an effective task count of {effective})"
-                )
-
-
-def _effective_tasks_per_node(options: dict) -> int:
-    """Effective Slurm task count of a stage from its manual options.
-
-    ``ntasks-per-node`` (or ``ntasks``), when present, wins; otherwise the
-    options do not constrain the layout and zero is returned (the mapping
-    precondition then fails with an actionable hint to set the option).
-    """
-    for key in ("ntasks-per-node", "ntasks"):
-        if key in options:
-            raw = options[key]
-            if isinstance(raw, (list, tuple)):
-                raw = raw[0] if raw else None
-            if not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0:
-                raise ConfigError(
-                    f"slurm {key} must be a positive integer when set"
-                )
-            return raw
-    return 0
+    _validate_cpus_mapping_task_layout(
+        mapping, options, base=base, stage=stage, where=where, max_nodes=max_nodes
+    )
 
 
 def _load_node_config(name: str, value: dict | None) -> NodeConfig | None:
@@ -986,6 +1128,8 @@ def _load_slurm_stage(
     *,
     where_prefix: str | None = None,
     queue_local: bool = False,
+    managed_sbatch: bool = False,
+    max_nodes: int | None = None,
 ) -> SlurmStageConfig | None:
     """Load and validate one stage's manual options plus its mapping.
 
@@ -1038,8 +1182,31 @@ def _load_slurm_stage(
     account = _parse_account(
         manual.pop("account", None), name, stage, where_prefix=base
     )
+    if managed_sbatch and stage == "sbatch":
+        # Managed submission/test-only argv is validated by the provisioning
+        # helper against the same allocation allowlist.  Reject any name the
+        # helper would refuse here, at config load, rather than letting preview
+        # succeed and dispatch fail.  Protocol/prohibited names are left to
+        # ``_validate_policy_stage_controls`` for its dedicated error.
+        supported = SUPPORTED_SBATCH_OPTIONS
+        for key in manual:
+            key_text = str(key)
+            if key_text.lower() in POLICY_PROHIBITED_OPTION_NAMES:
+                continue
+            if key_text not in supported:
+                raise ConfigError(
+                    f"[{base}.{stage}]: option {key_text!r} is not permitted: "
+                    "unsupported sbatch option (not supported by the "
+                    "provisioning helper); supported options: "
+                    f"{', '.join(sorted(supported))}"
+                )
     _validate_slurm_mapping(
-        mapping, stage, manual, name, where_prefix=base
+        mapping,
+        stage,
+        manual,
+        name,
+        where_prefix=base,
+        max_nodes=max_nodes,
     )
     return SlurmStageConfig(
         options=manual,
@@ -1306,7 +1473,12 @@ def _load_queue_association_side(
     return value, False
 
 
-def _load_slurm_config(name: str, value: dict | None) -> SlurmConfig | None:
+def _load_slurm_config(
+    name: str,
+    value: dict | None,
+    *,
+    max_nodes: int | None = None,
+) -> SlurmConfig | None:
     """Split the legacy per-target ``[slurm]`` table into its two stages."""
     if value is None:
         return None
@@ -1321,10 +1493,18 @@ def _load_slurm_config(name: str, value: dict | None) -> SlurmConfig | None:
         if stage_key in value and not isinstance(value[stage_key], dict):
             raise ConfigError(f"[{key}.{stage_key}] must be a table")
     sbatch_stage = _load_slurm_stage(
-        name, "sbatch", value.get("sbatch"), value.get("sbatch-map")
+        name,
+        "sbatch",
+        value.get("sbatch"),
+        value.get("sbatch-map"),
+        max_nodes=max_nodes,
     )
     srun_stage = _load_slurm_stage(
-        name, "srun", value.get("srun"), value.get("srun-map")
+        name,
+        "srun",
+        value.get("srun"),
+        value.get("srun-map"),
+        max_nodes=max_nodes,
     )
     if sbatch_stage is None and srun_stage is None:
         # An empty `[slurm]` table is equivalent to no slurm block at all.
@@ -2112,7 +2292,14 @@ def _load_target(
     )
     node = _load_node_config(name, value.get("node"))
     allocation = _load_allocation_config(name, value.get("allocation"))
-    slurm = _load_slurm_config(name, value.get("slurm"))
+    legacy_max_nodes = (
+        allocation.max_nodes
+        if allocation is not None and allocation.max_nodes is not None
+        else 1
+    )
+    slurm = _load_slurm_config(
+        name, value.get("slurm"), max_nodes=legacy_max_nodes
+    )
 
     target = TargetConfig(
         name=name,
@@ -3192,7 +3379,7 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
 
 
 def _load_slurm_config_v2(
-    name: str, value: object
+    name: str, value: object, *, max_nodes: int | None = None
 ) -> tuple[
     SlurmConfig | None,
     bool,
@@ -3217,7 +3404,12 @@ def _load_slurm_config_v2(
     sbatch_present = "sbatch" in value or "sbatch-map" in value
     srun_present = "srun" in value or "srun-map" in value
     sbatch_stage = _load_slurm_stage(
-        name, "sbatch", value.get("sbatch"), value.get("sbatch-map")
+        name,
+        "sbatch",
+        value.get("sbatch"),
+        value.get("sbatch-map"),
+        managed_sbatch=True,
+        max_nodes=max_nodes,
     )
     srun_stage = _load_slurm_stage(
         name, "srun", value.get("srun"), value.get("srun-map")
@@ -3857,6 +4049,22 @@ def _load_queues_v2(
                 )
         else:
             profile_allocation = base_allocation
+        (
+            max_nodes,
+            max_gpus,
+            max_cpus,
+            max_mem,
+            max_time,
+            default_time,
+            limits_explicit,
+        ) = _parse_queue_limits_v2(
+            name, alias, table, sub_where, node_shape, base_safety_nodes
+        )
+        queue_max_nodes = (
+            min(max_nodes, profile_allocation.max_nodes)
+            if profile_allocation.max_nodes is not None
+            else max_nodes
+        )
         # Stages: complete replacement or inherit stripped base stages.
         stages_where = f"{sub_where}.stages"
         if "stages" in table:
@@ -3880,6 +4088,8 @@ def _load_queues_v2(
                 stages_raw.get("sbatch-map"),
                 where_prefix=stages_where,
                 queue_local=True,
+                managed_sbatch=True,
+                max_nodes=queue_max_nodes,
             )
             q_srun = _load_slurm_stage(
                 name,
@@ -3888,6 +4098,7 @@ def _load_queues_v2(
                 stages_raw.get("srun-map"),
                 where_prefix=stages_where,
                 queue_local=True,
+                max_nodes=queue_max_nodes,
             )
             if q_sbatch is None or q_srun is None:
                 raise ConfigError(f"[{stages_where}] requires both stages")
@@ -3913,17 +4124,16 @@ def _load_queues_v2(
                     "srun": _strip_reserved_stage(srun_stage),
                 }
             )
-        (
-            max_nodes,
-            max_gpus,
-            max_cpus,
-            max_mem,
-            max_time,
-            default_time,
-            limits_explicit,
-        ) = _parse_queue_limits_v2(
-            name, alias, table, sub_where, node_shape, base_safety_nodes
-        )
+            for inherited_stage in ("sbatch", "srun"):
+                stage_obj = profile_stages[inherited_stage]
+                _validate_cpus_mapping_task_layout(
+                    stage_obj.mapping,
+                    stage_obj.options,
+                    base=stages_where,
+                    stage=inherited_stage,
+                    where=f"{stages_where}.{inherited_stage}-map",
+                    max_nodes=queue_max_nodes,
+                )
         # Queue-local environments.
         envs_raw = table.get("environments", {})
         if not isinstance(envs_raw, dict):
@@ -4097,7 +4307,13 @@ def _load_target_v2_canonical(
     allocation = _load_allocation_config(name, value.get("allocation"))
     slurm_raw = value.get("slurm")
     slurm_base, sbatch_present, srun_present = _load_slurm_config_v2(
-        name, slurm_raw
+        name,
+        slurm_raw,
+        max_nodes=(
+            allocation.max_nodes
+            if allocation is not None and allocation.max_nodes is not None
+            else None
+        ),
     )
     if slurm_base is not None and slurm_base.cluster_id is not None:
         if target_cluster_id is not None:

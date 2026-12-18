@@ -1433,8 +1433,10 @@ Authoring checklist:
   target-level `idle_stop` stops its environments but never the default
   container by itself.
 - Managed-stage validation (prohibited stage options such as `export` or
-  `reservation`, exact whole-minute stage time values) applies to config v2
-  targets with canonical queue stages, not to base legacy targets.
+  `reservation`, unsupported `slurm.sbatch` option names outside the
+  provisioning helper allowlist, exact whole-minute stage time values) applies
+  to config v2 targets with canonical queue stages, not to base legacy
+  targets.
 - `proxy_jump` is accepted in the config v2 target schema for tunnel transport
   and rejected for direct transport. `native_access` is strict and defaults to
   `false`; explicit opt-in is required as described in

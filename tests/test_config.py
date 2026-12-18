@@ -2263,3 +2263,33 @@ def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
     cfg = load_config(entry)
     assert cfg.config_version == 1
     assert "hal" in cfg.targets
+
+
+def test_mapping_cpus_per_node_total_ntasks_depends_on_node_bound():
+    def raw_with(options):
+        return base_raw(
+            node={"cpus": 24, "gpus": 4, "memory": "378000M"},
+            allocation={
+                "single-node": "gpu-proportional",
+                "multi-node": "full",
+                "max-nodes": 2,
+            },
+            slurm={
+                "sbatch": options,
+                "sbatch-map": {"cpus-per-node": "cpus-per-task"},
+            },
+        )
+
+    # Total ntasks is divided by the node count. With max-nodes = 2, ntasks 1
+    # or 2 can equal a permitted node count and load; plan-time validation
+    # still checks the requested node count.
+    for options in ({"ntasks": 1}, {"ntasks": 2}, {"ntasks-per-node": 1}):
+        cfg = parse_config(raw_with(options))
+        assert cfg.targets["hal"].slurm.sbatch.mapping == {
+            "cpus-per-node": "cpus-per-task"
+        }
+    # A total that cannot equal any permitted node count is rejected at load,
+    # as is a per-node count other than one.
+    for options in ({"ntasks": 3}, {"ntasks": 4}, {"ntasks-per-node": 2}):
+        with pytest.raises(ConfigError, match="one task per node"):
+            parse_config(raw_with(options))
