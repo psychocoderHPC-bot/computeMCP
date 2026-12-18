@@ -95,6 +95,16 @@ semantic versioning.
   no-replace publication/ownership cleanup. Helper manifest adds parser v2,
   `parser_versions` and capabilities `managed_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`.
+- R4 follow-up: public `TEST_ONLY` results expose validated `estimate_status`
+  (`parsed`, `absent`, `unparseable`; legacy/malformed `unknown`) across
+  draft/HTTP/MCP/CLI JSON and CLI text, with consistency validation and no raw
+  helper string echo; non-JSON CLI status and preview render sanitized
+  unavailable codes and fail-closed quota admission text. Squeue parser v3
+  appends a bounded `%k` comment and requires 12-field rows
+  (`parser_version=computemcp-slurm-ops-parser-v3`,
+  `parser_versions.squeue=squeue-delimited-v3`), and inspection
+  jobs/diagnose verify the exact durable comment/token through the shared
+  strict verifier with no fallback.
 
 - Policy-controlled native Slurm extension: named queue profiles under
   `[targets.X.slurm.queues.<alias>]` with partition, explicit account/QoS or
@@ -156,6 +166,25 @@ semantic versioning.
 
 ### Changed and compatibility notes
 
+- R4 follow-up compatibility: bundle/helper parser contract advances to
+  `computemcp-slurm-ops-parser-v3` with `parser_versions.squeue`
+  `squeue-delimited-v3`; old v2 helper output (no comment column) fails closed
+  and requires a bundle redeploy. The gateway verifies deployed
+  `bundle-manifest.json` capability and parser claims over the route
+  connection before mux starts, requiring explicit `True` for
+  `managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate`,
+  `build_manifest_v2` and `environment_support` and matching parser/response
+  versions; helper `--capabilities` is an operator diagnostic. Old
+  pre-manifest deploy directories fail closed with `unsupported_capability`
+  when auto-deploy is off, and legacy frozen v1 settings without
+  `COMPUTEMCP_BUILD_*` keys bypass the build gate for v1 reattach. Public
+  `TEST_ONLY` JSON adds `estimate_status`; non-JSON unavailable status/preview
+  wording changes and the JSON schema otherwise stays unchanged.
+- Route-cluster mismatches now fail closed on pending-trust adoption, per-job
+  dial (HTTP 409) and managed attach (no transport) when a configured non-None
+  route policy `cluster_id` differs from a non-None record `cluster`; unset
+  route cluster or null record cluster remains allowed, and existing bound jobs
+  stay blocked on route drift until matching config/record is restored.
 - Config v2 is opt-in and never mixed: entry-only `config-version = 2`;
   versionless files with v2 markers fail closed; legacy v1 configurations,
   unprofiled targets, Docker/non-Slurm targets, legacy dotted environments and
@@ -192,6 +221,17 @@ semantic versioning.
 
 ### Security
 
+- R4 follow-up hardens route and deployment boundaries: pending-trust
+  adoption verifies the configured route policy `cluster_id` and rejects a
+  non-None record-cluster mismatch (`ManagedBindingError cluster_mismatch`)
+  without config/pin/record writes; per-job dial returns HTTP 409
+  `cluster_mismatch` and managed attach refuses without transport on the same
+  mismatch; inspection jobs/diagnose always require the exact durable `%k`
+  comment/token through the shared verifier (spoofed/recycled same-id rows
+  fail closed; comments bounded to 256 characters and control characters or
+  extra `|` delimiters rejected); deployed-manifest capability and
+  parser-version gates require explicit `True` booleans and matching parser
+  and response versions instead of helper runtime probes.
 - PR #52 review remediation hardens managed identity and trust boundaries:
   exact-record scheduler operations and binding verification refuse
   mismatched/ambiguous/recycled rows with zero `scancel` calls and retained
@@ -240,6 +280,12 @@ semantic versioning.
 
 ### Rollback
 
+- R4 follow-up rollback notes: restore matching route cluster/record context
+  instead of rebinding; parser v3 requires a bundle redeploy and old v2 helper
+  output fails closed, so do not downgrade the gateway to v2 parsing after v3
+  deployment; keep deployed manifest capability gates fail closed and do not
+  bypass them with runtime `--capabilities` checks. Update the acceptance
+  matrix when recording new validation evidence.
 - PR #52 review remediation rollback notes: a pending-trust adoption commits
   both the config pin and the record binding, so revert only by reviewed
   config restore/reload and never by mutating terminal records or deleting job
@@ -290,6 +336,21 @@ semantic versioning.
 
 ### Fixed
 
+- R4 follow-up fixes: `TEST_ONLY` exposes validated public `estimate_status`
+  (`parsed`/`absent`/`unparseable`/`unknown`) in draft/HTTP/MCP/CLI JSON and
+  CLI text, normalizes legacy or malformed values to `unknown` while
+  preserving a valid epoch, and never echoes raw helper strings; non-JSON CLI
+  status and preview render sanitized unavailable codes and fail-closed quota
+  admission text. Squeue parser v3 emits bounded `%k` comment with 12-field
+  rows and inspection jobs/diagnose use the shared strict comment/token
+  verifier with no no-comment fallback, redacting public comments/tokens.
+  Route-cluster adoption/dial/attach guards, deployed bundle-manifest
+  capability/parser gates and response version checks, and explicit
+  `source /etc/profile.d/modules.sh` before `module load` in
+  `config.example.toml`, `examples/slurm-gpu-apptainer.toml` and setup wizard
+  snippets/prompt are included. Documentation, acceptance matrix and R4
+  evidence/residual updates are refreshed (`tests/test_docs_contract.py`: 19
+  passed).
 - PR #52 review remediation fixes: scheduler query/cancel no longer reselect a
   job by non-unique numeric id; config v2 direct/mux dials use the frozen
   `container_user` instead of the route/target default; known-ID lifecycle,
