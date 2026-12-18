@@ -2952,9 +2952,6 @@ def test_all_optional_schema_keys_discoverable_and_no_duplicates_or_hidden_defau
         ("preset_definition", "allocation.mem-per-node"),
         ("preset_definition", "slurm.sbatch.time"),
         ("preset_grant", "max-jobs"),
-        # accounts is the alternative to the preferred inline pairs spelling;
-        # the commented snippet mentions it in prose.
-        ("target_test", "accounts"),
     }
     missing_generated = []
     for group, entries in SCHEMA_OPTIONAL_KEYS.items():

@@ -913,6 +913,47 @@ client_key = "/home/USER/.ssh/computemcp_container"
 # [clients.alpaka.presets.my-short]
 # max-jobs = 1
 #
+# Physical cluster and partition budgets (config v2; comments only). A target
+# opts in with T.slurm.resource-pool = "<pool>" and per-client cross-target
+# budgets live under clients.<id>.resource_limits.<pool>.
+# [resource_pools.example-site]
+# max-active-jobs = 8
+# max-total-nodes = 8
+# max-total-gpus = 32
+# max-total-cpus = 768
+# max-total-memory = "8192000M"
+# max-submissions-per-minute = 10
+# max-inspections-per-minute = 30
+# max-tests-per-minute = 4
+# [resource_pools.example-site.partitions.gpu-v100-int]
+# max-active-jobs = 4
+# max-total-nodes = 4
+# max-total-gpus = 16
+# max-total-cpus = 384
+# max-total-memory = "4096000M"
+#
+# Optional global draft defaults (config v2; comments only):
+# [drafts]
+# lifetime-minutes = 30
+# max-live-per-principal-per-source = 8
+# max-live-total-per-principal = 16
+# max-revisions = 8
+# attempt-budget = 5
+# min-interval-seconds = 15
+# test-only-concurrency-per-route = 1
+# process-kill-grace-seconds = 2
+# max-stale-display-seconds = 300
+# response-max-bytes = 1048576
+# inspect-concurrency-per-route = 4
+# inspect-concurrency-per-principal = 2
+#
+# Optional inspection/job pagination defaults (config v2; comments only):
+# [pagination]
+# default = 100
+# max = 500
+# cursor-ttl-seconds = 600
+# cursor-max-offset = 10000
+#
 # Non-Slurm containerless native host (config v2; explicit opt-in only):
 # [targets.nativeHost]
 # ssh_targets = ["nativeHost"]
