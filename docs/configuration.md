@@ -1247,8 +1247,10 @@ default `false`). Missing entries hide targets/queues, empty queue entries
 grant only filtered inventory, and no wildcard or implicit default environment
 exists. `resource_limits.<pool>` narrows pool maxima with the five resource
 dimensions; omitted dimensions inherit and values may not exceed the pool
-maximum. `admin = true` is never implied by access entries or wildcard target
-access.
+maximum. `max-total-memory` accepts a whole-MiB integer or a K/M/G/T memory
+quantity string (such as `"512000M"`) and is stored as integer MiB, including
+when supplied through `--resource-limit POOL:max-total-memory=512000M`.
+`admin = true` is never implied by access entries or wildcard target access.
 
 ## 22. Draft and pagination defaults
 

@@ -1776,6 +1776,7 @@ async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatc
             "--access-queue-test", "rosi:q-v100=true",
             "--resource-limit", "rosi-site:max-active-jobs=2",
             "--resource-limit", "rosi-site:max-total-nodes=4",
+            "--resource-limit", "rosi-site:max-total-memory=512000M",
         ],
         {"request_id": "req", "client_id": "alpaka"},
     )
@@ -1801,6 +1802,7 @@ async def test_control_approve_forwards_v2_access_and_resource_limits(monkeypatc
                     "rosi-site": {
                         "max-active-jobs": 2,
                         "max-total-nodes": 4,
+                        "max-total-memory": 512000,
                     }
                 },
             },

@@ -394,7 +394,9 @@ max-total-gpus = 8
   rejected.
 - `resource_limits.<pool>` narrows pool maxima using the five resource
   dimensions; omitted dimensions inherit and values may not exceed the pool
-  maximum.
+  maximum. `max-total-memory` accepts a whole-MiB integer or a K/M/G/T memory
+  quantity string (such as `"512000M"`) and is stored as integer MiB; the same
+  spelling works with `--resource-limit POOL:max-total-memory=512000M`.
 - Locked presets are root `[presets.<alias>]` definitions and explicit
   `[clients.<id>.presets.<alias>]` grants with `max-jobs` only. A preset fixes
   target, queue, environment and optional lock paths and may inherit from one

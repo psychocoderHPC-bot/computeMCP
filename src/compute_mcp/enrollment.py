@@ -37,6 +37,7 @@ from .config import (
     MAX_POLICY_COUNT,
     ConfigError,
     _normalize_v2_access_parameter,
+    parse_limit_memory_mib,
     validate_target_name,
 )
 
@@ -55,8 +56,15 @@ class EnrollmentQueueFull(EnrollmentError):
     """Too many pending requests; maps to HTTP 429."""
 
 
-def _normalize_nested_int_map(name: str, raw: object) -> dict[str, dict[str, int]] | None:
-    """Validate a ``target/pool -> {key: non-negative int}`` grant map."""
+def _normalize_resource_limits(
+    name: str, raw: object
+) -> dict[str, dict[str, int]] | None:
+    """Validate a ``pool -> {dimension: non-negative int}`` grant map.
+
+    ``max-total-memory`` accepts the same memory quantities as the config
+    loader (whole MiB integers or unit strings such as ``"512000M"``) and is
+    normalized to integer MiB here so enrollment and config reload agree.
+    """
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
@@ -71,6 +79,15 @@ def _normalize_nested_int_map(name: str, raw: object) -> dict[str, dict[str, int
         for key, limit in value.items():
             if not isinstance(key, str) or not key:
                 raise EnrollmentError(f"{name}[{outer!r}] keys must be names")
+            if key == "max-total-memory":
+                try:
+                    parsed = parse_limit_memory_mib(
+                        limit, where=f"{name}[{outer!r}][{key!r}]"
+                    )
+                except ConfigError as exc:
+                    raise EnrollmentError(str(exc)) from exc
+                inner[key] = parsed
+                continue
             if (
                 not isinstance(limit, int)
                 or isinstance(limit, bool)
@@ -291,7 +308,7 @@ def normalize_enrollment_grants(
         )
     return {
         "access": _normalize_v2_access(access),
-        "resource_limits": _normalize_nested_int_map(
+        "resource_limits": _normalize_resource_limits(
             "resource_limits", resource_limits
         ),
     }
@@ -531,7 +548,7 @@ class EnrollmentManager:
             )
         elif resource_limits is not None:
             normalized_grants = {
-                "resource_limits": _normalize_nested_int_map(
+                "resource_limits": _normalize_resource_limits(
                     "resource_limits", resource_limits
                 )
             }

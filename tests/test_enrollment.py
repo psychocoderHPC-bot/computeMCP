@@ -238,6 +238,49 @@ def test_qe23_approve_v2_access_tree_sets_grants_without_legacy_fields():
     assert pending.resource_limits["rosi-site"]["max-active-jobs"] == 1
 
 
+def test_approve_v2_resource_limits_normalizes_memory_quantities():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("memci", ("rosi",), None, None)
+    mgr.approve(
+        pending.request_id,
+        access={"rosi": {"max-jobs": 1}},
+        resource_limits={
+            "rosi-site": {
+                "max-total-memory": "512000M",
+                "max-active-jobs": 2,
+            }
+        },
+    )
+    assert pending.status == APPROVED
+    assert pending.resource_limits == {
+        "rosi-site": {"max-total-memory": 512000, "max-active-jobs": 2}
+    }
+    assert pending.client_grant_kwargs()["resource_limits"] == {
+        "rosi-site": {"max-total-memory": 512000, "max-active-jobs": 2}
+    }
+
+
+def test_approve_v2_resource_limits_rejects_invalid_memory_and_dimensions():
+    mgr = EnrollmentManager()
+    for index, bad in enumerate(("512000Xs", "1.5M", -1, "not-a-memory", True)):
+        pending, _ = mgr.create(f"bad{index}", ("rosi",), None, None)
+        with pytest.raises(EnrollmentError):
+            mgr.approve(
+                pending.request_id,
+                access={"rosi": {"max-jobs": 1}},
+                resource_limits={"rosi-site": {"max-total-memory": bad}},
+            )
+        assert pending.status == "pending"
+        assert pending.access is None
+    pending, _ = mgr.create("baddim", ("rosi",), None, None)
+    with pytest.raises(EnrollmentError):
+        mgr.approve(
+            pending.request_id,
+            access={"rosi": {"max-jobs": 1}},
+            resource_limits={"rosi-site": {"max-active-jobs": "2"}},
+        )
+
+
 def test_qe22_approve_v2_access_empty_tree_grants_nothing():
     mgr = EnrollmentManager()
     pending, _ = mgr.create("newci", (), None, None)
