@@ -11,6 +11,7 @@ the argv construction.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
@@ -139,6 +140,37 @@ class _FakeConn:
             path = command.split("test -f ", 1)[1].strip().strip("'\"")
             return _Result(0 if path in self.store else 1)
         return _Result(0)
+
+
+class _LocalShellConn:
+    """Run fallback commands with a real local shell and stdin semantics."""
+
+    def __init__(self):
+        self.commands: list[str] = []
+        self.inputs: list[bytes | None] = []
+        self.max_command_bytes = 0
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        self.max_command_bytes = max(
+            self.max_command_bytes, len(command.encode("utf-8"))
+        )
+        stdin = kwargs.get("input")
+        if isinstance(stdin, str):
+            stdin = stdin.encode()
+        self.inputs.append(stdin)
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdin=(
+                asyncio.subprocess.PIPE
+                if stdin is not None
+                else asyncio.subprocess.DEVNULL
+            ),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate(stdin)
+        return _Result(process.returncode, stdout, stderr)
 
 
 def _bundle_target(tmp_path, **bundle_kwargs):
@@ -283,7 +315,7 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
             commands.append(command)
             return _Result(0)
 
-    async def fake_run(conn, command, timeout=120.0):
+    async def fake_run(conn, command, timeout=120.0, stdin=None):
         return await conn.run(command)
 
     contents = load_bundle("computemcp-slurm")
@@ -296,6 +328,95 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
     assert writes and all("[ -L " in command for command in writes)
     # No write command may bypass the guard.
     assert all("refusing symlink" in command for command in writes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bundle_name", ["computemcp-slurm", "computemcp-container"]
+)
+async def test_shell_fallback_streams_large_bundle_without_giant_argv(
+    tmp_path, bundle_name
+):
+    """A >150KB base64 payload deploys via stdin with a short argv and atomically."""
+    deploy_dir = tmp_path / "remote-bundle"
+    target = _bundle_target(tmp_path, deploy_dir=str(deploy_dir))
+    object.__setattr__(target.bundle, "source", bundle_name)
+    contents = load_bundle(bundle_name)
+    ops = dict(contents.files)["computemcp-slurm-ops.py"]
+    assert len(base64.b64encode(ops)) > 150_000
+
+    conn = _LocalShellConn()
+    await ensure_deployed(conn, target, sftp_factory=_sftp_factory({}, fail=True))
+
+    # The payload travels over stdin; no single command argument approaches
+    # Linux MAX_ARG_STRLEN (131072 bytes).
+    assert conn.max_command_bytes < 65_536
+    assert max(len(data or b"") for data in conn.inputs) > 150_000
+    for name, data in contents.files:
+        path = deploy_dir / name
+        assert path.read_bytes() == data
+        expected = 0o700 if name in bundle_module._EXECUTABLE else 0o600
+        assert stat_module.S_IMODE(path.stat().st_mode) == expected
+    marker = deploy_dir / marker_name(contents.digest)
+    assert marker.read_text() == contents.digest
+    assert stat_module.S_IMODE(marker.stat().st_mode) == 0o600
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_failure_preserves_target_and_cleans_temp(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    target_path = deploy_dir / "computemcp-job.sh"
+    target_path.write_bytes(b"old bundle")
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    class _CorruptingConn(_LocalShellConn):
+        async def run(self, command, **kwargs):
+            if "base64 -d" in command:
+                kwargs = dict(kwargs, input=b"not base64!\n")
+            return await super().run(command, **kwargs)
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _CorruptingConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "could not write computemcp-job.sh" in str(excinfo.value)
+    assert "invalid input" in str(excinfo.value)
+    assert target_path.read_bytes() == b"old bundle"
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_real_shell_refuses_symlink(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    target_path = deploy_dir / "computemcp-job.sh"
+    target_path.symlink_to(victim)
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _LocalShellConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "refusing symlink" in str(excinfo.value)
+    assert victim.read_bytes() == b"untouched"
+    assert target_path.is_symlink()
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
 
 
 def test_public_key_for_reads_pub_file(tmp_path):

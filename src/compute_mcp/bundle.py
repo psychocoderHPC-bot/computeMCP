@@ -1865,10 +1865,19 @@ async def ensure_deployed(
     return deploy_dir
 
 
-async def _run(conn, command: str, timeout: float = 120.0):
-    return await with_channel_open_retry(
-        lambda: conn.run(command, check=False, encoding=None, timeout=timeout)
-    )
+async def _run(
+    conn,
+    command: str,
+    timeout: float = 120.0,
+    stdin: bytes | None = None,
+):
+    async def _open():
+        kwargs = {"check": False, "encoding": None, "timeout": timeout}
+        if stdin is not None:
+            kwargs["input"] = stdin
+        return await conn.run(command, **kwargs)
+
+    return await with_channel_open_retry(_open)
 
 
 async def _marker_present(conn, deploy_dir: str, marker: str, run) -> bool:
@@ -1902,25 +1911,52 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
         await sftp.chmod(posixpath.join(deploy_dir, marker), 0o600)
 
 
+def _result_stderr_text(result, *, limit: int = 512) -> str:
+    stderr = getattr(result, "stderr", b"") or b""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    stderr = stderr.strip()
+    if len(stderr) > limit:
+        stderr = stderr[:limit] + "..."
+    return stderr
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError(f"could not create deploy dir {deploy_dir}")
     for name, data in contents.files:
-        payload = base64.b64encode(data).decode("ascii")
-        path = shlex.quote(posixpath.join(deploy_dir, name))
+        # Stream the base64 payload over stdin instead of embedding it in the
+        # command line: a shipped helper exceeds Linux MAX_ARG_STRLEN
+        # (131072 bytes) once base64-encoded.  decode into a same-directory
+        # temp file and publish with an atomic rename; the trap removes the
+        # temp file if any step fails or is interrupted.
+        payload = base64.b64encode(data) + b"\n"
+        target = posixpath.join(deploy_dir, name)
+        path = shlex.quote(target)
+        tmp_template = shlex.quote(
+            posixpath.join(deploy_dir, ".computemcp-tmp.XXXXXX")
+        )
         mode = "700" if name in _EXECUTABLE else "600"
         # Refuse a planted symlink before writing, matching the SFTP path.
         # `> path` would otherwise follow it outside the deploy directory.
         command = (
             f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
-            f"printf %s {shlex.quote(payload)} | base64 -d > {path} && "
-            f"chmod {mode} {path}"
+            f"tmp=$(mktemp {tmp_template}) || exit 1; "
+            f'trap \'rm -f "$tmp"\' 0 1 2 15; '
+            f'base64 -d > "$tmp" || exit 1; '
+            f'chmod {mode} "$tmp" || exit 1; '
+            f'mv -f "$tmp" {path} || exit 1; '
+            f"trap - 0 1 2 15"
         )
-        result = await run(conn, command)
+        result = await run(conn, command, stdin=payload)
         if getattr(result, "exit_status", 1) != 0:
-            raise BundleError(f"could not write {name} to {deploy_dir}")
+            detail = _result_stderr_text(result)
+            message = f"could not write {name} to {deploy_dir}"
+            if detail:
+                message += f": {detail}"
+            raise BundleError(message)
     marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
     cleanup = (
         f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
