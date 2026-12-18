@@ -19,7 +19,6 @@ from compute_mcp import jobs as jobcore
 from compute_mcp import presets
 from compute_mcp.slurm_draft import (
     SlurmDraftService,
-    _candidate_config_raw,
     _candidate_config_raw_v2,
     _require_source_access,
 )
@@ -734,19 +733,6 @@ async def test_draft_service_rejects_alias_selectors_and_presets_fragments(
             _require_source_access(snapshot, "restricted", "rosi-short")
         assert _require_source_access(snapshot, "restricted", "rosi").name == "rosi"
 
-        with pytest.raises(PlanInvalid):
-            _candidate_config_raw(
-                fragment_text=(
-                    '[presets.rosi-short]\ntarget = "rosi"\n'
-                    '[targets.rosi]\n'
-                ),
-                target_name="rosi",
-                queue_alias="gpu-v100-int",
-                principal="restricted",
-                test_policy_raw=None,
-                pool_name=None,
-                pool_raw=None,
-            )
         with pytest.raises(PlanInvalid):
             _candidate_config_raw_v2(
                 fragment_text=(

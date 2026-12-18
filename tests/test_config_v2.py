@@ -805,13 +805,13 @@ def test_qe05_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path)
         raw["targets"]["site"]["slurm"][slurm_key] = value
         with pytest.raises(ConfigError, match=slurm_key):
             parse_config(raw)
-    # v2 rejects presets/bindings on queues with a migration hint.
+    # v2 rejects presets/bindings on queues with a config v2 hint.
     for key in ("bindings", "presets", "default-preset"):
         raw = _v2_raw()
         raw["targets"]["site"]["queues"]["q1"][key] = {}
-        with pytest.raises(ConfigError, match="config v2 migration"):
+        with pytest.raises(ConfigError, match="config v2"):
             parse_config(raw)
-    # v2 clients reject every legacy grant list with a migration hint.
+    # v2 clients reject every legacy grant list with a config v2 hint.
     for key, value in (
         ("targets", ["site"]),
         ("job_limits", {"site": 1}),
@@ -876,7 +876,7 @@ def test_qe05_mixed_legacy_canonical_schemas_rejected_atomically(tmp_path: Path)
     entry.write_text(
         'config-version = 2\ninclude = ["systems/legacy-client.toml"]\n'
     )
-    with pytest.raises(ConfigError, match="config v2 migration"):
+    with pytest.raises(ConfigError, match="config v2"):
         load_config(entry)
 
 
@@ -959,7 +959,7 @@ targets = ["*"]
 """
 
 
-def test_qe15_legacy_unprofiled_docker_shared_and_pin_behavior_unchanged(tmp_path: Path):
+def test_qe15_legacy_docker_pin_and_v1_policy_rejection(tmp_path: Path):
     legacy_docker = tmp_path / "legacy-docker.toml"
     legacy_docker.write_text(LEGACY_DOCKER_CONFIG.format(key=tmp_path / "key"))
     cfg = load_config(legacy_docker)
@@ -986,7 +986,7 @@ def test_qe15_legacy_unprofiled_docker_shared_and_pin_behavior_unchanged(tmp_pat
     assert cfg.clients["one"].job_limit("host.a") == 2
     assert cfg.policy_snapshot.capabilities("one", "host.a").queue_environments is False
 
-    # Unprofiled legacy Slurm and legacy managed shared grants stay parseable.
+    # Versionless legacy v1 policy tables are rejected with the v2 hint.
     legacy_policy = tmp_path / "legacy-policy.toml"
     legacy_policy.write_text(
         textwrap.dedent(
@@ -1006,71 +1006,15 @@ def test_qe15_legacy_unprofiled_docker_shared_and_pin_behavior_unchanged(tmp_pat
             user = "agent"
             cluster_id = "cluster-a"
 
-            [targets.rosi.node]
-            cpus = 8
-            gpus = 2
-            memory = "16000M"
-
-            [targets.rosi.allocation]
-            single-node = "gpu-proportional"
-            multi-node = "full"
-            max-nodes = 1
-
-            [targets.rosi.slurm]
-            resource-pool = "pool"
-            default-queue = "short"
-            shared-queue = "short"
-
-            [targets.rosi.slurm.sbatch]
-            ntasks-per-node = 1
-
-            [targets.rosi.slurm.sbatch-map]
-            nodes = "nodes"
-            gpus-per-node = "gres"
-            cpus-per-node = "cpus-per-task"
-            memory-per-node = "mem"
-
-            [targets.rosi.slurm.srun]
-            ntasks-per-node = 1
-
-            [targets.rosi.slurm.srun-map]
-            nodes = "nodes"
-            cpus-per-node = "cpus-per-task"
-
-            [targets.rosi.container]
-            runtime = "apptainer"
-            storage-root = "/scratch/agent/computemcp"
-            image = "docker://ubuntu:24.04"
-
-            [targets.rosi.slurm.queues.short]
-            partition = "gpu-debug"
-            account = "proj"
-            qos = "debug"
-            max-nodes = 1
-            max-gpus-per-node = 2
-            max-cpus-per-node = 8
-            max-mem-per-node = "16000M"
-            max-time = "01:00:00"
-            default-time = "00:30:00"
-
             [clients.alpaka]
             token = "secret-a"
             targets = ["rosi"]
-            job_limits = { rosi = 2 }
             allowed_queues = { rosi = ["short"] }
-            queue_limits = { rosi = { short = 1 } }
-            shared_create = { rosi = true }
             """
         )
     )
-    legacy_cfg = load_config(legacy_policy)
-    assert legacy_cfg.config_version == 1
-    assert legacy_cfg.policy_snapshot.config_version == 1
-    client = legacy_cfg.policy_snapshot.clients["alpaka"]
-    assert client.allowed_queues["rosi"] == frozenset({"short"})
-    assert client.queue_limits["rosi"]["short"] == 1
-    assert client.shared_create["rosi"] is True
-    assert legacy_cfg.clients["alpaka"].job_limit("rosi") == 2
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        load_config(legacy_policy)
 
     # v2 non-Slurm Docker targets keep legacy environment expansion and require
     # an exact access entry for the dotted environment (no sibling grant).
@@ -1177,9 +1121,8 @@ def test_qe22_split_includes_credentials_dotted_wildcards_aliases_mixed_acls(tmp
     assert ci.allow_all is False
     assert ci.job_limits == {}
     assert ci.token_sha256.startswith("sha256:")
-    assert ci.slurm_policy.allowed_queues == {}
-    assert ci.slurm_policy.queue_limits == {}
-    assert ci.slurm_policy.shared_create == {}
+    assert ci.slurm_policy.resource_limits == {}
+    assert ci.slurm_policy.access["site"].max_jobs == 2
     assert effective_target_max_jobs(ci.slurm_policy, "site") == 2
     # No secret or token hash leaks through the snapshot revision/capabilities.
     dumped = json.dumps(
@@ -1774,7 +1717,7 @@ def test_v2_client_access_limits_inheritance_stubs_and_environment_limits():
     config = parse_config(raw)
     ci = config.clients["ci"]
     assert ci.slurm_policy.resource_limits["pool"]["max-active-jobs"] == 2
-    assert ci.slurm_policy.allowed_queues == {}
+    assert ci.slurm_policy.resource_limits["pool"]["max-total-gpus"] == 8
     assert ci.slurm_policy.access["site"].max_jobs == 2
 
 
@@ -2109,7 +2052,7 @@ def test_v2_stub_only_default_queue_rules_and_promotion_no_submission_grant():
         )
 
 
-def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
+def test_v2_explicit_admin_client_identity_no_grant_widening():
     raw = _v2_raw()
     raw["clients"]["operator"] = {
         "token": "operator-token",
@@ -2206,29 +2149,6 @@ def test_v2_explicit_admin_client_identity_no_grant_widening_and_v1_rejects():
         }
         with pytest.raises(ConfigError, match="admin must be true or false"):
             parse_config(broken_v1)
-    # Strict v1 accepts admin (it is a known key) and still rejects unknowns.
-    strict_raw = {
-        "resource_pools": {},
-        "targets": {
-            "t": {
-                "transport": "direct",
-                "user": "agent",
-                "native_access": True,
-            }
-        },
-        "clients": {
-            "a": {
-                "token": "a-token",
-                "targets": ["t"],
-                "admin": True,
-            }
-        },
-    }
-    strict_cfg = parse_config(strict_raw)
-    assert strict_cfg.clients["a"].admin is True
-    strict_raw["clients"]["a"]["unknown_key"] = 1
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(strict_raw)
 
 
 def test_v2_build_revision_recipe_local_precedence_and_manifest_identity():

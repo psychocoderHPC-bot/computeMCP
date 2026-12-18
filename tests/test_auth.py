@@ -192,16 +192,23 @@ def test_known_client_carries_job_limits():
 # -- additive Slurm grant plumbing (C02 / P02 / P05) -------------------------
 
 def _client_policy(**overrides):
+    from compute_mcp.slurm_policy import QueueAccess, TargetAccess
+
     data = {
-        "allowed_queues": MappingProxyType({"rosi": frozenset({"short", "long"})}),
-        "queue_limits": MappingProxyType(
-            {"rosi": MappingProxyType({"short": 1, "long": 2})}
+        "access": MappingProxyType(
+            {
+                "rosi": TargetAccess(
+                    max_jobs=2,
+                    shared_create=True,
+                    queues=MappingProxyType(
+                        {
+                            "short": QueueAccess(max_jobs=1),
+                            "long": QueueAccess(max_jobs=2),
+                        }
+                    ),
+                )
+            }
         ),
-        "slurm_discovery": MappingProxyType(
-            {"rosi": frozenset({"gpu-debug", "gpu-long"})}
-        ),
-        "slurm_tests": MappingProxyType({"rosi": frozenset({"gpu-long"})}),
-        "shared_create": MappingProxyType({"rosi": True}),
         "resource_limits": MappingProxyType(
             {"rosi-site": MappingProxyType({"max-active-jobs": 2})}
         ),
@@ -228,9 +235,9 @@ def test_c02_authenticated_client_carries_exact_slurm_grants():
     assert client.may_use_queue("rosi", "short")
     assert not client.may_use_queue("rosi", "other")
     assert client.queue_limit("rosi", "long") == 2
-    assert client.queue_limit("rosi", "missing") is None
-    assert client.slurm_discovery("rosi") == frozenset({"gpu-debug", "gpu-long"})
-    assert client.slurm_tests("rosi") == frozenset({"gpu-long"})
+    assert client.queue_limit("rosi", "missing") == 0
+    assert client.slurm_discovery("rosi") == frozenset()
+    assert client.slurm_tests("rosi") == frozenset()
     assert client.may_shared_create("rosi") is True
     assert client.may_shared_create("other") is False
     assert client.resource_limit("rosi-site", "max-active-jobs") == 2
@@ -269,13 +276,18 @@ def test_c01_legacy_client_constructor_and_authenticator_unchanged():
 
 def test_p05_token_rotation_preserves_grants_and_revokes_old_token():
     policy_a = _client_policy()
+    from compute_mcp.slurm_policy import QueueAccess, TargetAccess
+
     policy_b = ClientSlurmPolicy(
-        allowed_queues=MappingProxyType({"rosi": frozenset({"short"})}),
-        queue_limits=MappingProxyType({}),
-        slurm_discovery=MappingProxyType({}),
-        slurm_tests=MappingProxyType({}),
-        shared_create=MappingProxyType({"rosi": False}),
-        resource_limits=MappingProxyType({}),
+        access=MappingProxyType(
+            {
+                "rosi": TargetAccess(
+                    max_jobs=1,
+                    shared_create=False,
+                    queues=MappingProxyType({"short": QueueAccess()}),
+                )
+            }
+        )
     )
     auth = Authenticator(
         {
@@ -344,6 +356,8 @@ def test_p05_replace_clients_invalid_input_keeps_old_credentials_active():
 
 
 def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
+    from compute_mcp.slurm_policy import QueueAccess, TargetAccess
+
     auth = Authenticator(
         {
             "a": ClientConfig(
@@ -357,8 +371,13 @@ def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
                 token_sha256=hash_token("b-token"),
                 targets=("rosi",),
                 slurm_policy=ClientSlurmPolicy(
-                    allowed_queues=MappingProxyType(
-                        {"rosi": frozenset({"short"})}
+                    access=MappingProxyType(
+                        {
+                            "rosi": TargetAccess(
+                                max_jobs=1,
+                                queues=MappingProxyType({"short": QueueAccess()}),
+                            )
+                        }
                     )
                 ),
             ),
@@ -402,7 +421,7 @@ def test_p02_revoked_and_rotated_tokens_cannot_reach_other_principal_cache():
     # another's effective grants.
     client = auth.authenticate_bearer("Bearer a-new")
     with pytest.raises(TypeError):
-        client.slurm_policy.allowed_queues["rosi"] = frozenset({"long"})
+        client.slurm_policy.access["rosi"] = None  # type: ignore[index]
 
 
 # -- config v2 access-tree accessors (QE04 / QE22 / QE23) --------------------
@@ -582,7 +601,7 @@ def test_qe04_v2_empty_access_and_hidden_target_non_disclosure():
     }
 
 
-def test_qe04_legacy_client_access_helpers_remain_v1_compatible():
+def test_qe04_legacy_client_access_helpers_remain_safe():
     auth = Authenticator(
         {
             "alpaka": ClientConfig(
@@ -590,7 +609,6 @@ def test_qe04_legacy_client_access_helpers_remain_v1_compatible():
                 token_sha256=hash_token("alpaka-token"),
                 targets=("rosi",),
                 job_limits={"rosi": 3},
-                slurm_policy=_client_policy(),
             )
         }
     )
@@ -599,22 +617,19 @@ def test_qe04_legacy_client_access_helpers_remain_v1_compatible():
     assert client.config_version == 1
     assert client.job_limit("rosi") == 3
     assert client.effective_target_max_jobs("rosi") == 3
-    assert client.allowed_queues("rosi") == frozenset({"short", "long"})
-    assert client.may_use_queue("rosi", "short")
-    assert client.queue_limit("rosi", "long") == 2
-    assert client.queue_limit("rosi", "missing") is None
+    assert client.allowed_queues("rosi") == frozenset()
+    assert not client.may_use_queue("rosi", "short")
+    assert client.queue_limit("rosi", "long") is None
     assert client.environments("rosi", "short") == frozenset()
     assert client.may_use_queue_environment("rosi", "short", "dev") is False
     assert client.environment_limit("rosi", "dev") is None
     assert client.queue_test("rosi", "short") is False
     assert client.queue_associations("rosi", "short") is False
     assert client.may_shared_use("rosi", "short") is False
-    assert client.may_shared_create("rosi") is True
-    assert client.slurm_discovery("rosi") == frozenset({"gpu-debug", "gpu-long"})
-    assert client.slurm_tests("rosi") == frozenset({"gpu-long"})
-    summary = client.effective_rights_summary()
-    assert set(summary["rosi"]["queues"]) == {"short", "long"}
-    assert summary["rosi"]["max_jobs"] == 3
+    assert client.may_shared_create("rosi") is False
+    assert client.slurm_discovery("rosi") == frozenset()
+    assert client.slurm_tests("rosi") == frozenset()
+    assert client.effective_rights_summary() == {}
 
 
 def test_p05_v2_rotation_replace_clients_preserves_access_without_widening():

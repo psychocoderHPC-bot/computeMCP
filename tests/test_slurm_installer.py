@@ -40,12 +40,12 @@ remote_port = 2222
 user = "agent"
 job_transport = "direct"
 sharing = "unknown"
-cluster_id = "rosi-cluster"
 
 [targets.rosi-long.container]
 runtime = "apptainer"
 storage-root = "/scratch/agent/computemcp"
 image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
 
 [targets.rosi-long.node]
 cpus = 64
@@ -77,7 +77,7 @@ ntasks-per-node = 1
 nodes = "nodes"
 cpus-per-node = "cpus-per-task"
 
-[targets.rosi-long.slurm.queues.gpu-long]
+[targets.rosi-long.queues.gpu-long]
 partition = "gpu-long"
 account = "proj-a"
 qos = "normal"
@@ -87,16 +87,26 @@ max-cpus-per-node = 64
 max-mem-per-node = "64000M"
 max-time = "01:00:00"
 default-time = "00:10:00"
+
+[targets.rosi-long.queues.gpu-long.environments.default]
+architecture = "x86_64"
+gpus-per-node = 1
+walltime = "00:10:00"
 """
+
 
 def config_raw() -> dict:
     return {
+        "config-version": 2,
         "clients": {
             "A": {
                 "token": "tok-a",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 1},
-                "allowed_queues": {"rosi": ["q"]},
+                "access": {
+                    "rosi": {
+                        "max-jobs": 1,
+                        "queues": {"q": {"environments": ["dev"], "max-jobs": 1}},
+                    }
+                },
             }
         },
         "resource_pools": {
@@ -115,13 +125,12 @@ def config_raw() -> dict:
             "rosi": {
                 "transport": "direct",
                 "user": "agent",
-                "cluster_id": "rosi-cluster",
                 "container": {
                     "runtime": "apptainer",
                     "storage-root": "/scratch/agent/computemcp",
                     "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
                 },
-                "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
                     "multi-node": "full",
@@ -148,19 +157,28 @@ def config_raw() -> dict:
                         "nodes": "nodes",
                         "cpus-per-node": "cpus-per-task",
                     },
-                    "queues": {
-                        "q": {
-                            "partition": "gpu-debug",
-                            "account": "proj",
-                            "qos": "normal",
-                            "max-nodes": 1,
-                            "max-gpus-per-node": 1,
-                            "max-cpus-per-node": 24,
-                            "max-mem-per-node": "64000M",
-                            "max-time": "00:10:00",
-                            "default-time": "00:10:00",
-                        }
-                    },
+                },
+                "queues": {
+                    "q": {
+                        "partition": "gpu-debug",
+                        "account": "proj",
+                        "qos": "normal",
+                        "max-nodes": 1,
+                        "max-gpus-per-node": 1,
+                        "max-cpus-per-node": 24,
+                        "max-mem-per-node": "64000M",
+                        "max-time": "00:10:00",
+                        "default-time": "00:10:00",
+                        "node": {"cpus": 24, "gpus": 1, "memory": "64000M"},
+                        "environments": {
+                            "dev": {
+                                "architecture": "x86_64",
+                                "root_mode": "fakeroot",
+                                "gpus-per-node": 1,
+                                "walltime": "00:10:00",
+                            }
+                        },
+                    }
                 },
             }
         },
@@ -197,9 +215,9 @@ def test_d05_installer_preview_is_read_only_and_redacted(tmp_path):
     before = config_path.read_bytes()
     revision = current_revision(config_path)
     fragment = FRAGMENT.replace(
-        'cluster_id = "rosi-cluster"',
-        'cluster_id = "rosi-cluster"\n'
-        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"',
+        "[targets.rosi-long.queues.gpu-long.environments.default]\n",
+        "[targets.rosi-long.queues.gpu-long.environments.default]\n"
+        'host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\n',
     )
     preview = installer_preview(
         config_path,
@@ -258,8 +276,9 @@ def test_d05_installer_preview_is_read_only_and_redacted(tmp_path):
 
     # A redacted/unresolved draft artifact is refused rather than installed.
     redacted_fragment = FRAGMENT.replace(
-        'cluster_id = "rosi-cluster"',
-        'cluster_id = "rosi-cluster"\nhost_key_sha256 = "SHA256:REDACTED"',
+        "[targets.rosi-long.queues.gpu-long.environments.default]\n",
+        "[targets.rosi-long.queues.gpu-long.environments.default]\n"
+        'host_key_sha256 = "SHA256:REDACTED"\n',
     )
     with pytest.raises(InstallerError) as redacted_artifact:
         installer_preview(
@@ -681,52 +700,6 @@ def test_d05_staged_installer_script_preview_and_apply_gating(tmp_path):
     assert rerun.returncode == 0, rerun.stderr
     assert json.loads(rerun.stdout)["status"] == "already_installed"
     assert leftovers(root) == []
-
-
-def test_legacy_installer_accepts_fragment_trust_absent_and_rejects_mixed_payloads(tmp_path):
-    root = tmp_path / "legacy"
-    root.mkdir()
-    config = write_config(root)
-    revision = current_revision(config)
-    preview = installer_preview(
-        config, FRAGMENT, target_name="rosi-long", expected_revision=revision
-    )
-    assert preview.status == "ready"
-    assert preview.validated is True
-    assert preview.trust_status is None
-    assert "trust_status" not in preview.to_dict()
-    result = installer_apply(
-        config,
-        FRAGMENT,
-        target_name="rosi-long",
-        expected_revision=revision,
-        confirm_digest=preview.fragment_digest,
-    )
-    assert result.status == "installed"
-    assert result.trust_status is None
-    assert "trust_status" not in result.to_dict()
-    assert "rosi-long" in load_config(config).targets
-
-    fresh = tmp_path / "reject"
-    fresh.mkdir()
-    config2 = write_config(fresh)
-    before = config2.read_bytes()
-    with pytest.raises(InstallerError) as acl_fragment:
-        installer_preview(
-            config2,
-            FRAGMENT + '\n[clients.injected]\ntoken = "t"\naccess = {}\n',
-            target_name="rosi-long",
-        )
-    assert acl_fragment.value.code == "acl_not_in_fragment"
-    with pytest.raises(InstallerError) as version_fragment:
-        installer_preview(
-            config2,
-            "config-version = 2\n" + FRAGMENT,
-            target_name="rosi-long",
-        )
-    assert version_fragment.value.code == "invalid_fragment"
-    assert config2.read_bytes() == before
-    assert not (fresh / "systems").exists()
 
 
 def test_installer_rejects_root_presets_in_target_fragment(tmp_path):

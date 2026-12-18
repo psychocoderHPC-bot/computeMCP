@@ -57,7 +57,7 @@ def test_valid_config_parses():
     assert not cfg.clients["alpaka"].allow_all
 
 
-def test_v1_explicit_admin_flag_parsing_and_strict_bool():
+def test_v1_explicit_admin_flag_parsing_and_bool():
     raw = base_raw()
     raw["clients"]["wild"] = {"token": "wild", "targets": ["*"]}
     cfg = parse_config(raw)
@@ -91,14 +91,6 @@ def test_v1_explicit_admin_flag_parsing_and_strict_bool():
         with pytest.raises(ConfigError, match="admin must be true or false"):
             parse_config(bad_raw)
 
-    # Strict v1 accepts admin and still rejects unknown keys.
-    strict = base_raw()
-    strict["resource_pools"] = {}
-    strict["clients"]["alpaka"]["admin"] = True
-    assert parse_config(strict).clients["alpaka"].admin is True
-    strict["clients"]["alpaka"]["typo"] = 1
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(strict)
 
 
 def test_v1_admin_only_client_not_misclassified_as_v2():
@@ -334,32 +326,6 @@ def test_proxy_jump_parsed_for_tunnel():
 def test_proxy_jump_rejected_for_direct():
     raw = base_raw(transport="direct", ssh_targets=[], proxy_jump="rosi5")
     with pytest.raises(ConfigError):
-        parse_config(raw)
-
-
-def test_proxy_jump_accepted_under_strict_v1_policy():
-    raw = _policy_raw()
-    target = raw["targets"]["rosi"]
-    target["transport"] = "tunnel"
-    target["ssh_targets"] = ["rosi"]
-    target["proxy_jump"] = "rosi5"
-    cfg = parse_config(raw)
-    assert cfg.targets["rosi"].transport.proxy_jump == "rosi5"
-    # The closed schema still rejects genuinely unknown target keys.
-    raw = _policy_raw()
-    target = raw["targets"]["rosi"]
-    target["transport"] = "tunnel"
-    target["ssh_targets"] = ["rosi"]
-    target["proxy_jump"] = "rosi5"
-    target["unknown_target_key"] = 1
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-
-
-def test_proxy_jump_direct_rejected_under_strict_v1_policy():
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["proxy_jump"] = "rosi5"
-    with pytest.raises(ConfigError, match="proxy_jump"):
         parse_config(raw)
 
 
@@ -1514,14 +1480,11 @@ def test_native_access_rejected_for_slurm_targets():
         parse_config(raw)
 
 
-def test_strict_v1_accepts_native_access_and_still_rejects_unknown_keys():
+def test_legacy_parser_accepts_native_access_and_ignores_unknown_keys():
     raw = base_raw(native_access=True)
-    raw["resource_pools"] = {}
+    raw["targets"]["hal"]["native"] = True
     cfg = parse_config(raw)
     assert cfg.targets["hal"].native_access is True
-    raw["targets"]["hal"]["native"] = True
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
 
 
 def test_bundle_block_defaults():
@@ -1961,111 +1924,7 @@ def test_names_with_a_dot_survive_loading(tmp_path):
     assert config.clients["one"].job_limit("host.a") == 2
 
 
-# -- Slurm policy migration / strictness / acceptance IDs ---------------------
-
-def _policy_target(**slurm_overrides):
-    slurm = {
-        "resource-pool": "rosi-site",
-        "default-queue": "short",
-        "shared-queue": "short",
-        "sbatch": {
-            "partition": "gpu",
-            "account": "proj",
-            "qos": "normal",
-            "time": "01:00:00",
-            "ntasks-per-node": 1,
-        },
-        "sbatch-map": {
-            "nodes": "nodes",
-            "gpus-per-node": "gres",
-            "cpus-per-node": "cpus-per-task",
-            "memory-per-node": "mem",
-        },
-        "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-        "srun-map": {"nodes": "nodes", "cpus-per-node": "cpus-per-task"},
-        "queues": {
-            "short": {
-                "partition": "gpu-debug",
-                "account": "proj",
-                "qos": "debug",
-                "max-nodes": 1,
-                "max-gpus-per-node": 1,
-                "max-cpus-per-node": 24,
-                "max-mem-per-node": "64000M",
-                "max-time": "00:30:00",
-                "default-time": "00:10:00",
-            },
-            "long": {
-                "partition": "gpu",
-                "account": "proj",
-                "qos": "normal",
-                "max-nodes": 2,
-                "max-gpus-per-node": 4,
-                "max-cpus-per-node": 96,
-                "max-mem-per-node": "256000M",
-                "max-time": "08:00:00",
-                "default-time": "01:00:00",
-            },
-        },
-    }
-    slurm.update(slurm_overrides)
-    return slurm
-
-
-def _policy_raw(*, client_overrides=None, target_overrides=None, slurm_overrides=None):
-    client = {
-        "token": "secret-a",
-        "targets": ["rosi"],
-        "job_limits": {"rosi": 2},
-        "allowed_queues": {"rosi": ["short", "long"]},
-        "queue_limits": {"rosi": {"short": 1, "long": 1}},
-        "shared_create": {"rosi": True},
-    }
-    if client_overrides:
-        client.update(client_overrides)
-    target = {
-        "transport": "direct",
-        "user": "agent",
-        "cluster_id": "rosi-cluster",
-        "container": {
-            "runtime": "apptainer",
-            "storage-root": "/scratch/agent/computemcp",
-            "image": "docker://ubuntu:24.04",
-        },
-        "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
-        "allocation": {
-            "single-node": "gpu-proportional",
-            "multi-node": "full",
-            "max-nodes": 2,
-        },
-        "slurm": _policy_target(**(slurm_overrides or {})),
-    }
-    if target_overrides:
-        target.update(target_overrides)
-    return {
-        "clients": {"alpaka": client},
-        "resource_pools": {
-            "rosi-site": {
-                "max-active-jobs": 8,
-                "max-total-nodes": 8,
-                "max-total-gpus": 32,
-                "max-total-cpus": 768,
-                "max-total-memory": "2048000M",
-                "max-submissions-per-minute": 10,
-                "max-inspections-per-minute": 30,
-                "max-tests-per-minute": 4,
-                "partitions": {
-                    "gpu": {
-                        "max-active-jobs": 3,
-                        "max-total-nodes": 4,
-                        "max-total-gpus": 16,
-                    }
-                },
-            }
-        },
-        "targets": {"rosi": target},
-    }
-
+# -- Slurm policy clean-start rejection / legacy non-policy behavior ---------
 
 def test_c01_legacy_config_keeps_permissive_unknown_keys_and_behavior():
     raw = base_raw(
@@ -2087,48 +1946,40 @@ def test_c01_legacy_config_keeps_permissive_unknown_keys_and_behavior():
     assert cfg.policy_snapshot is not None
 
 
-def test_c01_policy_opt_in_switches_root_target_client_and_slurm_to_strict():
-    raw = _policy_raw()
-    raw["unknown_top_level"] = 1
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["server"] = {"typo": 1}
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-    raw = _policy_raw(client_overrides={"unknown_client_key": 1})
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-    raw = _policy_raw(target_overrides={"unknown_target_key": 1})
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["typo"] = 1
-    with pytest.raises(ConfigError, match="unknown key"):
-        parse_config(raw)
-    # Duplicate legacy alias spellings are rejected once policy is enabled.
-    raw = _policy_raw(target_overrides={"root_mode": "clean", "root-mode": "clean"})
-    with pytest.raises(ConfigError, match="alias"):
-        parse_config(raw)
+def test_c01_legacy_policy_markers_rejected_with_v2_hint():
+    cases = []
 
+    raw = base_raw()
+    raw["resource_pools"] = {}
+    cases.append(raw)
 
-def _mixed_legacy_policy_raw(stage_option):
-    raw = _policy_raw()
-    raw["targets"]["legacy"] = {
-        "transport": "direct",
-        "user": "agent",
-        "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
-        "container": {
-            "runtime": "apptainer",
-            "storage-root": "/scratch/agent/computemcp",
-            "image": "docker://ubuntu:24.04",
-        },
-        "slurm": {
-            "sbatch": {"partition": "gpu", **stage_option},
-            "srun": {"ntasks-per-node": 1},
-        },
+    raw = base_raw()
+    raw["targets"]["hal"]["cluster_id"] = "cluster-1"
+    cases.append(raw)
+
+    raw = base_raw()
+    raw["targets"]["hal"]["slurm"] = {
+        "sbatch": {"partition": "gpu"},
+        "srun": {"ntasks-per-node": 1},
+        "queues": {"short": {"partition": "gpu"}},
     }
-    return raw
+    cases.append(raw)
+
+    for key, value in (
+        ("allowed_queues", {}),
+        ("queue_limits", {}),
+        ("slurm_discovery", {}),
+        ("slurm_tests", {}),
+        ("shared_create", {}),
+        ("resource_limits", {}),
+    ):
+        raw = base_raw()
+        raw["clients"]["alpaka"][key] = value
+        cases.append(raw)
+
+    for raw in cases:
+        with pytest.raises(ConfigError, match="config-version = 2"):
+            parse_config(raw)
 
 
 @pytest.mark.parametrize(
@@ -2139,610 +1990,22 @@ def _mixed_legacy_policy_raw(stage_option):
         {"time": "1-12"},
     ],
 )
-def test_legacy_stage_syntax_survives_mixed_strict_config(stage_option):
-    cfg = parse_config(_mixed_legacy_policy_raw(stage_option))
-    legacy = cfg.targets["legacy"]
+def test_legacy_stage_syntax_survives_for_base_legacy_target(stage_option):
+    raw = base_raw(
+        slurm={
+            "sbatch": {"partition": "gpu", **stage_option},
+            "srun": {"ntasks-per-node": 1},
+        }
+    )
+    cfg = parse_config(raw)
+    legacy = cfg.targets["hal"]
     assert legacy.slurm is not None
     for key, value in stage_option.items():
         assert legacy.slurm.sbatch.options[key] == value
-    # The policy target in the same file still loads.
-    assert cfg.targets["rosi"].slurm_policy is not None
-
-
-@pytest.mark.parametrize(
-    "stage_option",
-    [
-        {"export": "NONE"},
-        {"reservation": "maintenance"},
-        {"time": "1-12"},
-    ],
-)
-def test_policy_target_still_enforces_managed_stage_controls(stage_option):
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["sbatch"].update(stage_option)
-    with pytest.raises(ConfigError, match="not permitted|time must be"):
-        parse_config(raw)
-
-
-def test_c02_include_merge_policy_pool_discovery_tests_and_grants(tmp_path):
-    systems = tmp_path / "systems"
-    systems.mkdir()
-    (systems / "target-base.toml").write_text(
-        textwrap.dedent(
-            """
-            [targets.rosi]
-            transport = "direct"
-            user = "agent"
-            cluster_id = "rosi-cluster"
-
-            [targets.rosi.node]
-            cpus = 96
-            gpus = 4
-            memory = "256000M"
-
-            [targets.rosi.allocation]
-            single-node = "gpu-proportional"
-            multi-node = "full"
-            max-nodes = 2
-
-            [targets.rosi.slurm.sbatch]
-            partition = "gpu"
-            account = "proj"
-            qos = "normal"
-            time = "01:00:00"
-            ntasks-per-node = 1
-
-            [targets.rosi.slurm.sbatch-map]
-            nodes = "nodes"
-            gpus-per-node = "gres"
-            cpus-per-node = "cpus-per-task"
-            memory-per-node = "mem"
-
-            [targets.rosi.slurm.srun]
-            ntasks-per-node = 1
-            cpu-bind = "none"
-
-            [targets.rosi.slurm.srun-map]
-            nodes = "nodes"
-            cpus-per-node = "cpus-per-task"
-
-            [targets.rosi.container]
-            runtime = "apptainer"
-            storage-root = "/scratch/agent/computemcp"
-            image = "docker://ubuntu:24.04"
-            """
-        )
-    )
-    (systems / "pool-and-queues.toml").write_text(
-        textwrap.dedent(
-            """
-            [resource_pools.rosi-site]
-            max-active-jobs = 8
-            max-total-nodes = 8
-            max-total-gpus = 32
-            max-total-cpus = 768
-            max-total-memory = "2048000M"
-            max-submissions-per-minute = 10
-            max-inspections-per-minute = 30
-            max-tests-per-minute = 4
-
-            [targets.rosi.slurm]
-            resource-pool = "rosi-site"
-            default-queue = "short"
-            shared-queue = "short"
-
-            [targets.rosi.slurm.queues.short]
-            partition = "gpu-debug"
-            account = "proj"
-            qos = "debug"
-            max-nodes = 1
-            max-gpus-per-node = 1
-            max-cpus-per-node = 24
-            max-mem-per-node = "64000M"
-            max-time = "00:30:00"
-            default-time = "00:10:00"
-
-            [targets.rosi.slurm.queues.long]
-            partition = "gpu"
-            account = "proj"
-            qos = "normal"
-            max-nodes = 2
-            max-gpus-per-node = 4
-            max-cpus-per-node = 96
-            max-mem-per-node = "256000M"
-            max-time = "08:00:00"
-            default-time = "01:00:00"
-            """
-        )
-    )
-    (systems / "discovery-tests.toml").write_text(
-        textwrap.dedent(
-            """
-            [targets.rosi.slurm.inspect]
-            operations = ["partitions", "jobs", "accounting", "diagnose"]
-            timeout-seconds = 10
-            max-output-bytes = 262144
-            cache-seconds = 30
-
-            [targets.rosi.slurm.discovery]
-            partitions = ["gpu-debug", "gpu-long"]
-            fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
-
-            [targets.rosi.slurm.tests.gpu]
-            pairs = [{ account = "proj", qos = "normal" }]
-            max-nodes = 2
-            max-gpus-per-node = 4
-            max-cpus-per-node = 96
-            max-mem-per-node = "256000M"
-            max-time = "02:00:00"
-
-            [targets.rosi.slurm.tests.gpu-long]
-            accounts = ["proj-a", "proj-b"]
-            qos = ["normal"]
-            max-nodes = 1
-            max-gpus-per-node = 4
-            max-cpus-per-node = 96
-            max-mem-per-node = "256000M"
-            max-time = "01:00:00"
-            """
-        )
-    )
-    entry = tmp_path / "gateway.toml"
-    entry.write_text(
-        textwrap.dedent(
-            """
-            include = [
-                "systems/target-base.toml",
-                "systems/pool-and-queues.toml",
-                "systems/discovery-tests.toml",
-            ]
-
-            [clients.alpaka]
-            token = "secret-a"
-            targets = ["rosi"]
-            job_limits = { rosi = 2 }
-            allowed_queues = { rosi = ["short", "long"] }
-            queue_limits = { rosi = { short = 1, long = 1 } }
-            slurm_discovery = { rosi = ["gpu-debug", "gpu-long"] }
-            slurm_tests = { rosi = ["gpu"] }
-            shared_create = { rosi = true }
-            resource_limits = { "rosi-site" = { max-active-jobs = 2, max-total-gpus = 8 } }
-
-            [clients.restricted]
-            token = "secret-b"
-            targets = ["rosi"]
-            allowed_queues = { rosi = ["short"] }
-            """
-        )
-    )
-    cfg = load_config(entry)
-    snap = cfg.policy_snapshot
-    assert snap is not None
-    assert set(snap.targets["rosi"].queues) == {"short", "long"}
-    assert snap.targets["rosi"].default_queue == "short"
-    assert snap.targets["rosi"].shared_queue == "short"
-    assert set(snap.targets["rosi"].inspect.operations) == {
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    }
-    assert snap.targets["rosi"].discovery.fields >= {"own-associations"}
-    assert set(snap.targets["rosi"].tests) == {"gpu", "gpu-long"}
-    assert snap.pools["rosi-site"].max_total_gpus == 32
-    assert snap.clients["alpaka"].allowed_queues["rosi"] == frozenset(
-        {"short", "long"}
-    )
-    assert snap.clients["restricted"].allowed_queues["rosi"] == frozenset({"short"})
-    # No grant widening for the restricted client.
-    assert "long" not in snap.capabilities("restricted", "rosi").queue_profiles
-    assert snap.clients["alpaka"].shared_create["rosi"] is True
-    assert "rosi" not in snap.clients["restricted"].shared_create
-
-
-def test_c02_append_client_persists_slurm_grants_roundtrip(tmp_path):
-    from compute_mcp.config import append_client, append_token_hash
-
-    cfg = tmp_path / "config.toml"
-    tok = tmp_path / "tokens.toml"
-    base = _policy_raw()
-    # Write the base config as TOML via the real loader helpers is sufficient
-    # to exercise append_client's merged-graph validation and persistence.
-    import json
-
-    # Build TOML using tomlkit to avoid hand-formatting nested tables.
-    import tomlkit
-
-    cfg.write_text(tomlkit.dumps(base))
-    append_token_hash(tok, "newci", "plain", create=True)
-    append_client(
-        cfg,
-        "newci",
-        ("rosi",),
-        label="New CI",
-        job_limits={"rosi": 3},
-        allowed_queues={"rosi": ["short"]},
-        queue_limits={"rosi": {"short": 2}},
-        slurm_discovery={"rosi": ["gpu-long"]},
-        slurm_tests={"rosi": ["gpu"]},
-        shared_create={"rosi": False},
-        resource_limits={"rosi-site": {"max-active-jobs": 3}},
-    )
-    loaded = load_config(cfg, token_file=str(tok))
-    client = loaded.clients["newci"]
-    assert client.job_limits == {"rosi": 3}
-    assert client.slurm_policy.allowed_queues["rosi"] == frozenset({"short"})
-    assert client.slurm_policy.queue_limits["rosi"]["short"] == 2
-    assert client.slurm_policy.slurm_discovery["rosi"] == frozenset({"gpu-long"})
-    assert client.slurm_policy.slurm_tests["rosi"] == frozenset({"gpu"})
-    assert client.slurm_policy.shared_create["rosi"] is False
-    assert client.slurm_policy.resource_limits["rosi-site"]["max-active-jobs"] == 3
-    # Existing operator client grants were not altered or widened.
-    assert loaded.clients["alpaka"].slurm_policy.allowed_queues["rosi"] == frozenset(
-        {"short", "long"}
-    )
-    assert loaded.clients["alpaka"].slurm_policy.shared_create["rosi"] is True
-    # An invalid grant (unknown queue) is rejected and the file is restored.
-    before = cfg.read_text()
-    append_token_hash(tok, "badci", "plain")
-    with pytest.raises(ConfigError):
-        append_client(
-            cfg,
-            "badci",
-            ("rosi",),
-            allowed_queues={"rosi": ["does-not-exist"]},
-        )
-    assert cfg.read_text() == before
-
-
-def test_c03_config_rejects_missing_default_pool_cluster_and_bad_site_pairs():
-    # Missing default queue on a profiled target.
-    raw = _policy_raw()
-    del raw["targets"]["rosi"]["slurm"]["default-queue"]
-    with pytest.raises(ConfigError, match="default-queue"):
-        parse_config(raw)
-    # Default queue referencing an unknown alias.
-    raw = _policy_raw(slurm_overrides={"default-queue": "missing"})
-    with pytest.raises(ConfigError, match="default-queue"):
-        parse_config(raw)
-    # Missing resource pool on a profiled target.
-    raw = _policy_raw()
-    del raw["targets"]["rosi"]["slurm"]["resource-pool"]
-    with pytest.raises(ConfigError, match="resource-pool"):
-        parse_config(raw)
-    # Unknown pool reference.
-    raw = _policy_raw(slurm_overrides={"resource-pool": "missing"})
-    with pytest.raises(ConfigError, match="unknown resource pool"):
-        parse_config(raw)
-    # Missing cluster id on pooled/profiled target.
-    raw = _policy_raw(target_overrides={"cluster_id": None})
-    # remove the None marker so the key is absent
-    raw["targets"]["rosi"].pop("cluster_id")
-    with pytest.raises(ConfigError, match="cluster_id"):
-        parse_config(raw)
-    # Shared queue referencing an unknown alias.
-    raw = _policy_raw(slurm_overrides={"shared-queue": "missing"})
-    with pytest.raises(ConfigError, match="shared-queue"):
-        parse_config(raw)
-    # Site-default association: omitted both, both named+bool, false bool only.
-    for bad in (
-        {"account": None},
-        {"account": "proj", "use-site-account": True},
-        {"use-site-account": False},
-        {"account": "proj", "use-site-account": False},
-    ):
-        raw = _policy_raw()
-        q = raw["targets"]["rosi"]["slurm"]["queues"]["short"]
-        if "account" in bad and bad["account"] is None:
-            q.pop("account", None)
-        else:
-            q.update(bad)
-        with pytest.raises(ConfigError):
-            parse_config(raw)
-    # Explicit site-default booleans are accepted.
-    raw = _policy_raw()
-    q = raw["targets"]["rosi"]["slurm"]["queues"]["short"]
-    q.pop("account")
-    q["use-site-account"] = True
-    q.pop("qos")
-    q["use-site-qos"] = True
-    cfg = parse_config(raw)
-    profile = cfg.policy_snapshot.targets["rosi"].queues["short"]
-    assert profile.association.use_site_account is True
-    assert profile.association.use_site_qos is True
-    assert profile.association.account is None
-    assert profile.association.qos is None
-
-
-def test_c03_config_rejects_invalid_names_units_times_gpus_and_stage_aliases():
-    # Invalid queue alias / physical partition / account / qos names.
-    for mutate in (
-        lambda raw: raw["targets"]["rosi"]["slurm"]["queues"].__setitem__(
-            "bad name", raw["targets"]["rosi"]["slurm"]["queues"].pop("short")
-        ),
-        lambda raw: raw["targets"]["rosi"]["slurm"]["queues"]["short"].__setitem__(
-            "partition", "gpu,debug"
-        ),
-        lambda raw: raw["targets"]["rosi"]["slurm"]["queues"]["short"].__setitem__(
-            "partition", "gpu:[1-2]"
-        ),
-        lambda raw: raw["targets"]["rosi"]["slurm"]["queues"]["short"].__setitem__(
-            "account", "-p"
-        ),
-        lambda raw: raw["targets"]["rosi"]["slurm"]["queues"]["short"].__setitem__(
-            "qos", "debug*"
-        ),
-    ):
-        raw = _policy_raw()
-        mutate(raw)
-        with pytest.raises(ConfigError):
-            parse_config(raw)
-    # Lossy or invalid memory/time units and unlimited time.
-    for field, bad in (
-        ("max-mem-per-node", "1000K"),
-        ("max-mem-per-node", "1.5M"),
-        ("max-mem-per-node", "0M"),
-        ("max-mem-per-node", "-1M"),
-        ("max-time", "00:30:30"),
-        ("max-time", "UNLIMITED"),
-        ("max-time", "0"),
-        ("default-time", "99999999999:00:00"),
-    ):
-        raw = _policy_raw()
-        raw["targets"]["rosi"]["slurm"]["queues"]["short"][field] = bad
-        with pytest.raises(ConfigError):
-            parse_config(raw)
-    # Default time above max time and caps above node shape/base ceiling.
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["queues"]["short"]["default-time"] = "00:31:00"
-    with pytest.raises(ConfigError, match="default-time"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["queues"]["short"]["max-gpus-per-node"] = 5
-    with pytest.raises(ConfigError):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["queues"]["short"]["max-nodes"] = 3
-    with pytest.raises(ConfigError, match="safety ceiling"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["queues"]["long"]["allocation"] = {
-        "single-node": "gpu-proportional",
-        "max-nodes": 3,
-    }
-    with pytest.raises(ConfigError, match="safety ceiling"):
-        parse_config(raw)
-    # Duplicate option aliases and prohibited directives in managed stages.
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["sbatch"]["q"] = "debug"
-    with pytest.raises(ConfigError, match="duplicate option alias"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["sbatch"]["wrap"] = "true"
-    with pytest.raises(ConfigError):
-        parse_config(raw)
-    raw = _policy_raw()
-    q = raw["targets"]["rosi"]["slurm"]["queues"]["short"]
-    q["stages"] = {
-        "sbatch": {"partition": "gpu-debug", "ntasks-per-node": 1},
-        "srun": {"ntasks-per-node": 1},
-    }
-    with pytest.raises(ConfigError, match="queue-local"):
-        parse_config(raw)
-    # Queue-local complete replacement requires both stages.
-    raw = _policy_raw()
-    q = raw["targets"]["rosi"]["slurm"]["queues"]["short"]
-    q["stages"] = {"sbatch": {"ntasks-per-node": 1}}
-    with pytest.raises(ConfigError, match="both"):
-        parse_config(raw)
-
-
-def test_c03_new_tables_unknown_keys_bool_negative_overflow_and_references():
-    # Unknown keys in every new table/namespace.
-    cases = []
-    raw = _policy_raw()
-    raw["resource_pools"]["rosi-site"]["typo"] = 1
-    cases.append(raw)
-    raw = _policy_raw()
-    raw["resource_pools"]["rosi-site"]["partitions"]["gpu"]["typo"] = 1
-    cases.append(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["queues"]["short"]["typo"] = 1
-    cases.append(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["inspect"] = {"operations": ["jobs"], "typo": 1}
-    cases.append(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["discovery"] = {
-        "partitions": ["gpu"],
-        "fields": ["node-shapes"],
-        "typo": 1,
-    }
-    cases.append(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["tests"] = {
-        "gpu": {
-            "pairs": [{"account": "proj", "qos": "normal"}],
-            "max-nodes": 1,
-            "max-gpus-per-node": 1,
-            "max-cpus-per-node": 8,
-            "max-mem-per-node": "8000M",
-            "max-time": "00:30:00",
-            "typo": 1,
-        }
-    }
-    cases.append(raw)
-    raw = _policy_raw(client_overrides={"allowed_queues": {"rosi": ["short"]}})
-    raw["clients"]["alpaka"]["typo_grant"] = 1
-    cases.append(raw)
-    for bad in cases:
-        with pytest.raises(ConfigError, match="unknown key"):
-            parse_config(bad)
-    # Boolean/negative/overflow counts in pools, limits and drafts.
-    for bad_table in (
-        {"max-active-jobs": True},
-        {"max-active-jobs": -1},
-        {"max-active-jobs": 2**80},
-        {"max-total-nodes": False},
-        {"max-total-memory": "1.5M"},
-    ):
-        raw = _policy_raw()
-        raw["resource_pools"]["rosi-site"].update(bad_table)
-        with pytest.raises(ConfigError):
-            parse_config(raw)
-    raw = _policy_raw()
-    raw["clients"]["alpaka"]["resource_limits"] = {
-        "rosi-site": {"max-active-jobs": True}
-    }
-    with pytest.raises(ConfigError):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["clients"]["alpaka"]["resource_limits"] = {
-        "rosi-site": {"max-total-gpus": 33}
-    }
-    with pytest.raises(ConfigError, match="pool maximum"):
-        parse_config(raw)
-    # Zero explicitly denies a client/partition dimension and is valid (CPU
-    # pool zero GPU is also valid).
-    raw = _policy_raw()
-    raw["clients"]["alpaka"]["resource_limits"] = {
-        "rosi-site": {"max-total-gpus": 0}
-    }
-    cfg = parse_config(raw)
-    assert cfg.policy_snapshot.clients["alpaka"].resource_limits["rosi-site"][
-        "max-total-gpus"
-    ] == 0
-    raw = _policy_raw()
-    raw["resource_pools"]["rosi-site"]["partitions"]["gpu"]["max-total-memory"] = 0
-    cfg = parse_config(raw)
-    assert cfg.policy_snapshot.pools["rosi-site"].partitions["gpu"].max_total_memory_mib == 0
-    # Invalid target/queue/pool references in grants.
-    for mutate, match in (
-        (
-            lambda raw: raw["clients"]["alpaka"]["allowed_queues"].__setitem__(
-                "rosi", ["missing"]
-            ),
-            "unknown queue",
-        ),
-        (
-            lambda raw: raw["clients"]["alpaka"]["queue_limits"].__setitem__(
-                "rosi", {"missing": 1}
-            ),
-            "unknown queue",
-        ),
-        (
-            lambda raw: raw["clients"]["alpaka"].__setitem__(
-                "allowed_queues", {"missing-target": ["short"]}
-            ),
-            "unknown target",
-        ),
-        (
-            lambda raw: raw["clients"]["alpaka"].__setitem__(
-                "resource_limits", {"missing-pool": {"max-active-jobs": 1}}
-            ),
-            "unknown resource pool",
-        ),
-    ):
-        raw = _policy_raw()
-        mutate(raw)
-        with pytest.raises(ConfigError, match=match):
-            parse_config(raw)
-    # Targets sharing a cluster id must agree on their pool membership.
-    raw = _policy_raw()
-    raw["targets"]["other"] = {
-        "transport": "direct",
-        "user": "agent",
-        "cluster_id": "rosi-cluster",
-        "container": {
-            "runtime": "apptainer",
-            "storage-root": "/scratch/agent/computemcp",
-            "image": "docker://ubuntu:24.04",
-        },
-        "slurm": {"inspect": {"operations": ["jobs"]}},
-    }
-    with pytest.raises(ConfigError, match="cluster_id"):
-        parse_config(raw)
-
-
-def test_c03_discovery_test_grants_and_test_policies_validate():
-    raw = _policy_raw()
-    raw["clients"]["alpaka"]["slurm_discovery"] = {"rosi": ["@all-visible"]}
-    raw["targets"]["rosi"]["slurm"]["discovery"] = {
-        "partitions": ["@all-visible"],
-        "fields": ["node-shapes"],
-    }
-    cfg = parse_config(raw)
-    assert cfg.policy_snapshot.targets["rosi"].discovery.all_visible is True
-    assert cfg.policy_snapshot.clients["alpaka"].slurm_discovery["rosi"] == frozenset(
-        {"@all-visible"}
-    )
-    # Sentinel cannot be mixed or used for tests.
-    for value, key in (
-        (["gpu", "@all-visible"], "discovery"),
-        (["@all-visible", "gpu"], "discovery"),
-    ):
-        raw = _policy_raw()
-        raw["targets"]["rosi"]["slurm"]["discovery"] = {
-            "partitions": value,
-            "fields": ["node-shapes"],
-        }
-        with pytest.raises(ConfigError):
-            parse_config(raw)
-    raw = _policy_raw(client_overrides={"slurm_tests": {"rosi": ["@all-visible"]}})
-    with pytest.raises(ConfigError, match="not allowed for tests"):
-        parse_config(raw)
-    raw = _policy_raw(
-        client_overrides={"slurm_discovery": {"rosi": ["@all-visible", "gpu"]}}
-    )
-    with pytest.raises(ConfigError, match="sole list element"):
-        parse_config(raw)
-    # Empty discovery partition list must use explicit @all-visible instead.
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["discovery"] = {
-        "partitions": [],
-        "fields": ["node-shapes"],
-    }
-    with pytest.raises(ConfigError, match="explicit all-visible"):
-        parse_config(raw)
-    # Test policies reject mixed pairs/accounts+qos and cartesian-style missing.
-    base_test = {
-        "max-nodes": 1,
-        "max-gpus-per-node": 1,
-        "max-cpus-per-node": 8,
-        "max-mem-per-node": "8000M",
-        "max-time": "00:30:00",
-    }
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["tests"] = {
-        "gpu": {
-            **base_test,
-            "pairs": [{"account": "proj", "qos": "normal"}],
-            "accounts": ["proj"],
-            "qos": ["normal"],
-        }
-    }
-    with pytest.raises(ConfigError, match="mixed"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["tests"] = {
-        "gpu": {**base_test, "accounts": ["proj"]}
-    }
-    with pytest.raises(ConfigError, match="accounts"):
-        parse_config(raw)
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["tests"] = {"gpu": {**base_test}}
-    with pytest.raises(ConfigError, match="pairs"):
-        parse_config(raw)
-    # Inspect operations are a closed enum and require a non-empty list.
-    for bad_ops in ([], ["shell"], ["jobs", "jobs"]):
-        raw = _policy_raw()
-        raw["targets"]["rosi"]["slurm"]["inspect"] = {"operations": bad_ops}
-        with pytest.raises(ConfigError):
-            parse_config(raw)
 
 
 def test_c03_drafts_and_pagination_tables_strict_and_bounded():
-    raw = _policy_raw()
+    raw = base_raw()
     raw["drafts"] = {
         "lifetime-minutes": 30,
         "attempt-budget": 5,
@@ -2757,40 +2020,18 @@ def test_c03_drafts_and_pagination_tables_strict_and_bounded():
     cfg = parse_config(raw)
     assert cfg.policy_snapshot.draft_defaults.attempt_budget == 5
     assert cfg.policy_snapshot.pagination.max == 500
-    raw = _policy_raw()
+    raw = base_raw()
     raw["drafts"] = {"unknown": 1}
     with pytest.raises(ConfigError, match="unknown key"):
         parse_config(raw)
-    raw = _policy_raw()
+    raw = base_raw()
     raw["pagination"] = {"default": 500, "max": 100}
     with pytest.raises(ConfigError, match="pagination.max"):
         parse_config(raw)
-    raw = _policy_raw()
+    raw = base_raw()
     raw["drafts"] = {"lifetime-minutes": True}
     with pytest.raises(ConfigError):
         parse_config(raw)
-
-
-def test_c02_append_client_invalid_grant_keeps_file_and_existing_grants(tmp_path):
-    import tomlkit
-    from compute_mcp.config import append_client, append_token_hash
-
-    cfg = tmp_path / "config.toml"
-    tok = tmp_path / "tokens.toml"
-    cfg.write_text(tomlkit.dumps(_policy_raw()))
-    append_token_hash(tok, "newci", "plain", create=True)
-    before = cfg.read_text()
-    with pytest.raises(ConfigError, match="unknown queue"):
-        append_client(cfg, "newci", ("rosi",), allowed_queues={"rosi": ["nope"]})
-    assert cfg.read_text() == before
-    with pytest.raises(ConfigError):
-        append_client(
-            cfg,
-            "newci",
-            ("rosi",),
-            shared_create={"rosi": "yes"},
-        )
-    assert cfg.read_text() == before
 
 
 def _worked_example_toml() -> str:
@@ -2947,44 +2188,6 @@ def test_c01_legacy_parser_rejects_v2_markers_without_version():
     raw["clients"]["alpaka"]["access"] = {}
     with pytest.raises(ConfigError, match="config-version = 2"):
         parse_config(raw)
-
-
-def test_c03_inspect_accounting_lookback_default_validated_and_bounded():
-    def policy(raw):
-        snapshot = parse_config(raw).policy_snapshot
-        assert snapshot is not None
-        return snapshot.targets["rosi"].inspect
-
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["inspect"] = {"operations": ["jobs"]}
-    assert policy(raw).accounting_lookback_seconds == 86400
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["inspect"] = {
-        "operations": ["jobs"],
-        "accounting-lookback-seconds": 3600,
-    }
-    assert policy(raw).accounting_lookback_seconds == 3600
-    raw = _policy_raw()
-    raw["targets"]["rosi"]["slurm"]["inspect"] = {
-        "operations": ["jobs"],
-        "accounting-lookback-seconds": 30 * 24 * 60 * 60,
-    }
-    assert policy(raw).accounting_lookback_seconds == 30 * 24 * 60 * 60
-    for bad in (
-        0,
-        -1,
-        True,
-        "3600",
-        1.5,
-        30 * 24 * 60 * 60 + 1,
-    ):
-        raw = _policy_raw()
-        raw["targets"]["rosi"]["slurm"]["inspect"] = {
-            "operations": ["jobs"],
-            "accounting-lookback-seconds": bad,
-        }
-        with pytest.raises(ConfigError):
-            parse_config(raw)
 
 
 def test_c01_config_version_only_allowed_in_entry_file(tmp_path: Path):
