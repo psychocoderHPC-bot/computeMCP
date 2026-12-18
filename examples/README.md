@@ -41,7 +41,7 @@ Each example is TOML-valid and parseable by `python3 -c
 "import tomllib; tomllib.load(open(...))"`. The file is valid TOML **on its
 own** because it declares only a `[targets.X]` tree, which is a legal
 stand-alone slice of the full config (the loader requires `[clients.X]` and,
-in practice, a `[server]` — those are omitted here **by design** so the
+in practice, a `[server]` - those are omitted here **by design** so the
 example can be pasted next to your existing file without producing
 duplicate-sections).
 
@@ -50,7 +50,7 @@ duplicate-sections).
 | [`slurm-gpu-apptainer.toml`](./slurm-gpu-apptainer.toml) | Slurm + GPU + Apptainer bundle target (workflow A, canonical HPC) | Slurm on the cluster, Apptainer on login+compute, shared storage | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root`, `partition` | Parsed by the gateway at `reload`; helper runs on remote |
 | [`non-slurm-docker-host.toml`](./non-slurm-docker-host.toml) | Non-Slurm Docker-host bundle target (workflow A, single dev box) | Docker on the route host; no scheduler needed | `ssh_targets`, `client_key`, `host_key_sha256`, `storage-root` | parsed above |
 | [`manual-connect-recovery.toml`](./manual-connect-recovery.toml) | Manual target: `provision_command` + `connect_command` + `close_command` (workflow B, no `[bundle]` block) | Operator-maintained scripts on the remote, container already exists | The three command argvs (absolute paths) | parsed above |
-| [`config-v2.example.toml`](./config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, access trees, stubs, clean/fakeroot and deployment identity, recipe/local `build-revision` | Config v2 compatible gateway/helper (`environment_support`, `managed_binding_v1`, `build_manifest_v2`); Apptainer prepared SIF and synthetic token file for loading | SSH aliases, pins, images, modules (explicit site init line before `module`), accounts, paths, hardware, `[auth] token_file` | Full gateway configuration loaded by the gateway/tests |
+| [`config-v2.example.toml`](./config-v2.example.toml) | Complete synthetic config v2 fixture: queue-local environments, nested queue `limits`, access trees, stubs, clean/fakeroot and deployment identity, recipe/local `build-revision`, and commented discovery defaults for optional features | Config v2 compatible gateway/helper (`environment_support`, `managed_binding_v1`, `build_manifest_v2`); Apptainer prepared SIF and synthetic token file for loading | SSH aliases, pins, images, modules (explicit site init line before `module`), accounts, paths, hardware, `[auth] token_file` | Full gateway configuration loaded by the gateway/tests |
 
 ## Quick start for each example
 
@@ -105,10 +105,13 @@ synthetic tokens in tests or replace every value for a real site after reviewing
 [docs/config-v2.md](../docs/config-v2.md), migration and the site checklist.
 The fixture demonstrates explicit module-system initialization in login/compute
 hooks, a recipe `build-revision` overridden locally for the development
-environment, and comments for the protected fakeroot host-identity boundary,
-pending-trust operator adoption, readiness fields and migration staging rules.
-Site-dependent checks are fake-tested only; the row-by-row acceptance matrix is
-`docs/acceptance-matrix.md`.
+environment, nested queue `[limits]` tables, commented optional keys with
+short docs hints, and comments for the protected fakeroot host-identity
+boundary, pending-trust operator adoption, readiness fields and migration
+staging rules. All shipped TOML examples set explicit target provisioning
+(container/bundle or manual provision command); a non-Slurm native host needs
+the explicit `native_access = true` opt-in and runs unsandboxed as the
+non-root `container_user`. Site-dependent checks are fake-tested only.
 
 **Workflow A targets (bundle):**
 

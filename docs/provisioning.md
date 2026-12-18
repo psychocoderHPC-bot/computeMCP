@@ -9,6 +9,7 @@ provisioning content that used to sit across several README sections.
 | --- | --- |
 | **A: computeMCP-managed provisioning** via `[targets.X.bundle]` | The route connection is your only trusted path to the machine and you want the gateway to deploy, build, start, and keep the container alive. Cover: bare Docker host, Slurm login node, Slurm + Apptainer. |
 | **B: Existing or custom environment** via `provision_command` / `close_command` / `connect_command` | The container (or tool) already exists, the scheduler is site-specific and out of band, or the site scripts already own the job. The operator maintains the recreation logic by hand. |
+| **C: Native host access (opt-in)** via `native_access = true` | You deliberately want an agent to use a non-root host account directly with no container sandbox on a non-Slurm target. This is disabled by default because exec/PTY/SFTP run unsandboxed; see section 2.9. |
 
 Key ownership rule that applies to both under workflow A: **the gateway
 deploys "and runs" the bundle over the route connection, so no manual
@@ -65,9 +66,12 @@ the gateway itself runs the deployed helper. Only set `provision_command` to
 opt back into manual management.
 
 The gateway deploys the bundle over the route connection. It creates
-`deploy-dir` with `mkdir -p` over the exec channel first, uploads over SFTP
-(or a base64 stream when SFTP is unavailable), and closes the SFTP channel
-before the provision command runs. Deploy and provision therefore use one
+`deploy-dir` with `mkdir -p` over the exec channel first, uploads over SFTP,
+and closes the SFTP channel before the provision command runs. When SFTP is
+unavailable the fallback streams the base64 payload over stdin into a
+same-directory temporary file and publishes atomically with rename (refusing
+a symlink target and removing its temporary file on failure), so the payload
+never enters a command argument. Deploy and provision therefore use one
 session channel at a time, which a login node with `MaxSessions 1` requires.
 A reconnect with an unchanged bundle skips the upload (content hash marker);
 `auto-deploy = false` pins the deployed copy.
@@ -132,12 +136,20 @@ combinations are unchanged. Managed profiles, inspection, drafts and
 protocol version 3 (minimum compatible version 2) over the same route; see
 [slurm-managed-queues.md](slurm-managed-queues.md). The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v1`, parser version
-`computemcp-slurm-ops-parser-v3` with per-scheduler `parser_versions`, and
-additive capabilities `environment_support`, `managed_binding_v1`,
-`stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`; it
-participates in the bundle content digest so an upgraded bundle is redeployed
-on the next connect. The gateway reads the deployed `bundle-manifest.json` over
-the route connection with a fixed bounded remote
+`computemcp-slurm-ops-parser-v4` with per-scheduler `parser_versions`
+(including `squeue-delimited-v4`, `sacct-delimited-v3` and
+`sinfo-delimited-v2`), and additive capabilities `environment_support`,
+`managed_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
+`build_manifest_v2`; it participates in the bundle content digest so an
+upgraded bundle is redeployed on the next connect. Parser v4 uses
+unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in job
+names/comments cannot shift fields, isolates malformed ordinary rows with
+bounded skip warnings while managed identities fail closed, accepts bounded
+comma-separated partition lists and documented node-state suffixes, and splits
+GRES/features only outside parentheses. Mux honors a validated `timeout_s` for
+every typed operation and uses the 900 s provision default when managed
+lifecycle requests omit it. The gateway reads the deployed
+`bundle-manifest.json` over the route connection with a fixed bounded remote
 `head -c 262145 -- <quoted path>` read (one byte past the 256 KiB helper
 response bound, so missing, empty or oversized manifests fail closed without
 unbounded buffering) and applies operation-specific capability/parser gates
@@ -145,16 +157,15 @@ unbounded buffering) and applies operation-specific capability/parser gates
 `stdout_stderr_separated` for typed inspection/TEST_ONLY/managed results,
 `test_only_estimate` for TEST_ONLY, `build_manifest_v2` for new builds, and
 `parser_version`/`parser_versions` plus response parser versions where
-applicable); helper `--capabilities` remains an operator diagnostic. Mux mode
-carries typed `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE` and `CANCEL` streams
-on the existing single channel; a version-2 peer keeps legacy relay and reports
-typed operations as unsupported. The helper drains stdout/stderr concurrently
-under one byte/time budget, parses machine records only from stdout and
-sanitizes stderr into bounded diagnostics; an old deployed manifest without
-`managed_binding_v1` fails managed known-ID observe/cancel closed without
-numeric cancel fallback. The gateway's state root
-needs no storage shared with the login node; see
-[operations.md](operations.md).
+applicable); helper `--capabilities` remains an operator diagnostic. An old
+manifest/helper without parser v4 or `managed_binding_v1` fails closed and
+requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
+typed `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE` and `CANCEL` streams on the
+existing single channel; a version-2 peer keeps legacy relay and reports typed
+operations as unsupported. The helper drains stdout/stderr concurrently under
+one byte/time budget, parses machine records only from stdout and sanitizes
+stderr into bounded diagnostics. The gateway's state root needs no storage
+shared with the login node; see [operations.md](operations.md).
 
 ### 1.3.1 Apptainer prerequisites
 
@@ -197,10 +208,10 @@ The four Slurm blocks are filled in only when the target sits on a Slurm
 cluster. Their full semantics are documented in
 [README `Slurm allocation and container configuration`](../README.md#slurm-allocation-and-container-configuration):
 
-- `[targets.X.node]` — per-node capacity (`cpus`, `gpus`, `memory`).
-- `[targets.X.allocation]` — mode and defaults
+- `[targets.X.node]` - per-node capacity (`cpus`, `gpus`, `memory`).
+- `[targets.X.allocation]` - mode and defaults
   (`single-node`, `multi-node`, `default-cpus`, `max-nodes`).
-- `[targets.X.slurm.sbatch]` / `.srun` — free-form manual scheduler options
+- `[targets.X.slurm.sbatch]` / `.srun` - free-form manual scheduler options
   plus `account`.
 - `[targets.X.slurm.sbatch.mapping]` / `.srun.mapping` (preferred) or the
   legacy `[targets.X.slurm.sbatch-map]` / `.srun-map` for mappings from the
@@ -222,14 +233,18 @@ described in [config-v2.md](config-v2.md) and section 5 below.
 ### 1.6 Multi-node allocations
 
 The gateway computes the allocation plan whenever a request carries `N > 1`
-nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`. The
-provisioning helper forwards the request to `sbatch` after validating the node
-count (`1..100000`). Multi-node admission is not multi-node container launch:
-the allocation reserves and charges all requested nodes, while the existing
-provisioning lifecycle starts the container and relay on the first allocated
-node only; per-node container steps and system MPI remain deferred. CLI
-preview/submit/status and MCP results carry the additive `multi_node_scope`
-notice before several nodes are charged.
+nodes, and the rendered `COMPUTEMCP_SBATCH_ARGS` includes `--nodes=N`. A legacy
+target without an explicit `allocation.max-nodes` keeps the single-node ceiling
+of 1; multi-node requires an explicit `allocation.max-nodes` or a queue-profile
+bound. The gateway exports the configured ceiling as `COMPUTEMCP_MAX_NODES`
+(default 1), and both the legacy provisioning helper and the typed SUBMIT path
+reject a node count above that ceiling before any scheduler call; the absolute
+hardware/safety limit is 100000. Multi-node admission is not multi-node
+container launch: the allocation reserves and charges all requested nodes,
+while the existing provisioning lifecycle starts the container and relay on
+the first allocated node only; per-node container steps and system MPI remain
+deferred. CLI preview/submit/status and MCP results carry the additive
+`multi_node_scope` notice before several nodes are charged.
 
 ### 1.7 `build-location`
 
@@ -270,7 +285,7 @@ Pick this workflow when:
 Then you write `provision_command` yourself. The gateway:
 
 1. Runs `provision_command` on the **remote** machine over the authenticated
-   route (login-node) connection — it is **not** a local subprocess and it is
+   route (login-node) connection - it is **not** a local subprocess and it is
    **not** a separate `ssh -T`.
 2. Parses stdout for the **first** `host:port` token (an optional `ENDPOINT `
    prefix is accepted).
@@ -422,6 +437,41 @@ operator already maintains.
 See [`../examples/manual-connect-recovery.toml`](../examples/manual-connect-recovery.toml)
 for a full working example.
 
+### 2.9 Native host access (opt-in)
+
+A non-Slurm target with no container can deliberately use native host access,
+but only with the explicit strict boolean `native_access = true` (default
+`false`). A target with no `[targets.X.container]`, no `[targets.X.bundle]`
+and an empty `provision_command` now fails configuration load unless
+`native_access = true` is set. Setting `native_access = true` rejects any
+simultaneous container, bundle or provision command and rejects every Slurm
+target; managed Slurm requires a container/image.
+
+This mode is not sandboxed: exec, PTY and file operations run with the full
+account privileges of the non-root `container_user` on the host. The endpoint
+is still dialed with key-only authentication and host-key verification, never
+as the route `user`. In tunnel mode with no provisioner the route connection
+forwards statically to `remote_host:remote_port`; set `remote_host = "127.0.0.1"`,
+`remote_port` to the host sshd port (usually 22), and `container_user` to the
+non-root host account (`root` is rejected). The gateway logs an
+unsandboxed-privilege warning on connect. Config v2 non-Slurm targets use the
+same keys; managed Slurm rejects native access.
+
+```toml
+[targets.nativehost]
+native_access = true
+ssh_targets = ["nativehost"]        # route/login alias; or transport = "direct"
+user = "routeuser"                  # route login account (optional)
+container_user = "nativeuser"       # non-root host account
+remote_host = "127.0.0.1"
+remote_port = 22                    # host sshd port
+client_key = "/home/op/.ssh/computemcp_host"
+host_key_sha256 = "SHA256:<host sshd fingerprint>"
+host_key_algorithms = ["ssh-ed25519"]
+# no [targets.nativehost.container], no [targets.nativehost.bundle],
+# no provision_command: exec/PTY/SFTP are unsandboxed host operations.
+```
+
 ---
 
 ## 3. Environment transport contract
@@ -442,6 +492,7 @@ the gateway → provisioner contract. An operator can nevertheless pre-set
 | Variable | Value |
 | --- | --- |
 | `COMPUTEMCP_NODES` | Plan node count (concrete integer). |
+| `COMPUTEMCP_MAX_NODES` | Configured node ceiling (concrete integer; defaults to the legacy single-node ceiling 1). The helper and typed SUBMIT reject a node count above it. |
 | `COMPUTEMCP_CPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_GPUS_PER_NODE` | Plan value or empty. |
 | `COMPUTEMCP_MEMORY_PER_NODE_MIB` | Plan value or empty. |
@@ -743,20 +794,42 @@ D/home/shared/                                         default shared home
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the deployed manifest lacks
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
-  `build_manifest_v2` or `managed_binding_v1` (for managed known-ID
-  observe/cancel) as required by the operation, canonical actions fail closed
-  with `unsupported` / `unsupported_capability` and no numeric/legacy fallback.
+  `build_manifest_v2`, `managed_binding_v1` or matching parser v4 contracts as
+  required by the operation, canonical actions fail closed with `unsupported` /
+  `unsupported_capability` and no numeric/legacy fallback.
+- Queue limits and locked presets are operator config only and require no
+  helper/mux/bundle protocol change. Setup, drafts and migration write nested
+  `[targets.T.queues.Q.limits]` tables preserving explicit pins; the complete
+  old flat cap form stays readable, while mixed/partial forms are rejected.
+  Preset definitions and client grants live only in the v2 entry/root include
+  layer and `[clients.<id>]`; setup can render them optionally, migration
+  blocks them (`unsupported_preset_conversion`) without copying or inventing
+  aliases, config writers/pin/append paths preserve them or fail explicitly,
+  drafts deny alias selectors, and installer fragments reject preset tables
+  while preserving root/client tables and comments. Deploy the new gateway
+  before installing nested limits or preset tables because older strict
+  parsers reject the new keys; old readers reject schema-4 preset job records
+  fail closed. The setup wizard keeps a short basic path and an optional
+  advanced section and writes every unset optional key as a commented
+  `# key = default` line with a short docs hint (including nested limits,
+  presets, native access, drafts/pagination and client grants).
+- Managed binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
+  (default 86400, range 1..2592000) forwarded only to OBSERVE. Sites enabling
+  recovery must set `AccountingStoreFlags=job_comment` so `sacct` retains the
+  binding comment and run the `TZ=UTC` / zone-less `sacct` canary; an
+  out-of-window job fails closed as `binding_not_found` with the charge kept.
 
 Site-dependent checks remain fake-tested only: verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected
 operator-only host-identity storage and read-only bind, module initialization
 in both trusted stages, cold-cache/rebuild/interrupted publication behavior,
 shared storage visibility/locks, pending-trust operator flow (including
-configured route-cluster match), and scheduler output/timezone/accounting
-formats on the real site before enabling v2 environments. See
+configured route-cluster match), `AccountingStoreFlags=job_comment` and
+zone-less `sacct` `TZ=UTC` behavior, parser v4 row/partition/node-state/GRES
+formats, and scheduler output/timezone/accounting formats on the real site
+before enabling v2 environments. See
 [config-v2.md](config-v2.md#5-deployment-identity-root-modes-and-homes) and
-[config-v2.md](config-v2.md#13-site-checklist-and-limitations). The
-row-by-row status matrix is `docs/acceptance-matrix.md`.
+[config-v2.md](config-v2.md#13-site-checklist-and-limitations).
 
 ---
 

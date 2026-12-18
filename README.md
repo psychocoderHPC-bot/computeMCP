@@ -17,8 +17,11 @@ has configured, so no arbitrary SSH hostname is ever accepted from the agent.
 When a target describes a container runtime, the gateway provisions that
 environment for you: it deploys the shipped provisioning bundle over the route
 connection and builds and starts the remote development container when you wire
-the target in, so you do not create it by hand. The gateway TOML is the single
-source of truth for which targets exist and how each is reached.
+the target in, so you do not create it by hand. A non-Slurm target can run
+without a container only with the explicit `native_access = true` opt-in; bare
+targets fail config load by default, and native exec/PTY/SFTP run unsandboxed
+as the non-root host account. The gateway TOML is the single source of truth
+for which targets exist and how each is reached.
 
 Quick links: [Quick start](#quick-start) · [Documentation](#documentation).
 
@@ -78,6 +81,14 @@ path):
 For a Slurm target the wizard also asks **Job transport** (default `direct`;
 choose `mux` when the login node allows one channel per connection, such as
 Frontier) and the Slurm allocation questions.
+
+The wizard defaults to a short basic path and offers an optional advanced
+section for queues/limits, environments, presets, admin/client access and
+resource pools; Enter-through defaults keep the basic path short. Every
+optional key left unset is written as a commented `# key = default` line with a
+short documentation hint. Declining the container for a non-Slurm target
+renders `native_access = true` with an unsandboxed host-access warning. The
+generated operator client has explicit `admin = true`.
 
 The wizard writes `config.toml`, `tokens.toml`, `operator.token`, and
 `systems/myTargetHost.toml`, then exits.
@@ -416,26 +427,49 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   site behavior fail closed with no fallback.
 - The typed helper runs with fixed `TZ=UTC`, drains stdout/stderr concurrently,
   parses machine records only from stdout and sanitizes stderr into bounded
-  diagnostics. Scheduler rows accept real bounded Slurm host lists and ignore
-  unrelated array/step rows; state normalization handles `CANCELLED by <uid>`,
-  `CANCELED`, `DEADLINE`, `BOOT_FAIL`, requeue/unknown (charge retained), and
-  a recognized purged-job response triggers only a bounded own-user accounting
-  fallback. Accounting requires submit identity, valid timezone-explicit
-  timestamps and ordering/bounds evidence; missing/unknown time is unavailable,
-  never affirmative. `TEST_ONLY` exposes integer epoch `estimated_start` or
+  diagnostics. Parser v4 uses unit-separated (`0x1F`) squeue/squeue-binding
+  projections so pipes in job names/comments cannot shift fields, isolates
+  malformed ordinary rows with bounded skip warnings while managed rows fail
+  closed, accepts bounded comma-separated partition lists and documented
+  node-state suffixes, and splits GRES/features only outside parentheses.
+  Scheduler rows accept bounded Slurm host lists and ignore unrelated
+  array/step rows; state normalization handles `CANCELLED by <uid>`,
+  `CANCELED`, `CANCELLED+`, `DEADLINE`, `BOOT_FAIL` and `REVOKED`,
+  requeue/unknown (charge retained), and a recognized purged-job response
+  triggers only a bounded own-user accounting fallback. Accounting requires
+  submit identity, valid timezone-explicit timestamps and ordering/bounds
+  evidence; missing/unknown time is unavailable, never affirmative. Binding
+  recovery uses configurable `accounting-lookback-seconds` (default 86400,
+  range 1..2592000) and site `AccountingStoreFlags=job_comment` plus a
+  `TZ=UTC`/zone-less `sacct` canary; out-of-window or zone-less evidence stays
+  inconclusive (`binding_not_found`/`accounting_unavailable`).
+  `TEST_ONLY` exposes integer epoch `estimated_start` or
   null plus validated public `estimate_status` (`parsed`/`absent`/`unparseable`;
   legacy/malformed missing or unrecognized status normalizes to `unknown`), and
   CLI test-only text renders `estimate_status`. Helper manifest
   capabilities add `managed_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate` and `build_manifest_v2`, with parser version
-  `computemcp-slurm-ops-parser-v3` and per-scheduler `parser_versions`. The
-  gateway verifies these values from the deployed `bundle-manifest.json` (and
-  response `parser_version` where applicable) rather than probing helper
-  `--capabilities` at runtime.
+  `computemcp-slurm-ops-parser-v4` and per-scheduler `parser_versions`
+  (including `squeue-delimited-v4`, `sacct-delimited-v3` and
+  `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
+  operation and defaults to 900 s when omitted. The gateway verifies these
+  values from the deployed `bundle-manifest.json` (and response
+  `parser_version` where applicable) rather than probing helper
+  `--capabilities` at runtime. Old helper output or missing capability gates
+  fail closed and require a bundle redeploy.
 - Preview/status derive availability and usage from one validated job-store
   snapshot; missing/malformed/unreadable records report `unavailable` with
   `state_corrupt` and no numeric/zero capacity counters, while admission stays
-  blocked until reconciled. Migration `--output` stages a unique `0600` file
+  blocked until reconciled. Submission outcomes release only proven scheduler
+  rejection and pre-sbatch prepare failures; signaled or unknown non-zero
+  `sbatch` results stay uncertain and reconcile. Proven-unsent reserved intents
+  auto-abort on dispatch failure, restart or cancel. The background monitor
+  schedules lone managed no-id records while uncertain, wakes on
+  `SubmissionUncertain`, and uses fast transitional / steady running polling
+  (defaults 30 s / 120 s). An administrator can release a proven-unsent or
+  confirmed-absent job without a scheduler id through the audited
+  `job-release` API/CLI with reason, confirmation and scheduler evidence.
+  Migration `--output` stages a unique `0600` file
   and publishes by no-replace hardlink, cleaning up only its own artifacts and
   preserving an existing caller directory's mode.
 - Inspect `status` and sanitized `diagnostics`, not just HTTP success; new
@@ -443,10 +477,16 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `ambiguous_binding`, `accounting_unavailable`, `scheduler_unavailable`,
   `permission_denied`, `unsupported_capability`, `cluster_mismatch`,
   `state_corrupt`) retain quota and never fall back to a less restricted path.
-- Existing legacy configs are additive and unchanged. New policy tables switch
-  the merged configuration to strict closed-schema validation. Old helpers and
-  version-2 mux peers keep legacy relay; typed operations are explicitly
-  unsupported. There is no environment expansion.
+- Existing legacy configs are additive and unchanged, with two safety fixes:
+  legacy targets without an explicit `allocation.max-nodes` keep a single-node
+  ceiling of 1 (the helper enforces `COMPUTEMCP_MAX_NODES`), and a target with
+  only read-only policy keys keeps the legacy submit/shared path and existing
+  shared-job visibility unless named queues, pools or managed shared admission
+  are configured. New policy tables switch the merged configuration to strict
+  closed-schema validation; `proxy_jump` is accepted for tunnel transport and
+  managed-stage rules apply per target. Old helpers and version-2 mux peers
+  keep legacy relay; typed operations are explicitly unsupported. There is no
+  environment expansion.
 - Rollback freezes new starts and probes, keeps observation/reconciliation/
   cancellation active, drains new-format intents and restores compatible
   binaries/config only when surviving records are compatible. Never delete job
@@ -464,9 +504,8 @@ environment owns its recipe, preferred resources, deployment identity and
 optional host pin. Changing only job size uses a typed override instead of a
 new environment. The complete synthetic fixture is
 [examples/config-v2.example.toml](examples/config-v2.example.toml); the full
-reference, deployment paths, migration, rollback, limits, security boundaries,
-site checklist and QE01-QE23 summary are in
-[docs/config-v2.md](docs/config-v2.md).
+reference, deployment paths, migration, rollback, limits, security boundaries
+and site checklist are in [docs/config-v2.md](docs/config-v2.md).
 
 ```toml
 config-version = 2
@@ -487,11 +526,13 @@ account = "project123"
 qos = "normal"
 default-environment = "development"
 default-time = "01:00:00"
-max-time = "12:00:00"
-max-nodes = 2
-max-gpus-per-node = 4
-max-cpus-per-node = 48
-max-mem-per-node = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+gpus-per-node = 4
+cpus-per-node = 48
+mem-per-node = "300000M"
 
 [targets.rosi.queues.gpu-v100.node]
 cpus = 48
@@ -525,8 +566,43 @@ max-jobs = 2
   `.queues.<alias>` (`environments`, `max-jobs` inheriting the target cap,
   `shared-use` false, `test`, `associations`). Missing/empty environments mean
   no runnable environment; `0` disables new private starts; no wildcards or
-  hidden-name disclosure. `admin = true` is an explicit v2-only admin-route
-  identity that never widens target/queue/environment access or limits.
+  hidden-name disclosure. `admin = true` (strict boolean in both legacy v1
+  and config v2) is an explicit admin-route identity; wildcard targets never
+  imply admin, bootstrap creates the operator with `admin = true`, enrollment
+  cannot elevate admin, existing v1 operators must add `admin = true`, and
+  admin never widens target/queue/environment access or limits.
+- Queue limits are `[targets.<T>.queues.<Q>.limits]`: mandatory `nodes` and
+  `time`, optional per-node `gpus-per-node`/`cpus-per-node`/`mem-per-node`
+  derived independently from node shape when omitted. Omission tracks hardware
+  on reload; an explicit equal value is a pin. The complete old five-key flat
+  form stays readable for compatibility, while mixed/partial forms are rejected.
+  Migration and setup write nested limits preserving explicit pins; preview
+  adds `queue_limits` from the frozen profile. Deploy the gateway before
+  installing nested-limit configs because older gateways reject `limits`.
+- Locked presets are config v2 root `[presets.<alias>]` definitions (closed
+  lock leaves `target`, `queue`, `environment`, allocation counts/mode,
+  `slurm.sbatch.time`; optional single-parent `inherits`) and explicit
+  `[clients.<id>.presets.<alias>] max-jobs = N` grants backed by the physical
+  target anchor. Grants never imply direct queues, admin, shared, test,
+  inspection or draft rights, and definitions reject `limits`, hardware,
+  hooks, paths and secrets. Pass a granted alias as the existing `target`
+  selector for private preview/submit over HTTP/MCP/CLI; there is no new
+  `preset` parameter or command and legacy `--preset` stays rejected on
+  canonical targets. Equal supplied values are accepted, conflicts return
+  `preset_locked` (422, canonical path/reason), alias slot exhaustion
+  `preset_quota_exceeded` (409) and queue-cap failures `plan_invalid` (422).
+  Alias selectors are denied on shared/test/inspection/draft/connect/open/
+  refresh/stop/admin/enrollment surfaces; alias preview adds selector,
+  physical_target, locks, digests and budgets, and discovery lists only
+  granted aliases. Alias jobs use schema-4 records with stored identity;
+  deploy the gateway before config, migration blocks preset tables
+  (`unsupported_preset_conversion`), drafts deny aliases and installer
+  fragments reject preset tables. No helper/mux protocol change is required.
+- Non-Slurm v2 targets support the same explicit `native_access = true`
+  opt-in as v1 (strict bool default false; bare target load error; conflicts
+  with container/bundle/provision_command and every Slurm target rejected;
+  non-root unsandboxed host account with warning). Managed Slurm rejects
+  native access.
 - Deployment paths are
   `S/<target>/queues/<queue>/environments/<environment>/{images,identity,writable,home}`;
   `home_base` resolves once and homes are per client. `container_user`
@@ -587,7 +663,19 @@ max-jobs = 2
   `{"unavailable": true, "code": "state_corrupt"}` quota/usage blocks with no
   numeric capacity; admission remains blocked. Multi-node requests charge all
   requested nodes while the container/relay launch on the first allocated node
-  only, stated by `multi_node_scope` in CLI/MCP results.
+  only, stated by `multi_node_scope` in CLI/MCP results. Accepted terminal
+  states include `CANCELLED by <uid>`, `CANCELED`, `CANCELLED+`, `DEADLINE`,
+  `BOOT_FAIL` and `REVOKED`; proven scheduler rejection releases once, while
+  signaled/unknown non-zero `sbatch` results and out-of-window or zone-less
+  accounting stay uncertain. Proven-unsent reserved intents auto-abort and
+  release on dispatch failure, restart or cancel; an administrator can release
+  a proven-unsent or confirmed-absent record without a scheduler id through the
+  audited `computeMCP-gatewayctl job-release` command / release HTTP route with
+  reason, confirmation and scheduler evidence.
+- The setup wizard keeps a short basic path and optional advanced section for
+  queues/limits, environments, presets, admin/client access and pools; all
+  unset optional keys are written as commented `# key = default` lines with
+  short docs hints (no implicit admin/native/preset grant).
 - CLI/MCP/API additions: `--environment` on `target-sbatch`, `target-shared`,
   `target-sbatch-test`, `target-draft`, `slurm-inspect` and `job-diagnose`;
   MCP optional `environment` on six tools; shim `--environment` on
@@ -600,7 +688,9 @@ max-jobs = 2
   [--output NEW_DIRECTORY] [--json]` is offline and report-only by default,
   never overwrites, validates with the real loader and blocks wildcards,
   implicit base/multi-preset identities, unresolved aliases, visibility
-  mismatches, unsafe paths and unpriced history. `--output` stages a unique
+  mismatches, unsafe paths, preset tables (`unsupported_preset_conversion`)
+  and unpriced history; it translates runnable flat queue caps to nested limits
+  preserving explicit pins. `--output` stages a unique
   `0600` temp file in the target directory and publishes with a no-replace
   hardlink; cleanup removes only artifacts this invocation created and still
   owns (dev/ino match), the existing caller directory's mode is unchanged, and
@@ -610,14 +700,17 @@ max-jobs = 2
 - Rollback and security: freeze new admissions/probes, reconcile/drain active
   jobs, then restore compatible config/clients; never restore stale quota (or
   incomplete-scan zero usage) over live allocations, delete state/deployment
-  dirs/homes/old referenced generations, or rollback schema-3 work to an
-  incompatible parser. A pending-trust adoption commits both config pin and
-  record binding; revert only by reviewed config restore/reload. Queue-local
-  environments cannot add permissions, quota, host code, scheduler parameters,
-  credentials or a more permissive root mode; drafts never apply themselves.
-  The row-by-row acceptance status matrix is
-  [docs/acceptance-matrix.md](docs/acceptance-matrix.md); all repository tests
-  are fake-tested only; complete the config v2 site checklist before enabling.
+  dirs/homes/old referenced generations, or rollback schema-3/schema-4 work to
+  an incompatible parser. Deploy the new gateway before installing nested
+  `limits` or preset tables; old strict parsers reject them and old readers
+  reject schema-4 records fail closed. Parser v4 requires a bundle redeploy and
+  old helper output fails closed. A pending-trust adoption commits both config
+  pin and record binding; revert only by reviewed config restore/reload.
+  Queue-local environments cannot add permissions, quota, host code, scheduler
+  parameters, credentials or a more permissive root mode; native access is an
+  explicit unsandboxed opt-in; drafts never apply themselves. All repository
+  tests are fake-tested only; complete the config v2 site checklist before
+  enabling.
 
 ## Host-key verification
 
@@ -673,6 +766,24 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
 - **`Host key is not trusted`**: the container was recreated (new host key) or
   the pin is a placeholder. Read the new fingerprint and re-pin, then refresh;
   see [Host-key verification](#host-key-verification).
+- **Config load error about a missing container, bundle or provision_command**:
+  bare targets are rejected by default. Add a container plus bundle/provision
+  command, or deliberately set `native_access = true` on a non-Slurm target
+  with a non-root `container_user`, key-only auth and host-key pin. Native
+  access is unsandboxed; conflicts and any Slurm target are rejected.
+- **`403` on admin routes or gatewayctl `clients`/`reload`/`job-release` with
+  `targets = ["*"]`**: wildcard grants targets only. Add explicit
+  `admin = true` to the operator client; bootstrap does this automatically,
+  enrollment cannot elevate admin, and admin never grants target access.
+- **`preset_locked` or unexpected queue-cap error**: a preset locks exact
+  request values; omit a locked field or supply one equal normalized value.
+  Keep v2 queue caps in `[targets.T.queues.Q.limits]` with mandatory `nodes`
+  and `time`; do not mix flat caps with `limits`, and deploy the gateway before
+  installing nested limits or preset tables.
+- **A stuck `submission_unknown` job**: reconcile with `target-open`; proven
+  unsent intents auto-release, while confirmed-absent no-id records need the
+  admin `job-release` command with reason, confirmation and scheduler evidence.
+  Never resubmit or delete job state.
 - **Handshake or MCP cannot reach the gateway**: Terok Shield is default-deny.
    Add `localhost:2222` to `project.yml` `shield.allow` (the reserved
   host-service grant) and create a new task;
@@ -685,17 +796,18 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
 
 - [docs/configuration.md](docs/configuration.md) - full configuration key
   reference: every key, type, default, and constraint.
-- [docs/provisioning.md](docs/provisioning.md) - the two provisioning
-  workflows (A: shipped bundle, B: manual `provision_command`), the
-  `COMPUTEMCP_*` environment transport contract, and the
+- [docs/provisioning.md](docs/provisioning.md) - the provisioning workflows
+  (A: shipped bundle, B: manual `provision_command`, C: explicit opt-in native
+  host access), the `COMPUTEMCP_*` environment transport contract, and the
   `provision_command` / `close_command` / `connect_command` semantics.
 - [docs/operations.md](docs/operations.md) - running the gateway, the
   `computeMCP-gatewayctl` operator CLI, the enrollment lifecycle, the shipped
   systemd unit, the HTTP API, the MCP bridge setup, and the Terok Shield.
 - [docs/config-v2.md](docs/config-v2.md) - config v2 queue-local environments,
-  access trees, stubs, deployment identity/clean/fakeroot/homes, host trust,
-  CLI/MCP/HTTP/shim delta, offline migration, legacy compatibility, rollback,
-  security boundaries, limits, site checklist and QE01-QE23 summary.
+  access trees, stubs, nested queue limits, locked presets, deployment
+  identity/clean/fakeroot/homes, host trust, native opt-in, CLI/MCP/HTTP/shim
+  delta, offline migration, legacy compatibility, rollback, security
+  boundaries, limits and site checklist.
 - [examples/config-v2.example.toml](examples/config-v2.example.toml) - complete
   synthetic config v2 fixture.
 - [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) - managed Slurm
@@ -735,6 +847,7 @@ max_per_client = 16
 [clients.admin]
 token_hash = "sha256:REPLACE_WITH_OPERATOR_TOKEN_HASH"
 targets = ["*"]
+admin = true                     # required for admin routes; wildcard grants targets only
 
 [targets.myTargetHost]
 ssh_targets = ["myTargetHost"]   # SSH alias(es) of the route login node, tried in order
