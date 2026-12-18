@@ -6470,6 +6470,12 @@ def _validated_plan_render_inputs(
         if isinstance(sbatch_stage, SlurmStageConfig):
             for key in sbatch_stage.options:
                 key_text = str(key)
+                if key_text in SUBMISSION_ONLY_PROTOCOL_OPTIONS:
+                    raise PlanInvalid(
+                        f"sbatch stage option {key_text!r} is not permitted: "
+                        "submission-only sbatch options are owned by the "
+                        "managed renderer"
+                    )
                 if key_text not in SUPPORTED_SBATCH_OPTIONS:
                     raise PlanInvalid(
                         f"sbatch stage contains an option {key_text!r} that is "
@@ -7665,12 +7671,12 @@ def effective_pool_limits(
             for field_name in list(values):
                 value = getattr(part_limits, field_name)
                 if value is not None:
-                    values[field_name] = value
+                    values[field_name] = min(values[field_name], value)
     client_limits = client_policy.resource_limits.get(pool.name, {})
     for key, value in client_limits.items():
         mapped = key_map.get(key)
         if mapped is not None and isinstance(value, int) and not isinstance(value, bool):
-            values[mapped] = value
+            values[mapped] = min(values[mapped], value)
     return PoolLimits(
         max_active_jobs=values["max_active_jobs"],
         max_total_nodes=values["max_total_nodes"],

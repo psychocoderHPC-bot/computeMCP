@@ -63,6 +63,7 @@ from compute_mcp.slurm_policy import (
     deployment_id_for,
     deployment_identity_for,
     effective_access_summary,
+    effective_pool_limits,
     effective_queue_max_jobs,
     effective_target_max_jobs,
     environment_granted,
@@ -2325,3 +2326,62 @@ def test_validate_target_policy_requires_container_for_canonical_queues_only():
         target, slurm_policy=TargetSlurmPolicy(cluster_id="cluster-only")
     )
     validate_target_policy(non_slurm)
+
+
+def test_effective_pool_limits_combines_partition_and_client_with_min():
+    pool = _pool()
+    client = ClientSlurmPolicy(
+        resource_limits=MappingProxyType(
+            {
+                "rosi-site": MappingProxyType(
+                    {
+                        "max-active-jobs": 7,
+                        "max-total-nodes": 2,
+                        "max-total-gpus": 30,
+                        "max-total-cpus": 100,
+                        "max-total-memory": 1024,
+                    }
+                )
+            }
+        )
+    )
+    limits = effective_pool_limits(pool, client, "gpu-v100-int")
+    assert limits.max_active_jobs == 4
+    assert limits.max_total_nodes == 2
+    assert limits.max_total_gpus == 16
+    assert limits.max_total_cpus == 100
+    assert limits.max_total_memory_mib == 1024
+
+    zero = ClientSlurmPolicy(
+        resource_limits=MappingProxyType(
+            {"rosi-site": MappingProxyType({"max-active-jobs": 0})}
+        )
+    )
+    assert (
+        effective_pool_limits(pool, zero, "gpu-v100-int").max_active_jobs == 0
+    )
+
+
+@pytest.mark.parametrize("option", ["comment", "job-name", "output", "error"])
+def test_managed_submission_only_sbatch_option_rejected_at_preview(option):
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    stages = dict(v100.stages)
+    stages["sbatch"] = dataclasses.replace(
+        stages["sbatch"],
+        options={**stages["sbatch"].options, option: "fixed"},
+    )
+    profile = dataclasses.replace(
+        v100, stages=MappingProxyType(stages)
+    )
+    _config, snapshot, _target = _fixture(
+        policy=_replace_queue(policy, "gpu-v100", profile)
+    )
+    with pytest.raises(PlanInvalid) as excinfo:
+        _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="development",
+        )
+    assert option in excinfo.value.safe_message
+    assert "managed renderer" in excinfo.value.safe_message

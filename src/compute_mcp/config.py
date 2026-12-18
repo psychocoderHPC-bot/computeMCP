@@ -482,17 +482,20 @@ ALLOCATION_SBATCH_OPTIONS: frozenset[str] = frozenset(
         "tmp",
     }
 )
-#: Submission-only options the operator may set in a stage.  The helper
-#: accepts them in ``SUBMIT`` mode and the renderer strips them for the
-#: ``test-only`` variant.  ``parsable`` is helper-owned protocol and is
-#: rejected as a manual option instead.
+#: Submission-only options owned by the managed binding renderer.  The helper
+#: accepts them in ``SUBMIT`` mode, but managed config stages reject them:
+#: ``bind_submit_rendering`` supplies the canonical job name and correlation
+#: comment and the test-only renderer strips submission-only protocol flags.
 SBATCH_SUBMISSION_OPTIONS: frozenset[str] = frozenset(
     {"comment", "job-name", "output", "error"}
 )
-#: All option names accepted in a managed ``slurm.sbatch`` stage.
+#: Helper SUBMIT-mode allowlist mirror (including submission-only options).
 SUPPORTED_SBATCH_OPTIONS: frozenset[str] = (
     ALLOCATION_SBATCH_OPTIONS | SBATCH_SUBMISSION_OPTIONS
 )
+#: Option names a managed ``slurm.sbatch`` stage may configure.  Submission-only
+#: options are renderer-owned and rejected explicitly below.
+MANAGED_SBATCH_OPTIONS: frozenset[str] = ALLOCATION_SBATCH_OPTIONS
 
 # Root-mode contract for Slurm/Apptainer jobs.  ``fakeroot`` is the current
 # behaviour and the default; ``clean`` derives a writable root from a known
@@ -745,9 +748,23 @@ class BundleConfig:
         if self.deploy_dir is not None:
             if not isinstance(self.deploy_dir, str) or not self.deploy_dir.strip():
                 raise ConfigError("bundle.deploy_dir must be a non-empty string")
-            # ``$HOME``/``~`` are expanded by the remote helper; anything else
-            # must be absolute so a typo cannot resolve relative to the CWD.
-            if not self.deploy_dir.startswith(("/", "$HOME", "~")):
+            if any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self.deploy_dir
+            ):
+                raise ConfigError(
+                    "bundle.deploy_dir contains a control character"
+                )
+            # ``$HOME``/``~`` are expanded by the remote helper exactly as
+            # ``resolve_remote_dir`` accepts them; anything else must be
+            # absolute so a typo cannot resolve relative to the CWD.
+            deploy_dir = self.deploy_dir
+            if not (
+                deploy_dir.startswith("/")
+                or deploy_dir == "$HOME"
+                or deploy_dir.startswith("$HOME/")
+                or deploy_dir == "~"
+                or deploy_dir.startswith("~/")
+            ):
                 raise ConfigError(
                     "bundle.deploy_dir must be absolute or start with $HOME/~"
                 )
@@ -1191,17 +1208,22 @@ def _load_slurm_stage(
         # helper would refuse here, at config load, rather than letting preview
         # succeed and dispatch fail.  Protocol/prohibited names are left to
         # ``_validate_policy_stage_controls`` for its dedicated error.
-        supported = SUPPORTED_SBATCH_OPTIONS
         for key in manual:
             key_text = str(key)
             if key_text.lower() in POLICY_PROHIBITED_OPTION_NAMES:
                 continue
-            if key_text not in supported:
+            if key_text in SBATCH_SUBMISSION_OPTIONS:
+                raise ConfigError(
+                    f"[{base}.{stage}]: option {key_text!r} is not permitted: "
+                    "submission-only sbatch options are owned by the managed "
+                    "renderer"
+                )
+            if key_text not in MANAGED_SBATCH_OPTIONS:
                 raise ConfigError(
                     f"[{base}.{stage}]: option {key_text!r} is not permitted: "
                     "unsupported sbatch option (not supported by the "
                     "provisioning helper); supported options: "
-                    f"{', '.join(sorted(supported))}"
+                    f"{', '.join(sorted(MANAGED_SBATCH_OPTIONS))}"
                 )
     _validate_slurm_mapping(
         mapping,
@@ -1590,8 +1612,6 @@ def _container_cpus(where: str, runtime: str, value: object) -> int | None:
 
 
 def _container_memory(where: str, runtime: str, value: object) -> int | None:
-    from .allocation import parse_memory_mib  # allocation imports this module
-
     if value is None:
         return None
     if runtime != "docker":
@@ -1600,7 +1620,7 @@ def _container_memory(where: str, runtime: str, value: object) -> int | None:
         raise ConfigError(f"{where}.memory must be a memory quantity")
     if value == "0" or (type(value) is int and value == 0):
         return 0
-    return parse_memory_mib(value, where=f"{where}.memory")
+    return parse_memory_mib_exact(value, where=f"{where}.memory")
 
 
 def _load_bundle_config(name: str, value: dict | None) -> BundleConfig | None:
@@ -5962,6 +5982,147 @@ def _table_at(root: dict, keys: tuple[str, ...]) -> dict:
     return root
 
 
+_ROOT_INCLUDE_KEY_RE = re.compile(
+    r'''^(\s*)(?:include|"include"|'include')\s*='''
+)
+
+
+def _find_root_include_line(lines: list[str]) -> int | None:
+    """Locate a root-level ``include`` key before the first table header.
+
+    Root keys may be indented and spelled as bare, basic-quoted or
+    literal-quoted TOML keys.  Multiline string values are skipped so their
+    contents cannot be mistaken for a key or table header.
+    """
+    multiline: str | None = None
+    for index, line in enumerate(lines):
+        if multiline is not None:
+            if multiline == "basic":
+                cursor = 0
+                while cursor < len(line):
+                    if line[cursor] == "\\":
+                        cursor += 2
+                        continue
+                    if line.startswith('"""', cursor):
+                        multiline = None
+                        break
+                    cursor += 1
+            elif "'''" in line:
+                multiline = None
+            continue
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            return None
+        if _ROOT_INCLUDE_KEY_RE.match(line):
+            return index
+        cursor = 0
+        while cursor < len(line):
+            char = line[cursor]
+            if char == "#":
+                break
+            if line.startswith('"""', cursor):
+                end = line.find('"""', cursor + 3)
+                if end == -1:
+                    multiline = "basic"
+                    break
+                cursor = end + 3
+                continue
+            if line.startswith("'''", cursor):
+                end = line.find("'''", cursor + 3)
+                if end == -1:
+                    multiline = "literal"
+                    break
+                cursor = end + 3
+                continue
+            if char == '"':
+                cursor += 1
+                while cursor < len(line):
+                    if line[cursor] == "\\":
+                        cursor += 2
+                        continue
+                    if line[cursor] == '"':
+                        cursor += 1
+                        break
+                    cursor += 1
+                continue
+            if char == "'":
+                end = line.find("'", cursor + 1)
+                cursor = len(line) if end == -1 else end + 1
+                continue
+            cursor += 1
+    return None
+
+
+def _find_include_array_close(
+    lines: list[str], start: int, path: Path
+) -> tuple[int, int]:
+    """Return the (line, column) of the closing ``]`` of the include array."""
+    depth = 0
+    seen_open = False
+    basic = literal = False
+    basic3 = literal3 = False
+    for index in range(start, len(lines)):
+        line = lines[index]
+        cursor = line.find("=") + 1 if index == start else 0
+        while cursor < len(line):
+            char = line[cursor]
+            if basic3:
+                if line.startswith('"""', cursor):
+                    basic3 = False
+                    cursor += 3
+                    continue
+                if char == "\\":
+                    cursor += 2
+                    continue
+                cursor += 1
+                continue
+            if literal3:
+                if line.startswith("'''", cursor):
+                    literal3 = False
+                    cursor += 3
+                    continue
+                cursor += 1
+                continue
+            if basic:
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == '"':
+                    basic = False
+                cursor += 1
+                continue
+            if literal:
+                if char == "'":
+                    literal = False
+                cursor += 1
+                continue
+            if char == "#":
+                break
+            if line.startswith('"""', cursor):
+                basic3 = True
+                cursor += 3
+                continue
+            if line.startswith("'''", cursor):
+                literal3 = True
+                cursor += 3
+                continue
+            if char == '"':
+                basic = True
+            elif char == "'":
+                literal = True
+            elif char == "[":
+                depth += 1
+                seen_open = True
+            elif char == "]":
+                depth -= 1
+                if seen_open and depth == 0:
+                    return index, cursor
+            cursor += 1
+    raise ConfigError(f"{path}: unterminated include array")
+
+
 def append_include(config_path: str | Path, include_entry: str) -> None:
     """Add one path to the top-level ``include`` list, preserving the file.
 
@@ -5989,17 +6150,12 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
 
     lines = original.splitlines()
     quote = _toml_quote(include_entry)
-    # Match only a root-level key (column 0), never a nested table's key that
-    # happens to start with "include".
-    start = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if line.startswith("include") and line[len("include") :].lstrip().startswith("=")
-        ),
-        None,
-    )
+    # Match only a root-level key before any table header; quoted and indented
+    # valid spellings are handled, while a nested table's key is ignored.
+    start = _find_root_include_line(lines)
     if start is None:
+        if "include" in raw:
+            raise ConfigError(f"{path}: could not locate root include array")
         insert_at = 0
         for i, line in enumerate(lines):
             stripped = line.strip()
@@ -6010,23 +6166,24 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
             break
         lines[insert_at:insert_at] = ["", f"include = [{quote}]"]
     else:
-        # Find the closing bracket, ignoring comment-only lines that contain ']'.
-        end = start
-        while True:
-            stripped = lines[end].strip()
-            if "]" in lines[end] and not stripped.startswith("#"):
-                break
-            end += 1
-            if end >= len(lines):
-                raise ConfigError(f"{path}: unterminated include array")
+        end, end_col = _find_include_array_close(lines, start, path)
         indent = "    "
         if start == end:
             # Single-line form: rebuild from the parsed values, so a bracket in
             # a trailing comment cannot confuse the rewrite.
-            rebuilt = ["include = ["]
-            rebuilt += [indent + _toml_quote(entry) + "," for entry in current]
-            rebuilt.append(indent + quote + ",")
-            rebuilt.append("]")
+            key_match = _ROOT_INCLUDE_KEY_RE.match(lines[start])
+            assert key_match is not None
+            prefix = key_match.group(1)
+            key_text = lines[start][
+                len(prefix) : lines[start].find("=", len(prefix))
+            ].strip()
+            entry_indent = prefix + indent
+            rebuilt = [f"{prefix}{key_text} = ["]
+            rebuilt += [
+                entry_indent + _toml_quote(entry) + "," for entry in current
+            ]
+            rebuilt.append(entry_indent + quote + ",")
+            rebuilt.append(prefix + "]" + lines[start][end_col + 1 :])
             lines[start : start + 1] = rebuilt
         else:
             closing = lines[end]
@@ -6107,11 +6264,17 @@ def _normalize_append_slurm_grants(
             for dim, limit in value.items():
                 if not isinstance(dim, str):
                     raise ConfigError("resource_limits dimension names must be strings")
-                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                if dim not in _RESOURCE_LIMIT_DIMS:
                     raise ConfigError(
-                        f"resource_limits[{pool!r}][{dim!r}] must be a non-negative integer"
+                        f"resource_limits[{pool!r}] has unsupported dimension {dim!r}"
                     )
-                inner[dim] = limit
+                where = f"resource_limits[{pool!r}][{dim!r}]"
+                if dim == "max-total-memory":
+                    inner[dim] = parse_limit_memory_mib(limit, where=where)
+                else:
+                    inner[dim] = _validate_positive_int(
+                        limit, where, allow_zero=True
+                    )
             normalized_rl[pool] = inner
         if normalized_rl:
             rendered = ", ".join(

@@ -699,6 +699,16 @@ def test_config_v2_docs_snippets_parse():
     tomllib.loads(V2_EXAMPLE.read_text())
 
 
+@pytest.mark.parametrize(
+    "example",
+    sorted((REPO / "examples").glob("*.toml")),
+    ids=lambda path: path.name,
+)
+def test_all_example_toml_files_parse(example):
+    parsed = tomllib.loads(example.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict) and parsed
+
+
 def test_documented_v2_cli_commands_and_flags_exist_in_parsers():
     parser = build_control_parser()
     subcommands = _subcommands(parser)

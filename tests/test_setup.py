@@ -955,6 +955,42 @@ def test_bootstrap_no_orphan_token_when_validation_fails(tmp_path, monkeypatch):
     assert not (tmp_path / "tokens.toml").exists()
 
 
+def test_bootstrap_force_failure_restores_preexisting_files(tmp_path, monkeypatch):
+    import compute_mcp.setup as setup_module
+    from compute_mcp.config import OPERATOR_TOKEN_NAME
+
+    config_path = tmp_path / "config.toml"
+    token_path = tmp_path / "tokens.toml"
+    operator_path = tmp_path / OPERATOR_TOKEN_NAME
+    target_path = tmp_path / "systems" / "rosi.toml"
+    target_path.parent.mkdir()
+    config_path.write_text("# pre-existing gateway config\n[server]\nport = 1111\n")
+    token_path.write_text('[tokens]\n"old" = "sha256:' + "b" * 64 + '"\n')
+    operator_path.write_text("pre-existing-operator-token\n")
+    target_path.write_text("# pre-existing target file\n")
+    managed = (config_path, token_path, operator_path, target_path)
+    snapshots = {
+        path: (path.read_text(), path.stat().st_mode & 0o777)
+        for path in managed
+    }
+
+    def bad_load(path, token_file=None):
+        raise ConfigError("injected failure")
+
+    monkeypatch.setattr(setup_module, "load_config", bad_load)
+    with pytest.raises(WizardAbort):
+        run_bootstrap(
+            config_path,
+            force=True,
+            wizard=_wizard(_bootstrap_answers()),
+        )
+    for path in managed:
+        expected_text, expected_mode = snapshots[path]
+        assert path.exists(), path
+        assert path.read_text() == expected_text, path
+        assert (path.stat().st_mode & 0o777) == expected_mode, path
+
+
 def test_ask_rejects_control_characters():
     w = _wizard(["bad\tvalue", "good"])
     assert w.ask("q") == "good"
@@ -1131,7 +1167,7 @@ def test_validate_remote_path_requires_absolute_safe_path():
     )
 
     assert _validate_remote_path("/scratch/x") is None
-    assert _validate_remote_path("/scratch/x/") is None
+    assert _validate_remote_path("/") is None
     for bad in (
         "$HOME/computemcp",
         "~/computemcp",
@@ -1139,15 +1175,21 @@ def test_validate_remote_path_requires_absolute_safe_path():
         "/scratch/../x",
         "/scratch//x",
         "/scratch/./x",
+        "/scratch/x/",
         "/scratch/$HOME/x",
         "/scratch/x\n",
     ):
         assert _validate_remote_path(bad) is not None, bad
     # $HOME/~ expansion stays limited to the bundle deploy directory.
+    assert _validate_bundle_deploy_path("$HOME") is None
     assert _validate_bundle_deploy_path("$HOME/computemcp/bundle") is None
+    assert _validate_bundle_deploy_path("~") is None
     assert _validate_bundle_deploy_path("~/computemcp/bundle") is None
     assert _validate_bundle_deploy_path("/scratch/x/bundle") is None
     assert _validate_bundle_deploy_path("relative/bundle") is not None
+    assert _validate_bundle_deploy_path("$HOMEfoo/bundle") is not None
+    assert _validate_bundle_deploy_path("~other/bundle") is not None
+    assert _validate_bundle_deploy_path("$HOME/\nbundle") is not None
     assert _validate_bundle_deploy_path("$HOME/../bundle") is None
 
 
@@ -1577,6 +1619,189 @@ def test_bootstrap_failure_removes_operator_token(tmp_path, monkeypatch):
     assert not (tmp_path / OPERATOR_TOKEN_NAME).exists()
     assert not (tmp_path / "tokens.toml").exists()
     assert not (tmp_path / "config.toml").exists()
+
+
+def test_setup_v2_memory_renderers_round_trip_integer_mib(tmp_path):
+    from compute_mcp.auth import hash_token
+    from compute_mcp.setup import QueueEnvironmentAnswers
+
+    profile = QueueProfileAnswers(
+        name="gpu",
+        partition="gpu",
+        account="acct",
+        qos="normal",
+        max_nodes=1,
+        max_gpus_per_node=4,
+        max_cpus_per_node=8,
+        max_mem_per_node=1024,
+        max_time="00:30:00",
+        default_time="00:10:00",
+        limits_mem_per_node=2048,
+        node_cpus=8,
+        node_gpus=1,
+        node_memory=4096,
+        default_environment="dev",
+        environments=(
+            QueueEnvironmentAnswers(name="dev", mem_per_node=512, gpus_per_node=1),
+        ),
+        test=TestPolicyAnswers(
+            partition="gpu",
+            accounts=("acct",),
+            qos=("normal",),
+            max_nodes=1,
+            max_gpus_per_node=1,
+            max_cpus_per_node=4,
+            max_mem_per_node=1024,
+            max_time="00:10:00",
+        ),
+    )
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        container_image="docker://ubuntu:24.04",
+        container_gpus=("nvidia",),
+        bundle=True,
+        use_slurm=True,
+        resource_pool="rosi-site",
+        default_queue="gpu",
+        queue_profiles=(profile,),
+        config_version=2,
+    )
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text('[tokens]\n"alpaka" = "' + hash_token("alpaka") + '"\n')
+    pool = ResourcePoolAnswers(
+        name="rosi-site",
+        max_total_memory=1048576,
+        partitions={"gpu": {"max-total-memory": 8192}},
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access={
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {"gpu": {"environments": ["dev"], "max-jobs": 1}},
+            }
+        },
+        client_resource_limits={
+            "rosi-site": {"max-total-memory": "256000M", "max-active-jobs": 2}
+        },
+        resource_pools=[pool],
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    write_target_file(tmp_path, answers, config_version=2)
+    target_text = (tmp_path / "systems" / "rosi.toml").read_text()
+    assert 'mem-per-node = "2048M"' in target_text
+    assert 'memory = "4096M"' in target_text
+    assert 'max-mem-per-node = "1024M"' in target_text
+    assert '"1048576M"' in main_text
+    assert '"max-total-memory" = 256000' in main_text
+    cfg = load_config(config_path)
+    assert cfg.resource_pools["rosi-site"].max_total_memory_mib == 1048576
+    assert (
+        cfg.resource_pools["rosi-site"].partitions["gpu"].max_total_memory_mib
+        == 8192
+    )
+    queue = cfg.policy_snapshot.targets["rosi"].queues["gpu"]
+    assert queue.node.memory_mib == 4096
+    assert queue.max_mem_mib_per_node == 2048
+    assert queue.test.max_mem_mib_per_node == 1024
+    assert queue.environments["dev"].mem_per_node_mib == 512
+    client_limits = cfg.clients["alpaka"].slurm_policy.resource_limits[
+        "rosi-site"
+    ]
+    assert client_limits["max-total-memory"] == 256000
+    assert client_limits["max-active-jobs"] == 2
+
+
+def test_setup_target_node_memory_integer_round_trips(tmp_path):
+    answers = TargetAnswers(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        host_key_sha256="SHA256:" + "a" * 40,
+        auto_connect=False,
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+        bundle=True,
+        use_slurm=True,
+        node_cpus=8,
+        node_gpus=1,
+        node_memory=1024,
+        allocation_single="gpu-proportional",
+        allocation_max_nodes=1,
+        sbatch_time="00:30:00",
+    )
+    cfg, target_path = _write_and_load(tmp_path, answers)
+    assert 'memory = "1024M"' in target_path.read_text()
+    assert cfg.targets["rosi"].node.memory == "1024M"
+
+
+def _setup_v2_paths_answers(**overrides):
+    base = dict(
+        name="rosi",
+        ssh_targets=("rosi",),
+        user="agent",
+        client_key="/k",
+        container_runtime="apptainer",
+        container_storage_root="/scratch/u/computemcp",
+    )
+    base.update(overrides)
+    return TargetAnswers(**base)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/scratch//x",
+        "/scratch/./x",
+        "/scratch/../x",
+        "/scratch/x/",
+        "/" + "a" * 1024,
+        "/scratch/\x01x",
+    ],
+)
+def test_setup_v2_validate_path_rejects_noncanonical(value):
+    from compute_mcp.setup import _v2_validate_path
+
+    with pytest.raises(ConfigError):
+        _v2_validate_path(value, "path")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("container_storage_root", "/scratch//x"),
+        ("container_storage_root", "/scratch/./x"),
+        ("container_storage_root", "/scratch/x/"),
+        ("container_storage_root", "/scratch/../x"),
+        ("container_storage_root", "/scratch/\x01x"),
+        ("home_base", "/scratch//homes"),
+        ("home_base", "/scratch/./homes"),
+        ("home_base", "/scratch/homes/"),
+        ("home_base", "/scratch/../homes"),
+        ("home_base", "/scratch/\x01homes"),
+    ],
+)
+def test_render_target_block_rejects_invalid_deployment_paths(field, value):
+    answers = _setup_v2_paths_answers(**{field: value})
+    with pytest.raises(ConfigError):
+        render_target_block(answers, config_version=2)
 
 
 # ---------------------------------------------------------------------------

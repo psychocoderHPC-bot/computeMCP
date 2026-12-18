@@ -1575,6 +1575,49 @@ def test_bundle_deploy_dir_must_be_absolute():
         parse_config(base_raw(bundle={"source": "computemcp-slurm", "deploy-dir": "rel"}))
 
 
+@pytest.mark.parametrize(
+    "deploy_dir",
+    ["/scratch/x/bundle", "$HOME", "$HOME/bundle", "~", "~/bundle"],
+)
+def test_bundle_deploy_dir_accepts_runtime_resolvable_prefixes(deploy_dir):
+    cfg = parse_config(
+        base_raw(
+            client_key="/k",
+            bundle={
+                "source": "computemcp-slurm",
+                "deploy-dir": deploy_dir,
+            },
+        )
+    )
+    assert cfg.targets["hal"].bundle.deploy_dir == deploy_dir
+
+
+@pytest.mark.parametrize(
+    "deploy_dir",
+    [
+        "$HOMEfoo/bundle",
+        "~other/bundle",
+        "$HOME../bundle",
+        "~/bundle\n",
+        "/scratch/x\x00y",
+        "/scratch/x\x7fy",
+    ],
+)
+def test_bundle_deploy_dir_rejects_runtime_unsupported_prefixes_and_controls(
+    deploy_dir,
+):
+    with pytest.raises(ConfigError):
+        parse_config(
+            base_raw(
+                client_key="/k",
+                bundle={
+                    "source": "computemcp-slurm",
+                    "deploy-dir": deploy_dir,
+                },
+            )
+        )
+
+
 def test_bundle_needs_deploy_dir_or_storage_root():
     with pytest.raises(ConfigError, match="deploy-dir"):
         parse_config(base_raw(bundle={"source": "computemcp-slurm"}))
@@ -1792,6 +1835,39 @@ def test_append_include_ignores_bracket_in_comment(tmp_path):
     assert set(load_config(path).targets) == {"a", "b"}
 
 
+@pytest.mark.parametrize(
+    "include_text",
+    [
+        'include = ["systems/a.toml"]\n\n',
+        '  include = ["systems/a.toml"]\n\n',
+        '"include" = ["systems/a.toml"]\n\n',
+        "'include' = [\n    \"systems/a.toml\",\n]\n\n",
+        '  "include" = [\n      "systems/a.toml",\n  ]\n\n',
+    ],
+)
+def test_append_include_handles_indented_and_quoted_root_keys(
+    tmp_path, include_text
+):
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(tmp_path, include_text)
+    before = path.read_text()
+    append_include(path, "systems/b.toml")
+    assert set(load_config(path).targets) == {"a", "b"}
+    assert path.read_text() != before
+
+
+def test_append_include_preserves_single_line_trailing_comment(tmp_path):
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(
+        tmp_path, 'include = ["systems/a.toml"]  # keep ] here\n\n'
+    )
+    append_include(path, "systems/b.toml")
+    assert set(load_config(path).targets) == {"a", "b"}
+    assert "# keep ] here" in path.read_text()
+
+
 def test_append_include_ignores_nested_include_like_key(tmp_path):
     from compute_mcp.config import ConfigError, append_include
 
@@ -1951,6 +2027,68 @@ def test_clean_home_empty_rejected():
 def test_home_base_non_string_rejected():
     with pytest.raises(ConfigError, match="home_base must be a non-empty string"):
         parse_config(base_raw(home_base=42))
+
+
+def _docker_container_memory(value):
+    raw = base_raw(
+        container={
+            "runtime": "docker",
+            "storage-root": "/scratch/x",
+            "memory": value,
+        }
+    )
+    return parse_config(raw).targets["hal"].container.memory_mib
+
+
+def test_container_memory_zero_and_whole_mib_values():
+    assert _docker_container_memory(0) == 0
+    assert _docker_container_memory("0") == 0
+    assert _docker_container_memory(1024) == 1024
+    assert _docker_container_memory("1024M") == 1024
+    assert _docker_container_memory("1G") == 1024
+    assert _docker_container_memory("1.5G") == 1536
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1.5M", "1.1M", "0.5M", "1K", f"{2**63}M"],
+)
+def test_container_memory_rejects_fractional_sub_mib_and_overflow(value):
+    with pytest.raises(ConfigError):
+        _docker_container_memory(value)
+
+
+def test_container_memory_rejects_integer_overflow():
+    with pytest.raises(ConfigError, match="out of range"):
+        _docker_container_memory(2**63)
+
+
+@pytest.mark.parametrize("literal", ["nan", "inf", "-inf"])
+def test_toml_non_finite_number_rejected(tmp_path, literal):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[server]\nrequest_timeout = {literal}\n")
+    with pytest.raises(ConfigError, match="finite number"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_target_timeout_rejected(value):
+    with pytest.raises(ConfigError, match="finite number"):
+        parse_config(base_raw(provision_timeout=value))
+
+
+def test_negative_timeouts_rejected(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[server]\nrequest_timeout = -1.0\n")
+    with pytest.raises(ConfigError, match=">= 0"):
+        load_config(path)
+    with pytest.raises(ConfigError, match=">= 0"):
+        parse_config(base_raw(provision_timeout=-0.5))
+    raw = base_raw()
+    raw["ssh"] = {"connect_timeout": -1}
+    with pytest.raises(ConfigError, match=">= 0"):
+        parse_config(raw)
+
 
 
 # -- shipped example ---------------------------------------------------------

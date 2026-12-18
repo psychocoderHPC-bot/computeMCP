@@ -1886,7 +1886,7 @@ async def test_presets_installer_root_roundtrip_when_config_loader_supports_pres
 
 
 # ---------------------------------------------------------------------------
-# R12 parser/draft: multi-QOS association selection and unlimited MaxNodes
+# Parser/draft: multi-QOS association selection and unlimited MaxNodes
 # ---------------------------------------------------------------------------
 
 

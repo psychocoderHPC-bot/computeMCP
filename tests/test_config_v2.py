@@ -1720,6 +1720,63 @@ def test_v2_client_access_limits_inheritance_stubs_and_environment_limits():
     assert ci.slurm_policy.resource_limits["pool"]["max-total-gpus"] == 8
     assert ci.slurm_policy.access["site"].max_jobs == 2
 
+    # Documented memory strings normalize to whole MiB at load.
+    raw = _v2_raw()
+    raw["clients"]["ci"]["resource_limits"] = {
+        "pool": {"max-total-memory": "256000M", "max-active-jobs": 2}
+    }
+    config = parse_config(raw)
+    assert config.clients["ci"].slurm_policy.resource_limits["pool"] == {
+        "max-total-memory": 256000,
+        "max-active-jobs": 2,
+    }
+
+
+def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
+    tmp_path: Path,
+):
+    path = _example_copy(tmp_path)
+    append_client(
+        path,
+        "newci",
+        (),
+        access={"rosi": {"max-jobs": 1}},
+        resource_limits={
+            "rosi-site": {
+                "max-total-memory": "256000M",
+                "max-active-jobs": 2,
+                "max-total-gpus": 4,
+            }
+        },
+        config_version=2,
+    )
+    text = path.read_text()
+    assert '"max-total-memory" = 256000' in text
+    loaded = load_config(path)
+    limits = loaded.clients["newci"].slurm_policy.resource_limits["rosi-site"]
+    assert limits == {
+        "max-total-memory": 256000,
+        "max-active-jobs": 2,
+        "max-total-gpus": 4,
+    }
+    after_valid = path.read_text()
+    for bad in (
+        {"max-total-memory": "1.5M"},
+        {"max-total-memory": f"{2**63}M"},
+        {"max-active-jobs": 2**31},
+        {"max-active-jobs": True},
+    ):
+        with pytest.raises(ConfigError):
+            append_client(
+                path,
+                "badlimit",
+                (),
+                access={"rosi": {"max-jobs": 1}},
+                resource_limits={"rosi-site": bad},
+                config_version=2,
+            )
+        assert path.read_text() == after_valid
+
 
 def test_v2_append_client_v1_unchanged_v2_empty_access_and_version_guard(tmp_path: Path):
     # v1 append output and validation stay byte-compatible; access is rejected.
@@ -2614,21 +2671,51 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
     assert config_module.SUPPORTED_SBATCH_OPTIONS == (
         helper.SUBMIT_SBATCH_OPTIONS - frozenset({"parsable"})
     )
+    assert (
+        config_module.MANAGED_SBATCH_OPTIONS
+        == helper.ALLOCATION_SBATCH_OPTIONS
+    )
     assert not (
         config_module.SUPPORTED_SBATCH_OPTIONS
         & helper.FORBIDDEN_SBATCH_OPTIONS
     )
 
-    # Supported helper options load through config v2.
+    # Supported allocation options load through config v2.
     raw = _v2_raw()
     raw["targets"]["site"]["slurm"]["sbatch"] = {
         "ntasks-per-node": 1,
         "constraint": "gpu",
         "threads-per-core": 1,
-        "comment": "fixed",
     }
     cfg = parse_config(raw)
     assert cfg.targets["site"].slurm.sbatch.options["constraint"] == "gpu"
+
+    # Submission-only options are owned by the managed renderer and rejected
+    # at load for base stages and queue-local complete replacement stages.
+    for option in ("comment", "job-name", "output", "error"):
+        raw = _v2_raw()
+        raw["targets"]["site"]["slurm"]["sbatch"] = {
+            "ntasks-per-node": 1,
+            option: "fixed",
+        }
+        with pytest.raises(ConfigError) as excinfo:
+            parse_config(raw)
+        message = str(excinfo.value)
+        assert "targets.site.slurm.sbatch" in message
+        assert option in message
+        assert "managed renderer" in message
+
+        raw = _v2_raw()
+        raw["targets"]["site"]["queues"]["q1"]["stages"] = {
+            "sbatch": {"ntasks-per-node": 1, option: "fixed"},
+            "srun": {"ntasks-per-node": 1},
+        }
+        with pytest.raises(ConfigError) as excinfo:
+            parse_config(raw)
+        message = str(excinfo.value)
+        assert "targets.site.queues.q1.stages.sbatch" in message
+        assert option in message
+        assert "managed renderer" in message
 
     # Valid Slurm options outside the helper allowlist fail at config load.
     for name, value in (
@@ -2668,7 +2755,7 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
     assert parsed_test["constraint"] == "gpu"
 
 
-# -- R13 TOML schema hardening regressions -----------------------------------
+# -- Strict TOML schema hardening regressions --------------------------------
 
 
 @pytest.mark.parametrize(
@@ -2763,6 +2850,31 @@ def test_v2_pool_partition_cap_must_name_a_queue_or_stub_partition():
         "p1-typo": {"max-active-jobs": 1}
     }
     with pytest.raises(ConfigError, match=r"p1-typo"):
+        parse_config(raw)
+
+    # A pool that no target references may keep arbitrary partition caps.
+    raw = _v2_raw()
+    raw["resource_pools"]["unused"] = {
+        "max-active-jobs": 2,
+        "max-total-nodes": 2,
+        "max-total-gpus": 4,
+        "max-total-cpus": 16,
+        "max-total-memory": "128000M",
+        "max-submissions-per-minute": 5,
+        "max-inspections-per-minute": 10,
+        "max-tests-per-minute": 2,
+        "partitions": {"never-referenced": {"max-active-jobs": 1}},
+    }
+    config = parse_config(raw)
+    assert config.resource_pools["unused"].partitions[
+        "never-referenced"
+    ].max_active_jobs == 1
+
+
+def test_v2_inspect_negative_timeout_rejected():
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["timeout-seconds"] = -1
+    with pytest.raises(ConfigError, match="timeout-seconds"):
         parse_config(raw)
 
 

@@ -51,12 +51,14 @@ from .config import (
     _toml_key_path,
     _toml_quote,
     _validate_positive_int,
+    _validate_safe_absolute_path_text,
     _validate_v2_build_revision,
     append_include,
     append_token_hash,
     default_token_path,
     load_config,
     parse_duration_minutes_exact,
+    parse_limit_memory_mib,
     parse_memory_mib_exact,
     validate_literal_name,
     validate_target_name,
@@ -72,7 +74,6 @@ _SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _V2_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
 _V2_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_V2_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 
 
 class WizardAbort(SystemExit):
@@ -610,27 +611,14 @@ def _validate_host_key(value: str) -> str | None:
 def _validate_absolute_path(value: str) -> str | None:
     """Accept only an absolute, canonical, safe path (no ``$HOME``/``~``).
 
-    Canonical v2 ``container.storage-root`` and ``home_base`` values are
-    validated as absolute deployment paths at config load; the wizard uses the
-    same character and component policy so generated answers load unchanged.
+    Shares the loader's strict canonical deployment path policy: absolute,
+    bounded length, no control characters, repeated slashes, dot components,
+    or trailing slash.
     """
-    if not isinstance(value, str) or not value:
-        return "enter an absolute safe path"
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        return "path contains a control character"
-    if not value.startswith("/") or not _V2_SAFE_PATH_RE.match(value):
-        return "enter an absolute safe path without $HOME or ~"
-    normalized = value
-    if normalized != "/":
-        if normalized.endswith("//"):
-            return "enter a canonical absolute path without repeated slashes"
-        if normalized.endswith("/"):
-            normalized = normalized[:-1]
-    if normalized.startswith("//"):
-        return "enter a canonical absolute path without repeated slashes"
-    parts = normalized.split("/")[1:]
-    if any(part in ("", ".", "..") for part in parts):
-        return "enter a canonical absolute path without . or .. components"
+    try:
+        _validate_safe_absolute_path_text(value, what="path")
+    except ConfigError as exc:
+        return str(exc)
     return None
 
 
@@ -649,9 +637,18 @@ def _validate_bundle_deploy_path(value: str) -> str | None:
 
     The remote helper expands ``$HOME``/``~`` for ``bundle.deploy-dir``.
     """
+    if not isinstance(value, str) or not value:
+        return "enter an absolute path or a $HOME/... reference"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return "path contains a control character"
     if value.startswith("/"):
         return _validate_absolute_path(value)
-    if value.startswith("$HOME/") or value == "~" or value.startswith("~/"):
+    if (
+        value == "$HOME"
+        or value.startswith("$HOME/")
+        or value == "~"
+        or value.startswith("~/")
+    ):
         return None
     return "enter an absolute path or a $HOME/... reference"
 
@@ -745,6 +742,12 @@ def _toml_str(value: str) -> str:
 
 def _toml_array(values: tuple[str, ...]) -> str:
     return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def _render_memory_quantity(value: object, *, where: str) -> str:
+    """Validate a memory quantity and render canonical whole-MiB TOML text."""
+    parsed = parse_memory_mib_exact(value, where=where)
+    return _toml_str(f"{parsed}M")
 
 
 def _toml_value(value: object) -> str:
@@ -1272,18 +1275,13 @@ def _v2_queue_limits_lines(
         lines.append(f"cpus-per-node = {cpus}")
         active.add("cpus-per-node")
     if profile.limits_mem_per_node is not None:
-        parse_memory_mib_exact(
-            profile.limits_mem_per_node,
-            where=f"queue {alias!r} limits.mem-per-node",
-        )
-        if isinstance(profile.limits_mem_per_node, int) and not isinstance(
-            profile.limits_mem_per_node, bool
-        ):
-            lines.append(f"mem-per-node = {profile.limits_mem_per_node}")
-        else:
-            lines.append(
-                f"mem-per-node = {_toml_str(str(profile.limits_mem_per_node))}"
+        lines.append(
+            "mem-per-node = "
+            + _render_memory_quantity(
+                profile.limits_mem_per_node,
+                where=f"queue {alias!r} limits.mem-per-node",
             )
+        )
         active.add("mem-per-node")
     # Commented optional per-node ceilings: omitting them tracks the resolved
     # node shape on reload, while an explicit value (including zero GPUs or an
@@ -1413,7 +1411,6 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
     max_cpus = _validate_positive_int(
         policy.max_cpus_per_node, "test max-cpus-per-node"
     )
-    parse_memory_mib_exact(policy.max_mem_per_node, where="test max-mem-per-node")
     parse_duration_minutes_exact(policy.max_time, where="test max-time")
     attempts = _validate_positive_int(
         policy.max_attempts_per_draft, "test max-attempts-per-draft"
@@ -1428,7 +1425,10 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
         f"max-nodes = {max_nodes}",
         f"max-gpus-per-node = {max_gpus}",
         f"max-cpus-per-node = {max_cpus}",
-        f"max-mem-per-node = {_toml_str(policy.max_mem_per_node)}",
+        "max-mem-per-node = "
+        + _render_memory_quantity(
+            policy.max_mem_per_node, where="test max-mem-per-node"
+        ),
         f"max-time = {_toml_str(policy.max_time)}",
         f"max-attempts-per-draft = {attempts}",
         f"min-interval-seconds = {interval}",
@@ -1438,14 +1438,16 @@ def _test_policy_field_lines(policy: TestPolicyAnswers) -> list[str]:
 def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
     """Render one operator-approved config v2 ``[resource_pools.<name>]``."""
     name = _literal(pool.name, "resource pool name")
-    parse_memory_mib_exact(pool.max_total_memory, where="pool max-total-memory")
     lines = [
         f"[{_toml_key_path(('resource_pools', name))}]",
         f"max-active-jobs = {_validate_positive_int(pool.max_active_jobs, 'pool max-active-jobs')}",
         f"max-total-nodes = {_validate_positive_int(pool.max_total_nodes, 'pool max-total-nodes')}",
         f"max-total-gpus = {_validate_positive_int(pool.max_total_gpus, 'pool max-total-gpus', allow_zero=True)}",
         f"max-total-cpus = {_validate_positive_int(pool.max_total_cpus, 'pool max-total-cpus')}",
-        f"max-total-memory = {_toml_str(str(pool.max_total_memory))}",
+        "max-total-memory = "
+        + _render_memory_quantity(
+            pool.max_total_memory, where="pool max-total-memory"
+        ),
         f"max-submissions-per-minute = {_validate_positive_int(pool.max_submissions_per_minute, 'pool max-submissions-per-minute')}",
         f"max-inspections-per-minute = {_validate_positive_int(pool.max_inspections_per_minute, 'pool max-inspections-per-minute')}",
         f"max-tests-per-minute = {_validate_positive_int(pool.max_tests_per_minute, 'pool max-tests-per-minute')}",
@@ -1475,11 +1477,13 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
             if key not in _POOL_PARTITION_KEYS:
                 raise ConfigError(f"unsupported resource pool partition key {key!r}")
             if key == "max-total-memory":
-                parse_memory_mib_exact(
-                    raw_value,
-                    where=f"resource_pools.{name}.partitions.{part}.{key}",
+                lines.append(
+                    f"{key} = "
+                    + _render_memory_quantity(
+                        raw_value,
+                        where=f"resource_pools.{name}.partitions.{part}.{key}",
+                    )
                 )
-                lines.append(f"{key} = {_toml_str(str(raw_value))}")
             else:
                 value = _validate_positive_int(
                     raw_value,
@@ -1510,13 +1514,7 @@ def _append_resource_pool_block(
 # Config v2 (queue-local environments and access trees) renderers
 # ---------------------------------------------------------------------------
 def _v2_validate_path(value: str, what: str) -> str:
-    if not isinstance(value, str) or not _V2_SAFE_PATH_RE.match(value):
-        raise ConfigError(f"{what} must be an absolute safe path")
-    if ".." in Path(value).parts or any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value
-    ):
-        raise ConfigError(f"{what} must be an absolute safe path")
-    return value
+    return _validate_safe_absolute_path_text(value, what=what)
 
 
 def _v2_environment_lines(
@@ -1594,8 +1592,10 @@ def _v2_environment_lines(
         lines.append(f"root_mode = {_toml_str(env.root_mode)}")
         active.add("root_mode")
     if env.clean_image is not None:
-        _v2_validate_path(env.clean_image, f"{where}: clean-image")
-        lines.append(f"clean-image = {_toml_str(env.clean_image)}")
+        clean_image = _v2_validate_path(
+            env.clean_image, f"{where}: clean-image"
+        )
+        lines.append(f"clean-image = {_toml_str(clean_image)}")
         active.add("clean-image")
     if env.image_digest is not None:
         if not isinstance(env.image_digest, str) or not _V2_IMAGE_DIGEST_RE.match(
@@ -1657,8 +1657,12 @@ def _v2_environment_lines(
             lines.append(f"{key} = {validated}")
             active.add(key)
     if env.mem_per_node is not None:
-        parse_memory_mib_exact(env.mem_per_node, where=f"{where}: mem-per-node")
-        lines.append(f"mem-per-node = {_toml_str(str(env.mem_per_node))}")
+        lines.append(
+            "mem-per-node = "
+            + _render_memory_quantity(
+                env.mem_per_node, where=f"{where}: mem-per-node"
+            )
+        )
         active.add("mem-per-node")
     if env.walltime is not None:
         parse_duration_minutes_exact(env.walltime, where=f"{where}: walltime")
@@ -1822,16 +1826,18 @@ def render_v2_queue_block(
             f"queue {alias!r} node.gpus",
             allow_zero=True,
         )
-        parse_memory_mib_exact(
-            profile.node_memory, where=f"queue {alias!r} node.memory"
-        )
         lines.append("")
         lines.append(
             f"[{_toml_key_path(('targets', target, 'queues', alias, 'node'))}]"
         )
         lines.append(f"cpus = {q_cpus}")
         lines.append(f"gpus = {q_gpus}")
-        lines.append(f"memory = {_toml_str(str(profile.node_memory))}")
+        lines.append(
+            "memory = "
+            + _render_memory_quantity(
+                profile.node_memory, where=f"queue {alias!r} node.memory"
+            )
+        )
     else:
         node_gpus_hint = (
             profile.max_gpus_per_node if profile.max_gpus_per_node is not None else 1
@@ -1848,7 +1854,11 @@ def render_v2_queue_block(
             f"# [{_toml_key_path(('targets', target, 'queues', alias, 'node'))}]",
             f"# cpus = {node_cpus_hint}  # allocatable Slurm CPUs per node",
             f"# gpus = {node_gpus_hint}  # scheduler-visible GPU units per node",
-            f"# memory = {_toml_str(str(node_mem_hint))}  # allocatable host memory with a unit",
+            "# memory = "
+            + _render_memory_quantity(
+                node_mem_hint, where=f"queue {alias!r} node.memory hint"
+            )
+            + "  # allocatable host memory with a unit",
         ]
     allocation_values = (
         profile.allocation_single,
@@ -2421,6 +2431,15 @@ def render_target_block(
     version = answers.config_version if config_version is None else config_version
     if isinstance(version, bool) or version not in (1, CONFIG_VERSION_V2):
         raise ConfigError(f"unsupported target config_version {version!r}")
+    if answers.home_base:
+        _validate_safe_absolute_path_text(
+            answers.home_base, what=f"target {answers.name!r} home_base"
+        )
+    if answers.container_storage_root:
+        _validate_safe_absolute_path_text(
+            answers.container_storage_root,
+            what=f"target {answers.name!r} container.storage-root",
+        )
     v2 = version == CONFIG_VERSION_V2
     policy_fields = [
         name
@@ -2658,8 +2677,14 @@ def render_target_block(
             if answers.node_gpus is not None:
                 lines.append(f"gpus = {answers.node_gpus}")
                 node_active.add("gpus")
-            if answers.node_memory:
-                lines.append(f"memory = {_toml_str(answers.node_memory)}")
+            if answers.node_memory not in (None, ""):
+                lines.append(
+                    "memory = "
+                    + _render_memory_quantity(
+                        answers.node_memory,
+                        where=f"target {answers.name!r} node.memory",
+                    )
+                )
                 node_active.add("memory")
             lines += _commented_defaults(
                 TARGET_NODE_OPTIONALS, skip=tuple(node_active)
@@ -3092,11 +3117,15 @@ def _render_client_resource_limits_lines(
                 raise ConfigError(
                     f"client_resource_limits has unsupported key {raw_dim!r}"
                 )
-            inner[raw_dim] = _validate_positive_int(
-                raw_value,
-                f"client_resource_limits[{pool!r}].{raw_dim}",
-                allow_zero=True,
-            )
+            where = f"client_resource_limits[{pool!r}].{raw_dim}"
+            if raw_dim == "max-total-memory":
+                inner[raw_dim] = parse_limit_memory_mib(raw_value, where=where)
+            else:
+                inner[raw_dim] = _validate_positive_int(
+                    raw_value,
+                    where,
+                    allow_zero=True,
+                )
         normalized[pool] = inner
     if not normalized:
         return []
@@ -4095,8 +4124,29 @@ def run_bootstrap(
     with contextlib.suppress(OSError):
         path.parent.chmod(0o700)
     operator_token_path = path.parent / OPERATOR_TOKEN_NAME
+    target_paths = [
+        path.parent / SYSTEMS_DIRNAME / f"{target.name}.toml"
+        for target in targets
+    ]
     written_targets: list[Path] = []
+    backups: dict[Path, tuple[str, int] | None] = {}
     try:
+        # Snapshot every file this run may overwrite before writing anything:
+        # a failed --force bootstrap must restore earlier operator state rather
+        # than deleting pre-existing config, token or target files.
+        for managed_path in (
+            path,
+            token_path,
+            operator_token_path,
+            *target_paths,
+        ):
+            if managed_path.exists():
+                backups[managed_path] = (
+                    managed_path.read_text(),
+                    managed_path.stat().st_mode & 0o777,
+                )
+            else:
+                backups[managed_path] = None
         # Write the token hash first: the config names token_file explicitly,
         # and an explicit token file must exist when the config is validated.
         append_token_hash(token_path, client_id, token)
@@ -4114,10 +4164,16 @@ def run_bootstrap(
         _atomic_write(path, text, mode=0o600)
         load_config(path, token_file=None)
     except (ConfigError, OSError) as exc:
-        # Remove everything a failed bootstrap wrote, so no partial state stays.
-        for cleanup in (path, token_path, operator_token_path, *written_targets):
+        # Restore overwritten files and remove only files created by this run,
+        # so no partial state stays and earlier operator data survives.
+        for cleanup, snapshot in backups.items():
             with contextlib.suppress(OSError):
-                Path(cleanup).unlink()
+                cleanup_path = Path(cleanup)
+                if snapshot is None:
+                    cleanup_path.unlink(missing_ok=True)
+                else:
+                    content, mode = snapshot
+                    _atomic_write(cleanup_path, content, mode=mode)
         reason = (
             f"generated configuration did not validate: {exc}"
             if isinstance(exc, ConfigError)
