@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import socket
@@ -276,15 +277,17 @@ def test_store_scan_skips_foreign_and_corrupt_entries(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _lock_payload(*, pid=None, lease_until=None):
+def _lock_payload(
+    *, pid=None, lease_until=None, host=None, start_ticks=None, token="test-token"
+):
     return {
-        "host": socket.gethostname(),
+        "host": socket.gethostname() if host is None else host,
         "boot_id": "",
         "pid": os.getpid() if pid is None else pid,
-        "start_ticks": None,
+        "start_ticks": start_ticks,
         "lease_until": time.time() + 60 if lease_until is None else lease_until,
         "created_at": time.time() - 100,
-        "token": "test-token",
+        "token": token,
     }
 
 
@@ -301,7 +304,7 @@ def test_lock_live_and_contention(tmp_path):
     assert store.read_lock(job_id) is None
 
 
-def test_lock_stale_by_dead_pid_and_expired_lease(tmp_path):
+def test_lock_stale_by_dead_pid_and_remote_expired_lease(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
     store.ensure_job_dir(job_id)
@@ -313,11 +316,38 @@ def test_lock_stale_by_dead_pid_and_expired_lease(tmp_path):
     acquired.release()
 
     lock_path.write_text(
-        json.dumps(_lock_payload(lease_until=time.time() - 1)), encoding="utf-8"
+        json.dumps(
+            _lock_payload(
+                host="remote-host", lease_until=time.time() - 1
+            )
+        ),
+        encoding="utf-8",
     )
     assert store.lock_is_stale(job_id) is True
     acquired = store.acquire_lock(job_id, timeout=0.5)
     acquired.release()
+
+
+def test_lock_live_local_pid_not_stale_after_lease_expiry(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    store.ensure_job_dir(job_id)
+    lock_path = store.lock_path(job_id)
+    live = _lock_payload(
+        pid=os.getpid(),
+        start_ticks=jobs._proc_start_ticks(os.getpid()),
+        lease_until=time.time() - 1,
+    )
+    lock_path.write_text(json.dumps(live), encoding="utf-8")
+    # The local live holder still owns the lock despite wall-clock expiry.
+    assert store.lock_is_stale(job_id) is False
+    with pytest.raises(LockTimeout):
+        store.acquire_lock(job_id, timeout=0.05, poll_interval=0.005)
+    # Even an expired lease is stale once the recorded start ticks differ.
+    reused = dict(live)
+    reused["start_ticks"] = (live["start_ticks"] or 0) + 1
+    lock_path.write_text(json.dumps(reused), encoding="utf-8")
+    assert store.lock_is_stale(job_id) is True
 
 
 def test_lock_renew_keeps_ownership(tmp_path):
@@ -326,11 +356,69 @@ def test_lock_renew_keeps_ownership(tmp_path):
     lock = store.acquire_lock(job_id, timeout=0.5, lease_seconds=0.05)
     try:
         time.sleep(0.08)
-        assert store.lock_is_stale(job_id) is True
+        # A live local holder is authoritative even after lease expiry.
+        assert store.lock_is_stale(job_id) is False
+        before = json.loads(lock.path.read_text(encoding="utf-8"))
         lock.renew(lease_seconds=60)
+        after = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert after["token"] == before["token"]
+        assert after["lease_until"] > before["lease_until"]
         assert store.lock_is_stale(job_id) is False
     finally:
         lock.release()
+
+
+def test_lock_renew_and_release_fenced_against_replacement(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    lock_a = store.acquire_lock(job_id, timeout=0.5)
+    try:
+        path = lock_a.path
+        replacement = _lock_payload(token="successor-token")
+        replacement["identity"] = "shared:hal:owner-b"
+        tmp = path.with_name("successor.tmp")
+        tmp.write_text(json.dumps(replacement), encoding="utf-8")
+        os.replace(tmp, path)
+        # A's renewal must fail without overwriting B's lock.
+        with pytest.raises(jobs.JobError):
+            lock_a.renew(lease_seconds=60)
+        assert json.loads(path.read_text(encoding="utf-8"))["token"] == (
+            "successor-token"
+        )
+        # A's release must not unlink the successor inode.
+        lock_a.release()
+        assert path.exists()
+        assert json.loads(path.read_text(encoding="utf-8"))["token"] == (
+            "successor-token"
+        )
+        # The successor can still renew and release cleanly.
+        lock_b = jobs._FileLock(
+            path, replacement, stat=os.lstat(path)
+        )
+        lock_b.renew(lease_seconds=60)
+        assert store.lock_is_stale(job_id) is False
+        lock_b.release()
+        assert not path.exists()
+    finally:
+        lock_a.release()
+
+
+def test_lock_fallback_publish_without_hardlinks_is_complete(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+
+    def deny_link(_src, _dst):
+        raise OSError(errno.EPERM, "hard links are not supported")
+
+    monkeypatch.setattr(jobs.os, "link", deny_link)
+    lock = store.acquire_lock(job_id, timeout=0.5)
+    try:
+        payload = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert payload["token"] == lock.owner["token"]
+        assert payload["pid"] == os.getpid()
+    finally:
+        lock.release()
+    assert not lock.path.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +741,107 @@ def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
     terminal_again = store.record_terminal(job_id, "other", now=15.0)
     assert terminal_again.charged is False
     assert terminal_again.terminal_reason == "scheduler_completed"
+
+
+def test_conflicting_late_ack_on_terminal_record_reopens_charged_conflict(
+    tmp_path,
+):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-conflict",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.PENDING,
+        slurm_job_id="4242",
+        cluster="cluster-1",
+        charged=True,
+    )
+    store.save_record(record)
+    store.save_submission(
+        job_id,
+        {
+            "status": "accepted",
+            "dispatch_state": "submitted",
+            "dispatch_token": "tok",
+            "slurm_job_id": "4242",
+        },
+    )
+    terminal = store.record_terminal(
+        job_id, "scheduler_completed", scheduler_state="COMPLETED", now=10.0
+    )
+    assert terminal.state == jobs.TERMINAL
+    assert terminal.charged is False
+
+    # A different accepted scheduler id after terminal must not leak an
+    # untracked/uncharged job: reopen the record as an accounted conflict.
+    conflict = store.record_ack(job_id, "9999", "cluster-2", now=11.0)
+    assert conflict.state == jobs.SUBMISSION_UNKNOWN
+    assert conflict.slurm_job_id == "9999"
+    assert conflict.cluster == "cluster-2"
+    assert conflict.charged is True
+    assert conflict.uncertainty_code == "scheduler_id_conflict"
+    assert conflict.terminal_reason is None
+    assert conflict.terminal_at is None
+    submission = store.load_submission(job_id)
+    assert submission["status"] == "unknown"
+    assert submission["dispatch_state"] == "late_ack"
+    assert submission["slurm_job_id"] == "9999"
+    assert submission["conflicting_slurm_job_id"] == "4242"
+    assert submission["previous_slurm_job_id"] == "4242"
+    assert submission["conflict_ack"] is True
+    assert submission["superseded_terminal"]["slurm_job_id"] == "4242"
+    old_terminal = store.load_terminal(job_id)
+    assert old_terminal["slurm_job_id"] == "4242"
+    assert old_terminal["superseded"] is True
+    assert old_terminal["superseded_reason"] == "conflicting_scheduler_ack"
+    assert old_terminal["conflicting_slurm_job_id"] == "9999"
+    scheduler_disk = store.load_scheduler(job_id)
+    assert scheduler_disk["slurm_job_id"] == "9999"
+    assert scheduler_disk["previous_slurm_job_id"] == "4242"
+
+    quota = QuotaManager({}, default_limit=10)
+    asyncio.run(quota.restore(store.scan()))
+    assert quota.counted("agent", "hal") == 1
+
+    class ConflictScheduler:
+        def __init__(self):
+            self.states = {"9999": "PENDING"}
+            self.queries = 0
+
+        def query(self, record: JobRecord):
+            self.queries += 1
+            return self.states.get(record.slurm_job_id)
+
+        def cancel(self, record: JobRecord):
+            return None
+
+    scheduler = ConflictScheduler()
+    manager = JobManager(
+        store, scheduler, QuotaManager({}, default_limit=10)
+    )
+    report = asyncio.run(manager.reconcile_job(job_id))
+    assert report.uncertain == 0
+    active = store.load_record(job_id)
+    assert active.state == jobs.PENDING
+    assert active.slurm_job_id == "9999"
+    assert active.charged is True
+    assert active.uncertainty_code is None
+    assert manager.quota.counted("agent", "hal") == 1
+    # Old evidence survives reconciliation in the submission payload.
+    assert (
+        store.load_submission(job_id)["superseded_terminal"]["slurm_job_id"]
+        == "4242"
+    )
+
+    scheduler.states["9999"] = "COMPLETED"
+    asyncio.run(manager.reconcile_job(job_id))
+    finished = store.load_record(job_id)
+    assert finished.state == jobs.TERMINAL
+    assert finished.charged is False
+    assert manager.quota.counted("agent", "hal") == 0
 
 
 def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):

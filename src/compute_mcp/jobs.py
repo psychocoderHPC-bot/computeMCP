@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import hashlib
 import inspect
 import json
@@ -3002,30 +3003,93 @@ def _owner_payload(
     return payload
 
 
-class _FileLock:
-    """An acquired O_EXCL lock; release is token-checked."""
+@contextlib.contextmanager
+def _lock_guard(path: Path):
+    """Serialize lock ownership transitions with a persistent flock guard.
 
-    def __init__(self, path: Path, owner: dict[str, Any]) -> None:
+    The guard file is never unlinked.  Every mutate/check/unlink transition
+    (acquire, renew, release, stale cleanup) takes this exclusive lock so an
+    observed token/inode cannot be replaced before the follow-up action.
+    """
+    guard = path.with_name(f".{path.name}.guard")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(guard, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+class _FileLock:
+    """An acquired O_EXCL lock; renew/release are token+inode fenced."""
+
+    def __init__(
+        self,
+        path: Path,
+        owner: dict[str, Any],
+        *,
+        stat: os.stat_result | None = None,
+    ) -> None:
         self.path = path
         self.owner = owner
+        self._stat = (
+            (stat.st_dev, stat.st_ino) if stat is not None else None
+        )
         self._released = False
+
+    def _current_instance_locked(self) -> os.stat_result | None:
+        """Return the lock stat only while this exact lock still owns the path."""
+        try:
+            current_stat = os.lstat(self.path)
+        except OSError:
+            return None
+        identity = (current_stat.st_dev, current_stat.st_ino)
+        if self._stat is not None and identity != self._stat:
+            return None
+        status, payload, _stat = JobStore._inspect_lock_file(self.path)
+        if status != "ok" or payload is None:
+            return None
+        if payload.get("token") != self.owner.get("token"):
+            return None
+        return current_stat
 
     def renew(self, lease_seconds: float = 60.0) -> None:
         if self._released:
             raise JobError("cannot renew a released lock")
-        owner = dict(self.owner)
-        owner["lease_until"] = time.time() + float(lease_seconds)
-        owner["token"] = uuid.uuid4().hex
-        _atomic_write_bytes(self.path, json.dumps(owner).encode("utf-8"))
-        self.owner = owner
+        if not self.path.parent.is_dir():
+            self._released = True
+            raise JobError("lock ownership lost")
+        with _lock_guard(self.path):
+            if self._current_instance_locked() is None:
+                self._released = True
+                raise JobError("lock ownership lost")
+            owner = dict(self.owner)
+            owner["lease_until"] = time.time() + float(lease_seconds)
+            _atomic_write_bytes(
+                self.path, json.dumps(owner).encode("utf-8")
+            )
+            try:
+                new_stat = os.lstat(self.path)
+            except OSError:
+                self._released = True
+                raise JobError("lock ownership lost") from None
+            self._stat = (new_stat.st_dev, new_stat.st_ino)
+            self.owner = owner
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
-        current = _read_json(self.path)
-        if current is not None and current.get("token") == self.owner.get("token"):
-            with contextlib.suppress(OSError):
+        if not self.path.parent.is_dir():
+            return
+        with contextlib.suppress(OSError):
+            with _lock_guard(self.path):
+                if self._current_instance_locked() is None:
+                    return
                 os.unlink(self.path)
                 _fsync_dir(self.path.parent)
 
@@ -3772,13 +3836,76 @@ class JobStore:
                 return record
             return self._abort_unsent_locked(record, code, when)
 
-    def release_dispatch_lease(self, job_id: str) -> None:
+    def _cleanup_failed_authorization(
+        self, job_id: str, dispatch_token: str, *, now: float
+    ) -> JobRecord | None:
+        """Recover after ``authorize_dispatch`` fails while persisting markers.
+
+        If the submitting marker was written but the record save failed, no
+        scheduler call was made.  Clear the dispatch lease and quarantine the
+        record as uncertain (retaining its charge) so reconciliation or an
+        explicit operator release can proceed instead of waiting for pid death.
+        A still-reserved intent is aborted exactly once.
+        """
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL or record.slurm_job_id:
+                return record
+            submission = self.load_submission(job_id)
+            if not isinstance(submission, Mapping):
+                return record
+            if submission.get("dispatch_token") != dispatch_token:
+                return record
+            if _submission_is_unsent(submission):
+                return self._abort_unsent_locked(
+                    record, "dispatch_preparation_failed", now
+                )
+            if submission.get("status") != "submitting":
+                return record
+            lease = submission.get("dispatch_lease")
+            if record.state == SUBMITTING:
+                transition(
+                    record,
+                    SUBMISSION_UNKNOWN,
+                    reason="authorization_failed",
+                    now=now,
+                )
+            record.uncertainty_code = "authorization_failed"
+            record.updated_at = now
+            updates: dict[str, Any] = {
+                "status": "unknown",
+                "dispatch_state": "authorization_failed",
+                "uncertainty_code": "authorization_failed",
+                "authorization_failed_at": now,
+                "dispatch_lease": None,
+            }
+            if isinstance(lease, Mapping):
+                owner = lease.get("dispatch_owner")
+                if isinstance(owner, str) and owner:
+                    updates["failed_dispatch_owner"] = owner
+            # Clear the lease in submission first: even if the record write
+            # fails again, the in-flight gate is open for reconciliation and
+            # operator release.
+            self._update_submission(record, now=now, **updates)
+            record.revision += 1
+            self.save_record(record)
+            return record
+
+    def release_dispatch_lease(
+        self,
+        job_id: str,
+        *,
+        dispatch_owner: str | None = None,
+    ) -> None:
         """Clear an in-flight dispatch lease after the submitting task unwinds.
 
         Normal success/failure paths clear the lease as part of their state
         update; this fallback covers an exception escaping between scheduling
         and acknowledgement while the process stays alive (for example an
-        injected phase-hook crash simulation).  A real process death is still
+        injected phase-hook crash simulation).  When ``dispatch_owner`` is
+        supplied, only that exact lease is cleared so a stale unwind can never
+        erase a successor dispatch's live lease.  A real process death is still
         detected by pid/start-ticks, so this never hides a live remote call.
         """
         validate_job_id(job_id)
@@ -3788,8 +3915,15 @@ class JobStore:
             submission = self.load_submission(job_id)
             if not isinstance(submission, Mapping):
                 return
-            if submission.get("dispatch_lease") is None:
+            lease = submission.get("dispatch_lease")
+            if lease is None:
                 return
+            if dispatch_owner is not None:
+                if (
+                    not isinstance(lease, Mapping)
+                    or lease.get("dispatch_owner") != dispatch_owner
+                ):
+                    return
             payload = dict(submission)
             payload["dispatch_lease"] = None
             self.save_submission(job_id, payload)
@@ -4994,9 +5128,14 @@ class JobStore:
                     dispatch_token=dispatch_token,
                 )
         except Exception:
-            # Guard acquisition/dispatch-preparation failed before the
-            # submitting marker was durably written.  Release a reserved intent
-            # exactly once; a record already marked submitting stays ambiguous.
+            # Guard acquisition/dispatch-preparation failed.  When the marker
+            # was already persisted but the record save failed, clear the
+            # dispatch lease and quarantine the record as uncertain so an
+            # operator release/reconcile is not blocked until pid death.
+            with contextlib.suppress(Exception):
+                self._cleanup_failed_authorization(
+                    job_id, dispatch_token, now=when
+                )
             with contextlib.suppress(Exception):
                 self.abort_unsent_intent(
                     job_id,
@@ -5024,12 +5163,80 @@ class JobStore:
             record = self.load_record(job_id)
             sid = str(slurm_job_id).strip()
             if record.slurm_job_id and record.slurm_job_id != sid:
+                if record.state == TERMINAL:
+                    # A different accepted id arrived after this record was
+                    # terminal (for example a retried/raced submit).  Reopen
+                    # the record as an uncertain charged conflict owned by
+                    # reconciliation so the second accepted job cannot leak
+                    # untracked/uncharged; preserve the old terminal evidence.
+                    old_sid = record.slurm_job_id
+                    record.slurm_job_id = sid
+                    if cluster is not None:
+                        record.cluster = cluster
+                    record.state = SUBMISSION_UNKNOWN
+                    record.charged = True
+                    record.uncertainty_code = "scheduler_id_conflict"
+                    record.terminal_reason = None
+                    record.terminal_at = None
+                    record.scheduler_state = None
+                    record.scheduler_status = None
+                    record.scheduler_code = None
+                    record.updated_at = when
+                    self.save_scheduler(
+                        record.job_id,
+                        {
+                            "slurm_job_id": record.slurm_job_id,
+                            "cluster": record.cluster,
+                            "scheduler_state": record.scheduler_state,
+                            "managed_job_id": record.job_id,
+                            "scheduler_binding": record.scheduler_binding,
+                            "late_ack": True,
+                            "conflicting_ack": True,
+                            "previous_slurm_job_id": old_sid,
+                            "updated_at": when,
+                        },
+                    )
+                    existing_terminal = self.load_terminal(record.job_id)
+                    old_terminal_evidence = (
+                        dict(existing_terminal)
+                        if isinstance(existing_terminal, Mapping)
+                        else None
+                    )
+                    submission_updates: dict[str, Any] = {
+                        "status": "unknown",
+                        "dispatch_state": "late_ack",
+                        "slurm_job_id": record.slurm_job_id,
+                        "accepted_at": when,
+                        "late_ack": True,
+                        "conflict_ack": True,
+                        "previous_slurm_job_id": old_sid,
+                        "conflicting_slurm_job_id": old_sid,
+                        "uncertainty_code": "scheduler_id_conflict",
+                        "dispatch_lease": None,
+                    }
+                    if old_terminal_evidence is not None:
+                        submission_updates[
+                            "superseded_terminal"
+                        ] = old_terminal_evidence
+                    self._update_submission(
+                        record, now=when, **submission_updates
+                    )
+                    if old_terminal_evidence is not None:
+                        superseded = dict(old_terminal_evidence)
+                        superseded.update(
+                            {
+                                "superseded": True,
+                                "superseded_reason": "conflicting_scheduler_ack",
+                                "conflicting_slurm_job_id": sid,
+                                "superseded_at": when,
+                            }
+                        )
+                        self.save_terminal(record.job_id, superseded)
+                    record.revision += 1
+                    self.save_record(record)
+                    return record
                 record.uncertainty_code = "scheduler_id_conflict"
                 record.updated_at = when
-                if record.state == TERMINAL:
-                    # Never discard a conflicting accepted id after terminal;
-                    # quarantine it and retain charge for reconciliation.
-                    record.charged = True
                 self._update_submission(
                     record,
                     now=when,
@@ -5313,11 +5520,10 @@ class JobStore:
             return False
         if status == "corrupt" or payload is None:
             return True
-        current = time.time() if now is None else now
         lease = payload.get("lease_until")
         if not isinstance(lease, (int, float)) or isinstance(lease, bool):
             return True
-        if not math.isfinite(float(lease)) or float(lease) <= current:
+        if not math.isfinite(float(lease)):
             return True
         host = payload.get("host")
         if host == socket.gethostname():
@@ -5325,7 +5531,11 @@ class JobStore:
             if boot and boot != _boot_id():
                 return True
             pid = payload.get("pid")
-            if not isinstance(pid, int) or not _pid_alive(pid):
+            if (
+                not isinstance(pid, int)
+                or isinstance(pid, bool)
+                or not _pid_alive(pid)
+            ):
                 return True
             recorded_ticks = payload.get("start_ticks")
             live_ticks = _proc_start_ticks(pid)
@@ -5335,7 +5545,43 @@ class JobStore:
                 and recorded_ticks != live_ticks
             ):
                 return True
-        return False
+            # A live local process with matching start ticks still owns the
+            # lock even when its wall-clock lease expired (long refresh/sbatch
+            # operations).  Only a dead/recycled pid or another boot is stale.
+            return False
+        current = time.time() if now is None else now
+        return float(lease) <= current
+
+    @staticmethod
+    def _publish_lock_locked(path: Path, tmp: Path) -> bool:
+        """Publish a fully written lock file without replacing a live one.
+
+        Callers hold :func:`_lock_guard`.  ``link`` is the atomic no-replace
+        primitive; when the filesystem rejects hard links the guarded
+        absence check plus atomic ``rename`` publishes the complete file
+        without ever exposing a torn/empty lock.
+        """
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EPERM,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+                errno.EXDEV,
+            ):
+                raise
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        os.rename(tmp, path)
+        return True
 
     def _acquire_file_lock(
         self,
@@ -5363,71 +5609,40 @@ class JobStore:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                try:
-                    # Publish the fully written lock atomically: readers can
-                    # never observe an empty/partial lock from this writer.
-                    os.link(tmp, path)
-                except FileExistsError:
-                    pass
-                except OSError as exc:
-                    if exc.errno not in (
-                        errno.EPERM,
-                        errno.ENOTSUP,
-                        errno.EOPNOTSUPP,
-                        errno.EXDEV,
-                    ):
-                        raise
-                    try:
-                        fd2 = os.open(
-                            path,
-                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                            0o600,
+                acquired_stat: os.stat_result | None = None
+                with _lock_guard(path):
+                    status, payload, st = self._inspect_lock_file(path)
+                    token = (
+                        payload.get("token")
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    if status != "missing" and self._lock_file_is_stale(path):
+                        self._unlink_if_token_locked(
+                            path, token, expected_stat=st
                         )
-                    except FileExistsError:
-                        pass
-                    else:
-                        try:
-                            _write_all(fd2, data)
-                            os.fsync(fd2)
-                        except BaseException:
-                            os.close(fd2)
-                            with contextlib.suppress(OSError):
-                                os.unlink(path)
-                            raise
-                        else:
-                            os.close(fd2)
-                        _fsync_dir(path.parent)
-                        return _FileLock(path, owner)
-                else:
-                    _fsync_dir(path.parent)
-                    return _FileLock(path, owner)
+                        status, _payload, _st = self._inspect_lock_file(path)
+                    if status == "missing":
+                        if self._publish_lock_locked(path, tmp):
+                            _fsync_dir(path.parent)
+                            acquired_stat = os.lstat(path)
+                if acquired_stat is not None:
+                    return _FileLock(path, owner, stat=acquired_stat)
             finally:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
-
-            status, payload, st = self._inspect_lock_file(path)
-            token = (
-                payload.get("token")
-                if isinstance(payload, dict)
-                else None
-            )
-            if self._lock_file_is_stale(path):
-                # Remove only the exact observed instance: verify its token
-                # when readable, and its inode for malformed/corrupt locks.
-                self._unlink_if_token(path, token, expected_stat=st)
-                continue
             if time.monotonic() >= deadline:
                 raise LockTimeout(path, timeout)
             time.sleep(poll_interval)
 
     @staticmethod
-    def _unlink_if_token(
+    def _unlink_if_token_locked(
         path: Path,
         token: str | None,
         *,
         expected_stat: os.stat_result | None = None,
     ) -> None:
-        """Remove a stale lock only if the observed instance is unchanged."""
+        """Remove a stale lock while the ownership guard is held."""
         try:
             current_stat = os.lstat(path)
         except (FileNotFoundError, OSError):
@@ -5454,6 +5669,22 @@ class JobStore:
         with contextlib.suppress(OSError):
             os.unlink(path)
             _fsync_dir(path.parent)
+
+    @staticmethod
+    def _unlink_if_token(
+        path: Path,
+        token: str | None,
+        *,
+        expected_stat: os.stat_result | None = None,
+    ) -> None:
+        """Remove a stale lock only if the observed instance is unchanged."""
+        if not path.parent.is_dir():
+            return
+        with contextlib.suppress(OSError):
+            with _lock_guard(path):
+                JobStore._unlink_if_token_locked(
+                    path, token, expected_stat=expected_stat
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -6192,6 +6423,7 @@ def _new_dispatch_lease(
         "start_ticks": _proc_start_ticks(pid),
         "lease_until": wall + float(lease_seconds),
         "created_at": wall,
+        "dispatch_owner": uuid.uuid4().hex,
     }
 
 
@@ -6741,7 +6973,10 @@ class JobManager:
         acked = self.store.record_ack(
             record.job_id, slurm_job_id, cluster, now=self._now()
         )
-        if acked.uncertainty_code == "accepted_after_terminal":
+        if acked.uncertainty_code in (
+            "accepted_after_terminal",
+            "scheduler_id_conflict",
+        ):
             await self.quota.restore(self.store.scan())
         else:
             await self.quota.mark(acked.job_id, acked.state)
@@ -6851,7 +7086,10 @@ class JobManager:
             acked = self.store.record_ack(
                 record.job_id, slurm_job_id, cluster, now=self._now()
             )
-            if acked.uncertainty_code == "accepted_after_terminal":
+            if acked.uncertainty_code in (
+                "accepted_after_terminal",
+                "scheduler_id_conflict",
+            ):
                 await self.quota.restore(self.store.scan())
             else:
                 await self.quota.mark(acked.job_id, acked.state)
@@ -6862,9 +7100,24 @@ class JobManager:
             # The submitting task is unwinding while this process is still
             # alive; release the in-flight gate so reconciliation can recover
             # the scheduler binding by id/token instead of waiting for pid
-            # death that will never happen in this process.
+            # death that will never happen in this process.  Fence the clear
+            # to the lease owner we actually dispatched with.
             with contextlib.suppress(Exception):
-                self.store.release_dispatch_lease(record.job_id)
+                submission = self.store.load_submission(record.job_id)
+                lease = (
+                    submission.get("dispatch_lease")
+                    if isinstance(submission, Mapping)
+                    else None
+                )
+                owner = (
+                    lease.get("dispatch_owner")
+                    if isinstance(lease, Mapping)
+                    else None
+                )
+                self.store.release_dispatch_lease(
+                    record.job_id,
+                    dispatch_owner=owner if isinstance(owner, str) else None,
+                )
             raise
 
     # -- readiness ----------------------------------------------------------
@@ -7216,7 +7469,10 @@ class JobManager:
                         scheduler_state=state,
                         now=when,
                     )
-                    if current.uncertainty_code == "accepted_after_terminal":
+                    if current.uncertainty_code in (
+                        "accepted_after_terminal",
+                        "scheduler_id_conflict",
+                    ):
                         current.uncertainty_code = None
                 # A starting/ready job never moves backwards on stale PENDING.
                 self.store.save_scheduler(
@@ -7233,7 +7489,10 @@ class JobManager:
                         scheduler_state=state,
                         now=when,
                     )
-                    if current.uncertainty_code == "accepted_after_terminal":
+                    if current.uncertainty_code in (
+                        "accepted_after_terminal",
+                        "scheduler_id_conflict",
+                    ):
                         current.uncertainty_code = None
                 if current.state == PENDING:
                     transition(
@@ -7510,6 +7769,13 @@ class JobManager:
                     report.terminal += 1
                     return
                 record = aborted
+                # abort_unsent_intent no-ops once authorize_dispatch advanced
+                # the submission marker.  Reload both files under the guard so
+                # a concurrent authorization's live lease is observed instead
+                # of the stale local unsent snapshot.
+                with self.store._record_guard(record):
+                    record = self.store.load_record(record.job_id)
+                    submission = self.store.load_submission(record.job_id)
             if _submission_dispatch_in_flight(submission):
                 # A live dispatch process owns the outcome of this submit.
                 # Never declare it unknown or release it from under the
@@ -7525,6 +7791,16 @@ class JobManager:
 
                     def uncertain_mutate(current: JobRecord) -> JobRecord | None:
                         if current.state != SUBMITTING:
+                            return None
+                        fresh_submission = self.store.load_submission(
+                            current.job_id
+                        )
+                        if (
+                            _submission_is_unsent(fresh_submission)
+                            or _submission_dispatch_in_flight(fresh_submission)
+                        ):
+                            # A concurrent authorization/dispatch now owns the
+                            # marker; never erase its lease or declare unknown.
                             return None
                         transition(
                             current,
@@ -7553,6 +7829,12 @@ class JobManager:
 
             def bind_mutate(current: JobRecord) -> JobRecord | None:
                 if current.state == TERMINAL or current.slurm_job_id:
+                    return None
+                fresh_submission = self.store.load_submission(current.job_id)
+                if (
+                    _submission_is_unsent(fresh_submission)
+                    or _submission_dispatch_in_flight(fresh_submission)
+                ):
                     return None
                 current.slurm_job_id = found
                 if current.state in (SUBMITTING, SUBMISSION_UNKNOWN):

@@ -1840,3 +1840,237 @@ async def test_late_ack_reopens_released_terminal_record_for_reconciliation(
     assert again.state == jobs.TERMINAL
     assert again.charged is False
     assert again.slurm_job_id == "8888"
+
+
+# ---------------------------------------------------------------------------
+# R15: authorization save failure and reconcile/authorization interleaving
+# ---------------------------------------------------------------------------
+
+
+def test_authorization_save_failure_clears_lease_and_allows_release(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="auth-save-fail",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    real_save = store.save_record
+    calls = {"count": 0}
+
+    def flaky_save(record, *, now=None):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_save(record, now=now)
+
+    monkeypatch.setattr(store, "save_record", flaky_save)
+    with pytest.raises(OSError):
+        asyncio.run(manager.submit_managed(plan, request, snapshot))
+    assert calls["count"] >= 2
+    assert scheduler.submit_calls == 0
+    job = store.scan()[0]
+    record = store.load_record(job.job_id)
+    assert record.state == jobs.SUBMISSION_UNKNOWN
+    assert record.charged is True
+    assert record.uncertainty_code == "authorization_failed"
+    submission = store.load_submission(job.job_id)
+    assert submission is not None
+    assert submission["status"] == "unknown"
+    assert submission["dispatch_state"] == "authorization_failed"
+    assert submission["dispatch_lease"] is None
+    assert submission["uncertainty_code"] == "authorization_failed"
+    assert isinstance(submission.get("failed_dispatch_owner"), str)
+    assert submission["failed_dispatch_owner"]
+    assert jobs._submission_dispatch_in_flight(submission) is False
+
+    report = asyncio.run(manager.reconcile_job(job.job_id))
+    assert report.uncertain == 1
+    still = store.load_record(job.job_id)
+    assert still.charged is True
+    assert still.slurm_job_id is None
+    # Operator release is no longer blocked by a live dispatch lease.
+    released = asyncio.run(
+        manager.operator_release(
+            job.job_id,
+            reason="authorization failed before dispatch",
+            operator="admin",
+            scheduler_evidence="squeue/sacct: no row",
+            confirmed_absent=True,
+        )
+    )
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False
+    assert manager.quota.counted("A", "rosi") == 0
+
+
+def test_dispatch_lease_owner_token_is_unique_and_fences_release(tmp_path):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="lease-owner",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admission = store.reserve_intent(snapshot, request, plan, now=100.0)
+    decision = store.authorize_dispatch(
+        admission.record.job_id,
+        admission.dispatch_token,
+        snapshot,
+        now=101.0,
+    )
+    assert decision.status == jobs.ADMISSION_RESERVED
+    submission = store.load_submission(admission.record.job_id)
+    lease = submission["dispatch_lease"]
+    assert isinstance(lease, dict)
+    owner = lease.get("dispatch_owner")
+    assert isinstance(owner, str) and owner
+    assert owner != jobs._new_dispatch_lease()["dispatch_owner"]
+
+    # A stale owner fence must not clear the live lease.
+    store.release_dispatch_lease(
+        admission.record.job_id, dispatch_owner="someone-else"
+    )
+    assert (
+        store.load_submission(admission.record.job_id)["dispatch_lease"]
+        is not None
+    )
+    store.release_dispatch_lease(
+        admission.record.job_id, dispatch_owner=owner
+    )
+    assert (
+        store.load_submission(admission.record.job_id)["dispatch_lease"]
+        is None
+    )
+
+
+def test_reconcile_authorization_race_preserves_live_dispatch_lease(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="reconcile-auth-race",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admission = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admission.status == "reserved"
+    job_id = admission.record.job_id
+    token = admission.dispatch_token
+    real_abort = store.abort_unsent_intent
+    raced = {"done": False}
+
+    def racing_abort(
+        job_id_arg,
+        code="dispatch_aborted",
+        *,
+        now=None,
+        dispatch_token=None,
+    ):
+        # Simulate authorize_dispatch winning after reconcile loaded the stale
+        # reserved submission but before abort re-checks under the guard.
+        if not raced["done"] and job_id_arg == job_id:
+            raced["done"] = True
+            decision = store.authorize_dispatch(
+                job_id, token, snapshot, now=101.0
+            )
+            assert decision.status == jobs.ADMISSION_RESERVED
+        return real_abort(
+            job_id_arg, code, now=now, dispatch_token=dispatch_token
+        )
+
+    monkeypatch.setattr(store, "abort_unsent_intent", racing_abort)
+    report = asyncio.run(manager.reconcile_job(job_id))
+    assert raced["done"] is True
+    assert report.uncertain == 1
+    assert scheduler.submit_calls == 0
+    record = store.load_record(job_id)
+    assert record.state == jobs.SUBMITTING
+    assert record.slurm_job_id is None
+    assert record.charged is True
+    submission = store.load_submission(job_id)
+    assert submission is not None
+    assert submission["status"] == "submitting"
+    assert submission["dispatch_state"] == "submitting"
+    lease = submission.get("dispatch_lease")
+    assert isinstance(lease, dict)
+    assert lease.get("dispatch_owner")
+    assert jobs._submission_dispatch_in_flight(submission) is True
+    # The live in-flight lease must survive the reconciliation pass intact.
+    assert store.load_submission(job_id)["dispatch_lease"]["dispatch_owner"] == (
+        lease["dispatch_owner"]
+    )
+
+
+def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "state")
+    scheduler = ManagedScheduler()
+    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="reconcile-uncertain-race",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    admission = store.reserve_intent(snapshot, request, plan, now=100.0)
+    assert admission.status == "reserved"
+    job_id = admission.record.job_id
+    token = admission.dispatch_token
+
+    # Make the pre-CAS abort path return the stale record, then authorize
+    # during token lookup so the guarded mutation re-check and revision CAS
+    # see the newly written submitting marker + live lease.
+
+    def stale_abort(
+        job_id_arg, code="dispatch_aborted", *, now=None, dispatch_token=None
+    ):
+        # Return the still-unsent record without aborting, simulating an
+        # interleaving where the guard has not yet observed the authorization.
+        return store.load_record(job_id_arg)
+
+    authorize_calls = {"done": False}
+
+    async def racing_find(binding):
+        if not authorize_calls["done"]:
+            authorize_calls["done"] = True
+            decision = store.authorize_dispatch(
+                job_id, token, snapshot, now=101.0
+            )
+            assert decision.status == jobs.ADMISSION_RESERVED
+        return None
+
+    monkeypatch.setattr(store, "abort_unsent_intent", stale_abort)
+    monkeypatch.setattr(manager, "_find_by_token_async", racing_find)
+    report = asyncio.run(manager.reconcile_job(job_id))
+    assert authorize_calls["done"] is True
+    assert report.uncertain == 1
+    record = store.load_record(job_id)
+    assert record.state == jobs.SUBMITTING
+    assert record.slurm_job_id is None
+    assert record.charged is True
+    submission = store.load_submission(job_id)
+    assert submission["status"] == "submitting"
+    lease = submission.get("dispatch_lease")
+    assert isinstance(lease, dict) and lease.get("dispatch_owner")
+    assert jobs._submission_dispatch_in_flight(submission) is True
