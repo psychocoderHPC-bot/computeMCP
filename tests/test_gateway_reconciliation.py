@@ -339,6 +339,53 @@ async def test_http_query_reconcile_cancel_exact_job_identity_restart(
         await gw2.stop()
 
 
+def test_single_target_scheduler_resolution_uses_policy_cluster(tmp_path):
+    raw = managed_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    cfg = parse_config(raw)
+    target_cfg = cfg.targets["rosi"]
+    assert not hasattr(target_cfg, "cluster_id")
+    assert target_cfg.slurm_policy is not None
+    assert target_cfg.slurm_policy.cluster_id == "testcluster"
+    gw = Gateway(cfg, state_root=tmp_path / "scope-state")
+    gw._ensure_jobs()
+    store = gw.job_store
+    wrong_cluster = jobs.JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="wrong-cluster",
+        owner_client_id="A",
+        target="rosi",
+        kind="private",
+        state=jobs.PENDING,
+        slurm_job_id="42",
+        cluster="other-cluster",
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    matching = jobs.JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="matching-cluster",
+        owner_client_id="A",
+        target="rosi",
+        kind="private",
+        state=jobs.PENDING,
+        slurm_job_id="43",
+        cluster="testcluster",
+        created_at=2.0,
+        updated_at=2.0,
+    )
+    store.save_record(wrong_cluster)
+    store.save_record(matching)
+    # Numeric lookup is scoped by the route policy cluster; a same-target
+    # record from another cluster is not resolved.
+    assert gw._resolve_scheduler_record("42") is None
+    assert gw._resolve_scheduler_record("43").job_id == matching.job_id
+    # Managed job id lookup also validates the route policy cluster.
+    with pytest.raises(jobs.ManagedBindingError) as excinfo:
+        gw._resolve_scheduler_record(wrong_cluster.job_id)
+    assert excinfo.value.code == "cluster_mismatch"
+
+
 async def test_mismatched_recycled_duplicate_binding_and_cancel(
     tmp_path,
 ):

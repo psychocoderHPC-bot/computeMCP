@@ -1484,6 +1484,44 @@ async def test_qe14_gateway_http_parity_filtered_inventory_and_audit(
         await env.gw.stop()
 
 
+async def test_target_sbatch_disconnected_canonical_route_returns_route_closed(
+    tmp_path,
+):
+    transport = FakeTransport(env_support=True)
+    original_capabilities = transport.capabilities
+
+    def capabilities_without_build_manifest(target=None):
+        caps = original_capabilities(target)
+        caps["build_manifest_v2"] = False
+        return caps
+
+    transport.capabilities = capabilities_without_build_manifest
+    env = await open_gateway(
+        tmp_path,
+        raw=gateway_raw(),
+        open_route=False,
+        transport=transport,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "disconnected-route",
+            },
+        )
+        assert resp.status == 409, await resp.text()
+        body = await resp.json()
+        assert body["code"] == "route_closed"
+        assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 # ---------------------------------------------------------------------------
 # QE15: legacy v1 / unprofiled gateway contract and environment rejection
 # ---------------------------------------------------------------------------

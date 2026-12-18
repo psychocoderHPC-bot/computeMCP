@@ -150,6 +150,45 @@ def test_managed_binding_expectation_validates_frozen_context_and_redacts_token(
     assert excinfo.value.code == "binding_mismatch"
 
 
+def test_managed_binding_cluster_from_slurm_policy_and_row_mismatch():
+    record = _record()
+    target_config = SimpleNamespace(
+        name="site",
+        slurm_policy=SimpleNamespace(cluster_id="cluster-1"),
+        user="agent",
+    )
+    expected = managed_binding_expectation(record, target_config=target_config)
+    assert expected.cluster == "cluster-1"
+    assert verify_managed_binding_row(expected, _row(record)) is not None
+    # The row's cluster must agree with the cluster learned from the route
+    # policy, not merely with the record when it is absent/forged.
+    assert (
+        verify_managed_binding_row(expected, _row(record, cluster="other-cluster"))
+        is None
+    )
+    with pytest.raises(ManagedBindingError) as excinfo:
+        managed_binding_expectation(
+            _record(cluster="other-cluster"), target_config=target_config
+        )
+    assert excinfo.value.code == "cluster_mismatch"
+
+    legacy_target = SimpleNamespace(
+        name="site",
+        slurm=SimpleNamespace(cluster_id="cluster-1"),
+        user="agent",
+    )
+    legacy_expected = managed_binding_expectation(
+        record, target_config=legacy_target
+    )
+    assert legacy_expected.cluster == "cluster-1"
+    assert (
+        verify_managed_binding_row(
+            legacy_expected, _row(record, cluster="other-cluster")
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "mutation",
     [

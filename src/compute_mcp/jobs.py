@@ -1308,6 +1308,29 @@ def _valid_site_user(value: object) -> bool:
     return isinstance(value, str) and bool(_SITE_USER_RE.match(value.strip()))
 
 
+def target_config_cluster_id(target_config: Any) -> str | None:
+    """Return the configured cluster id for a target across config shapes.
+
+    Production :class:`TargetConfig` has no direct ``cluster_id`` attribute:
+    config v2 stores it on ``slurm_policy`` (and legacy Slurm blocks may carry
+    it on ``slurm``).  A future direct attribute/property still wins when
+    present.  Missing fields fall back to ``None``.
+    """
+    if target_config is None:
+        return None
+    candidates = (
+        getattr(target_config, "cluster_id", None),
+        getattr(
+            getattr(target_config, "slurm_policy", None), "cluster_id", None
+        ),
+        getattr(getattr(target_config, "slurm", None), "cluster_id", None),
+    )
+    for candidate in candidates:
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def managed_binding_expectation(
     record: JobRecord,
     *,
@@ -1328,7 +1351,7 @@ def managed_binding_expectation(
         config_name = getattr(target_config, "name", None)
         if config_name is not None and config_name != record.target:
             raise ManagedBindingError("target_mismatch", "target context mismatch")
-        config_cluster = getattr(target_config, "cluster_id", None)
+        config_cluster = target_config_cluster_id(target_config)
         if config_cluster is not None:
             if not isinstance(config_cluster, str) or not config_cluster.strip():
                 raise ManagedBindingError(
@@ -2352,10 +2375,13 @@ def preset_job_record_authorized(
     clients = getattr(cfg, "clients", None) or {}
     if record.target not in targets:
         return False
-    if operator_principal_allowed(snapshot, principal):
-        return True
     client_cfg = clients.get(principal)
-    if client_cfg is None or getattr(client_cfg, "admin", False) is not True:
+    if client_cfg is None:
+        # Only the unconfigured internal pseudo-principal keeps the global
+        # operator shortcut.  A configured client (including one named
+        # ``operator``) must pass its own target access check below.
+        return operator_principal_allowed(snapshot, principal)
+    if getattr(client_cfg, "admin", False) is not True:
         return False
     try:
         if client_cfg.may_access(record.target):

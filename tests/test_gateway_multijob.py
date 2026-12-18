@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -1045,7 +1047,6 @@ async def test_target_connect_keeps_2fa_and_open_supports_job_commands(tmp_path)
 # Managed Slurm gateway integration (policy resolver, routes, audit)
 # ---------------------------------------------------------------------------
 import copy  # noqa: E402
-import json  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 from compute_mcp.bundle import SlurmOpsTransport  # noqa: E402
@@ -2970,7 +2971,7 @@ async def test_job2_reserved_intent_cancel_and_replay_are_terminal_not_409(
 
 
 async def test_job2_operator_release_endpoint_guards_and_records_evidence(
-    tmp_path,
+    tmp_path, caplog
 ):
     raw, crashed, request_id = await _crash_managed_submit(
         tmp_path, mode="direct", phase="lost_reply"
@@ -3013,13 +3014,18 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
             assert no_evidence.status == 400
             assert (await no_evidence.json())["code"] == "invalid_request"
 
+            release_evidence = (
+                "squeue -u agent: no row\nsacct: empty " + ("z" * 600)
+            )
+            caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+            caplog.clear()
             released = await http.post(
                 f"/v1/jobs/{crashed.job_id}/release",
                 headers=auth("tok-admin"),
                 json={
                     "reason": "operator verified absent",
                     "confirm_absent": True,
-                    "scheduler_evidence": "squeue -u agent: no row; sacct: empty",
+                    "scheduler_evidence": release_evidence,
                 },
             )
             assert released.status == 200, await released.text()
@@ -3034,6 +3040,31 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
             assert terminal["release_reason"] == "operator verified absent"
             assert "no row" in terminal["scheduler_evidence"]
             assert env2.helper.submission_requests == 0
+            release_audits = []
+            for rec in caplog.records:
+                message = rec.getMessage()
+                if not message.startswith("slurm_audit "):
+                    continue
+                payload = json.loads(message.split(" ", 1)[1])
+                if (
+                    payload.get("operation") == "job-release"
+                    and payload.get("outcome") == "success"
+                ):
+                    release_audits.append(payload)
+            assert release_audits
+            audit = release_audits[-1]
+            assert audit["job_id"] == crashed.job_id
+            assert audit["operator"] == "admin"
+            assert audit["reason"] == "operator verified absent"
+            assert audit["confirm_absent"] is True
+            assert audit["unsent_before_dispatch"] is False
+            assert audit["unsent"] is False
+            assert len(audit["scheduler_evidence"]) <= 512
+            assert audit["scheduler_evidence"].endswith("...")
+            assert "\n" not in audit["scheduler_evidence"]
+            assert audit["scheduler_evidence"].startswith(
+                "squeue -u agent: no row sacct: empty"
+            )
 
             replay = await http.post(
                 "/v1/targets/rosi/sbatch",
@@ -3045,6 +3076,56 @@ async def test_job2_operator_release_endpoint_guards_and_records_evidence(
             assert replayed["job_id"] == crashed.job_id
             assert replayed["state"] == "terminal"
             assert env2.helper.submission_requests == 0
+
+            # A proven-unsent release is audited as unsent without evidence.
+            from compute_mcp.slurm_policy import resolve_effective_plan
+
+            auth_client = env2.gw.auth.authenticate_bearer("Bearer tok-a")
+            plan_input = env2.gw._managed_plan_input(
+                "rosi",
+                auth_client,
+                kind="private",
+                queue="short",
+                request_id="release-unsent-audit",
+            )
+            snapshot = env2.gw._policy_snapshot()
+            plan = resolve_effective_plan(snapshot, plan_input, mode="submit")
+            manager = env2.gw._ensure_jobs()
+            admission = manager.store.reserve_intent(
+                snapshot,
+                plan_input,
+                plan,
+                now=manager._now(),
+                settings_factory=env2.gw._managed_settings_factory,
+            )
+            assert admission.status == "reserved"
+            caplog.clear()
+            unsent_release = await http.post(
+                f"/v1/jobs/{admission.record.job_id}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "reserved intent audit"},
+            )
+            assert unsent_release.status == 200, await unsent_release.text()
+            unsent_body = await unsent_release.json()
+            assert unsent_body["state"] == "terminal"
+            assert (
+                unsent_body["terminal_reason"]
+                == "dispatch_aborted: operator_released_unsent"
+            )
+            unsent_audits = [
+                json.loads(rec.getMessage().split(" ", 1)[1])
+                for rec in caplog.records
+                if rec.getMessage().startswith("slurm_audit ")
+            ]
+            unsent_audit = unsent_audits[-1]
+            assert unsent_audit["operation"] == "job-release"
+            assert unsent_audit["job_id"] == admission.record.job_id
+            assert unsent_audit["reason"] == "reserved intent audit"
+            assert unsent_audit["operator"] == "admin"
+            assert unsent_audit["confirm_absent"] is False
+            assert unsent_audit["unsent_before_dispatch"] is True
+            assert unsent_audit["unsent"] is True
+            assert "scheduler_evidence" not in unsent_audit
         finally:
             await http.close()
     finally:

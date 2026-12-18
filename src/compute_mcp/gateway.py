@@ -365,6 +365,25 @@ def _seed_audit_context(request: web.Request) -> None:
         return
 
 
+_AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS = 512
+
+
+def _sanitize_audit_scheduler_evidence(value: object) -> str | None:
+    """Flatten and bound operator scheduler evidence for structured audit."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in value)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > _AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS:
+        cleaned = (
+            cleaned[: _AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS - 3].rstrip()
+            + "..."
+        )
+    return cleaned
+
+
 def _audit_request(
     request: web.Request,
     *,
@@ -397,10 +416,16 @@ def _audit_request(
         "retry_after",
         "reason",
         "operator",
+        "scheduler_evidence",
+        "confirm_absent",
+        "unsent_before_dispatch",
+        "unsent",
     ):
         value = extra.get(key)
         if value is None:
             value = context.get(key)
+        if key == "scheduler_evidence":
+            value = _sanitize_audit_scheduler_evidence(value)
         if value is not None and value != "":
             payload[key] = value
     if isinstance(context.get("duration_ms"), (int, float)):
@@ -3904,10 +3929,7 @@ class Gateway:
             raise jobcore.ManagedBindingError(
                 "target_mismatch", "record target is not configured"
             )
-        policy = getattr(target_cfg, "slurm_policy", None)
-        route_cluster = (
-            getattr(policy, "cluster_id", None) if policy is not None else None
-        )
+        route_cluster = jobcore.target_config_cluster_id(target_cfg)
         # The route's policy cluster is bound separately from TargetConfig;
         # expose it to the shared expectation so a frozen record cluster that
         # disagrees with the route fails closed (and crash recovery learns the
@@ -4384,7 +4406,7 @@ class Gateway:
         targets = getattr(getattr(self, "config", None), "targets", {}) or {}
         if len(targets) == 1:
             scope, target_cfg = next(iter(targets.items()))
-            cluster_scope = getattr(target_cfg, "cluster_id", None)
+            cluster_scope = jobcore.target_config_cluster_id(target_cfg)
         if re.match(r"^job-[0-9a-f]{32}$", text):
             try:
                 return store.resolve_job_reference(
@@ -4412,6 +4434,8 @@ class Gateway:
             record
             for record in records
             if record.slurm_job_id == text
+            and (scope is None or record.target == scope)
+            and (cluster_scope is None or record.cluster == cluster_scope)
         ]
         if not matches:
             return None
@@ -4801,10 +4825,7 @@ class Gateway:
         record: "jobcore.JobRecord", target_cfg: TargetConfig | None
     ) -> bool:
         """True when a configured route policy cluster conflicts with the record."""
-        policy = getattr(target_cfg, "slurm_policy", None)
-        route_cluster = (
-            getattr(policy, "cluster_id", None) if policy is not None else None
-        )
+        route_cluster = jobcore.target_config_cluster_id(target_cfg)
         if route_cluster is None or record.cluster is None:
             return False
         if not isinstance(route_cluster, str) or not route_cluster.strip():
@@ -7188,12 +7209,7 @@ class Gateway:
             )
         async with self._lock(name):
             target = self._target(name)
-            target_policy = getattr(target, "slurm_policy", None)
-            route_cluster = (
-                getattr(target_policy, "cluster_id", None)
-                if target_policy is not None
-                else None
-            )
+            route_cluster = jobcore.target_config_cluster_id(target)
             _profile, _env_obj = self._environment_host_trust_context(
                 name, queue, environment, None
             )
@@ -8230,6 +8246,10 @@ class Gateway:
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
             )
+        try:
+            self._require_live_route(physical_name, "target-sbatch")
+        except TunnelError as exc:
+            raise PolicyError("route_closed", str(exc)) from exc
         override_map = self._managed_overrides_from_parameters(
             parameters=parameters,
             overrides=overrides,
@@ -8263,10 +8283,6 @@ class Gateway:
         await self._require_environment_support(physical_name, plan)
         await self._require_build_manifest_support(physical_name, plan)
         await self._require_stdout_stderr_capability(physical_name)
-        try:
-            self._require_live_route(physical_name, "target-sbatch")
-        except TunnelError as exc:
-            raise PolicyError("route_closed", str(exc)) from exc
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
@@ -10097,6 +10113,13 @@ class Gateway:
             confirmed_absent=confirm_absent,
         )
         self._wake_job_monitor()
+        released_state = store.load_submission(released.job_id)
+        if not isinstance(released_state, Mapping):
+            released_state = store.load_terminal(released.job_id)
+        unsent_before_dispatch = bool(
+            isinstance(released_state, Mapping)
+            and released_state.get("unsent_before_dispatch") is True
+        )
         self._audit_success(
             request,
             outcome="success",
@@ -10104,6 +10127,10 @@ class Gateway:
             job_id=released.job_id,
             reason=reason.strip(),
             operator=client.client_id,
+            scheduler_evidence=evidence,
+            confirm_absent=bool(confirm_absent),
+            unsent_before_dispatch=unsent_before_dispatch,
+            unsent=unsent_before_dispatch,
         )
         return web.json_response(_public_job(released))
 
