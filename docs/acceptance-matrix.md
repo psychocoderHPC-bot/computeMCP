@@ -1,6 +1,6 @@
 # Acceptance matrix — computeMCP native Slurm extension
 
-Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final R3 remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088`; base `038151ec481913c471556b248d0fe43c4937ab23`; **56 commits, 123 files**; earlier F2 validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, 43 commits / 115 files) · Validation date: 2026-12-18 (UTC for R3; phase-1/F2 2026-12-17). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
+Run: `cm-slurm-20261217` · Worker: I1 + R10 alignment + R11 DEF-1 recovery + R12 fixture rework + L3 final validation + R14 gap rework + F2 workers up to R-F2D matrix refresh · PR: **#52** · Branch: `feat/policy-controlled-slurm-queues` (final R3 remediation head `5fbee406f340211ba1a6208fdac4f9aa336dd088`; final branch-head docs commit `a88a7a40496f470f09e29a1505adc3ce82932cc2`; base `038151ec481913c471556b248d0fe43c4937ab23`; **56 commits, 123 files**; earlier F2 validated product SHA `f4fe633581d6138139d14ba7ea2216e62388a886`, 43 commits / 115 files) · Validation date: 2026-12-18 (UTC for R3; phase-1/F2 2026-12-17). Phase-1 product SHA `67b92e30e05fbc29c812c8264416281f6a72a517` with phase-1 PR head `2b727542ec5ff13749ace32aaafb3d2280bf90dd` (25 commits / 88 files from base), plus the F2 queue-local environments follow-up in **18 commits / 75 files** (`2b72754..f4fe633`). Any later staging commit adds only documentation/matrix notes, with no product or test changes.
 
 This matrix records actual results from the feature branch. R9 fixed DEF-2 (`TEST_ONLY` effective constraints) and DEF-3 (managed `SUBMIT` protocol flags), R10 aligned the I1 fixtures/tests with the R9 CR2 managed lifecycle, R11 implemented DEF-1 managed token-binding recovery (`b6dacca`), and R12 fixed the remaining integration fixture identity mismatches and added fail-closed and real-helper recovery coverage. DEF-1 is fixed; all Q03 phases pass for direct and mux. Historical defect details are in `artifacts/i1/defects.md`. L3 final validation at `543a8c5` re-ran the full suite, integration/e2e, wheel build/clean install and docs/config checks; all 32 IDs are PASSED, with recorded gaps in `artifacts/l3/gaps.md`. R14 resolved GAP-2 (range diff-check EOF blank lines) and GAP-3 (`computeMCP-mcp --help` empty output); GAP-1 remains recorded as an intermittent unchanged route test. Phase-1 final integrated validation at `67b92e3` re-ran the full suite, integration/e2e, range diff-check and console help with all passing.
 
@@ -504,11 +504,14 @@ collection; later R-F2A/R-F2B/R-F2C additions and the final suite at
 
 # R3 remediation acceptance refresh (review findings 01-12 + release checks)
 
-Review source: `computeMCP-PR-52-review.md` (2026-12-18). Final remediation head:
-`5fbee406f340211ba1a6208fdac4f9aa336dd088` (`c69f37a..5fbee40`: findings 01-12 from
+Review source: `computeMCP-PR-52-review.md` (2026-12-18). Product remediation head
+remains `5fbee406f340211ba1a6208fdac4f9aa336dd088` (`c69f37a..5fbee40`: findings 01-12 from
 W1A/W1B/W1C/W2A/W2B/W3A/cfg, W4B integration/e2e acceptance, cfg `a4c7c6d`, docs `5379f71`,
-tests `90e78c3`, and DEF-1 fix `5fbee40`). Legacy 32-ID and QE01-QE23 rows above are
-retained; this section records the remediation mapping and validation.
+tests `90e78c3`, and DEF-1 fix `5fbee40`); final branch-head docs commit is
+`a88a7a40496f470f09e29a1505adc3ce82932cc2` (docs-only matrix recording on the
+product-identical tree; a subsequent matrix2 documentation record does not change product or
+tests). Legacy 32-ID and QE01-QE23 rows above are retained; this section records the
+remediation mapping and validation.
 
 ## Validation at final remediation head 5fbee40 (L3-R3, seeded `venv-l3-r3a`)
 
@@ -518,14 +521,21 @@ retained; this section records the remediation mapping and validation.
   setuptools 84.2.1, wheel 0.48.0; `pip install -e '.[test]'`; pytest 9.2.0,
   pytest-asyncio 1.5.0, asyncssh 2.24.2, aiohttp 3.14.5, tomlkit 0.15.3; `pip check`:
   No broken requirements found). No other local pytest active; all pytest runs serialized.
-- Full suite (`python -m pytest -q -rs`, serialized): **2240 passed, 1 failed,
-  0 skipped, 0 xfailed** in 815.39 s (wall 819.48 s; `artifacts/r3/l3/full-suite.log`).
-  The single failure was
+- First clean seeded local full run at product `5fbee40` (venv seeded
+  pip/setuptools/wheel, pytest 9.2.0; `python -m pytest -q -rs`, serialized):
+  **2240 passed, 1 failed, 0 skipped, 0 xfailed, 9 warnings** in 815.39 s (wall 819.48 s;
+  `artifacts/r3/l3/full-suite.log`). The single failure was
   `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
   (`assert len(calls) == 1` got 0: load-sensitive timing flake where the 0.2 s in-process
-  helper timeout fires before the stub call-log write). Re-run in isolation passed 6/6
-  (single + 5x; `artifacts/r3/l3/mux-timeout-rerun.log`) and the whole file passed 26/26.
-  Reported without hiding; no unresolved product failure.
+  helper timeout fires before the stub call-log write). Targeted reruns passed 6/6 in
+  isolation (single + 5x; `artifacts/r3/l3/mux-timeout-rerun.log`) and 26/26 as the whole
+  file. Reported without hiding; no unresolved product failure.
+- Isolated serialized full-suite rerun at product-identical matrix/docs commit
+  `a88a7a4` (no concurrent pytest; exit 0; `artifacts/r3/l3/pytest-rerun.log`):
+  **2241 passed, 0 failed, 0 skipped, 0 xfailed, 9 warnings** in 608.66 s.
+- Remote `hal` clean seeded full suite at product `5fbee40` (fresh tar + fresh seeded
+  venv; exit 0): **2241 passed, 9 warnings** in 365.93 s.
+- Targeted remediation selection (task-5) at `5fbee40`: **57 passed**.
 - Integration/e2e at `5fbee40` (`pytest -q -rs tests/integration tests/e2e`) ->
   **135 passed, 0 failed, 0 skipped** in 246.76 s (wall 249.90 s;
   `artifacts/r3/l3/integration-e2e.log`). All QE01-QE23 and R3 HTTP/CLI/MCP/helper
@@ -568,8 +578,9 @@ retained; this section records the remediation mapping and validation.
   loaded legacy targets (`artifacts/r3/l3/config-loader-probe.log`).
 - Range diff-checks and attribution: `git diff --check 038151e..HEAD` and
   `git diff --check c69f37a..HEAD` both exit 0
-  (`artifacts/r3/l3/diff-check-attribution.log`). All **56/56** commits in
-  `038151e..5fbee40` have author and committer `René Widera <r.widera@hzdr.de>` and
+  (`artifacts/r3/l3/diff-check-attribution.log`). All **57/57** commits in
+  `038151e..a88a7a4` (56 product commits through `5fbee40` plus the docs commit
+  `a88a7a4`) have author and committer `René Widera <r.widera@hzdr.de>` and
   exactly one last-line trailer
   `Co-authored-by: psychocoderHPC-bot <330351933+psychocoderHPC-bot@users.noreply.github.com>`
   with no trailing blank line. Worktree clean (`git status --porcelain` empty).
@@ -666,5 +677,7 @@ retained; this section records the remediation mapping and validation.
   dir (port 48293, not 31000); the fresh-clone full suite ran serialized with port 31000
   free. L3-R3 observed one load-sensitive timing flake in
   `tests/test_mux_helper.py::test_typed_timeout_and_response_oversize_fail_closed_isolated`
-  (stub call log not yet written when the 0.2 s in-process timeout fired); it passed 6/6 in
-  isolation and 26/26 as a file.
+  (stub call log not yet written when the 0.2 s in-process timeout fired); targeted reruns
+  passed 6/6 in isolation and 26/26 as a file, and the isolated serialized full-suite rerun
+  at product-identical `a88a7a4` passed **2241/2241** in 608.66 s; remote `hal` passed
+  **2241 passed, 9 warnings** in 365.93 s at `5fbee40`.
