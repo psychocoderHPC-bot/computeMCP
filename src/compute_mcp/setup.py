@@ -124,6 +124,14 @@ class QueueProfileAnswers:
     max_mem_per_node: str = "64000M"
     max_time: str = "00:30:00"
     default_time: str = "00:10:00"
+    # Optional config v2 per-node queue ceilings.  ``None`` omits the key so
+    # the loader tracks the resolved physical node on reload; an explicit
+    # value (including zero GPUs or a value equal to today's hardware) pins an
+    # absolute ceiling.  The legacy v1 renderer keeps using the numeric
+    # max_* fields above unchanged.
+    limits_gpus_per_node: int | None = None
+    limits_cpus_per_node: int | None = None
+    limits_mem_per_node: str | None = None
     # Config v2 queue-local fields (ignored by the legacy v1 renderer).
     default_environment: str | None = None
     environments: tuple[QueueEnvironmentAnswers, ...] = ()
@@ -627,6 +635,93 @@ def _queue_profile_policy_lines(
     return lines
 
 
+def _v2_queue_scalar_lines(
+    alias: str, profile: QueueProfileAnswers
+) -> list[str]:
+    """Validate and render config v2 queue scalars (before any child table)."""
+    lines = [
+        f"partition = {_toml_str(_literal(profile.partition, 'partition name'))}"
+    ]
+    if profile.use_site_account and profile.account is not None:
+        raise ConfigError(
+            f"queue {alias!r} sets both account and use-site-account"
+        )
+    if profile.use_site_account:
+        lines.append("use-site-account = true")
+    elif profile.account is not None:
+        lines.append(
+            f"account = {_toml_str(_literal(profile.account, 'account name'))}"
+        )
+    else:
+        raise ConfigError(
+            f"queue {alias!r} requires account or use-site-account = true"
+        )
+    if profile.use_site_qos and profile.qos is not None:
+        raise ConfigError(f"queue {alias!r} sets both qos and use-site-qos")
+    if profile.use_site_qos:
+        lines.append("use-site-qos = true")
+    elif profile.qos is not None:
+        lines.append(f"qos = {_toml_str(_literal(profile.qos, 'qos name'))}")
+    else:
+        raise ConfigError(f"queue {alias!r} requires qos or use-site-qos = true")
+    parse_duration_minutes_exact(
+        profile.default_time, where=f"queue {alias!r} default-time"
+    )
+    lines.append(f"default-time = {_toml_str(profile.default_time)}")
+    return lines
+
+
+def _v2_queue_limits_lines(
+    alias: str, profile: QueueProfileAnswers
+) -> list[str]:
+    """Validate and render the mandatory v2 ``limits`` child table body."""
+    nodes = _validate_positive_int(
+        profile.max_nodes, f"queue {alias!r} limits.nodes"
+    )
+    max_time = parse_duration_minutes_exact(
+        profile.max_time, where=f"queue {alias!r} limits.time"
+    )
+    default_time = parse_duration_minutes_exact(
+        profile.default_time, where=f"queue {alias!r} default-time"
+    )
+    if default_time > max_time:
+        raise ConfigError(
+            f"queue {alias!r} default-time must not exceed limits.time "
+            f"({default_time} > {max_time} minutes)"
+        )
+    lines = [
+        f"nodes = {nodes}",
+        f"time = {_toml_str(profile.max_time)}",
+    ]
+    if profile.limits_gpus_per_node is not None:
+        gpus = _validate_positive_int(
+            profile.limits_gpus_per_node,
+            f"queue {alias!r} limits.gpus-per-node",
+            allow_zero=True,
+        )
+        lines.append(f"gpus-per-node = {gpus}")
+    if profile.limits_cpus_per_node is not None:
+        cpus = _validate_positive_int(
+            profile.limits_cpus_per_node,
+            f"queue {alias!r} limits.cpus-per-node",
+        )
+        lines.append(f"cpus-per-node = {cpus}")
+    if profile.limits_mem_per_node is not None:
+        parse_memory_mib_exact(
+            profile.limits_mem_per_node,
+            where=f"queue {alias!r} limits.mem-per-node",
+        )
+        if isinstance(profile.limits_mem_per_node, int) and not isinstance(
+            profile.limits_mem_per_node, bool
+        ):
+            lines.append(f"mem-per-node = {profile.limits_mem_per_node}")
+        else:
+            lines.append(
+                f"mem-per-node = {_toml_str(str(profile.limits_mem_per_node))}"
+            )
+    return lines
+
+
 def render_queue_profile_block(
     target_name: str, profile: QueueProfileAnswers
 ) -> str:
@@ -1067,6 +1162,9 @@ def render_v2_queue_block(
             or profile.allocation_max_nodes is not None
             or profile.allocation_default_gpus is not None
             or profile.allocation_default_cpus is not None
+            or profile.limits_gpus_per_node is not None
+            or profile.limits_cpus_per_node is not None
+            or profile.limits_mem_per_node is not None
         ):
             raise ConfigError(
                 f"stub queue {alias!r} cannot define environments, "
@@ -1093,7 +1191,6 @@ def render_v2_queue_block(
             lines.append(f"[targets.{target}.queues.{alias}.test]")
             lines += _test_policy_field_lines(profile.test)
         return "\n".join(lines) + "\n"
-    lines += _queue_profile_policy_lines(alias, profile)
     environments = tuple(profile.environments)
     if not environments:
         raise ConfigError(
@@ -1109,6 +1206,7 @@ def render_v2_queue_block(
                 f"queue {alias!r} contains duplicate environment {env_name!r}"
             )
         env_names.append(env_name)
+    lines += _v2_queue_scalar_lines(alias, profile)
     if profile.default_environment is not None:
         default_env = validate_target_name(profile.default_environment)
         if default_env not in env_names:
@@ -1121,6 +1219,9 @@ def render_v2_queue_block(
         raise ConfigError(
             f"queue {alias!r} with multiple environments requires default_environment"
         )
+    lines.append("")
+    lines.append(f"[targets.{target}.queues.{alias}.limits]")
+    lines += _v2_queue_limits_lines(alias, profile)
     node_values = (
         profile.node_cpus,
         profile.node_gpus,
@@ -2750,11 +2851,11 @@ def collect_target(
                 account=account or None,
                 qos=qos,
                 max_nodes=1,
-                max_gpus_per_node=answers.node_gpus,
-                max_cpus_per_node=answers.node_cpus,
-                max_mem_per_node=answers.node_memory,
                 max_time=max_time,
                 default_time=default_time,
+                # Omitted per-node v2 limits track the resolved hardware node;
+                # leave limits_gpus/cpus/mem unset rather than pinning today's
+                # node values.
                 default_environment=env_name,
                 environments=(
                     QueueEnvironmentAnswers(

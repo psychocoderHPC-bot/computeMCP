@@ -185,6 +185,7 @@ _RECIPE_FORBIDDEN_HINTS = frozenset(
         "max-mem-per-node",
         "max-time",
         "default-time",
+        "limits",
         "stages",
         "provision-env",
         "runtime",
@@ -498,6 +499,14 @@ class QueueProfile:
     default_environment: str | None = None
     provision_env: QueueProvisionEnv = field(default_factory=QueueProvisionEnv)
     test: TestPolicy | None = None
+    # Raw config-presence metadata for the optional per-node v2 limits
+    # ("gpus-per-node", "cpus-per-node", "mem-per-node", and the mandatory
+    # "nodes"/"time" when written).  An omitted optional limit tracks the
+    # resolved node hardware on reload; an explicit value (even one equal to
+    # today's hardware) is a pin.  This metadata is deliberately excluded from
+    # canonical policy serialization and plan digests so equal concrete
+    # policies stay semantically identical.
+    limits_explicit: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -1535,6 +1544,12 @@ class EffectivePlan:
     home_base: str | None = None
     defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
     requested_selectors: Mapping[str, object] = field(default_factory=_empty_map)
+    # Frozen concrete queue ceilings for authorized canonical v2 runnable
+    # previews.  None for legacy/v1 plans, stubs and synthetic test probes.
+    # Not an input to any signed plan digest or rendered argv.
+    queue_limits: Mapping[str, object] | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2141,12 +2156,22 @@ def _validate_profile_bounds(profile: QueueProfile) -> None:
         or profile.max_mem_mib_per_node > MAX_POLICY_MEMORY_MIB
     ):
         raise PlanInvalid("queue policy bounds are out of range")
-    if (
-        profile.max_cpus_per_node > node.cpus
-        or profile.max_gpus_per_node > node.gpus
-        or profile.max_mem_mib_per_node > node.memory_mib
-    ):
-        raise PlanInvalid("queue policy bounds exceed the node shape")
+    if profile.max_cpus_per_node > node.cpus:
+        raise PlanInvalid(
+            "queue policy bounds exceed the node shape: "
+            f"cpus-per-node {profile.max_cpus_per_node} > node.cpus {node.cpus}"
+        )
+    if profile.max_gpus_per_node > node.gpus:
+        raise PlanInvalid(
+            "queue policy bounds exceed the node shape: "
+            f"gpus-per-node {profile.max_gpus_per_node} > node.gpus {node.gpus}"
+        )
+    if profile.max_mem_mib_per_node > node.memory_mib:
+        raise PlanInvalid(
+            "queue policy bounds exceed the node shape: "
+            f"mem-per-node {profile.max_mem_mib_per_node} MiB > "
+            f"node.memory_mib {node.memory_mib} MiB"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3429,6 +3454,8 @@ def _compute_profile_values(
     profile: QueueProfile,
     normalized_overrides: Mapping[str, object],
     walltime_minutes: int,
+    *,
+    plan_context: str | None = None,
 ) -> dict[str, object]:
     _validate_profile_bounds(profile)
     _validate_association(profile.association)
@@ -3465,25 +3492,60 @@ def _compute_profile_values(
         raise PlanInvalid("resource cost cannot be bounded")
     # The resolved per-node request may never exceed the queue's declared
     # node shape (fail closed if a stage/mapping could relax it).
-    if (
-        gpus_per > profile.node.gpus
-        or cpus_per > profile.node.cpus
-        or mem_per > profile.node.memory_mib
-    ):
-        raise PlanInvalid("requested resources exceed the node shape")
-    if (
-        nodes > profile.max_nodes
-        or gpus_per > profile.max_gpus_per_node
-        or cpus_per > profile.max_cpus_per_node
-        or mem_per > profile.max_mem_mib_per_node
-    ):
-        raise PlanInvalid("requested resources exceed the permitted queue bounds")
+    prefix = f"{plan_context}: " if plan_context else ""
+    if gpus_per > profile.node.gpus:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the node shape: "
+            f"gpus-per-node {gpus_per} > node.gpus {profile.node.gpus}"
+        )
+    if cpus_per > profile.node.cpus:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the node shape: "
+            f"cpus-per-node {cpus_per} > node.cpus {profile.node.cpus}"
+        )
+    if mem_per > profile.node.memory_mib:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the node shape: "
+            f"mem-per-node {mem_per} MiB > node.memory_mib {profile.node.memory_mib} MiB"
+        )
+    if nodes > profile.max_nodes:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the permitted queue bounds: "
+            f"nodes {nodes} > max-nodes {profile.max_nodes}"
+        )
+    if gpus_per > profile.max_gpus_per_node:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the permitted queue bounds: "
+            f"gpus-per-node {gpus_per} > max-gpus-per-node {profile.max_gpus_per_node}"
+        )
+    if cpus_per > profile.max_cpus_per_node:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the permitted queue bounds: "
+            f"cpus-per-node {cpus_per} > max-cpus-per-node {profile.max_cpus_per_node}"
+        )
+    if mem_per > profile.max_mem_mib_per_node:
+        raise PlanInvalid(
+            f"{prefix}requested resources exceed the permitted queue bounds: "
+            f"mem-per-node {mem_per} MiB > max-mem-per-node "
+            f"{profile.max_mem_mib_per_node} MiB"
+        )
     if (
         walltime_minutes <= 0
         or walltime_minutes > profile.max_time_minutes
         or walltime_minutes > MAX_POLICY_MINUTES
     ):
-        raise PlanInvalid("requested duration exceeds the permitted queue bounds")
+        detail = (
+            f"walltime {walltime_minutes} minutes > max-time "
+            f"{profile.max_time_minutes} minutes"
+        )
+        if walltime_minutes > MAX_POLICY_MINUTES:
+            detail = (
+                f"walltime {walltime_minutes} minutes > supported maximum "
+                f"{MAX_POLICY_MINUTES} minutes"
+            )
+        raise PlanInvalid(
+            f"{prefix}requested duration exceeds the permitted queue bounds: {detail}"
+        )
     if resolved.mode in ("full", "exclusive"):
         # Full/exclusive billing charges the complete node shape; a partial
         # override contradicts the mode and must be rejected, never charged
@@ -3558,7 +3620,9 @@ def _validate_canonical_environment_config(
         ):
             raise ConfigError(
                 f"environment {environment.name!r} walltime exceeds the "
-                "queue max-time"
+                "queue max-time cap: "
+                f"{environment.walltime_minutes} minutes > "
+                f"{profile.max_time_minutes} minutes"
             )
         _validate_environment_defaults_for(profile, environment)
         merged = _merge_plan_defaults_for(profile, environment, {})
@@ -3568,14 +3632,22 @@ def _validate_canonical_environment_config(
             else profile.default_time_minutes
         )
         _compute_profile_values(
-            target, profile, dict(merged.overrides), walltime
+            target,
+            profile,
+            dict(merged.overrides),
+            walltime,
+            plan_context="default plan",
         )
         if _effective_max_nodes(profile) >= 2:
             merged_multi = _merge_plan_defaults_for(
                 profile, environment, {"nodes": 2}
             )
             _compute_profile_values(
-                target, profile, dict(merged_multi.overrides), walltime
+                target,
+                profile,
+                dict(merged_multi.overrides),
+                walltime,
+                plan_context="two-node plan",
             )
     except PolicyError as exc:
         raise ConfigError(
@@ -4562,7 +4634,28 @@ def _stub_test_probe_fields(
         "clean_image": None,
         "image_digest": None,
         "home_base": None,
+        "queue_limits": None,
     }
+
+
+def _queue_limits_summary(profile: QueueProfile) -> Mapping[str, object]:
+    """Frozen concrete per-job ceilings from a resolved QueueProfile.
+
+    The node ceiling distinguishes the queue's configured ``limits.nodes``
+    from the effective planning ceiling ``min(limits.nodes,
+    allocation.max-nodes)``.  All values are concrete; presence/pin metadata
+    is intentionally not exposed here or included in any plan digest.
+    """
+    return MappingProxyType(
+        {
+            "max_nodes": profile.max_nodes,
+            "effective_max_nodes": _effective_max_nodes(profile),
+            "max_gpus_per_node": profile.max_gpus_per_node,
+            "max_cpus_per_node": profile.max_cpus_per_node,
+            "max_mem_per_node_mib": profile.max_mem_mib_per_node,
+            "max_time_minutes": profile.max_time_minutes,
+        }
+    )
 
 
 def _canonical_environment_fields(
@@ -4618,10 +4711,16 @@ def _canonical_environment_fields(
     )
     if walltime > profile.max_time_minutes:
         raise PlanInvalid(
-            "requested duration exceeds the permitted queue bounds"
+            "requested duration exceeds the permitted queue bounds: "
+            f"environment {environment.name!r} walltime {walltime} minutes > "
+            f"max-time {profile.max_time_minutes} minutes"
         )
     values = _compute_profile_values(
-        target_config, profile, dict(merged.overrides), walltime
+        target_config,
+        profile,
+        dict(merged.overrides),
+        walltime,
+        plan_context=f"environment {environment.name!r}",
     )
     origins: dict[str, str] = {}
     origins.update(dict(environment.defaults_origin))
@@ -4693,6 +4792,7 @@ def _canonical_environment_fields(
         "clean_image": environment.clean_image,
         "image_digest": environment.image_digest,
         "home_base": home_base,
+        "queue_limits": _queue_limits_summary(profile),
     }
 
 
@@ -4950,6 +5050,7 @@ def resolve_effective_plan(
         home_base = fields["home_base"]
         defaults_origin = fields["defaults_origin"]
         requested_selectors = _requested_selectors_for(request)
+        queue_limits_value = fields.get("queue_limits")
     else:
         if profiled:
             queue_name: str
@@ -5059,10 +5160,16 @@ def resolve_effective_plan(
                 )
                 if walltime_minutes > profile.max_time_minutes:
                     raise PlanInvalid(
-                        "requested duration exceeds the permitted queue bounds"
+                        "requested duration exceeds the permitted queue bounds: "
+                        f"queue {queue_name!r} walltime {walltime_minutes} minutes "
+                        f"> max-time {profile.max_time_minutes} minutes"
                     )
             values = _compute_profile_values(
-                target_config, profile, overrides, walltime_minutes
+                target_config,
+                profile,
+                overrides,
+                walltime_minutes,
+                plan_context=f"queue {queue_name!r}",
             )
             if mode == "test":
                 _check_test_policy(
@@ -5152,6 +5259,7 @@ def resolve_effective_plan(
         home_base = None
         defaults_origin = _empty_map()
         requested_selectors = _empty_map()
+        queue_limits_value = None
         shared = request.kind == "shared"
 
     runtime = (
@@ -5224,6 +5332,7 @@ def resolve_effective_plan(
         home_base=home_base,
         defaults_origin=defaults_origin,
         requested_selectors=requested_selectors,
+        queue_limits=queue_limits_value,
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -6340,6 +6449,8 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
             "shared": plan.shared,
         }
     )
+    if plan.queue_limits is not None:
+        summary["queue_limits"] = dict(_jsonable(plan.queue_limits))
     if plan.environment is not None or plan.deployment_id is not None:
         summary.update(
             {

@@ -653,8 +653,10 @@ async def test_qe09_stub_draft_canonical_local_config_pending_trust_no_install_o
     ]
     # Stub bounds come from the queue test policy / observed shape, never T.node.
     assert queue["node"] == {"cpus": 16, "gpus": 1, "memory": "64000M"}
-    assert queue["max-cpus-per-node"] == 16
-    assert queue["max-gpus-per-node"] == 1
+    assert queue["limits"]["cpus-per-node"] == 16
+    assert queue["limits"]["gpus-per-node"] == 1
+    assert queue["limits"]["nodes"] == 1
+    assert "max-cpus-per-node" not in queue
     assert "host_key_sha256" not in queue["environments"]["default"]
     assert "clients" not in parsed
 

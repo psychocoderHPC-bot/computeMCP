@@ -1579,6 +1579,7 @@ def _render_v2_target_fragment(
     recipe_table: Mapping[str, object] | None,
     queue_alias: str,
     queue_table: Sequence[tuple[str, object]],
+    queue_limits_table: Mapping[str, object],
     queue_node_table: Mapping[str, object],
     queue_test_table: Mapping[str, object] | None,
     environment_name: str,
@@ -1676,6 +1677,12 @@ def _render_v2_target_fragment(
         if value is None:
             continue
         lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    lines.append("")
+    lines.append(f"[targets.{target}.queues.{alias}.limits]")
+    for key, value in queue_limits_table.items():
+        if value is None:
+            continue
+        lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
     lines.append("")
     lines.append(f"[targets.{target}.queues.{alias}.node]")
     for key, value in queue_node_table.items():
@@ -3056,14 +3063,18 @@ def _v2_candidate_render_context(
     queue_table.extend(
         [
             ("default-environment", "default"),
-            ("max-nodes", max_nodes),
-            ("max-gpus-per-node", max_gpus),
-            ("max-cpus-per-node", max_cpus),
-            ("max-mem-per-node", f"{max_mem}M"),
-            ("max-time", format_duration_minutes(max_time)),
             ("default-time", format_duration_minutes(default_time)),
         ]
     )
+    # Conservative caps derived from the observed shape, source queue policy
+    # and any test-policy restriction stay explicit (pinned) in the draft.
+    queue_limits_table: dict[str, object] = {
+        "nodes": max_nodes,
+        "time": format_duration_minutes(max_time),
+        "gpus-per-node": max_gpus,
+        "cpus-per-node": max_cpus,
+        "mem-per-node": f"{max_mem}M",
+    }
     queue_test_table: dict[str, object] | None = None
     if test_policy is not None:
         queue_test_table = _test_policy_to_raw(test_policy)
@@ -3125,8 +3136,8 @@ def _v2_candidate_render_context(
         f"node cpus={shape_cpus} gpus={shape_gpu_count} memory_mib={shape_memory}"
     )
     proposed_lines.append(
-        "queue bounds: max-nodes={} max-gpus-per-node={} max-cpus-per-node={} "
-        "max-mem-per-node={}M max-time={} default-time={}".format(
+        "queue limits: nodes={} gpus-per-node={} cpus-per-node={} "
+        "mem-per-node={}M time={} default-time={}".format(
             max_nodes,
             max_gpus,
             max_cpus,
@@ -3180,6 +3191,7 @@ def _v2_candidate_render_context(
         recipe_table=public_recipe,
         queue_alias=queue_alias,
         queue_table=queue_table,
+        queue_limits_table=queue_limits_table,
         queue_node_table=queue_node_table,
         queue_test_table=queue_test_table,
         environment_name="default",
@@ -3208,6 +3220,7 @@ def _v2_candidate_render_context(
         recipe_table=full_recipe,
         queue_alias=queue_alias,
         queue_table=queue_table,
+        queue_limits_table=queue_limits_table,
         queue_node_table=queue_node_table,
         queue_test_table=queue_test_table,
         environment_name="default",

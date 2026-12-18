@@ -2126,6 +2126,9 @@ def _emit_preview(args, body: dict) -> None:
     print(f"  gpus_per_node: {plan.get('gpus_per_node')}")
     print(f"  memory_per_node_mib: {plan.get('memory_per_node_mib')}")
     print(f"  exclusive: {plan.get('exclusive')}")
+    queue_limits = _preview_lookup(body, "queue_limits")
+    if queue_limits is not None:
+        print(f"  queue_limits: {_preview_display(queue_limits)}")
     print(f"  defaults_used: {planned.get('defaults_used')}")
 
     print("manual:")

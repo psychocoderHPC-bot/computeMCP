@@ -1922,7 +1922,12 @@ def _check_profile_caps(
     profile: Any,
 ) -> str | None:
     nodes = resources["nodes"]
-    if nodes > profile.max_nodes:
+    effective_max_nodes = profile.max_nodes
+    allocation = getattr(profile, "allocation", None)
+    allocation_max_nodes = getattr(allocation, "max_nodes", None)
+    if allocation_max_nodes is not None:
+        effective_max_nodes = min(effective_max_nodes, allocation_max_nodes)
+    if nodes > effective_max_nodes:
         return "plan_invalid"
     if resources["gpus"] > profile.max_gpus_per_node * nodes:
         return "plan_invalid"

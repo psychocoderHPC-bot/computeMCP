@@ -127,12 +127,14 @@ _QUEUE_COPY_KEYS = (
     "node",
     "allocation",
     "stages",
-    "max-nodes",
-    "max-gpus-per-node",
-    "max-cpus-per-node",
-    "max-mem-per-node",
-    "max-time",
     "default-time",
+)
+_QUEUE_LIMIT_KEY_MAP = (
+    ("max-nodes", "nodes"),
+    ("max-time", "time"),
+    ("max-gpus-per-node", "gpus-per-node"),
+    ("max-cpus-per-node", "cpus-per-node"),
+    ("max-mem-per-node", "mem-per-node"),
 )
 
 
@@ -862,6 +864,12 @@ def _materialize_target(
         for key in _QUEUE_COPY_KEYS:
             if key in queue_raw:
                 table[key] = copy.deepcopy(queue_raw[key])
+        limits_table: dict[str, Any] = {}
+        for flat_key, nested_key in _QUEUE_LIMIT_KEY_MAP:
+            if flat_key in queue_raw:
+                limits_table[nested_key] = copy.deepcopy(queue_raw[flat_key])
+        if limits_table:
+            table["limits"] = limits_table
         local_env: dict[str, Any] = {}
         if env_name in env_pins:
             local_env["host_key_sha256"] = env_pins[env_name]

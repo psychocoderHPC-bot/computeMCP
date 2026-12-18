@@ -436,7 +436,7 @@ async def test_d03_missing_test_grant_revoked_account_invalid_pair_edited_expire
                 if "fragment_public" in render:
                     render["fragment_public"] = render[
                         "fragment_public"
-                    ].replace("max-nodes = 1", "max-nodes = 2")
+                    ].replace("nodes = 1", "nodes = 2")
             store_file.write_text(json.dumps(payload), encoding="utf-8")
             resp = await client.post(
                 "/v1/targets/rosi/sbatch-test",

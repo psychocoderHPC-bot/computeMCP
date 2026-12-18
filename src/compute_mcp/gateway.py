@@ -5705,6 +5705,8 @@ class Gateway:
                 "not_emitted": list(summary.get("not_emitted", []) or []),
             },
         }
+        if "queue_limits" in summary:
+            result["queue_limits"] = summary["queue_limits"]
         if plan.environment is not None:
             result.update(
                 {

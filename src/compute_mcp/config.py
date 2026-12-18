@@ -3910,6 +3910,7 @@ _RECIPE_V2_HINTS = {
     "node_info": "node_info is a target setting, not an environment recipe",
     "cpus": "legacy target-environment container limits are not supported in v2 recipes",
     "memory": "legacy target-environment container limits are not supported in v2 recipes",
+    "limits": "queue limits belong to the queue, not an environment recipe",
     "nodes": "allocation defaults belong to the queue-local environment",
     "gpus-per-node": "allocation defaults belong to the queue-local environment",
     "cpus-per-node": "allocation defaults belong to the queue-local environment",
@@ -3995,6 +3996,7 @@ _V2_LOCAL_ENV_HINTS = {
     "max-mem-per-node": "queue limit, not a queue-local environment setting",
     "max-time": "queue limit, not a queue-local environment setting",
     "default-time": "queue default, not a queue-local environment setting",
+    "limits": "queue limits belong under queues.<alias>.limits, not an environment",
     "stages": "stages are owned by the queue or target, not an environment",
     "provision-env": "host provisioning hooks are owned by the queue, not an environment",
     "provision_env": "host provisioning hooks are owned by the queue, not an environment",
@@ -4036,6 +4038,7 @@ _QUEUE_V2_ALLOWED = frozenset(
         "use-site-qos",
         "default-environment",
         "default-time",
+        "limits",
         "max-time",
         "max-nodes",
         "max-gpus-per-node",
@@ -4048,6 +4051,30 @@ _QUEUE_V2_ALLOWED = frozenset(
         "test",
         "environments",
     }
+)
+_QUEUE_V2_LIMITS_KEYS = frozenset(
+    {
+        "nodes",
+        "time",
+        "gpus-per-node",
+        "cpus-per-node",
+        "mem-per-node",
+    }
+)
+_QUEUE_V2_LIMITS_HINTS = {
+    "default-time": "default-time belongs on the queue table, not inside limits",
+    "max-nodes": "use 'max-nodes' on the queue table or migrate to limits.nodes",
+    "max-gpus-per-node": "use 'max-gpus-per-node' on the queue table or migrate to limits.gpus-per-node",
+    "max-cpus-per-node": "use 'max-cpus-per-node' on the queue table or migrate to limits.cpus-per-node",
+    "max-mem-per-node": "use 'max-mem-per-node' on the queue table or migrate to limits.mem-per-node",
+    "max-time": "use 'max-time' on the queue table or migrate to limits.time",
+}
+_QUEUE_V2_FLAT_LIMIT_KEYS = (
+    "max-nodes",
+    "max-gpus-per-node",
+    "max-cpus-per-node",
+    "max-mem-per-node",
+    "max-time",
 )
 
 
@@ -4072,6 +4099,200 @@ def _load_queue_provision_env_v2(raw: object, where: str) -> "QueueProvisionEnv"
         )
     except ConfigError as exc:
         raise ConfigError(f"[{where}]: {exc}") from exc
+
+
+_LIMITS_FLAT_TO_NESTED = {
+    "max-nodes": "nodes",
+    "max-time": "time",
+    "max-gpus-per-node": "gpus-per-node",
+    "max-cpus-per-node": "cpus-per-node",
+    "max-mem-per-node": "mem-per-node",
+}
+
+
+def _parse_queue_limits_v2(
+    name: str,
+    alias: str,
+    table: Mapping[str, Any],
+    sub_where: str,
+    node_shape: object,
+    base_safety_nodes: int | None,
+) -> tuple[int, int, int, int, int, int, frozenset[str]]:
+    """Parse v2 runnable queue caps in nested ``limits`` or complete flat form.
+
+    The physical node shape is resolved before this call.  Optional per-node
+    ceilings are derived independently from the resolved node only when the
+    nested key is absent; membership (not truthiness) distinguishes an explicit
+    zero or equal-valued pin from omission.  A complete legacy five-key flat
+    form is accepted only when no ``limits`` table is present; mixed and
+    partial legacy forms are rejected.
+    """
+    if "default-time" not in table:
+        raise ConfigError(f"[{sub_where}] requires 'default-time'")
+    default_time = parse_duration_minutes_exact(
+        table["default-time"], where=f"{sub_where}.default-time"
+    )
+
+    flat_present = [
+        key for key in _QUEUE_V2_FLAT_LIMIT_KEYS if key in table
+    ]
+    limits_present = "limits" in table
+    if limits_present and flat_present:
+        nested_names = ", ".join(
+            _LIMITS_FLAT_TO_NESTED[key] for key in flat_present
+        )
+        raise ConfigError(
+            f"[{sub_where}] mixes flat queue cap key(s) "
+            f"{', '.join(flat_present)} with [{sub_where}.limits] "
+            f"(nested key(s): {nested_names}); use the nested limits table only"
+        )
+
+    presence: set[str] = set()
+    if limits_present:
+        limits_where = f"{sub_where}.limits"
+        limits_raw = table["limits"]
+        if not isinstance(limits_raw, dict):
+            raise ConfigError(
+                f"[{limits_where}] must be a table with mandatory 'nodes' and 'time'"
+            )
+        _reject_unknown_keys_hinted(
+            limits_raw,
+            _QUEUE_V2_LIMITS_KEYS,
+            limits_where,
+            _QUEUE_V2_LIMITS_HINTS,
+        )
+        for required in ("nodes", "time"):
+            if required not in limits_raw:
+                raise ConfigError(
+                    f"[{limits_where}] requires {required!r}"
+                )
+        max_nodes = _validate_positive_int(
+            limits_raw["nodes"], f"{limits_where}.nodes"
+        )
+        max_time = parse_duration_minutes_exact(
+            limits_raw["time"], where=f"{limits_where}.time"
+        )
+        presence.update({"nodes", "time"})
+        if "gpus-per-node" in limits_raw:
+            max_gpus = _validate_positive_int(
+                limits_raw["gpus-per-node"],
+                f"{limits_where}.gpus-per-node",
+                allow_zero=True,
+            )
+            presence.add("gpus-per-node")
+        else:
+            max_gpus = node_shape.gpus  # type: ignore[attr-defined]
+        if "cpus-per-node" in limits_raw:
+            max_cpus = _validate_positive_int(
+                limits_raw["cpus-per-node"],
+                f"{limits_where}.cpus-per-node",
+            )
+            presence.add("cpus-per-node")
+        else:
+            max_cpus = node_shape.cpus  # type: ignore[attr-defined]
+        if "mem-per-node" in limits_raw:
+            max_mem = parse_memory_mib_exact(
+                limits_raw["mem-per-node"],
+                where=f"{limits_where}.mem-per-node",
+            )
+            presence.add("mem-per-node")
+        else:
+            # Inherited/derived memory is already MiB; never re-parse integer
+            # memory through the string parser.
+            max_mem = node_shape.memory_mib  # type: ignore[attr-defined]
+        source = "limits"
+    else:
+        missing = [
+            key for key in _QUEUE_V2_FLAT_LIMIT_KEYS if key not in table
+        ]
+        if missing:
+            raise ConfigError(
+                f"[{sub_where}] requires {missing[0]!r} (complete legacy flat "
+                "queue caps, or replace all five flat keys with a nested "
+                f"[{sub_where}.limits] table)"
+            )
+        max_nodes = _validate_positive_int(
+            table["max-nodes"], f"{sub_where}.max-nodes"
+        )
+        max_time = parse_duration_minutes_exact(
+            table["max-time"], where=f"{sub_where}.max-time"
+        )
+        max_gpus = _validate_positive_int(
+            table["max-gpus-per-node"],
+            f"{sub_where}.max-gpus-per-node",
+            allow_zero=True,
+        )
+        max_cpus = _validate_positive_int(
+            table["max-cpus-per-node"],
+            f"{sub_where}.max-cpus-per-node",
+        )
+        max_mem = parse_memory_mib_exact(
+            table["max-mem-per-node"], where=f"{sub_where}.max-mem-per-node"
+        )
+        presence.update(
+            {"nodes", "time", "gpus-per-node", "cpus-per-node", "mem-per-node"}
+        )
+        source = "flat"
+
+    if default_time > max_time:
+        if source == "limits":
+            raise ConfigError(
+                f"[{sub_where}] default-time must not exceed "
+                f"[{sub_where}.limits.time] ({default_time} > {max_time} minutes)"
+            )
+        raise ConfigError(
+            f"[{sub_where}] default-time must not exceed max-time "
+            f"({default_time} > {max_time} minutes)"
+        )
+    if base_safety_nodes is not None and max_nodes > base_safety_nodes:
+        if source == "limits":
+            raise ConfigError(
+                f"[{sub_where}.limits.nodes] must not exceed the target "
+                f"allocation.max-nodes safety ceiling {base_safety_nodes}"
+            )
+        raise ConfigError(
+            f"[{sub_where}] max-nodes must not exceed the base allocation "
+            f"safety ceiling {base_safety_nodes}"
+        )
+    if max_gpus > node_shape.gpus:  # type: ignore[attr-defined]
+        if source == "limits":
+            raise ConfigError(
+                f"[{sub_where}.limits.gpus-per-node] must not exceed the "
+                f"resolved node shape gpus {node_shape.gpus}"  # type: ignore[attr-defined]
+            )
+        raise ConfigError(
+            f"[{sub_where}] max-gpus-per-node must not exceed the node shape "
+            f"capacity {node_shape.gpus}"  # type: ignore[attr-defined]
+        )
+    if max_cpus > node_shape.cpus:  # type: ignore[attr-defined]
+        if source == "limits":
+            raise ConfigError(
+                f"[{sub_where}.limits.cpus-per-node] must not exceed the "
+                f"resolved node shape cpus {node_shape.cpus}"  # type: ignore[attr-defined]
+            )
+        raise ConfigError(
+            f"[{sub_where}] max-cpus-per-node must not exceed the node shape "
+            f"capacity {node_shape.cpus}"  # type: ignore[attr-defined]
+        )
+    if max_mem > node_shape.memory_mib:  # type: ignore[attr-defined]
+        if source == "limits":
+            raise ConfigError(
+                f"[{sub_where}.limits.mem-per-node] must not exceed the "
+                f"resolved node shape memory {node_shape.memory_mib} MiB"  # type: ignore[attr-defined]
+            )
+        raise ConfigError(
+            f"[{sub_where}] max-mem-per-node must not exceed the node shape "
+            f"capacity {node_shape.memory_mib} MiB"  # type: ignore[attr-defined]
+        )
+    return (
+        max_nodes,
+        max_gpus,
+        max_cpus,
+        max_mem,
+        max_time,
+        default_time,
+        frozenset(presence),
+    )
 
 
 def _load_queues_v2(
@@ -4298,60 +4519,17 @@ def _load_queues_v2(
                     "srun": _strip_reserved_stage(srun_stage),
                 }
             )
-        for required in (
-            "max-nodes",
-            "max-gpus-per-node",
-            "max-cpus-per-node",
-            "max-mem-per-node",
-            "max-time",
-            "default-time",
-        ):
-            if required not in table:
-                raise ConfigError(f"[{sub_where}] requires {required!r}")
-        max_nodes = _validate_positive_int(
-            table["max-nodes"], f"{sub_where}.max-nodes"
+        (
+            max_nodes,
+            max_gpus,
+            max_cpus,
+            max_mem,
+            max_time,
+            default_time,
+            limits_explicit,
+        ) = _parse_queue_limits_v2(
+            name, alias, table, sub_where, node_shape, base_safety_nodes
         )
-        max_gpus = _validate_positive_int(
-            table["max-gpus-per-node"],
-            f"{sub_where}.max-gpus-per-node",
-            allow_zero=True,
-        )
-        max_cpus = _validate_positive_int(
-            table["max-cpus-per-node"], f"{sub_where}.max-cpus-per-node"
-        )
-        max_mem = parse_memory_mib_exact(
-            table["max-mem-per-node"], where=f"{sub_where}.max-mem-per-node"
-        )
-        max_time = parse_duration_minutes_exact(
-            table["max-time"], where=f"{sub_where}.max-time"
-        )
-        default_time = parse_duration_minutes_exact(
-            table["default-time"], where=f"{sub_where}.default-time"
-        )
-        if default_time > max_time:
-            raise ConfigError(
-                f"[{sub_where}] default-time must not exceed max-time"
-            )
-        if base_safety_nodes is not None and max_nodes > base_safety_nodes:
-            raise ConfigError(
-                f"[{sub_where}] max-nodes must not exceed the base allocation "
-                f"safety ceiling {base_safety_nodes}"
-            )
-        if max_gpus > node_shape.gpus:
-            raise ConfigError(
-                f"[{sub_where}] max-gpus-per-node must not exceed the node shape "
-                f"capacity {node_shape.gpus}"
-            )
-        if max_cpus > node_shape.cpus:
-            raise ConfigError(
-                f"[{sub_where}] max-cpus-per-node must not exceed the node shape "
-                f"capacity {node_shape.cpus}"
-            )
-        if max_mem > node_shape.memory_mib:
-            raise ConfigError(
-                f"[{sub_where}] max-mem-per-node must not exceed the node shape "
-                f"capacity {node_shape.memory_mib} MiB"
-            )
         # Queue-local environments.
         envs_raw = table.get("environments", {})
         if not isinstance(envs_raw, dict):
@@ -4452,6 +4630,7 @@ def _load_queues_v2(
             default_environment=default_environment,
             provision_env=provision,
             test=test_policy,
+            limits_explicit=limits_explicit,
         )
     return MappingProxyType(result)
 
@@ -4739,6 +4918,7 @@ _ACCESS_QUEUE_V2_KEYS = frozenset(
     {"environments", "max-jobs", "test", "associations", "shared-use"}
 )
 _ACCESS_QUEUE_V2_HINTS = {
+    "limits": "queue limits belong to the target queue, not a client access grant",
     "environment": "use 'environments' as an array of environment names",
     "max_jobs": "use 'max-jobs'",
     "shared_use": "use 'shared-use'",
