@@ -13,6 +13,7 @@ Acceptance IDs: P02, P03, Q03, Q04, T01, T02, T04, D02, D04.
 
 from __future__ import annotations
 
+import copy
 import json
 import stat
 from pathlib import Path
@@ -26,7 +27,7 @@ from compute_mcp.bundle import (
     SlurmOpsTransport,
     load_bundle_manifest,
 )
-from compute_mcp.config import parse_config
+from compute_mcp.config import ConfigError, parse_config
 from compute_mcp.gateway import Gateway
 from compute_mcp.slurm_policy import ResourceVector
 
@@ -841,15 +842,17 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
         await env.gw.stop()
         await env.harness.close()
 
-    # Missing, relative and $HOME storage roots fail closed before any
-    # scheduler helper call or job record.
+    # Missing storage-root is rejected at config load; relative and $HOME
+    # roots fail closed before any scheduler helper call or job record.
     for index, bad_root in enumerate((None, "$HOME/store", "relative/store")):
         bad_raw = H.managed_raw(tmp_path)
         container = bad_raw["targets"]["rosi"]["container"]
         if bad_root is None:
             container.pop("storage-root")
-        else:
-            container["storage-root"] = bad_root
+            with pytest.raises(ConfigError, match="storage-root"):
+                parse_config(copy.deepcopy(bad_raw))
+            continue
+        container["storage-root"] = bad_root
         bad_env = await H.open_managed(
             tmp_path,
             raw=bad_raw,
