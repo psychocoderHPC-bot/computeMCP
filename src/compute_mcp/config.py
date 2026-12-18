@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 import tomlkit
 
 if TYPE_CHECKING:
+    from .presets import PresetDefinition, PresetGrant
     from .slurm_policy import (
         ClientSlurmPolicy,
         DiscoveryPolicy,
@@ -2288,6 +2289,12 @@ class ClientConfig:
     # values in tests; loaded configs always carry the exact version so an
     # admin-only v1 client is not mistaken for a v2 empty-access client.
     config_version: int | None = None
+    # Explicit v2 preset grants keyed by preset alias.  Missing means deny;
+    # the frozen policy snapshot is the single grant authority
+    # (``presets.grants_from_config`` materializes the (client, alias) map).
+    preset_grants: Mapping[str, "PresetGrant"] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def __post_init__(self) -> None:
         if type(self.admin) is not bool:
@@ -2300,6 +2307,10 @@ class ClientConfig:
         ):
             raise ConfigError(
                 f"[clients.{self.client_id}] config_version must be 1 or 2"
+            )
+        if not isinstance(self.preset_grants, Mapping):
+            raise ConfigError(
+                f"[clients.{self.client_id}] preset_grants must be a mapping"
             )
 
     def may_access(self, target: str) -> bool:
@@ -2341,6 +2352,12 @@ class GatewayConfig:
     # Schema version selected by the entry file (1 when absent, 2 for the
     # opt-in queue-local environment schema).
     config_version: int = 1
+    # Strict v2 preset definitions keyed by alias.  Empty for v1 and for v2
+    # configurations without presets; resolved/validated into the policy
+    # snapshot by ``build_policy_snapshot``.
+    preset_definitions: Mapping[str, "PresetDefinition"] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False
+    )
 
 
 def _require_table(raw: dict, name: str) -> dict:
@@ -3241,7 +3258,48 @@ def _is_v2_empty_table_path(path: tuple[str, ...]) -> bool:
         return True
     if len(path) >= 3 and path[0] == "clients" and path[2] == "access":
         return True
+    # Preserve empty preset definition/grant tables (including the outer
+    # ``[presets]`` / ``[clients.<id>.presets]`` tables and empty lock
+    # subtables) so malformed empty definitions/grants reach the strict preset
+    # validator instead of being silently dropped during include merging.
+    if path and path[0] == "presets":
+        return True
+    if len(path) >= 3 and path[0] == "clients" and path[2] == "presets":
+        return True
     return False
+
+
+def _preset_alias_declarations(
+    body: Mapping[str, object],
+) -> dict[tuple[str | None, str], str]:
+    """Return ``(client_id_or_None, alias) -> diagnostic path`` declarations.
+
+    Alias tables must live in exactly one file of an include graph.  Tracking
+    declarations before flattening ensures an empty table plus a non-empty
+    definition (or disjoint leaves under one alias) is a collision rather than
+    an additive merge.  Literal dotted aliases stay a single key because TOML
+    parsing already preserved quoted dots in the table key.
+    """
+    declarations: dict[tuple[str | None, str], str] = {}
+    presets = body.get("presets")
+    if isinstance(presets, dict):
+        for alias in presets:
+            if isinstance(alias, str):
+                declarations[(None, alias)] = f"presets.{alias}"
+    clients = body.get("clients")
+    if isinstance(clients, dict):
+        for client_id, client in clients.items():
+            if not isinstance(client_id, str) or not isinstance(client, dict):
+                continue
+            client_presets = client.get("presets")
+            if not isinstance(client_presets, dict):
+                continue
+            for alias in client_presets:
+                if isinstance(alias, str):
+                    declarations[(client_id, alias)] = (
+                        f"clients.{client_id}.presets.{alias}"
+                    )
+    return declarations
 
 
 def _flatten_table(
@@ -3253,8 +3311,9 @@ def _flatten_table(
     environment does.  Empty inner tables are omitted so a file that contributes
     nothing (e.g. only comments) never collides with another.  An environment is
     the exception: an empty one means "everything as in the target".  Config v2
-    queue stubs, queue-local environment tables and client access grants are
-    also preserved so their semantics and declaring file survive the merge.
+    queue stubs, queue-local environment tables, client access grants and
+    preset definition/grant tables are also preserved so their semantics and
+    declaring file survive the merge.
     """
     out: dict[tuple[str, ...], object] = {}
     for key, value in body.items():
@@ -3315,6 +3374,7 @@ def _load_toml_files(
     """
     merged: dict = {}
     sources: dict[tuple[str, ...], Path] = {}
+    preset_alias_sources: dict[tuple[str | None, str], Path] = {}
     order: list[Path] = []
     visiting: list[Path] = []
     seen: set[Path] = set()
@@ -3347,6 +3407,14 @@ def _load_toml_files(
             child = child.resolve()
             rec(child)
         body = {k: v for k, v in raw.items() if k != "include"}
+        for declaration, label in _preset_alias_declarations(body).items():
+            previous_file = preset_alias_sources.get(declaration)
+            if previous_file is not None:
+                raise ConfigError(
+                    f"duplicate preset alias {label!r}: defined in both "
+                    f"{previous_file} and {p}"
+                )
+            preset_alias_sources[declaration] = p
         for leaf, val in _flatten_table(body).items():
             if (
                 leaf == (CONFIG_VERSION_KEY,)
@@ -3431,6 +3499,9 @@ _STRICT_ROOT_KEYS = frozenset(
         "include",
     }
 )
+# Preset tables are config v2 only; _STRICT_ROOT_KEYS stays unchanged so the
+# legacy parser never accepts them.
+_STRICT_ROOT_KEYS_V2 = frozenset(_STRICT_ROOT_KEYS | {"presets"})
 _STRICT_SERVER_KEYS = frozenset(
     {
         "listen",
@@ -4939,6 +5010,9 @@ def _load_targets_v2(
 _V2_CLIENT_KEYS = frozenset(
     {"token", "token_hash", "label", "access", "resource_limits", "admin"}
 )
+# Client preset grant tables are config v2 only; _V2_CLIENT_KEYS itself stays
+# unchanged for legacy compatibility.
+_V2_CLIENT_KEYS_V2 = frozenset(_V2_CLIENT_KEYS | {"presets"})
 _V2_CLIENT_HINTS = {
     "targets": "config v2 migration: use [clients.<id>.access.<target>]",
     "job_limits": "config v2 migration: use clients.<id>.access.<target>.max-jobs",
@@ -5138,15 +5212,56 @@ def _load_client_access_v2(
     return MappingProxyType(result)
 
 
+def _load_preset_definitions_v2(
+    raw: Mapping[str, Any],
+    *,
+    real_target_names: frozenset[str],
+) -> Mapping[str, "PresetDefinition"]:
+    """Load v2 ``[presets.<alias>]`` definitions from the raw config table."""
+    if "presets" not in raw:
+        return MappingProxyType({})
+    from .presets import parse_preset_definitions_v2
+
+    return parse_preset_definitions_v2(
+        raw.get("presets"), real_target_names=real_target_names
+    )
+
+
+def _load_client_preset_grants_v2(
+    client_id: str,
+    raw_presets: object,
+    definitions: Mapping[str, "PresetDefinition"],
+    *,
+    target_access: Mapping[str, object],
+    effective_target_max_jobs: Any,
+) -> Mapping[str, "PresetGrant"]:
+    """Load strict v2 ``[clients.<id>.presets.<alias>]`` grant tables."""
+    if raw_presets is None:
+        return MappingProxyType({})
+    from .presets import parse_client_preset_grants_v2
+
+    return parse_client_preset_grants_v2(
+        client_id,
+        raw_presets,
+        definitions,
+        target_access=target_access,
+        effective_target_max_jobs=effective_target_max_jobs,
+    )
+
+
 def _load_clients_v2(
     raw: dict,
     targets: Mapping[str, TargetConfig],
     external_hashes: dict[str, str] | None,
     pools: Mapping[str, "ResourcePoolPolicy"],
+    *,
+    preset_definitions: Mapping[str, "PresetDefinition"] | None = None,
 ) -> dict[str, ClientConfig]:
     from .slurm_policy import ClientSlurmPolicy
 
     external_hashes = external_hashes or {}
+    if preset_definitions is None:
+        preset_definitions = MappingProxyType({})
     clients: dict[str, ClientConfig] = {}
     seen_hashes: dict[str, str] = {}
     table = _require_table(raw, "clients")
@@ -5155,7 +5270,7 @@ def _load_clients_v2(
         if not isinstance(value, dict):
             raise ConfigError(f"[clients.{client_id}] must be a table")
         _reject_unknown_keys_hinted(
-            value, _V2_CLIENT_KEYS, f"clients.{client_id}", _V2_CLIENT_HINTS
+            value, _V2_CLIENT_KEYS_V2, f"clients.{client_id}", _V2_CLIENT_HINTS
         )
         token_hash = value.get("token_hash")
         token = value.get("token")
@@ -5179,6 +5294,23 @@ def _load_clients_v2(
                 "listing target grants"
             )
         access = _load_client_access_v2(client_id, value.get("access"), targets)
+
+        def _target_ceiling(target: str, _access: Mapping[str, object] = access) -> int:
+            entry = _access.get(target)
+            if entry is None:
+                return 0
+            value = getattr(entry, "max_jobs", 0)
+            if isinstance(value, bool) or not isinstance(value, int):
+                return 0
+            return value
+
+        preset_grants = _load_client_preset_grants_v2(
+            client_id,
+            value.get("presets"),
+            preset_definitions,
+            target_access=access,
+            effective_target_max_jobs=_target_ceiling,
+        )
         resource_limits = _load_client_resource_limits(
             client_id, value.get("resource_limits"), pools
         )
@@ -5208,6 +5340,7 @@ def _load_clients_v2(
             ),
             admin=admin,
             config_version=CONFIG_VERSION_V2,
+            preset_grants=preset_grants,
         )
     return clients
 
@@ -5216,6 +5349,11 @@ def _reject_v2_markers_in_legacy(raw: Mapping[str, Any]) -> None:
     if CONFIG_VERSION_KEY in raw:
         raise ConfigError(
             f"'{CONFIG_VERSION_KEY}' requires a supported integer config version"
+        )
+    if "presets" in raw:
+        raise ConfigError(
+            "[presets] requires config-version = 2; top-level preset "
+            "definitions are supported only in config v2"
         )
     targets = raw.get("targets")
     if isinstance(targets, dict):
@@ -5229,12 +5367,50 @@ def _reject_v2_markers_in_legacy(raw: Mapping[str, Any]) -> None:
     clients = raw.get("clients")
     if isinstance(clients, dict):
         for name, value in clients.items():
-            if isinstance(value, dict) and "access" in value:
+            if not isinstance(value, dict):
+                continue
+            if "presets" in value:
+                raise ConfigError(
+                    f"[clients.{name}.presets] requires config-version = 2; "
+                    "client preset grants are supported only in config v2"
+                )
+            if "access" in value:
                 raise ConfigError(
                     f"[clients.{name}] uses config v2 key 'access'; set "
                     f"'{CONFIG_VERSION_KEY} = 2' in the entry config file "
                     "(legacy v1 files cannot be mixed with v2)"
                 )
+
+
+def _validate_presets_with_snapshot(
+    config: GatewayConfig, snapshot: "PolicySnapshot"
+) -> None:
+    """Validate preset references/candidates at initial config load.
+
+    ``build_policy_snapshot`` owns freezing ``snapshot.presets`` and the
+    preset-aware revision (Task C).  When that hook has not populated presets
+    yet (or a custom snapshot builder predates it), perform the same pure
+    structural/reference/candidate validation here so invalid preset
+    references/grants abort the initial load.  Configs without presets skip
+    this entirely and keep their exact existing snapshot/revision identity.
+    """
+    definitions = getattr(config, "preset_definitions", None) or {}
+    clients = getattr(config, "clients", None) or {}
+    has_grants = any(
+        bool(getattr(client, "preset_grants", None))
+        for client in clients.values()
+    )
+    if not definitions and not has_grants:
+        return
+    from . import presets as presets_module
+
+    grants = presets_module.grants_from_config(config)
+    existing = getattr(snapshot, "presets", None)
+    if existing is not None and (
+        getattr(existing, "definitions", None) or getattr(existing, "grants", None)
+    ):
+        return
+    presets_module.resolve_preset_policy(snapshot, definitions, grants)
 
 
 def _parse_config_v2(
@@ -5259,7 +5435,7 @@ def _parse_config_v2(
             f"unsupported {CONFIG_VERSION_KEY} {version!r}; only 2 is supported"
         )
     _reject_unknown_keys_hinted(
-        raw, _STRICT_ROOT_KEYS | {CONFIG_VERSION_KEY}, "root"
+        raw, _STRICT_ROOT_KEYS_V2 | {CONFIG_VERSION_KEY}, "root"
     )
 
     server_raw = _require_table(raw, "server")
@@ -5329,6 +5505,14 @@ def _parse_config_v2(
     )
     pools = _load_resource_pools(raw.get("resource_pools"))
     targets = _load_targets_v2(raw, ssh, pools=pools)
+    real_target_names = (
+        frozenset(_v2_configured_names(raw)) | frozenset(targets)
+        if "presets" in raw
+        else frozenset()
+    )
+    preset_definitions = _load_preset_definitions_v2(
+        raw, real_target_names=real_target_names
+    )
 
     auth_raw = _require_table(raw, "auth")
     _reject_unknown_keys(auth_raw, _STRICT_AUTH_KEYS, "auth")
@@ -5350,7 +5534,13 @@ def _parse_config_v2(
             if explicit_token:
                 raise
             token_path = None
-    clients = _load_clients_v2(raw, targets, external_hashes, pools)
+    clients = _load_clients_v2(
+        raw,
+        targets,
+        external_hashes,
+        pools,
+        preset_definitions=preset_definitions,
+    )
     if not clients:
         raise ConfigError("no clients configured; at least one is required")
     draft_defaults = _load_draft_defaults(raw.get("drafts"))
@@ -5370,10 +5560,12 @@ def _parse_config_v2(
         draft_defaults=draft_defaults,
         pagination=pagination,
         config_version=CONFIG_VERSION_V2,
+        preset_definitions=preset_definitions,
     )
     from .slurm_policy import build_policy_snapshot
 
     snapshot = build_policy_snapshot(config)
+    _validate_presets_with_snapshot(config, snapshot)
     object.__setattr__(config, "policy_snapshot", snapshot)
     return config
 
@@ -6003,6 +6195,75 @@ def _toml_key_path(parts: tuple[str, ...]) -> str:
     )
 
 
+def _normalize_client_presets_parameter(
+    client_id: str, presets: object
+) -> dict[str, int]:
+    """Validate an explicit ``client presets`` writer mapping.
+
+    The input maps literal preset alias -> ``{"max-jobs": <positive int>}``.
+    Only the closed grant key is accepted; alias existence, the physical
+    budget anchor and the effective target ceiling are validated by the
+    post-write reload.  Dotted aliases stay literal keys and are quoted by
+    :func:`_toml_key_path` when rendered.
+    """
+    if presets is None:
+        return {}
+    if not isinstance(presets, Mapping):
+        raise ConfigError(
+            f"clients.{client_id}.presets must map preset alias -> "
+            "{'max-jobs': <positive integer>}"
+        )
+    result: dict[str, int] = {}
+    for raw_alias, raw_table in presets.items():
+        if not isinstance(raw_alias, str) or not raw_alias:
+            raise ConfigError(
+                f"clients.{client_id}.presets alias keys must be non-empty strings"
+            )
+        try:
+            alias = validate_target_name(raw_alias)
+        except ConfigError as exc:
+            raise ConfigError(
+                f"clients.{client_id}.presets.{raw_alias}: invalid preset alias"
+            ) from exc
+        where = f"clients.{client_id}.presets.{alias}"
+        if not isinstance(raw_table, Mapping):
+            raise ConfigError(f"[{where}] must be a table with max-jobs")
+        unknown = sorted(str(k) for k in set(raw_table) - {"max-jobs"})
+        if unknown:
+            raise ConfigError(
+                f"[{where}] has unsupported grant key(s): {', '.join(unknown)}; "
+                "only 'max-jobs' is allowed"
+            )
+        if "max-jobs" not in raw_table:
+            raise ConfigError(f"{where}.max-jobs is required")
+        max_jobs = raw_table["max-jobs"]
+        if (
+            isinstance(max_jobs, bool)
+            or not isinstance(max_jobs, int)
+            or max_jobs <= 0
+        ):
+            raise ConfigError(f"{where}.max-jobs must be a positive integer")
+        if max_jobs > MAX_POLICY_COUNT:
+            raise ConfigError(f"{where}.max-jobs is out of range")
+        result[alias] = max_jobs
+    return result
+
+
+def _render_client_preset_blocks(
+    client_id: str, presets: object
+) -> list[str]:
+    """Render strict ``[clients.<id>.presets.<alias>]`` TOML tables."""
+    normalized = _normalize_client_presets_parameter(client_id, presets)
+    lines: list[str] = []
+    for alias in sorted(normalized):
+        lines.append("")
+        lines.append(
+            f"[{_toml_key_path(('clients', client_id, 'presets', alias))}]"
+        )
+        lines.append(f"max-jobs = {normalized[alias]}")
+    return lines
+
+
 def _normalize_v2_access_parameter(
     access: object,
 ) -> dict[str, dict[str, object]]:
@@ -6100,8 +6361,11 @@ def _append_client_v2(
     label: str | None,
     access: object,
     resource_limits: Mapping[str, object] | None,
+    *,
+    presets: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     normalized = _normalize_v2_access_parameter(access)
+    preset_lines = _render_client_preset_blocks(client_id, presets)
     lines = ["", f"[{_toml_key_path(('clients', client_id))}]"]
     if label:
         lines.append(f"label = {_toml_quote(str(label))}")
@@ -6157,6 +6421,7 @@ def _append_client_v2(
             for flag in ("test", "associations", "shared-use"):
                 if flag in qdata:
                     lines.append(f"{flag} = {_toml_inline(qdata[flag])}")
+    lines.extend(preset_lines)
     block = "\n".join(lines) + "\n"
     existing = path.read_text()
     if existing and not existing.endswith("\n"):
@@ -6184,6 +6449,7 @@ def append_client(
     resource_limits: Mapping[str, object] | None = None,
     access: Mapping[str, object] | None = None,
     config_version: int | None = None,
+    presets: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     """Append a ``[clients.<id>]`` block to the config, then re-validate it.
 
@@ -6205,6 +6471,12 @@ def append_client(
     and pool resource limits) without widening any already-written grant; the
     post-write reload validates every reference and rejects an invalid grant by
     restoring the original file.
+
+    For config v2, ``presets`` optionally appends strict
+    ``[clients.<id>.presets.<alias>]`` grant tables (only ``max-jobs``) after
+    the access tables.  Alias existence, the physical budget anchor and the
+    target ceiling are validated by the post-write reload; an omitted value
+    never synthesizes or drops preset grants.  Config v1 rejects the keyword.
 
     Enrollment approval appends clients without an ``admin`` key; the appended
     client therefore loads with ``admin = false`` even for ``targets = ["*"]``.
@@ -6272,8 +6544,20 @@ def append_client(
                 "config v2 append_client rejects legacy targets; express "
                 "grants in access"
             )
-        _append_client_v2(path, client_id, label, access, resource_limits)
+        _append_client_v2(
+            path,
+            client_id,
+            label,
+            access,
+            resource_limits,
+            presets=presets,
+        )
         return
+    if presets is not None:
+        raise ConfigError(
+            "append_client 'presets' requires 'config-version = 2' in the "
+            "entry config file"
+        )
     if access is not None:
         raise ConfigError(
             "append_client 'access' requires 'config-version = 2' in the entry "

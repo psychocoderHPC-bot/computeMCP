@@ -2649,3 +2649,39 @@ def test_v2_target_idle_stop_is_inherited_only_by_environments():
     assert cfg.targets["host"].idle_stop == 0
     assert cfg.targets["host.a"].idle_stop == 45
     assert cfg.targets["host.b"].idle_stop == 60
+
+
+def test_presets_v2_empty_outer_tables_noop_and_v1_rejects_new_tables():
+    absent = parse_config(_v2_raw())
+    assert dict(absent.preset_definitions) == {}
+    assert all(not client.preset_grants for client in absent.clients.values())
+    raw = _v2_raw()
+    raw["presets"] = {}
+    raw["clients"]["ci"]["presets"] = {}
+    empty = parse_config(raw)
+    assert dict(empty.preset_definitions) == {}
+    assert all(not client.preset_grants for client in empty.clients.values())
+    assert empty.policy_snapshot.revision == absent.policy_snapshot.revision
+
+    v1 = {
+        "server": {"listen": "127.0.0.1", "port": 2222},
+        "auth": {},
+        "targets": {
+            "hal": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 2222,
+                "user": "agent",
+                "host_key_sha256": "SHA256:" + "A" * 43,
+            }
+        },
+        "clients": {"alpaka": {"token": "secret", "targets": ["hal"]}},
+    }
+    raw_v1 = copy.deepcopy(v1)
+    raw_v1["presets"] = {"short": {"target": "hal"}}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(raw_v1)
+    raw_v1 = copy.deepcopy(v1)
+    raw_v1["clients"]["alpaka"]["presets"] = {"short": {"max-jobs": 1}}
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(raw_v1)
