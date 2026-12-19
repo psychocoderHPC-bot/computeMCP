@@ -25,14 +25,19 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import tomlkit
 
 from .auth import hash_token, new_token
 from .config import (
@@ -46,6 +51,8 @@ from .config import (
     ROOT_MODES,
     ConfigError,
     _atomic_write,
+    _ensure_include_trailing_comma,
+    _load_toml_files,
     _render_resource_limits_inline,
     _toml_inline,
     _toml_key_path,
@@ -53,8 +60,6 @@ from .config import (
     _validate_positive_int,
     _validate_safe_absolute_path_text,
     _validate_v2_build_revision,
-    append_include,
-    append_token_hash,
     default_token_path,
     load_config,
     parse_duration_minutes_exact,
@@ -78,6 +83,132 @@ _V2_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 class WizardAbort(SystemExit):
     """Raised when the operator interrupts the wizard."""
+
+
+# Shared persistent lock protocol: every writer of a config, target or token
+# file takes ``<file>.lock`` with ``flock(LOCK_EX)``, matching config.py's
+# ``_config_file_lock``.  Config's helper blocks without a timeout and is not
+# reentrant, so setup uses this timeout-bounded reentrant guard on the same
+# lock files and never calls a locking config.py writer while already holding
+# its lock.
+_CONFIG_LOCK_TIMEOUT = 10.0
+_CONFIG_LOCK_POLL = 0.05
+_HELD_LOCKS = threading.local()
+
+
+class _ConfigLockError(ConfigError):
+    """The shared persistent configuration lock could not be acquired."""
+
+
+def _config_lock_timeout() -> float:
+    raw = os.environ.get("COMPUTEMCP_LOCK_WAIT_SECONDS")
+    value = _CONFIG_LOCK_TIMEOUT
+    if raw is not None:
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise _ConfigLockError(
+                f"invalid COMPUTEMCP_LOCK_WAIT_SECONDS value {raw!r}"
+            ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise _ConfigLockError(f"invalid configuration lock timeout {value!r}")
+    return value
+
+
+def _held_lock_depths() -> dict[str, int]:
+    depths = getattr(_HELD_LOCKS, "depths", None)
+    if depths is None:
+        depths = {}
+        _HELD_LOCKS.depths = depths
+    return depths
+
+
+@contextlib.contextmanager
+def _path_locks(paths: Sequence[str | Path]):
+    """Acquire persistent ``<path>.lock`` locks in canonical path order.
+
+    ``flock`` treats separately opened descriptors as independent even in one
+    process, so the thread-local depth map makes nested setup helpers
+    reentrant without weakening cross-thread or cross-process exclusion.  A
+    lock open/acquire error or timeout raises :class:`ConfigError` before the
+    caller starts writing.
+    """
+    import fcntl
+
+    lock_paths: list[Path] = []
+    seen: set[str] = set()
+    for raw in paths:
+        candidate = Path(raw)
+        lock_path = candidate.with_name(candidate.name + ".lock")
+        key = os.path.abspath(os.fspath(lock_path))
+        if key in seen:
+            continue
+        seen.add(key)
+        lock_paths.append(lock_path)
+    lock_paths.sort(key=lambda item: os.path.abspath(os.fspath(item)))
+    timeout = _config_lock_timeout()
+    held = _held_lock_depths()
+    acquired: list[tuple[str, int]] = []
+    nested: list[str] = []
+    try:
+        for lock_path in lock_paths:
+            key = os.path.abspath(os.fspath(lock_path))
+            if key in held:
+                held[key] += 1
+                nested.append(key)
+                continue
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError as exc:
+                raise _ConfigLockError(
+                    f"cannot open configuration lock {lock_path}: {exc}"
+                ) from exc
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise _ConfigLockError(
+                                f"timed out waiting for configuration lock "
+                                f"{lock_path}"
+                            )
+                        time.sleep(min(_CONFIG_LOCK_POLL, remaining))
+                    except OSError as exc:
+                        raise _ConfigLockError(
+                            f"cannot acquire configuration lock {lock_path}: {exc}"
+                        ) from exc
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            held[key] = 1
+            acquired.append((key, fd))
+        yield
+    finally:
+        for key, fd in reversed(acquired):
+            held.pop(key, None)
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        for key in reversed(nested):
+            depth = held.get(key, 0)
+            if depth > 1:
+                held[key] = depth - 1
+            else:
+                held.pop(key, None)
+
+
+def _existing_mode(path: Path, default: int = 0o600) -> int:
+    """Return an existing file's permission bits, or ``default`` if absent."""
+    try:
+        return path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        return default
 
 
 @dataclass
@@ -1491,16 +1622,25 @@ def render_resource_pool_block(pool: ResourcePoolAnswers) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _append_resource_pool_block(
+def _append_resource_pool_block_locked(
     config_path: Path, pool: ResourcePoolAnswers
 ) -> None:
-    """Append one default pool table to an existing config, preserving text."""
+    """Append one default pool table; caller holds ``config_path``'s lock."""
     block = render_resource_pool_block(pool).rstrip("\n")
     existing = config_path.read_text()
     if existing and not existing.endswith("\n"):
         existing += "\n"
     updated = existing.rstrip("\n") + "\n\n" + block + "\n"
-    _atomic_write(config_path, updated)
+    _atomic_write(config_path, updated, mode=_existing_mode(config_path))
+
+
+def _append_resource_pool_block(
+    config_path: Path, pool: ResourcePoolAnswers
+) -> None:
+    """Append one default pool table under the shared config file lock."""
+    config_path = Path(config_path)
+    with _path_locks([config_path]):
+        _append_resource_pool_block_locked(config_path, pool)
 
 
 # ---------------------------------------------------------------------------
@@ -3395,6 +3535,20 @@ def render_target_file(
     )
 
 
+def _write_target_file_locked(
+    target_path: Path,
+    answers: TargetAnswers,
+    *,
+    config_version: int | None = None,
+) -> None:
+    """Write one target include file; caller holds ``target_path``'s lock."""
+    _atomic_write(
+        target_path,
+        render_target_file(answers, config_version=config_version),
+        mode=_existing_mode(target_path),
+    )
+
+
 def write_target_file(
     config_dir: Path,
     answers: TargetAnswers,
@@ -3406,18 +3560,18 @@ def write_target_file(
     The file lives in a ``systems/`` subdirectory so a target name can never
     collide with the main config or the token file.  Config v2 is the only
     supported schema and ``config-version`` is never written into the include
-    file.
+    file.  The write takes the target file's persistent shared lock and keeps
+    an existing file's permissions.
     """
     systems_dir = config_dir / SYSTEMS_DIRNAME
     systems_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         systems_dir.chmod(0o700)
     target_path = systems_dir / f"{answers.name}.toml"
-    _atomic_write(
-        target_path,
-        render_target_file(answers, config_version=config_version),
-        mode=0o600,
-    )
+    with _path_locks([target_path]):
+        _write_target_file_locked(
+            target_path, answers, config_version=config_version
+        )
     return target_path
 
 
@@ -4000,6 +4154,140 @@ def _run_targets(
     return targets
 
 
+def _append_include_locked(config_path: Path, include_entry: str) -> None:
+    """Add one top-level include entry; caller holds the config file lock.
+
+    This mirrors ``config.append_include`` without taking the lock again so a
+    setup transaction can keep its entry-config lock held across the whole
+    read-modify-validate-rollback sequence.
+    """
+    original = config_path.read_text()
+    try:
+        with config_path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{config_path}: malformed TOML: {exc}") from exc
+    current = raw.get("include", [])
+    if not isinstance(current, list) or not all(isinstance(e, str) for e in current):
+        raise ConfigError(
+            f"{config_path}: 'include' must be a list of file path strings"
+        )
+    if include_entry in current:
+        return
+
+    prepared = original
+    if current:
+        prepared = _ensure_include_trailing_comma(original, config_path)
+    try:
+        document = tomlkit.parse(prepared)
+    except Exception as exc:
+        raise ConfigError(f"{config_path}: malformed TOML: {exc}") from exc
+    try:
+        if "include" in raw:
+            document["include"].append(include_entry)
+        else:
+            document["include"] = [include_entry]
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ConfigError(
+            f"{config_path}: could not update root include array"
+        ) from exc
+    updated = document.as_string()
+
+    expected = dict(raw)
+    expected["include"] = [*current, include_entry]
+    try:
+        reparsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"{config_path}: cannot safely append include: {exc}"
+        ) from exc
+    if reparsed != expected:
+        raise ConfigError(f"{config_path}: cannot safely append include")
+    if config_path.read_text() != original:
+        raise ConfigError(
+            f"{config_path}: configuration changed while appending include"
+        )
+    _atomic_write(config_path, updated, mode=_existing_mode(config_path))
+
+
+def _append_token_hash_locked(
+    token_path: Path, client_id: str, token: str
+) -> None:
+    """Update one token hash; caller holds the token file lock.
+
+    Mirrors ``config.append_token_hash`` without re-acquiring its lock and
+    preserves an existing token file's permission bits.
+    """
+    validate_target_name(client_id)
+    digest = hash_token(token)
+    entry = f"{_toml_quote(client_id)} = {_toml_quote(digest)}"
+
+    if not token_path.exists():
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        text = f"[tokens]\n{entry}\n"
+        try:
+            parsed_new = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(
+                f"{token_path}: cannot render token file: {exc}"
+            ) from exc
+        if parsed_new != {"tokens": {client_id: digest}}:
+            raise ConfigError(f"{token_path}: cannot safely render token file")
+        _atomic_write(token_path, text, mode=0o600)
+        return
+
+    original = token_path.read_text()
+    try:
+        raw = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{token_path}: malformed token file: {exc}") from exc
+    if "tokens" in raw:
+        if not isinstance(raw["tokens"], dict):
+            raise ConfigError(
+                f"{token_path}: token file must contain a [tokens] table"
+            )
+        has_tokens_table = True
+        target_raw = raw["tokens"]
+    else:
+        if not isinstance(raw, dict):
+            raise ConfigError(
+                f"{token_path}: token file must contain a [tokens] table"
+            )
+        has_tokens_table = False
+        target_raw = raw
+
+    try:
+        document = tomlkit.parse(original)
+    except Exception as exc:
+        raise ConfigError(f"{token_path}: malformed token file: {exc}") from exc
+    if has_tokens_table:
+        table = document["tokens"]
+    elif raw:
+        table = document
+    else:
+        has_tokens_table = True
+        table = tomlkit.table()
+        document["tokens"] = table
+    table[client_id] = digest
+    updated = document.as_string()
+
+    if has_tokens_table:
+        expected = {**raw, "tokens": {**target_raw, client_id: digest}}
+    else:
+        expected = {**raw, client_id: digest}
+    try:
+        reparsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"{token_path}: cannot safely update token file: {exc}"
+        ) from exc
+    if reparsed != expected:
+        raise ConfigError(f"{token_path}: cannot safely update token file")
+    if token_path.read_text() != original:
+        raise ConfigError(f"{token_path}: token file changed during update")
+    _atomic_write(token_path, updated, mode=_existing_mode(token_path))
+
+
 def run_bootstrap(
     config_path: str | Path,
     *,
@@ -4113,60 +4401,100 @@ def run_bootstrap(
     with contextlib.suppress(OSError):
         path.parent.chmod(0o700)
     operator_token_path = path.parent / OPERATOR_TOKEN_NAME
+    systems_dir = path.parent / SYSTEMS_DIRNAME
     target_paths = [
-        path.parent / SYSTEMS_DIRNAME / f"{target.name}.toml"
-        for target in targets
+        systems_dir / f"{target.name}.toml" for target in targets
     ]
     written_targets: list[Path] = []
     backups: dict[Path, tuple[str, int] | None] = {}
     try:
-        # Snapshot every file this run may overwrite before writing anything:
-        # a failed --force bootstrap must restore earlier operator state rather
-        # than deleting pre-existing config, token or target files.
-        for managed_path in (
-            path,
-            token_path,
-            operator_token_path,
-            *target_paths,
-        ):
-            if managed_path.exists():
-                backups[managed_path] = (
-                    managed_path.read_text(),
-                    managed_path.stat().st_mode & 0o777,
+        # Hold the entry-config lock across the whole transaction and take the
+        # token/operator locks before target locks, using the shared
+        # `<file>.lock` protocol of config.py, the gateway and draft writers.
+        with _path_locks([path]):
+            if path.exists() and not force:
+                raise WizardAbort(
+                    f"{path} already exists; pass --force to overwrite or use "
+                    "'computeMCP-gatewayctl --add-target' to add a target"
                 )
-            else:
-                backups[managed_path] = None
-        # Write the token hash first: the config names token_file explicitly,
-        # and an explicit token file must exist when the config is validated.
-        append_token_hash(token_path, client_id, token)
-        with contextlib.suppress(OSError):
-            token_path.chmod(0o600)
-        # A host-local plaintext operator token so computeMCP-gatewayctl can
-        # authenticate from the config alone, without an exported env token.
-        _atomic_write(operator_token_path, token + "\n", mode=0o600)
-        for target in targets:
-            written_targets.append(
-                write_target_file(path.parent, target, config_version=CONFIG_VERSION_V2)
-            )
-        _atomic_write(path, text, mode=0o600)
-        load_config(path, token_file=None)
-    except (ConfigError, OSError, tomllib.TOMLDecodeError) as exc:
-        # Restore overwritten files and remove only files created by this run,
-        # so no partial state stays and earlier operator data survives.
-        for cleanup, snapshot in backups.items():
-            with contextlib.suppress(OSError):
-                cleanup_path = Path(cleanup)
-                if snapshot is None:
-                    cleanup_path.unlink(missing_ok=True)
-                else:
-                    content, mode = snapshot
-                    _atomic_write(cleanup_path, content, mode=mode)
-        reason = (
-            f"generated configuration did not validate: {exc}"
-            if isinstance(exc, (ConfigError, tomllib.TOMLDecodeError))
-            else f"could not write the configuration: {exc}"
-        )
-        raise WizardAbort(reason) from exc
+            with _path_locks([token_path, operator_token_path]):
+                if target_paths:
+                    try:
+                        systems_dir.mkdir(parents=True, exist_ok=True)
+                        with contextlib.suppress(OSError):
+                            systems_dir.chmod(0o700)
+                    except OSError as exc:
+                        raise WizardAbort(
+                            f"could not write the configuration: {exc}"
+                        ) from exc
+                with _path_locks(target_paths):
+                    try:
+                        # Snapshot every file this run may overwrite before
+                        # writing anything: a failed --force bootstrap must
+                        # restore earlier operator state rather than deleting
+                        # pre-existing config, token or target files.
+                        for managed_path in (
+                            path,
+                            token_path,
+                            operator_token_path,
+                            *target_paths,
+                        ):
+                            if managed_path.exists():
+                                backups[managed_path] = (
+                                    managed_path.read_text(),
+                                    managed_path.stat().st_mode & 0o777,
+                                )
+                            else:
+                                backups[managed_path] = None
+                        # Write the token hash first: the config names token_file
+                        # explicitly, and an explicit token file must exist when
+                        # the config is validated.
+                        _append_token_hash_locked(token_path, client_id, token)
+                        # A host-local plaintext operator token so
+                        # computeMCP-gatewayctl can authenticate from the config
+                        # alone, without an exported env token.
+                        _atomic_write(
+                            operator_token_path,
+                            token + "\n",
+                            mode=_existing_mode(operator_token_path, 0o600),
+                        )
+                        for target_path, target in zip(target_paths, targets):
+                            _write_target_file_locked(
+                                target_path,
+                                target,
+                                config_version=CONFIG_VERSION_V2,
+                            )
+                            written_targets.append(target_path)
+                        _atomic_write(
+                            path, text, mode=_existing_mode(path, 0o600)
+                        )
+                        load_config(path, token_file=None)
+                    except (ConfigError, OSError, tomllib.TOMLDecodeError) as exc:
+                        # Restore overwritten files and remove only files created
+                        # by this run, so no partial state stays and earlier
+                        # operator data survives.
+                        for cleanup, snapshot in backups.items():
+                            with contextlib.suppress(OSError):
+                                cleanup_path = Path(cleanup)
+                                if snapshot is None:
+                                    cleanup_path.unlink(missing_ok=True)
+                                else:
+                                    content, saved_mode = snapshot
+                                    _atomic_write(
+                                        cleanup_path, content, mode=saved_mode
+                                    )
+                        reason = (
+                            f"generated configuration did not validate: {exc}"
+                            if isinstance(exc, (ConfigError, tomllib.TOMLDecodeError))
+                            else f"could not write the configuration: {exc}"
+                        )
+                        raise WizardAbort(reason) from exc
+    except WizardAbort:
+        raise
+    except _ConfigLockError as exc:
+        raise WizardAbort(
+            f"could not acquire the configuration lock: {exc}"
+        ) from exc
 
     wizard.section("Done")
     wizard.say(f"  config: {path}")
@@ -4247,32 +4575,92 @@ def run_add_target(
         config_version=CONFIG_VERSION_V2,
         existing_resource_pools=tuple(existing_pools),
     )
-    new_pool: ResourcePoolAnswers | None = None
-    if answers.resource_pool and answers.resource_pool not in existing_pools:
-        # A v2 config may have no pool yet; synthesize the same safe default
-        # table bootstrap uses so the appended queue target loads immediately.
-        new_pool = ResourcePoolAnswers(name=answers.resource_pool)
-
     relative = target_relative_path(answers.name)
-    before = path.read_text()
-    target_path: Path | None = None
+    systems_dir = path.parent / SYSTEMS_DIRNAME
+    target_path = systems_dir / f"{answers.name}.toml"
+    new_pool: ResourcePoolAnswers | None = None
     try:
-        target_path = write_target_file(
-            path.parent, answers, config_version=CONFIG_VERSION_V2
-        )
-        if new_pool is not None:
-            _append_resource_pool_block(path, new_pool)
-        append_include(path, relative)
-        load_config(path, token_file=None)
-    except (ConfigError, WizardAbort, OSError) as exc:
-        # Leave the main config as it was and drop the orphaned target file.
-        _atomic_write(path, before, mode=0o600)
-        if target_path is not None:
-            with contextlib.suppress(OSError):
-                target_path.unlink()
-        if isinstance(exc, WizardAbort):
-            raise
-        raise WizardAbort(f"adding the target did not validate: {exc}") from exc
+        with _path_locks([path]):
+            # Prompts and the preview ran outside the lock, so re-read the
+            # merged configuration under the lock before deciding what to add.
+            try:
+                merged, _, _ = _load_toml_files(path)
+            except ConfigError as exc:
+                raise WizardAbort(
+                    f"{path} is not a valid config-version = 2 configuration: {exc}"
+                ) from exc
+            current_targets = merged.get("targets", {})
+            if (
+                isinstance(current_targets, Mapping)
+                and answers.name in current_targets
+            ):
+                raise WizardAbort(
+                    f"target {answers.name!r} already exists in {path}"
+                )
+            current_pools = merged.get("resource_pools", {})
+            existing_now = (
+                set(current_pools)
+                if isinstance(current_pools, Mapping)
+                else set()
+            )
+            if (
+                answers.resource_pool
+                and answers.resource_pool not in existing_now
+            ):
+                # A v2 config may have no pool yet; synthesize the same safe
+                # default table bootstrap uses so the appended queue target
+                # loads immediately.
+                new_pool = ResourcePoolAnswers(name=answers.resource_pool)
+            else:
+                new_pool = None
+            try:
+                systems_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError):
+                    systems_dir.chmod(0o700)
+            except OSError as exc:
+                raise WizardAbort(
+                    f"could not prepare the target directory: {exc}"
+                ) from exc
+            with _path_locks([target_path]):
+                before = path.read_text()
+                before_mode = path.stat().st_mode & 0o777
+                target_snapshot: tuple[str, int] | None = None
+                if target_path.exists():
+                    target_snapshot = (
+                        target_path.read_text(),
+                        target_path.stat().st_mode & 0o777,
+                    )
+                try:
+                    _write_target_file_locked(
+                        target_path, answers, config_version=CONFIG_VERSION_V2
+                    )
+                    if new_pool is not None:
+                        _append_resource_pool_block_locked(path, new_pool)
+                    _append_include_locked(path, relative)
+                    load_config(path, token_file=None)
+                except (ConfigError, WizardAbort, OSError) as exc:
+                    # Leave the main config as it was and restore or remove the
+                    # target include file, preserving earlier operator data.
+                    _atomic_write(path, before, mode=before_mode)
+                    with contextlib.suppress(OSError):
+                        if target_snapshot is None:
+                            target_path.unlink(missing_ok=True)
+                        else:
+                            content, saved_mode = target_snapshot
+                            _atomic_write(
+                                target_path, content, mode=saved_mode
+                            )
+                    if isinstance(exc, WizardAbort):
+                        raise
+                    raise WizardAbort(
+                        f"adding the target did not validate: {exc}"
+                    ) from exc
+    except WizardAbort:
+        raise
+    except _ConfigLockError as exc:
+        raise WizardAbort(
+            f"could not acquire the configuration lock: {exc}"
+        ) from exc
 
     wizard.section("Done")
     wizard.say(f"  wrote target {answers.name!r} to {target_path}")

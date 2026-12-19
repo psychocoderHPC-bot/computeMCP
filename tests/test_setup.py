@@ -4543,3 +4543,310 @@ def test_v2_environment_build_location_rejects_removed_compute_node_alias():
                 name="dev", build_location="compute-node"
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# shared persistent config lock, concurrent writers and rollback
+# ---------------------------------------------------------------------------
+
+def _run_writer_while_lock_held(lock_path, writer, *, wait=0.3):
+    import fcntl
+    import threading
+
+    done = threading.Event()
+    results = []
+    errors = []
+
+    def run():
+        try:
+            results.append(writer())
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            errors.append(exc)
+        finally:
+            done.set()
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert not done.wait(wait), "setup writer did not wait for the lock"
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        assert done.wait(5), "setup writer did not resume after lock release"
+        thread.join(5)
+    finally:
+        handle.close()
+    if errors:
+        raise errors[0]
+    return results[0] if results else None
+
+
+def test_setup_writers_share_persistent_config_lock(tmp_path):
+    config_path = _minimal_bootstrap(tmp_path)
+    config_lock = config_path.with_name(config_path.name + ".lock")
+    assert config_lock.exists()
+    config_inode = config_lock.stat().st_ino
+
+    rc = _run_writer_while_lock_held(
+        config_lock,
+        lambda: run_add_target(
+            config_path,
+            wizard=_wizard(
+                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+            ),
+        ),
+    )
+    assert rc == 0
+    assert "systems/hal.toml" in config_path.read_text()
+    assert (tmp_path / "systems" / "hal.toml").exists()
+    assert config_lock.stat().st_ino == config_inode
+
+    target_lock = tmp_path / "systems" / "rosi.toml.lock"
+    written = _run_writer_while_lock_held(
+        target_lock,
+        lambda: write_target_file(tmp_path, _full_target()),
+    )
+    assert written == tmp_path / "systems" / "rosi.toml"
+    assert target_lock.exists()
+    target_inode = target_lock.stat().st_ino
+    write_target_file(tmp_path, _full_target())
+    assert target_lock.stat().st_ino == target_inode
+
+
+def test_bootstrap_waits_for_entry_config_lock(tmp_path):
+    config_path = tmp_path / "bootstrap" / "config.toml"
+    config_path.parent.mkdir()
+    lock_path = config_path.with_name(config_path.name + ".lock")
+    rc = _run_writer_while_lock_held(
+        lock_path,
+        lambda: run_bootstrap(
+            config_path,
+            wizard=_wizard(["127.0.0.1", "2222", "n", "n"]),
+        ),
+    )
+    assert rc == 0
+    assert config_path.exists()
+    assert load_config(config_path).targets == {}
+    assert lock_path.exists()
+
+
+def test_add_target_fails_closed_on_lock_timeout(tmp_path, monkeypatch):
+    import fcntl
+
+    config_path = _minimal_bootstrap(tmp_path)
+    before = config_path.read_bytes()
+    before_mode = config_path.stat().st_mode & 0o777
+    monkeypatch.setenv("COMPUTEMCP_LOCK_WAIT_SECONDS", "0.05")
+    lock_path = config_path.with_name(config_path.name + ".lock")
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(WizardAbort, match="lock"):
+            run_add_target(
+                config_path,
+                wizard=_wizard(
+                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                ),
+            )
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    assert config_path.read_bytes() == before
+    assert (config_path.stat().st_mode & 0o777) == before_mode
+    assert not (tmp_path / "systems" / "hal.toml").exists()
+
+
+def test_write_target_file_fails_closed_on_lock_timeout(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setenv("COMPUTEMCP_LOCK_WAIT_SECONDS", "0.05")
+    systems_dir = tmp_path / "systems"
+    systems_dir.mkdir()
+    target_path = systems_dir / "rosi.toml"
+    lock_path = target_path.with_name(target_path.name + ".lock")
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(ConfigError, match="lock"):
+            write_target_file(tmp_path, _full_target())
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    assert not target_path.exists()
+
+
+def test_bootstrap_fails_closed_on_token_lock_timeout(tmp_path, monkeypatch):
+    import fcntl
+    from compute_mcp.config import OPERATOR_TOKEN_NAME
+
+    monkeypatch.setenv("COMPUTEMCP_LOCK_WAIT_SECONDS", "0.05")
+    config_path = tmp_path / "config.toml"
+    token_path = tmp_path / "tokens.toml"
+    lock_path = token_path.with_name(token_path.name + ".lock")
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(WizardAbort, match="lock"):
+            run_bootstrap(config_path, wizard=_wizard(_bootstrap_answers()))
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+    assert not config_path.exists()
+    assert not token_path.exists()
+    assert not (tmp_path / OPERATOR_TOKEN_NAME).exists()
+    assert not (tmp_path / "systems" / "rosi.toml").exists()
+
+
+def test_concurrent_add_targets_do_not_lose_updates(tmp_path):
+    import threading
+
+    config_path = _minimal_bootstrap(tmp_path)
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def add(name, host):
+        try:
+            barrier.wait(timeout=5)
+            rc = run_add_target(
+                config_path,
+                wizard=_wizard(
+                    [name, "direct", host, "2222", "agent", "", "n", "y", "n"]
+                ),
+            )
+            results.append((name, rc))
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=add, args=("hal", "10.0.0.8")),
+        threading.Thread(target=add, args=("fwk", "10.0.0.9")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert errors == []
+    assert sorted(results) == [("fwk", 0), ("hal", 0)]
+    cfg = load_config(config_path)
+    assert set(cfg.targets) == {"fwk", "hal"}
+    text = config_path.read_text()
+    assert "systems/hal.toml" in text
+    assert "systems/fwk.toml" in text
+    assert (tmp_path / "systems" / "hal.toml").exists()
+    assert (tmp_path / "systems" / "fwk.toml").exists()
+
+
+def test_concurrent_duplicate_add_target_one_writer_wins(tmp_path):
+    import threading
+
+    config_path = _minimal_bootstrap(tmp_path)
+    barrier = threading.Barrier(2)
+    successes = []
+    failures = []
+
+    def add():
+        try:
+            barrier.wait(timeout=5)
+            rc = run_add_target(
+                config_path,
+                wizard=_wizard(
+                    ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+                ),
+            )
+            successes.append(rc)
+        except WizardAbort as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=add) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert successes == [0]
+    assert len(failures) == 1
+    assert load_config(config_path).targets.keys() == {"hal"}
+    assert config_path.read_text().count("systems/hal.toml") == 1
+
+
+def test_add_target_failed_rollback_preserves_modes_and_existing_target(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.setup as setup_module
+
+    config_path = _minimal_bootstrap(tmp_path)
+    config_path.chmod(0o640)
+    systems_dir = tmp_path / "systems"
+    systems_dir.mkdir()
+    target_path = systems_dir / "hal.toml"
+    target_path.write_text("# pre-existing orphan target\n")
+    target_path.chmod(0o640)
+    before = config_path.read_text()
+    before_mode = config_path.stat().st_mode & 0o777
+
+    calls = {"n": 0}
+    real_load = setup_module.load_config
+
+    def flaky_load(path, token_file=None):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise ConfigError("injected validation failure")
+        return real_load(path, token_file=token_file)
+
+    monkeypatch.setattr(setup_module, "load_config", flaky_load)
+    with pytest.raises(WizardAbort):
+        run_add_target(
+            config_path,
+            wizard=_wizard(
+                ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+            ),
+        )
+    assert config_path.read_text() == before
+    assert (config_path.stat().st_mode & 0o777) == before_mode
+    assert target_path.read_text() == "# pre-existing orphan target\n"
+    assert (target_path.stat().st_mode & 0o777) == 0o640
+    temp_leftovers = [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and path.name.startswith("tmp") and path.suffix == ""
+    ]
+    assert temp_leftovers == []
+
+
+def test_setup_writes_preserve_existing_permissions(tmp_path):
+    from compute_mcp.config import OPERATOR_TOKEN_NAME
+
+    config_path = _minimal_bootstrap(tmp_path)
+    config_path.chmod(0o640)
+    run_add_target(
+        config_path,
+        wizard=_wizard(
+            ["hal", "direct", "10.0.0.9", "2222", "agent", "", "n", "y", "n"]
+        ),
+    )
+    assert (config_path.stat().st_mode & 0o777) == 0o640
+
+    force_dir = tmp_path / "force"
+    systems_dir = force_dir / "systems"
+    systems_dir.mkdir(parents=True)
+    force_config = force_dir / "config.toml"
+    force_token = force_dir / "tokens.toml"
+    force_operator = force_dir / OPERATOR_TOKEN_NAME
+    force_target = systems_dir / "rosi.toml"
+    force_config.write_text("# old config\n")
+    force_token.write_text(
+        '[tokens]\n"old" = "sha256:' + "b" * 64 + '"\n'
+    )
+    force_operator.write_text("old operator token\n")
+    force_target.write_text("# old target\n")
+    for path in (force_config, force_token, force_operator, force_target):
+        path.chmod(0o640)
+    assert run_bootstrap(
+        force_config, force=True, wizard=_wizard(_bootstrap_answers())
+    ) == 0
+    for path in (force_config, force_token, force_operator, force_target):
+        assert (path.stat().st_mode & 0o777) == 0o640, path
+    assert '"old"' in force_token.read_text()
