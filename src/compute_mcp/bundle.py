@@ -1970,18 +1970,24 @@ def provision_argv(
     raise BundleError(f"unsupported provision action: {action!r}")
 
 
+# Prints the remote home without symlinked components.
+HOME_COMMAND = 'cd -P -- "$HOME" && pwd -P'
+
+
 async def resolve_remote_dir(conn, path: str, run=None) -> str:
     """Expand a leading ``$HOME``/``~`` in ``path`` using the remote account.
 
     The gateway does not know the remote home directory, so it asks the login
-    node once and substitutes.  An absolute path is returned unchanged.
+    node once and substitutes its physical path: deployment paths refuse
+    symlinked components and sites often reach homes through one.  An absolute
+    path is returned unchanged.
     """
     if path.startswith("/"):
         return path
     if not (path == "$HOME" or path.startswith("$HOME/") or path == "~" or path.startswith("~/")):
         raise BundleError(f"deploy directory must be absolute or start with $HOME/~: {path!r}")
     run = run or _run
-    result = await run(conn, 'printf %s "$HOME"')
+    result = await run(conn, HOME_COMMAND)
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError("could not resolve the remote home directory")
     home = (getattr(result, "stdout", b"") or b"").decode(errors="replace").strip()

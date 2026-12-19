@@ -2957,3 +2957,100 @@ async def test_session_rechecks_job_grant_after_revocation_and_during_read(
         await client.close()
         await env.gw.stop()
         await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# Managed settings rejection and observation failure diagnostics
+# ---------------------------------------------------------------------------
+
+
+async def test_managed_settings_rejection_logs_safe_warning(
+    tmp_path, monkeypatch, caplog
+):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        monkeypatch.setattr(
+            env.gw, "_provision_env_from_plan", lambda *args, **kwargs: {}
+        )
+        client = await managed_client(env.gw)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="compute_mcp.gateway"):
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "settings-rejected"},
+            )
+        assert resp.status == 422, await resp.text()
+        body = await resp.json()
+        assert body["code"] == "managed_settings_invalid"
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "compute_mcp.gateway"
+        ]
+        assert any(
+            "target rosi: managed job settings rejected" in message
+            and "managed provisioning environment is incomplete" in message
+            for message in messages
+        ), messages
+        assert "tok-a" not in caplog.text
+        assert "cmcp-" not in caplog.text
+        assert env.helper.submission_requests == 0
+        assert env.gw.job_store.scan() == []
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_managed_observe_failure_logs_bounded_redacted_warning(
+    tmp_path, monkeypatch, caplog
+):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        client = await managed_client(env.gw)
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-a"),
+            json={"queue": "short", "request_id": "observe-failure"},
+        )
+        assert resp.status == 200, await resp.text()
+        job_id = (await resp.json())["job_id"]
+        record = env.gw.job_store.load_record(job_id)
+        secret = record.correlation_token
+        assert secret.startswith("cmcp-")
+
+        async def failing_observe(*args, **kwargs):
+            raise RuntimeError(
+                f"transport exploded token={secret} Bearer tok-a "
+                + ("z" * 600)
+            )
+
+        monkeypatch.setattr(env.transport, "observe_job", failing_observe)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="compute_mcp.gateway"):
+            await env.gw.poll_jobs_once()
+        after = env.gw.job_store.load_record(job_id)
+        assert after.charged is True
+        assert after.slurm_job_id == "55555"
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "compute_mcp.gateway"
+        ]
+        prefix = f"job {job_id}: scheduler observation failed: RuntimeError"
+        failed = [message for message in messages if prefix in message]
+        assert failed, messages
+        message = failed[0]
+        assert "transport exploded" in message
+        assert secret not in message
+        assert "tok-a" not in message
+        assert "cmcp-" not in message
+        detail = message.split("RuntimeError: ", 1)[1]
+        assert len(detail) <= 256
+        assert "z" * 300 not in message
+        assert detail.endswith("...")
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
