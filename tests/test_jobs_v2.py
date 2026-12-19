@@ -3079,6 +3079,79 @@ def test_rate_limiter_dynamic_limit_prunes_unservable_waiter(tmp_path):
     ] == []
 
 
+def test_rate_limiter_cross_bucket_prune_uses_own_bucket_limit(tmp_path):
+    raw = v2_raw()
+    raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 1
+    raw["resource_pools"]["pool"]["max-submissions-per-minute"] = 10
+    _, snapshot = snapshot_for(raw)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    # Fill submissions and queue B with a cost-2 submissions waiter.
+    assert limiter.consume(
+        "pool", "A", "submissions", 10, now=100.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "B", "submissions", 2, now=100.0
+    ).allowed
+    waiting = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    assert [(e["principal"], e["bucket"], e["cost"]) for e in waiting] == [
+        ("B", "submissions", 2)
+    ]
+    # A cost-1 inspections consume uses the inspections limit (1) for its own
+    # decision only; it must not prune the cost-2 submissions waiter.
+    assert limiter.consume(
+        "pool", "A", "inspections", 1, now=100.0
+    ).allowed
+    waiting = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    assert [(e["principal"], e["bucket"], e["cost"]) for e in waiting] == [
+        ("B", "submissions", 2)
+    ]
+
+
+def test_rate_limiter_consuming_higher_limit_bucket_prunes_lower_bucket(
+    tmp_path,
+):
+    raw = v2_raw()
+    raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 4
+    raw["resource_pools"]["pool"]["max-submissions-per-minute"] = 10
+    _, snapshot = snapshot_for(raw)
+    root = tmp_path / "state"
+    limiter = jobs.RateLimiter(root, snapshot)
+    # Queue a cost-2 inspections waiter while its limit is 4.
+    assert limiter.consume(
+        "pool", "A", "inspections", 4, now=100.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 2, now=100.0
+    ).allowed
+    waiting = json.loads(
+        limiter.state_path("pool").read_text(encoding="utf-8")
+    )["waiting"]
+    assert [(e["principal"], e["bucket"], e["cost"]) for e in waiting] == [
+        ("B", "inspections", 2)
+    ]
+    # Reload lowers only the inspections limit to 1, making B unservable.
+    raw["resource_pools"]["pool"]["max-inspections-per-minute"] = 1
+    _, lowered = snapshot_for(raw)
+    lowered_limiter = jobs.RateLimiter(root, lowered)
+    # Consuming the higher-limit submissions bucket must still prune the
+    # now-unservable inspections waiter using the inspections limit.
+    assert lowered_limiter.consume(
+        "pool", "A", "submissions", 1, now=160.0
+    ).allowed
+    state = json.loads(
+        lowered_limiter.state_path("pool").read_text(encoding="utf-8")
+    )
+    assert [
+        entry
+        for entry in state.get("waiting", [])
+        if entry["bucket"] == "inspections"
+    ] == []
+
+
 def test_rate_limiter_waiting_bounds_and_order_with_servable_costs(tmp_path):
     snapshot = _fair_snapshot(300)
     limiter = jobs.RateLimiter(tmp_path / "state", snapshot)

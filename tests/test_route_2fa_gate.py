@@ -538,7 +538,12 @@ class _GateContainerSession(asyncssh.SSHServerSession):
 
 
 class _GateContainerServer(asyncssh.SSHServer):
-    """Key-only container endpoint: no password and no keyboard-interactive."""
+    """Key-only container endpoint that records and rejects factor attempts.
+
+    Password and keyboard-interactive are advertised so a gateway regression
+    that sends the 2FA factor to the container is counted and rejected instead
+    of passing vacuously because those methods were never offered.
+    """
 
     def __init__(self, state: dict) -> None:
         self.state = state
@@ -560,9 +565,28 @@ class _GateContainerServer(asyncssh.SSHServer):
         self.state["auths"] += 1
 
     def password_auth_supported(self) -> bool:
+        return True
+
+    async def validate_password(self, username: str, password: str) -> bool:
+        self.state["password_attempts"].append(password)
+        self.state["password_rejections"] += 1
         return False
 
     def kbdint_auth_supported(self) -> bool:
+        return True
+
+    def get_kbdint_challenge(self, username, lang, submethods):
+        self.state["kbdint_challenges"] += 1
+        return (
+            "OTP",
+            "Container challenge",
+            "en-US",
+            [("OTP: ", False)],
+        )
+
+    async def validate_kbdint_response(self, username, responses):
+        self.state["kbdint_attempts"].append(list(responses))
+        self.state["kbdint_rejections"] += 1
         return False
 
     def public_key_auth_supported(self) -> bool:

@@ -6487,17 +6487,25 @@ class RateLimiter:
         waiting = [entry for entry in waiting if entry["until"] > now_value]
         policy_snapshot = self._resolve_snapshot(snapshot)
         limit = self._limit_for(pool_id, bucket, policy_snapshot)
-        if limit is not None:
-            # A waiting entry whose pending cost exceeds the current effective
-            # pool limit can never be served (for example after a reload
-            # lowered the limit).  Drop it instead of letting it reserve fair
-            # share or refresh its TTL forever.
-            waiting = [
-                entry
-                for entry in waiting
-                if operator_principal_allowed(policy_snapshot, entry["principal"])
-                or entry.get("cost", 1) <= limit
-            ]
+
+        def _waiting_entry_servable(entry: dict[str, Any]) -> bool:
+            if operator_principal_allowed(policy_snapshot, entry["principal"]):
+                return True
+            # Each bucket has its own effective limit: compare a waiter
+            # against the limit of its own bucket, never the bucket whose
+            # consume call happened to trigger this cleanup.
+            entry_limit = self._limit_for(
+                pool_id, entry["bucket"], policy_snapshot
+            )
+            if entry_limit is None:
+                return True
+            return entry.get("cost", 1) <= entry_limit
+
+        # A waiting entry whose pending cost exceeds the current effective
+        # limit of its own bucket can never be served (for example after a
+        # reload lowered the limit).  Drop it instead of letting it reserve
+        # fair share or refresh its TTL forever.
+        waiting = [entry for entry in waiting if _waiting_entry_servable(entry)]
         waiting_changed = waiting != waiting_before
         if clamped or waiting_changed:
             try:
