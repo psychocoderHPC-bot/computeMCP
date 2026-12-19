@@ -2240,13 +2240,13 @@ async def test_accounting_inspect_threads_federated_cluster_filter(tmp_path):
 async def test_inspect_threads_cluster_filter_for_route_and_record_operations(
     tmp_path,
 ):
-    """Route/record cluster scopes every helper-backed INSPECT operation.
+    """Observed record clusters and db-backed associations scope INSPECT.
 
-    The helper gained --clusters/cluster filters for sinfo, squeue and
-    sacctmgr; the inspection service must pass the target policy cluster (or
-    an unambiguous record cluster) for partitions, jobs, diagnose, discovery
-    and associations.  Targets/records without a cluster keep the historical
-    local scope (filters.cluster None).
+    Route/config cluster identity is route identity, not proof of federation;
+    fixed sinfo/squeue operations must not force --clusters from it.  A durable
+    record observed on a federated cluster still scopes jobs/diagnose, and
+    accounting/associations keep their cluster scope because sacct/sacctmgr
+    inherently require accounting storage.
     """
     raw = base_v2_raw()
     raw["targets"]["rosi"]["cluster_id"] = "testcluster"
@@ -2281,7 +2281,8 @@ async def test_inspect_threads_cluster_filter_for_route_and_record_operations(
     )
     assert page.unavailable is False
     assert transport.calls[-1].request.kind == "partitions"
-    assert transport.calls[-1].request.filters.cluster == "testcluster"
+    # Configured route cluster_id alone must not add --clusters to sinfo.
+    assert transport.calls[-1].request.filters.cluster is None
 
     jobs = await env.service.inspect(
         env.snapshot, "alpaka", "rosi", "jobs", now=clock.now()
@@ -2313,7 +2314,7 @@ async def test_inspect_threads_cluster_filter_for_route_and_record_operations(
     )
     assert discover.unavailable is False
     assert transport.calls[-1].request.kind == "discover_partitions"
-    assert transport.calls[-1].request.filters.cluster == "testcluster"
+    assert transport.calls[-1].request.filters.cluster is None
 
     assoc = await env.service.inspect(
         env.snapshot,
@@ -2448,3 +2449,131 @@ async def test_inspect_threads_cluster_filter_for_route_and_record_operations(
     assert mixed.unavailable is False
     assert len(mixed.rows) == 2
     assert mixed_transport.calls[-1].request.filters.cluster is None
+
+
+async def test_non_federated_configured_cluster_id_does_not_scope_sinfo_squeue(
+    tmp_path,
+):
+    """A local cluster_id must not send --clusters to sinfo/squeue.
+
+    Slurm's slurmdb_get_info_cluster opens accounting storage when --clusters
+    is passed; a non-federated site without slurmdbd would fail.  Only an
+    observed federated record cluster may scope squeue.
+    """
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    snap = snapshot_for(raw)
+    rec = make_job_record(
+        "alpaka",
+        request_id="non-federated",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="520",
+    )
+    # No record.cluster: sbatch returned a plain local scheduler id.
+
+    def handler(target, request):
+        if request.kind in ("partitions", "discover_partitions"):
+            return result(partition_rows())
+        if request.kind == "own_associations":
+            return result(association_rows())
+        return result([managed_job(rec, scheduler_id="520")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "non-federated",
+        snapshot=snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    for operation, kwargs in (
+        ("partitions", {}),
+        ("jobs", {}),
+        ("diagnose", {"job_id": rec.job_id}),
+        ("discover_partitions", {"partition": "gpu-v100-int"}),
+    ):
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            operation,
+            now=clock.now(),
+            **kwargs,
+        )
+        assert page.unavailable is False
+        assert transport.calls[-1].request.kind == operation
+        assert transport.calls[-1].request.filters.cluster is None, operation
+    # Association discovery is sacctmgr (db-backed) and keeps route scope.
+    assoc = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "own_associations",
+        partition="next",
+        now=clock.now(),
+    )
+    assert assoc.unavailable is False
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+
+async def test_accounting_cluster_uses_config_fallback_and_expectation(
+    tmp_path,
+):
+    """Accounting cluster selection uses _record_inspect_cluster fallbacks."""
+    from compute_mcp.slurm_inspect import (
+        _record_inspect_cluster,
+        _route_inspect_cluster,
+    )
+    from compute_mcp.slurm_policy import TargetSlurmPolicy
+
+    # Config-only fallback: policy cluster unset, target slurm cluster set.
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    snap = snapshot_for(raw)
+    config_only_snap = _replace_policy_fields(snap, cluster_id=None)
+    rec = make_job_record(
+        "alpaka",
+        request_id="accounting-config-only",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="530",
+    )
+
+    def handler(target, request):
+        assert request.kind == "accounting"
+        return result(
+            [
+                managed_accounting(
+                    rec, scheduler_id="530", cluster="testcluster"
+                )
+            ]
+        )
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "accounting-config-only",
+        snapshot=config_only_snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    # Expectation-only fallback: no configured policy/config cluster, but the
+    # verified binding expectation carries a cluster.
+    expectation = SimpleNamespace(cluster="expcluster")
+    policy = TargetSlurmPolicy()
+    assert _record_inspect_cluster(None, policy, rec, expectation) == "expcluster"
+    assert _route_inspect_cluster(None, policy) is None

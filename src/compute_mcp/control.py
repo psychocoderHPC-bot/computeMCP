@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
 import urllib.parse
@@ -74,6 +75,8 @@ PROVISION_HANDSHAKE_MARGIN = 60.0
 # Extra slack on top of a job-wait deadline so the client does not time out
 # before the gateway's own bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
+# Must match the gateway's bounded job-wait deadline.
+JOB_WAIT_MAX_TIMEOUT = 86400.0
 # One public message for an unknown job and another client's job.  The gateway
 # already collapses both to 404 with this text; the CLI normalizes to it so a
 # caller can never tell the two cases apart.
@@ -1812,6 +1815,15 @@ async def _run(args: argparse.Namespace) -> int:
             wait_for = args.action_timeout
             if wait_for is None:
                 wait_for = 30.0
+            if (
+                not math.isfinite(wait_for)
+                or wait_for < 0
+                or wait_for > JOB_WAIT_MAX_TIMEOUT
+            ):
+                raise SystemExit(
+                    "--timeout must be a finite number between 0 and "
+                    f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
+                )
             body = await control.job_request(
                 "GET",
                 f"/v1/jobs/{urllib.parse.quote(args.job_id)}"
@@ -2474,11 +2486,12 @@ def _render_enrollments(body: dict) -> str:
     pending = body["pending"]
     if not pending:
         return "no pending enrollment requests"
-    lines = [f"{'REQUEST':<14}{'CLIENT':<22}{'TARGETS':<28}SOURCE"]
+    lines = [f"{'REQUEST':<14}{'CLIENT':<22}{'TARGETS':<28}{'STATUS':<10}SOURCE"]
     for r in pending:
         lines.append(
             f"{r['request_id']:<14}{r['client_id']:<22}"
-            f"{','.join(r['targets']) or '-':<28}{r.get('source') or '-'}"
+            f"{','.join(r['targets']) or '-':<28}"
+            f"{r.get('status') or '-':<10}{r.get('source') or '-'}"
         )
     return "\n".join(lines)
 

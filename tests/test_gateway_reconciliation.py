@@ -1087,3 +1087,116 @@ async def test_managed_observe_cancel_lifecycle_fallback_timeout(tmp_path):
             await client.close()
     finally:
         await gw.stop()
+
+
+async def test_legacy_adapter_observe_and_cancel_retry_without_timeout(
+    tmp_path,
+):
+    """Adapters that predate the timeout kwarg still observe and cancel."""
+
+    class _NoTimeoutAdapter(ScriptedManagedTransport):
+        def __init__(self):
+            super().__init__()
+            self.observe_without_timeout = []
+            self.cancel_without_timeout = []
+
+        async def observe_job(
+            self,
+            target,
+            *,
+            request_id,
+            scheduler_id,
+            plan_digest,
+            managed_job_id,
+            correlation_token,
+            partition,
+            site_user,
+            cluster=None,
+        ):
+            kwargs = {
+                "request_id": request_id,
+                "scheduler_id": scheduler_id,
+                "plan_digest": plan_digest,
+                "managed_job_id": managed_job_id,
+                "correlation_token": correlation_token,
+                "partition": partition,
+                "site_user": site_user,
+                "cluster": cluster,
+            }
+            self.observe_without_timeout.append(kwargs)
+            row = _binding_row(
+                target,
+                kwargs,
+                state="PENDING",
+                source="squeue",
+            )
+            return _result("ok", "ok", [row])
+
+        async def cancel_job(
+            self,
+            target,
+            *,
+            request_id,
+            scheduler_id,
+            plan_digest,
+            managed_job_id,
+            correlation_token,
+            partition,
+            site_user,
+            cluster=None,
+        ):
+            kwargs = {
+                "request_id": request_id,
+                "scheduler_id": scheduler_id,
+                "plan_digest": plan_digest,
+                "managed_job_id": managed_job_id,
+                "correlation_token": correlation_token,
+                "partition": partition,
+                "site_user": site_user,
+                "cluster": cluster,
+            }
+            if any(
+                not kwargs.get(key)
+                for key in (
+                    "scheduler_id",
+                    "managed_job_id",
+                    "correlation_token",
+                    "partition",
+                    "site_user",
+                )
+            ):
+                return _result("rejected", "missing_required_filter", ())
+            self.cancel_without_timeout.append(kwargs)
+            self.scancel_calls.append(
+                (self._name(target), str(scheduler_id))
+            )
+            return _result(
+                "ok",
+                "cancel_requested",
+                [{"scheduler_id": scheduler_id}],
+            )
+
+    raw = _two_target_raw()
+    transport = _NoTimeoutAdapter()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    try:
+        client = await _client(gw)
+        try:
+            resp = await _submit(client, "rosi", "legacy-adapter-timeout")
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await gw.poll_jobs_once()
+            assert transport.observe_without_timeout
+            record = gw.job_store.load_record(job_id)
+            assert record.scheduler_code != "unsupported_capability"
+            assert record.state == jobs.PENDING
+            cancelled = await client.post(
+                f"/v1/jobs/{job_id}/cancel", headers=_auth()
+            )
+            assert cancelled.status == 200, await cancelled.text()
+            assert transport.cancel_without_timeout
+            assert transport.scancel_calls == [("rosi", str(record.slurm_job_id))]
+        finally:
+            await client.close()
+    finally:
+        await gw.stop()

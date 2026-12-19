@@ -69,6 +69,10 @@ class EnrollmentQueueFull(EnrollmentError):
     """Too many pending requests; maps to HTTP 429."""
 
 
+class EnrollmentBusy(EnrollmentError):
+    """A request is currently being approved; maps to HTTP 409."""
+
+
 def _normalize_resource_limits(
     name: str, raw: object
 ) -> dict[str, dict[str, int]] | None:
@@ -418,6 +422,7 @@ class EnrollmentManager:
         self._ttl = ttl
         self._max_pending = max_pending
         self._requests: dict[str, PendingEnrollment] = {}
+        self._claimed: set[str] = set()
 
     # -- request side ------------------------------------------------------
     def create(
@@ -459,6 +464,7 @@ class EnrollmentManager:
             secret_hash=hash_token(secret),
         )
         self._requests[request.request_id] = request
+        self._prune_terminal_history()
         return request, secret
 
     def get(self, request_id: str, secret: str) -> PendingEnrollment:
@@ -475,8 +481,80 @@ class EnrollmentManager:
 
     # -- operator side -----------------------------------------------------
     def list_pending(self) -> list[PendingEnrollment]:
+        """Return live requests awaiting operator approval or collection.
+
+        Terminal history (denied, consumed, expired) is retained only in a
+        bounded window so a requester can still observe the final poll status,
+        and is never presented as a pending operator action.
+        """
         self._expire()
-        return sorted(self._requests.values(), key=lambda r: r.created_at)
+        return sorted(
+            (
+                r
+                for r in self._requests.values()
+                if r.status in (PENDING, APPROVED)
+            ),
+            key=lambda r: r.created_at,
+        )
+
+    def claim(self, request_id: str) -> PendingEnrollment:
+        """Atomically claim a pending request for an in-flight approval.
+
+        The gateway claims a request before writing files or awaiting reload
+        so a concurrent approve/deny of the same request is rejected instead
+        of racing the file mutations or flipping the request state under the
+        approval.
+        """
+        self._expire()
+        if request_id in self._claimed:
+            raise EnrollmentBusy("enrollment request is being processed")
+        request = self._requests.get(request_id)
+        if request is None:
+            raise EnrollmentError("unknown enrollment request")
+        if request.status != PENDING:
+            raise EnrollmentError(f"request is {request.status}, not pending")
+        self._claimed.add(request_id)
+        return request
+
+    def release_claim(self, request_id: str) -> None:
+        """Release an approval claim after a failed/aborted attempt."""
+        self._claimed.discard(request_id)
+
+    def _prune_terminal_history(self) -> None:
+        """Keep the in-memory queue bounded to ``max_pending`` entries total.
+
+        Live requests always win over terminal status tombstones; expired
+        entries are dropped immediately, and the oldest terminal entries are
+        evicted once live requests plus terminal history exceed the bound.
+        """
+        now = time.time()
+        for request_id, request in list(self._requests.items()):
+            if request_id in self._claimed:
+                continue
+            if (
+                request.status in (DENIED, CONSUMED, EXPIRED)
+                and request.is_expired(now)
+            ):
+                self._requests.pop(request_id, None)
+        live = sum(
+            1
+            for r in self._requests.values()
+            if r.status in (PENDING, APPROVED)
+        )
+        budget = max(0, self._max_pending - live)
+        terminals = sorted(
+            (
+                r
+                for r in self._requests.values()
+                if r.status in (DENIED, CONSUMED, EXPIRED)
+            ),
+            key=lambda r: (r.created_at, r.request_id),
+        )
+        while len(terminals) > budget:
+            victim = terminals.pop(0)
+            if victim.request_id in self._claimed:
+                continue
+            self._requests.pop(victim.request_id, None)
 
     def get_by_id(self, request_id: str) -> PendingEnrollment:
         self._expire()
@@ -597,6 +675,8 @@ class EnrollmentManager:
         if status == APPROVED and request.status != APPROVED:
             request.status = APPROVED
             request.token = token
+        self._claimed.discard(request_id)
+        self._prune_terminal_history()
         return request, request.token or ""
 
     def deny(self, request_id: str) -> PendingEnrollment:
@@ -607,10 +687,16 @@ class EnrollmentManager:
         cannot reveal it.  A consumed request already delivered its token and is
         left as consumed.
         """
-        request = self.get_by_id(request_id)
+        self._expire()
+        if request_id in self._claimed:
+            raise EnrollmentBusy("enrollment request is being processed")
+        request = self._requests.get(request_id)
+        if request is None:
+            raise EnrollmentError("unknown enrollment request")
         if request.status in (PENDING, APPROVED):
             request.status = DENIED
             request.token = None
+        self._prune_terminal_history()
         return request
 
     def consume(self, request: PendingEnrollment) -> str | None:
@@ -620,6 +706,7 @@ class EnrollmentManager:
         token = request.token
         request.token = None
         request.status = CONSUMED
+        self._prune_terminal_history()
         return token
 
     def drop(self, request_id: str) -> None:
@@ -628,9 +715,15 @@ class EnrollmentManager:
     def _expire(self) -> None:
         now = time.time()
         for request in self._requests.values():
-            if request.status == PENDING and request.is_expired(now):
+            if (
+                request.status in (PENDING, APPROVED)
+                and request.is_expired(now)
+            ):
                 request.status = EXPIRED
+                request.token = None
         for request_id in [
             r.request_id for r in self._requests.values() if r.status == EXPIRED
         ]:
-            del self._requests[request_id]
+            if request_id not in self._claimed:
+                self._requests.pop(request_id, None)
+        self._prune_terminal_history()

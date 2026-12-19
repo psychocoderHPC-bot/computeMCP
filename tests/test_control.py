@@ -1004,6 +1004,36 @@ async def test_control_job_status_wait_stop_paths(monkeypatch):
     assert calls == [("POST", "/v1/jobs/J7/cancel", None)]
 
 
+async def test_control_job_wait_rejects_nonfinite_and_unbounded_timeout(
+    monkeypatch,
+):
+    for bad in ("inf", "nan", "1e309", "1e9", "86401", "-1"):
+        with pytest.raises(SystemExit):
+            await _run_control(
+                monkeypatch, ["job-wait", "J7", "--timeout", bad], JOB
+            )
+
+
+def test_render_enrollments_labels_live_status():
+    from compute_mcp.control import _render_enrollments
+
+    text = _render_enrollments(
+        {
+            "pending": [
+                {
+                    "request_id": "req000000001",
+                    "client_id": "ci",
+                    "targets": ["hal"],
+                    "status": "approved",
+                    "source": "10.0.0.1",
+                }
+            ]
+        }
+    )
+    assert "STATUS" in text
+    assert "approved" in text
+
+
 async def test_control_job_release_sends_reason_evidence_and_confirmation(
     monkeypatch,
 ):

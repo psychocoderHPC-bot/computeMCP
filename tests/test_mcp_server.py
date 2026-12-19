@@ -321,6 +321,19 @@ async def test_job_wait_sets_wait_params_and_client_timeout():
     assert timeout == 20.0
 
 
+async def test_job_wait_rejects_nonfinite_and_unbounded_timeout():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"job_id": "J7", "state": "pending"})
+    server = build_server(client)
+    for bad in (float("inf"), float("nan"), 1e9, 86401, -1):
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "computeMCP_job_wait", {"job_id": "J7", "timeout": bad}
+            )
+    assert client.calls == []
+
+
 async def test_job_stop_uses_cancel_endpoint():
     from compute_mcp.mcp_server import build_server
 

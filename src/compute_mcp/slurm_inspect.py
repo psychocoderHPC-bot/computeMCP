@@ -2162,6 +2162,21 @@ def _record_inspect_cluster(
     return None
 
 
+def _observed_record_cluster(record: JobRecord) -> str | None:
+    """Return a federation cluster observed from the scheduler record.
+
+    Only a cluster learned from an actual federated scheduler interaction
+    (``sbatch --parsable`` returning ``id;cluster``) is safe to forward as
+    ``--clusters=`` to fixed ``sinfo``/``squeue`` queries.  A merely configured
+    local ``cluster_id`` is route identity and must not force the helper to
+    open accounting storage on a non-federated site.
+    """
+    if record.cluster is None:
+        return None
+    text = str(record.cluster).strip()
+    return text or None
+
+
 def _jobs_inspect_cluster(
     target_config: object | None,
     target_policy: TargetSlurmPolicy,
@@ -2171,21 +2186,19 @@ def _jobs_inspect_cluster(
 ) -> str | None:
     """Cluster for a multi-record INSPECT jobs query.
 
-    A route/policy cluster applies to every verified candidate.  Without one,
-    only an unambiguous single record cluster scopes the query; mixed or
+    ``squeue`` has no cluster column, so ``--clusters`` is only safe when the
+    durable records prove a federation cluster.  Route/config cluster identity
+    is deliberately ignored here (see ``_observed_record_cluster``); only an
+    unambiguous single observed record cluster scopes the query and mixed or
     unset clusters preserve the historical unscoped behavior.
     """
-    route_cluster = _route_inspect_cluster(target_config, target_policy)
-    if route_cluster is not None:
-        return route_cluster
+    del target_config, target_policy
     if not candidate_bindings:
         return None
-    clusters: set[str | None] = set()
-    for record, expectation in candidate_bindings:
-        cluster = expectation.cluster
-        if cluster is None:
-            cluster = record.cluster
-        clusters.add(str(cluster).strip() if cluster is not None else None)
+    clusters: set[str | None] = {
+        _observed_record_cluster(record)
+        for record, _expectation in candidate_bindings
+    }
     if len(clusters) == 1:
         only = next(iter(clusters))
         if only:
@@ -3350,7 +3363,9 @@ class SlurmInspectionService:
         filters = _filters(
             partition=rpc_partition,
             queue=queue_name,
-            cluster=_route_inspect_cluster(target_config, target_policy),
+            # sinfo --clusters opens accounting storage; a configured local
+            # cluster_id must not force it on a non-federated site.
+            cluster=None,
         )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -3796,11 +3811,12 @@ class SlurmInspectionService:
         when_value = context["when"]  # type: ignore[assignment]
         # Federated accounting must query the tracked route/record cluster
         # instead of letting sacct default to the login node's local cluster.
-        accounting_cluster = target_policy.cluster_id or record.cluster
         filters = _filters(
             managed_job_id=record.job_id,
             scheduler_id=scheduler_id,
-            cluster=accounting_cluster,
+            cluster=_record_inspect_cluster(
+                target_config, target_policy, record, expected
+            ),
         )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -4005,9 +4021,9 @@ class SlurmInspectionService:
         filters = _filters(
             managed_job_id=record.job_id,
             scheduler_id=scheduler_id,
-            cluster=_record_inspect_cluster(
-                target_config, target_policy, record, expected
-            ),
+            # diagnose runs squeue, so only a federation cluster observed on
+            # the durable record is safe to forward as --clusters.
+            cluster=_observed_record_cluster(record),
         )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -4174,7 +4190,9 @@ class SlurmInspectionService:
             allowed_filter: set[str] | None = allowed_set
             filters = _filters(
                 partition=physical_requested,
-                cluster=_route_inspect_cluster(target_config, target_policy),
+                # Route-level discovery has no federation provenance; omit the
+                # cluster filter so local configured cluster_id stays local.
+                cluster=None,
             )
             selection = _v2_selection(
                 context, env_filter, None, metadata_aliases

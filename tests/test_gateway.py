@@ -1946,8 +1946,188 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
         await gw.approve_enrollment(pending.request_id)
 
     tokens = tmp_path / "tokens.toml"
-    assert tokens.exists()
-    assert "newci" not in load_tokens(tokens)
+    # Exact pre-approval snapshot: append_token_hash created the file, so a
+    # compensating rollback removes it again (no orphan credential file).
+    assert not tokens.exists()
+
+
+async def test_approve_reload_failure_restores_exact_files_and_request(
+    tmp_path, monkeypatch
+):
+    """A reload failure after both writes restores config, token and pending."""
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '# operator comment\n[ "tokens" ]\n"existing-ci" = "plain-old"\n',
+        encoding="utf-8",
+    )
+    tokens.chmod(0o640)
+    cfg.write_text(
+        f"""
+        [auth]
+        token_file = "{tokens}"
+
+        [clients.admin]
+        token = "admin-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    original_config = cfg.read_text()
+    original_tokens = tokens.read_text()
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+
+    async def broken_reload():
+        raise RuntimeError("simulated reload failure")
+
+    monkeypatch.setattr(gw, "reload", broken_reload)
+    with pytest.raises(RuntimeError, match="simulated reload failure"):
+        await gw.approve_enrollment(pending.request_id)
+
+    assert cfg.read_text() == original_config
+    assert tokens.read_text() == original_tokens
+    assert tokens.stat().st_mode & 0o777 == 0o640
+    assert "newci" not in gw.config.clients
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.job_limits == {}
+    assert pending.request_id not in gw.enrollments._claimed
+    # The request stays approvable after the compensating rollback.
+    monkeypatch.undo()
+    await gw.approve_enrollment(pending.request_id)
+    assert pending.status == "approved"
+    assert "newci" in load_config(cfg).clients
+
+
+@pytest.mark.parametrize(
+    "token_text",
+    [
+        # Non-canonical header + spacing
+        '# comment\n[ "tokens" ]\n"other" = "sha256:' + 'a' * 64 + '"\n',
+        # Inline tokens table
+        'tokens = { "other" = "sha256:' + 'b' * 64 + '" }\n',
+        # Same key name in another table must survive rollback
+        '[other]\nnewci = "keep-me"\n[tokens]\n"existing" = "old"\n',
+    ],
+    ids=["noncanonical", "inline", "other-table"],
+)
+async def test_approve_failure_restores_noncanonical_token_file(
+    tmp_path, monkeypatch, token_text
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    import compute_mcp.gateway as gwmod
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(token_text, encoding="utf-8")
+    tokens.chmod(0o600)
+    cfg.write_text(
+        f"""
+        [auth]
+        token_file = "{tokens}"
+
+        [clients.admin]
+        token = "admin-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    original_config = cfg.read_text()
+    original_tokens = tokens.read_text()
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated append failure")
+
+    monkeypatch.setattr(gwmod, "append_client", boom)
+    with pytest.raises(RuntimeError, match="simulated append failure"):
+        await gw.approve_enrollment(pending.request_id)
+
+    assert tokens.read_text() == original_tokens
+    assert cfg.read_text() == original_config
+    assert pending.status == "pending"
+    assert pending.request_id not in gw.enrollments._claimed
+
+
+async def test_concurrent_deny_while_approve_claimed_is_rejected(
+    tmp_path, monkeypatch
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+        [clients.admin]
+        token = "admin-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_reload = gw.reload
+
+    async def slow_reload():
+        started.set()
+        await release.wait()
+        return await original_reload()
+
+    monkeypatch.setattr(gw, "reload", slow_reload)
+    client = await make_client(gw)
+    try:
+        task = asyncio.create_task(gw.approve_enrollment(pending.request_id))
+        await started.wait()
+        # The in-flight approval already wrote the token/client files; a
+        # concurrent deny must be refused while the request is claimed.
+        denied = await client.post(
+            f"/v1/enroll-requests/{pending.request_id}/deny",
+            headers=auth("admin-token"),
+        )
+        assert denied.status == 409, await denied.text()
+        # A second approve also fails rather than racing the first.
+        with pytest.raises(Exception):
+            await gw.approve_enrollment(pending.request_id)
+        assert pending.status == "pending"
+        release.set()
+        await task
+        assert pending.status == "approved"
+        assert "newci" in gw.config.clients
+    finally:
+        release.set()
+        await client.close()
 
 
 # -- connect_command recovery ------------------------------------------------
@@ -5427,6 +5607,24 @@ async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_p
         assert names == {"hal"}
         resp = await client.get("/v1/targets/gpu03", headers=auth("scoped-admin-token"))
         assert resp.status == 403
+        # Scoped administrators cannot use draft export/installer operator
+        # routes on targets outside their ACL (legacy: 403 before body).
+        for suffix in ("export", "installer-preview", "installer-apply"):
+            path = f"/v1/targets/gpu03/drafts/draft-x/{suffix}"
+            denied = await client.post(
+                path, headers=auth("scoped-admin-token"), json={"revision": 1}
+            )
+            assert denied.status == 403, (path, await denied.text())
+            assert (await denied.json())["code"] == "operation_denied"
+            malformed = await client.post(
+                path,
+                headers={
+                    **auth("scoped-admin-token"),
+                    "Content-Type": "application/json",
+                },
+                data="{not-json",
+            )
+            assert malformed.status == 403, (path, await malformed.text())
     finally:
         await client.close()
 

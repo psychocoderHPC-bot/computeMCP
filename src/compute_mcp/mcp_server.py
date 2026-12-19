@@ -15,6 +15,7 @@ import asyncio
 import base64
 import fnmatch
 import json as _json
+import math
 import os
 import posixpath
 import re
@@ -46,6 +47,8 @@ EXEC_TIMEOUT_PADDING = 30.0
 # Extra slack on top of a job-wait deadline so the MCP client does not time out
 # before the gateway's bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
+# Must match the gateway's bounded job-wait deadline.
+JOB_WAIT_MAX_TIMEOUT = 86400.0
 # One public message for an unknown job and another client's job.
 JOB_NOT_FOUND_TEXT = "job not found"
 
@@ -1152,6 +1155,15 @@ def build_server(client: GatewayClient) -> MCPServer:
         again instead of resubmitting. Prefer this over polling
         computeMCP_job_status in a loop.
         """
+        if (
+            not math.isfinite(timeout)
+            or timeout < 0
+            or timeout > JOB_WAIT_MAX_TIMEOUT
+        ):
+            raise ValueError(
+                "timeout must be a finite number between 0 and "
+                f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
+            )
         return await client.job_request(
             "GET",
             f"/v1/jobs/{job_id}",

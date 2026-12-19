@@ -2769,6 +2769,66 @@ async def test_gateway_v2_rate_limit_preserves_retry_after_header(tmp_path):
         await env.gw.stop()
 
 
+async def test_v2_scoped_admin_draft_routes_hide_foreign_target_before_body(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["clients"]["scoped-admin"] = {
+        "token": "tok-scoped-admin",
+        "label": "Scoped operator",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    env = await open_gateway(tmp_path, raw=raw, open_route=False)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        # Operator admin can administer, but a target outside the access tree
+        # is hidden as 404 on draft export/installer routes before body parse.
+        for suffix in ("export", "installer-preview", "installer-apply"):
+            path = f"/v1/targets/gpu03/drafts/draft-x/{suffix}"
+            hidden = await client.post(
+                path,
+                headers=auth("tok-scoped-admin"),
+                json={"revision": 1},
+            )
+            assert hidden.status == 404, (path, await hidden.text())
+            assert (await hidden.json())["code"] == "not_found"
+            malformed = await client.post(
+                path,
+                headers={
+                    **auth("tok-scoped-admin"),
+                    "Content-Type": "application/json",
+                },
+                data="{not-json",
+            )
+            assert malformed.status == 404, (path, await malformed.text())
+            # Unknown and forbidden targets are indistinguishable for v2.
+            unknown = await client.post(
+                f"/v1/targets/absent/drafts/draft-x/{suffix}",
+                headers=auth("tok-scoped-admin"),
+                json={"revision": 1},
+            )
+            assert unknown.status == 404
+            hidden_body = await hidden.json()
+            unknown_body = await unknown.json()
+            hidden_body.pop("correlation_id", None)
+            unknown_body.pop("correlation_id", None)
+            assert unknown_body == hidden_body
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 # ---------------------------------------------------------------------------
 # Explicit v2 admin identity and accept-new queue-local pin write-back
 # ---------------------------------------------------------------------------

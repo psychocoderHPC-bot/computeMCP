@@ -3512,3 +3512,37 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
     finally:
         await env.gw.stop()
         await env.harness.close()
+
+
+async def test_job_wait_rejects_nonfinite_and_unbounded_timeout(tmp_path):
+    provisioner = FakeProvisioner()
+    gw = make_gateway(tmp_path, provisioner=provisioner)
+    await gw.open_target("frontier")
+    client = await make_client(gw)
+    try:
+        created = await client.post(
+            "/v1/targets/frontier/shared", headers=auth("agent-token")
+        )
+        assert created.status == 200, await created.text()
+        job_id = (await created.json())["job"]["job_id"]
+        for bad in ("inf", "-inf", "nan", "1e309", "1e9", "86401", "-1"):
+            resp = await client.get(
+                f"/v1/jobs/{job_id}",
+                headers=auth("agent-token"),
+                params={"wait": "true", "timeout": bad},
+            )
+            assert resp.status == 400, (bad, resp.status, await resp.text())
+        # Zero is a valid bounded wait that returns immediately.
+        ok = await client.get(
+            f"/v1/jobs/{job_id}",
+            headers=auth("agent-token"),
+            params={"wait": "true", "timeout": "0"},
+        )
+        assert ok.status == 200, await ok.text()
+        with pytest.raises(ValueError):
+            await gw.wait_job(job_id, timeout=float("inf"))
+        with pytest.raises(ValueError):
+            await gw.wait_job(job_id, timeout=1e9)
+    finally:
+        await client.close()
+        await gw.stop()

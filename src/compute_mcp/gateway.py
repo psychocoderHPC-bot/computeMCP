@@ -73,6 +73,7 @@ from .config import (
 from .enrollment import (
     APPROVED,
     PENDING,
+    EnrollmentBusy,
     EnrollmentError,
     EnrollmentManager,
     EnrollmentQueueFull,
@@ -156,6 +157,9 @@ CORRELATION_HEADER = "X-Correlation-ID"
 NEW_JSON_BODY_MAX_BYTES = 65536
 NEW_RESPONSE_MAX_BYTES = 262144
 DRAFT_RESPONSE_MAX_BYTES = 1048576
+# Upper bound for a single job-wait request.  Unbounded/non-finite wait values
+# would pin a gateway connection indefinitely (request DoS).
+JOB_WAIT_MAX_TIMEOUT = 86400.0
 _CORRELATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _AUDITED_SUFFIXES = (
     "/slurm-capabilities",
@@ -442,6 +446,48 @@ def _audit_request(
         "slurm_audit %s",
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
     )
+
+
+def _validated_job_wait_timeout(value: object) -> float:
+    """Validate a job-wait timeout: finite, non-negative and bounded."""
+    try:
+        timeout = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError("timeout must be a number") from None
+    if not math.isfinite(timeout):
+        raise ValueError("timeout must be finite")
+    if timeout < 0 or timeout > JOB_WAIT_MAX_TIMEOUT:
+        raise ValueError(
+            f"timeout must be between 0 and {JOB_WAIT_MAX_TIMEOUT:g} seconds"
+        )
+    return timeout
+
+
+def _snapshot_file(path: Path) -> tuple[bool, str, int | None]:
+    """Capture exact content, existence and mode for compensating rollback.
+
+    Reading bytes (then decoding UTF-8) preserves CRLF and trailing-newline
+    details that ``Path.read_text`` universal-newline handling would rewrite.
+    """
+    try:
+        mode = path.stat().st_mode & 0o777
+        return True, path.read_bytes().decode("utf-8"), mode
+    except FileNotFoundError:
+        return False, "", None
+
+
+def _restore_file_snapshot(path: Path, snapshot: tuple[bool, str, int | None]) -> None:
+    """Restore a file snapshot exactly (including removing a created file)."""
+    from .config import _atomic_write
+
+    existed, text, mode = snapshot
+    if existed:
+        _atomic_write(path, text, mode=mode)
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _policy_status(code: str | None) -> int:
@@ -1992,6 +2038,8 @@ class Gateway:
             ttl=config.server.enroll_ttl,
             max_pending=config.server.enroll_max_pending,
         )
+        # Serialize enrollment file mutation + reload across requests.
+        self._enrollment_lock = asyncio.Lock()
         # Per-job state lives outside TargetRuntime (which stays route state).
         # The store/quota/manager are created lazily so a deployment that never
         # uses jobs, and the existing single-container tests, touch no disk.
@@ -4339,7 +4387,16 @@ class Gateway:
                         **fields,
                     )
                 except TypeError:
-                    return None
+                    try:
+                        outcome = observe(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=None,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        return None
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -4427,9 +4484,19 @@ class Gateway:
                         **fields,
                     )
                 except TypeError:
-                    return jobcore.SchedulerObservation(
-                        status="unavailable", code="unsupported_capability"
-                    )
+                    try:
+                        outcome = observe(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=record.slurm_job_id,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        return jobcore.SchedulerObservation(
+                            status="unavailable",
+                            code="unsupported_capability",
+                        )
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -4536,9 +4603,18 @@ class Gateway:
                         **fields,
                     )
                 except TypeError:
-                    raise jobcore.JobError(
-                        "cancel unavailable: unsupported_capability"
-                    ) from None
+                    try:
+                        outcome = cancel(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=record.slurm_job_id,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        raise jobcore.JobError(
+                            "cancel unavailable: unsupported_capability"
+                        ) from None
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
@@ -8862,10 +8938,11 @@ class Gateway:
     async def wait_job(
         self, job_id: str, *, timeout: float = 30.0
     ) -> "jobcore.JobRecord":
+        wait_seconds = _validated_job_wait_timeout(timeout)
         manager = self._ensure_jobs()
         record = manager.store.load_record(job_id)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, float(timeout))
+        deadline = loop.time() + wait_seconds
         while record.state not in (jobcore.READY, jobcore.TERMINAL):
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -10164,6 +10241,7 @@ class Gateway:
         self._deny_alias_operation(name, client, "drafts")
         self._begin_audit(request, client, name, "drafts")
         client.require_admin()
+        self._require_policy_target_access(client, name)
         self._require_known_target(name)
         self._require_managed_slurm_target(name, "draft export")
         body = await _read_closed_json(request)
@@ -10213,6 +10291,7 @@ class Gateway:
             request, client, name, "draft-installer-apply" if apply else "draft-installer-preview"
         )
         client.require_admin()
+        self._require_policy_target_access(client, name)
         self._require_known_target(name)
         self._require_managed_slurm_target(name, "draft installer")
         body = await _read_closed_json(request)
@@ -10377,9 +10456,11 @@ class Gateway:
         record = self._authorized_job(client, job_id)
         if self._query_bool(request, "wait"):
             try:
-                timeout = float(request.query.get("timeout", "30"))
-            except (TypeError, ValueError):
-                raise web.HTTPBadRequest(text="'timeout' must be a number")
+                timeout = _validated_job_wait_timeout(
+                    request.query.get("timeout", "30")
+                )
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=f"'timeout' {exc}") from None
             record = await self.wait_job(record.job_id, timeout=timeout)
         else:
             record = await self.refresh_job_if_stale(record.job_id)
@@ -11046,50 +11127,85 @@ class Gateway:
         if pending.client_id in self.config.clients:
             self.enrollments.deny(request_id)
             raise ConfigError(f"client {pending.client_id!r} already exists")
+        # Claim the request before any file mutation or await so a concurrent
+        # approve/deny cannot race the writes or flip the request underneath us.
+        pending = self.enrollments.claim(request_id)
         # Mint the token with the same generator the CLI uses, so the hash is
         # consistent; the plaintext is written nowhere but returned later.
         from .auth import new_token
 
         token = new_token()
         token_path = self.config.token_file or str(Path(path).parent / "tokens.toml")
-        # Write the hash first: append_client re-validates the whole config, and
-        # a client with neither an inline token nor a token-file entry would be
-        # rejected.  If the config append then fails, drop the orphan hash.
-        append_token_hash(token_path, pending.client_id, token)
+        config_path = Path(path)
+        token_file = Path(token_path)
+        config_snapshot = _snapshot_file(config_path)
+        token_snapshot = _snapshot_file(token_file)
+        reloaded = False
         try:
-            if is_v2:
-                assert grants is not None
-                append_client(
-                    path,
-                    pending.client_id,
-                    (),
-                    pending.label,
-                    access=grants["access"],
-                    resource_limits=grants.get("resource_limits"),
-                    config_version=2,
-                )
-            else:
-                append_client(
-                    path,
-                    pending.client_id,
-                    pending.targets,
-                    pending.label,
-                    job_limits=job_limits,
-                )
+            async with self._enrollment_lock:
+                # Write the hash first: append_client re-validates the whole
+                # config, and a client with neither an inline token nor a
+                # token-file entry would be rejected.  Snapshot both files so
+                # any failure restores their exact prior bytes/mode.
+                append_token_hash(token_path, pending.client_id, token)
+                if is_v2:
+                    assert grants is not None
+                    append_client(
+                        path,
+                        pending.client_id,
+                        (),
+                        pending.label,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                        config_version=2,
+                    )
+                else:
+                    append_client(
+                        path,
+                        pending.client_id,
+                        pending.targets,
+                        pending.label,
+                        job_limits=job_limits,
+                    )
+                await self.reload()
+                reloaded = True
+                if is_v2:
+                    assert grants is not None
+                    self.enrollments.approve(
+                        request_id,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                    )
+                else:
+                    self.enrollments.approve(request_id, job_limits=job_limits)
         except Exception:
-            self._rollback_token(token_path, pending.client_id)
+            # Compensating rollback: restore the exact token file and config
+            # snapshot.  Restoring config first and token second is safe: both
+            # writes use atomic replace and any reload failure left the active
+            # config untouched.  If reload succeeded but a later step failed,
+            # best-effort reload the restored files back into active state.
+            try:
+                _restore_file_snapshot(config_path, config_snapshot)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "rollback of config for enrollment %s failed", request_id
+                )
+            try:
+                _restore_file_snapshot(token_file, token_snapshot)
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "rollback of token for enrollment %s failed", request_id
+                )
+            if reloaded or pending.client_id in self.config.clients:
+                # The active config was published (or the reload wrapper
+                # failed after publishing); reload the restored files back.
+                with contextlib.suppress(Exception):
+                    await self.reload()
             raise
-
-        await self.reload()
-        if is_v2:
-            assert grants is not None
-            self.enrollments.approve(
-                request_id,
-                access=grants["access"],
-                resource_limits=grants.get("resource_limits"),
-            )
-        else:
-            self.enrollments.approve(request_id, job_limits=job_limits)
+        finally:
+            # On success approve() cleared the claim; on failure release it so
+            # the request returns to a clean pending state.
+            self.enrollments.release_claim(request_id)
         pending.token = token
         log.info(
             "approved enrollment %s: client %r -> targets %s",
@@ -11098,24 +11214,6 @@ class Gateway:
             ", ".join(pending.targets) or "(none)",
         )
         return pending
-
-    @staticmethod
-    def _rollback_token(token_path: str, client_id: str) -> None:
-        """Best-effort removal of an orphan token entry after a failed append."""
-        try:
-            from .config import _atomic_write, _toml_quote
-
-            path = Path(token_path)
-            lines = path.read_text().splitlines()
-            out = [
-                line
-                for line in lines
-                if not line.strip().startswith(f"{_toml_quote(client_id)} =")
-                and not line.strip().startswith(f"{client_id} =")
-            ]
-            _atomic_write(path, "\n".join(out).rstrip("\n") + "\n", mode=0o600)
-        except Exception:  # noqa: BLE001
-            log.exception("rollback of token for %r failed", client_id)
 
     async def h_enroll_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -11198,6 +11296,8 @@ class Gateway:
                 request.match_info["request"],
                 **approve_kwargs,
             )
+        except EnrollmentBusy as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except EnrollmentError as exc:
             # An unknown or expired id, and a request already consumed, all
             # share one message after _expire(), so 404 is the honest status
@@ -11219,6 +11319,8 @@ class Gateway:
         client.require_admin()
         try:
             pending = self.enrollments.deny(request.match_info["request"])
+        except EnrollmentBusy as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except EnrollmentError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
         return web.json_response(

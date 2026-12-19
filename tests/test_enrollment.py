@@ -120,7 +120,9 @@ def test_e01_denied_request_persists_across_lookup_and_cannot_be_approved():
     mgr.deny(pending.request_id)
     assert mgr.get(pending.request_id, secret).status == DENIED
     assert mgr.get_by_id(pending.request_id).status == DENIED
-    assert [r.request_id for r in mgr.list_pending()] == [pending.request_id]
+    # Denied requests stay observable through their poll secret but are not
+    # returned as pending operator work.
+    assert mgr.list_pending() == []
     with pytest.raises(EnrollmentError):
         mgr.approve(pending.request_id, access={"hal": {}})
     assert pending.status == DENIED
@@ -619,3 +621,50 @@ def test_approve_v2_resource_limits_rejects_typos_and_unbounded_values():
         "max-total-cpus": 0,
         "max-total-memory": 512,
     }
+
+
+# -- terminal history bounding and live pending listing ----------------------
+
+def test_terminal_entries_are_bounded_and_not_listed_as_pending():
+    mgr = EnrollmentManager(max_pending=2)
+    for index in range(12):
+        pending, secret = mgr.create(f"deny-{index}", (), None, None)
+        assert [r.request_id for r in mgr.list_pending()] == [
+            pending.request_id
+        ]
+        mgr.deny(pending.request_id)
+        assert mgr.list_pending() == []
+        # The latest terminal status remains observable for a poll.
+        if index == 11:
+            assert mgr.get(pending.request_id, secret).status == DENIED
+        assert len(mgr._requests) <= 2
+    for index in range(12):
+        pending, secret = mgr.create(f"consume-{index}", (), None, None)
+        mgr.approve(pending.request_id)
+        assert [r.request_id for r in mgr.list_pending()] == [
+            pending.request_id
+        ]
+        assert mgr.consume(pending) is not None
+        assert mgr.list_pending() == []
+        if index == 11:
+            assert mgr.get(pending.request_id, secret).status == "consumed"
+        assert len(mgr._requests) <= 2
+
+
+def test_approved_request_is_live_with_status_and_claim_blocks_deny():
+    mgr = EnrollmentManager()
+    pending, _ = mgr.create("ci", ("hal",), None, None)
+    mgr.approve(pending.request_id)
+    live = mgr.list_pending()
+    assert [r.request_id for r in live] == [pending.request_id]
+    assert live[0].status == APPROVED
+
+    other, _ = mgr.create("ci2", ("hal",), None, None)
+    claimed = mgr.claim(other.request_id)
+    assert claimed is other
+    with pytest.raises(EnrollmentError):
+        mgr.claim(other.request_id)
+    with pytest.raises(EnrollmentError):
+        mgr.deny(other.request_id)
+    mgr.release_claim(other.request_id)
+    assert mgr.deny(other.request_id).status == DENIED
