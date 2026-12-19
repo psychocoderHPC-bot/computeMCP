@@ -1759,6 +1759,31 @@ def test_setup_v2_memory_renderers_round_trip_integer_mib(tmp_path):
     assert client_limits["max-active-jobs"] == 2
 
 
+@pytest.mark.parametrize("zero", [0, "0"])
+def test_setup_v2_client_resource_limits_zero_memory_rendered_quoted(zero):
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=None,
+        config_version=2,
+        client_resource_limits={
+            "rosi-site": {"max-total-memory": zero, "max-active-jobs": 2}
+        },
+    )
+    assert (
+        'resource_limits = { "rosi-site" = { "max-active-jobs" = 2, '
+        '"max-total-memory" = "0" } }'
+    ) in main_text
+    parsed = tomllib.loads(main_text)
+    limits = parsed["clients"]["alpaka"]["resource_limits"]["rosi-site"]
+    assert limits["max-total-memory"] == "0"
+    assert limits["max-active-jobs"] == 2
+
+
 def test_setup_target_node_memory_integer_round_trips(tmp_path):
     answers = TargetAnswers(
         name="rosi",

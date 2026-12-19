@@ -122,10 +122,6 @@ LEGACY_POLICY_CLIENT_KEYS = frozenset(
     }
 )
 LEGACY_POLICY_ROOT_TABLES = frozenset({"resource_pools"})
-# Compatibility aliases for code/tests still referencing the old names.
-NEW_SLURM_KEYS = LEGACY_POLICY_SLURM_KEYS
-NEW_TARGET_KEYS = LEGACY_POLICY_TARGET_KEYS
-NEW_CLIENT_KEYS = LEGACY_POLICY_CLIENT_KEYS
 
 # Opt-in schema version.  ``config-version = 2`` in the entry file selects the
 # queue-local environment schema; absent version keeps the historical parser
@@ -2658,6 +2654,69 @@ def _validate_canonical_deployment_path(value: object, where: str) -> str:
     return normalized
 
 
+def _validate_canonical_host_home(value: object, where: str) -> str:
+    """Validate a canonical v2 ``container.host_home`` path.
+
+    Absolute values follow the same canonical safe-path policy as deployment
+    roots.  The documented ``$HOME/...`` and ``~/...`` spellings remain valid
+    (the setup templates emit them), with the same component and trailing-slash
+    rules so equivalent spellings normalize to one deployment identity.
+    """
+    if isinstance(value, str):
+        root: str | None = None
+        if value == "$HOME" or value.startswith("$HOME/"):
+            root = "$HOME"
+        elif value == "~" or value.startswith("~/"):
+            root = "~"
+        if root is not None:
+            if len(value) > 1024:
+                raise ConfigError(f"{where} is too long")
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                raise ConfigError(f"{where} contains a control character")
+            suffix = value[len(root) :]
+            if suffix:
+                if suffix.endswith("//"):
+                    raise ConfigError(f"{where} is not a canonical path")
+                if suffix.endswith("/"):
+                    suffix = suffix[:-1]
+                    if not suffix:
+                        return root
+                if (
+                    not suffix.startswith("/")
+                    or not _V2_SAFE_PATH_RE.match(suffix)
+                ):
+                    raise ConfigError(f"{where} must be an absolute safe path")
+                parts = suffix.split("/")[1:]
+                if any(part in ("", ".", "..") for part in parts):
+                    raise ConfigError(f"{where} is not a canonical path")
+            return root + suffix
+    return _validate_canonical_deployment_path(value, where)
+
+
+def _normalize_canonical_clean_home(value: object, where: str) -> str | None:
+    """Validate and normalize a canonical target ``clean_home`` sub-path.
+
+    This mirrors the gateway ``_resolve_clean_home`` rules so the value loaded
+    and hashed into the policy revision/deployment identity is already the
+    canonical relative path the helper consumes: leading ``/`` is stripped,
+    empty and ``.`` components are dropped, and ``..`` is rejected.  Legacy
+    (non-canonical-v2) targets keep their historical validation unchanged.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where} must name a directory")
+    text = value.strip()
+    if text.startswith("/"):
+        text = text[1:]
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts:
+        raise ConfigError(f"{where} must name a directory")
+    if any(part == ".." for part in parts):
+        raise ConfigError(f"{where} must not contain '..'")
+    return "/".join(parts)
+
+
 def _require_canonical_slurm_container(
     name: str, container: ContainerConfig | None
 ) -> None:
@@ -4875,18 +4934,29 @@ def _load_target_v2_canonical(
     if not native_access:
         # Validate and normalize canonical deployment roots before queues and
         # policy are built; preview later reuses the same safe-path policy.
-        if container is not None and container.storage_root is not None:
-            normalized_root = _validate_canonical_deployment_path(
-                container.storage_root,
-                f"targets.{name}.container storage-root",
-            )
-            container = replace(container, storage_root=normalized_root)
+        if container is not None:
+            if container.storage_root is not None:
+                normalized_root = _validate_canonical_deployment_path(
+                    container.storage_root,
+                    f"targets.{name}.container storage-root",
+                )
+                container = replace(container, storage_root=normalized_root)
+            if container.host_home is not None:
+                normalized_host_home = _validate_canonical_host_home(
+                    container.host_home,
+                    f"targets.{name}.container.host_home",
+                )
+                container = replace(container, host_home=normalized_host_home)
         _require_canonical_slurm_container(name, container)
         if home_base is not None:
             home_base = _validate_canonical_deployment_path(
                 home_base, f"targets.{name}.home_base"
             )
             common["home_base"] = home_base
+        clean_home = _normalize_canonical_clean_home(
+            common.get("clean_home"), f"targets.{name}.clean_home"
+        )
+        common["clean_home"] = clean_home
     bundle = common["bundle"]
     recipes = _load_environment_recipes_v2(name, value.get("environments"))
     queues = _load_queues_v2(
@@ -6164,6 +6234,108 @@ def _find_include_array_close(
     raise ConfigError(f"{path}: unterminated include array")
 
 
+def _ensure_include_trailing_comma(text: str, path: Path) -> str:
+    """Return ``text`` with a comma after the last root include element.
+
+    ``tomlkit`` appends after trailing standalone comment trivia without adding
+    the separator required by TOML when the original last element had no
+    trailing comma.  Inserting that comma into the source before parsing keeps
+    comments in place and lets the TOML-aware edit produce a valid array.
+    """
+    lines = text.splitlines(keepends=True)
+    start = _find_root_include_line(lines)
+    if start is None:
+        return text
+    close_line, close_col = _find_include_array_close(lines, start, path)
+    offsets: list[int] = []
+    total = 0
+    for line in lines:
+        offsets.append(total)
+        total += len(line)
+    begin = offsets[start] + lines[start].find("=") + 1
+    end = offsets[close_line] + close_col
+    basic = literal = basic3 = literal3 = False
+    last_index: int | None = None
+    last_char: str | None = None
+    cursor = begin
+    while cursor < end:
+        char = text[cursor]
+        if basic3:
+            if text.startswith('"""', cursor):
+                basic3 = False
+                cursor += 3
+                last_index, last_char = cursor - 1, '"'
+                continue
+            if char == "\\":
+                cursor += 2
+                last_index, last_char = cursor - 1, text[cursor - 1]
+                continue
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if literal3:
+            if text.startswith("'''", cursor):
+                literal3 = False
+                cursor += 3
+                last_index, last_char = cursor - 1, "'"
+                continue
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if basic:
+            if char == "\\":
+                cursor += 2
+                last_index, last_char = cursor - 1, text[cursor - 1]
+                continue
+            if char == '"':
+                basic = False
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if literal:
+            if char == "'":
+                literal = False
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if char == "#":
+            newline = text.find("\n", cursor, end)
+            if newline == -1:
+                break
+            cursor = newline + 1
+            continue
+        if text.startswith('"""', cursor):
+            basic3 = True
+            last_index, last_char = cursor + 2, '"'
+            cursor += 3
+            continue
+        if text.startswith("'''", cursor):
+            literal3 = True
+            last_index, last_char = cursor + 2, "'"
+            cursor += 3
+            continue
+        if char == '"':
+            basic = True
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if char == "'":
+            literal = True
+            last_index, last_char = cursor, char
+            cursor += 1
+            continue
+        if char in " \t\r\n":
+            cursor += 1
+            continue
+        last_index, last_char = cursor, char
+        cursor += 1
+    if last_index is None or last_char == ",":
+        return text
+    if last_char not in ('"', "'"):
+        return text
+    return text[: last_index + 1] + "," + text[last_index + 1 :]
+
+
 def append_include(config_path: str | Path, include_entry: str) -> None:
     """Add one path to the top-level ``include`` list, preserving the file.
 
@@ -6187,8 +6359,11 @@ def append_include(config_path: str | Path, include_entry: str) -> None:
     if include_entry in current:
         return
 
+    prepared = original
+    if current:
+        prepared = _ensure_include_trailing_comma(original, path)
     try:
-        document = tomlkit.parse(original)
+        document = tomlkit.parse(prepared)
     except Exception as exc:
         raise ConfigError(f"{path}: malformed TOML: {exc}") from exc
     try:
@@ -6238,6 +6413,20 @@ def _toml_inline(value: object) -> str:
             + " }"
         )
     raise ConfigError(f"cannot render value of type {type(value).__name__} in TOML")
+
+
+def _render_resource_limits_inline(limits: Mapping[str, int]) -> str:
+    """Render one resource-limit table inline with zero memory quoted.
+
+    Zero ``max-total-memory`` is an explicit deny dimension and is emitted as
+    the quoted string ``"0"``; positive limits keep the integer MiB form used
+    by the client-append writers.
+    """
+    rendered = {
+        key: ("0" if key == "max-total-memory" and value == 0 else value)
+        for key, value in sorted(limits.items())
+    }
+    return _toml_inline(rendered)
 
 
 def _normalize_append_slurm_grants(
@@ -6298,7 +6487,7 @@ def _normalize_append_slurm_grants(
             normalized_rl[pool] = inner
         if normalized_rl:
             rendered = ", ".join(
-                f"{_toml_quote(p)} = {_toml_inline(dict(sorted(v.items())))}"
+                f"{_toml_quote(p)} = {_render_resource_limits_inline(v)}"
                 for p, v in sorted(normalized_rl.items())
             )
             lines.append(f"resource_limits = {{ {rendered} }}")

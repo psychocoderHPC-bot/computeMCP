@@ -39,6 +39,8 @@ from compute_mcp.slurm_policy import (
     QueueProfile,
     StalePolicy,
     StubQueue,
+    deployment_digest_for,
+    deployment_identity_for,
     effective_queue_max_jobs,
     effective_target_max_jobs,
     environment_limit,
@@ -2982,6 +2984,158 @@ def test_v2_canonical_deployment_paths_normalize_trailing_slash():
     target = parse_config(raw).targets["site"]
     assert target.container.storage_root == "/scratch/operator/computemcp"
     assert target.home_base == "/scratch/operator/homes"
+
+
+def _canonical_identity(config):
+    target = config.targets["site"]
+    profile = config.policy_snapshot.targets["site"].queues["q1"]
+    return (
+        config.policy_snapshot.revision,
+        deployment_identity_for(target, profile, "dev"),
+        deployment_digest_for(target, profile, "dev"),
+    )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "work/clean",
+        "/work/clean",
+        "work/./clean",
+        "//work/./clean/",
+        " /work/clean ",
+    ],
+)
+def test_v2_canonical_clean_home_normalized_into_revision_and_digest(spelling):
+    baseline = _v2_raw()
+    baseline["targets"]["site"]["clean_home"] = "work/clean"
+    base_config = parse_config(baseline)
+    assert base_config.targets["site"].clean_home == "work/clean"
+    base_revision, base_identity, base_digest = _canonical_identity(base_config)
+    assert base_identity["clean_home"] == "work/clean"
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["clean_home"] = spelling
+    config = parse_config(raw)
+    assert config.targets["site"].clean_home == "work/clean"
+    revision, identity, digest = _canonical_identity(config)
+    assert revision == base_revision
+    assert identity["clean_home"] == "work/clean"
+    assert digest == base_digest
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["../escape", "work/../escape", "a/./../b", ".."],
+)
+def test_v2_canonical_clean_home_rejects_traversal(spelling):
+    raw = _v2_raw()
+    raw["targets"]["site"]["clean_home"] = spelling
+    with pytest.raises(ConfigError, match="clean_home"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize("spelling", ["/", ".", "/./", "  "])
+def test_v2_canonical_clean_home_rejects_empty_target(spelling):
+    raw = _v2_raw()
+    raw["targets"]["site"]["clean_home"] = spelling
+    with pytest.raises(ConfigError, match="clean_home"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize("spelling", ["/srv/home", "/srv/home/"])
+def test_v2_canonical_host_home_normalized_into_revision_and_digest(spelling):
+    baseline = _v2_raw()
+    baseline["targets"]["site"]["container"]["host-home"] = "/srv/home"
+    base_config = parse_config(baseline)
+    assert base_config.targets["site"].container.host_home == "/srv/home"
+    base_revision, base_identity, base_digest = _canonical_identity(base_config)
+    assert base_identity["host_home"] == "/srv/home"
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["host-home"] = spelling
+    config = parse_config(raw)
+    assert config.targets["site"].container.host_home == "/srv/home"
+    revision, identity, digest = _canonical_identity(config)
+    assert revision == base_revision
+    assert identity["host_home"] == "/srv/home"
+    assert digest == base_digest
+
+
+def test_v2_canonical_host_home_home_prefix_normalized_into_identity():
+    baseline = _v2_raw()
+    baseline["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp/rosi/home"
+    )
+    base_config = parse_config(baseline)
+    assert (
+        base_config.targets["site"].container.host_home
+        == "$HOME/computemcp/rosi/home"
+    )
+    base_revision, base_identity, base_digest = _canonical_identity(base_config)
+
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "$HOME/computemcp/rosi/home/"
+    )
+    config = parse_config(raw)
+    assert (
+        config.targets["site"].container.host_home
+        == "$HOME/computemcp/rosi/home"
+    )
+    revision, identity, digest = _canonical_identity(config)
+    assert revision == base_revision
+    assert identity["host_home"] == base_identity["host_home"]
+    assert digest == base_digest
+
+    tilde = _v2_raw()
+    tilde["targets"]["site"]["container"]["host-home"] = (
+        "~/computemcp/rosi/home/"
+    )
+    tilde_config = parse_config(tilde)
+    assert (
+        tilde_config.targets["site"].container.host_home
+        == "~/computemcp/rosi/home"
+    )
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "relative/home",
+        "/srv/../home",
+        "/srv/./home",
+        "/srv//home",
+        "/srv/home//",
+        "/srv/$HOME",
+        "/srv/home\n",
+    ],
+)
+def test_v2_canonical_host_home_rejects_unsafe_or_noncanonical(spelling):
+    raw = _v2_raw()
+    raw["targets"]["site"]["container"]["host-home"] = spelling
+    with pytest.raises(ConfigError, match="host_home"):
+        parse_config(raw)
+
+
+def test_v2_append_client_zero_resource_limit_memory_rendered_quoted(tmp_path):
+    path = _example_copy(tmp_path)
+    append_client(
+        path,
+        "newci",
+        (),
+        access={"rosi": {"max-jobs": 1}},
+        resource_limits={
+            "rosi-site": {"max-total-memory": 0, "max-active-jobs": 1}
+        },
+        config_version=2,
+    )
+    text = path.read_text()
+    assert '"max-total-memory" = "0"' in text
+    loaded = load_config(path)
+    limits = loaded.clients["newci"].slurm_policy.resource_limits["rosi-site"]
+    assert limits["max-total-memory"] == 0
+    assert limits["max-active-jobs"] == 1
 
 
 def _shared_create_valid_raw() -> dict:

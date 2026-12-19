@@ -1346,6 +1346,72 @@ async def test_v2_draft_installer_preview_apply_idempotent_rollback_and_trust(tm
     assert "rosi-v100" in load_config(script_config).targets
 
 
+async def test_v2_draft_zero_partition_memory_limit_preview_export_installer(tmp_path):
+    raw = raw_without_hooks()
+    raw["resource_pools"]["rosi-site"]["partitions"] = {
+        "gpu-v100-int": {"max-total-memory": "0"}
+    }
+    env = make_v2_env(tmp_path / "env", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-v100",
+        association={"account": "project123", "qos": "normal"},
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert full.installer is not None
+    pool_raw = draft_module._resource_pool_to_raw(
+        env.snapshot.pools["rosi-site"]
+    )
+    assert pool_raw["max-total-memory"] == "8192000M"
+    assert pool_raw["partitions"]["gpu-v100-int"]["max-total-memory"] == "0"
+
+    validation = await env.service.validate_offline(
+        draft,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert validation["syntax_ok"] is True
+    assert validation["plan_valid"] is True
+    assert validation["issues"] == []
+
+    exported_rev, exported = env.service.export_artifacts(
+        draft.draft_id,
+        source_target="rosi",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert exported_rev.revision == 1
+    assert exported.toml_fragment == full.toml_fragment
+
+    root_dir = tmp_path / "installer"
+    root_dir.mkdir()
+    config_path = root_dir / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    revision = str(load_config(config_path).policy_snapshot.revision)
+    preview = installer_preview(
+        config_path,
+        full.toml_fragment,
+        target_name="rosi-v100",
+        expected_revision=revision,
+        redacted=True,
+    )
+    assert preview.status == "ready"
+    assert preview.validated is True
+    assert not (root_dir / "systems").exists()
+
+
 async def test_v2_test_only_environment_selector_hidden_env_and_draft_roundtrip(tmp_path):
     env = make_v2_env(tmp_path)
     passed = await env.service.test_queue(

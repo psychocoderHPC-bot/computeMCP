@@ -1059,13 +1059,20 @@ def _test_policy_to_raw(policy: TestPolicy) -> dict[str, object]:
     return raw
 
 
+def _render_limit_memory_mib(value: int) -> str:
+    """Render a limit memory ceiling: zero is the explicit ``"0"`` deny."""
+    return "0" if value == 0 else f"{value}M"
+
+
 def _resource_pool_to_raw(pool: ResourcePoolPolicy) -> dict[str, object]:
     raw: dict[str, object] = {
         "max-active-jobs": pool.max_active_jobs,
         "max-total-nodes": pool.max_total_nodes,
         "max-total-gpus": pool.max_total_gpus,
         "max-total-cpus": pool.max_total_cpus,
-        "max-total-memory": f"{pool.max_total_memory_mib}M",
+        "max-total-memory": _render_limit_memory_mib(
+            pool.max_total_memory_mib
+        ),
         "max-submissions-per-minute": pool.max_submissions_per_minute,
         "max-inspections-per-minute": pool.max_inspections_per_minute,
         "max-tests-per-minute": pool.max_tests_per_minute,
@@ -1083,7 +1090,9 @@ def _resource_pool_to_raw(pool: ResourcePoolPolicy) -> dict[str, object]:
             if limits.max_total_cpus is not None:
                 entry["max-total-cpus"] = limits.max_total_cpus
             if limits.max_total_memory_mib is not None:
-                entry["max-total-memory"] = f"{limits.max_total_memory_mib}M"
+                entry["max-total-memory"] = _render_limit_memory_mib(
+                    limits.max_total_memory_mib
+                )
             parts[partition] = entry
         raw["partitions"] = parts
     return raw

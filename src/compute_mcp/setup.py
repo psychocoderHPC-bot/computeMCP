@@ -47,6 +47,7 @@ from .config import (
     ROOT_MODES,
     ConfigError,
     _atomic_write,
+    _render_resource_limits_inline,
     _toml_inline,
     _toml_key_path,
     _toml_quote,
@@ -3142,7 +3143,7 @@ def _render_client_resource_limits_lines(
     if not normalized:
         return []
     rendered = ", ".join(
-        f"{_toml_quote(pool)} = {_toml_inline(dict(sorted(table.items())))}"
+        f"{_toml_quote(pool)} = {_render_resource_limits_inline(table)}"
         for pool, table in sorted(normalized.items())
     )
     return [f"resource_limits = {{ {rendered} }}"]

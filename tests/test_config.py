@@ -1958,6 +1958,32 @@ def test_append_include_multiline_without_trailing_comma(tmp_path, include_text)
     assert reparsed["include"] == ["systems/a.toml", "systems/b.toml"]
 
 
+def test_append_include_standalone_comment_after_unterminated_last_element(tmp_path):
+    from compute_mcp.config import append_include, load_config
+
+    path = _include_base(
+        tmp_path, 'include=[\n  "systems/a.toml"\n  # keep\n]\n\n'
+    )
+    append_include(path, "systems/b.toml")
+    text = path.read_text()
+    assert "# keep" in text
+    assert tomllib.loads(text)["include"] == [
+        "systems/a.toml",
+        "systems/b.toml",
+    ]
+    assert set(load_config(path).targets) == {"a", "b"}
+
+
+def test_removed_new_legacy_key_compat_aliases_absent():
+    import compute_mcp.config as config_module
+
+    for name in ("NEW_SLURM_KEYS", "NEW_TARGET_KEYS", "NEW_CLIENT_KEYS"):
+        assert not hasattr(config_module, name)
+    assert config_module.LEGACY_POLICY_SLURM_KEYS
+    assert config_module.LEGACY_POLICY_TARGET_KEYS
+    assert config_module.LEGACY_POLICY_CLIENT_KEYS
+
+
 def test_append_include_reverts_on_invalid(tmp_path):
     from compute_mcp.config import ConfigError, append_include
 
