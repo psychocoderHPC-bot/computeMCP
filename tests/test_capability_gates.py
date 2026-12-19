@@ -1,0 +1,541 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Deployed-manifest capability and parser-version gate tests."""
+
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from compute_mcp import jobs
+from compute_mcp.bundle import (
+    MAX_HELPER_RESPONSE_BYTES,
+    BundleError,
+    SlurmOpsTransport,
+    load_bundle,
+    read_deployed_manifest,
+)
+from compute_mcp.config import parse_config
+from compute_mcp.gateway import Gateway
+from compute_mcp.slurm_draft import _capability_allows_test_async
+from compute_mcp.slurm_policy import PolicyError
+
+from test_gateway_multijob import managed_raw
+
+
+def _shipped_bundle_dir() -> Path:
+    return (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "compute_mcp"
+        / "bundles"
+        / "computemcp-slurm"
+    )
+
+
+def _deploy_dir(tmp_path: Path, mutate=None) -> Path:
+    dest = tmp_path / "deployed-bundle"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_shipped_bundle_dir(), dest)
+    if mutate is not None:
+        manifest_path = dest / "bundle-manifest.json"
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mutate(raw)
+        manifest_path.write_text(
+            json.dumps(raw, sort_keys=True), encoding="utf-8"
+        )
+    return dest
+
+
+def _target_config(tmp_path: Path, deploy_dir: Path):
+    raw = managed_raw()
+    raw["targets"]["rosi"]["bundle"] = {
+        "source": "computemcp-container",
+        "deploy-dir": str(deploy_dir),
+    }
+    return parse_config(copy.deepcopy(raw))
+
+
+async def _noop_runner(*args, **kwargs):
+    raise AssertionError("capability gate must fail before helper dispatch")
+
+
+def _record() -> jobs.JobRecord:
+    return jobs.JobRecord(
+        job_id="job-" + "a" * 32,
+        request_id="req-r4d-1",
+        owner_client_id="A",
+        target="rosi",
+        kind="private",
+        partition="gpu-debug",
+        slurm_job_id="42",
+        correlation_token="cmcp-r4d-token",
+        cluster="testcluster",
+        state=jobs.PENDING,
+    )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("managed_binding_v1"),
+        lambda raw: raw.__setitem__("managed_binding_v1", False),
+    ],
+)
+async def test_old_deployed_manifest_missing_or_false_capability_rejected(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+
+    # Local packaged manifest still advertises the new capability.
+    local = transport.capabilities(target)
+    assert local.available is True
+    assert local.managed_binding_v1 is True
+    assert local.stdout_stderr_separated is True
+
+    # The deployed manifest at deploy-dir is authoritative; a manifest missing
+    # a required current capability is rejected as unavailable, never trusted.
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.managed_binding_v1 is False
+    assert deployed.available is False
+    assert deployed.operations == frozenset()
+
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        observation = await gw._managed_observe_dispatch(_record())
+        assert observation.status == "unavailable"
+        assert observation.code == "unsupported_capability"
+        with pytest.raises(jobs.JobError, match="unsupported_capability"):
+            await gw._managed_cancel_dispatch(_record())
+    finally:
+        await gw.stop()
+
+
+async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
+    tmp_path, monkeypatch
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+
+    async def local_runner(*args, **kwargs):
+        raise AssertionError("capability checks must not run helper argv")
+
+    local = SlurmOpsTransport(
+        target, helper_runner=local_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await local.deployed_capabilities(target)
+    assert deployed.available is True
+    assert deployed.managed_binding_v1 is True
+    assert deployed.stdout_stderr_separated is True
+    assert deployed.test_only_estimate is True
+    assert deployed.build_manifest_v2 is True
+    assert deployed.parser_versions["sbatch"] == "sbatch-delimited-v1"
+    assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v3"
+
+    allowed, expected_parser = await _capability_allows_test_async(
+        local, target
+    )
+    assert allowed is True
+    assert expected_parser == "sbatch-delimited-v1"
+
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=local
+    )
+    try:
+        assert await gw._managed_binding_capability(target) is True
+        await gw._require_build_manifest_support(
+            "rosi", SimpleNamespace(environment="development")
+        )
+    finally:
+        await gw.stop()
+
+    # Remote manifest read over the route connection returns old capabilities.
+    old_manifest = copy.deepcopy(json.loads(manifest_bytes))
+    old_manifest.pop("managed_binding_v1")
+    old_bytes = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
+
+    class _RemoteConn:
+        def __init__(self, payload: bytes):
+            self.payload = payload
+            self.commands: list[str] = []
+
+        async def run(self, command, **kwargs):
+            self.commands.append(command)
+            return SimpleNamespace(
+                exit_status=0, stdout=self.payload, stderr=b""
+            )
+
+    conn = _RemoteConn(old_bytes)
+    remote = SlurmOpsTransport(
+        target, connection=conn, deploy_dir="/remote/bundle"
+    )
+    remote_local = remote.capabilities(target)
+    assert remote_local.managed_binding_v1 is True
+    remote_deployed = await remote.deployed_capabilities(target)
+    assert remote_deployed.managed_binding_v1 is False
+    assert conn.commands == [
+        f"head -c {MAX_HELPER_RESPONSE_BYTES + 1} -- "
+        "/remote/bundle/bundle-manifest.json"
+    ]
+
+    # Missing/corrupt deployed manifest fails closed for required gates.
+    class _MissingConn:
+        async def run(self, command, **kwargs):
+            return SimpleNamespace(
+                exit_status=1, stdout=b"", stderr=b"No such file"
+            )
+
+    missing = SlurmOpsTransport(
+        target, connection=_MissingConn(), deploy_dir="/remote/bundle"
+    )
+    missing_caps = await missing.deployed_capabilities(target)
+    assert missing_caps.available is False
+    assert missing_caps.reason == "unsupported_capability"
+    assert missing_caps.operations == frozenset()
+
+
+class _ReusableConn:
+    """Connection double with an explicitly controllable cache identity."""
+
+    def __init__(self, payload: bytes | None = None, *, missing: bool = False):
+        self.payload = payload
+        self.missing = missing
+        self.commands: list[str] = []
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        if self.missing:
+            return SimpleNamespace(
+                exit_status=1, stdout=b"", stderr=b"No such file"
+            )
+        return SimpleNamespace(
+            exit_status=0, stdout=self.payload, stderr=b""
+        )
+
+
+@pytest.mark.parametrize("first_kind", ["old_manifest", "missing"])
+async def test_deployed_manifest_cache_does_not_alias_reused_connection_id(
+    tmp_path, monkeypatch, first_kind
+):
+    import builtins
+    import gc
+
+    from compute_mcp import bundle as bundle_module
+
+    deploy_dir = _deploy_dir(tmp_path)
+    manifest_bytes = (deploy_dir / "bundle-manifest.json").read_bytes()
+    old_manifest = json.loads(manifest_bytes)
+    old_manifest.pop("managed_binding_v1")
+    old_bytes = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+
+    real_id = builtins.id
+
+    def colliding_id(obj):
+        if isinstance(obj, _ReusableConn):
+            return 424242
+        return real_id(obj)
+
+    monkeypatch.setattr(bundle_module, "id", colliding_id, raising=False)
+    box: dict[str, object] = {}
+    transport = SlurmOpsTransport(
+        target,
+        connection_provider=lambda _target: box.get("conn"),
+        deploy_dir="/remote/bundle",
+    )
+    first = _ReusableConn(
+        old_bytes if first_kind == "old_manifest" else None,
+        missing=first_kind == "missing",
+    )
+    box["conn"] = first
+    first_caps = await transport.deployed_capabilities(target)
+    if first_kind == "old_manifest":
+        assert first_caps.available is False
+        assert first_caps.managed_binding_v1 is False
+        assert first_caps.operations == frozenset()
+    else:
+        assert first_caps.available is False
+        assert first_caps.reason == "unsupported_capability"
+    assert len(first.commands) == 1
+
+    # Drop the old connection so its address may be recycled; the second
+    # connection gets the same forced id and must not see the cached result.
+    del first
+    box["conn"] = None
+    gc.collect()
+    second = _ReusableConn(manifest_bytes)
+    box["conn"] = second
+    second_caps = await transport.deployed_capabilities(target)
+    assert second_caps.available is True
+    assert second_caps.managed_binding_v1 is True
+    assert len(second.commands) == 1
+
+    # A repeat read on the same live connection still uses the cache.
+    repeat = await transport.deployed_capabilities(target)
+    assert repeat.available is True
+    assert repeat.managed_binding_v1 is True
+    assert len(second.commands) == 1
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("build_manifest_v2"),
+        lambda raw: raw.__setitem__("build_manifest_v2", False),
+    ],
+)
+async def test_old_deployed_manifest_blocks_new_build_and_test_only(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        with pytest.raises(PolicyError) as excinfo:
+            await gw._require_build_manifest_support(
+                "rosi", SimpleNamespace(environment="development")
+            )
+        assert excinfo.value.code == "unsupported_capability"
+    finally:
+        await gw.stop()
+
+    deploy_test = _deploy_dir(
+        tmp_path / "test-only", lambda raw: raw.__setitem__("test_only_estimate", False)
+    )
+    cfg2 = _target_config(tmp_path / "cfg2", deploy_test)
+    transport2 = SlurmOpsTransport(
+        cfg2.targets["rosi"],
+        helper_runner=_noop_runner,
+        deploy_dir=str(deploy_test),
+    )
+    allowed, expected = await _capability_allows_test_async(
+        transport2, cfg2.targets["rosi"]
+    )
+    assert allowed is False
+    assert expected is None
+
+
+async def test_deployed_manifest_remote_read_bounds_oversized_payload(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    valid = (deploy_dir / "bundle-manifest.json").read_bytes()
+    assert len(valid) < MAX_HELPER_RESPONSE_BYTES
+    oversized = valid + b" " * (
+        MAX_HELPER_RESPONSE_BYTES + 1 - len(valid)
+    )
+    assert len(oversized) == MAX_HELPER_RESPONSE_BYTES + 1
+    limit = MAX_HELPER_RESPONSE_BYTES + 1
+    expected_command = (
+        f"head -c {limit} -- /remote/bundle/bundle-manifest.json"
+    )
+
+    class _BoundedConn:
+        def __init__(self, payload: bytes):
+            self.payload = payload
+            self.commands: list[str] = []
+            self.returned = 0
+
+        async def run(self, command, **kwargs):
+            self.commands.append(command)
+            assert not command.startswith("cat "), command
+            assert command == expected_command, command
+            data = self.payload[:limit]
+            self.returned = len(data)
+            return SimpleNamespace(
+                exit_status=0, stdout=data, stderr=b""
+            )
+
+    conn = _BoundedConn(oversized)
+    with pytest.raises(BundleError, match="oversized"):
+        await read_deployed_manifest(conn, "/remote/bundle")
+    assert conn.returned == limit
+
+    target = _target_config(tmp_path, deploy_dir).targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, connection=conn, deploy_dir="/remote/bundle"
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    assert conn.commands == [expected_command, expected_command]
+
+
+async def test_deployed_manifest_parser_version_mismatch_fails_closed(tmp_path):
+    deploy_dir = _deploy_dir(
+        tmp_path,
+        lambda raw: raw.__setitem__(
+            "parser_version", "computemcp-slurm-ops-parser-v1"
+        ),
+    )
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    allowed, expected = await _capability_allows_test_async(transport, target)
+    assert allowed is False
+    assert expected is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.__setitem__(
+            "renderer_revision", "computemcp-slurm-renderer-v0"
+        ),
+        lambda raw: raw["inspect_kinds"].remove("accounting"),
+    ],
+    ids=["stale-renderer", "inspect-kinds"],
+)
+async def test_deployed_manifest_renderer_or_inspect_contract_mismatch(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    allowed, expected = await _capability_allows_test_async(transport, target)
+    assert allowed is False
+    assert expected is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("stdout_stderr_separated"),
+        lambda raw: raw.__setitem__("stdout_stderr_separated", False),
+    ],
+)
+async def test_old_deployed_manifest_blocks_stdout_stderr_gate(tmp_path, mutate):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.stdout_stderr_separated is False
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        with pytest.raises(PolicyError) as excinfo:
+            await gw._require_stdout_stderr_capability("rosi")
+        assert excinfo.value.code == "unsupported_capability"
+    finally:
+        await gw.stop()
+
+
+async def test_deployed_manifest_parser_versions_mismatch_fails_closed(tmp_path):
+    deploy_dir = _deploy_dir(
+        tmp_path,
+        lambda raw: raw["parser_versions"].__setitem__(
+            "squeue_binding", "squeue-binding-v1"
+        ),
+    )
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+
+
+def test_test_only_result_parser_version_mismatch_is_unsupported():
+    from compute_mcp.slurm_draft import _map_remote_result
+
+    good = SimpleNamespace(
+        status="ok",
+        code="test_passed",
+        records=(),
+        parser_version="sbatch-delimited-v1",
+    )
+    bad = SimpleNamespace(
+        status="ok",
+        code="test_passed",
+        records=(),
+        parser_version="sbatch-delimited-v0",
+    )
+    digest = "sha256:" + "0" * 64
+    assert _map_remote_result(
+        good,
+        plan_digest=digest,
+        now=0.0,
+        expected_parser_version="sbatch-delimited-v1",
+    ).status == "passed"
+    rejected = _map_remote_result(
+        bad,
+        plan_digest=digest,
+        now=0.0,
+        expected_parser_version="sbatch-delimited-v1",
+    )
+    assert rejected.status == "unsupported"
+    assert rejected.diagnostics[0]["code"] == "unsupported_capability"
+
+
+async def test_capability_helpers_fail_closed_after_target_removed_reload(tmp_path):
+    import dataclasses
+
+    deploy_dir = _deploy_dir(tmp_path)
+    cfg = _target_config(tmp_path, deploy_dir)
+    transport = SlurmOpsTransport(
+        cfg.targets["rosi"],
+        helper_runner=_noop_runner,
+        deploy_dir=str(deploy_dir),
+    )
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        await gw.apply_config(dataclasses.replace(cfg, targets={}))
+        plan = SimpleNamespace(environment="development")
+        for call in (
+            gw._require_environment_support("rosi", plan),
+            gw._require_build_manifest_support("rosi", plan),
+            gw._require_stdout_stderr_capability("rosi"),
+        ):
+            with pytest.raises(PolicyError) as excinfo:
+                await call
+            assert excinfo.value.code in {
+                "stale_policy",
+                "unsupported",
+                "unsupported_capability",
+            }
+    finally:
+        await gw.stop()

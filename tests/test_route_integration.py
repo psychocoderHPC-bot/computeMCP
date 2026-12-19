@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 import os
 import shlex
+import socket
 
 import pytest
 
@@ -54,6 +55,38 @@ pytestmark = pytest.mark.skipif(
 # Bound every operation so a regression fails fast instead of hanging.
 CONNECT_TIMEOUT = 10.0
 RUN_TIMEOUT = 5.0
+
+
+def _free_port_block(width):
+    """Return the base of ``width`` currently free consecutive loopback ports."""
+    for _ in range(200):
+        with socket.socket() as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            base = probe_sock.getsockname()[1]
+        if base + width - 1 > 65535:
+            continue
+        held = []
+        try:
+            for port in range(base, base + width):
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", port))
+                held.append(sock)
+        except OSError:
+            continue
+        finally:
+            for sock in held:
+                sock.close()
+        return base
+    raise RuntimeError("no free loopback port block available")
+
+
+def _test_ssh_config():
+    """Use a dynamically free loopback port range instead of the production one."""
+    base = _free_port_block(16)
+    return SSHConfig(
+        internal_port_min=base,
+        internal_port_max=base + 15,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +723,7 @@ async def test_password_auth_on_route_with_factor(tmp_path_factory, monkeypatch)
     login = await _start_login(tmp_path_factory, password="SECRET")
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login)
         tunnel = await _open(mgr, target, factor="SECRET")
         try:
@@ -707,7 +740,7 @@ async def test_wrong_factor_fails_without_hang(tmp_path_factory, monkeypatch):
     login = await _start_login(tmp_path_factory, password="SECRET")
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login)
         with pytest.raises((TunnelError, SSHError)):
             await _open(mgr, target, factor="WRONG")
@@ -723,7 +756,7 @@ async def test_keyboard_interactive_otp_on_route(tmp_path_factory, monkeypatch):
     login = await _start_login(tmp_path_factory, kbdint="123456")
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login)
         tunnel = await _open(mgr, target, factor="123456")
         try:
@@ -773,7 +806,7 @@ async def test_encrypted_client_key_unlocked_with_factor(
         key_path = _write_encrypted_key(tmp_path_factory, b"SECRET")
         _route_alias(monkeypatch, login, identityfiles=(key_path,))
 
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login, client_key=key_path)
         tunnel = await _open(mgr, target, factor="SECRET")
         try:
@@ -802,7 +835,7 @@ async def test_encrypted_client_key_wrong_factor_fails_cleanly(
         key_path = _write_encrypted_key(tmp_path_factory, b"SECRET")
         _route_alias(monkeypatch, login, identityfiles=(key_path,))
 
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login, client_key=key_path)
         with pytest.raises((TunnelError, SSHError)):
             await _open(mgr, target, factor="WRONG")
@@ -821,7 +854,7 @@ async def test_provisioning_and_forward_roundtrip(
     login.state["dest_port"] = dest_listener
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(
             login, provision_command=("provision", "--ensure")
         )
@@ -854,7 +887,7 @@ async def test_connect_command_runs_over_route(tmp_path_factory, monkeypatch):
     login.state["dest_port"] = 9
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         target = _target(login, connect_command=("/bin/up.sh", "--ensure"))
         tunnel = await _open(mgr, target, factor="SECRET")
         try:
@@ -878,7 +911,7 @@ async def test_wrong_route_pin_aborts_without_hang(tmp_path_factory, monkeypatch
     login = await _start_login(tmp_path_factory, password="SECRET")
     try:
         _route_alias(monkeypatch, login)
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         # A syntactically valid but wrong pin must be refused by the client hook.
         target = _target(
             login,
@@ -909,7 +942,7 @@ async def test_container_host_key_pin_not_applied_to_route_hop(
         monkeypatch.setattr("compute_mcp.tunnel.dial_route", capture_dial_route)
         monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
 
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         # Only the CONTAINER pin is configured, no route pin.
         target = dataclasses.replace(
             _target(login),
@@ -1003,7 +1036,7 @@ async def test_proxyjump_nonfinal_hop_dialed_without_route_pin(
         ),
         route_host_key_sha256=pin,
     )
-    mgr = TunnelManager(SSHConfig())
+    mgr = TunnelManager(_test_ssh_config())
     local_port = allocate_loopback_port(mgr.ssh, mgr._reserved)
     tunnel = await asyncio.wait_for(
         mgr.open_for_route(target, "route", local_port), CONNECT_TIMEOUT
@@ -1070,7 +1103,7 @@ async def test_proxyjump_factor_is_used_only_on_the_final_hop(monkeypatch):
             "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
         ),
     )
-    mgr = TunnelManager(SSHConfig())
+    mgr = TunnelManager(_test_ssh_config())
     local_port = allocate_loopback_port(mgr.ssh, mgr._reserved)
     tunnel = await asyncio.wait_for(
         mgr.open_for_route(target, "route", local_port, factor="SECRET"),
@@ -1140,7 +1173,7 @@ async def _live_refresh_gateway(tmp_path, tmp_path_factory, monkeypatch):
         )
         cfg = GatewayConfig(
             server=ServerConfig(),
-            ssh=SSHConfig(),
+            ssh=_test_ssh_config(),
             sessions=SessionConfig(),
             targets={"hal": target},
             clients={
@@ -1518,7 +1551,7 @@ async def _mux_route(
             provision_command=("provision",) if provision else (),
             interactive_auth=True,
         )
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         route_tunnel = await asyncio.wait_for(
             mgr.open_job_route(
                 target,
@@ -1785,7 +1818,7 @@ async def test_direct_job_transport_forwards_per_job_on_one_route(
         interactive_auth=True,
     )
     try:
-        mgr = TunnelManager(SSHConfig())
+        mgr = TunnelManager(_test_ssh_config())
         route = await asyncio.wait_for(
             mgr.open_job_route(
                 target,

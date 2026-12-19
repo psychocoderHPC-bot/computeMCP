@@ -9,10 +9,34 @@ import hashlib
 import hmac
 import secrets
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from .config import DEFAULT_JOB_LIMIT, ClientConfig, ConfigError
+from .config import CONFIG_VERSION_V2, ClientConfig, ConfigError
+from .slurm_policy import (
+    ClientSlurmPolicy,
+    effective_access_summary,
+    effective_queue_max_jobs as _effective_queue_max_jobs,
+    effective_target_max_jobs as _effective_target_max_jobs,
+    environment_granted as _environment_granted,
+    environment_limit as _environment_limit,
+    queue_environments_granted as _queue_environments_granted,
+    queue_access as _queue_access,
+    shared_create_granted as _shared_create_granted,
+    shared_use_granted as _shared_use_granted,
+)
 
 TOKEN_PREFIX = "sha256:"
+
+
+def _default_client_slurm_policy() -> "ClientSlurmPolicy":
+    from .slurm_policy import empty_client_slurm_policy
+
+    return empty_client_slurm_policy()
+
+
+def is_v2_client_config(client: ClientConfig) -> bool:
+    """Whether ``client`` is a config v2 client (all supported configs are)."""
+    return getattr(client, "config_version", CONFIG_VERSION_V2) == CONFIG_VERSION_V2
 
 
 def hash_token(token: str) -> str:
@@ -29,27 +53,149 @@ class Client:
     allow_all: bool
     targets: frozenset[str]
     label: str | None = None
-    # Effective per-target private-job limits (see ``ClientConfig``).  Only the
-    # accessor below is the public contract for quota code.
-    job_limits: dict[str, int] = field(default_factory=dict)
+    # Frozen per-client Slurm grants/limits (see ``ClientConfig.slurm_policy``).
+    # It is carried on the authenticated principal so admission and capability
+    # code receive exactly the grants that were active at authentication time.
+    # Missing/empty maps deny all named queues, discovery and tests.
+    slurm_policy: "ClientSlurmPolicy" = field(
+        default_factory=_default_client_slurm_policy
+    )
+    # Config schema version; only config v2 is supported.
+    config_version: int = CONFIG_VERSION_V2
+    # Explicit gateway administrator identity.  Authorizes the administrator
+    # routes and never implies ``allow_all``, target, queue or environment
+    # access.  Enrollment never sets this flag.
+    admin: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.config_version) is not int or self.config_version != CONFIG_VERSION_V2:
+            raise ConfigError("Client config_version must be 2")
 
     @property
     def is_admin(self) -> bool:
-        return self.allow_all
+        return bool(self.admin)
+
+    def _target_access(self, target: str):
+        return self.slurm_policy.access.get(target)
 
     def job_limit(self, target: str) -> int:
-        """Effective private-job limit for ``target``.
+        """Effective private-job limit from the v2 access tree (0 if ungranted)."""
+        return _effective_target_max_jobs(self.slurm_policy, target)
 
-        A configured value wins; an absent key resolves to the documented
-        default of one private Slurm job per authorized target.  ``0`` disables
-        private submissions.  Shared jobs and PTY/exec/file operations are not
-        quota'd, so quota code applies the target-kind rule before calling
-        this.
+    def effective_target_max_jobs(self, target: str) -> int:
+        """Effective target max-jobs from the v2 access tree."""
+        return _effective_target_max_jobs(self.slurm_policy, target)
+
+    # -- additive Slurm grant accessors ----------------------------------
+    def allowed_queues(self, target: str) -> frozenset[str]:
+        """Visible queue aliases for ``target`` (never hidden names)."""
+        access = self._target_access(target)
+        return frozenset(access.queues if access is not None else ())
+
+    def visible_queues(self, target: str) -> frozenset[str]:
+        """Alias of :meth:`allowed_queues` with a v2-safe name."""
+        return self.allowed_queues(target)
+
+    def may_use_queue(self, target: str, queue: str) -> bool:
+        access = self._target_access(target)
+        return bool(access is not None and queue in access.queues)
+
+    def queue_limit(self, target: str, queue: str) -> int:
+        """Effective queue max-jobs ``min(queue, target)`` (0 when ungranted)."""
+        return _effective_queue_max_jobs(self.slurm_policy, target, queue)
+
+    def environments(self, target: str, queue: str) -> frozenset[str]:
+        """Environment names granted on ``queue`` (empty when hidden)."""
+        return _queue_environments_granted(self.slurm_policy, target, queue)
+
+    def may_use_queue_environment(
+        self, target: str, queue: str, environment: str
+    ) -> bool:
+        return _environment_granted(
+            self.slurm_policy, target, queue, environment
+        )
+
+    def environment_limit(self, target: str, environment: str) -> int | None:
+        """Target-wide environment cap (``None`` when unlimited)."""
+        return _environment_limit(self.slurm_policy, target, environment)
+
+    def environment_limits(self, target: str) -> dict[str, int]:
+        access = self._target_access(target)
+        if access is None:
+            return {}
+        return dict(access.environment_limits)
+
+    def queue_test(self, target: str, queue: str) -> bool:
+        """Whether the bounded scheduler-test grant exists on ``queue``."""
+        entry = _queue_access(self.slurm_policy, target, queue)
+        return bool(entry is not None and entry.test)
+
+    def queue_associations(self, target: str, queue: str) -> bool:
+        """Whether own-account association inspection is granted on ``queue``."""
+        entry = _queue_access(self.slurm_policy, target, queue)
+        return bool(entry is not None and entry.associations)
+
+    def may_shared_use(self, target: str, queue: str) -> bool:
+        """Whether attaching to the fixed shared job on ``queue`` is granted."""
+        return _shared_use_granted(self.slurm_policy, target, queue)
+
+    def may_shared_create(self, target: str) -> bool:
+        """Raw explicit shared-creation grant; queue/profile rules still apply."""
+        access = self._target_access(target)
+        return bool(access is not None and access.shared_create)
+
+    def shared_create_allowed(self, target: str, queue: str) -> bool:
+        """Full shared-creation check (target flag, queue shared-use, caps)."""
+        return bool(
+            _shared_create_granted(self.slurm_policy, target, queue, self)
+        )
+
+    def resource_limit(self, pool: str, dimension: str) -> int | None:
+        return self.slurm_policy.resource_limits.get(pool, {}).get(dimension)
+
+    def resource_limits(self, pool: str) -> dict[str, int]:
+        """Copy of the client's pool resource limits (empty means inherit)."""
+        return dict(self.slurm_policy.resource_limits.get(pool, {}))
+
+    def effective_rights_summary(self, snapshot=None) -> dict[str, object]:
+        """Sanitized effective-rights summary for this principal.
+
+        With a :class:`PolicySnapshot` this delegates to the policy resolver's
+        ``effective_access_summary`` (target/queue/environment rights, allowed
+        maxima and not-runnable reasons, without hidden names).  Without a
+        snapshot it reports only the grants frozen on this principal.
         """
-        return self.job_limits.get(target, DEFAULT_JOB_LIMIT)
+        if snapshot is not None:
+            return dict(effective_access_summary(snapshot, self.client_id))
+        summary: dict[str, object] = {}
+        for target in sorted(self.slurm_policy.access):
+            access = self.slurm_policy.access[target]
+            queues: dict[str, object] = {}
+            for alias in sorted(access.queues):
+                entry = access.queues[alias]
+                queues[alias] = {
+                    "max_jobs": entry.max_jobs,
+                    "effective_max_jobs": _effective_queue_max_jobs(
+                        self.slurm_policy, target, alias
+                    ),
+                    "environments": sorted(entry.environments),
+                    "test": bool(entry.test),
+                    "associations": bool(entry.associations),
+                    "shared_use": bool(entry.shared_use),
+                }
+            summary[target] = {
+                "max_jobs": access.max_jobs,
+                "effective_max_jobs": _effective_target_max_jobs(
+                    self.slurm_policy, target
+                ),
+                "shared_create": bool(access.shared_create),
+                "environment_limits": dict(access.environment_limits),
+                "queues": queues,
+            }
+        return summary
 
     def require_admin(self) -> None:
-        if not self.allow_all:
+        if not self.is_admin:
             raise ForbiddenTarget("*")
 
     def may_access(self, target: str) -> bool:
@@ -87,6 +233,23 @@ class Authenticator:
         self._clients = dict(clients)
         self._hashes = {cid: c.token_sha256 for cid, c in clients.items()}
 
+    def replace_clients(self, clients: dict[str, ClientConfig]) -> None:
+        """Atomically swap the credential/ACL table after a config reload.
+
+        A rotated token, revoked client or reduced grant takes effect in one
+        reference swap: callers cannot observe a half-updated table, and the
+        next request re-authenticates against the new hashes.  The input is
+        validated like the constructor before the swap happens, so a rejected
+        reload leaves the previously active credentials untouched.
+        """
+        if not clients:
+            raise ConfigError("authenticator requires at least one client")
+        new_clients = dict(clients)
+        new_hashes = {cid: c.token_sha256 for cid, c in new_clients.items()}
+        # Build both maps first, then publish them with single assignments.
+        self._clients = new_clients
+        self._hashes = new_hashes
+
     def _lookup(self, token: str) -> ClientConfig | None:
         """Resolve the client for ``token``, comparing in constant time.
 
@@ -121,7 +284,9 @@ class Authenticator:
             allow_all=client.allow_all,
             targets=frozenset(client.targets),
             label=client.label,
-            job_limits=dict(client.job_limits),
+            slurm_policy=client.slurm_policy,
+            config_version=CONFIG_VERSION_V2,
+            admin=bool(getattr(client, "admin", False)),
         )
 
     def known_client(self, token: str) -> Client | None:
@@ -133,5 +298,7 @@ class Authenticator:
             allow_all=client.allow_all,
             targets=frozenset(client.targets),
             label=client.label,
-            job_limits=dict(client.job_limits),
+            slurm_policy=client.slurm_policy,
+            config_version=CONFIG_VERSION_V2,
+            admin=bool(getattr(client, "admin", False)),
         )

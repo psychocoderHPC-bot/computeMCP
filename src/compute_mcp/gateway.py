@@ -12,9 +12,11 @@ import contextlib
 import contextvars
 import dataclasses
 import getpass
+import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -26,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Mapping, Sequence
 
 import asyncssh
 from aiohttp import web
@@ -40,8 +42,18 @@ from .allocation import (
     render_args,
     validate_conflicts,
 )
-from .bundle import BundleError, ensure_deployed, public_key_for, resolve_deploy_dir
+from .bundle import (
+    BundleError,
+    DeploymentLayoutError,
+    SlurmOpsTransport,
+    environment_settings_for_plan,
+    public_key_for,
+    resolve_deploy_dir,
+    sanitize_environment_settings,
+)
 from .config import (
+    ALLOCATION_MODES,
+    DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -50,18 +62,21 @@ from .config import (
     container_login_user,
     default_config_path,
     default_token_path,
+    format_duration_minutes,
     load_config,
-    parse_job_limits,
     pin_host_key,
+    pin_queue_environment_host_key as _pin_queue_environment_host_key,
     validate_target_name,
 )
 from .enrollment import (
     APPROVED,
     PENDING,
+    EnrollmentBusy,
     EnrollmentError,
     EnrollmentManager,
     EnrollmentQueueFull,
     PendingEnrollment,
+    normalize_enrollment_grants,
 )
 from .factor import FactorPromptError, prompt_factor
 from .files import JOB_ACCESS_DENIED_MESSAGE, FileService, JobAccessError
@@ -82,7 +97,49 @@ from .sessions import (
     SessionManager,
     SessionNotFound,
 )
-from .ssh_backend import HostKeyError, SSHError, SSHBackend
+from .slurm_draft import (
+    InstallerError,
+    SlurmDraftService,
+    installer_apply,
+    installer_preview,
+    validate_sbatch_test_request,
+)
+from .slurm_inspect import SlurmInspectionService
+from .slurm_policy import (
+    PlanInput,
+    PolicyDenied,
+    PolicyError,
+    QueueProfile,
+    StalePolicy,
+    StubQueue,
+    bind_submit_rendering as slurm_bind_submit_rendering,
+    build_policy_snapshot,
+    deployment_identity_for,
+    effective_access_summary,
+    effective_pool_limits,
+    effective_queue_max_jobs,
+    effective_target_max_jobs,
+    empty_client_slurm_policy,
+    environment_granted,
+    environment_limit,
+    load_policy_snapshot,
+    managed_settings_path as slurm_managed_settings_path,
+    plan_summary as slurm_plan_summary,
+    policy_enables_managed_submit,
+    queue_visible,
+    resolve_effective_plan,
+    shared_use_granted,
+    slurm_config_enables_managed_submit,
+    verify_rendered_plan as slurm_verify_rendered_plan,
+)
+from .ssh_backend import (
+    HostKeyError,
+    SSHError,
+    SSHBackend,
+    StaleConnectionError,
+    helper_environment,
+    slurm_transport_env,
+)
 from .tunnel import (
     ForwardError,
     RouteTunnel,
@@ -93,6 +150,767 @@ from .tunnel import (
 )
 
 log = logging.getLogger("compute_mcp.gateway")
+
+# Frozen new-interface limits (signoff.yaml).
+CORRELATION_HEADER = "X-Correlation-ID"
+NEW_JSON_BODY_MAX_BYTES = 65536
+NEW_RESPONSE_MAX_BYTES = 262144
+DRAFT_RESPONSE_MAX_BYTES = 1048576
+# Upper bound for a single job-wait request.  Unbounded/non-finite wait values
+# would pin a gateway connection indefinitely (request DoS).
+JOB_WAIT_MAX_TIMEOUT = 86400.0
+_CORRELATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_AUDITED_SUFFIXES = (
+    "/slurm-capabilities",
+    "/slurm",
+    "/preview",
+    "/drafts",
+    "/sbatch-test",
+    "/sbatch",
+    "/diagnose",
+    "/cancel",
+    "/detach",
+    "/shared",
+    "/open",
+    "/connect",
+    "/refresh",
+)
+_AUDIT_RESOURCE_KEYS = ("nodes", "gpus", "cpus", "memory_mib")
+_POLICY_BODY_KEYS = (
+    "queue",
+    "environment",
+    "walltime",
+    "kind",
+    "preset",
+    "presets",
+    "default-preset",
+    "default_preset",
+    "bindings",
+)
+
+_SLURM_REMOTE_AUDIT: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("compute_mcp_slurm_remote_audit", default=None)
+)
+
+
+class _ObservingSlurmTransport:
+    """Record the last remote status/code for audit without changing results.
+
+    The wrapped transport keeps its original surface: methods that the inner
+    transport does not provide stay absent so capability/feature checks see the
+    same interface, and no request/response bytes are logged.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def _record(self, result: Any) -> None:
+        context = _SLURM_REMOTE_AUDIT.get()
+        if context is None or result is None:
+            return
+        status = getattr(result, "status", None)
+        code = getattr(result, "code", None)
+        if isinstance(status, str):
+            context["remote_status"] = status
+        if isinstance(code, str):
+            context["code"] = code
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._inner, name)
+        if not callable(attr) or name == "capabilities":
+            return attr
+
+        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            outcome = attr(*args, **kwargs)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            self._record(outcome)
+            return outcome
+
+        return _wrapped
+
+
+def _remote_error_audit(request: Any) -> tuple[str | None, str | None]:
+    remote = _request_get(request, "remote_audit")
+    if not isinstance(remote, Mapping):
+        return None, None
+    status = str(remote.get("remote_status", "") or "")
+    code = str(remote.get("code", "") or "")
+    lowered = code.lower()
+    if status == "timeout" or "timeout" in lowered:
+        return "timeout", code or "timeout"
+    if "malformed" in lowered or "parser" in lowered or status == "inconclusive":
+        return "malformed", code or "malformed_response"
+    if status == "rejected":
+        return "rejected", code or "rejected"
+    if status in ("unavailable", "truncated"):
+        return "unavailable", code or status
+    if status == "unsupported":
+        return "unavailable", code or "unsupported"
+    return None, None
+
+
+RETRYABLE_POLICY_CODES = frozenset({"rate_limited"})
+POLICY_STATUS_CODES = {
+    "invalid_request": 400,
+    "request_too_large": 413,
+    "operation_denied": 403,
+    "not_found": 404,
+    "plan_invalid": 422,
+    "preset_locked": 422,
+    "managed_settings_invalid": 422,
+    "managed_plan_invalid": 422,
+    "managed_binding_missing": 409,
+    "managed_binding_mismatch": 409,
+    "conflict": 409,
+    "stale_policy": 409,
+    "stale_draft": 409,
+    "draft_expired": 409,
+    "draft_revoked": 409,
+    "draft_invalidated": 409,
+    "draft_incomplete": 409,
+    "draft_limit_exceeded": 409,
+    "draft_revision_limit": 409,
+    "test_attempts_exhausted": 409,
+    "rate_limited": 429,
+    "rate_limit_unavailable": 503,
+    "unavailable": 503,
+    "timeout": 503,
+    "response_too_large": 503,
+    "unsupported": 409,
+    "raw_parameters_denied": 400,
+    "shared_create_denied": 403,
+    "request_id_conflict": 409,
+    "intent_mismatch": 409,
+    "plan_mismatch": 409,
+    "already_dispatched": 409,
+    "invalid_dispatch_token": 409,
+    "job_terminal": 409,
+    "job_not_found": 404,
+    "job_limit_exceeded": 409,
+    "queue_quota_exceeded": 409,
+    "preset_quota_exceeded": 409,
+    "environment_quota_exceeded": 409,
+    "unsupported_history": 409,
+    "pool_quota_exceeded": 409,
+    "partition_quota_exceeded": 409,
+    "client_quota_exceeded": 409,
+    "state_corrupt": 503,
+    "state_inconsistent": 503,
+    "state_write_failed": 503,
+    "pool_state_unpriced": 503,
+    "pool_missing": 503,
+    "rate_state_unavailable": 503,
+    "invalid_resources": 422,
+    "route_closed": 409,
+    "unresolved_artifact": 409,
+    "digest_mismatch": 409,
+    "stale_revision": 409,
+    "duplicate_target": 409,
+    "duplicate_include": 409,
+    "confirmation_required": 400,
+    "invalid_fragment": 400,
+    "acl_not_in_fragment": 400,
+    "invalid_config": 400,
+    "invalid_target": 400,
+    "invalid_include_path": 400,
+    "symlink_rejected": 400,
+    "unsafe_permissions": 403,
+    "lock_busy": 409,
+    "validation_failed": 422,
+    "config_not_found": 404,
+    "expected_revision_required": 400,
+    "apply_failed": 500,
+    "shared_profile_conflict": 409,
+    "cluster_mismatch": 409,
+}
+
+
+def _correlation_for(request: web.Request) -> str:
+    try:
+        supplied = request.headers.get(CORRELATION_HEADER)
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        supplied = None
+    if isinstance(supplied, str) and _CORRELATION_RE.match(supplied.strip()):
+        return supplied.strip()
+    return "corr-" + uuid.uuid4().hex
+
+
+def _operation_from_path(path: str) -> str | None:
+    if path == "/v1/exec":
+        return "exec"
+    if path == "/v1/reload":
+        return "reload"
+    if path.startswith("/v1/sessions"):
+        return "sessions"
+    if path.startswith("/v1/files"):
+        return "files"
+    for suffix in _AUDITED_SUFFIXES:
+        if path.endswith(suffix):
+            return suffix.lstrip("/")
+    if "/drafts/" in path:
+        return "drafts"
+    return None
+
+
+def _request_get(request: Any, key: str, default: Any = None) -> Any:
+    getter = getattr(request, "get", None)
+    if not callable(getter):
+        return default
+    try:
+        return getter(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _seed_audit_context(request: web.Request) -> None:
+    if _request_get(request, "audit_context") is not None:
+        return
+    path = getattr(request, "path", None)
+    if not isinstance(path, str):
+        return
+    operation = _operation_from_path(path)
+    if operation is None:
+        return
+    try:
+        target = request.match_info.get("target")
+    except Exception:  # noqa: BLE001
+        target = None
+    try:
+        request["audit_context"] = {
+            "principal": None,
+            "target": target,
+            "operation": operation,
+            "outcome": "unknown",
+            "started_monotonic": time.monotonic(),
+        }
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        return
+
+
+_AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS = 512
+
+
+def _sanitize_audit_scheduler_evidence(value: object) -> str | None:
+    """Flatten and bound operator scheduler evidence for structured audit."""
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in value)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > _AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS:
+        cleaned = (
+            cleaned[: _AUDIT_SCHEDULER_EVIDENCE_MAX_CHARS - 3].rstrip()
+            + "..."
+        )
+    return cleaned
+
+
+def _audit_resources(value: object) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    resources: dict[str, int] = {}
+    for key in _AUDIT_RESOURCE_KEYS:
+        item = value.get(key)
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        resources[key] = item
+    return resources or None
+
+
+def _set_audit_context(request: Any, **values: Any) -> None:
+    context = _request_get(request, "audit_context")
+    if not isinstance(context, dict):
+        return
+    for key, value in values.items():
+        if value is not None and value != "":
+            context[key] = value
+
+
+def _audit_request(
+    request: web.Request,
+    *,
+    outcome: str,
+    code: str | None = None,
+    http_status: int | None = None,
+    **extra: Any,
+) -> None:
+    context = _request_get(request, "audit_context")
+    if not isinstance(context, dict):
+        return
+    payload: dict[str, Any] = {
+        "event": "slurm_audit",
+        "correlation_id": _request_get(request, "correlation_id"),
+        "principal": context.get("principal"),
+        "target": context.get("target"),
+        "operation": context.get("operation"),
+        "outcome": outcome,
+        "code": code or "",
+    }
+    if http_status is not None:
+        payload["http_status"] = int(http_status)
+    for key in (
+        "queue",
+        "environment",
+        "deployment_id",
+        "plan_digest",
+        "policy_revision",
+        "job_id",
+        "retry_after",
+        "reason",
+        "operator",
+        "scheduler_evidence",
+        "confirm_absent",
+        "unsent_before_dispatch",
+        "unsent",
+    ):
+        value = extra.get(key)
+        if value is None:
+            value = context.get(key)
+        if key == "scheduler_evidence":
+            value = _sanitize_audit_scheduler_evidence(value)
+        if value is not None and value != "":
+            payload[key] = value
+    resources = _audit_resources(
+        extra.get("resources")
+        if extra.get("resources") is not None
+        else context.get("resources")
+    )
+    if resources is not None:
+        payload["resources"] = resources
+    started = context.get("started_monotonic")
+    if not isinstance(started, (int, float)):
+        started = _request_get(request, "_audit_started_at")
+    if isinstance(started, (int, float)):
+        payload["duration_ms"] = max(
+            0, int(round((time.monotonic() - float(started)) * 1000))
+        )
+    elif isinstance(context.get("duration_ms"), (int, float)):
+        payload["duration_ms"] = max(0, int(round(context["duration_ms"])))
+    request["_audited"] = True
+    log.info(
+        "slurm_audit %s",
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
+def _validated_job_wait_timeout(value: object) -> float:
+    """Validate a job-wait timeout: finite, non-negative and bounded."""
+    try:
+        timeout = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError("timeout must be a number") from None
+    if not math.isfinite(timeout):
+        raise ValueError("timeout must be finite")
+    if timeout < 0 or timeout > JOB_WAIT_MAX_TIMEOUT:
+        raise ValueError(
+            f"timeout must be between 0 and {JOB_WAIT_MAX_TIMEOUT:g} seconds"
+        )
+    return timeout
+
+
+def _snapshot_file(path: Path) -> tuple[bool, str, int | None]:
+    """Capture exact content, existence and mode for compensating rollback.
+
+    Reading bytes (then decoding UTF-8) preserves CRLF and trailing-newline
+    details that ``Path.read_text`` universal-newline handling would rewrite.
+    """
+    try:
+        mode = path.stat().st_mode & 0o777
+        return True, path.read_bytes().decode("utf-8"), mode
+    except FileNotFoundError:
+        return False, "", None
+
+
+def _restore_file_snapshot(path: Path, snapshot: tuple[bool, str, int | None]) -> None:
+    """Restore a file snapshot exactly (including removing a created file)."""
+    from .config import _atomic_write, _config_file_lock
+
+    existed, text, mode = snapshot
+    with _config_file_lock(path):
+        if existed:
+            _atomic_write(path, text, mode=mode)
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _remove_appended_client(path: Path, client_id: str) -> bool:
+    """Remove one appended ``[clients.<id>]`` table from the entry config."""
+    import tomllib
+
+    import tomlkit
+
+    from .config import _atomic_write, _config_file_lock
+
+    with _config_file_lock(path):
+        original = path.read_text(encoding="utf-8")
+        try:
+            raw = tomllib.loads(original)
+            document = tomlkit.parse(original)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        changed = False
+        if "clients" in document:
+            clients = document["clients"]
+            try:
+                present = client_id in clients
+            except TypeError:
+                present = False
+            if present:
+                del clients[client_id]
+                changed = True
+            if (
+                changed
+                and hasattr(clients, "__len__")
+                and len(clients) == 0
+                and not raw.get("clients")
+            ):
+                del document["clients"]
+        if not changed:
+            return False
+        updated = document.as_string()
+        try:
+            reparsed = tomllib.loads(updated)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        expected = dict(raw)
+        expected_clients = dict(raw.get("clients") or {})
+        expected_clients.pop(client_id, None)
+        if expected_clients:
+            expected["clients"] = expected_clients
+        else:
+            expected.pop("clients", None)
+        if reparsed != expected:
+            raise ConfigError(
+                "cannot safely remove the appended enrollment client block"
+            )
+        if path.read_text(encoding="utf-8") != original:
+            raise ConfigError(
+                "configuration changed while removing the enrollment client"
+            )
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
+        return True
+
+
+def _remove_token_entry(path: Path, client_id: str) -> bool:
+    """Remove one ``client_id`` token hash from a TOML token file."""
+    if not path.exists():
+        return False
+    import tomllib
+
+    import tomlkit
+
+    from .config import _atomic_write, _config_file_lock
+
+    with _config_file_lock(path):
+        if not path.exists():
+            return False
+        original = path.read_text(encoding="utf-8")
+        try:
+            raw = tomllib.loads(original)
+            document = tomlkit.parse(original)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        if "tokens" in raw:
+            table_raw = raw["tokens"]
+            if not isinstance(table_raw, dict):
+                raise ConfigError(f"{path}: token file must contain a [tokens] table")
+            if client_id not in table_raw:
+                return False
+            table = document["tokens"]
+            if client_id not in table:
+                return False
+            del table[client_id]
+            expected = dict(raw)
+            expected_tokens = dict(table_raw)
+            expected_tokens.pop(client_id, None)
+            expected["tokens"] = expected_tokens
+        else:
+            if not isinstance(raw, dict) or client_id not in raw:
+                return False
+            if client_id not in document:
+                return False
+            del document[client_id]
+            expected = dict(raw)
+            expected.pop(client_id, None)
+        updated = document.as_string()
+        try:
+            reparsed = tomllib.loads(updated)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        if reparsed != expected:
+            raise ConfigError(
+                "cannot safely remove the enrollment token entry"
+            )
+        if path.read_text(encoding="utf-8") != original:
+            raise ConfigError(
+                "token file changed while removing the enrollment token"
+            )
+        mode = path.stat().st_mode & 0o777
+        _atomic_write(path, updated, mode=mode)
+        return True
+
+
+def _policy_status(code: str | None) -> int:
+    if not code:
+        return 401
+    return int(POLICY_STATUS_CODES.get(str(code), 409))
+
+
+def _outcome_for_code(code: str | None, status: int) -> str:
+    text = str(code or "").lower()
+    if status == 429 or code in RETRYABLE_POLICY_CODES:
+        return "rate_limited"
+    if "timeout" in text:
+        return "timeout"
+    if "malformed" in text or status == 400 or status == 413:
+        return "malformed"
+    if status == 403 or status == 401:
+        return "rejected"
+    if status == 404:
+        return "rejected"
+    if status == 409 or status == 422:
+        return "rejected"
+    if "unavailable" in text or "unsupported" in text:
+        return "unavailable"
+    return "rejected"
+
+
+_PRESET_ERROR_PATH_RE = re.compile(
+    r"^(?:target|queue|environment|allocation\.[a-z-]+|slurm\.sbatch\.time)$"
+)
+_PRESET_ERROR_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _safe_preset_error_path(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if not _PRESET_ERROR_PATH_RE.match(value):
+        return None
+    return value
+
+
+def _safe_preset_error_reason(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if not _PRESET_ERROR_REASON_RE.match(value):
+        return None
+    return value
+
+
+def _structured_error(
+    *,
+    code: str,
+    message: str,
+    status: int,
+    correlation_id: str,
+    retry_after: int | None = None,
+    path: str | None = None,
+    reason: str | None = None,
+    include_correlation_id: bool = True,
+) -> web.Response:
+    body: dict[str, Any] = {
+        "code": code,
+        "message": message,
+    }
+    if include_correlation_id:
+        body["correlation_id"] = correlation_id
+    headers = {CORRELATION_HEADER: correlation_id}
+    safe_path = _safe_preset_error_path(path)
+    if safe_path is not None:
+        body["path"] = safe_path
+    safe_reason = _safe_preset_error_reason(reason)
+    if safe_reason is not None:
+        body["reason"] = safe_reason
+    if status == 429:
+        value = retry_after if isinstance(retry_after, int) and not isinstance(retry_after, bool) else 60
+        value = max(1, min(60, value))
+        body["retry_after"] = value
+        headers["Retry-After"] = str(value)
+    return web.json_response(body, status=status, headers=headers)
+
+
+def _reject_duplicate_keys(pairs):
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _reject_json_float(token: str):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {token}")
+    return value
+
+
+def _decode_closed_json(raw: bytes) -> dict[str, Any]:
+    if not raw.strip():
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PolicyError("invalid_request", "body must be UTF-8 JSON") from exc
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_reject_json_float,
+        )
+    except Exception as exc:
+        raise PolicyError(
+            "invalid_request",
+            "body must be valid JSON without duplicate keys or non-finite numbers",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise PolicyError("invalid_request", "body must be a JSON object")
+    return parsed
+
+
+async def _read_closed_json(
+    request: web.Request, *, max_bytes: int = NEW_JSON_BODY_MAX_BYTES
+) -> dict[str, Any]:
+    if not request.can_read_body:
+        return {}
+    length = request.content_length
+    if length is not None and length > max_bytes:
+        raise PolicyError(
+            "request_too_large", "request body exceeds the permitted size"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        try:
+            chunk = await request.content.read(65536)
+        except Exception as exc:  # aiohttp may raise its own 413
+            status = getattr(exc, "status", None)
+            if status == 413:
+                raise PolicyError(
+                    "request_too_large",
+                    "request body exceeds the permitted size",
+                ) from exc
+            raise PolicyError("invalid_request", "body could not be read") from exc
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PolicyError(
+                "request_too_large", "request body exceeds the permitted size"
+            )
+        chunks.append(chunk)
+    return _decode_closed_json(b"".join(chunks))
+
+
+def _require_allowed_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
+    unknown = set(body) - set(allowed)
+    if unknown:
+        raise PolicyError("invalid_request", "request has unknown fields")
+
+
+def _query_required_string(request: web.Request, name: str) -> str:
+    value = request.query.get(name)
+    if not isinstance(value, str) or not value:
+        raise PolicyError(
+            "invalid_request", f"'{name}' query parameter is required"
+        )
+    return value
+
+
+def _body_required_string(body: Mapping[str, Any], name: str) -> str:
+    value = body.get(name)
+    if not isinstance(value, str) or not value:
+        raise PolicyError(
+            "invalid_request", f"'{name}' must be a non-empty string"
+        )
+    return value
+
+
+def _body_optional_string(
+    body: Mapping[str, Any], name: str, default: str | None = None
+) -> str | None:
+    if name not in body:
+        return default
+    value = body.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise PolicyError("invalid_request", f"'{name}' must be a string")
+    return value
+
+
+def _body_int(
+    body: Mapping[str, Any],
+    name: str,
+    *,
+    default: int | None = None,
+    required: bool = False,
+) -> int | None:
+    if name not in body:
+        if required:
+            raise PolicyError("invalid_request", f"'{name}' is required")
+        return default
+    value = body.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PolicyError("invalid_request", f"'{name}' must be an integer")
+    return value
+
+
+def _body_number(
+    body: Mapping[str, Any], name: str, *, default: float = 0.0
+) -> float:
+    if name not in body or body.get(name) in (None, ""):
+        return default
+    value = body.get(name)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise PolicyError("invalid_request", f"'{name}' must be a number")
+    return float(value)
+
+
+def _bounded_json_response(
+    payload: Any,
+    *,
+    max_bytes: int = NEW_RESPONSE_MAX_BYTES,
+    status: int = 200,
+    correlation_id: str | None = None,
+) -> web.Response:
+    try:
+        encoded = json.dumps(
+            payload,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=str,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PolicyError(
+            "unavailable", "response could not be serialized safely"
+        ) from exc
+    if len(encoded) > max_bytes:
+        raise PolicyError(
+            "response_too_large", "response exceeds the permitted size"
+        )
+    headers = {}
+    if correlation_id:
+        headers[CORRELATION_HEADER] = correlation_id
+    return web.Response(
+        body=encoded, status=status, content_type="application/json", headers=headers
+    )
+
 
 RECOVERY_POLL_SECONDS = 5.0
 
@@ -253,16 +1071,26 @@ def build_provision_env(target: TargetConfig, plan, sbatch_args, srun_args) -> d
     argument per newline with no trailing newline; an empty string means an
     empty argument list.  The two stages are rendered independently and never
     copied between each other.  Numeric per-node fields become an empty string
-    when the plan has no value; ``COMPUTEMCP_NODES``, ``COMPUTEMCP_EXCLUSIVE``
-    and ``COMPUTEMCP_MODE`` are always concrete.
+    when the plan has no value; ``COMPUTEMCP_NODES``, ``COMPUTEMCP_MAX_NODES``,
+    ``COMPUTEMCP_EXCLUSIVE`` and ``COMPUTEMCP_MODE`` are always concrete.
+    ``COMPUTEMCP_MAX_NODES`` carries the target's configured node ceiling and
+    defaults to the single-node ceiling of 1.
     """
     def _num(value) -> str:
         return "" if value is None else str(value)
 
+    allocation = getattr(target, "allocation", None)
+    configured_max_nodes = (
+        allocation.max_nodes if allocation is not None else None
+    )
+    max_nodes = (
+        configured_max_nodes if configured_max_nodes is not None else 1
+    )
     env = {
         "COMPUTEMCP_SBATCH_ARGS": "\n".join(sbatch_args),
         "COMPUTEMCP_SRUN_ARGS": "\n".join(srun_args),
         "COMPUTEMCP_NODES": str(plan.nodes),
+        "COMPUTEMCP_MAX_NODES": str(max_nodes),
         "COMPUTEMCP_CPUS_PER_NODE": _num(plan.cpus_per_node),
         "COMPUTEMCP_GPUS_PER_NODE": _num(plan.gpus_per_node),
         "COMPUTEMCP_MEMORY_PER_NODE_MIB": _num(plan.memory_per_node_mib),
@@ -379,6 +1207,15 @@ class TargetRuntime:
     silent_since: float | None = None
     last_used: float = 0.0
     active_requests: int = 0
+    # Target configuration the live route/cached connection was established
+    # with.  Reload compares this against the new target so credential,
+    # account and endpoint edits are detected even for direct targets.
+    applied_target: TargetConfig | None = field(default=None, repr=False)
+    # Set when a config reload changed this target's connection settings and
+    # the old route/connections were dropped.  A route-only refresh may dial a
+    # replacement route only when this flag is set; ordinary refresh refuses
+    # to create a new login.
+    route_invalidated_by_reload: bool = False
 
     def public(self, clients: int = 0) -> dict:
         return {
@@ -399,6 +1236,39 @@ class TargetRuntime:
             "resolved_plan": self.resolved_plan,
             "resolved_overrides": dict(self.resolved_overrides),
         }
+
+
+class _ReentrantTargetLock(asyncio.Lock):
+    """Per-target lock that tolerates same-task re-entry.
+
+    Host-key pin write-back calls ``apply_config`` while already holding the
+    target lock; reload cleanup also needs the lock to block concurrent target
+    operations during teardown/publication.  Re-entry is scoped to the exact
+    owning task so other tasks still serialize normally.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._owner: asyncio.Task | None = None
+        self._depth = 0
+
+    async def acquire(self) -> bool:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return True
+        await super().acquire()
+        self._owner = task
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        self._owner = None
+        self._depth = 0
+        super().release()
 
 
 # ---------------------------------------------------------------------------
@@ -437,527 +1307,10 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-@runtime_checkable
-class JobProvisioner(Protocol):
-    """Boundary between the gateway scheduler code and the bundle stages.
-
-    T8 supplies the concrete implementation: ``submit`` renders and runs the
-    batch stage, ``observe`` maps a native scheduler id to a Slurm state,
-    ``attach`` publishes the compute-node/relay endpoint once the container is
-    reachable, ``cancel`` is the *only* path that scancels, and ``detach``
-    closes local resources without signalling the scheduler.
-
-    ``find_by_token(token)`` is optional: when a provisioner implements it, an
-    ambiguous submit and restart reconciliation can recover an accepted-but-
-    unrecorded Slurm id from the correlation token instead of leaking the
-    allocation.
-    """
-
-    async def submit(self, record: "jobcore.JobRecord") -> Any: ...
-
-    async def observe(self, job: "jobcore.JobRecord | str") -> str | None: ...
-
-    async def attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None: ...
-
-    async def cancel(self, job: "jobcore.JobRecord | str") -> None: ...
-
-    async def detach(self, record: "jobcore.JobRecord") -> None: ...
-
-
-def _slurm_id_of(job: "jobcore.JobRecord | str") -> str | None:
-    if isinstance(job, jobcore.JobRecord):
-        return job.slurm_job_id
-    value = str(job).strip()
-    return value or None
-
-
-class SlurmProvisioner:
-    """Thin :class:`JobProvisioner` adapter over the T8 bundle stages.
-
-    ``stages`` is the T8 injection point: an object exposing
-    ``submit``/``observe``/``attach``/``cancel``/``detach``.  Until those are
-    wired, the same adapter renders the exact scheduler argv and executes it
-    through ``run`` (an async command runner on the route; tests pass a
-    subprocess runner).  This keeps the scheduler calls in one place:
-    ``sbatch --parsable --comment=<token>``, a bounded ``squeue`` query, and
-    ``scancel`` only for an explicit cancel.
-    """
-
-    def __init__(
-        self,
-        *,
-        stages: Any = None,
-        run: Callable[[Sequence[str]], Any] | None = None,
-        sbatch_args: Sequence[str] = (),
-        script: str | None = None,
-    ) -> None:
-        self._stages = stages
-        self._run = run
-        self._sbatch_args = tuple(str(arg) for arg in sbatch_args)
-        self._script = script
-
-    async def _execute(self, argv: Sequence[str]) -> tuple[int, str, str]:
-        if self._run is None:
-            raise jobcore.JobError(
-                "no scheduler command runner or bundle stages are configured"
-            )
-        result = await _maybe_await(self._run(list(argv)))
-        if hasattr(result, "returncode"):
-            return (
-                int(result.returncode),
-                result.stdout or "",
-                result.stderr or "",
-            )
-        if isinstance(result, tuple) and len(result) >= 3:
-            return int(result[0]), str(result[1] or ""), str(result[2] or "")
-        return 0, str(result or ""), ""
-
-    async def _delegate(self, name: str, *args: Any) -> Any:
-        if self._stages is not None:
-            return await _maybe_await(getattr(self._stages, name)(*args))
-        return await getattr(self, f"_default_{name}")(*args)
-
-    async def _default_submit(self, record: "jobcore.JobRecord") -> str:
-        argv = [
-            "sbatch",
-            "--parsable",
-            f"--comment={record.correlation_token}",
-        ]
-        argv.extend(self._sbatch_args)
-        script = record.parameters.get("sbatch_script") or self._script
-        if script:
-            argv.append(str(script))
-        else:
-            argv.extend(["--wrap", str(record.parameters.get("wrap", "true"))])
-        code, out, err = await self._execute(argv)
-        if code != 0:
-            raise jobcore.SchedulerRejected(err.strip() or f"sbatch exited {code}")
-        line = out.strip().splitlines()[-1] if out.strip() else ""
-        if not line:
-            raise RuntimeError("sbatch produced no job id")
-        return line
-
-    async def _default_observe(
-        self, job: "jobcore.JobRecord | str"
-    ) -> str | None:
-        sid = _slurm_id_of(job)
-        if not sid:
-            return None
-        code, out, err = await self._execute(
-            ["squeue", "--noheader", "--format=%T", "--jobs", sid]
-        )
-        if code != 0:
-            raise RuntimeError(err.strip() or f"squeue exited {code}")
-        text = out.strip()
-        return text.splitlines()[0].strip() if text else None
-
-    async def _default_attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None:
-        # The T8 bundle stage publishes the ready endpoint; the default adapter
-        # has nothing to attach until it is wired.
-        return None
-
-    async def _default_cancel(self, job: "jobcore.JobRecord | str") -> None:
-        sid = _slurm_id_of(job)
-        if not sid:
-            return
-        code, _out, err = await self._execute(["scancel", sid])
-        if code != 0:
-            raise RuntimeError(err.strip() or f"scancel exited {code}")
-
-    async def _default_detach(self, record: "jobcore.JobRecord") -> None:
-        # Detach never signals the scheduler; nothing to do for the adapter.
-        return None
-
-    async def find_by_token(self, token: str) -> str | None:
-        """Reconcile an accepted-but-unrecorded submission by job comment."""
-        code, out, _err = await self._execute(
-            ["squeue", "--noheader", "--format=%i %k"]
-        )
-        if code != 0:
-            return None
-        for line in out.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2 and parts[1].strip() == token:
-                return parts[0].strip()
-        return None
-
-    async def submit(self, record: "jobcore.JobRecord") -> Any:
-        return await self._delegate("submit", record)
-
-    async def observe(self, job: "jobcore.JobRecord | str") -> str | None:
-        return await self._delegate("observe", job)
-
-    async def attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None:
-        return await self._delegate("attach", record)
-
-    async def cancel(self, job: "jobcore.JobRecord | str") -> None:
-        await self._delegate("cancel", job)
-
-    async def detach(self, record: "jobcore.JobRecord") -> None:
-        await self._delegate("detach", record)
-
-
-_STAGE_STATE_TO_SCHEDULER = {
-    "PENDING": "PENDING",
-    "STARTING": "CONFIGURING",
-    "READY": "RUNNING",
-    "TERMINAL": "COMPLETED",
-}
-
-
-def _parse_stage_output(text: str) -> dict[str, str]:
-    """Parse the line-oriented ``KEY value`` output of the T8 helper.
-
-    The helper prints one key per line (``SLURM_JOB_ID``, ``STATE``,
-    ``CORRELATION_TOKEN``, ``IMAGE_DIGEST``...).  Unknown lines are ignored so
-    adding a field to the helper does not break an older gateway.
-    """
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        key, sep, value = line.partition(" ")
-        if not sep:
-            continue
-        key = key.strip().upper().replace("-", "_").replace(".", "_")
-        values[key] = value.strip()
-    return values
-
-
-class BundleStageProvisioner:
-    """JobProvisioner backed by the shipped ``computemcp-provision.sh``.
-
-    Every operation invokes the helper's explicit stage (``submit``,
-    ``observe``, ``attach``, ``cancel``, ``detach``) over the live login route
-    with the complete ``COMPUTEMCP_*`` contract.  It is not a scheduler shim:
-    ``submit`` performs the bundle deploy/sbatch step, ``observe`` maps a
-    terminal/purged job to ``COMPLETED`` so the quota slot is released, and
-    ``detach`` never signals Slurm.
-
-    ``run``/``deploy_dir``/``connection`` are injection points for tests.  A
-    test runner also skips the remote bundle upload: the configured deploy
-    directory is used verbatim, so the production factory can be exercised
-    without SSH.
-    """
-
-    def __init__(
-        self,
-        gateway: "Gateway",
-        target: TargetConfig,
-        *,
-        run: Callable[..., Any] | None = None,
-        deploy_dir: str | None = None,
-        connection: Any = None,
-    ) -> None:
-        self.gateway = gateway
-        self.target = target
-        self._run = run
-        self._deploy_dir = deploy_dir
-        self._connection = connection
-
-    # -- transport / environment ------------------------------------------
-    def _route_connection(self) -> Any:
-        if self._connection is not None:
-            return self._connection
-        runtime = self.gateway.runtimes.get(self.target.name)
-        tunnel = getattr(runtime, "tunnel", None)
-        connection = getattr(tunnel, "connection", None)
-        if connection is None:
-            raise jobcore.JobError(
-                f"target {self.target.name!r} has no live route connection for "
-                "a Slurm stage"
-            )
-        return connection
-
-    def _stage_env(self, record: "jobcore.JobRecord") -> dict[str, str]:
-        env = self._common_stage_env(record.parameters.get("set"))
-        private = record.kind == "private"
-        env.update(
-            {
-                "COMPUTEMCP_JOB_ID": record.job_id,
-                "COMPUTEMCP_JOB_KIND": record.kind,
-                "COMPUTEMCP_CLIENT_ID": (
-                    record.owner_client_id if private else ""
-                ),
-                "COMPUTEMCP_ROOT_MODE": (
-                    record.root_mode or self.target.root_mode
-                ),
-                "COMPUTEMCP_CLEAN_HOME": (
-                    (record.home or "") if private else ""
-                ),
-                "COMPUTEMCP_HOME_BASE": self.target.home_base or "",
-                "COMPUTEMCP_CORRELATION_TOKEN": record.correlation_token,
-            }
-        )
-        env.update(self._remote_state_env(record))
-        return env
-
-    def _remote_state_env(self, record: "jobcore.JobRecord") -> dict[str, str]:
-        """Where the bundle keeps this job's state on the cluster.
-
-        A new job leaves it to the bundle: ``<storage-root>/<target>/state/
-        jobs/<job_id>`` on the cluster, found again from the job id.  Only a
-        record from before ``remote_state`` existed points at the gateway's
-        own state root, where that job's cluster state already lives.
-        """
-        if record.remote_state != jobcore.REMOTE_STATE_GATEWAY:
-            return {}
-        return {"COMPUTEMCP_STATE_DIR": str(self._job_state_dir(record.job_id))}
-
-    def _common_stage_env(
-        self, overrides: Any = None
-    ) -> dict[str, str]:
-        """Target-level ``COMPUTEMCP_*`` contract shared by every stage.
-
-        ``overrides`` are the per-request allocation settings; ``None`` uses
-        the target's own allocation.  A target without a complete allocation
-        block still gets a complete stage contract, and the helper reports the
-        missing field itself.
-        """
-        target = self.target
-        env: dict[str, str] = {
-            "COMPUTEMCP_SBATCH_ARGS": "",
-            "COMPUTEMCP_SRUN_ARGS": "",
-            "COMPUTEMCP_SYSTEM": target.name,
-        }
-        env.update(_container_env_fields(target))
-        if overrides is not None and not isinstance(overrides, dict):
-            overrides = None
-        try:
-            plan, _provision_env = self.gateway._resolve_allocation(
-                target, overrides
-            )
-            sbatch, srun = render_args(target, plan)
-            env.update(build_provision_env(target, plan, sbatch, srun))
-        except (ConfigError, ValueError):
-            pass
-        return env
-
-    def _job_state_dir(self, job_id: str) -> Path:
-        return (
-            Path(self.gateway.state_root or self.gateway._default_state_root())
-            / "jobs"
-            / job_id
-        )
-
-    async def _stage_argv(self, action: str) -> list[str]:
-        connection = self._route_connection()
-        deploy_dir = self._deploy_dir
-        if deploy_dir is None:
-            if self._run is None:
-                deploy_dir = await ensure_deployed(connection, self.target)
-            else:
-                deploy_dir = resolve_deploy_dir(self.target)
-        script = posixpath.join(deploy_dir, "computemcp-provision.sh")
-        return ["bash", script, action]
-
-    async def _execute(
-        self, action: str, record: "jobcore.JobRecord"
-    ) -> dict[str, str]:
-        return await self._execute_with_env(action, self._stage_env(record))
-
-    async def _execute_with_env(
-        self, action: str, env: Mapping[str, str], *, timeout: float | None = None
-    ) -> dict[str, str]:
-        argv = await self._stage_argv(action)
-        command = " ".join(shlex.quote(part) for part in argv)
-        runner = self._run or self.gateway.backend.run
-        result = await _maybe_await(
-            runner(
-                self._route_connection(),
-                command,
-                env=dict(env),
-                timeout=(
-                    self.target.provision_timeout if timeout is None else timeout
-                ),
-            )
-        )
-        if hasattr(result, "exit_status"):
-            code = int(getattr(result, "exit_status", 0) or 0)
-            out = (getattr(result, "stdout", b"") or b"").decode(
-                errors="replace"
-            )
-            err = (getattr(result, "stderr", b"") or b"").decode(
-                errors="replace"
-            )
-        elif isinstance(result, tuple) and len(result) >= 3:
-            code, out, err = int(result[0]), str(result[1] or ""), str(result[2] or "")
-        else:
-            code, out, err = 0, str(result or ""), ""
-        if code != 0:
-            detail = err.strip() or out.strip() or f"{action} exited {code}"
-            if action == "submit":
-                raise jobcore.SchedulerRejected(detail)
-            raise jobcore.JobError(detail)
-        parsed = _parse_stage_output(out)
-        if not _stage_digest(parsed):
-            # The container helper reports the prepared clean base digest on
-            # stderr ("Clean base ... digest <hex>") when it configures/starts
-            # the image; keep it when the stage output has no explicit key.
-            match = re.search(r"digest\s+([0-9a-fA-F]{64})", err)
-            if match:
-                parsed["IMAGE_DIGEST"] = match.group(1)
-        if action == "submit" and not parsed.get("SLURM_JOB_ID"):
-            # ``sbatch --parsable`` style fallback: the helper normally prints
-            # an explicit key, but an older helper may print only the id line.
-            first = out.strip().splitlines()[0] if out.strip() else ""
-            if first and first.split()[0].isdigit():
-                parsed["SLURM_JOB_ID"] = first.split()[0]
-        return parsed
-
-    # -- JobProvisioner protocol ------------------------------------------
-    async def submit(self, record: "jobcore.JobRecord") -> str:
-        parsed = await self._execute("submit", record)
-        slurm_id = parsed.get("SLURM_JOB_ID", "")
-        if not slurm_id.isdigit():
-            raise jobcore.SchedulerRejected(
-                f"submit stage produced no numeric Slurm id: {parsed!r}"
-            )
-        digest = _stage_digest(parsed)
-        if digest:
-            # The record is persisted by JobManager.submit after this call.
-            record.base_digest = digest
-        cluster = parsed.get("CLUSTER")
-        return f"{slurm_id};{cluster}" if cluster else slurm_id
-
-    async def observe(self, job: "jobcore.JobRecord | str") -> str | None:
-        record = self._record_for(job)
-        parsed = await self._execute("observe", record)
-        digest = _stage_digest(parsed)
-        if digest:
-            record.base_digest = digest
-        state = (parsed.get("STATE") or "").upper()
-        return _STAGE_STATE_TO_SCHEDULER.get(state, state or None)
-
-    async def find_by_token(self, token: str) -> str | None:
-        """Recover a lost Slurm id from the submit stage's correlation token.
-
-        The submit stage persists the token before ``sbatch`` and passes it as
-        ``--comment``; the helper's observe/recover path compares it against
-        ``squeue %k`` and ``sacct`` ``Comment``.  This method runs that path
-        keyed by ``COMPUTEMCP_CORRELATION_TOKEN`` (never by a Slurm id) and
-        with a bounded timeout.  When the intent record is known locally its
-        job id is passed so the helper finds the token it wrote before
-        ``sbatch`` in that job's state directory.  It never submits and never
-        cancels.  A missing or non-numeric id, a non-zero stage, or a transport
-        error all report
-        ``None`` so reconciliation can keep the record ``submission_unknown``.
-        """
-        token = (token or "").strip()
-        if not token:
-            return None
-        env = self._common_stage_env()
-        env["COMPUTEMCP_CORRELATION_TOKEN"] = token
-        record = self._record_for_token(token)
-        if record is not None:
-            # The shipped helper reads the token it persisted next to the job
-            # state; point it at that job.  The token stays the key and no
-            # Slurm id is queried.
-            env["COMPUTEMCP_JOB_ID"] = record.job_id
-            env.update(self._remote_state_env(record))
-        try:
-            parsed = await self._execute_with_env(
-                "observe", env, timeout=self._recover_timeout()
-            )
-        except Exception:  # noqa: BLE001 - recovery must never crash reconcile
-            return None
-        for key in ("RECOVERED_JOB_ID", "SLURM_JOB_ID", "JOB_ID"):
-            value = (parsed.get(key) or "").strip()
-            if value.isdigit():
-                return value
-        return None
-
-    def _recover_timeout(self) -> float:
-        """Bound a token lookup so reconciliation cannot block for long."""
-        try:
-            configured = float(self.target.provision_timeout)
-        except (TypeError, ValueError):
-            configured = 30.0
-        return min(configured, 30.0) if configured > 0 else 30.0
-
-    async def attach(
-        self, record: "jobcore.JobRecord"
-    ) -> Mapping[str, Any] | None:
-        parsed = await self._execute("attach", record)
-        endpoint = parsed.get("ENDPOINT")
-        if not endpoint:
-            return None
-        payload: dict[str, Any] = {
-            "node": parsed.get("NODE") or "unknown",
-            "relay_endpoint": endpoint,
-            "generation": record.generation + 1,
-        }
-        if parsed.get("CONTAINER_PORT"):
-            payload["container_endpoint"] = (
-                f"{payload['node']}:{parsed['CONTAINER_PORT']}"
-            )
-        return payload
-
-    async def cancel(self, job: "jobcore.JobRecord | str") -> None:
-        await self._execute("cancel", self._record_for(job))
-
-    async def detach(self, record: "jobcore.JobRecord") -> None:
-        await self._execute("detach", record)
-
-    def _record_for(
-        self, job: "jobcore.JobRecord | str"
-    ) -> "jobcore.JobRecord":
-        if isinstance(job, jobcore.JobRecord):
-            return job
-        store = self.gateway.job_store
-        if store is not None:
-            record = self._find_by_slurm_id(store, str(job))
-            if record is not None:
-                return record
-        raise jobcore.JobError(f"no job record for Slurm id {job!r}")
-
-    def _record_for_token(
-        self, token: str
-    ) -> "jobcore.JobRecord | None":
-        """Local intent record carrying ``token``; used to locate its state dir."""
-        store = getattr(self.gateway, "job_store", None)
-        if store is None:
-            return None
-        try:
-            for record in store.scan():
-                if (
-                    record.correlation_token == token
-                    and record.target == self.target.name
-                ):
-                    return record
-        except Exception:  # noqa: BLE001 - lookup is best-effort
-            return None
-        return None
-
-    @staticmethod
-    def _find_by_slurm_id(
-        store: "jobcore.JobStore", slurm_id: str
-    ) -> "jobcore.JobRecord | None":
-        for record in store.scan():
-            if record.slurm_job_id == slurm_id:
-                return record
-        return None
-
-
-def _stage_digest(parsed: Mapping[str, str]) -> str | None:
-    for key in (
-        "IMAGE_DIGEST",
-        "BASE_DIGEST",
-        "DIGEST",
-        "IMAGE_DIGEST_SHA256",
-        "IMAGE_DIGEST_HEX",
-    ):
-        value = parsed.get(key)
-        if value:
-            return value
-    return None
+_NON_MANAGED_RECORD_ERROR = (
+    "non-managed legacy job records are not supported; "
+    "managed Slurm binding is required"
+)
 
 
 class _RouteOnlyTunnel:
@@ -994,87 +1347,67 @@ class _RouteOnlyTunnel:
 
 
 class _GatewayScheduler:
-    """Adapt the dynamic :class:`JobProvisioner` to ``jobs.Scheduler``.
+    """Adapt the managed Slurm lifecycle to ``jobs.Scheduler``.
 
-    ``jobs.JobManager`` takes one scheduler object; the gateway may resolve a
-    different provisioner per target (or have one injected after construction
-    by a test).  This binding looks the provisioner up lazily, so injection
-    order never matters.
+    ``jobs.JobManager`` takes one scheduler object.  Every current v2 job
+    record carries a frozen managed plan and binding; records without one are
+    rejected instead of falling back to the removed legacy provisioner.
+    Managed jobs are resolved by the exact durable record identity (never by a
+    global numeric scan); a legacy numeric string is accepted only
+    target-scoped and refuses ambiguity.
     """
+
+    accepts_record_identity = True
 
     def __init__(self, gateway: "Gateway") -> None:
         self._gateway = gateway
 
     async def submit(self, record: "jobcore.JobRecord") -> Any:
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        try:
-            return await _maybe_await(provisioner.submit(record))
-        except jobcore.SchedulerRejected:
-            # A definite refusal: the scheduler never queued the job, so a
-            # token lookup could only match an unrelated allocation.
-            raise
-        except Exception:
-            # The transport may have failed after ``sbatch`` accepted the
-            # allocation.  Never resubmit; recover the lost Slurm id by the
-            # correlation token the submit stage passed as ``--comment``.  If
-            # the lookup misses, re-raise so JobManager keeps the record
-            # ``submission_unknown`` and its quota slot reserved.
-            recovered = await self._recover_by_token(
-                provisioner, record.correlation_token
-            )
-            if recovered is not None:
-                return recovered
-            raise
+        if self._gateway._find_managed_plan(record) is not None or (
+            getattr(record, "plan_digest", None) is not None
+            and getattr(record, "policy_revision", None) is not None
+        ):
+            return await self._gateway._managed_submit_dispatch(record)
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
-    async def _recover_by_token(
-        self, provisioner: Any, token: str
-    ) -> str | None:
-        if not token:
-            return None
-        finder = getattr(provisioner, "find_by_token", None)
-        if finder is None:
-            return None
-        try:
-            found = await _maybe_await(finder(token))
-        except Exception:  # noqa: BLE001 - recovery must not mask the cause
-            return None
-        if not found:
-            return None
-        value = str(found).strip()
-        return value or None
+    def _resolve_record(
+        self, job: "jobcore.JobRecord | str"
+    ) -> "jobcore.JobRecord | None":
+        return self._gateway._resolve_scheduler_record(job)
 
-    async def query(self, slurm_job_id: str) -> str | None:
-        record = self._gateway._find_record_by_slurm_id(slurm_job_id)
-        if record is None:
+    async def query(
+        self, record: "jobcore.JobRecord | str"
+    ) -> "jobcore.SchedulerObservation | str | None":
+        resolved = self._resolve_record(record)
+        if resolved is None:
             return None
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        return await _maybe_await(provisioner.observe(slurm_job_id))
+        if self._gateway._record_is_managed(resolved):
+            return await self._gateway._managed_observe_dispatch(resolved)
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
-    async def cancel(self, slurm_job_id: str) -> None:
-        record = self._gateway._find_record_by_slurm_id(slurm_job_id)
-        if record is None:
+    async def cancel(self, record: "jobcore.JobRecord | str") -> None:
+        resolved = self._resolve_record(record)
+        if resolved is None:
             return
-        provisioner = self._gateway._provisioner_for_target(record.target)
-        await _maybe_await(provisioner.cancel(slurm_job_id))
+        if self._gateway._record_is_managed(resolved):
+            await self._gateway._managed_cancel_dispatch(resolved)
+            return
+        raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
 
     async def find_by_token(self, token: str) -> str | None:
-        for name, target in self._gateway.config.targets.items():
-            if not self._gateway._is_multijob(target):
-                continue
-            try:
-                provisioner = self._gateway._provisioner_for_target(name)
-            except jobcore.JobError:
-                continue
-            finder = getattr(provisioner, "find_by_token", None)
-            if finder is None:
-                continue
-            try:
-                found = await _maybe_await(finder(token))
-            except Exception:  # noqa: BLE001 - recovery must continue
-                continue
-            if found:
-                return str(found)
-        return None
+        token = (token or "").strip()
+        if not token:
+            return None
+        managed = self._gateway._managed_records_for_token(token)
+        if managed is None:
+            # Unreadable durable state: retain uncertainty, never guess.
+            return None
+        if not managed:
+            return None
+        if len(managed) != 1:
+            # Conflicting local bindings share one token: fail closed.
+            return None
+        return await self._gateway._managed_recover_binding(managed[0])
 
 
 def _settings_signature(
@@ -1095,9 +1428,13 @@ def _settings_signature(
 
 
 def _public_job(
-    record: "jobcore.JobRecord", *, include_owner: bool = False
+    record: "jobcore.JobRecord",
+    *,
+    include_owner: bool = False,
+    detached: bool = False,
 ) -> dict[str, Any]:
     """The caller-facing view of a job; relay ports stay gateway-internal."""
+    readiness = jobcore.job_readiness(record)
     data = {
         "job_id": record.job_id,
         "target": record.target,
@@ -1118,7 +1455,65 @@ def _public_job(
         "updated_at": record.updated_at,
         "ready_at": record.ready_at,
         "terminal_at": record.terminal_at,
+        "scheduler_running": readiness.scheduler_running,
+        "endpoint_published": readiness.endpoint_published,
+        "authenticated_ready": readiness.authenticated_ready,
+        "detached": bool(detached),
+        "readiness": {
+            "scheduler_running": readiness.scheduler_running,
+            "endpoint_published": readiness.endpoint_published,
+            "authenticated_ready": readiness.authenticated_ready,
+            "detached": bool(detached),
+            "state": readiness.state,
+        },
     }
+    if (
+        getattr(record, "plan_digest", None) is not None
+        or getattr(record, "policy_revision", None) is not None
+        or getattr(record, "queue", None) is not None
+    ):
+        data.update(
+            {
+                "queue": getattr(record, "queue", None),
+                "partition": getattr(record, "partition", None),
+                "walltime_minutes": getattr(record, "walltime_minutes", 0),
+                "plan_digest": getattr(record, "plan_digest", None),
+                "policy_revision": getattr(record, "policy_revision", None),
+                "resources": (
+                    {
+                        "nodes": getattr(record.resources, "nodes", None),
+                        "gpus": getattr(record.resources, "gpus", None),
+                        "cpus": getattr(record.resources, "cpus", None),
+                        "memory_mib": getattr(record.resources, "memory_mib", None),
+                    }
+                    if getattr(record, "resources", None) is not None
+                    else None
+                ),
+            }
+        )
+    if (
+        getattr(record, "schema_version", 1) >= 3
+        or getattr(record, "environment", None) is not None
+    ):
+        data.update(
+            {
+                "environment": getattr(record, "environment", None),
+                "deployment_id": getattr(record, "deployment_id", None),
+                "recipe_build_revision": getattr(
+                    record, "recipe_build_revision", None
+                ),
+                "requested_selectors": dict(
+                    getattr(record, "requested_selectors", {}) or {}
+                ),
+            }
+        )
+    preset_alias = getattr(record, "preset_alias", None)
+    if isinstance(preset_alias, str) and preset_alias:
+        stored_selector = getattr(record, "selector", None)
+        data["selector"] = (
+            stored_selector if isinstance(stored_selector, str) and stored_selector else preset_alias
+        )
+        data["preset"] = preset_alias
     if include_owner:
         data["owner"] = record.owner_client_id
     return data
@@ -1144,18 +1539,34 @@ class Gateway:
         transport_override: str | None = None,
         *,
         state_root: str | os.PathLike[str] | None = None,
-        provisioner: Any = None,
-        provisioner_factory: Callable[[TargetConfig], Any] | None = None,
         job_poll_interval: float = DEFAULT_JOB_POLL_INTERVAL,
         job_poll_steady_interval: float = DEFAULT_JOB_POLL_STEADY_INTERVAL,
+        slurm_transport: Any = None,
     ):
         validate_config_allocations(config)
         self.config = config
         self.transport_override = transport_override
         self._apply_transport_override()
+        self.policy_snapshot = self._snapshot_for(self.config)
+        # Injected typed Slurm transport (tests/fakes or a site adapter).  When
+        # absent a single SlurmOpsTransport is built over the gateway's existing
+        # route connection/mux/deploy_dir providers (never a second login).
+        self.slurm_transport = slurm_transport
+        self.rate_limiter: jobcore.RateLimiter | None = None
+        self.inspection_service: SlurmInspectionService | None = None
+        self.draft_service: SlurmDraftService | None = None
+        self._managed_plans: dict[tuple[str, ...], Any] = {}
         self.auth = Authenticator(config.clients)
+        # Monotonic per-client revocation counters.  A session create/operation
+        # recheck captures the counter when the request starts and rejects the
+        # operation if a reload revoked that client meanwhile (even if a later
+        # reload re-added the same client id before the backend await resumed).
+        self._client_grant_epochs: dict[str, int] = {}
         self.backend = SSHBackend()
-        self.tunnels = TunnelManager(config.ssh)
+        self.tunnels = TunnelManager(
+            config.ssh,
+            helper_env_provider=self._slurm_tunnel_helper_env,
+        )
         # Request-scoped caller identity for the job-scoped services.  The
         # FileService/SessionManager callbacks only receive a job id, so the
         # authenticated client is bound per request and consulted before any
@@ -1184,7 +1595,8 @@ class Gateway:
             sftp_session=self.backend.sftp_client,
         )
         self.runtimes: dict[str, TargetRuntime] = {
-            name: TargetRuntime(name=name) for name in config.targets
+            name: TargetRuntime(name=name, applied_target=target)
+            for name, target in config.targets.items()
         }
         self._locks: dict[str, asyncio.Lock] = {}
         self._watch_task: asyncio.Task | None = None
@@ -1198,6 +1610,8 @@ class Gateway:
             ttl=config.server.enroll_ttl,
             max_pending=config.server.enroll_max_pending,
         )
+        # Serialize enrollment file mutation + reload across requests.
+        self._enrollment_lock = asyncio.Lock()
         # Per-job state lives outside TargetRuntime (which stays route state).
         # The store/quota/manager are created lazily so a deployment that never
         # uses jobs, and the existing single-container tests, touch no disk.
@@ -1205,10 +1619,6 @@ class Gateway:
         self.job_store: jobcore.JobStore | None = None
         self.quota: jobcore.QuotaManager | None = None
         self.jobs: jobcore.JobManager | None = None
-        # Provisioner injection: tests set ``gw.provisioner``; T8 supplies a
-        # factory that builds the per-target bundle-stage adapter.
-        self.provisioner = provisioner
-        self.provisioner_factory = provisioner_factory
         self.route_opener: Callable[..., Any] | None = None
         self.job_poll_interval = float(job_poll_interval)
         self.job_poll_steady_interval = float(job_poll_steady_interval)
@@ -1219,19 +1629,3000 @@ class Gateway:
         self._job_poll_wake = asyncio.Event()
         self._job_monitor_task: asyncio.Task | None = None
         self._shared_locks: dict[str, asyncio.Lock] = {}
+        self._detached_jobs: dict[str, int] = {}
+
+    # Shutdown / target-stop detaches run concurrently under one short bound;
+    # the shared-profile file lease is renewed while remote I/O holds it.
+    SHUTDOWN_DETACH_TIMEOUT_S = 5.0
+    SHARED_LOCK_LEASE_SECONDS = 60.0
+    SHARED_LOCK_RENEW_INTERVAL_S = 20.0
 
     # -- helpers -----------------------------------------------------------
-    def _apply_transport_override(self) -> None:
+    def _config_with_transport_override(
+        self, config: GatewayConfig
+    ) -> GatewayConfig:
         if not self.transport_override:
-            return
+            return config
         kind = self.transport_override
         new_targets: dict[str, TargetConfig] = {}
-        for name, target in self.config.targets.items():
+        for name, target in config.targets.items():
             transport = dataclasses.replace(target.transport, kind=kind)
             if kind == "tunnel" and not transport.ssh_targets:
                 transport = dataclasses.replace(transport, ssh_targets=(name,))
             new_targets[name] = dataclasses.replace(target, transport=transport)
-        self.config = dataclasses.replace(self.config, targets=new_targets)
+        return dataclasses.replace(config, targets=new_targets)
+
+    def _apply_transport_override(self) -> None:
+        self.config = self._config_with_transport_override(self.config)
+
+    # -- Slurm policy / managed services ---------------------------------
+    @staticmethod
+    def _snapshot_for(config: GatewayConfig):
+        snapshot = load_policy_snapshot(config)
+        if snapshot is not None and getattr(snapshot, "config", None) is config:
+            return snapshot
+        return build_policy_snapshot(config)
+
+    def _policy_snapshot(self):
+        snapshot = getattr(self, "policy_snapshot", None)
+        if snapshot is None:
+            snapshot = self._snapshot_for(self.config)
+            self.policy_snapshot = snapshot
+        return snapshot
+
+    def _policy_enabled_target(self, name: str) -> bool:
+        """Whether this target uses managed submission/shared semantics."""
+        target = self.config.targets.get(name)
+        if target is None:
+            return False
+        policy = self._policy_snapshot().targets.get(name)
+        if policy_enables_managed_submit(policy):
+            return True
+        return slurm_config_enables_managed_submit(
+            getattr(target, "slurm", None)
+        )
+
+    def _route_only_slurm_target(self, target: TargetConfig) -> bool:
+        if self._is_multijob(target):
+            return True
+        if not self._policy_enabled_target(target.name):
+            return False
+        policy = self._policy_snapshot().targets.get(target.name)
+        if policy is not None and (
+            policy.queues or policy.resource_pool is not None
+        ):
+            return True
+        slurm = target.slurm
+        return bool(
+            slurm is not None and (slurm.queues or slurm.resource_pool is not None)
+        )
+
+    def _operator_only_route_target(
+        self, target: TargetConfig | None
+    ) -> bool:
+        """Whether stopping/refreshing this target's route is admin-only."""
+        return bool(
+            target is not None and self._route_only_slurm_target(target)
+        )
+
+    def _principal_for_managed(self, client: Client | None) -> str:
+        if client is not None:
+            return client.client_id
+        for client_id, cfg in sorted(self.config.clients.items()):
+            if cfg.admin:
+                return client_id
+        raise PolicyError(
+            "operation_denied", "an authenticated principal is required"
+        )
+
+    def _is_canonical_v2_target(self, name: str) -> bool:
+        snapshot = self._policy_snapshot()
+        if self._preset_resolved(snapshot, name) is not None:
+            return True
+        policy = snapshot.targets.get(name)
+        return bool(policy is not None and getattr(policy, "queues", None))
+
+    # -- locked preset selector helpers -----------------------------------
+    def _preset_policy_for(self, snapshot):
+        policy = getattr(snapshot, "presets", None)
+        if policy is None:
+            return None
+        if not hasattr(policy, "definitions") or not hasattr(policy, "grants"):
+            return None
+        return policy
+
+    def _preset_policy_nonempty(self, snapshot) -> bool:
+        policy = self._preset_policy_for(snapshot)
+        if policy is None:
+            return False
+        return bool(
+            getattr(policy, "definitions", None)
+            or getattr(policy, "grants", None)
+        )
+
+    def _preset_resolved(self, snapshot, name: str):
+        if not isinstance(name, str) or not name:
+            return None
+        policy = self._preset_policy_for(snapshot)
+        if policy is None:
+            return None
+        definitions = getattr(policy, "definitions", None)
+        if not isinstance(definitions, Mapping):
+            return None
+        if name in self.config.targets:
+            return None
+        return definitions.get(name)
+
+    def _selector_is_alias(self, snapshot, name: str) -> bool:
+        return self._preset_resolved(snapshot, name) is not None
+
+    def _preset_grant(self, snapshot, principal: str, alias: str):
+        policy = self._preset_policy_for(snapshot)
+        if policy is None:
+            return None
+        return policy.get_grant(principal, alias)
+
+    def _preset_anchor_authorized(
+        self, snapshot, principal: str, physical_target: str, grant: object
+    ) -> bool:
+        if grant is None:
+            return False
+        max_jobs = getattr(grant, "max_jobs", 0)
+        if (
+            isinstance(max_jobs, bool)
+            or not isinstance(max_jobs, int)
+            or max_jobs <= 0
+        ):
+            return False
+        clients = getattr(snapshot, "clients", None)
+        if not isinstance(clients, Mapping):
+            return False
+        client_policy = clients.get(principal)
+        if client_policy is None:
+            return False
+        try:
+            return int(effective_target_max_jobs(client_policy, physical_target)) > 0
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+
+    def _preset_selector_authorization(self, snapshot, client, alias: str):
+        resolved = self._preset_resolved(snapshot, alias)
+        if resolved is None:
+            return None, None, False
+        principal = ""
+        if client is not None:
+            principal = client.client_id
+        if not principal:
+            return resolved, None, False
+        grant = self._preset_grant(snapshot, principal, alias)
+        authorized = self._preset_anchor_authorized(
+            snapshot, principal, resolved.target, grant
+        )
+        return resolved, grant, authorized
+
+    def _preset_discovery_map(
+        self, snapshot, principal: str, physical_target: str
+    ) -> dict[str, object]:
+        policy = self._preset_policy_for(snapshot)
+        if policy is None:
+            return {}
+        try:
+            result = policy.discovery_for(snapshot, principal, physical_target)
+        except Exception:  # noqa: BLE001 - discovery is non-enumerating
+            return {}
+        return {
+            str(alias): dict(item) if isinstance(item, Mapping) else item
+            for alias, item in (result or {}).items()
+        }
+
+    def _effective_rights_with_presets(self, snapshot, principal: str):
+        rights = effective_access_summary(snapshot, principal)
+        if not self._preset_policy_nonempty(snapshot) or not isinstance(
+            rights, Mapping
+        ):
+            return rights
+        augmented: dict[str, object] = {}
+        for target_name, entry in rights.items():
+            item = dict(entry) if isinstance(entry, Mapping) else entry
+            if isinstance(item, dict):
+                presets = self._preset_discovery_map(
+                    snapshot, principal, str(target_name)
+                )
+                if presets or "presets" in item:
+                    item["presets"] = presets
+            augmented[target_name] = item
+        return augmented
+
+    def _deny_alias_surface(
+        self, name: str, client: Client | None, operation: str
+    ) -> None:
+        snapshot = self._policy_snapshot()
+        if self._preset_resolved(snapshot, name) is None:
+            return
+        auth_client = client
+        if auth_client is None:
+            try:
+                auth_client = self._operator_client()
+            except Exception:  # noqa: BLE001 - unknown operator identity
+                auth_client = None
+        principal = auth_client.client_id if auth_client is not None else ""
+        if not principal:
+            raise PolicyError("not_found", "the requested object is not available")
+        from .slurm_policy import resolve_selector
+
+        resolve_selector(
+            snapshot,
+            principal,
+            name,
+            kind="private",
+            mode="inspect",
+            operation=operation,
+        )
+        # A known alias is never an allowed surface; resolve_selector raises
+        # either operation_denied or not_found above.
+        raise PolicyError("not_found", "the requested object is not available")
+
+    def _deny_alias_operation(
+        self, name: str, client: Client | None, operation: str
+    ) -> None:
+        self._deny_alias_surface(name, client, operation)
+
+    def _resolve_alias_selector(
+        self,
+        snapshot,
+        client: Client | None,
+        selector: str,
+        *,
+        kind: str = "private",
+        mode: str = "preview",
+        operation: str = "preview",
+        principal: str | None = None,
+    ):
+        from .slurm_policy import resolve_selector
+
+        principal_v = (
+            principal
+            if isinstance(principal, str) and principal
+            else self._principal_for_managed(client)
+        )
+        return resolve_selector(
+            snapshot,
+            principal_v,
+            selector,
+            kind=kind,
+            mode=mode,
+            operation=operation,
+        )
+
+    @staticmethod
+    def _preset_locked_error(path: str, reason: str = "value_conflict") -> PolicyError:
+        exc = PolicyError(
+            "preset_locked",
+            f"request conflicts with a locked preset value at {path}",
+        )
+        exc.path = path
+        exc.reason = reason
+        return exc
+
+    def _preset_plan_extra_kwargs(
+        self,
+        supplied_fields: frozenset[str] | None,
+        raw_supplied: Mapping[str, object] | None,
+    ) -> dict[str, object]:
+        fields = getattr(PlanInput, "__dataclass_fields__", {})
+        extra: dict[str, object] = {}
+        if "supplied" in fields and supplied_fields is not None:
+            extra["supplied"] = frozenset(supplied_fields)
+        if "raw_supplied" in fields and raw_supplied is not None:
+            extra["raw_supplied"] = dict(raw_supplied)
+        return extra
+
+    def _resolve_plan_for_selector(
+        self,
+        snapshot,
+        request: PlanInput,
+        mode: str,
+        resolution,
+        *,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ):
+        # The integrated policy resolver owns alias selector resolution, lock
+        # injection and lock verification for both physical and alias targets.
+        return resolve_effective_plan(snapshot, request, mode=mode), request
+
+    def _client_may_access_target(self, client: Client | None, name: str) -> bool:
+        if client is None:
+            return False
+        if client.may_access(name):
+            return True
+        access = getattr(getattr(client, "slurm_policy", None), "access", None)
+        return bool(access is not None and name in access)
+
+    def _require_policy_target_access(
+        self, client: Client | None, name: str
+    ) -> None:
+        if client is not None and not self._client_may_access_target(client, name):
+            # A forbidden target is indistinguishable from an absent one.
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+
+    def _require_http_target_access(self, client: Client, name: str) -> None:
+        """Authorize a target on an HTTP route (hidden == absent 404)."""
+        target = self.config.targets.get(name)
+        if target is None or not self._client_may_access_target(client, name):
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+
+    def _reject_unsupported_policy_body(self, body: Mapping[str, Any]) -> None:
+        """Reject Slurm policy keys on a non-Slurm target."""
+        for key in _POLICY_BODY_KEYS:
+            if key in body and body[key] is not None:
+                raise PolicyError(
+                    "invalid_request",
+                    f"'{key}' requires a managed Slurm target",
+                )
+
+    def _require_managed_slurm_target(self, name: str, feature: str) -> None:
+        """Reject policy-only Slurm routes on a non-canonical target."""
+        if self._is_canonical_v2_target(name):
+            return
+        raise PolicyError(
+            "unsupported",
+            f"{feature} requires a canonical Slurm target",
+        )
+
+    @staticmethod
+    def _body_environment(body: Mapping[str, Any]) -> str | None:
+        value = body.get("environment")
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value or "*" in value:
+            raise PolicyError(
+                "invalid_request", "'environment' must be a valid environment name"
+            )
+        try:
+            return validate_target_name(value)
+        except ConfigError as exc:
+            raise PolicyError(
+                "invalid_request", "'environment' must be a valid environment name"
+            ) from exc
+
+    def _require_known_target(self, name: str) -> TargetConfig:
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError("not_found", "the requested object is not available")
+        return target
+
+    def _slurm_transport_options(self):
+        """Trusted gateway operator settings for helper/scheduler children."""
+        tools_dir, extra = slurm_transport_env()
+        return tools_dir, dict(extra) if extra else None
+
+    def _slurm_tunnel_helper_env(self):
+        """Clean environment for the persistent mux helper when configured.
+
+        Returns ``None`` when no trusted Slurm helper settings were supplied so
+        the mux helper keeps its previous inherited-environment startup.
+        """
+        tools_dir, extra = self._slurm_transport_options()
+        if tools_dir is None and not extra:
+            return None
+        return helper_environment(tools_dir=tools_dir, extra=extra)
+
+    def _slurm_transport(self):
+        if self.slurm_transport is not None:
+            return self.slurm_transport
+        transport = getattr(self, "_default_slurm_transport", None)
+        if transport is None:
+            tools_dir, helper_env = self._slurm_transport_options()
+            transport = SlurmOpsTransport(
+                connection_provider=self._slurm_route_connection,
+                mux_provider=self._slurm_route_mux,
+                deploy_dir=self._slurm_deploy_dir,
+                deployed_manifest_provider=self._slurm_deployed_manifest,
+                tools_dir=tools_dir,
+                helper_env=helper_env,
+            )
+            self._default_slurm_transport = transport
+        return transport
+
+    @staticmethod
+    def _target_name_of(target: Any) -> str:
+        if isinstance(target, str):
+            return target
+        return str(getattr(target, "name", target))
+
+    def _live_tunnel_for_target(self, name: str) -> Any | None:
+        target = self.config.targets.get(name)
+        runtime = self.runtimes.get(name)
+        if target is None or runtime is None or runtime.state != "connected":
+            return None
+        if target.transport.kind == "direct":
+            return None
+        tunnel = runtime.tunnel
+        if tunnel is None or not _tunnel_alive(tunnel):
+            return None
+        return tunnel
+
+    def _slurm_route_connection(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        return getattr(tunnel, "connection", None) if tunnel is not None else None
+
+    def _slurm_route_mux(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        return getattr(tunnel, "mux", None) if tunnel is not None else None
+
+    def _slurm_deploy_dir(self, target: Any) -> str | None:
+        name = self._target_name_of(target)
+        target_cfg = self.config.targets.get(name)
+        tunnel = self._live_tunnel_for_target(name)
+        value = getattr(tunnel, "deploy_dir", None) if tunnel is not None else None
+        if value:
+            return str(value)
+        if target_cfg is not None:
+            try:
+                return resolve_deploy_dir(target_cfg)
+            except BundleError:
+                return None
+        return None
+
+    def _slurm_deployed_manifest(self, target: Any) -> Any | None:
+        name = self._target_name_of(target)
+        tunnel = self._live_tunnel_for_target(name)
+        if tunnel is None:
+            return None
+        return getattr(tunnel, "deployed_manifest", None)
+
+    def _ensure_slurm_services(self):
+        self._ensure_jobs()
+        if self.inspection_service is None:
+            transport = _ObservingSlurmTransport(self._slurm_transport())
+            self.inspection_service = SlurmInspectionService(
+                transport=transport,
+                job_store=self.job_store,
+                rate_limiter=self.rate_limiter,
+                state_root=self.state_root,
+            )
+            self.draft_service = SlurmDraftService(
+                transport=transport,
+                inspection=self.inspection_service,
+                job_store=self.job_store,
+                rate_limiter=self.rate_limiter,
+                state_root=self.state_root,
+            )
+        return self.inspection_service, self.draft_service
+
+    def _managed_plan_input(
+        self,
+        name: str,
+        client: Client | None,
+        *,
+        kind: str = "private",
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        overrides: Mapping[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+        request_id: str | None = None,
+        snapshot=None,
+        resolution=None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ) -> PlanInput:
+        snapshot = snapshot or self._policy_snapshot()
+        if resolution is None and self._selector_is_alias(snapshot, name):
+            resolution = self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind=kind,
+                mode="preview" if kind == "private" else "shared_create",
+                operation="preview" if kind == "private" else "shared",
+            )
+        if resolution is not None:
+            physical_name = resolution.physical_target
+            target = self._require_known_target(physical_name)
+        else:
+            physical_name = name
+            target = self._require_known_target(name)
+            self._require_policy_target_access(client, name)
+        principal = self._principal_for_managed(client)
+        if isinstance(overrides, Mapping):
+            override_map = dict(overrides)
+        elif overrides is None:
+            override_map = {}
+        else:
+            raise PolicyError("invalid_request", "overrides must be an object")
+        # The canonical v2 resolver owns the effective root mode, account and
+        # deployment home layout.  Never inject target defaults as request
+        # overrides (a local/recipe fixed root mode would conflict) and
+        # validate a clean_home selection as a relative private subpath.
+        if kind == "shared":
+            plan_root = root_mode
+            plan_home = (
+                self._resolve_clean_home(
+                    clean_home, target=target, client_id=principal
+                )
+                if clean_home is not None
+                else None
+            )
+        else:
+            plan_root = root_mode
+            source_home = (
+                clean_home if clean_home is not None else target.clean_home
+            )
+            plan_home = (
+                self._resolve_clean_home(
+                    source_home, target=target, client_id=principal
+                )
+                if source_home is not None
+                else None
+            )
+        extra = self._preset_plan_extra_kwargs(supplied_fields, raw_supplied)
+        return PlanInput(
+            principal=principal,
+            target=name,
+            kind=kind,
+            queue=queue,
+            environment=environment,
+            walltime=walltime,
+            overrides=override_map,
+            root_mode=plan_root,
+            home=plan_home,
+            request_id=request_id,
+            **extra,
+        )
+
+    def _managed_plan_resolved(
+        self,
+        name: str,
+        client: Client | None,
+        *,
+        kind: str = "private",
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        overrides: Mapping[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+        mode: str = "preview",
+        request_id: str | None = None,
+        snapshot=None,
+        resolution=None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ):
+        snapshot = snapshot or self._policy_snapshot()
+        operation = "submit" if mode in ("submit", "shared_create") else "preview"
+        if resolution is None and self._selector_is_alias(snapshot, name):
+            resolution = self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind=kind,
+                mode=mode,
+                operation=operation,
+            )
+        request = self._managed_plan_input(
+            name,
+            client,
+            kind=kind,
+            queue=queue,
+            environment=environment,
+            walltime=walltime,
+            overrides=overrides,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            request_id=request_id,
+            snapshot=snapshot,
+            resolution=resolution,
+            supplied_fields=supplied_fields,
+            raw_supplied=raw_supplied,
+        )
+        plan, effective_request = self._resolve_plan_for_selector(
+            snapshot,
+            request,
+            mode,
+            resolution,
+            supplied_fields=supplied_fields,
+            raw_supplied=raw_supplied,
+        )
+        return plan, request, effective_request, snapshot, resolution
+
+    def _managed_plan(
+        self,
+        name: str,
+        client: Client | None,
+        *,
+        kind: str = "private",
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        overrides: Mapping[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+        mode: str = "preview",
+        request_id: str | None = None,
+        snapshot=None,
+        resolution=None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ):
+        plan, _request, _effective, _snapshot, _resolution = (
+            self._managed_plan_resolved(
+                name,
+                client,
+                kind=kind,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                mode=mode,
+                request_id=request_id,
+                snapshot=snapshot,
+                resolution=resolution,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+        )
+        return plan
+
+    @staticmethod
+    def _record_is_managed(record: "jobcore.JobRecord") -> bool:
+        return (
+            getattr(record, "plan_digest", None) is not None
+            and getattr(record, "policy_revision", None) is not None
+        )
+
+    def _record_needs_binding_reconcile(
+        self, record: "jobcore.JobRecord"
+    ) -> bool:
+        return (
+            not record.slurm_job_id
+            and record.state in (
+                jobcore.SUBMITTING,
+                jobcore.SUBMISSION_UNKNOWN,
+            )
+            and self._record_is_managed(record)
+        )
+
+    def _record_target_is_managed(self, name: str) -> bool:
+        try:
+            return self._policy_enabled_target(name)
+        except Exception:  # noqa: BLE001 - unknown target fails closed here
+            return True
+
+    def _shared_use_allowed(self, client: Client, name: str) -> bool:
+        target = self.config.targets.get(name)
+        if target is None:
+            return False
+        # Wildcard target access and the explicit admin flag never widen
+        # queue/shared-use grants; only the configured policy decides.
+        if not self._policy_enabled_target(name):
+            return True
+        return self._shared_use_allowed_for_principal(client.client_id, name)
+
+    def _shared_use_allowed_for_principal(self, principal: str, name: str) -> bool:
+        if not self._policy_enabled_target(name):
+            return True
+        try:
+            caps = self._policy_snapshot().capabilities(principal, name)
+        except Exception:  # noqa: BLE001 - fail closed on any policy error
+            return False
+        return "shared_use" in caps.operations
+
+    @staticmethod
+    def _record_stored_preset_alias(record: "jobcore.JobRecord") -> str | None:
+        alias = getattr(record, "preset_alias", None)
+        if not isinstance(alias, str) or not alias:
+            return None
+        selector = getattr(record, "selector", None)
+        if selector is not None and selector != alias:
+            return None
+        if getattr(record, "schema_version", 0) >= 4 and not (
+            isinstance(selector, str) and selector
+        ):
+            return None
+        return alias
+
+    def _stored_alias_records_exist(self, selector: str) -> bool:
+        if self.job_store is None:
+            return False
+        try:
+            records = self.job_store.scan()
+        except Exception:  # noqa: BLE001 - fail closed as unknown selector
+            return False
+        return any(
+            Gateway._record_stored_preset_alias(record) == selector
+            for record in records
+        )
+
+    @classmethod
+    def _record_has_preset_identity(cls, record: "jobcore.JobRecord") -> bool:
+        if getattr(record, "preset_alias", None) is not None:
+            return True
+        if getattr(record, "selector", None) is not None:
+            return True
+        try:
+            return int(getattr(record, "schema_version", 0)) >= 4
+        except Exception:  # noqa: BLE001 - malformed schema fails closed
+            return True
+
+    def _preset_job_record_authorized(
+        self,
+        snapshot,
+        record: "jobcore.JobRecord",
+        client: Client | None,
+        *,
+        admin_control: bool = False,
+        operation: str = "use",
+    ) -> bool:
+        if client is None or snapshot is None:
+            return False
+        try:
+            return bool(
+                jobcore.preset_job_record_authorized(
+                    snapshot,
+                    record,
+                    principal=client.client_id,
+                    admin_control=admin_control,
+                    operation=operation,
+                )
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+
+    def _private_job_visible(
+        self,
+        client: Client,
+        record: "jobcore.JobRecord",
+        *,
+        admin_control: bool = False,
+        operation: str = "use",
+    ) -> bool:
+        if self._record_has_preset_identity(record):
+            return self._preset_job_record_authorized(
+                self._policy_snapshot(),
+                record,
+                client,
+                admin_control=admin_control,
+                operation=operation,
+            )
+        if not self._policy_enabled_target(record.target):
+            return True
+        snapshot = self._policy_snapshot()
+        policy = snapshot.targets.get(record.target)
+        client_policy = snapshot.clients.get(
+            client.client_id if client is not None else ""
+        )
+        if client_policy is None:
+            return False
+        if record.target not in getattr(client_policy, "access", {}):
+            return False
+        if policy is None or not policy.queues:
+            return True
+        environment = getattr(record, "environment", None)
+        if record.queue is not None:
+            if not queue_visible(
+                snapshot, client.client_id, record.target, record.queue
+            ):
+                return False
+            if environment is not None and not environment_granted(
+                client_policy, record.target, record.queue, environment
+            ):
+                return False
+            return True
+        if record.partition is not None:
+            aliases = [
+                alias
+                for alias in policy.queues
+                if queue_visible(
+                    snapshot, client.client_id, record.target, alias
+                )
+                and policy.queues[alias].partition == record.partition
+            ]
+            if not aliases:
+                return False
+            if environment is not None:
+                return any(
+                    environment_granted(
+                        client_policy, record.target, alias, environment
+                    )
+                    for alias in aliases
+                )
+            return True
+        return False
+
+    def _job_record_visible(self, client: Client, record: "jobcore.JobRecord") -> bool:
+        if record.kind == "shared":
+            if self._record_has_preset_identity(record):
+                return False
+            if not self._policy_enabled_target(record.target):
+                return True
+            if not self._shared_use_allowed(client, record.target):
+                return False
+            snapshot = self._policy_snapshot()
+            policy = snapshot.targets.get(record.target)
+            client_policy = snapshot.clients.get(
+                client.client_id if client is not None else ""
+            )
+            if client_policy is None:
+                return False
+            if policy is None or not policy.queues:
+                return True
+            if policy.shared_queue is None:
+                return False
+            if record.queue != policy.shared_queue:
+                return False
+            if not shared_use_granted(
+                client_policy, record.target, policy.shared_queue
+            ):
+                return False
+            environment = getattr(record, "environment", None)
+            if environment is not None and not environment_granted(
+                client_policy, record.target, policy.shared_queue, environment
+            ):
+                return False
+            return True
+        return self._private_job_visible(client, record)
+
+    def _shared_record_matches_plan(self, record: "jobcore.JobRecord", plan) -> bool:
+        if not self._record_is_managed(record):
+            return False
+        if record.queue != plan.queue:
+            return False
+        if getattr(record, "environment", None) != getattr(plan, "environment", None):
+            return False
+        if getattr(record, "deployment_id", None) != getattr(plan, "deployment_id", None):
+            return False
+        if getattr(record, "recipe_build_revision", None) != getattr(
+            plan, "recipe_build_revision", None
+        ):
+            return False
+        # Deployment identity drives home_base, storage_root, host-key pin and
+        # image/build inputs.  Compare the frozen identity (and durable binding
+        # digest when present) against the plan digest so pin/home/storage
+        # rotations never reuse a job bound to a different deployment.
+        identity = getattr(record, "deployment_identity", None)
+        if not isinstance(identity, Mapping) or not identity:
+            return False
+        try:
+            identity_digest = jobcore.deployment_identity_binding_digest(
+                identity
+            )
+        except Exception:  # noqa: BLE001 - fail closed on malformed identity
+            return False
+        stored_digest = getattr(record, "deployment_binding_digest", None)
+        if stored_digest is not None and stored_digest != identity_digest:
+            return False
+        plan_digest = getattr(plan, "deployment_digest", None)
+        if not isinstance(plan_digest, str) or not plan_digest:
+            return False
+        if identity_digest != plan_digest:
+            return False
+        if record.partition != plan.partition:
+            return False
+        if int(record.walltime_minutes or 0) != int(plan.walltime_minutes):
+            return False
+        resources = record.resources
+        if resources is None:
+            return False
+        values = tuple(
+            getattr(resources, dim, None)
+            for dim in ("nodes", "gpus", "cpus", "memory_mib")
+        )
+        wanted = (
+            plan.resources.nodes,
+            plan.resources.gpus,
+            plan.resources.cpus,
+            plan.resources.memory_mib,
+        )
+        if values != wanted:
+            return False
+        # Shareable profile fingerprint: the persisted settings carry the
+        # rendered stage argv template (association, manual stage options and
+        # mapped values) generated for this shared record.  A changed queue
+        # account/QoS or stage option after reload changes those argv even when
+        # the resource vector stays identical; never silently reuse the old
+        # job for a different profile.  The policy revision is deliberately not
+        # compared here (the fingerprint is shareable-profile data).
+        settings = getattr(record, "settings", None)
+        if not isinstance(settings, Mapping):
+            return False
+        stored_sbatch = settings.get("COMPUTEMCP_SBATCH_ARGS")
+        stored_srun = settings.get("COMPUTEMCP_SRUN_ARGS")
+        if not isinstance(stored_sbatch, str) or not isinstance(
+            stored_srun, str
+        ):
+            return False
+        try:
+            summary = slurm_plan_summary(plan)
+            args = summary.get("args")
+            if not isinstance(args, Mapping):
+                return False
+            plan_sbatch = args.get("sbatch")
+            plan_srun = args.get("srun")
+            if not isinstance(plan_sbatch, (list, tuple)) or not isinstance(
+                plan_srun, (list, tuple)
+            ):
+                return False
+            plan_sbatch_text = "\n".join(str(item) for item in plan_sbatch)
+            plan_srun_text = "\n".join(str(item) for item in plan_srun)
+        except Exception:  # noqa: BLE001 - fail closed on unrenderable profile
+            return False
+        if (
+            stored_sbatch != plan_sbatch_text
+            or stored_srun != plan_srun_text
+        ):
+            return False
+        association = getattr(plan, "association", None)
+        if association is None:
+            return False
+        stored_renderer = getattr(record, "rendered_renderer_revision", None)
+        plan_rendered = getattr(plan, "rendered", None)
+        plan_renderer = getattr(plan_rendered, "renderer_revision", None)
+        if (
+            isinstance(stored_renderer, str)
+            and stored_renderer
+            and isinstance(plan_renderer, str)
+            and plan_renderer
+            and stored_renderer != plan_renderer
+        ):
+            return False
+        # Operator provision-env hooks are part of the shareable profile even
+        # when they do not affect the rendered sbatch/srun argv.  Recompute the
+        # exact persisted hook strings for the current plan/config so reload
+        # changes to either COMPUTEMCP_PROVISION_ENV (login) or
+        # COMPUTEMCP_COMPUTE_PROVISION_ENV (compute, including login hooks when
+        # building on compute) force a shared_profile_conflict instead of
+        # silently reusing a job rendered with the old hooks.
+        target = self.config.targets.get(record.target)
+        if target is None:
+            return False
+        try:
+            expected_env = self._provision_env_from_plan(
+                target,
+                plan,
+                principal=record.owner_client_id,
+                kind=record.kind,
+            )
+        except Exception:  # noqa: BLE001 - fail closed on unrenderable hooks
+            return False
+        for hook_key in (
+            "COMPUTEMCP_PROVISION_ENV",
+            "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+        ):
+            stored_hook = settings.get(hook_key, "")
+            expected_hook = expected_env.get(hook_key, "")
+            if not isinstance(stored_hook, str) or not isinstance(
+                expected_hook, str
+            ):
+                return False
+            if stored_hook != expected_hook:
+                return False
+        return True
+
+    def _quota_remaining(
+        self, snapshot, principal: str, plan, *, records: Any = None
+    ) -> dict[str, Any]:
+        if records is None:
+            records_list: list[Any]
+            if self.job_store is not None:
+                try:
+                    store_snapshot = self.job_store.snapshot()
+                except Exception:  # noqa: BLE001 - fail closed as unavailable
+                    return {"unavailable": True, "code": "state_corrupt"}
+                if not store_snapshot.complete:
+                    return {"unavailable": True, "code": "state_corrupt"}
+                records_list = list(store_snapshot.records)
+            else:
+                records_list = []
+        elif isinstance(records, jobcore.JobStoreSnapshot):
+            if not records.complete:
+                return {"unavailable": True, "code": "state_corrupt"}
+            records_list = list(records.records)
+        else:
+            records_list = list(records)
+        records = records_list
+        active: list[Any] = []
+        for record in records:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not getattr(record, "charged", True):
+                # Mirror admission: an active-but-uncharged record is state
+                # corruption and must fail closed instead of looking free.
+                return {"unavailable": True, "code": "state_inconsistent"}
+            active.append(record)
+        result: dict[str, Any] = {}
+        from .slurm_policy import queue_access
+
+        client_policy = snapshot.clients.get(principal)
+        preset_alias = getattr(plan, "preset_alias", None)
+        if not isinstance(preset_alias, str) or not preset_alias:
+            preset_alias = None
+        limit = (
+            effective_target_max_jobs(client_policy, plan.target)
+            if client_policy is not None
+            else 0
+        )
+        used = sum(
+            1
+            for record in active
+            if record.kind == "private"
+            and record.owner_client_id == principal
+            and record.target == plan.target
+        )
+        result["job_slots"] = max(0, int(limit) - int(used))
+        if preset_alias is not None:
+            grant = self._preset_grant(snapshot, principal, preset_alias)
+            if grant is not None:
+                alias_used = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and getattr(record, "schema_version", 0) == 4
+                    and getattr(record, "preset_alias", None)
+                    == preset_alias
+                )
+                max_jobs = int(getattr(grant, "max_jobs", 0))
+                result["preset_slots"] = {
+                    "alias": preset_alias,
+                    "max_jobs": max_jobs,
+                    "used": int(alias_used),
+                    "remaining": max(0, max_jobs - int(alias_used)),
+                }
+        if plan.queue is not None and client_policy is not None:
+            direct_queue_entry = (
+                queue_access(client_policy, plan.target, plan.queue)
+                if preset_alias is not None
+                else True
+            )
+            if preset_alias is None or direct_queue_entry is not None:
+                qlimit = effective_queue_max_jobs(
+                    client_policy, plan.target, plan.queue
+                )
+                used_q = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and record.queue == plan.queue
+                )
+                result["queue_slots"] = max(0, int(qlimit) - int(used_q))
+            elimit = environment_limit(
+                client_policy, plan.target, plan.environment
+            )
+            if elimit is not None:
+                used_e = sum(
+                    1
+                    for record in active
+                    if record.kind == "private"
+                    and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and getattr(record, "environment", None)
+                    == plan.environment
+                )
+                result["environment_slots"] = max(
+                    0, int(elimit) - int(used_e)
+                )
+        policy = snapshot.targets.get(plan.target)
+        pool_id = policy.resource_pool if policy is not None else None
+        if pool_id:
+            pool_policy = snapshot.pools.get(pool_id)
+            if pool_policy is None:
+                result["pool"] = {
+                    "name": pool_id,
+                    "partition": plan.partition,
+                    "remaining": None,
+                    "unavailable": True,
+                }
+            else:
+                members = {
+                    name
+                    for name, item in snapshot.targets.items()
+                    if getattr(item, "resource_pool", None) == pool_id
+                }
+                pool_records: list[Any] = []
+                unpriced = False
+                for record in active:
+                    if record.target in members or getattr(record, "pool_id", None) == pool_id:
+                        if getattr(record, "resources", None) is None:
+                            unpriced = True
+                            break
+                        if (
+                            record.target in members
+                            and getattr(record, "pool_id", None) != pool_id
+                        ):
+                            # A pool member whose record points at another
+                            # pool is inconsistent state; admission blocks it.
+                            unpriced = True
+                            break
+                        if getattr(record, "environment", None) is None:
+                            # Canonical pools block admissions while an active
+                            # record lacks its environment identity.
+                            unpriced = True
+                            break
+                        pool_records.append(record)
+                if unpriced:
+                    result["pool"] = {
+                        "name": pool_id,
+                        "partition": plan.partition,
+                        "remaining": None,
+                        "unavailable": True,
+                    }
+                else:
+                    empty = empty_client_slurm_policy()
+                    cp = client_policy or empty
+
+                    def _usage(items):
+                        usage = {
+                            "active_jobs": 0,
+                            "nodes": 0,
+                            "gpus": 0,
+                            "cpus": 0,
+                            "memory_mib": 0,
+                        }
+                        for item in items:
+                            usage["active_jobs"] += 1
+                            res = item.resources
+                            for dim in ("nodes", "gpus", "cpus", "memory_mib"):
+                                value = getattr(res, dim, 0) or 0
+                                if isinstance(value, int) and not isinstance(value, bool):
+                                    usage[dim] += value
+                        return usage
+
+                    root_limits = effective_pool_limits(pool_policy, empty, None)
+                    part_limits = effective_pool_limits(
+                        pool_policy, empty, plan.partition
+                    )
+                    client_limits = effective_pool_limits(pool_policy, cp, None)
+                    root_usage = _usage(pool_records)
+                    part_usage = _usage(
+                        record
+                        for record in pool_records
+                        if record.partition == plan.partition
+                    )
+                    owner_bucket = principal
+                    client_usage = _usage(
+                        record
+                        for record in pool_records
+                        if (record.owner_bucket or record.owner_client_id)
+                        == owner_bucket
+                    )
+                    remaining = {}
+                    for dim, limit_attr in (
+                        ("active_jobs", "max_active_jobs"),
+                        ("nodes", "max_total_nodes"),
+                        ("gpus", "max_total_gpus"),
+                        ("cpus", "max_total_cpus"),
+                        ("memory_mib", "max_total_memory_mib"),
+                    ):
+                        limits_for_dim = [
+                            getattr(root_limits, limit_attr),
+                            getattr(part_limits, limit_attr),
+                            getattr(client_limits, limit_attr),
+                        ]
+                        usages_for_dim = [
+                            root_usage[dim],
+                            part_usage[dim],
+                            client_usage[dim],
+                        ]
+                        available = min(
+                            int(limit) - int(usage)
+                            for limit, usage in zip(
+                                limits_for_dim, usages_for_dim
+                            )
+                        )
+                        remaining[dim] = max(0, available)
+                    result["pool"] = {
+                        "name": pool_id,
+                        "partition": plan.partition,
+                        "remaining": remaining,
+                    }
+        return result
+
+    @staticmethod
+    def _quota_fits(plan, remaining: Mapping[str, Any]) -> bool:
+        if remaining.get("unavailable"):
+            return False
+        if plan.kind == "private":
+            if "job_slots" in remaining and int(remaining["job_slots"]) <= 0:
+                return False
+            if "queue_slots" in remaining and int(remaining["queue_slots"]) <= 0:
+                return False
+            preset_slots = remaining.get("preset_slots")
+            if isinstance(preset_slots, Mapping):
+                if int(preset_slots.get("remaining", 0)) <= 0:
+                    return False
+            elif isinstance(preset_slots, int) and not isinstance(
+                preset_slots, bool
+            ):
+                if preset_slots <= 0:
+                    return False
+            if (
+                "environment_slots" in remaining
+                and int(remaining["environment_slots"]) <= 0
+            ):
+                return False
+        pool = remaining.get("pool")
+        if isinstance(pool, Mapping):
+            rem = pool.get("remaining")
+            if not isinstance(rem, Mapping):
+                return False
+            if int(rem.get("active_jobs", 0)) < 1:
+                return False
+            for dim in ("nodes", "gpus", "cpus", "memory_mib"):
+                if int(rem.get(dim, 0)) < int(getattr(plan.resources, dim)):
+                    return False
+        return True
+
+    def _environment_settings_for_plan(
+        self, target: TargetConfig, plan, *, principal=None, kind=None
+    ) -> dict[str, str]:
+        try:
+            return environment_settings_for_plan(
+                target, plan, principal=principal, kind=kind
+            )
+        except DeploymentLayoutError as exc:
+            raise PolicyError("managed_settings_invalid", str(exc)) from exc
+
+    def _provision_env_from_plan(
+        self,
+        target: TargetConfig,
+        plan,
+        *,
+        principal: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, str]:
+        derived = getattr(plan, "_target_config", None) or target
+        resolved = getattr(plan, "_resolved_plan", None)
+        summary = slurm_plan_summary(plan)
+        args = summary.get("args") or {}
+        sbatch = list(args.get("sbatch") or [])
+        srun = list(args.get("srun") or [])
+        env: dict[str, str]
+        if resolved is not None:
+            try:
+                env = build_provision_env(derived, resolved, sbatch, srun)
+            except (ConfigError, ValueError, AttributeError):
+                env = {"COMPUTEMCP_SYSTEM": target.name}
+                env.update(_container_env_fields(target))
+        else:
+            env = {"COMPUTEMCP_SYSTEM": target.name}
+            env.update(_container_env_fields(target))
+        extra = self._environment_settings_for_plan(
+            derived,
+            plan,
+            principal=(
+                principal
+                if principal is not None
+                else getattr(plan, "principal", None)
+            ),
+            kind=kind if kind is not None else getattr(plan, "kind", None),
+        )
+        env.update(extra)
+        return env
+
+    def _sanitized_preview_env(
+        self, target: TargetConfig, plan
+    ) -> dict[str, str]:
+        env = dict(
+            self._provision_env_from_plan(
+                target,
+                plan,
+                principal=getattr(plan, "principal", None),
+                kind=getattr(plan, "kind", None),
+            )
+        )
+        # Protected v2 layout paths, operator hooks and raw storage/home
+        # roots never reach agents through previews.
+        env = sanitize_environment_settings(env, keep_hooks=False)
+        for key in ("COMPUTEMCP_STORAGE_ROOT", "COMPUTEMCP_HOST_HOME"):
+            if key in env:
+                env[key] = ""
+        return env
+
+    def _register_managed_plan(
+        self,
+        record_key: tuple[str, ...],
+        plan,
+    ) -> None:
+        self._managed_plans[record_key] = plan
+
+    def _unregister_managed_plan(
+        self, record_key: tuple[str, ...]
+    ) -> None:
+        self._managed_plans.pop(record_key, None)
+
+    def _managed_plan_key(
+        self,
+        *,
+        target: str,
+        principal: str,
+        request_id: str,
+        intent_digest: str | None,
+        physical_target: str | None = None,
+        selector: str | None = None,
+        binding_digest: str | None = None,
+    ) -> tuple[str, ...]:
+        selector_v = selector if selector is not None else target
+        physical_v = physical_target if physical_target is not None else target
+        return (
+            str(selector_v),
+            str(physical_v),
+            principal,
+            request_id,
+            str(intent_digest or ""),
+            str(binding_digest or ""),
+        )
+
+    def _find_managed_plan(self, record: "jobcore.JobRecord"):
+        stored_selector = getattr(record, "selector", None)
+        if not isinstance(stored_selector, str) or not stored_selector:
+            stored_selector = getattr(record, "preset_alias", None)
+        if not isinstance(stored_selector, str) or not stored_selector:
+            stored_selector = record.target
+        key = self._managed_plan_key(
+            target=stored_selector,
+            selector=stored_selector,
+            physical_target=record.target,
+            principal=record.owner_client_id,
+            request_id=record.request_id,
+            intent_digest=getattr(record, "intent_digest", None),
+            binding_digest=getattr(record, "preset_binding_digest", None),
+        )
+        plan = self._managed_plans.get(key)
+        if plan is not None:
+            return plan
+        for candidate in self._managed_plans.values():
+            if getattr(candidate, "plan_digest", None) == getattr(
+                record, "plan_digest", None
+            ):
+                return candidate
+        return None
+
+    @staticmethod
+    def _managed_record_complete(record: "jobcore.JobRecord") -> bool:
+        if not Gateway._record_is_managed(record):
+            return False
+        if not getattr(record, "has_managed_binding", False):
+            return False
+        token = record.correlation_token
+        if not token or record.scheduler_binding not in (None, token):
+            return False
+        argv = tuple(record.rendered_sbatch_argv or ())
+        if not argv:
+            return False
+        comments = [
+            arg.split("=", 1)[1]
+            for arg in argv
+            if arg.startswith("--comment=")
+        ]
+        if len(comments) != 1 or comments[0] != token:
+            return False
+        if "--parsable" not in argv:
+            return False
+        if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
+            return False
+        try:
+            expected_path = slurm_managed_settings_path(record.settings)
+        except Exception:  # noqa: BLE001 - fail closed on any setting defect
+            return False
+        if expected_path != record.settings_path:
+            return False
+        return True
+
+    @staticmethod
+    def _managed_timeout_seconds(target: TargetConfig) -> int:
+        try:
+            value = float(target.provision_timeout)
+        except (TypeError, ValueError):
+            value = 900.0
+        if value != value or value <= 0:
+            value = 900.0
+        return max(1, min(7200, int(value)))
+
+    LIFECYCLE_DEFAULT_TIMEOUT_S = 900
+    LIFECYCLE_TIMEOUT_GRACE_S = 5.0
+
+    @classmethod
+    def _managed_lifecycle_timeouts(
+        cls, target: TargetConfig | None = None
+    ) -> tuple[int, float]:
+        """Return (helper budget, client deadline) for OBSERVE/CANCEL.
+
+        The OBSERVE/CANCEL protocol does not carry an explicit ``timeout_s``
+        field, so the helper always applies its 900 s lifecycle default and
+        the mux grants a 5 s grace.  Gateway callers must use the resulting
+        905 s deadline instead of the old 15 s transport default.
+        """
+        timeout_s = int(cls.LIFECYCLE_DEFAULT_TIMEOUT_S)
+        deadline = float(timeout_s) + float(cls.LIFECYCLE_TIMEOUT_GRACE_S)
+        return timeout_s, deadline
+
+    def _managed_settings_factory(self, record, plan):
+        target = self.config.targets.get(record.target)
+        if target is None:
+            raise PolicyError("not_found", "target is not configured")
+        return self._build_managed_settings(target, record, plan)
+
+    def _build_managed_settings(
+        self, target: TargetConfig, record, plan
+    ) -> dict[str, str]:
+        if target.container is None or not target.container.storage_root:
+            raise PolicyError(
+                "plan_invalid",
+                "managed target requires container.storage-root",
+            )
+        storage_root = str(target.container.storage_root)
+        if (
+            not storage_root.startswith("/")
+            or storage_root.endswith("/")
+            or "//" in storage_root
+            or any(
+                part in ("", ".", "..")
+                for part in storage_root.split("/")[1:]
+            )
+            or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", storage_root)
+        ):
+            raise PolicyError(
+                "plan_invalid",
+                "managed target storage-root must be an absolute safe path",
+            )
+        env = self._provision_env_from_plan(
+            target, plan, principal=record.owner_client_id, kind=record.kind
+        )
+        required = (
+            "COMPUTEMCP_SBATCH_ARGS",
+            "COMPUTEMCP_SRUN_ARGS",
+            "COMPUTEMCP_NODES",
+            "COMPUTEMCP_CPUS_PER_NODE",
+            "COMPUTEMCP_GPUS_PER_NODE",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB",
+            "COMPUTEMCP_CONTAINER_RUNTIME",
+            "COMPUTEMCP_STORAGE_ROOT",
+            "COMPUTEMCP_SYSTEM",
+        )
+        if any(key not in env for key in required):
+            raise PolicyError(
+                "plan_invalid",
+                "managed provisioning environment is incomplete",
+            )
+        required_v2 = (
+            "COMPUTEMCP_QUEUE",
+            "COMPUTEMCP_ENVIRONMENT",
+            "COMPUTEMCP_DEPLOYMENT_ID",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION",
+            "COMPUTEMCP_ENVIRONMENT_DIR",
+            "COMPUTEMCP_IMAGE_DIR",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+            "COMPUTEMCP_HOME_BASE",
+            "COMPUTEMCP_SSH_USER",
+            "COMPUTEMCP_ROOT_MODE",
+        )
+        if any(key not in env for key in required_v2):
+            raise PolicyError(
+                "managed_settings_invalid",
+                "environment provisioning settings are incomplete",
+            )
+        settings = {str(key): str(value) for key, value in env.items()}
+        system = target.name
+        state_dir = f"{storage_root}/{system}/state/jobs/{record.job_id}"
+        settings.update(
+            {
+                "COMPUTEMCP_JOB_ID": record.job_id,
+                "COMPUTEMCP_JOB_KIND": record.kind,
+                "COMPUTEMCP_CLIENT_ID": (
+                    record.owner_client_id if record.kind == "private" else ""
+                ),
+                "COMPUTEMCP_ROOT_MODE": (
+                    record.root_mode or target.root_mode or "fakeroot"
+                ),
+                "COMPUTEMCP_CLEAN_HOME": (
+                    (record.home or "") if record.kind == "private" else ""
+                ),
+                "COMPUTEMCP_HOME_BASE": target.home_base or "",
+                "COMPUTEMCP_STATE_DIR": state_dir,
+                "COMPUTEMCP_SYSTEM": system,
+            }
+        )
+        # The resolved queue-local deployment settings win over the base
+        # target defaults above (account, root mode, clean image, paths).
+        settings.update(
+            self._environment_settings_for_plan(
+                target,
+                plan,
+                principal=record.owner_client_id,
+                kind=record.kind,
+            )
+        )
+        for key, value in settings.items():
+            if "\x00" in key or "\x00" in value or "\r" in value:
+                raise PolicyError(
+                    "plan_invalid",
+                    "managed settings contain a forbidden character",
+                )
+        try:
+            slurm_managed_settings_path(settings)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise PolicyError(
+                "plan_invalid",
+                "managed per-job settings path is invalid",
+            ) from exc
+        return settings
+
+    @staticmethod
+    def _managed_dispatch_in_flight(record: "jobcore.JobRecord") -> bool:
+        """Whether an existing record still awaits its single dispatch outcome.
+
+        A record in this state already holds its charge and may have reached
+        the scheduler before an acknowledgment was lost.  Any validation
+        failure while dispatching it must therefore keep it uncertain instead
+        of recording a definitive rejection that would release the charge.
+        """
+        return (
+            not record.slurm_job_id
+            and record.state
+            in (jobcore.SUBMITTING, jobcore.SUBMISSION_UNKNOWN)
+        )
+
+    def _reconstruct_managed_plan_from_record(
+        self, record: "jobcore.JobRecord"
+    ):
+        """Rebuild and re-validate the frozen plan from a durable record.
+
+        ``_managed_plans`` is only an in-memory shortcut for the original
+        request.  After a gateway restart a still-valid durable intent has the
+        full rendered binding but no in-memory plan object.  Re-resolve the
+        plan under the current (same-revision) snapshot from the persisted
+        target/kind/queue/resources/walltime fields, rebase it onto the
+        persisted intent/plan digests and require the canonical bound rendering
+        (argv, script digest, renderer revision) to equal the durable record.
+        Any changed policy, grant, resource, option or tampered binding returns
+        ``None`` so the caller fails closed without submitting.
+        """
+        snapshot = self._policy_snapshot()
+        if not isinstance(record.intent_digest, str) or not record.intent_digest:
+            return None
+        if not isinstance(record.plan_digest, str) or not record.plan_digest:
+            return None
+        if str(record.policy_revision) != str(snapshot.revision):
+            return None
+        is_preset_record = self._record_has_preset_identity(record)
+        stored_alias = None
+        stored_binding_digest = None
+        stored_lock_digest = None
+        stored_parent_chain: tuple[str, ...] = ()
+        if is_preset_record:
+            stored_alias = self._record_stored_preset_alias(record)
+            stored_selector = getattr(record, "selector", None)
+            if (
+                not isinstance(stored_alias, str)
+                or not stored_alias
+                or not isinstance(stored_selector, str)
+                or not stored_selector
+                or stored_selector != stored_alias
+            ):
+                return None
+            stored_binding_digest = getattr(record, "preset_binding_digest", None)
+            stored_lock_digest = getattr(record, "preset_lock_digest", None)
+            stored_parent_chain = tuple(
+                getattr(record, "preset_parent_chain", ()) or ()
+            )
+            if not (
+                isinstance(stored_binding_digest, str)
+                and stored_binding_digest.startswith("sha256:")
+                and isinstance(stored_lock_digest, str)
+                and stored_lock_digest.startswith("sha256:")
+                and stored_parent_chain
+                and all(
+                    isinstance(item, str) and item
+                    for item in stored_parent_chain
+                )
+            ):
+                return None
+        resources = record.resources
+        if resources is None:
+            return None
+        totals: dict[str, int] = {}
+        for name in ("nodes", "gpus", "cpus", "memory_mib"):
+            value = getattr(resources, name, None)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                return None
+            totals[name] = value
+        nodes = totals["nodes"]
+        if nodes < 1:
+            return None
+        if any(totals[name] % nodes != 0 for name in ("gpus", "cpus", "memory_mib")):
+            return None
+        per_gpus = totals["gpus"] // nodes
+        per_cpus = totals["cpus"] // nodes
+        per_mem = totals["memory_mib"] // nodes
+        if per_cpus < 1 or per_mem < 1 or per_gpus < 0:
+            return None
+        base_overrides: dict[str, object] = {
+            "nodes": nodes,
+            "cpus-per-node": per_cpus,
+            "mem-per-node": per_mem,
+        }
+        if per_gpus > 0:
+            base_overrides["gpus-per-node"] = per_gpus
+        if record.kind == "shared":
+            override_variants: list[dict[str, object]] = [{}]
+            mode = "shared_create"
+        elif record.kind == "private":
+            # The durable record stores the final per-node totals, not whether
+            # an explicit allocation mode was requested.  Try the implicit
+            # resolution first, then each legal mode; only an exact plan-digest
+            # and rendered-argv match is accepted.
+            override_variants = [dict(base_overrides)]
+            for allocation_mode in ALLOCATION_MODES:
+                variant = dict(base_overrides)
+                variant["mode"] = allocation_mode
+                override_variants.append(variant)
+            mode = "submit"
+        else:
+            return None
+        walltime: str | None = None
+        if record.walltime_minutes:
+            if (
+                isinstance(record.walltime_minutes, bool)
+                or not isinstance(record.walltime_minutes, int)
+                or record.walltime_minutes < 0
+            ):
+                return None
+            try:
+                walltime = format_duration_minutes(record.walltime_minutes)
+            except ConfigError:
+                return None
+        resolution = None
+        request_target = record.target
+        if is_preset_record:
+            request_target = stored_alias  # type: ignore[assignment]
+            try:
+                resolution = self._resolve_alias_selector(
+                    snapshot,
+                    None,
+                    stored_alias,  # type: ignore[arg-type]
+                    kind=record.kind,
+                    mode=mode,
+                    operation="submit",
+                    principal=record.owner_client_id,
+                )
+            except Exception:  # noqa: BLE001 - revoked/rebound fails closed
+                return None
+        for overrides in override_variants:
+            request = PlanInput(
+                principal=record.owner_client_id,
+                target=request_target,
+                kind=record.kind,
+                queue=record.queue,
+                environment=getattr(record, "environment", None),
+                walltime=walltime,
+                overrides=overrides,
+                root_mode=record.root_mode,
+                home=record.home,
+                request_id=record.request_id,
+            )
+            try:
+                candidate, _effective_request = self._resolve_plan_for_selector(
+                    snapshot, request, mode, resolution
+                )
+            except Exception:  # noqa: BLE001 - try the next bounded variant
+                continue
+            if (
+                str(candidate.policy_revision) != str(record.policy_revision)
+                or candidate.principal != record.owner_client_id
+                or candidate.target != record.target
+                or candidate.kind != record.kind
+                or candidate.queue != record.queue
+                or candidate.partition != record.partition
+                or candidate.resources != resources
+                or candidate.walltime_minutes != record.walltime_minutes
+                or candidate.shared != record.shared
+                or getattr(candidate, "environment", None)
+                != getattr(record, "environment", None)
+                or getattr(candidate, "deployment_id", None)
+                != getattr(record, "deployment_id", None)
+                or getattr(candidate, "recipe_build_revision", None)
+                != getattr(record, "recipe_build_revision", None)
+            ):
+                continue
+            if is_preset_record and (
+                getattr(candidate, "selector", None) != stored_alias
+                or getattr(candidate, "preset_alias", None) != stored_alias
+                or getattr(candidate, "preset_binding_digest", None)
+                != stored_binding_digest
+                or getattr(candidate, "preset_lock_digest", None)
+                != stored_lock_digest
+                or tuple(getattr(candidate, "preset_parent_chain", ()) or ())
+                != stored_parent_chain
+            ):
+                continue
+            if getattr(record, "environment", None) is not None:
+                stored_identity = getattr(record, "deployment_identity", None)
+                if isinstance(stored_identity, Mapping) and stored_identity:
+                    target_cfg = snapshot.config.targets.get(record.target)
+                    target_policy = snapshot.targets.get(record.target)
+                    profile = (
+                        target_policy.queues.get(candidate.queue)
+                        if target_policy is not None
+                        and candidate.queue in target_policy.queues
+                        else None
+                    )
+                    if target_cfg is None or profile is None:
+                        continue
+                    try:
+                        current_identity = dict(
+                            deployment_identity_for(
+                                target_cfg,
+                                profile,
+                                candidate.environment,
+                                root_mode=candidate.root_mode,
+                                container_user=candidate.container_user,
+                                home_base=candidate.home_base,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 - fail closed
+                        continue
+                    if dict(stored_identity) != current_identity:
+                        continue
+            rebased = dataclasses.replace(
+                candidate,
+                intent_digest=record.intent_digest,
+                plan_digest=record.plan_digest,
+            )
+            try:
+                rendered = slurm_bind_submit_rendering(
+                    rebased,
+                    managed_job_id=record.job_id,
+                    correlation_token=record.correlation_token,
+                    settings_path=record.settings_path,
+                )
+                slurm_verify_rendered_plan(rebased, rendered)
+            except Exception:  # noqa: BLE001 - fail closed, no dispatch
+                continue
+            expected_digest = (
+                "sha256:"
+                + hashlib.sha256(rendered.sbatch_script or b"").hexdigest()
+            )
+            if (
+                tuple(record.rendered_sbatch_argv) != rendered.sbatch_argv
+                or tuple(record.rendered_srun_argv) != rendered.srun_argv
+                or record.rendered_sbatch_script_digest != expected_digest
+                or record.rendered_renderer_revision
+                != rendered.renderer_revision
+            ):
+                continue
+            return rebased
+        return None
+
+    async def _managed_submit_dispatch(self, record: "jobcore.JobRecord") -> str:
+        plan = self._find_managed_plan(record)
+        if plan is None:
+            in_flight = self._managed_dispatch_in_flight(record)
+            if not self._managed_record_complete(record):
+                if in_flight:
+                    raise jobcore.JobError("managed_binding_missing")
+                raise jobcore.SchedulerRejected("managed_binding_missing")
+            plan = self._reconstruct_managed_plan_from_record(record)
+            if plan is None:
+                if in_flight:
+                    raise jobcore.JobError("managed_plan_unavailable")
+                raise jobcore.SchedulerRejected("managed_plan_unavailable")
+        return await self._dispatch_managed_submit_plan(record, plan)
+
+    def _managed_dispatch_target_locked(
+        self, record: "jobcore.JobRecord", plan
+    ) -> TargetConfig:
+        """Re-validate the snapshot and frozen binding before dispatch.
+
+        Capability reads are awaitable, so a concurrent ``apply_config`` can
+        publish a new snapshot while this dispatch is waiting.  Re-resolve the
+        frozen preset identity against the current snapshot and return the
+        current target config; callers must invoke the transport immediately
+        afterwards without any intervening await.
+        """
+        snapshot = self._policy_snapshot()
+        revision = str(snapshot.revision)
+        if (
+            str(getattr(plan, "policy_revision", "")) != revision
+            or str(getattr(record, "policy_revision", "")) != revision
+            or getattr(plan, "target", None) != record.target
+            or getattr(plan, "principal", None) != record.owner_client_id
+            or getattr(plan, "kind", None) != record.kind
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.SchedulerRejected("not_found")
+        if self._record_has_preset_identity(record):
+            stored_alias = self._record_stored_preset_alias(record)
+            if not stored_alias:
+                raise jobcore.SchedulerRejected("stale_policy")
+            try:
+                resolution = self._resolve_alias_selector(
+                    snapshot,
+                    None,
+                    stored_alias,
+                    kind=record.kind,
+                    mode="submit",
+                    operation="submit",
+                    principal=record.owner_client_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - revoked/rebound fails closed
+                raise jobcore.SchedulerRejected("stale_policy") from exc
+            binding = getattr(resolution, "binding", None)
+            expected_binding = getattr(plan, "preset_binding_digest", None)
+            expected_lock = getattr(plan, "preset_lock_digest", None)
+            expected_chain = tuple(
+                getattr(plan, "preset_parent_chain", ()) or ()
+            )
+            record_chain = tuple(
+                getattr(record, "preset_parent_chain", ()) or ()
+            )
+            if (
+                getattr(resolution, "physical_target", None) != record.target
+                or binding is None
+                or expected_binding
+                != getattr(record, "preset_binding_digest", None)
+                or expected_lock != getattr(record, "preset_lock_digest", None)
+                or expected_chain != record_chain
+                or binding.binding_digest != expected_binding
+                or binding.lock_digest != expected_lock
+                or tuple(binding.parent_chain) != expected_chain
+            ):
+                raise jobcore.SchedulerRejected("stale_policy")
+        elif (
+            getattr(plan, "selector", None) is not None
+            or getattr(plan, "preset_alias", None) is not None
+            or getattr(plan, "preset_binding_digest", None) is not None
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        return target_cfg
+
+    @staticmethod
+    def _managed_submit_constraints(plan) -> Mapping[str, Any] | None:
+        """Build the helper-compatible constraint payload from an effective plan.
+
+        Mirrors the real helper's constraint contract (account/qos, partition,
+        per-node resources and explicit site-default bits) so live helper
+        partition/constraint validation runs on every managed submission.
+        """
+        association = getattr(plan, "association", None)
+        resources = getattr(plan, "resources", None)
+        node_shape = getattr(plan, "node_shape", None)
+        if association is None or resources is None:
+            return None
+        nodes = int(getattr(resources, "nodes", 0) or 0)
+        if nodes <= 0:
+            return None
+
+        def _per_node(attr: str, shape_attr: str) -> int | None:
+            total = getattr(resources, attr, None)
+            if total is None:
+                total = getattr(node_shape, shape_attr, None)
+            if total is None:
+                return None
+            value = int(total)
+            if value < 0 or value % nodes != 0:
+                return None
+            return value // nodes
+
+        gpus_per_node = _per_node("gpus", "gpus")
+        cpus_per_node = _per_node("cpus", "cpus")
+        mem_mib_per_node = _per_node("memory_mib", "memory_mib")
+        if (
+            gpus_per_node is None
+            or cpus_per_node is None
+            or mem_mib_per_node is None
+        ):
+            return None
+        use_site_account = getattr(association, "use_site_account", False)
+        use_site_qos = getattr(association, "use_site_qos", False)
+        if not isinstance(use_site_account, bool) or not isinstance(
+            use_site_qos, bool
+        ):
+            return None
+        partition = getattr(plan, "partition", None)
+        if not isinstance(partition, str) or not partition:
+            return None
+        account = None if use_site_account else getattr(association, "account", None)
+        qos = None if use_site_qos else getattr(association, "qos", None)
+        return {
+            "account": account,
+            "partition": partition,
+            "qos": qos,
+            "time_minutes": int(getattr(plan, "walltime_minutes", 0)),
+            "nodes": nodes,
+            "gpus_per_node": gpus_per_node,
+            "cpus_per_node": cpus_per_node,
+            "mem_mib_per_node": mem_mib_per_node,
+            "use_site_account": use_site_account,
+            "use_site_qos": use_site_qos,
+        }
+
+    async def _dispatch_managed_submit_plan(
+        self, record: "jobcore.JobRecord", plan
+    ) -> str:
+        if not self._managed_record_complete(record):
+            raise jobcore.SchedulerRejected("managed_binding_missing")
+        if str(getattr(plan, "policy_revision", "")) != str(
+            self._policy_snapshot().revision
+        ):
+            raise jobcore.SchedulerRejected("stale_policy")
+        try:
+            await self._require_environment_support(record.target, plan)
+            if self._settings_require_build_manifest_v2(record.settings):
+                await self._require_build_manifest_support(
+                    record.target, plan
+                )
+        except PolicyError as exc:
+            raise jobcore.SchedulerRejected("operator_action_required") from exc
+        try:
+            await self._require_stdout_stderr_capability(record.target)
+        except PolicyError as exc:
+            raise jobcore.SchedulerRejected("operator_action_required") from exc
+        # Re-check after every awaitable capability read and keep the path to
+        # the transport call synchronous so a reload cannot interleave here.
+        target_cfg = self._managed_dispatch_target_locked(record, plan)
+        try:
+            rendered = slurm_bind_submit_rendering(
+                plan,
+                managed_job_id=record.job_id,
+                correlation_token=record.correlation_token,
+                settings_path=record.settings_path,
+            )
+            slurm_verify_rendered_plan(plan, rendered)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            raise jobcore.SchedulerRejected("managed_plan_unavailable") from exc
+        expected_digest = (
+            "sha256:"
+            + hashlib.sha256(rendered.sbatch_script or b"").hexdigest()
+        )
+        if (
+            tuple(record.rendered_sbatch_argv) != rendered.sbatch_argv
+            or tuple(record.rendered_srun_argv) != rendered.srun_argv
+            or record.rendered_sbatch_script_digest != expected_digest
+            or record.rendered_renderer_revision != rendered.renderer_revision
+        ):
+            raise jobcore.SchedulerRejected("managed_binding_mismatch")
+        timeout_s = self._managed_timeout_seconds(target_cfg)
+        expected_cluster = jobcore.target_config_cluster_id(target_cfg)
+        if isinstance(expected_cluster, str):
+            expected_cluster = expected_cluster.strip() or None
+        else:
+            expected_cluster = None
+        transport = self._slurm_transport()
+        request_id = "submit-" + uuid.uuid4().hex
+        try:
+            submit_plan = getattr(transport, "submit_plan", None)
+            if callable(submit_plan):
+                try:
+                    outcome = submit_plan(
+                        target_cfg,
+                        plan,
+                        managed_job_id=record.job_id,
+                        correlation_token=record.correlation_token,
+                        request_id=request_id,
+                        rendered=rendered,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                        cluster=expected_cluster,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    try:
+                        outcome = submit_plan(
+                            target_cfg,
+                            plan,
+                            managed_job_id=record.job_id,
+                            correlation_token=record.correlation_token,
+                            request_id=request_id,
+                            rendered=rendered,
+                            settings=record.settings,
+                            settings_path=record.settings_path,
+                            timeout_s=timeout_s,
+                            timeout=float(timeout_s) + 10.0,
+                        )
+                    except TypeError:
+                        outcome = submit_plan(
+                            target_cfg,
+                            plan,
+                            managed_job_id=record.job_id,
+                            correlation_token=record.correlation_token,
+                            request_id=request_id,
+                        )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    raise jobcore.SchedulerRejected("unsupported")
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="SUBMIT",
+                        plan_digest=plan.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=None,
+                        correlation_token=record.correlation_token,
+                        rounded_walltime_minutes=int(plan.walltime_minutes),
+                        sbatch_argv=tuple(rendered.sbatch_argv),
+                        sbatch_script=rendered.sbatch_script or b"",
+                        renderer_revision=rendered.renderer_revision,
+                        constraints=self._managed_submit_constraints(plan),
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                        partition=getattr(plan, "partition", None),
+                        cluster=expected_cluster,
+                    ),
+                    timeout=float(timeout_s) + 10.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except jobcore.SchedulerRejected:
+            raise
+        except Exception as exc:  # noqa: BLE001 - classify as ambiguous outcome
+            raise RuntimeError(
+                f"managed submit transport error: {type(exc).__name__}"
+            ) from exc
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status == "ok":
+            sid, returned_cluster = self._submit_allocation_from_outcome(
+                outcome
+            )
+            if sid is not None:
+                expected_cluster = jobcore.target_config_cluster_id(target_cfg)
+                if (
+                    isinstance(expected_cluster, str)
+                    and expected_cluster.strip()
+                    and returned_cluster is not None
+                    and returned_cluster != expected_cluster.strip()
+                ):
+                    # The scheduler accepted the job on a cluster that the
+                    # configured binding cannot address later.  Cancel only
+                    # when the helper proves it succeeded; otherwise persist
+                    # the accepted binding as an uncertain charged record so
+                    # reconciliation never loses a live job.
+                    cancel_ok = await self._cancel_mismatched_submission(
+                        target_cfg,
+                        record,
+                        sid,
+                        returned_cluster,
+                    )
+                    if cancel_ok:
+                        raise jobcore.SchedulerRejected("cluster_mismatch")
+                    return f"{sid};{returned_cluster}"
+                if returned_cluster is not None:
+                    return f"{sid};{returned_cluster}"
+                return sid
+            raise RuntimeError("managed submit acknowledgment malformed")
+        if status == "inconclusive" and code == "cluster_mismatch":
+            # Real helpers report a mismatched sbatch ack as inconclusive with
+            # the parsed allocation id/cluster (and optionally the outcome of
+            # their own safe cancel attempt).  Use every returned binding to
+            # either prove cancellation and reject, or retain the accepted job
+            # as an uncertain charged record for reconciliation.
+            sid, returned_cluster = self._submit_allocation_from_outcome(
+                outcome
+            )
+            if sid is not None and returned_cluster is not None:
+                cancel_proven = self._submit_outcome_cancel_proven(outcome)
+                if not cancel_proven:
+                    cancel_proven = await self._cancel_mismatched_submission(
+                        target_cfg,
+                        record,
+                        sid,
+                        returned_cluster,
+                    )
+                if cancel_proven:
+                    raise jobcore.SchedulerRejected("cluster_mismatch")
+                return f"{sid};{returned_cluster}"
+            raise jobcore.SchedulerUncertain(
+                "cluster_mismatch",
+                "helper reported cluster_mismatch without a usable allocation binding",
+            )
+        if status in ("rejected", "unsupported"):
+            raise jobcore.SchedulerRejected(code or status)
+        raise RuntimeError(
+            f"managed submit {status}: {code}".strip()
+        )
+
+    @staticmethod
+    def _submit_allocation_from_outcome(
+        outcome: object,
+    ) -> tuple[str | None, str | None]:
+        """Extract a validated numeric scheduler id and cluster from a response."""
+        def _parse(record: Mapping[str, Any]) -> tuple[str, str | None] | None:
+            sid_raw = record.get("scheduler_id")
+            if sid_raw is None:
+                sid_raw = record.get("slurm_job_id")
+            if sid_raw is None:
+                sid_raw = record.get("allocation_id")
+            if sid_raw is None:
+                sid_raw = record.get("job_id")
+            if isinstance(sid_raw, bool):
+                return None
+            if isinstance(sid_raw, int):
+                sid = str(sid_raw)
+            elif isinstance(sid_raw, str):
+                sid = sid_raw.strip()
+            else:
+                return None
+            if not sid.isdigit():
+                return None
+            cluster_raw = record.get("cluster")
+            if cluster_raw is None:
+                cluster_raw = record.get("cluster_id")
+            cluster = (
+                cluster_raw.strip()
+                if isinstance(cluster_raw, str) and cluster_raw.strip()
+                else None
+            )
+            return sid, cluster
+
+        records = getattr(outcome, "records", ()) or ()
+        fallback: tuple[str | None, str | None] = (None, None)
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            parsed = _parse(record)
+            if parsed is None:
+                continue
+            sid, cluster = parsed
+            if cluster is not None:
+                return sid, cluster
+            if fallback[0] is None:
+                fallback = (sid, None)
+        if fallback[0] is not None:
+            return fallback
+        # Some injected transports place the fields directly on the outcome.
+        top = getattr(outcome, "scheduler_id", None)
+        if top is None:
+            top = getattr(outcome, "slurm_job_id", None)
+        if isinstance(top, bool):
+            top = None
+        if isinstance(top, int):
+            sid = str(top)
+        elif isinstance(top, str):
+            sid = top.strip()
+        else:
+            sid = ""
+        cluster_raw = getattr(outcome, "cluster", None)
+        if cluster_raw is None:
+            cluster_raw = getattr(outcome, "cluster_id", None)
+        cluster = (
+            cluster_raw.strip()
+            if isinstance(cluster_raw, str) and cluster_raw.strip()
+            else None
+        )
+        if sid.isdigit():
+            return sid, cluster
+        return None, None
+
+    @staticmethod
+    def _submit_outcome_cancel_proven(
+        outcome: object, scheduler_id: str | None = None
+    ) -> bool:
+        """Whether a response explicitly proves a safe authoritative cancel.
+
+        Generic ``status=ok`` / ``code=cancel_requested`` / a helper CANCEL
+        row with ``cancel_requested=True`` only means scancel was accepted; it
+        is not terminal proof and never releases the charge.  An explicit
+        ``cancel_unproven is False`` together with proof fields is required.
+        """
+        for warning in getattr(outcome, "warnings", ()) or ():
+            lowered_warning = str(warning).lower()
+            if "cancel" in lowered_warning and any(
+                marker in lowered_warning
+                for marker in ("unavailable", "fail", "reject", "timeout", "unproven")
+            ):
+                return False
+        allowed_proof = ("ok", "success", "cancel_requested", "cancelled", "already_terminal")
+        proven = False
+        for record in getattr(outcome, "records", ()) or ():
+            if not isinstance(record, Mapping):
+                continue
+            if (
+                record.get("cancel_ok") is False
+                or record.get("cancel_proven") is False
+                or record.get("cancel_unproven") is True
+                or record.get("cancel_unavailable") is True
+                or record.get("cancel_rejected") is True
+            ):
+                return False
+            # Explicit authoritative proof only; missing or generic fields
+            # (including the real helper CANCEL response) stay unproven.
+            if record.get("cancel_unproven") is not False:
+                continue
+            if record.get("cancel_requested") is False:
+                return False
+            record_sid = record.get("scheduler_id")
+            if record_sid is None:
+                record_sid = record.get("slurm_job_id")
+            if (
+                scheduler_id is not None
+                and record_sid is not None
+                and str(record_sid).strip() != str(scheduler_id).strip()
+            ):
+                continue
+            status = record.get("cancel_status")
+            code = record.get("cancel_code")
+            status_ok = False
+            code_ok = False
+            if isinstance(status, str) and status.strip():
+                lowered = status.strip().lower()
+                if lowered not in allowed_proof:
+                    return False
+                status_ok = True
+            if isinstance(code, str) and code.strip():
+                lowered_code = code.strip().lower()
+                if lowered_code not in allowed_proof:
+                    return False
+                code_ok = True
+            if (
+                record.get("cancel_requested") is True
+                or status_ok
+                or code_ok
+            ):
+                proven = True
+        return proven
+
+    async def _cancel_mismatched_submission(
+        self,
+        target_cfg: TargetConfig,
+        record: "jobcore.JobRecord",
+        scheduler_id: str,
+        cluster: str,
+    ) -> bool:
+        """Attempt cleanup when sbatch returned an unexpected cluster.
+
+        Returns True only when the scheduler cancellation is proven successful.
+        Any unavailable, rejected, timed-out or ambiguous result returns False
+        so the caller retains the accepted scheduler binding and charge.
+        """
+        transport = self._slurm_transport()
+        request_id = "cancel-mismatch-" + uuid.uuid4().hex
+        kwargs: dict[str, Any] = {
+            "request_id": request_id,
+            "managed_job_id": record.job_id,
+            "scheduler_id": scheduler_id,
+            "plan_digest": record.plan_digest,
+            "correlation_token": record.correlation_token,
+            "partition": record.partition,
+            "cluster": cluster,
+            "site_user": (
+                target_cfg.user if isinstance(target_cfg.user, str) else None
+            ),
+            "timeout": 15.0,
+        }
+        try:
+            cancel = getattr(transport, "cancel_job", None)
+            if callable(cancel):
+                try:
+                    outcome = cancel(target_cfg, **kwargs)
+                except TypeError:
+                    fallback = {
+                        key: value
+                        for key, value in kwargs.items()
+                        if value is not None
+                    }
+                    outcome = cancel(target_cfg, **fallback)
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return False
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="CANCEL",
+                        managed_job_id=record.job_id,
+                        scheduler_id=scheduler_id,
+                        plan_digest=record.plan_digest,
+                        correlation_token=record.correlation_token,
+                        partition=record.partition,
+                        cluster=cluster,
+                        site_user=kwargs["site_user"],
+                    ),
+                    timeout=kwargs["timeout"],
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            status = str(getattr(outcome, "status", "") or "")
+            code = str(getattr(outcome, "code", "") or "")
+            if status != "ok" or not self._submit_outcome_cancel_proven(
+                outcome, scheduler_id
+            ):
+                log.warning(
+                    "job %s: mismatch cleanup cancel unproven status=%s code=%s",
+                    record.job_id,
+                    status,
+                    code,
+                )
+                return False
+            return True
+        except Exception as exc:  # noqa: BLE001 - unproven cancel keeps charge
+            log.warning(
+                "job %s: mismatch cleanup cancel failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
+            return False
+
+    async def _managed_attach_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> Mapping[str, Any] | None:
+        if not self._managed_record_complete(record):
+            log.debug(
+                "job %s: refusing managed attach without a complete binding",
+                record.job_id,
+            )
+            return None
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None or not record.slurm_job_id:
+            return None
+        if self._route_cluster_mismatch(record, target_cfg):
+            log.debug(
+                "job %s: refusing managed attach: cluster_mismatch",
+                record.job_id,
+            )
+            return None
+        try:
+            await self._require_stdout_stderr_capability(record.target)
+        except PolicyError:
+            return None
+        transport = self._slurm_transport()
+        timeout_s = self._managed_timeout_seconds(target_cfg)
+        request_id = "attach-" + uuid.uuid4().hex
+        try:
+            attach = getattr(transport, "attach_job", None)
+            if callable(attach):
+                try:
+                    outcome = attach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                        timeout_s=timeout_s,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    outcome = attach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                    )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return None
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="ATTACH",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        correlation_token=record.correlation_token,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                    ),
+                    timeout=float(timeout_s) + 10.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:  # noqa: BLE001 - fail closed, keep state/charge
+            log.debug(
+                "job %s: managed attach transport failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
+            return None
+        if str(getattr(outcome, "status", "")) != "ok":
+            log.debug(
+                "job %s: managed attach unavailable: %s",
+                record.job_id,
+                getattr(outcome, "code", ""),
+            )
+            return None
+        records = getattr(outcome, "records", ()) or ()
+        first = records[0] if records else None
+        if not isinstance(first, Mapping):
+            return None
+        endpoint = first.get("relay_endpoint")
+        if not isinstance(endpoint, str) or not re.match(
+            r"^127\.0\.0\.1:[0-9]{1,5}$", endpoint
+        ):
+            return None
+        port = int(endpoint.rsplit(":", 1)[1])
+        if not 1 <= port <= 65535:
+            return None
+        node = first.get("node")
+        if not isinstance(node, str) or not re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", node
+        ):
+            return None
+        payload: dict[str, Any] = {
+            "node": node,
+            "relay_endpoint": endpoint,
+            "generation": record.generation + 1,
+        }
+        container_endpoint = first.get("container_endpoint")
+        if isinstance(container_endpoint, str) and re.match(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[0-9]{1,5}$",
+            container_endpoint,
+        ):
+            payload["container_endpoint"] = container_endpoint
+        return payload
+
+    async def _managed_detach_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> bool:
+        if not self._managed_record_complete(record):
+            return False
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            return False
+        transport = self._slurm_transport()
+        timeout_s = self._managed_timeout_seconds(target_cfg)
+        request_id = "detach-" + uuid.uuid4().hex
+        try:
+            detach = getattr(transport, "detach_job", None)
+            if callable(detach):
+                try:
+                    outcome = detach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                        timeout_s=timeout_s,
+                        timeout=float(timeout_s) + 10.0,
+                    )
+                except TypeError:
+                    outcome = detach(
+                        target_cfg,
+                        request_id=request_id,
+                        managed_job_id=record.job_id,
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        correlation_token=record.correlation_token,
+                    )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return False
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="DETACH",
+                        plan_digest=record.plan_digest,
+                        managed_job_id=record.job_id,
+                        scheduler_id=record.slurm_job_id,
+                        correlation_token=record.correlation_token,
+                        settings=record.settings,
+                        settings_path=record.settings_path,
+                        timeout_s=timeout_s,
+                    ),
+                    timeout=float(timeout_s) + 10.0,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            return False
+        return str(getattr(outcome, "status", "")) == "ok"
+
+    @staticmethod
+    def _helper_supports(helper: Mapping[str, Any], key: str) -> bool:
+        """Require an available helper explicitly advertising *key* as True."""
+        return helper.get("available") is True and helper.get(key) is True
+
+    async def _managed_binding_capability(self, target_cfg: TargetConfig) -> bool:
+        """Whether the deployed helper explicitly advertises binding v1."""
+        helper = await self._transport_capability_dict(target_cfg)
+        return self._helper_supports(helper, "managed_binding_v1")
+
+    @staticmethod
+    def _binding_parser_versions(helper: Mapping[str, Any]) -> frozenset[str] | None:
+        parser_versions = helper.get("parser_versions")
+        if not isinstance(parser_versions, Mapping) or not parser_versions:
+            return None
+        squeue = parser_versions.get("squeue_binding")
+        sacct = parser_versions.get("sacct_binding")
+        if (
+            not isinstance(squeue, str)
+            or not squeue
+            or not isinstance(sacct, str)
+            or not sacct
+        ):
+            return frozenset()
+        return frozenset({squeue, sacct})
+
+    def _managed_expectation(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig | None = None,
+    ) -> jobcore.ManagedBindingExpectation:
+        if target_cfg is None:
+            target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.ManagedBindingError(
+                "target_mismatch", "record target is not configured"
+            )
+        route_cluster = jobcore.target_config_cluster_id(target_cfg)
+        # The route's policy cluster is bound separately from TargetConfig;
+        # expose it to the shared expectation so a frozen record cluster that
+        # disagrees with the route fails closed (and crash recovery learns the
+        # route cluster when the record has none yet).
+        scope = type(
+            "_BindingTargetScope",
+            (),
+            {
+                "name": target_cfg.name,
+                "cluster_id": route_cluster,
+                "user": getattr(target_cfg, "user", None),
+            },
+        )()
+        return jobcore.managed_binding_expectation(
+            record, target_config=scope
+        )
+
+    def _verify_binding_evidence(
+        self,
+        record: "jobcore.JobRecord",
+        records: Any,
+        *,
+        target_cfg: TargetConfig | None = None,
+    ) -> jobcore.ManagedBindingEvidence | None:
+        """Verify helper rows with the shared jobs.py binding verifier."""
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError:
+            return None
+        return jobcore.verify_managed_binding_records(
+            expectation, list(records or ())
+        )
+
+    def _verify_managed_observe_rows(
+        self,
+        record: "jobcore.JobRecord",
+        expectation: jobcore.ManagedBindingExpectation,
+        records: Any,
+        *,
+        require_terminal_accounting: bool = True,
+    ) -> tuple[jobcore.ManagedBindingEvidence | None, str | None]:
+        """Shared verifier plus terminal accounting-evidence bounds.
+
+        Returns ``(evidence, None)`` or ``(None, failure_code)``.  For a
+        sacct-sourced definitive terminal row the submit/order/interval
+        accounting evidence must also match the durable record (stale or
+        recycled accounting stays unknown and retains the charge).
+        """
+        row_list = list(records or ())
+        evidence = jobcore.verify_managed_binding_records(
+            expectation, row_list
+        )
+        if evidence is None:
+            return None, ("binding_mismatch" if row_list else "binding_not_found")
+        if (
+            require_terminal_accounting
+            and evidence.source == "sacct"
+            and jobcore.scheduler_state_is_terminal(evidence.normalized_state)
+        ):
+            matching = [
+                row
+                for row in row_list
+                if isinstance(row, Mapping)
+                and jobcore.verify_managed_binding_row(expectation, row)
+                == evidence
+            ]
+            if len(matching) != 1 or not jobcore.accounting_evidence_matches(
+                record,
+                evidence,
+                matching[0],
+                expected=expectation,
+            ):
+                return None, "accounting_unavailable"
+        return evidence, None
+
+    @staticmethod
+    def _lifecycle_binding_fields(
+        expectation: jobcore.ManagedBindingExpectation,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "managed_job_id": expectation.managed_job_id,
+            "correlation_token": expectation.correlation_token,
+            "partition": expectation.partition,
+            "site_user": expectation.site_user,
+        }
+        if expectation.cluster is not None:
+            fields["cluster"] = expectation.cluster
+        return fields
+
+    @staticmethod
+    def _accounting_lookback_fields(
+        target_cfg: TargetConfig,
+    ) -> dict[str, Any]:
+        """Return the additive binding-recovery lookback field when widened.
+
+        The default one-day query is omitted from the wire payload so the
+        protocol-1 observe shape stays unchanged.  A widened window requires
+        the deployed helper's matching schema and AccountingStoreFlags=
+        job_comment so sacct exposes the Comment binding column.
+        """
+        slurm = getattr(target_cfg, "slurm", None)
+        inspect_policy = getattr(slurm, "inspect", None)
+        value = getattr(
+            inspect_policy,
+            "accounting_lookback_seconds",
+            DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+        )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value == DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
+        ):
+            return {}
+        return {"accounting_lookback_seconds": value}
+
+    async def _managed_recover_binding(
+        self, record: "jobcore.JobRecord"
+    ) -> str | None:
+        """Recover a lost scheduler id by the persisted managed binding.
+
+        Uses the typed helper's user-scoped squeue/sacct binding templates over
+        the existing route/mux session (no second login).  The full charge is
+        retained by the caller when this returns ``None``; ambiguity or missing
+        evidence never guesses and never triggers a submission.
+        """
+        if not self._managed_record_complete(record):
+            return None
+        token = record.correlation_token
+        if not token or record.scheduler_binding not in (None, token):
+            return None
+        if record.slurm_job_id or record.state == jobcore.TERMINAL:
+            return None
+        if not isinstance(record.partition, str) or not record.partition:
+            return None
+        if record.queue is not None and (
+            not isinstance(record.queue, str) or not record.queue
+        ):
+            return None
+        if record.settings.get("COMPUTEMCP_JOB_ID") != record.job_id:
+            return None
+        if record.settings.get("COMPUTEMCP_SYSTEM") != record.target:
+            return None
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None or not self._is_multijob(target_cfg):
+            return None
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError:
+            return None
+        if not await self._managed_binding_capability(target_cfg):
+            return None
+        transport = self._slurm_transport()
+        request_id = "observe-binding-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
+        fields.update(self._accounting_lookback_fields(target_cfg))
+        _observe_timeout_s, observe_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
+        try:
+            observe = getattr(transport, "observe_job", None)
+            if callable(observe):
+                try:
+                    outcome = observe(
+                        target_cfg,
+                        request_id=request_id,
+                        scheduler_id=None,
+                        plan_digest=record.plan_digest,
+                        timeout=observe_deadline,
+                        **fields,
+                    )
+                except TypeError:
+                    try:
+                        outcome = observe(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=None,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        return None
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return None
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="OBSERVE",
+                        plan_digest=record.plan_digest,
+                        scheduler_id=None,
+                        **fields,
+                    ),
+                    timeout=observe_deadline,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - fail closed, keep charge
+            return None
+        if str(getattr(outcome, "status", "")) != "ok":
+            return None
+        helper = await self._transport_capability_dict(target_cfg)
+        expected_parsers = self._binding_parser_versions(helper)
+        if expected_parsers is not None:
+            parser_version = str(
+                getattr(outcome, "parser_version", "") or ""
+            )
+            if parser_version not in expected_parsers:
+                return None
+        if not record.slurm_job_id:
+            # Recovery binds a previously unknown scheduler id; accounting
+            # bounds still apply to a terminal sacct row.
+            pass
+        evidence, _failure = self._verify_managed_observe_rows(
+            record,
+            expectation,
+            getattr(outcome, "records", ()) or (),
+        )
+        return evidence.scheduler_id if evidence is not None else None
+
+    async def _managed_observe_dispatch(
+        self, record: "jobcore.JobRecord"
+    ) -> jobcore.SchedulerObservation:
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="target_mismatch"
+            )
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError as exc:
+            return jobcore.SchedulerObservation(
+                status="inconclusive", code=exc.code or "binding_mismatch"
+            )
+        if (
+            expectation.scheduler_id is None
+            or not isinstance(record.slurm_job_id, str)
+            or not record.slurm_job_id
+        ):
+            return jobcore.SchedulerObservation(
+                status="inconclusive", code="invalid_scheduler_id"
+            )
+        if not await self._managed_binding_capability(target_cfg):
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="unsupported_capability"
+            )
+        transport = self._slurm_transport()
+        request_id = "observe-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
+        _observe_timeout_s, observe_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
+        try:
+            observe = getattr(transport, "observe_job", None)
+            if callable(observe):
+                try:
+                    outcome = observe(
+                        target_cfg,
+                        request_id=request_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        timeout=observe_deadline,
+                        **fields,
+                    )
+                except TypeError:
+                    try:
+                        outcome = observe(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=record.slurm_job_id,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        return jobcore.SchedulerObservation(
+                            status="unavailable",
+                            code="unsupported_capability",
+                        )
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    return jobcore.SchedulerObservation(
+                        status="unavailable", code="transport_unavailable"
+                    )
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="OBSERVE",
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        **fields,
+                    ),
+                    timeout=observe_deadline,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception:  # noqa: BLE001 - fail closed, keep charge
+            return jobcore.SchedulerObservation(
+                status="unavailable", code="scheduler_unavailable"
+            )
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status != "ok":
+            return jobcore.SchedulerObservation(
+                state=None,
+                status=status or "unavailable",
+                code=code or status or "unavailable",
+            )
+        helper = await self._transport_capability_dict(target_cfg)
+        expected_parsers = self._binding_parser_versions(helper)
+        if expected_parsers is not None:
+            parser_version = str(
+                getattr(outcome, "parser_version", "") or ""
+            )
+            if parser_version not in expected_parsers:
+                return jobcore.SchedulerObservation(
+                    state=None,
+                    status="unavailable",
+                    code="unsupported_capability",
+                )
+        records = getattr(outcome, "records", ()) or ()
+        evidence, failure_code = self._verify_managed_observe_rows(
+            record, expectation, records
+        )
+        if evidence is None:
+            status = (
+                "unavailable"
+                if failure_code == "accounting_unavailable"
+                else "inconclusive"
+            )
+            return jobcore.SchedulerObservation(
+                state=None,
+                status=status,
+                code=failure_code or "binding_mismatch",
+            )
+        state = evidence.normalized_state
+        if not state:
+            return jobcore.SchedulerObservation(
+                state=None, status="inconclusive", code="invalid_state"
+            )
+        return jobcore.SchedulerObservation(state=state, status="ok")
+
+    async def _managed_cancel_dispatch(self, record: "jobcore.JobRecord") -> None:
+        transport = self._slurm_transport()
+        target_cfg = self.config.targets.get(record.target)
+        if target_cfg is None:
+            raise jobcore.JobError("cancel target is not configured")
+        try:
+            expectation = self._managed_expectation(record, target_cfg)
+        except jobcore.ManagedBindingError as exc:
+            raise jobcore.JobError(
+                f"cancel refused: {exc.code or 'binding_mismatch'}"
+            ) from exc
+        if (
+            expectation.scheduler_id is None
+            or not isinstance(record.slurm_job_id, str)
+            or not record.slurm_job_id
+        ):
+            raise jobcore.JobError("cancel refused: invalid_scheduler_id")
+        if not await self._managed_binding_capability(target_cfg):
+            raise jobcore.JobError(
+                "cancel unavailable: unsupported_capability"
+            )
+        request_id = "cancel-" + uuid.uuid4().hex
+        fields = self._lifecycle_binding_fields(expectation)
+        _cancel_timeout_s, cancel_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
+        try:
+            cancel = getattr(transport, "cancel_job", None)
+            if callable(cancel):
+                try:
+                    outcome = cancel(
+                        target_cfg,
+                        request_id=request_id,
+                        scheduler_id=record.slurm_job_id,
+                        plan_digest=record.plan_digest,
+                        timeout=cancel_deadline,
+                        **fields,
+                    )
+                except TypeError:
+                    try:
+                        outcome = cancel(
+                            target_cfg,
+                            request_id=request_id,
+                            scheduler_id=record.slurm_job_id,
+                            plan_digest=record.plan_digest,
+                            **fields,
+                        )
+                    except TypeError:
+                        raise jobcore.JobError(
+                            "cancel unavailable: unsupported_capability"
+                        ) from None
+            else:
+                lifecycle = getattr(transport, "lifecycle", None)
+                if not callable(lifecycle):
+                    raise jobcore.JobError("cancel transport is unavailable")
+                from .bundle import LifecycleRequest
+
+                outcome = lifecycle(
+                    target_cfg,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="CANCEL",
+                        plan_digest=record.plan_digest,
+                        scheduler_id=record.slurm_job_id,
+                        **fields,
+                    ),
+                    timeout=cancel_deadline,
+                )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except jobcore.JobError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak raw output
+            raise jobcore.JobError(
+                f"cancel transport failed: {type(exc).__name__}"
+            ) from exc
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status == "ok":
+            return
+        raise jobcore.JobError(f"cancel {status or 'failed'}: {code}".strip())
 
     def _target(self, name: str) -> TargetConfig:
         target = self.config.targets.get(name)
@@ -1240,10 +4631,31 @@ class Gateway:
         return target
 
     def _lock(self, name: str) -> asyncio.Lock:
-        return self._locks.setdefault(name, asyncio.Lock())
+        return self._locks.setdefault(name, _ReentrantTargetLock())
 
     def _shared_lock(self, name: str) -> asyncio.Lock:
         return self._shared_locks.setdefault(name, asyncio.Lock())
+
+    def _job_is_detached(self, record: "jobcore.JobRecord") -> bool:
+        generation = self._detached_jobs.get(record.job_id)
+        if generation is None:
+            return False
+        if (
+            generation != record.generation
+            or record.state != jobcore.READY
+        ):
+            self._detached_jobs.pop(record.job_id, None)
+            return False
+        return True
+
+    def _job_public(
+        self, record: "jobcore.JobRecord", *, include_owner: bool = False
+    ) -> dict[str, Any]:
+        return _public_job(
+            record,
+            include_owner=include_owner,
+            detached=self._job_is_detached(record),
+        )
 
     # -- job state helpers -------------------------------------------------
     @staticmethod
@@ -1265,12 +4677,14 @@ class Gateway:
             return self.jobs
         root = self.state_root or self._default_state_root()
         self.state_root = Path(root)
-        store = jobcore.JobStore(self.state_root)
+        snapshot = self._policy_snapshot()
+        if self.rate_limiter is None:
+            self.rate_limiter = jobcore.RateLimiter(self.state_root, snapshot)
+        else:
+            self.rate_limiter.set_snapshot(snapshot)
+        store = jobcore.JobStore(self.state_root, rate_limiter=self.rate_limiter)
         quota = jobcore.QuotaManager(
-            {
-                client_id: dict(cfg.job_limits)
-                for client_id, cfg in self.config.clients.items()
-            },
+            {},
             default_limit=jobcore.DEFAULT_JOB_LIMIT,
             snapshot=store.scan,
             guard=store.quota_lock,
@@ -1280,61 +4694,281 @@ class Gateway:
         self.jobs = jobcore.JobManager(store, _GatewayScheduler(self), quota)
         return self.jobs
 
-    def _provisioner_for_target(self, target: str) -> Any:
-        if self.provisioner_factory is not None:
-            return self.provisioner_factory(self._target(target))
-        if self.provisioner is not None:
-            return self.provisioner
-        raise jobcore.JobError("no job provisioner is configured for this gateway")
-
-    def _provisioner_available(self) -> bool:
-        return self.provisioner is not None or self.provisioner_factory is not None
-
-    def _find_record_by_slurm_id(
-        self, slurm_job_id: str
+    def _resolve_scheduler_record(
+        self, job: "jobcore.JobRecord | str"
     ) -> "jobcore.JobRecord | None":
-        if self.job_store is None:
-            return None
-        wanted = str(slurm_job_id)
-        for record in self.job_store.scan():
-            if record.slurm_job_id == wanted:
-                return record
-        return None
+        """Resolve a scheduler query/cancel argument without numeric guessing.
 
-    def _active_shared_record(self, name: str) -> "jobcore.JobRecord | None":
-        if self.job_store is None:
+        A ``JobRecord`` is returned as-is (its route/cluster identity is then
+        validated by the managed binding expectation).  A managed job id
+        resolves through the durable store; a legacy numeric scheduler id is
+        strictly target-scoped (the sole configured target) and refuses
+        ambiguity across targets or terminal history.
+        """
+        if isinstance(job, jobcore.JobRecord):
+            return job
+        if not isinstance(job, str) or not job.strip():
+            raise jobcore.InvalidJobId(job)
+        store = self.job_store
+        if store is None:
             return None
+        text = job.strip()
+        scope: str | None = None
+        cluster_scope: str | None = None
+        targets = getattr(getattr(self, "config", None), "targets", {}) or {}
+        if len(targets) == 1:
+            scope, target_cfg = next(iter(targets.items()))
+            cluster_scope = jobcore.target_config_cluster_id(target_cfg)
+        if re.match(r"^job-[0-9a-f]{32}$", text):
+            try:
+                return store.resolve_job_reference(
+                    text, target=scope, cluster=cluster_scope
+                )
+            except jobcore.JobNotFound:
+                return None
+        if not re.match(r"^[0-9]{1,20}$", text):
+            raise jobcore.AmbiguousJobMatch(job, scope)
+        if scope is not None and hasattr(store, "find_by_scheduler_id"):
+            return store.find_by_scheduler_id(
+                text, target=scope, cluster=cluster_scope
+            )
+        snapshot = (
+            store.snapshot()
+            if hasattr(store, "snapshot")
+            else None
+        )
+        if snapshot is not None:
+            snapshot.require_complete()
+            records = list(snapshot.records)
+        else:
+            records = list(store.scan())
+        matches = [
+            record
+            for record in records
+            if record.slurm_job_id == text
+            and (scope is None or record.target == scope)
+            and (cluster_scope is None or record.cluster == cluster_scope)
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise jobcore.AmbiguousJobMatch(text, None)
+        return matches[0]
+
+    def _managed_records_for_token(
+        self, token: str
+    ) -> list["jobcore.JobRecord"] | None:
+        """Managed records whose stable scheduling binding is ``token``.
+
+        ``None`` means the durable store could not be scanned (fail closed);
+        an empty list means no managed record claims the token.
+        """
+        if self.job_store is None:
+            return []
+        wanted = str(token)
+        if not wanted:
+            return []
+        try:
+            records = list(self.job_store.scan())
+        except Exception:  # noqa: BLE001 - unreadable state fails closed
+            return None
+        return [
+            record
+            for record in records
+            if self._record_is_managed(record)
+            and (
+                record.correlation_token == wanted
+                or record.scheduler_binding == wanted
+            )
+        ]
+
+    def _active_shared_records(
+        self,
+        name: str,
+        *,
+        records: Any = None,
+    ) -> list["jobcore.JobRecord"]:
+        if records is None:
+            if self.job_store is None:
+                return []
+            records = self.job_store.scan()
         active = [
             record
-            for record in self.job_store.scan()
+            for record in records
             if record.target == name
             and record.kind == "shared"
             and record.state != jobcore.TERMINAL
         ]
+        active.sort(key=lambda record: record.created_at)
+        return active
+
+    def _active_shared_record(
+        self,
+        name: str,
+        *,
+        records: Any = None,
+    ) -> "jobcore.JobRecord | None":
+        active = self._active_shared_records(name, records=records)
         if not active:
             return None
-        return max(active, key=lambda record: record.created_at)
+        return active[-1]
 
     def _operator_client(self) -> Client:
+        # The local operator console acts as a configured administrator when one
+        # exists, carrying that client's configured job limits and Slurm grants
+        # (no implicit widening).  Without a configured administrator it falls
+        # back to the reserved operator identity, which keeps cleanup paths
+        # working and maps reserved operator-started shared work to the operator
+        # bucket.  A configured administrator client keeps its own principal
+        # bucket so shared jobs stay within that client's resource limits.
+        for _name, cfg in sorted(self.config.clients.items()):
+            if cfg.admin:
+                return Client(
+                    client_id=cfg.client_id,
+                    allow_all=bool(cfg.allow_all),
+                    targets=frozenset(cfg.targets),
+                    label=cfg.label,
+                    slurm_policy=cfg.slurm_policy,
+                    admin=True,
+                )
         return Client(
-            client_id=SHARED_OWNER,
+            client_id=jobcore.OPERATOR_PRINCIPAL,
             allow_all=True,
             targets=frozenset(self.config.targets),
+            admin=True,
         )
 
     def _authorized_job(
-        self, client: Client, job_id: str
+        self, client: Client, job_id: str, *, admin_control: bool = False
     ) -> "jobcore.JobRecord":
-        """Resolve a job for ``client``; foreign and unknown ids look identical."""
+        """Resolve a job for ``client``; foreign and unknown ids look identical.
+
+        ``admin_control`` is limited to operator job control (cancel/detach):
+        an explicit administrator may reach a record in a target it can access
+        even without the owner's queue grants, while target access, job
+        execution visibility and shared-use still follow the configured policy.
+        """
         self._ensure_jobs()
         record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
-        if record is None or not client.may_access(record.target):
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if self._record_has_preset_identity(record):
+            visible = self._preset_job_record_authorized(
+                self._policy_snapshot(),
+                record,
+                client,
+                admin_control=admin_control,
+                operation="control" if admin_control else "use",
+            )
+            if not visible:
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            return record
+        if not self._client_may_access_target(client, record.target):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if not (admin_control and client.is_admin) and not self._job_record_visible(
+            client, record
+        ):
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         if record.kind == "shared":
             return record
         if not client.is_admin and record.owner_client_id != client.client_id:
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         return record
+
+    def _authorized_admin_control_record(
+        self, client: Client, job_id: str
+    ) -> "jobcore.JobRecord":
+        """Resolve a job for an administrator control route.
+
+        Enforces the administrator's configured target ACL (never only the
+        ``admin = true`` flag).  A record whose target was removed from the
+        live config stays releasable when the administrator's own ACL still
+        covers that target, preserving cleanup of historical records.
+        """
+        self._ensure_jobs()
+        record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if not client.is_admin:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if self._record_has_preset_identity(record):
+            authorized = self._preset_job_record_authorized(
+                self._policy_snapshot(),
+                record,
+                client,
+                admin_control=True,
+                operation="control",
+            )
+            if (
+                not authorized
+                and record.target not in self.config.targets
+                and self._client_may_access_target(client, record.target)
+            ):
+                validator = getattr(
+                    jobcore, "_preset_record_stored_target_identity_valid", None
+                )
+                if not callable(validator):
+                    validator = getattr(
+                        jobcore, "_preset_record_identity_valid", None
+                    )
+                try:
+                    authorized = bool(
+                        validator(record) if callable(validator) else False
+                    )
+                except Exception:  # noqa: BLE001 - fail closed
+                    authorized = False
+            if not authorized:
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            return record
+        if not self._client_may_access_target(client, record.target):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        return record
+
+    def _authorized_alias_job(
+        self,
+        client: Client,
+        selector: str,
+        job_id: str | None,
+        *,
+        require_explicit: bool = True,
+    ) -> "jobcore.JobRecord | None":
+        """Resolve an alias selector to the caller's own stored preset job.
+
+        Returns ``None`` only when *selector* is not a known preset alias (the
+        caller keeps the direct physical-target path).  An authorized alias
+        without a matching explicit job id is denied; ungranted/unknown alias
+        identities collapse to 404.
+        """
+        snapshot = self._policy_snapshot()
+        is_known_alias = self._selector_is_alias(snapshot, selector)
+        raw_job_id = job_id if isinstance(job_id, str) and job_id else None
+        if raw_job_id and (is_known_alias or self.job_store is not None):
+            if self.job_store is None:
+                self._ensure_jobs()
+            candidate = self.job_store.try_load_record(raw_job_id)  # type: ignore[union-attr]
+            if candidate is not None and self._record_has_preset_identity(
+                candidate
+            ):
+                stored_alias = self._record_stored_preset_alias(candidate)
+                if stored_alias == selector and self._preset_job_record_authorized(
+                    snapshot, candidate, client
+                ):
+                    return candidate
+        if not is_known_alias:
+            return None
+        _resolved, _grant, authorized = self._preset_selector_authorization(
+            snapshot, client, selector
+        )
+        if not authorized:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+        if require_explicit and not raw_job_id:
+            raise PolicyDenied(
+                "preset alias requires an explicit job_id",
+                code="operation_denied",
+            )
+        raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE)
 
     def resolve_job(
         self, client: Client, target: str, job_id: str | None = None
@@ -1345,17 +4979,27 @@ class Gateway:
         falls back to a caller's private job.  An explicit stale shared id
         resolves to that (terminal) record, never to its replacement.
         """
-        client.require_target(target)
+        snapshot = self._policy_snapshot()
+        alias_record = None
+        if self._selector_is_alias(snapshot, target) or job_id:
+            alias_record = self._authorized_alias_job(client, target, job_id)
+            if alias_record is not None:
+                return alias_record
+        target_cfg = self.config.targets.get(target)
+        if target_cfg is None or not self._client_may_access_target(
+            client, target
+        ):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         if job_id:
             record = self._authorized_job(client, job_id)
             if record.target != target:
                 raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
             return record
         self._ensure_jobs()
-        shared = self._active_shared_record(target)
-        if shared is None:
-            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
-        return shared
+        for shared in reversed(self._active_shared_records(target)):
+            if self._job_record_visible(client, shared):
+                return shared
+        raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
 
     # -- job-scoped transport wiring --------------------------------------
     @staticmethod
@@ -1419,6 +5063,149 @@ class Gateway:
             return None
         return getattr(tunnel, "mux", None)
 
+    @staticmethod
+    def _frozen_identity_mismatch(
+        record: "jobcore.JobRecord", identity: Mapping[str, Any]
+    ) -> bool:
+        """True when frozen identity, record fields and protected settings disagree."""
+        settings = record.settings if isinstance(record.settings, Mapping) else {}
+        if not settings:
+            return True
+        user = identity.get("container_user")
+        root_mode = identity.get("root_mode")
+        checks: list[tuple[Any, Any]] = [
+            (identity.get("target"), record.target),
+            (identity.get("queue"), record.queue),
+            (identity.get("environment"), record.environment),
+            (identity.get("partition"), record.partition),
+            (identity.get("deployment_id"), record.deployment_id),
+            (
+                identity.get("recipe_build_revision"),
+                record.recipe_build_revision,
+            ),
+            (settings.get("COMPUTEMCP_SYSTEM"), record.target),
+            (settings.get("COMPUTEMCP_QUEUE"), record.queue),
+            (settings.get("COMPUTEMCP_ENVIRONMENT"), record.environment),
+            (
+                settings.get("COMPUTEMCP_DEPLOYMENT_ID"),
+                identity.get("deployment_id"),
+            ),
+            (
+                settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION"),
+                identity.get("recipe_build_revision"),
+            ),
+            (settings.get("COMPUTEMCP_SSH_USER"), user),
+            (settings.get("COMPUTEMCP_ROOT_MODE"), root_mode),
+            (settings.get("COMPUTEMCP_HOME_BASE"), identity.get("home_base")),
+            (settings.get("COMPUTEMCP_STORAGE_ROOT"), identity.get("storage_root")),
+            (
+                settings.get("COMPUTEMCP_CONTAINER_RUNTIME"),
+                identity.get("runtime"),
+            ),
+            (
+                settings.get("COMPUTEMCP_ARCHITECTURE"),
+                identity.get("architecture"),
+            ),
+            (
+                ",".join(str(item) for item in (identity.get("gpus") or ())),
+                ",".join(
+                    str(item)
+                    for item in str(
+                        settings.get("COMPUTEMCP_GPU_VENDORS", "")
+                    ).split(",")
+                    if item
+                ),
+            ),
+            (
+                settings.get("COMPUTEMCP_CLEAN_IMAGE") or None,
+                identity.get("clean_image"),
+            ),
+            (
+                settings.get("COMPUTEMCP_IMAGE_DIGEST") or None,
+                identity.get("image_digest"),
+            ),
+            (settings.get("COMPUTEMCP_JOB_ID"), record.job_id),
+        ]
+        for actual, expected in checks:
+            if expected is None and actual in (None, ""):
+                continue
+            if actual != expected:
+                return True
+        if record.root_mode is not None and root_mode != record.root_mode:
+            return True
+        if root_mode == "fakeroot":
+            build_location = settings.get("COMPUTEMCP_BUILD_LOCATION")
+            if build_location != identity.get("build_location"):
+                return True
+            stored_image = settings.get("COMPUTEMCP_IMAGE") or None
+            expected_image = identity.get("image")
+            if expected_image is None:
+                if stored_image not in (None, ""):
+                    return True
+            elif stored_image != expected_image:
+                return True
+        return False
+
+    @staticmethod
+    def _route_cluster_mismatch(
+        record: "jobcore.JobRecord", target_cfg: TargetConfig | None
+    ) -> bool:
+        """True when a configured route policy cluster conflicts with the record."""
+        route_cluster = jobcore.target_config_cluster_id(target_cfg)
+        if route_cluster is None or record.cluster is None:
+            return False
+        if not isinstance(route_cluster, str) or not route_cluster.strip():
+            return True
+        return record.cluster != route_cluster.strip()
+
+    async def _job_dial_target(self, record: "jobcore.JobRecord") -> TargetConfig:
+        """Build the per-job container dial target from the frozen identity.
+
+        The route target is never mutated: ``user`` (the login account),
+        ``route_host_key_sha256`` and every route field stay untouched.  Only
+        the container account and container host-key pin come from this job's
+        verified frozen deployment identity.  A pending-trust job (no frozen
+        pin yet) fails closed with ``pending_trust``; a record cluster that
+        conflicts with a configured route policy cluster fails closed with
+        ``cluster_mismatch``; it never falls back to a target-level current
+        pin/``host_key_check='off'`` or another job's credentials.
+        """
+        base = self._target(record.target)
+        if not self._is_canonical_v2_target(record.target):
+            if self._route_cluster_mismatch(record, base):
+                raise JobNotReady(record.job_id, "cluster_mismatch")
+            return base
+        if not self._managed_record_complete(record):
+            raise JobNotReady(record.job_id, "incomplete_binding")
+        identity = record.deployment_identity
+        if not isinstance(identity, Mapping) or not identity:
+            raise JobNotReady(record.job_id, "incomplete_binding")
+        if self._route_cluster_mismatch(record, base):
+            raise JobNotReady(record.job_id, "cluster_mismatch")
+        if self._frozen_identity_mismatch(record, identity):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        container_user = identity.get("container_user")
+        if (
+            not isinstance(container_user, str)
+            or not re.match(r"^[a-z_][a-z0-9_-]*$", container_user)
+            or container_user == "root"
+        ):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        pin = identity.get("host_key_sha256")
+        if pin is None or pin == "":
+            raise JobNotReady(record.job_id, "pending_trust")
+        if not isinstance(pin, str) or not re.match(
+            r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", pin
+        ):
+            raise JobNotReady(record.job_id, "identity_mismatch")
+        return dataclasses.replace(
+            base,
+            container_user=container_user,
+            host_key_sha256=pin,
+            host_key_check="on",
+            known_hosts=None,
+        )
+
     async def _job_connection(self, record: "jobcore.JobRecord"):
         """Return the connection for exactly this job/generation.
 
@@ -1429,40 +5216,144 @@ class Gateway:
         transport the same route connection carries one direct-tcpip forward per
         active job and the backend dials its local loopback endpoint.
         """
-        target = self._target(record.target)
         if record.state != jobcore.READY:
             # Only a job with a published, verified endpoint has a container to
             # dial; a queued or stopping job must not fall through to a stale
             # endpoint.
             raise JobNotReady(record.job_id, record.state)
-        tunnel = await self._job_route_tunnel(record.target)
-        mux = getattr(tunnel, "mux", None) if tunnel is not None else None
-        if mux is not None:
-            host, port = self._job_endpoint(record, over_mux=True)
-            transport = mux
-        elif tunnel is not None and hasattr(tunnel, "forward_job"):
-            # A direct-mode route tunnel is authoritative for its own mode,
-            # even if a config reload changed job_transport and the route has
-            # not been refreshed yet; the reload marks the target for refresh.
-            host, port = self._job_endpoint(record, over_mux=True)
-            host, port = await tunnel.forward_job(
-                record.job_id,
-                host,
-                port,
-                generation=record.generation,
-            )
-            transport = None
-        else:
-            host, port = self._job_endpoint(record, over_mux=False)
-            transport = None
-        return await self.backend.job_connection(
-            target,
-            record.job_id,
-            host,
-            port,
-            generation=record.generation,
-            transport=transport,
+        if self._record_is_managed(record) and not self._managed_record_complete(
+            record
+        ):
+            # Fail closed: never dial a managed endpoint whose frozen
+            # settings/binding is missing or incomplete.
+            raise JobNotReady(record.job_id, "incomplete_binding")
+        if self._job_is_detached(record):
+            record = await self._reattach_detached_job(record)
+        last_stale: StaleConnectionError | None = None
+        for attempt_no in range(2):
+            async with self._lock(record.target):
+                target = await self._job_dial_target(record)
+                backend_epoch = self.backend.target_generation(record.target)
+                tunnel = await self._job_route_tunnel(record.target)
+                mux = getattr(tunnel, "mux", None) if tunnel is not None else None
+                if mux is not None:
+                    host, port = self._job_endpoint(record, over_mux=True)
+                    transport = mux
+                elif tunnel is not None and hasattr(tunnel, "forward_job"):
+                    # A direct-mode route tunnel is authoritative for its own
+                    # mode, even if a config reload changed job_transport; the
+                    # reload invalidates this generation and the retry reuses
+                    # the fresh tunnel config.
+                    host, port = self._job_endpoint(record, over_mux=True)
+                    host, port = await tunnel.forward_job(
+                        record.job_id,
+                        host,
+                        port,
+                        generation=record.generation,
+                    )
+                    transport = None
+                else:
+                    host, port = self._job_endpoint(record, over_mux=False)
+                    transport = None
+                try:
+                    conn = await self.backend.job_connection(
+                        target,
+                        record.job_id,
+                        host,
+                        port,
+                        generation=record.generation,
+                        transport=transport,
+                    )
+                except StaleConnectionError as exc:
+                    last_stale = exc
+                    conn = None
+                if conn is not None and (
+                    self.backend.target_generation(record.target) != backend_epoch
+                ):
+                    await self.backend.discard_connection(conn)
+                    await self.backend.close_connection(conn)
+                    conn = None
+                    last_stale = StaleConnectionError(
+                        f"target {record.target!r}: config changed during job dial"
+                    )
+                if conn is not None:
+                    if self._record_is_managed(record):
+                        # A successful verified dial is the authenticated-ready
+                        # phase; the CAS rejects marking a stopped/terminal/
+                        # stale-generation record.
+                        with contextlib.suppress(Exception):
+                            await self._ensure_jobs().mark_authenticated(
+                                record.job_id, generation=record.generation
+                            )
+                    return conn
+            if attempt_no == 0:
+                continue
+        if last_stale is not None:
+            raise last_stale
+        raise StaleConnectionError(
+            f"target {record.target!r}: config changed during job connection"
         )
+
+    async def _reattach_detached_job(
+        self, record: "jobcore.JobRecord"
+    ) -> "jobcore.JobRecord":
+        """Re-attach a detached ready job before the next exec/file/PTY use."""
+        manager = self._ensure_jobs()
+        previous = record
+        await self._job_route_tunnel(record.target)
+        async with self._job_poll_lock(record.job_id):
+            try:
+                current = manager.store.load_record(record.job_id)
+            except Exception:  # noqa: BLE001 - record vanished or corrupted
+                self._detached_jobs.pop(record.job_id, None)
+                raise JobNotReady(record.job_id, "relay_detached") from None
+            if (
+                current.state != jobcore.READY
+                or not self._record_is_managed(current)
+                or not self._managed_record_complete(current)
+            ):
+                self._detached_jobs.pop(record.job_id, None)
+                raise JobNotReady(current.job_id, "relay_detached")
+            payload = await self._managed_attach_dispatch(current)
+            if not payload or not payload.get("relay_endpoint"):
+                raise JobNotReady(current.job_id, "relay_detached")
+            try:
+                updated = await manager.reattach_ready(
+                    current.job_id,
+                    node=payload.get("node"),
+                    container_endpoint=payload.get("container_endpoint"),
+                    relay_endpoint=payload.get("relay_endpoint"),
+                    relay_pid=payload.get("relay_pid"),
+                    generation=payload.get("generation"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "job %s: could not publish detached reattach endpoint: %s",
+                    current.job_id,
+                    exc,
+                )
+                raise JobNotReady(current.job_id, "relay_detached") from None
+            self._detached_jobs.pop(updated.job_id, None)
+            self._detached_jobs.pop(previous.job_id, None)
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(updated.job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(updated.job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(
+                    updated.job_id, reason="job reattached"
+                )
+            with contextlib.suppress(Exception):
+                await self.files.close_job(updated.job_id)
+            log.info(
+                "job %s: reattached after detach on route %s at %s "
+                "(generation %d)",
+                updated.job_id,
+                updated.target,
+                updated.relay_endpoint,
+                updated.generation,
+            )
+            return updated
 
     async def _reattach_ready_jobs(self, name: str) -> None:
         """Recover active jobs after their route connection was re-established.
@@ -1473,7 +5364,7 @@ class Gateway:
         the generation on the existing record so ownership and quota stay
         untouched while stale job connections are fenced.
         """
-        if self.job_store is None or not self._provisioner_available():
+        if self.job_store is None:
             return
         manager = self._ensure_jobs()
         try:
@@ -1492,16 +5383,15 @@ class Gateway:
                     continue
                 if current.target != name or current.state != jobcore.READY:
                     continue
-                try:
-                    payload = await _maybe_await(
-                        self._provisioner_for_target(name).attach(current)
-                    )
-                except Exception as exc:  # noqa: BLE001 - keep other jobs going
+                if not self._record_is_managed(current):
                     log.debug(
-                        "job %s: reattach after route reconnect failed: %s",
+                        "job %s: skipping unsupported non-managed legacy record "
+                        "during reattach",
                         current.job_id,
-                        exc,
                     )
+                    continue
+                payload = await self._managed_attach_dispatch(current)
+                if payload is None:
                     continue
                 if not payload or not payload.get("relay_endpoint"):
                     continue
@@ -1521,6 +5411,7 @@ class Gateway:
                         exc,
                     )
                     continue
+                self._detached_jobs.pop(updated.job_id, None)
                 log.info(
                     "job %s: reattached on route %s at %s (generation %d)",
                     updated.job_id,
@@ -1549,9 +5440,10 @@ class Gateway:
         return record
 
     async def _job_connection_provider(self, name: str, job_id: str):
-        """SessionManager job provider: (target, job-scoped connection)."""
+        """SessionManager job provider: (job dial target, job connection)."""
         record = self._job_record(name, job_id)
-        return self._target(name), await self._job_connection(record)
+        target = await self._job_dial_target(record)
+        return target, await self._job_connection(record)
 
     async def _session_job_authorizer(self, target: str, job_id: str) -> bool:
         client = self._session_client.get()
@@ -1588,7 +5480,9 @@ class Gateway:
         if value is None:
             return None
         if not isinstance(value, str) or not value:
-            raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
+            raise PolicyError(
+                "invalid_request", "'job_id' must be a non-empty string"
+            )
         return value
 
     @staticmethod
@@ -1596,8 +5490,10 @@ class Gateway:
         if "job_id" not in request.query:
             return None
         value = request.query.get("job_id")
-        if not value:
-            raise web.HTTPBadRequest(text="'job_id' must be a non-empty string")
+        if not isinstance(value, str) or not value:
+            raise PolicyError(
+                "invalid_request", "'job_id' must be a non-empty string"
+            )
         return value
 
     def _request_job_id(
@@ -1622,7 +5518,62 @@ class Gateway:
                 text="'job_id' does not match this session's job"
             )
 
-    def _session_for_job_check(
+    def _current_session_client(self, client_id: str) -> Client | None:
+        """Resolve the live principal for *client_id* from the active config.
+
+        Session rechecks must never rely on the frozen ``Client`` captured when
+        the request authenticated: a config reload can remove the client or
+        narrow its target/queue grants while a backend PTY creation awaits.
+        Token rotation alone keeps the principal and its current grants.
+        """
+        cfg = self.config.clients.get(client_id)
+        if cfg is None:
+            return None
+        return Client(
+            client_id=cfg.client_id,
+            allow_all=bool(cfg.allow_all),
+            targets=frozenset(cfg.targets),
+            label=cfg.label,
+            slurm_policy=cfg.slurm_policy,
+            config_version=getattr(cfg, "config_version", 2),
+            admin=bool(getattr(cfg, "admin", False)),
+        )
+
+    def _session_access_recheck(
+        self,
+        client: Client,
+        target: str,
+        job_id: str | None,
+        *,
+        admin: bool = False,
+    ):
+        expected_epoch = self._client_grant_epochs.get(client.client_id, 0)
+
+        async def check() -> None:
+            if (
+                self._client_grant_epochs.get(client.client_id, 0)
+                != expected_epoch
+            ):
+                raise JobAccessError()
+            live_client = self._current_session_client(client.client_id)
+            if live_client is None:
+                raise JobAccessError()
+            if (
+                target not in self.config.targets
+                or not self._client_may_access_target(live_client, target)
+            ):
+                raise JobAccessError()
+            if job_id is not None and not (admin and live_client.is_admin):
+                try:
+                    record = self._authorized_job(live_client, job_id)
+                except web.HTTPNotFound as exc:
+                    raise JobAccessError() from exc
+                if record.target != target:
+                    raise JobAccessError()
+
+        return check
+
+    async def _session_for_job_check(
         self,
         client: Client,
         request: web.Request,
@@ -1633,7 +5584,23 @@ class Gateway:
         session = self.sessions.get_public(
             request.match_info["session"], client.client_id, admin=admin
         )
+        # Recheck current grants on every PTY operation; a reload may have
+        # narrowed this client's target/queue access while a teardown awaited.
+        if (
+            session.target not in self.config.targets
+            or not self._client_may_access_target(client, session.target)
+        ):
+            raise SessionNotFound(request.match_info["session"])
         self._validate_session_job_id(session, self._request_job_id(request, body))
+        if session.job_id is not None and not (admin and client.is_admin):
+            try:
+                record = self._authorized_job(client, session.job_id)
+            except web.HTTPNotFound:
+                raise SessionNotFound(
+                    request.match_info["session"]
+                ) from None
+            if record.target != session.target:
+                raise SessionNotFound(request.match_info["session"])
         return session
 
     def _file_is_job_scoped(self, target_name: str | None) -> bool:
@@ -1678,18 +5645,34 @@ class Gateway:
         A legacy (non-multijob) target has no jobs, so an explicit ``job_id``
         is rejected instead of silently running against the target container.
         """
-        target_name = request.query.get("target")
-        if not target_name:
-            raise web.HTTPBadRequest(text="'target' query parameter is required")
-        client.require_target(target_name)
+        target_name = _query_required_string(request, "target")
+        _set_audit_context(request, target=target_name)
         raw_job_id = self._request_job_id(request, body)
+        snapshot = self._policy_snapshot()
+        alias_record = None
+        if self._selector_is_alias(snapshot, target_name) or raw_job_id:
+            alias_record = self._authorized_alias_job(
+                client, target_name, raw_job_id
+            )
+        if alias_record is not None:
+            physical = alias_record.target
+            target_cfg = self.config.targets.get(physical)
+            if target_cfg is None or not self._is_multijob(target_cfg):
+                raise web.HTTPBadRequest(
+                    text="'job_id' is only valid on a Slurm job target"
+                )
+            _set_audit_context(request, job_id=alias_record.job_id)
+            return alias_record.job_id
+        client.require_target(target_name)
         if not self._file_is_job_scoped(target_name):
             if raw_job_id:
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"
                 )
             return None
-        return self._resolve_file_job_id(client, target_name, raw_job_id)
+        job_id = self._resolve_file_job_id(client, target_name, raw_job_id)
+        _set_audit_context(request, job_id=job_id)
+        return job_id
 
     def _resolve_clean_home(
         self,
@@ -1796,12 +5779,21 @@ class Gateway:
                 await self._job_monitor_task
             self._job_monitor_task = None
         self.tunnels.keep_logins()
+        multijob_names = [
+            name
+            for name in list(self.runtimes)
+            if (target := self.config.targets.get(name)) is not None
+            and self._is_multijob(target)
+        ]
+        if multijob_names:
+            with contextlib.suppress(Exception):
+                await self._detach_managed_jobs(multijob_names)
         for name in list(self.runtimes):
             target = self.config.targets.get(name)
             if target is not None and self._is_multijob(target):
                 # Slurm teardown detaches: no close_command and no scancel.
                 with contextlib.suppress(Exception):
-                    await self._detach_slurm_target(name)
+                    await self._detach_slurm_target(name, detach_jobs=False)
             else:
                 with contextlib.suppress(Exception):
                     await self.stop_target(name)
@@ -1823,16 +5815,80 @@ class Gateway:
             else:
                 await self.ensure_connected(name)
 
-    async def _detach_slurm_target(self, name: str) -> None:
+    async def _detach_managed_jobs(
+        self,
+        names: Sequence[str] | set[str] | tuple[str, ...],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Detach managed jobs for *names* concurrently under one overall bound."""
+        if self.job_store is None:
+            return
+        wanted = set(names)
+        if not wanted:
+            return
+        try:
+            records = [
+                record
+                for record in self.job_store.scan()
+                if record.target in wanted
+                and self._record_is_managed(record)
+                and record.state in (jobcore.STARTING, jobcore.READY)
+            ]
+        except Exception:  # noqa: BLE001 - teardown must not be blocked by disk
+            return
+        if not records:
+            return
+
+        async def _detach_one(record: "jobcore.JobRecord") -> None:
+            try:
+                detached = await self._managed_detach_dispatch(record)
+            except Exception:  # noqa: BLE001 - best effort shutdown detach
+                return
+            if detached:
+                self._detached_jobs[record.job_id] = record.generation
+
+        tasks = [asyncio.create_task(_detach_one(record)) for record in records]
+        bound = (
+            float(timeout)
+            if timeout is not None
+            else float(self.SHUTDOWN_DETACH_TIMEOUT_S)
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=max(0.0, bound),
+            )
+        except asyncio.TimeoutError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _detach_managed_jobs_for_target(
+        self, name: str, *, timeout: float | None = None
+    ) -> None:
+        await self._detach_managed_jobs(
+            (name,), timeout=timeout
+        )
+
+    async def _detach_slurm_target(
+        self, name: str, *, detach_jobs: bool = True
+    ) -> None:
         """Close the route for a Slurm target without signalling the scheduler."""
+        if detach_jobs:
+            await self._detach_managed_jobs_for_target(name)
         async with self._lock(name):
             await self._stop_locked(name)
         await self.backend.disconnect(name)
         await self._disconnect_jobs_for_target(name)
         await self.sessions.close_for_target(name, reason="detached")
 
-    async def _disconnect_jobs_for_target(self, name: str) -> None:
-        """Drop job-keyed connections for one target; never touches another."""
+    async def _disconnect_jobs_for_target(
+        self, name: str, *, reason: str = "target changed"
+    ) -> None:
+        """Drop job-scoped SSH/SFTP/PTY/forward state for one target only."""
         if self.job_store is None:
             return
         try:
@@ -1840,11 +5896,63 @@ class Gateway:
         except Exception:  # noqa: BLE001 - teardown must not be blocked by disk
             return
         for record in records:
-            if record.target == name:
-                with contextlib.suppress(Exception):
-                    await self._close_job_forward(record.job_id)
-                with contextlib.suppress(Exception):
-                    await self.backend.disconnect_job(record.job_id)
+            if record.target != name:
+                continue
+            job_id = record.job_id
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(job_id, reason=reason)
+            with contextlib.suppress(Exception):
+                await self.files.close_job(job_id)
+
+    @staticmethod
+    def _clear_runtime_route(runtime: TargetRuntime) -> None:
+        """Clear route-specific runtime fields without awaiting."""
+        runtime.tunnel = None
+        runtime.active_route = None
+        runtime.local_port = None
+        runtime.provisioned_endpoint = None
+        runtime.connected_since = None
+        runtime.awaiting_factor = False
+        runtime.restore = False
+        runtime.silent_since = None
+
+    async def _teardown_target_connection(
+        self,
+        name: str,
+        runtime: TargetRuntime,
+        old_tunnel: Any | None,
+        *,
+        reason: str,
+    ) -> None:
+        """Close an old route/container/job generation under the target lock.
+
+        Sync invalidation has already detached ``runtime`` and advanced its
+        epoch/backend generation.  This method only performs the awaited
+        teardown, so no new target operation can publish into the old state.
+        """
+        task = runtime.recovery_task
+        runtime.recovery_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if old_tunnel is not None:
+            with contextlib.suppress(Exception):
+                await old_tunnel.stop()
+            with contextlib.suppress(Exception):
+                self._release_tunnel(old_tunnel)
+        # Closes both the legacy target cache and target-owned job connections
+        # (including their SFTP state); gateway cleanup below also retires
+        # pinned job forwards/PTYs/files.
+        with contextlib.suppress(Exception):
+            await self.backend.disconnect(name)
+        await self._disconnect_jobs_for_target(name, reason=reason)
+        with contextlib.suppress(Exception):
+            await self.sessions.close_for_target(name, reason=reason)
 
     # -- background job monitor -------------------------------------------
     def _wake_job_monitor(self) -> None:
@@ -1858,7 +5966,15 @@ class Gateway:
             return None
         has_active = False
         for record in self.job_store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not record.slurm_job_id:
+                # A lone managed record whose submission outcome is still
+                # unknown must keep the monitor scheduled.  Use the steady
+                # interval so binding retries never busy-loop or bypass the
+                # rate limiter while still reconciling without another job.
+                if self._record_needs_binding_reconcile(record):
+                    has_active = True
                 continue
             has_active = True
             if record.state in _JOB_FAST_POLL_STATES:
@@ -1919,10 +6035,17 @@ class Gateway:
 
         This explicit pass always polls every active job; the background
         monitor uses :meth:`poll_jobs_due` and the adaptive schedule instead.
+        Managed records still awaiting a lost scheduler id retry stable-binding
+        reconciliation here so uncertainty stays retryable without resubmit.
         """
         manager = self._ensure_jobs()
         for record in manager.store.scan():
-            if record.state == jobcore.TERMINAL or not record.slurm_job_id:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not record.slurm_job_id:
+                if self._record_needs_binding_reconcile(record):
+                    with contextlib.suppress(Exception):
+                        await manager.reconcile_job(record.job_id)
                 continue
             await self._poll_one(record.job_id)
 
@@ -1935,14 +6058,23 @@ class Gateway:
         updated: "jobcore.JobRecord | None" = None
         try:
             updated = await manager.poll(job_id)
-            if updated.state == jobcore.STARTING and self._provisioner_available():
-                try:
-                    payload = await _maybe_await(
-                        self._provisioner_for_target(updated.target).attach(updated)
+            # Re-read the durable record before any attach RPC: a concurrent
+            # stop/terminal transition may have won after the scheduler reply
+            # was applied (or during a CAS conflict).  Attach and readiness
+            # publication must never act on a stale STARTING snapshot.
+            current = manager.store.try_load_record(job_id) or updated
+            if current.state == jobcore.STARTING:
+                updated = current
+                payload = None
+                if self._record_is_managed(updated):
+                    # Plan-bound typed attach only; never the legacy stage.
+                    payload = await self._managed_attach_dispatch(updated)
+                else:
+                    log.debug(
+                        "job %s: skipping unsupported non-managed legacy record "
+                        "during attach",
+                        updated.job_id,
                     )
-                except Exception as exc:  # noqa: BLE001 - keep polling others
-                    log.debug("job %s: attach failed: %s", job_id, exc)
-                    return updated
                 if payload:
                     try:
                         updated = await manager.mark_ready(
@@ -1957,6 +6089,11 @@ class Gateway:
                         log.debug(
                             "job %s: readiness was not applied: %s", job_id, exc
                         )
+                        updated = manager.store.try_load_record(job_id) or updated
+                else:
+                    updated = manager.store.try_load_record(job_id) or updated
+            else:
+                updated = current
             if updated.state == jobcore.TERMINAL:
                 await self._cleanup_job_resources(job_id, reason="job terminal")
             return updated
@@ -1986,19 +6123,67 @@ class Gateway:
     ) -> None:
         """Refresh every visible active job on an explicit status request."""
         self._ensure_jobs()
+        filter_selector: str | None = None
+        physical_target = target
+        require_visible_record = False
         if target is not None:
-            client.require_target(target)
-            if target not in self.config.targets:
-                raise web.HTTPNotFound(text="unknown target")
+            snapshot = self._policy_snapshot()
+            if self._selector_is_alias(snapshot, target):
+                resolved, _grant, authorized = (
+                    self._preset_selector_authorization(
+                        snapshot, client, target
+                    )
+                )
+                if resolved is None:
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    )
+                # Stored schema-4 identity, not the current alias definition,
+                # selects the retargeted record's physical target.
+                physical_target = None
+                filter_selector = target
+                require_visible_record = not authorized
+            elif (
+                target not in self.config.targets
+                and self._stored_alias_records_exist(target)
+            ):
+                physical_target = None
+                filter_selector = target
+                require_visible_record = True
+            else:
+                target_cfg = self.config.targets.get(target)
+                if target_cfg is None or not self._client_may_access_target(
+                    client, target
+                ):
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    )
+        refreshed_any = False
         for record in self.job_store.scan():  # type: ignore[union-attr]
-            if target is not None and record.target != target:
+            if physical_target is not None and record.target != physical_target:
                 continue
-            if not client.may_access(record.target):
+            if filter_selector is not None and (
+                self._record_stored_preset_alias(record) != filter_selector
+            ):
+                continue
+            if not self._record_has_preset_identity(record) and not client.may_access(
+                record.target
+            ):
+                continue
+            if not self._job_record_visible(client, record):
                 continue
             if record.kind == "shared":
+                refreshed_any = True
                 await self.refresh_job_if_stale(record.job_id)
             elif client.is_admin or record.owner_client_id == client.client_id:
+                refreshed_any = True
                 await self.refresh_job_if_stale(record.job_id)
+        if filter_selector is not None and require_visible_record and not refreshed_any:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
 
     # -- allocation resolution --------------------------------------------
     @staticmethod
@@ -2063,42 +6248,52 @@ class Gateway:
 
     # -- state machine -----------------------------------------------------
     async def ensure_connected(self, name: str) -> TargetRuntime:
-        target = self._target(name)
-        if self._is_multijob(target):
-            # Recovery for the durable job path is route-open only.  It must
-            # never run the legacy provision command (which can submit outside
-            # the registry/quota) and must never scancel an existing job.
+        route_only = False
+        reopened = False
+        async with self._lock(name):
+            target = self._target(name)
             runtime = self.runtimes[name]
-            reopened = False
-            async with self._lock(name):
+            # Any canonical/policy-enabled Slurm target (including a bundle-less
+            # route-only stub) is route-open only here.  It must never fall
+            # through to the legacy provision path: provision_command could
+            # allocate or start a container outside queue/pool admission and
+            # the durable job registry.
+            policy_target = self._policy_enabled_target(name)
+            if self._is_multijob(target) or self._route_only_slurm_target(
+                target
+            ) or policy_target:
+                route_only = True
                 was_live = self._target_connected_live(target, runtime)
                 await self._open_slurm_route_locked(target, runtime, None)
                 reopened = not was_live and self._target_connected_live(
                     target, runtime
                 )
+            else:
+                if runtime.state == "connected":
+                    # A live target is by definition no longer awaiting a
+                    # factor, so clear a flag left over from a failed
+                    # interactive attempt or a previous loss.  Otherwise the
+                    # stale flag could mask a real dial failure.
+                    if target.transport.kind == "direct":
+                        runtime.awaiting_factor = False
+                        return runtime
+                    if runtime.tunnel and runtime.tunnel.is_alive():
+                        runtime.awaiting_factor = False
+                        return runtime
+                    self._mark_lost(runtime, "tunnel connection closed")
+                # Recovery/automatic reconnect must retain the resolved settings
+                # instead of silently reverting to the configured defaults.
+                return await self._connect_locked(
+                    target,
+                    runtime,
+                    overrides=(runtime.resolved_overrides or None),
+                )
+        if route_only:
             self._ensure_jobs()
             if reopened:
                 await self._reattach_ready_jobs(name)
             return runtime
-        async with self._lock(name):
-            runtime = self.runtimes[name]
-            if runtime.state == "connected":
-                # A live target is by definition no longer awaiting a factor, so
-                # clear a flag left over from a failed interactive attempt or a
-                # previous loss.  Otherwise the stale flag could mask a real dial
-                # failure.
-                if target.transport.kind == "direct":
-                    runtime.awaiting_factor = False
-                    return runtime
-                if runtime.tunnel and runtime.tunnel.is_alive():
-                    runtime.awaiting_factor = False
-                    return runtime
-                self._mark_lost(runtime, "tunnel connection closed")
-            # Recovery/automatic reconnect must retain the resolved settings
-            # instead of silently reverting to the configured defaults.
-            return await self._connect_locked(
-                target, runtime, overrides=(runtime.resolved_overrides or None)
-            )
+        raise AssertionError("unreachable")
 
     async def _connect_locked(
         self,
@@ -2108,6 +6303,15 @@ class Gateway:
         *,
         overrides: dict[str, Any] | None = None,
     ) -> TargetRuntime:
+        if self._policy_enabled_target(target.name) or self._route_only_slurm_target(
+            target
+        ):
+            # Defense in depth: legacy provisioning must never run for a managed
+            # Slurm target, even if a caller reaches _connect_locked directly.
+            raise PolicyError(
+                "unsupported",
+                "legacy provisioning is disabled for managed Slurm targets",
+            )
         if self._needs_factor(target, factor):
             # Fail closed before dialing.  Without a factor the route login is
             # guaranteed to fail, and every such attempt counts as a failed
@@ -2121,6 +6325,7 @@ class Gateway:
             raise InteractiveAuthRequired(target.name)
         # Invalidate any container dial that already passed ensure_connected.
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         runtime.state = "connecting"
         runtime.last_error = None
         provision_env: dict[str, str] | None = None
@@ -2151,6 +6356,15 @@ class Gateway:
             runtime.active_route = None
             runtime.local_port = None
             raise
+        if (
+            runtime.route_epoch != epoch
+            or self.runtimes.get(target.name) is not runtime
+        ):
+            with contextlib.suppress(Exception):
+                await tunnel.stop()
+            raise _RouteChangedDuringDial(
+                f"target {target.name!r} config changed during connect"
+            )
         replaced = runtime.tunnel
         runtime.tunnel = tunnel
         if replaced is not None:
@@ -2180,7 +6394,15 @@ class Gateway:
         runtime.connected_since = datetime.now(timezone.utc)
         runtime.needs_refresh = False
         runtime.backoff = 0.0
+        if target.native_access:
+            log.warning(
+                "target %s: native_access enabled; exec/PTY/SFTP run with "
+                "unsandboxed host privileges on the target account",
+                target.name,
+            )
         runtime.state = "connected"
+        runtime.applied_target = target
+        runtime.route_invalidated_by_reload = False
         # A successful connect resolves any outstanding factor: the invariant
         # after this point is ``state == "connected"`` and
         # ``awaiting_factor is False`` together.
@@ -2249,22 +6471,29 @@ class Gateway:
         available.  Automatic route opening likewise no longer provisions a
         shared container; that is what ``target-shared``/``target-connect`` do.
         """
+        self._deny_alias_operation(name, client, "connect")
         target = self._target(name)
-        if self._is_multijob(target):
-            # Slurm: connect == open the route + get-or-create the shared job.
-            # The response may be ``pending``; it does not promise container SSH.
-            result = await self.open_target(name, factor=factor)
-            shared = await self.target_shared(
-                name,
-                client or self._operator_client(),
-                overrides=overrides,
-            )
-            result.update(shared)
+        if self._route_only_slurm_target(target):
+            if overrides:
+                raise PolicyError(
+                    "invalid_request",
+                    "overrides are not permitted on target-connect for a managed target",
+                )
+            result = await self.open_target(name, factor=factor, client=client)
             result["state"] = self.runtimes[name].state
             result["route_state"] = result["state"]
-            result["job_state"] = result["job"]["state"]
             return result
+        if self._policy_enabled_target(name) and overrides:
+            self._managed_plan(
+                name,
+                client,
+                overrides=overrides,
+                mode="preview",
+            )
         async with self._lock(name):
+            # Re-read under the lock so a concurrent config publication cannot
+            # leave this request dialing the previous target definition.
+            target = self._target(name)
             runtime = self.runtimes[name]
             if runtime.state == "connected":
                 if overrides:
@@ -2322,6 +6551,7 @@ class Gateway:
         name: str,
         *,
         overrides: dict[str, Any] | None = None,
+        client: Client | None = None,
     ) -> dict:
         """Refresh a target over its existing live connection.
 
@@ -2329,20 +6559,91 @@ class Gateway:
         the connection is gone, use ``target-open`` (multi-job Slurm route) or
         ``target-connect`` (legacy target) to establish a fresh one.
         """
-        target = self._target(name)
-        if self._is_multijob(target):
-            # Route-only refresh: keep the existing authenticated route and
-            # reattach ready jobs.  It never scancels, so private and shared
-            # jobs survive.  Replacing a shared job is a separate explicit
-            # operator action.
-            self._ensure_jobs()
-            self._require_live_route(name, "refresh")
-            await self._reattach_ready_jobs(name)
-            result = self.public_status(name)
-            shared = self._active_shared_record(name)
-            result["shared_job_id"] = shared.job_id if shared else None
-            return result
+        self._deny_alias_operation(name, client, "refresh")
         async with self._lock(name):
+            # Re-read the target and re-check the operator-only route gate
+            # under the target lock so a concurrent apply_config that turns it
+            # into a route-only target cannot slip past the HTTP pre-check.
+            target = self._target(name)
+            if (
+                self._operator_only_route_target(target)
+                and client is not None
+                and not getattr(client, "is_admin", False)
+            ):
+                # Route-only stop/refresh is administrator-only and must not
+                # reveal the target to a non-admin: return the same hidden
+                # not_found answer as an absent target (also under the lock
+                # after a concurrent reload promotes the target).
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+            if self._route_only_slurm_target(target):
+                if overrides and self._policy_enabled_target(name):
+                    raise PolicyError(
+                        "invalid_request",
+                        "overrides are not permitted on refresh for a managed target",
+                    )
+                # Route-only refresh: keep the existing authenticated route and
+                # reattach ready jobs.  It never scancels, so private and shared
+                # jobs survive.  Replacing a shared job is a separate explicit
+                # operator action.  A route/config change closes the stale
+                # tunnel and redials the new target instead of reusing it.
+                if self._is_multijob(target):
+                    self._ensure_jobs()
+                runtime = self.runtimes[name]
+                stale_tunnel = (
+                    runtime.tunnel
+                    if runtime.tunnel is not None
+                    and not self._tunnel_matches_target(runtime.tunnel, target)
+                    else None
+                )
+                if stale_tunnel is not None:
+                    runtime.route_epoch += 1
+                    self.backend.invalidate_target(name)
+                    self._clear_runtime_route(runtime)
+                    runtime.state = "disconnected"
+                    runtime.route_invalidated_by_reload = True
+                    await self._teardown_target_connection(
+                        name,
+                        runtime,
+                        stale_tunnel,
+                        reason="target config changed",
+                    )
+                needs_redial = stale_tunnel is not None or (
+                    runtime.route_invalidated_by_reload
+                    and not self._target_connected_live(target, runtime)
+                )
+                if needs_redial and not self._needs_factor(target, None):
+                    await self._open_slurm_route_locked(target, runtime, None)
+                else:
+                    try:
+                        self._require_live_route(name, "refresh")
+                    except TunnelError as exc:
+                        if self._policy_enabled_target(name):
+                            raise PolicyError("route_closed", str(exc)) from exc
+                        raise
+                if self._is_multijob(target):
+                    await self._reattach_ready_jobs(name)
+                result = self.public_status(name, client=client)
+                if self._is_multijob(target):
+                    shared = self._active_shared_record(name)
+                    if shared is not None:
+                        visible = (
+                            client is None
+                            or not self._policy_enabled_target(name)
+                            or self._job_record_visible(client, shared)
+                        )
+                        result["shared_job_id"] = shared.job_id if visible else None
+                    else:
+                        result["shared_job_id"] = None
+                return result
+            if self._policy_enabled_target(name) and overrides:
+                self._managed_plan(
+                    name,
+                    client,
+                    overrides=overrides,
+                    mode="preview",
+                )
             runtime = self.runtimes[name]
             # Validate/resolve first.  A bad override must raise for a healthy
             # target without touching the tunnel, state or allocation.
@@ -2358,6 +6659,27 @@ class Gateway:
 
             direct = target.transport.kind == "direct"
             live = self._target_connected_live(target, runtime)
+            stale_tunnel = (
+                runtime.tunnel
+                if live
+                and not direct
+                and runtime.tunnel is not None
+                and not self._tunnel_matches_target(runtime.tunnel, target)
+                else None
+            )
+            if stale_tunnel is not None:
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                self._clear_runtime_route(runtime)
+                runtime.state = "disconnected"
+                runtime.route_invalidated_by_reload = True
+                await self._teardown_target_connection(
+                    name,
+                    runtime,
+                    stale_tunnel,
+                    reason="target config changed",
+                )
+                live = False
             retained = (
                 live
                 and not direct
@@ -2383,6 +6705,18 @@ class Gateway:
                 await self._stop_locked(name)
                 await self.backend.disconnect(name)
                 await self.sessions.close_for_target(name, reason="refresh")
+                await self._connect_locked(
+                    target, runtime, factor=None, overrides=effective
+                )
+            elif (
+                not direct
+                and runtime.route_invalidated_by_reload
+                and not self._needs_factor(target, None)
+            ):
+                # The reload dropped the old route; explicit refresh may
+                # re-establish it with the new target config.
+                runtime.route_epoch += 1
+                self._clear_runtime_route(runtime)
                 await self._connect_locked(
                     target, runtime, factor=None, overrides=effective
                 )
@@ -2425,6 +6759,7 @@ class Gateway:
         local_port = self.tunnels.reserve_local_port(old_tunnel.local_port)
         runtime.state = "refreshing"
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         stage = "fence"
         new_tunnel: RouteTunnel | None = None
         try:
@@ -2449,6 +6784,8 @@ class Gateway:
             except ForwardError:
                 stage = "forward"
                 raise
+            if runtime.route_epoch != epoch:
+                raise TunnelError("target config changed during refresh")
             stage = "adopt"
             runtime.tunnel = new_tunnel
             runtime.active_route = new_tunnel.route
@@ -2471,6 +6808,8 @@ class Gateway:
             runtime.backoff = 0.0
             runtime.last_error = None
             runtime.state = "connected"
+            runtime.applied_target = target
+            runtime.route_invalidated_by_reload = False
             runtime.awaiting_factor = False
             runtime.route_epoch += 1
         except Exception as exc:  # noqa: BLE001 - classified and re-raised below
@@ -2510,6 +6849,260 @@ class Gateway:
         runtime.tunnel = None
         self.tunnels.release_local_port(local_port)
 
+    def _preview_budgets(
+        self, remaining: Mapping[str, Any], preset_entry: Any
+    ) -> dict[str, Any]:
+        return {
+            "target": remaining.get("job_slots"),
+            "queue": remaining.get("queue_slots"),
+            "environment": remaining.get("environment_slots"),
+            "preset": preset_entry,
+            "preset_slots": preset_entry,
+            "pool": remaining.get("pool"),
+        }
+
+    def _preview_managed_target(
+        self,
+        name: str,
+        *,
+        overrides: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        client: Client | None,
+        queue: str | None,
+        walltime: str | None,
+        kind: str,
+        environment: str | None = None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ) -> dict:
+        if kind not in ("private", "shared"):
+            raise PolicyError("invalid_request", "kind must be 'private' or 'shared'")
+        snapshot = self._policy_snapshot()
+        resolution = None
+        if self._selector_is_alias(snapshot, name):
+            resolution = self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind=kind,
+                mode="preview",
+                operation="preview",
+            )
+        physical_name = (
+            resolution.physical_target if resolution is not None else name
+        )
+        target = self._require_known_target(physical_name)
+        plan, _request, _effective, snapshot, resolution = (
+            self._managed_plan_resolved(
+                name,
+                client,
+                kind=kind,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                mode="preview",
+                snapshot=snapshot,
+                resolution=resolution,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+        )
+        if kind == "shared" and not self._shared_use_allowed_for_principal(
+            plan.principal, physical_name
+        ):
+            raise PolicyError("operation_denied", "shared access is not permitted")
+        runtime = self.runtimes[physical_name]
+        summary = dict(slurm_plan_summary(plan))
+        preset_alias = (
+            getattr(resolution, "preset_alias", None)
+            if resolution is not None
+            else getattr(plan, "preset_alias", None)
+        )
+        binding = getattr(resolution, "binding", None) if resolution is not None else None
+        preset_locks = dict(
+            getattr(binding, "locks", None)
+            or getattr(plan, "preset_locks", {})
+            or {}
+        )
+        preset_binding_digest = (
+            getattr(binding, "binding_digest", None)
+            if binding is not None
+            else getattr(plan, "preset_binding_digest", None)
+        )
+        preset_lock_digest = (
+            getattr(binding, "lock_digest", None)
+            if binding is not None
+            else getattr(plan, "preset_lock_digest", None)
+        )
+        if resolution is not None or preset_alias is not None:
+            summary.update(
+                {
+                    "selector": name,
+                    "preset": preset_alias,
+                    "preset_locks": dict(preset_locks),
+                    "preset_binding_digest": preset_binding_digest,
+                    "preset_lock_digest": preset_lock_digest,
+                }
+            )
+        effective_root = plan.root_mode or target.root_mode
+        if kind == "shared":
+            home = None
+        else:
+            source_home = (
+                clean_home if clean_home is not None else target.clean_home
+            )
+            home = (
+                self._resolve_clean_home(
+                    source_home,
+                    target=target,
+                    client_id=plan.principal,
+                )
+                if source_home is not None
+                else None
+            )
+        store_snapshot: jobcore.JobStoreSnapshot | None = None
+        state_unavailable = False
+        if self.job_store is not None:
+            try:
+                store_snapshot = self.job_store.snapshot()
+            except Exception:  # noqa: BLE001 - fail closed on unreadable state
+                store_snapshot = None
+            state_unavailable = (
+                store_snapshot is None or not store_snapshot.complete
+            )
+        record_list: list[Any] = (
+            list(store_snapshot.records)
+            if store_snapshot is not None and store_snapshot.complete
+            else []
+        )
+        shared_reuse: Any = False
+        conflict = False
+        active_shared = (
+            []
+            if state_unavailable
+            else self._active_shared_records(
+                physical_name, records=record_list
+            )
+        )
+        if active_shared and self._shared_use_allowed_for_principal(
+            plan.principal, physical_name
+        ):
+            active = active_shared[-1]
+            matches = self._shared_record_matches_plan(active, plan)
+            shared_reuse = active.job_id if matches else False
+            conflict = not matches
+        if state_unavailable:
+            remaining: dict[str, Any] = {
+                "unavailable": True,
+                "code": "state_corrupt",
+            }
+            quota_available = False
+        else:
+            remaining = self._quota_remaining(
+                snapshot,
+                plan.principal,
+                plan,
+                records=record_list,
+            )
+            quota_available = self._quota_fits(plan, remaining)
+        preset_entry = (
+            remaining.get("preset_slots")
+            if isinstance(remaining.get("preset_slots"), Mapping)
+            else None
+        )
+        if state_unavailable:
+            usage = jobcore.unavailable_usage_report()
+        elif store_snapshot is not None:
+            usage_records = (
+                store_snapshot
+                if isinstance(store_snapshot, jobcore.JobStoreSnapshot)
+                else record_list
+            )
+            usage = jobcore.usage_report(
+                snapshot,
+                usage_records,
+                plan.principal,
+                physical_name,
+            )
+        else:
+            usage = jobcore.usage_report(
+                snapshot, [], plan.principal, physical_name
+            )
+        rendered = plan.rendered
+        script = rendered.sbatch_script or b""
+        allocation_args = summary.get("args") or {}
+        sbatch_args = list(allocation_args.get("sbatch") or [])
+        srun_args = list(allocation_args.get("srun") or [])
+        result = {
+            "target": physical_name,
+            "selector": name,
+            "physical_target": physical_name,
+            "preset": preset_alias,
+            "preset_locks": dict(preset_locks),
+            "preset_binding_digest": preset_binding_digest,
+            "preset_lock_digest": preset_lock_digest,
+            "connected": runtime.state == "connected",
+            "planned": summary,
+            "effective_plan": summary,
+            "kind": plan.kind,
+            "queue": plan.queue,
+            "partition": plan.partition,
+            "resources": summary.get("resources"),
+            "node_shape": summary.get("node_shape"),
+            "association": summary.get("association"),
+            "walltime_minutes": plan.walltime_minutes,
+            "plan_digest": plan.plan_digest,
+            "policy_revision": plan.policy_revision,
+            "rendered": {
+                "sbatch_argv": list(rendered.sbatch_argv),
+                "srun_argv": list(rendered.srun_argv),
+                "renderer_revision": rendered.renderer_revision,
+                "plan_digest": rendered.plan_digest,
+                "mode": "submit",
+                "sbatch_script_sha256": (
+                    "sha256:" + hashlib.sha256(script).hexdigest()
+                    if script
+                    else None
+                ),
+            },
+            "sbatch_args": sbatch_args,
+            "srun_args": srun_args,
+            "provision_env": self._sanitized_preview_env(target, plan),
+            "root_mode": effective_root,
+            "home": home,
+            "clean_home": home,
+            "shared_reuse": shared_reuse,
+            "settings_conflict": conflict,
+            "quota_available": quota_available,
+            "quota_remaining": remaining,
+            "budgets": self._preview_budgets(remaining, preset_entry),
+            "would_emit": {
+                "sbatch": sbatch_args,
+                "srun": srun_args,
+                "not_emitted": list(summary.get("not_emitted", []) or []),
+            },
+        }
+        if "queue_limits" in summary:
+            result["queue_limits"] = summary["queue_limits"]
+        result.update(
+            {
+                "environment": plan.environment,
+                "deployment_id": plan.deployment_id,
+                "deployment_digest": plan.deployment_digest,
+                "recipe_build_revision": plan.recipe_build_revision,
+                "defaults_origin": dict(plan.defaults_origin),
+                "requested_selectors": summary.get(
+                    "requested_selectors", {}
+                ),
+                "usage": usage,
+            }
+        )
+        return result
+
     def preview_target(
         self,
         name: str,
@@ -2518,6 +7111,12 @@ class Gateway:
         root_mode: str | None = None,
         clean_home: str | None = None,
         client: Client | None = None,
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        kind: str = "private",
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
     ) -> dict:
         """Pure allocation preview: no connection, no allocation, no state change.
 
@@ -2529,8 +7128,47 @@ class Gateway:
         ``needs_refresh``; a plain connect and a preview never disturb the live
         allocation.
         """
+        snapshot = self._policy_snapshot()
+        if self._selector_is_alias(snapshot, name):
+            return self._preview_managed_target(
+                name,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                client=client,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                kind=kind,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
         target = self._target(name)
         runtime = self.runtimes[name]
+        if self._policy_enabled_target(name):
+            return self._preview_managed_target(
+                name,
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                client=client,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                kind=kind,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+        for key, value in (
+            ("queue", queue),
+            ("environment", environment),
+            ("walltime", walltime),
+        ):
+            if value is not None:
+                raise PolicyError(
+                    "invalid_request",
+                    f"'{key}' requires a managed Slurm target",
+                )
         plan, provision_env = self._resolve_allocation(target, overrides)
         sbatch, srun = render_args(target, plan)
         summary = plan_summary(target, plan)
@@ -2551,13 +7189,8 @@ class Gateway:
             != _settings_signature(params, effective_root, home)
         )
         quota_available: bool | None = None
-        if multijob and client is not None:
-            if self.quota is not None:
-                quota_available = self.quota.available(client.client_id, name) > 0
-            else:
-                # No registry has been created yet (preview before start); the
-                # configured limit is the honest, side-effect-free answer.
-                quota_available = client.job_limit(name) > 0
+        if multijob and client is not None and self.quota is not None:
+            quota_available = self.quota.available(client.client_id, name) > 0
         result = {
             "target": name,
             "connected": runtime.state == "connected",
@@ -2622,25 +7255,46 @@ class Gateway:
         result["warning"] = message
         return result
 
-    async def stop_target(self, name: str) -> dict:
-        target = self._target(name)
-        if self._is_multijob(target):
-            # Slurm teardown detaches the route; cancellation is a job operation.
-            async with self._lock(name):
+    async def stop_target(
+        self, name: str, *, client: Client | None = None
+    ) -> dict:
+        self._deny_alias_operation(name, client, "stop")
+        async with self._lock(name):
+            # Re-read config and re-check the operator-only route gate before
+            # any teardown mutation; a concurrent apply_config reload cannot
+            # promote the target to route-only after the HTTP pre-check.
+            target = self._target(name)
+            if (
+                self._operator_only_route_target(target)
+                and client is not None
+                and not getattr(client, "is_admin", False)
+            ):
+                # Route-only stop/refresh is administrator-only and must not
+                # reveal the target to a non-admin: return the same hidden
+                # not_found answer as an absent target (also under the lock
+                # after a concurrent reload promotes the target).
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+            multijob = self._is_multijob(target)
+            if multijob:
+                # Slurm teardown detaches the route; cancellation is a job
+                # operation.
+                await self._detach_managed_jobs_for_target(name)
                 await self._stop_locked(name)
-            await self.backend.disconnect(name)
+            else:
+                # Explicit stop and shutdown must still tear down local state
+                # if the remote allocation cannot be released.
+                try:
+                    await self._run_close_command(name)
+                except Exception as exc:  # noqa: BLE001 - best-effort stop boundary
+                    log.warning("target %s: close_command failed: %s", name, exc)
+                await self._stop_locked(name)
+        await self.backend.disconnect(name)
+        if multijob:
             await self._disconnect_jobs_for_target(name)
             await self.sessions.close_for_target(name, reason="target stopped")
             return self.public_status(name)
-        async with self._lock(name):
-            # Explicit stop and shutdown must still tear down local state if
-            # the remote allocation cannot be released.
-            try:
-                await self._run_close_command(name)
-            except Exception as exc:  # noqa: BLE001 - best-effort stop boundary
-                log.warning("target %s: close_command failed: %s", name, exc)
-            await self._stop_locked(name)
-        await self.backend.disconnect(name)
         await self.sessions.close_for_target(name, reason="target stopped")
         return self.runtimes[name].public(self.sessions.count_for_target(name))
 
@@ -2779,6 +7433,7 @@ class Gateway:
         runtime.awaiting_factor = False
         runtime.restore = False
         runtime.silent_since = None
+        runtime.route_invalidated_by_reload = False
 
     # -- environments ------------------------------------------------------
     @contextlib.contextmanager
@@ -2798,22 +7453,26 @@ class Gateway:
             async with self.backend.sftp_client(conn) as sftp:
                 yield sftp
 
+    def _watched_environment_names(self) -> list[str]:
+        """Environments behind a shared login watched for crash/idle release."""
+        return [
+            name
+            for name, target in self.config.targets.items()
+            if target.environment_of is not None
+            and target.transport.kind != "direct"
+            and not self._is_multijob(target)
+        ]
+
     async def _watch_environments(self) -> None:
         """Release environments that crashed or that nobody uses.
 
-        Only containers behind a shared login are watched: a target without
-        environments keeps its container and its login until it is stopped.
+        Only environment containers are watched: the declaring target's
+        default container keeps its container and login until it is stopped.
         Slurm ends its jobs itself.
         """
         while not self._stopping:
             await asyncio.sleep(ENVIRONMENT_POLL_SECONDS)
-            names = [
-                name
-                for name, target in self.config.targets.items()
-                if target.login
-                and target.transport.kind != "direct"
-                and not self._is_multijob(target)
-            ]
+            names = self._watched_environment_names()
             results = await asyncio.gather(
                 *(self._check_environment(name) for name in names),
                 return_exceptions=True,
@@ -2835,7 +7494,11 @@ class Gateway:
             runtime.silent_since = None
             if runtime.active_requests or self.sessions.count_for_target(name):
                 runtime.last_used = now
-            elif target.idle_stop and now - runtime.last_used >= target.idle_stop:
+            elif (
+                target.environment_of is not None
+                and target.idle_stop
+                and now - runtime.last_used >= target.idle_stop
+            ):
                 log.info("environment %s: unused, stopping its container", name)
                 await self.stop_target(name)
             return
@@ -3044,38 +7707,587 @@ class Gateway:
             and not self._target_connected_live(target, runtime)
         )
 
-    async def _accept_new_host_key(self, name: str) -> TargetConfig:
-        """Serialize first contact with route changes and concurrent dedicated dials."""
+    async def _probe_host_key(
+        self,
+        name: str,
+        target: TargetConfig,
+        host: str,
+        port: int,
+        *,
+        sock: Any = None,
+    ) -> str:
+        """Perform key exchange only and return the presented SHA256 fingerprint."""
+        try:
+            # Key exchange only. Never send credentials until the new pin is
+            # durable and a normal, verified connection can use it.
+            async with asyncio.timeout(self.config.ssh.connect_timeout):
+                key = await asyncssh.get_server_host_key(
+                    host,
+                    port,
+                    config=None,
+                    sock=sock,
+                    server_host_key_algs=target.host_key_algorithms or (),
+                )
+        except (asyncssh.Error, OSError, ValueError) as exc:
+            raise HostKeyError(
+                f"target {name!r}: cannot pin first host key: {exc}"
+            ) from exc
+        if key is None:
+            raise HostKeyError(f"target {name!r} presented no SSH host key")
+        return key.get_fingerprint("sha256")
+
+    def _environment_host_trust_context(
+        self,
+        name: str,
+        queue: str | None,
+        environment: str | None,
+        client: Client | None,
+    ) -> tuple[QueueProfile, object]:
+        """Resolve an unambiguous, authorized queue-local environment context.
+
+        Canonical config v2 pins live only in one declaring
+        ``targets.<T>.queues.<Q>.environments.<E>`` table.  A missing or
+        ambiguous selector fails closed instead of falling back to a target
+        pin, target recipe or sibling queue.
+        """
+        snapshot = self._policy_snapshot()
+        policy = snapshot.targets.get(name)
+        if policy is None:
+            raise HostKeyError(f"target {name!r}: unknown target")
+        if not queue or not environment:
+            raise HostKeyError(
+                f"target {name!r}: canonical v2 host trust belongs to a "
+                "queue-local environment; refusing to save a target-level pin. "
+                "Select an explicit queue and environment or pin the local "
+                "environment table"
+            )
+        if not isinstance(queue, str) or not isinstance(environment, str):
+            raise HostKeyError(
+                f"target {name!r}: queue and environment must be strings"
+            )
+        try:
+            validate_target_name(queue)
+            validate_target_name(environment)
+        except ConfigError as exc:
+            raise HostKeyError(f"target {name!r}: {exc}") from exc
+        profile = policy.queues.get(queue)
+        if not isinstance(profile, QueueProfile) or isinstance(profile, StubQueue):
+            raise HostKeyError(
+                f"target {name!r}: queue {queue!r} is not a runnable queue with "
+                "queue-local environments"
+            )
+        env_obj = profile.environments.get(environment)
+        if env_obj is None:
+            raise HostKeyError(
+                f"target {name!r}: queue {queue!r} declares no local "
+                f"environment {environment!r}; host pins are never written to "
+                "target recipes or another queue"
+            )
+        if client is not None:
+            # The documented operator trust path admits an explicit
+            # administrator (never wildcard target access alone) without a
+            # per-client environment grant; ordinary clients still need the
+            # environment grant below.
+            authorized = bool(client.is_admin)
+            if not authorized and self._client_may_access_target(client, name):
+                client_policy = snapshot.clients.get(client.client_id)
+                authorized = bool(
+                    client_policy is not None
+                    and environment_granted(
+                        client_policy, name, queue, environment
+                    )
+                )
+            if not authorized:
+                raise HostKeyError(
+                    f"target {name!r}: client is not authorized to enroll the "
+                    f"host key for queue {queue!r} environment {environment!r}"
+                )
+        return profile, env_obj
+
+    async def _commit_environment_host_pin_locked(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        fingerprint: str,
+    ) -> TargetConfig:
+        """Write one accepted pin to the local queue environment table only."""
+        try:
+            updated = _pin_queue_environment_host_key(
+                self.config, name, queue, environment, fingerprint
+            )
+            await self.apply_config(updated)
+        except (ConfigError, ValueError, OSError) as exc:
+            raise HostKeyError(
+                f"target {name!r}: cannot pin queue-local host key: {exc}"
+            ) from exc
+        log.info(
+            "target %s: saved first SSH host key %s for queue %s environment %s",
+            name,
+            fingerprint,
+            queue,
+            environment,
+        )
+        # Never reuse a connection cached under a previous trust policy.
+        await self.backend.disconnect(name)
+        return dataclasses.replace(
+            self._target(name), host_key_sha256=fingerprint
+        )
+
+    async def enroll_environment_host_key(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        fingerprint: str,
+        *,
+        client: Client | None = None,
+    ) -> TargetConfig:
+        """Operator trust path: pin an explicit canonical queue environment."""
+        self._deny_alias_operation(name, client, "enroll")
         async with self._lock(name):
             target = self._target(name)
+            if not self._is_canonical_v2_target(name):
+                raise HostKeyError(
+                    f"target {name!r} is not a config v2 canonical queue target"
+                )
+            _profile, env_obj = self._environment_host_trust_context(
+                name, queue, environment, client
+            )
+            if getattr(env_obj, "host_key_sha256", None) is not None:
+                raise HostKeyError(
+                    f"target {name!r}: queue {queue!r} environment "
+                    f"{environment!r} already has a host key pin"
+                )
+            if not (
+                target.host_key_check == "accept-new"
+                and not (target.host_key_sha256 or target.known_hosts)
+            ):
+                raise HostKeyError(
+                    f"target {name!r}: queue {queue!r} environment "
+                    f"{environment!r} requires host_key_check = 'accept-new' "
+                    "with no target pin or known_hosts for first pin enrollment"
+                )
+            if not isinstance(fingerprint, str) or not fingerprint.strip():
+                raise HostKeyError(
+                    f"target {name!r}: host key fingerprint is required"
+                )
+            return await self._commit_environment_host_pin_locked(
+                name, queue, environment, fingerprint.strip()
+            )
+
+    def _queue_environment_pin_file(
+        self, name: str, queue: str, environment: str
+    ) -> Path | None:
+        """Resolve the single TOML file declaring one queue-local environment."""
+        config_path = self.config.config_path
+        if not config_path:
+            return None
+        try:
+            from .config import _load_toml_files
+
+            _raw, _order, sources = _load_toml_files(Path(config_path))
+        except Exception:  # noqa: BLE001 - the pin writer fails closed first
+            return None
+        keys = ("targets", name, "queues", queue, "environments", environment)
+        files = {
+            source.resolve()
+            for leaf, source in sources.items()
+            if leaf[: len(keys)] == keys
+        }
+        if len(files) != 1:
+            return None
+        return files.pop()
+
+    @staticmethod
+    def _restore_queue_environment_pin_file(
+        pin_file: Path | None,
+        keys: tuple[str, ...],
+        fingerprint: str,
+        original_bytes: bytes | None,
+        post_bytes: bytes | None,
+        *,
+        config_path: Path | None = None,
+    ) -> None:
+        """Remove a just-committed first pin without clobbering other edits."""
+        if pin_file is None or original_bytes is None:
+            return
+        from .config import _atomic_write, _config_file_lock
+
+        with _config_file_lock(config_path or pin_file):
+            current = pin_file.read_bytes()
+            if current == original_bytes:
+                return
+            if post_bytes is not None and current == post_bytes:
+                _atomic_write(
+                    pin_file,
+                    original_bytes.decode("utf-8"),
+                    mode=pin_file.stat().st_mode & 0o777,
+                )
+                return
+            # A concurrent edit changed the file beyond our pin.  Remove only
+            # the exact key we added so other configuration is preserved.
+            import tomllib
+
+            import tomlkit
+
+            document = tomlkit.parse(current.decode("utf-8"))
+            section: object = document
+            for key in keys:
+                if not isinstance(section, dict) and not hasattr(
+                    section, "__getitem__"
+                ):
+                    raise ValueError("environment table missing")
+                section = section[key]  # type: ignore[index]
+            if getattr(section, "get", lambda _k: None)(
+                "host_key_sha256"
+            ) == fingerprint:
+                del section["host_key_sha256"]  # type: ignore[index]
+            updated = document.as_string()
+            tomllib.loads(updated)
+            _atomic_write(
+                pin_file,
+                updated,
+                mode=pin_file.stat().st_mode & 0o777,
+            )
+
+    async def _restore_host_key_rollback_config(
+        self, name: str, previous_config: GatewayConfig
+    ) -> None:
+        """Publish the pre-adoption configuration after a failed record bind."""
+        if self.config is previous_config:
+            return
+        try:
+            await self.apply_config(previous_config)
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "target %s: failed to reload configuration after host-key rollback",
+                name,
+            )
+            self.config = previous_config
+            snapshot = previous_config.policy_snapshot
+            if snapshot is not None:
+                self.policy_snapshot = snapshot
+            self.auth.replace_clients(previous_config.clients)
+
+    async def adopt_pending_job_host_key(
+        self,
+        name: str,
+        queue: str,
+        environment: str,
+        job_id: str,
+        fingerprint: str,
+        *,
+        client: Client | None = None,
+    ) -> "jobcore.JobRecord":
+        """Operator-only one-time host-key binding for a pending-trust job.
+
+        A job admitted while the queue-local environment had no pin froze
+        ``host_key_sha256: null`` in its deployment identity and can therefore
+        never dial.  This explicit operator/admin path binds one verified
+        fingerprint to *that exact* pending deployment/generation, commits the
+        pin to the selected queue-local environment table, and invalidates the
+        job's cached connection/sessions/files without cancelling the
+        allocation or touching any other job or the route pin.  It is never
+        exposed on an agent HTTP route.
+
+        The call is idempotent only when the config pin, frozen identity pin
+        and one-time adoption marker all already carry the same fingerprint;
+        stale/conflicting generations, terminal/stopping jobs and jobs without
+        a scheduler id are refused without changing configuration.
+        """
+        self._deny_alias_operation(name, client, "adopt-host-key")
+        if not self._is_canonical_v2_target(name):
+            raise HostKeyError(
+                f"target {name!r} is not a config v2 canonical queue target"
+            )
+        if client is not None and not getattr(client, "is_admin", False):
+            raise HostKeyError(
+                f"target {name!r}: pending host-key binding requires an "
+                "operator/admin client"
+            )
+        if not isinstance(fingerprint, str):
+            raise jobcore.ManagedBindingError(
+                "invalid_fingerprint", "fingerprint is required"
+            )
+        normalized = fingerprint.strip()
+        if not re.match(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$", normalized):
+            raise jobcore.ManagedBindingError(
+                "invalid_fingerprint",
+                "fingerprint must look like 'SHA256:...'",
+            )
+        async with self._lock(name):
+            target = self._target(name)
+            route_cluster = jobcore.target_config_cluster_id(target)
+            _profile, _env_obj = self._environment_host_trust_context(
+                name, queue, environment, None
+            )
+            if not (
+                target.host_key_check == "accept-new"
+                and not (target.host_key_sha256 or target.known_hosts)
+            ):
+                raise HostKeyError(
+                    f"target {name!r}: pending host-key binding requires "
+                    "host_key_check = 'accept-new' with no target pin or "
+                    "known_hosts"
+                )
+            snapshot = self._policy_snapshot()
+            policy = snapshot.targets.get(name)
+            profile = policy.queues.get(queue) if policy is not None else None
+            env_obj = (
+                profile.environments.get(environment)
+                if isinstance(profile, QueueProfile)
+                else None
+            )
+            if profile is None or env_obj is None:
+                raise HostKeyError(
+                    f"target {name!r}: unknown queue/local environment"
+                )
+            config_pin = getattr(env_obj, "host_key_sha256", None)
+            if config_pin is not None:
+                config_pin = str(config_pin).strip()
+                if config_pin != normalized:
+                    raise jobcore.ManagedBindingError(
+                        "binding_conflict",
+                        "configured environment pin differs from fingerprint",
+                    )
+            expected_identity = deployment_identity_for(
+                target, profile, environment
+            )
+            manager = self._ensure_jobs()
+            record = manager.store.load_record(job_id)
+            if (
+                record.target != name
+                or record.queue != queue
+                or record.environment != environment
+            ):
+                raise jobcore.ManagedBindingError(
+                    "binding_mismatch",
+                    "job deployment does not match the selected environment",
+                )
+            # Validate the exact frozen deployment identity (excluding only the
+            # pin), route cluster and active/pending state before touching
+            # configuration.
+            jobcore.bind_pending_host_key(
+                record,
+                fingerprint=normalized,
+                expected_identity=expected_identity,
+                expected_cluster=route_cluster,
+            )
+            # Commit the config pin and the record CAS bind as one guarded
+            # transition.  The prechecks above already validated the frozen
+            # identity/state; if the CAS bind still fails (for example a
+            # concurrent poll moved the record terminal/stopping), restore the
+            # queue-local pin and the active configuration before raising so no
+            # pin outlives a failed binding.  No await occurs between publishing
+            # the pin and the record CAS, so an in-process reload cannot
+            # interleave; the file rollback also handles external failures.
+            previous_config = self.config
+            pin_file: Path | None = None
+            original_pin_bytes: bytes | None = None
+            post_pin_bytes: bytes | None = None
+            pin_keys = (
+                "targets",
+                name,
+                "queues",
+                queue,
+                "environments",
+                environment,
+            )
+            if config_pin is None:
+                pin_file = self._queue_environment_pin_file(
+                    name, queue, environment
+                )
+                if pin_file is not None:
+                    original_pin_bytes = pin_file.read_bytes()
+                try:
+                    pinned_config = _pin_queue_environment_host_key(
+                        self.config, name, queue, environment, normalized
+                    )
+                except (ConfigError, ValueError, OSError) as exc:
+                    if pin_file is not None:
+                        current = (
+                            pin_file.read_bytes()
+                            if pin_file.exists()
+                            else None
+                        )
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                current,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
+                            )
+                    raise HostKeyError(
+                        f"target {name!r}: cannot pin queue-local host key: {exc}"
+                    ) from exc
+                if pin_file is not None:
+                    post_pin_bytes = pin_file.read_bytes()
+                try:
+                    await self.apply_config(pinned_config)
+                except Exception as exc:
+                    if pin_file is not None:
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                post_pin_bytes,
+                                config_path=(
+                                    Path(self.config.config_path)
+                                    if self.config.config_path
+                                    else None
+                                ),
+                            )
+                    await self._restore_host_key_rollback_config(
+                        name, previous_config
+                    )
+                    raise HostKeyError(
+                        f"target {name!r}: cannot pin queue-local host key: {exc}"
+                    ) from exc
+            try:
+                updated = await manager.bind_pending_host_key(
+                    job_id,
+                    fingerprint=normalized,
+                    expected_identity=expected_identity,
+                    expected_cluster=route_cluster,
+                )
+            except BaseException:
+                if config_pin is None:
+                    if pin_file is not None:
+                        with contextlib.suppress(Exception):
+                            self._restore_queue_environment_pin_file(
+                                pin_file,
+                                pin_keys,
+                                normalized,
+                                original_pin_bytes,
+                                post_pin_bytes,
+                            )
+                    await self._restore_host_key_rollback_config(
+                        name, previous_config
+                    )
+                raise
+            if config_pin is None:
+                log.info(
+                    "target %s: saved first SSH host key %s for queue %s "
+                    "environment %s",
+                    name,
+                    normalized,
+                    queue,
+                    environment,
+                )
+                # Never reuse a connection cached under a previous trust policy
+                # after the new pin and durable binding are both committed.
+                await self.backend.disconnect(name)
+            # Drop only this job's cached connection/forwards/sessions/files;
+            # never touch another job, the route pin, or the scheduler.
+            with contextlib.suppress(Exception):
+                await self._close_job_forward(job_id)
+            with contextlib.suppress(Exception):
+                await self.backend.disconnect_job(job_id)
+            with contextlib.suppress(Exception):
+                await self.sessions.close_for_job(
+                    job_id, reason="host key bound"
+                )
+            with contextlib.suppress(Exception):
+                await self.files.close_job(job_id)
+            log.info(
+                "target %s: bound verified SSH host key to pending job %s "
+                "(queue %s environment %s)",
+                name,
+                job_id,
+                queue,
+                environment,
+            )
+            return updated
+
+    async def _accept_new_host_key(
+        self,
+        name: str,
+        *,
+        queue: str | None = None,
+        environment: str | None = None,
+        client: Client | None = None,
+    ) -> TargetConfig:
+        """Serialize first contact with route changes and concurrent dedicated dials.
+
+        Legacy non-policy targets write the target-table pin exactly as
+        before.  For config v2 canonical targets the pin is written only to the
+        explicitly selected queue-local environment table through the C1F
+        write-back API;
+        missing or ambiguous context fails closed and never falls back to a
+        target/recipe pin.
+        """
+        async with self._lock(name):
+            target = self._target(name)
+            if self._is_canonical_v2_target(name):
+                _profile, env_obj = self._environment_host_trust_context(
+                    name, queue, environment, client
+                )
+                existing_pin = getattr(env_obj, "host_key_sha256", None)
+                if existing_pin is not None:
+                    return dataclasses.replace(
+                        target, host_key_sha256=existing_pin
+                    )
+                if not (
+                    target.host_key_check == "accept-new"
+                    and not (target.host_key_sha256 or target.known_hosts)
+                ):
+                    raise HostKeyError(
+                        f"target {name!r}: queue {queue!r} environment "
+                        f"{environment!r} has no host key pin; configure "
+                        "host_key_sha256 on that local environment or "
+                        "host_key_check = 'accept-new' with no target pin/known_hosts"
+                    )
+                host, port = self._endpoint(self.runtimes[name])
+                fingerprint = await self._probe_host_key(
+                    name, target, host, port
+                )
+                assert queue is not None and environment is not None
+                return await self._commit_environment_host_pin_locked(
+                    name, queue, environment, fingerprint
+                )
             if not target.needs_host_key:
                 return target  # Another dial already saved the pin.
             host, port = self._endpoint(self.runtimes[name])
+            fingerprint = await self._probe_host_key(name, target, host, port)
             try:
-                # Key exchange only. Never send credentials until the new pin
-                # is durable and a normal, verified connection can use it.
-                async with asyncio.timeout(self.config.ssh.connect_timeout):
-                    key = await asyncssh.get_server_host_key(
-                        host, port, config=None, server_host_key_algs=target.host_key_algorithms or (),
-                    )
-                if key is None:
-                    raise HostKeyError(f"target {name!r} presented no SSH host key")
-                fingerprint = key.get_fingerprint("sha256")
                 self.config = pin_host_key(self.config, target, fingerprint)
-            except (asyncssh.Error, OSError, ValueError) as exc:
-                raise HostKeyError(f"target {name!r}: cannot pin first host key: {exc}") from exc
+            except (ConfigError, ValueError, OSError) as exc:
+                raise HostKeyError(
+                    f"target {name!r}: cannot pin first host key: {exc}"
+                ) from exc
             log.info("target %s: saved first SSH host key %s", name, fingerprint)
             # Never reuse a connection cached under a previous trust policy.
             await self.backend.disconnect(name)
             return self._target(name)
 
-    async def _open_container_conn(self, name: str, force_dedicated: bool = False):
+    async def _open_container_conn(
+        self,
+        name: str,
+        force_dedicated: bool = False,
+        *,
+        queue: str | None = None,
+        environment: str | None = None,
+        client: Client | None = None,
+    ):
         """Open the container SSH connection for a target.
 
         The container hop is key-only: an interactive (2FA) target must already
         have been connected by an explicit ``--2fa`` request.  Otherwise this
         raises :class:`InteractiveAuthRequired` with the actionable command.
+        For a config v2 canonical target an explicit queue/environment context
+        selects the local environment whose host key is verified or enrolled.
         """
+        if client is None:
+            client = self._session_client.get() or self._file_client.get()
         target = self._target(name)
         self.runtimes[name].last_used = asyncio.get_running_loop().time()
         try:
@@ -3087,6 +8299,9 @@ class Gateway:
             if self._factor_outstanding(target, self.runtimes[name]):
                 raise InteractiveAuthRequired(name) from None
             raise
+        # Re-read after ensure_connected released the target lock: a reload
+        # may have published a new target/config while this request waited.
+        target = self._target(name)
         runtime = self.runtimes[name]
         # Pre-dial gate: while the target is not connected at all a factor is
         # genuinely outstanding, so refuse before dialing.  A target that claims
@@ -3107,16 +8322,32 @@ class Gateway:
         if target.bundle is not None:
             connect_kwargs["provision_env"] = self._target_provision_env(target)
 
-        async def attempt(host: str, port: int):
+        async def attempt(dial_target, host: str, port: int):
             if dedicated:
-                return await self.backend.open_connection(target, host, port)
-            return await self.backend.connection(target, host, port)
+                return await self.backend.open_connection(
+                    dial_target, host, port
+                )
+            return await self.backend.connection(dial_target, host, port)
+
+        async def resolve_target():
+            nonlocal target
+            current = self._target(name)
+            if self._is_canonical_v2_target(name):
+                current = await self._accept_new_host_key(
+                    name,
+                    queue=queue,
+                    environment=environment,
+                    client=client,
+                )
+            elif current.needs_host_key:
+                current = await self._accept_new_host_key(name)
+            target = current
+            return current
 
         async def dial():
-            nonlocal target
-            if target.needs_host_key:
-                target = await self._accept_new_host_key(name)
-            return await self._dial_container_guarded(name, target, dedicated, attempt)
+            return await self._dial_container_guarded(
+                name, dedicated, attempt, resolve_target
+            )
 
         # "always": run the trusted recovery command before every open.  It must
         # be a no-op when the container already runs.
@@ -3186,38 +8417,63 @@ class Gateway:
     async def _dial_container_guarded(
         self,
         name: str,
-        target: TargetConfig,
         dedicated: bool,
         attempt,
+        resolve_target,
     ):
-        """Dial once, then re-check the route epoch/state.
+        """Dial once, then re-check route/config generations.
 
-        A request can pass ``ensure_connected`` while a refresh is about to
-        fence the old forward.  The epoch advances before disruption and again
-        after adoption, so a connection opened on the old forward/stale
-        endpoint is discarded.  One retry waits for the refresh lock, then
-        dials the new route; if the route is still moving (or the refresh
-        failed) the request fails rather than reopening a second allocation.
+        A request can pass ``ensure_connected`` while a refresh/reload is about
+        to fence the old forward or replace the target config.  The route
+        epoch, backend generation and resolved target are captured together
+        (no await between reads); a connection opened on an old forward/config
+        is discarded and one retry re-resolves the current target after the
+        target lock settles.
         """
-        runtime = self.runtimes[name]
-        epoch = runtime.route_epoch
-        host, port = self._endpoint(runtime)
-        conn = await attempt(host, port)
-        if self._route_current(runtime, epoch, host, port):
-            return conn
-        await self._discard_dialed_conn(name, conn, dedicated)
+        async def snapshot():
+            target = await resolve_target()
+            runtime = self.runtimes[name]
+            epoch = runtime.route_epoch
+            backend_epoch = self.backend.target_generation(name)
+            host, port = self._endpoint(runtime)
+            return target, runtime, epoch, backend_epoch, host, port
+
+        def current(runtime, epoch, backend_epoch, host, port) -> bool:
+            return (
+                self.runtimes.get(name) is runtime
+                and self._route_current(runtime, epoch, host, port)
+                and self.backend.target_generation(name) == backend_epoch
+            )
+
+        target, runtime, epoch, backend_epoch, host, port = await snapshot()
+        try:
+            conn = await attempt(target, host, port)
+        except StaleConnectionError:
+            conn = None
+        if conn is not None:
+            if current(runtime, epoch, backend_epoch, host, port):
+                return conn
+            await self._discard_dialed_conn(name, conn, dedicated)
 
         async with self._lock(name):
-            current = self.runtimes[name]
-            if not self._target_connected_live(target, current):
+            current_target = self._target(name)
+            current_runtime = self.runtimes.get(name)
+            if current_runtime is None or not self._target_connected_live(
+                current_target, current_runtime
+            ):
                 raise _RouteChangedDuringDial(
                     f"target {name!r} route changed during container "
                     "connection attempt"
                 )
-            epoch = current.route_epoch
-            host, port = self._endpoint(current)
-        conn = await attempt(host, port)
-        if self._route_current(self.runtimes[name], epoch, host, port):
+            target, runtime, epoch, backend_epoch, host, port = await snapshot()
+        try:
+            conn = await attempt(target, host, port)
+        except StaleConnectionError as exc:
+            raise _RouteChangedDuringDial(
+                f"target {name!r} config changed during container "
+                "connection attempt"
+            ) from exc
+        if current(runtime, epoch, backend_epoch, host, port):
             return conn
         await self._discard_dialed_conn(name, conn, dedicated)
         raise _RouteChangedDuringDial(
@@ -3256,9 +8512,19 @@ class Gateway:
         return await self._open_container_conn(name, force_dedicated=True)
 
     # -- status ------------------------------------------------------------
-    def public_status(self, name: str) -> dict:
+    def public_status(self, name: str, *, client: Client | None = None) -> dict:
         status = self.runtimes[name].public(self.sessions.count_for_target(name))
         target = self.config.targets.get(name)
+        store_snapshot: jobcore.JobStoreSnapshot | None = None
+        state_unavailable = False
+        if self.job_store is not None:
+            try:
+                store_snapshot = self.job_store.snapshot()
+            except Exception:  # noqa: BLE001 - fail closed on unreadable state
+                store_snapshot = None
+            state_unavailable = (
+                store_snapshot is None or not store_snapshot.complete
+            )
         if target is not None:
             status["environment_of"] = target.environment_of
             status["container_limits"] = (
@@ -3276,8 +8542,47 @@ class Gateway:
             ]
             if self._is_multijob(target):
                 status["job_transport"] = target.job_transport
-                shared = self._active_shared_record(name)
+                if state_unavailable:
+                    shared = None
+                else:
+                    shared = self._active_shared_record(
+                        name,
+                        records=(
+                            list(store_snapshot.records)
+                            if store_snapshot is not None
+                            else None
+                        ),
+                    )
+                if (
+                    shared is not None
+                    and client is not None
+                    and not self._job_record_visible(client, shared)
+                ):
+                    shared = None
                 status["shared_job_id"] = shared.job_id if shared else None
+            if client is not None:
+                snapshot = self._policy_snapshot()
+                if state_unavailable:
+                    status["usage"] = jobcore.unavailable_usage_report()
+                elif store_snapshot is not None:
+                    status["usage"] = jobcore.usage_report(
+                        snapshot, store_snapshot, client.client_id, name
+                    )
+                else:
+                    status["usage"] = jobcore.usage_report(
+                        snapshot, [], client.client_id, name
+                    )
+                try:
+                    rights = self._effective_rights_with_presets(
+                        snapshot, client.client_id
+                    )
+                    status["effective_rights"] = (
+                        dict(rights.get(name, {}))
+                        if isinstance(rights, Mapping)
+                        else {}
+                    )
+                except Exception:  # noqa: BLE001 - status keeps core fields
+                    status["effective_rights"] = {}
         else:
             status["node_info"] = []
             status["agent"] = []
@@ -3285,9 +8590,9 @@ class Gateway:
 
     def list_targets(self, client: Client) -> list[dict]:
         return [
-            self.public_status(name)
+            self.public_status(name, client=client)
             for name in self.config.targets
-            if client.may_access(name)
+            if self._client_may_access_target(client, name)
         ]
 
     # -- reload ------------------------------------------------------------
@@ -3303,55 +8608,185 @@ class Gateway:
 
         The new configuration is fully parsed and validated by the caller
         before this runs, so a malformed file never reaches here.  Unchanged
-        connected targets keep their tunnels; removed targets are stopped;
-        changed targets are marked for refresh (and refreshed if connected).
-
-        Allocation conflicts are re-checked here, before any state changes, so
-        a reload that would introduce an inconsistent mapping is rejected and
-        the active configuration is retained.
+        targets keep their tunnels/connections and PTYs.  Removed and changed
+        targets are invalidated before publication and their old route/job
+        connections, SFTP/PTY state and forwards are closed under the target
+        locks; their next request redials with the published configuration.
+        Allocation conflicts are re-checked before any state changes so a
+        rejected reload leaves the active configuration untouched.
         """
         validate_config_allocations(new_config)
-        if self.transport_override:
-            # Re-apply the test/debug transport override to the new config.
-            saved = self.transport_override
-            self.transport_override = None
-            self.config = new_config
-            self.transport_override = saved
-            self._apply_transport_override()
-        else:
-            self.config = new_config
-        self.auth = Authenticator(self.config.clients)
-        if self.quota is not None:
-            # Lowering a limit preserves existing jobs (the counts come from
-            # durable records) and blocks only new submissions above the limit.
-            self.quota.set_limits(
-                {
-                    client_id: dict(cfg.job_limits)
-                    for client_id, cfg in self.config.clients.items()
-                }
+        if not new_config.clients:
+            raise ConfigError("authenticator requires at least one client")
+        # Re-apply the test/debug transport override to the new config.
+        prepared = self._config_with_transport_override(new_config)
+        snapshot = self._snapshot_for(prepared)
+        previous_targets = dict(self.config.targets)
+        previous_clients = dict(self.config.clients)
+        revoked_clients: list[str] = []
+        for client_id, old_client in previous_clients.items():
+            new_client = prepared.clients.get(client_id)
+            if new_client is None:
+                revoked_clients.append(client_id)
+                continue
+            old_grants = (
+                old_client.allow_all,
+                old_client.targets,
+                old_client.admin,
+                old_client.slurm_policy,
+                old_client.preset_grants,
             )
-        if any(
-            self._is_multijob(target) for target in self.config.targets.values()
-        ):
-            self._ensure_jobs()
-            self._start_job_monitor()
-
+            new_grants = (
+                new_client.allow_all,
+                new_client.targets,
+                new_client.admin,
+                new_client.slurm_policy,
+                new_client.preset_grants,
+            )
+            if old_grants != new_grants:
+                revoked_clients.append(client_id)
+        preliminary_removed = [
+            name for name in self.runtimes if name not in prepared.targets
+        ]
+        preliminary_changed = [
+            name
+            for name, target in prepared.targets.items()
+            if name in self.runtimes
+            and self._target_config_changed(
+                self.runtimes[name], target, previous_targets.get(name)
+            )
+        ]
+        locks_needed = sorted(
+            set(preliminary_removed) | set(preliminary_changed)
+        )
         report = {"added": [], "removed": [], "changed": [], "unchanged": []}
 
-        for name in list(self.runtimes):
-            if name not in self.config.targets:
-                async with self._lock(name):
-                    await self._stop_locked(name)
-                await self.backend.disconnect(name)
-                await self.sessions.close_for_target(name, reason="target removed")
-                del self.runtimes[name]
-                self._locks.pop(name, None)
+        async with contextlib.AsyncExitStack() as stack:
+            for name in locks_needed:
+                await stack.enter_async_context(self._lock(name))
+
+            removed_names = [
+                name for name in list(self.runtimes) if name not in prepared.targets
+            ]
+            added_names = [
+                name for name in prepared.targets if name not in self.runtimes
+            ]
+            changed_names: list[str] = []
+            unchanged_names: list[str] = []
+            for name, target in prepared.targets.items():
+                if name not in self.runtimes:
+                    continue
+                if self._target_config_changed(
+                    self.runtimes[name], target, previous_targets.get(name)
+                ):
+                    changed_names.append(name)
+                else:
+                    unchanged_names.append(name)
+
+            cleanup: list[tuple[str, TargetRuntime, Any | None, str]] = []
+            removed_runtimes: dict[str, TargetRuntime] = {}
+
+            # Publish the validated config, snapshot, credential/grant table,
+            # runtime invalidation and backend generations in ONE synchronous
+            # block: no request can observe new config with an old live route,
+            # and no in-flight dial can publish after the generation bump.
+            self.config = prepared
+            self.policy_snapshot = snapshot
+            self.auth.replace_clients(self.config.clients)
+            for revoked_client in revoked_clients:
+                self._client_grant_epochs[revoked_client] = (
+                    self._client_grant_epochs.get(revoked_client, 0) + 1
+                )
+            # Detach every session of a revoked/changed client synchronously
+            # before any await: a sequential teardown must not leave another
+            # revoked client able to read/write its still-mapped PTY.
+            revoked_detached = self.sessions.detach_clients(revoked_clients)
+            if self.rate_limiter is not None:
+                self.rate_limiter.set_snapshot(snapshot)
+            elif self.job_store is not None:
+                self.job_store.rate_limiter.set_snapshot(snapshot)
+            if self.inspection_service is not None:
+                self.inspection_service.invalidate(None)
+            if self.draft_service is not None:
+                draft_invalidate = getattr(self.draft_service, "invalidate", None)
+                if callable(draft_invalidate):
+                    draft_invalidate()
+            if self.quota is not None:
+                # Lowering a limit preserves existing jobs (the counts come
+                # from durable records) and blocks only new submissions above
+                # the limit.
+                self.quota.set_limits({})
+
+            for name in removed_names:
+                runtime = self.runtimes.pop(name)
+                removed_runtimes[name] = runtime
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                old_tunnel = runtime.tunnel
+                self._clear_runtime_route(runtime)
+                runtime.state = "disconnected"
+                runtime.needs_refresh = False
+                runtime.route_invalidated_by_reload = False
+                cleanup.append((name, runtime, old_tunnel, "target removed"))
                 report["removed"].append(name)
 
-        for name, target in self.config.targets.items():
-            if name not in self.runtimes:
-                self.runtimes[name] = TargetRuntime(name=name)
+            for name in changed_names:
+                runtime = self.runtimes[name]
+                target = prepared.targets[name]
+                previous = runtime.applied_target or previous_targets.get(name)
+                route_changed = (
+                    previous is None
+                    or self._target_route_signature(previous)
+                    != self._target_route_signature(target)
+                )
+                runtime.route_epoch += 1
+                self.backend.invalidate_target(name)
+                old_tunnel = runtime.tunnel
+                tunnel_to_close = old_tunnel
+                if target.transport.kind == "direct":
+                    # Direct targets have no route login to re-provision: drop
+                    # the old container cache/jobs/SFTP/PTY state and keep a
+                    # connected runtime connected so the next request redials.
+                    if old_tunnel is not None:
+                        self._clear_runtime_route(runtime)
+                    tunnel_to_close = old_tunnel
+                elif route_changed:
+                    self._clear_runtime_route(runtime)
+                    runtime.state = "disconnected"
+                    runtime.route_invalidated_by_reload = True
+                else:
+                    # Only container/deployment settings changed: the login
+                    # route remains valid, while cached container/job state is
+                    # invalidated below.
+                    tunnel_to_close = None
+                    runtime.route_invalidated_by_reload = False
+                runtime.needs_refresh = True
+                cleanup.append(
+                    (name, runtime, tunnel_to_close, "target config changed")
+                )
+                report["changed"].append(name)
+
+            for name in added_names:
+                target = prepared.targets[name]
+                self.runtimes[name] = TargetRuntime(
+                    name=name, applied_target=target
+                )
                 report["added"].append(name)
+
+            for name in unchanged_names:
+                # Preserve the live tunnel, cached container/job connections,
+                # SFTP state and PTYs; only refresh the applied target marker.
+                self.runtimes[name].applied_target = prepared.targets[name]
+                report["unchanged"].append(name)
+
+            if any(
+                self._is_multijob(target) for target in self.config.targets.values()
+            ):
+                self._ensure_jobs()
+                self._start_job_monitor()
+
+            for name in added_names:
+                target = prepared.targets[name]
                 if target.auto_connect and not target.interactive_auth:
                     asyncio.create_task(self._safe_connect(name))
                 elif target.auto_connect:
@@ -3360,22 +8795,120 @@ class Gateway:
                         "requires a second factor)",
                         name,
                     )
-                continue
-            runtime = self.runtimes[name]
-            if self._target_changed(runtime, target):
-                runtime.needs_refresh = True
-                report["changed"].append(name)
-                if runtime.state == "connected":
-                    asyncio.create_task(self._safe_refresh(name))
-            else:
-                report["unchanged"].append(name)
+
+            # Teardown runs under the affected target locks, so no new
+            # connection for the published config can be created and then
+            # destroyed by this cleanup.  Old in-flight dials are rejected by
+            # the epoch/generation bump above.
+            for name, runtime, old_tunnel, reason in cleanup:
+                await self._teardown_target_connection(
+                    name, runtime, old_tunnel, reason=reason
+                )
+                if name in removed_runtimes:
+                    self._locks.pop(name, None)
+                else:
+                    runtime.applied_target = prepared.targets[name]
+                    runtime.needs_refresh = True
+            # Grant removal / client removal terminates already-open PTY
+            # sessions for that principal; their next write/read sees a closed
+            # session, and every new request re-authenticates against the new
+            # access tree.  Token-only rotation keeps existing sessions.
+            if revoked_detached:
+                await self.sessions.finish_detached(
+                    revoked_detached, reason="access changed"
+                )
         return report
 
-    def _target_changed(self, runtime: TargetRuntime, target: TargetConfig) -> bool:
-        # A connected target whose route is still valid is not changed unless
-        # the configured ssh_targets no longer include the active route or the
-        # live tunnel carries a different job transport than the new config.
-        if runtime.state == "connected" and target.transport.kind == "tunnel":
+    @staticmethod
+    def _target_connection_signature(target: TargetConfig) -> tuple:
+        """Fields that determine the endpoint, account or credentials dialed."""
+        return (
+            target.user,
+            target.transport.kind,
+            target.transport.remote_host,
+            target.transport.remote_port,
+            target.transport.ssh_targets,
+            target.transport.proxy_jump,
+            target.container_user,
+            target.client_key,
+            target.client_public_key,
+            target.agent_path,
+            target.known_hosts,
+            target.host_key_sha256,
+            target.route_host_key_sha256,
+            target.host_key_algorithms,
+            target.host_key_check,
+            target.connect_mode,
+            target.job_transport,
+            target.interactive_auth,
+            target.login,
+            target.native_access,
+            target.provision_command,
+            target.connect_command,
+            target.connect_command_mode,
+            target.close_command,
+            target.container,
+            target.bundle,
+        )
+
+    @staticmethod
+    def _target_route_signature(target: TargetConfig) -> tuple:
+        """Fields that determine the login/route connection and job transport.
+
+        Container-only/deployment settings (storage root, image, home base)
+        invalidate cached job/container state but do not require dropping an
+        otherwise healthy login route.
+        """
+        return (
+            target.user,
+            target.transport.kind,
+            target.transport.remote_host,
+            target.transport.remote_port,
+            target.transport.ssh_targets,
+            target.transport.proxy_jump,
+            target.client_key,
+            target.client_public_key,
+            target.agent_path,
+            target.known_hosts,
+            target.host_key_sha256,
+            target.route_host_key_sha256,
+            target.host_key_algorithms,
+            target.host_key_check,
+            target.job_transport,
+            target.interactive_auth,
+            target.login,
+            repr(target.bundle),
+        )
+
+    def _target_config_changed(
+        self,
+        runtime: TargetRuntime,
+        target: TargetConfig,
+        previous_target: TargetConfig | None = None,
+    ) -> bool:
+        """Whether the configured connection/account/endpoint fields changed.
+
+        Reload uses this pure config comparison; live tunnel/mode mismatch is
+        handled separately by ``_target_changed`` and route freshness checks so
+        a policy-only reload cannot tear down a healthy route.
+        """
+        previous = runtime.applied_target or previous_target
+        return previous is not None and self._target_connection_signature(
+            previous
+        ) != self._target_connection_signature(target)
+
+    def _target_changed(
+        self,
+        runtime: TargetRuntime,
+        target: TargetConfig,
+        previous_target: TargetConfig | None = None,
+    ) -> bool:
+        previous = runtime.applied_target or previous_target
+        if previous is not None and self._target_connection_signature(
+            previous
+        ) != self._target_connection_signature(target):
+            return True
+        if target.transport.kind == "tunnel":
             tunnel = runtime.tunnel
             if tunnel is not None:
                 mux = getattr(tunnel, "mux", None)
@@ -3383,8 +8916,24 @@ class Gateway:
                     return True
                 if target.job_transport == "direct" and mux is not None:
                     return True
-            return runtime.active_route not in target.transport.ssh_targets
+                route = getattr(tunnel, "route", runtime.active_route)
+                if route is not None and route not in target.transport.ssh_targets:
+                    return True
+            elif runtime.state == "connected":
+                return runtime.active_route not in target.transport.ssh_targets
         return False
+
+    def _tunnel_matches_target(
+        self, tunnel: Any | None, target: TargetConfig
+    ) -> bool:
+        if tunnel is None:
+            return False
+        tunnel_target = getattr(tunnel, "target", None)
+        if tunnel_target is None:
+            return True
+        return self._target_route_signature(
+            tunnel_target
+        ) == self._target_route_signature(target)
 
     async def _safe_refresh(self, name: str) -> None:
         target = self.config.targets.get(name)
@@ -3441,9 +8990,23 @@ class Gateway:
         factor: str | None,
     ) -> None:
         if runtime.state == "connected" and runtime.tunnel is not None:
-            if runtime.tunnel.is_alive():
+            if runtime.tunnel.is_alive() and self._tunnel_matches_target(
+                runtime.tunnel, target
+            ):
                 return
-            self._mark_lost(runtime, "route connection closed")
+            stale_tunnel = runtime.tunnel
+            reason = (
+                "route connection closed"
+                if not stale_tunnel.is_alive()
+                else "target config changed"
+            )
+            runtime.route_epoch += 1
+            self.backend.invalidate_target(target.name)
+            self._clear_runtime_route(runtime)
+            runtime.state = "disconnected"
+            await self._teardown_target_connection(
+                target.name, runtime, stale_tunnel, reason=reason
+            )
         if self._needs_factor(target, factor):
             # Fail closed before dialing: a factorless login is a guaranteed
             # site-side authentication failure.
@@ -3457,6 +9020,8 @@ class Gateway:
             # A direct target has no separate login hop; the route is available
             # before any container exists.
             runtime.state = "connected"
+            runtime.applied_target = target
+            runtime.route_invalidated_by_reload = False
             runtime.last_error = None
             runtime.awaiting_factor = False
             runtime.connected_since = datetime.now(timezone.utc)
@@ -3469,14 +9034,28 @@ class Gateway:
         runtime.state = "connecting"
         runtime.last_error = None
         runtime.route_epoch += 1
+        epoch = runtime.route_epoch
         try:
             tunnel = await self._open_route_transport(
-                target, route, factor, generation=runtime.route_epoch
+                target, route, factor, generation=epoch
             )
         except Exception as exc:
             runtime.state = "failed"
             runtime.last_error = str(exc)
             raise
+        current_target = self.config.targets.get(target.name)
+        if (
+            runtime.route_epoch != epoch
+            or self.runtimes.get(target.name) is not runtime
+            or current_target is None
+            or self._target_route_signature(current_target)
+            != self._target_route_signature(target)
+        ):
+            with contextlib.suppress(Exception):
+                await tunnel.stop()
+            raise _RouteChangedDuringDial(
+                f"target {target.name!r} config changed during route open"
+            )
         runtime.tunnel = tunnel
         runtime.active_route = getattr(tunnel, "route", route)
         runtime.local_port = getattr(tunnel, "local_port", None)
@@ -3485,6 +9064,8 @@ class Gateway:
         runtime.needs_refresh = False
         runtime.backoff = 0.0
         runtime.state = "connected"
+        runtime.applied_target = target
+        runtime.route_invalidated_by_reload = False
         runtime.last_error = None
         runtime.awaiting_factor = False
         self._restore_siblings(target)
@@ -3495,6 +9076,7 @@ class Gateway:
         factor: str | None = None,
         *,
         overrides: dict[str, Any] | None = None,
+        client: Client | None = None,
     ) -> dict:
         """Open or reuse the login route and reconcile jobs; never submits.
 
@@ -3502,23 +9084,312 @@ class Gateway:
         ``sbatch``, no container start, no job record).  Re-running it is
         idempotent and also refreshes the shared-job view from disk.
         """
+        self._deny_alias_operation(name, client, "open")
         target = self._target(name)
-        if self._is_multijob(target):
+        if overrides and self._policy_enabled_target(name):
+            raise PolicyError(
+                "invalid_request",
+                "overrides are not permitted on target-open for a managed target",
+            )
+        if self._route_only_slurm_target(target):
             runtime = self.runtimes[name]
             reopened = False
             async with self._lock(name):
-                was_live = self._target_connected_live(target, runtime)
-                await self._open_slurm_route_locked(target, runtime, factor)
-                reopened = not was_live and self._target_connected_live(
-                    target, runtime
-                )
+                target = self._target(name)
+                runtime = self.runtimes[name]
+                if self._route_only_slurm_target(target):
+                    was_live = self._target_connected_live(target, runtime)
+                    await self._open_slurm_route_locked(target, runtime, factor)
+                    reopened = not was_live and self._target_connected_live(
+                        target, runtime
+                    )
+            if not self._route_only_slurm_target(target):
+                return self.public_status(name, client=client)
             self._ensure_jobs()
             with contextlib.suppress(Exception):
                 await self.jobs.ensure_reconciled()  # type: ignore[union-attr]
             if reopened:
                 await self._reattach_ready_jobs(name)
             self._wake_job_monitor()
-        return self.public_status(name)
+        return self.public_status(name, client=client)
+
+    @staticmethod
+    def _managed_overrides_from_parameters(
+        *,
+        parameters: Mapping[str, Any] | None,
+        overrides: Mapping[str, Any] | None,
+        set_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate the single closed typed-override source for managed paths.
+
+        Raw/nested ``parameters`` (anything other than ``{"set": {...}}``),
+        multiple override sources and non-object values fail closed before any
+        policy resolution or RPC.
+        """
+        sources: list[tuple[str, Mapping[str, Any]]] = []
+        if parameters is not None:
+            if not isinstance(parameters, Mapping):
+                raise PolicyError("invalid_request", "'parameters' must be an object")
+            if set(parameters) != {"set"} or not isinstance(
+                parameters.get("set"), Mapping
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            sources.append(("parameters", parameters["set"]))  # type: ignore[arg-type]
+        if overrides is not None:
+            if not isinstance(overrides, Mapping):
+                raise PolicyError("invalid_request", "'overrides' must be an object")
+            sources.append(("overrides", overrides))
+        if set_overrides is not None:
+            if not isinstance(set_overrides, Mapping):
+                raise PolicyError("invalid_request", "'set' must be an object")
+            sources.append(("set", set_overrides))
+        if len(sources) > 1:
+            raise PolicyError(
+                "invalid_request", "conflicting override sources are not permitted"
+            )
+        if not sources:
+            return {}
+        values = dict(sources[0][1])
+        allowed_keys = {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        }
+        for key, value in values.items():
+            if not isinstance(key, str) or key not in allowed_keys:
+                raise PolicyError(
+                    "invalid_request", "unsupported override field"
+                )
+            if isinstance(value, Mapping) or isinstance(value, (list, tuple)):
+                raise PolicyError(
+                    "invalid_request", "override values must be scalar"
+                )
+        return values
+
+    async def _target_shared_managed(
+        self,
+        name: str,
+        client: Client,
+        *,
+        overrides: Mapping[str, Any] | None,
+        parameters: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        queue: str | None,
+        environment: str | None = None,
+        set_overrides: Mapping[str, Any] | None = None,
+    ) -> dict:
+        self._deny_alias_operation(name, client, "shared")
+        target = self._require_known_target(name)
+        if not self._is_multijob(target):
+            raise web.HTTPBadRequest(text="target does not use Slurm jobs")
+        override_map = self._managed_overrides_from_parameters(
+            parameters=parameters,
+            overrides=overrides,
+            set_overrides=set_overrides,
+        )
+        if override_map:
+            raise PolicyError(
+                "invalid_request",
+                "overrides are not permitted for shared jobs",
+            )
+        if root_mode is not None or clean_home is not None:
+            raise PolicyError(
+                "invalid_request",
+                "root_mode/clean_home overrides are not permitted for shared jobs",
+            )
+        preview_plan = self._managed_plan(
+            name,
+            client,
+            kind="shared",
+            queue=queue,
+            environment=environment,
+            overrides={},
+            root_mode=None,
+            clean_home=None,
+            mode="preview",
+        )
+        if not self._shared_use_allowed(client, name):
+            raise PolicyError("operation_denied", "shared access is not permitted")
+        try:
+            self._require_live_route(name, "target-shared")
+        except TunnelError as exc:
+            raise PolicyError("route_closed", str(exc)) from exc
+        manager = self._ensure_jobs()
+        async with self._shared_lock(name):
+            acquire_task = asyncio.create_task(
+                asyncio.to_thread(
+                    manager.store.shared_lock,
+                    name,
+                    client.client_id,
+                    lease_seconds=self.SHARED_LOCK_LEASE_SECONDS,
+                    auto_renew=False,
+                )
+            )
+            try:
+                file_lock = await asyncio.shield(acquire_task)
+            except asyncio.CancelledError:
+                def _release_late_lock(task: asyncio.Task) -> None:
+                    if task.cancelled():
+                        return
+                    try:
+                        late_lock = task.result()
+                    except BaseException:
+                        return
+                    with contextlib.suppress(Exception):
+                        late_lock.release()
+
+                acquire_task.add_done_callback(_release_late_lock)
+                raise
+            except BaseException:
+                if acquire_task.done() and not acquire_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        late_lock = acquire_task.result()
+                        late_lock.release()
+                raise
+            renew_stop = asyncio.Event()
+
+            async def _renew_shared_lock() -> None:
+                try:
+                    while True:
+                        try:
+                            await asyncio.wait_for(
+                                renew_stop.wait(),
+                                timeout=self.SHARED_LOCK_RENEW_INTERVAL_S,
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        else:
+                            return
+                        try:
+                            await asyncio.to_thread(
+                                file_lock.renew,
+                                self.SHARED_LOCK_LEASE_SECONDS,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "shared lock renewal lost for target %s: %s",
+                                name,
+                                type(exc).__name__,
+                            )
+                            return
+                except asyncio.CancelledError:
+                    raise
+
+            renew_task = asyncio.create_task(_renew_shared_lock())
+            try:
+                existing = None
+                mismatched = None
+                for candidate in reversed(self._active_shared_records(name)):
+                    current = await self.refresh_job_if_stale(candidate.job_id)
+                    if current.state == jobcore.TERMINAL:
+                        continue
+                    if self._shared_record_matches_plan(
+                        current, preview_plan
+                    ):
+                        existing = current
+                        break
+                    if mismatched is None:
+                        mismatched = current
+                if existing is not None:
+                    result = self.public_status(name, client=client)
+                    result["job"] = self._job_public(existing)
+                    result["job_id"] = existing.job_id
+                    return result
+                if mismatched is not None:
+                    raise PolicyError(
+                        "shared_profile_conflict",
+                        "shared job settings differ from the active shared job; "
+                        "it is not replaced automatically",
+                    )
+                request_id = f"shared:{name}:{uuid.uuid4().hex}"
+                plan_input = self._managed_plan_input(
+                    name,
+                    client,
+                    kind="shared",
+                    queue=queue,
+                    environment=environment,
+                    overrides={},
+                    root_mode=None,
+                    clean_home=None,
+                    request_id=request_id,
+                )
+                snapshot = self._policy_snapshot()
+                plan = resolve_effective_plan(
+                    snapshot, plan_input, mode="shared_create"
+                )
+                await self._require_environment_support(name, plan)
+                await self._require_build_manifest_support(name, plan)
+                await self._require_stdout_stderr_capability(name)
+                key = self._managed_plan_key(
+                    target=name,
+                    principal=client.client_id,
+                    request_id=request_id,
+                    intent_digest=plan.intent_digest,
+                )
+                self._register_managed_plan(key, plan)
+                try:
+                    record = await manager.submit_managed(
+                        plan,
+                        plan_input,
+                        snapshot,
+                        settings_factory=self._managed_settings_factory,
+                    )
+                except jobcore.RequestIdConflict as exc:
+                    raise PolicyError(
+                        "request_id_conflict",
+                        "request id was reused with different parameters",
+                    ) from exc
+                except jobcore.SubmissionUncertain:
+                    self._wake_job_monitor()
+                    raise
+                except jobcore.SubmissionRejected as exc:
+                    cause = exc.cause
+                    if isinstance(cause, jobcore.SchedulerRejected):
+                        msg = str(cause)
+                        if msg == "stale_policy":
+                            raise PolicyError(
+                                "stale_policy",
+                                "policy revision changed before dispatch",
+                            ) from exc
+                        if msg == "cluster_mismatch":
+                            raise PolicyError(
+                                "cluster_mismatch",
+                                "scheduler cluster returned by sbatch does not "
+                                "match the configured cluster_id",
+                            ) from exc
+                        if msg.startswith("unsupported") or msg in (
+                            "operator_action_required",
+                            "managed_plan_unavailable",
+                        ):
+                            raise PolicyError(
+                                "unsupported",
+                                "managed submission is not supported",
+                            ) from exc
+                    raise
+                finally:
+                    self._unregister_managed_plan(key)
+                self._wake_job_monitor()
+                result = self.public_status(name, client=client)
+                result["job"] = self._job_public(record)
+                result["job_id"] = record.job_id
+                return result
+            finally:
+                renew_stop.set()
+                renew_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renew_task
+                # Release synchronously so a cancellation delivered while the
+                # request unwinds cannot abandon a held lock.
+                with contextlib.suppress(Exception):
+                    file_lock.release()
 
     async def target_shared(
         self,
@@ -3529,70 +9400,163 @@ class Gateway:
         parameters: Mapping[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
+        queue: str | None = None,
+        environment: str | None = None,
+        set_overrides: Mapping[str, Any] | None = None,
     ) -> dict:
         """Get-or-create the target's single shared job (no quota cost).
 
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
         """
+        self._deny_alias_operation(name, client, "shared")
         target = self._target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(text="target does not use Slurm jobs")
-        self._require_live_route(name, "target-shared")
-        manager = self._ensure_jobs()
-        params = dict(parameters or {})
-        if overrides:
-            params["set"] = dict(overrides)
-        effective_root = root_mode or target.root_mode
-        home = self._resolve_clean_home(
-            clean_home, target=target, client_id=client.client_id
+        return await self._target_shared_managed(
+            name,
+            client,
+            overrides=overrides,
+            parameters=parameters,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            queue=queue,
+            environment=environment,
+            set_overrides=set_overrides,
         )
-        requested = _settings_signature(params, effective_root, home)
 
-        async with self._shared_lock(name):
-            # The in-process lock only serializes tasks of this gateway.  The
-            # durable per-target lock makes the check-and-submit atomic across
-            # gateway processes, so two instances create exactly one shared
-            # job.  The blocking acquisition runs off the event loop.
-            file_lock = await asyncio.to_thread(
-                manager.store.shared_lock, name, client.client_id
+    async def _target_sbatch_managed(
+        self,
+        name: str,
+        client: Client,
+        *,
+        request_id: str | None,
+        overrides: Mapping[str, Any] | None,
+        parameters: Mapping[str, Any] | None,
+        root_mode: str | None,
+        clean_home: str | None,
+        queue: str | None,
+        walltime: str | None,
+        set_overrides: Mapping[str, Any] | None = None,
+        environment: str | None = None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
+    ) -> dict:
+        snapshot = self._policy_snapshot()
+        resolution = None
+        if self._selector_is_alias(snapshot, name):
+            resolution = self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind="private",
+                mode="submit",
+                operation="submit",
             )
-            try:
-                existing = self._active_shared_record(name)
-                if existing is not None:
-                    existing = await self.refresh_job_if_stale(existing.job_id)
-                    if existing.state == jobcore.TERMINAL:
-                        existing = None
-                if existing is not None:
-                    result = self.public_status(name)
-                    result["job"] = _public_job(existing)
-                    result["job_id"] = existing.job_id
-                    if _settings_signature(
-                        existing.parameters, existing.root_mode, existing.home
-                    ) != requested:
-                        result["settings_conflict"] = True
-                        result["error"] = (
-                            "shared job settings differ from the active shared "
-                            "job; it is not replaced automatically"
-                        )
-                    return result
-                request = jobcore.JobRequest(
-                    client_id=client.client_id,
-                    target=name,
-                    request_id=f"shared:{name}:{uuid.uuid4().hex}",
-                    kind="shared",
-                    parameters=params,
-                    root_mode=effective_root,
-                    home=home,
-                )
-                record = await manager.submit(request)
-                self._wake_job_monitor()
-                result = self.public_status(name)
-                result["job"] = _public_job(record)
-                result["job_id"] = record.job_id
-                return result
-            finally:
-                await asyncio.to_thread(file_lock.release)
+        physical_name = (
+            resolution.physical_target if resolution is not None else name
+        )
+        target = self._require_known_target(physical_name)
+        if not self._is_multijob(target):
+            raise web.HTTPBadRequest(
+                text="private Slurm jobs are not available on this target"
+            )
+        try:
+            self._require_live_route(physical_name, "target-sbatch")
+        except TunnelError as exc:
+            raise PolicyError("route_closed", str(exc)) from exc
+        override_map = self._managed_overrides_from_parameters(
+            parameters=parameters,
+            overrides=overrides,
+            set_overrides=set_overrides,
+        )
+        request_id_v = request_id or uuid.uuid4().hex
+        plan_input = self._managed_plan_input(
+            name,
+            client,
+            kind="private",
+            queue=queue,
+            environment=environment,
+            walltime=walltime,
+            overrides=override_map,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            request_id=request_id_v,
+            snapshot=snapshot,
+            resolution=resolution,
+            supplied_fields=supplied_fields,
+            raw_supplied=raw_supplied,
+        )
+        plan, effective_request = self._resolve_plan_for_selector(
+            snapshot,
+            plan_input,
+            "submit",
+            resolution,
+            supplied_fields=supplied_fields,
+            raw_supplied=raw_supplied,
+        )
+        await self._require_environment_support(physical_name, plan)
+        await self._require_build_manifest_support(physical_name, plan)
+        await self._require_stdout_stderr_capability(physical_name)
+        manager = self._ensure_jobs()
+        key = self._managed_plan_key(
+            target=name,
+            selector=name,
+            physical_target=physical_name,
+            principal=client.client_id,
+            request_id=request_id_v,
+            intent_digest=plan.intent_digest,
+            binding_digest=getattr(plan, "preset_binding_digest", None),
+        )
+        self._register_managed_plan(key, plan)
+        try:
+            record = await manager.submit_managed(
+                plan,
+                effective_request,
+                snapshot,
+                settings_factory=self._managed_settings_factory,
+            )
+        except jobcore.RequestIdConflict as exc:
+            raise PolicyError(
+                "request_id_conflict",
+                "request id was reused with different parameters",
+            ) from exc
+        except jobcore.SubmissionUncertain:
+            self._wake_job_monitor()
+            raise
+        except jobcore.SubmissionRejected as exc:
+            cause = exc.cause
+            if isinstance(cause, jobcore.SchedulerRejected):
+                msg = str(cause)
+                if msg == "stale_policy":
+                    raise PolicyError(
+                        "stale_policy",
+                        "policy revision changed before dispatch",
+                    ) from exc
+                if msg == "cluster_mismatch":
+                    raise PolicyError(
+                        "cluster_mismatch",
+                        "scheduler cluster returned by sbatch does not match "
+                        "the configured cluster_id",
+                    ) from exc
+                if msg.startswith("unsupported") or msg in (
+                    "operator_action_required",
+                    "managed_plan_unavailable",
+                ):
+                    raise PolicyError(
+                        "unsupported",
+                        "managed submission is not supported",
+                    ) from exc
+                if msg == "not_found":
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    ) from exc
+            raise
+        finally:
+            self._unregister_managed_plan(key)
+        self._wake_job_monitor()
+        return self._job_public(record)
 
     async def target_sbatch(
         self,
@@ -3604,70 +9568,134 @@ class Gateway:
         overrides: dict[str, Any] | None = None,
         root_mode: str | None = None,
         clean_home: str | None = None,
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        set_overrides: Mapping[str, Any] | None = None,
+        supplied_fields: frozenset[str] | None = None,
+        raw_supplied: Mapping[str, object] | None = None,
     ) -> dict:
         """Reserve a quota slot, submit one private job, return it as pending.
 
         Requires an already open route; run ``target-open`` first (with
         ``--2fa`` when the target requires it).
         """
+        snapshot = self._policy_snapshot()
+        if self._selector_is_alias(snapshot, name):
+            return await self._target_sbatch_managed(
+                name,
+                client,
+                request_id=request_id,
+                overrides=overrides,
+                parameters=parameters,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                walltime=walltime,
+                set_overrides=set_overrides,
+                environment=environment,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
         target = self._target(name)
         if not self._is_multijob(target):
             raise web.HTTPBadRequest(
                 text="private Slurm jobs are not available on this target"
             )
-        self._require_live_route(name, "target-sbatch")
-        manager = self._ensure_jobs()
-        params = dict(parameters or {})
-        if overrides:
-            params["set"] = dict(overrides)
-        # A target-level clean_home is the default; a request value wins.  The
-        # resolved path is validated symlink-safely against the private home.
-        home = self._resolve_clean_home(
-            clean_home if clean_home is not None else target.clean_home,
-            target=target,
-            client_id=client.client_id,
+        return await self._target_sbatch_managed(
+            name,
+            client,
+            request_id=request_id,
+            overrides=overrides,
+            parameters=parameters,
+            root_mode=root_mode,
+            clean_home=clean_home,
+            queue=queue,
+            walltime=walltime,
+            set_overrides=set_overrides,
+            environment=environment,
+            supplied_fields=supplied_fields,
+            raw_supplied=raw_supplied,
         )
-        request = jobcore.JobRequest(
-            client_id=client.client_id,
-            target=name,
-            request_id=request_id or uuid.uuid4().hex,
-            kind="private",
-            parameters=params,
-            root_mode=root_mode or target.root_mode,
-            home=home,
-        )
-        record = await manager.submit(request)
-        self._wake_job_monitor()
-        return _public_job(record)
 
     def list_jobs(
         self, client: Client, target: str | None = None
     ) -> list[dict[str, Any]]:
         self._ensure_jobs()
+        filter_selector: str | None = None
+        physical_target = target
+        require_visible_record = False
         if target is not None:
-            client.require_target(target)
-            if target not in self.config.targets:
-                raise web.HTTPNotFound(text="unknown target")
+            snapshot = self._policy_snapshot()
+            if self._selector_is_alias(snapshot, target):
+                resolved, _grant, authorized = (
+                    self._preset_selector_authorization(
+                        snapshot, client, target
+                    )
+                )
+                if resolved is None:
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    )
+                # Use the stored schema-4 alias identity; a retargeted alias
+                # definition never changes the durable record's physical target.
+                physical_target = None
+                filter_selector = target
+                require_visible_record = not authorized
+            elif (
+                target not in self.config.targets
+                and self._stored_alias_records_exist(target)
+            ):
+                physical_target = None
+                filter_selector = target
+                require_visible_record = True
+            else:
+                target_cfg = self.config.targets.get(target)
+                if target_cfg is None or not self._client_may_access_target(
+                    client, target
+                ):
+                    raise PolicyError(
+                        "not_found",
+                        "the requested object is not available",
+                    )
         visible: list[dict[str, Any]] = []
         for record in self.job_store.scan():  # type: ignore[union-attr]
-            if target is not None and record.target != target:
+            if physical_target is not None and record.target != physical_target:
                 continue
-            if not client.may_access(record.target):
+            if filter_selector is not None and (
+                self._record_stored_preset_alias(record) != filter_selector
+            ):
                 continue
+            if self._record_has_preset_identity(record):
+                if not self._job_record_visible(client, record):
+                    continue
+            else:
+                if not self._client_may_access_target(client, record.target):
+                    continue
+                if not self._job_record_visible(client, record):
+                    continue
             if record.kind == "shared":
-                visible.append(_public_job(record))
+                visible.append(self._job_public(record))
             elif client.is_admin or record.owner_client_id == client.client_id:
-                visible.append(_public_job(record, include_owner=client.is_admin))
+                visible.append(
+                    self._job_public(record, include_owner=client.is_admin)
+                )
         visible.sort(key=lambda item: item["created_at"])
+        if filter_selector is not None and require_visible_record and not visible:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
         return visible
 
     async def wait_job(
         self, job_id: str, *, timeout: float = 30.0
     ) -> "jobcore.JobRecord":
+        wait_seconds = _validated_job_wait_timeout(timeout)
         manager = self._ensure_jobs()
         record = manager.store.load_record(job_id)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, float(timeout))
+        deadline = loop.time() + wait_seconds
         while record.state not in (jobcore.READY, jobcore.TERMINAL):
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -3681,13 +9709,26 @@ class Gateway:
             await asyncio.sleep(min(self.job_poll_interval, remaining))
         return record
 
-    async def _cleanup_job_resources(self, job_id: str, reason: str) -> None:
+    async def _cleanup_job_resources(
+        self, job_id: str, reason: str, *, detach: bool = True
+    ) -> None:
         """Close only one job's PTY/SFTP/SSH resources.
 
         A stop or terminal transition of job B must never invalidate job A:
         sessions are filtered by ``job_id``, the file service retires only that
         job's state and the backend drops only that job's cached generation.
+        A managed job's login-side relay is stopped through the typed DETACH
+        operation before local resources are dropped (best effort; never
+        scancels the Slurm allocation).
         """
+        if detach:
+            record = None
+            if self.job_store is not None:
+                with contextlib.suppress(Exception):
+                    record = self.job_store.try_load_record(job_id)
+            if record is not None and self._record_is_managed(record):
+                with contextlib.suppress(Exception):
+                    await self._managed_detach_dispatch(record)
         with contextlib.suppress(Exception):
             await self.sessions.close_for_job(job_id, reason=reason)
         with contextlib.suppress(Exception):
@@ -3722,8 +9763,29 @@ class Gateway:
                 with contextlib.suppress(Exception):
                     await self._close_job_forward(record.job_id)
 
+    async def detach_job(self, client: Client, job_id: str) -> dict[str, Any]:
+        """Stop the login relay without cancelling the Slurm allocation."""
+        record = self._authorized_job(client, job_id, admin_control=True)
+        if record.kind == "shared" and not client.is_admin:
+            raise web.HTTPForbidden(text="forbidden")
+        if record.state != jobcore.READY:
+            raise web.HTTPConflict(
+                text=f"job {job_id!r} is not ready (state {record.state})"
+            )
+        if self._record_is_managed(record):
+            if not await self._managed_detach_dispatch(record):
+                raise jobcore.JobError("managed detach is unavailable")
+        else:
+            raise jobcore.JobError(_NON_MANAGED_RECORD_ERROR)
+        await self._cleanup_job_resources(
+            record.job_id, reason="job detached", detach=False
+        )
+        current = self.job_store.load_record(record.job_id)
+        self._detached_jobs[current.job_id] = current.generation
+        return self._job_public(current)
+
     async def cancel_job(self, client: Client, job_id: str) -> dict[str, Any]:
-        record = self._authorized_job(client, job_id)
+        record = self._authorized_job(client, job_id, admin_control=True)
         if record.kind == "shared" and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
         manager = self._ensure_jobs()
@@ -3734,18 +9796,374 @@ class Gateway:
         # The cancellation is authoritative: this job's sessions, SFTP state
         # and cached connection go away; other jobs are untouched.
         await self._cleanup_job_resources(updated.job_id, reason="job stopped")
+        self._detached_jobs.pop(updated.job_id, None)
         self._wake_job_monitor()
-        return _public_job(updated)
+        return self._job_public(updated)
 
     # -- HTTP handlers -----------------------------------------------------
+    @staticmethod
+    def _begin_audit(
+        request: web.Request,
+        client: Client | None,
+        target: str | None,
+        operation: str,
+    ) -> None:
+        request["audit_context"] = {
+            "principal": client.client_id if client is not None else None,
+            "target": target,
+            "operation": operation,
+            "outcome": "unknown",
+        }
+
+    @staticmethod
+    def _audit_success(
+        request: web.Request,
+        *,
+        outcome: str = "success",
+        code: str = "",
+        **extra: Any,
+    ) -> None:
+        if outcome in ("unavailable", "inconclusive", "malformed") or not code:
+            remote_outcome, remote_code = _remote_error_audit(request)
+            if remote_outcome is not None and outcome != "success":
+                outcome = remote_outcome
+                code = remote_code or code
+            elif remote_outcome is not None and outcome == "success":
+                outcome = remote_outcome
+                code = remote_code or code
+        _audit_request(
+            request, outcome=outcome, code=code, http_status=200, **extra
+        )
+
+    @staticmethod
+    def _parse_managed_overrides(
+        body: Mapping[str, Any], *, allow_parameters: bool = True
+    ) -> dict[str, Any]:
+        present = [
+            key for key in ("parameters", "overrides", "set") if key in body
+        ]
+        if len(present) > 1:
+            raise PolicyError(
+                "invalid_request", "conflicting override sources are not permitted"
+            )
+        if not present:
+            return {}
+        key = present[0]
+        value = body.get(key)
+        if key == "parameters":
+            if not allow_parameters:
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            if (
+                not isinstance(value, Mapping)
+                or set(value) != {"set"}
+                or not isinstance(value.get("set"), Mapping)
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "raw parameters are not permitted on managed targets",
+                )
+            raw = value["set"]
+        else:
+            if not isinstance(value, Mapping):
+                raise PolicyError(
+                    "invalid_request", f"'{key}' must be an object of override values"
+                )
+            raw = value
+        allowed_keys = {
+            "nodes",
+            "gpus-per-node",
+            "cpus-per-node",
+            "mem-per-node",
+            "mode",
+        }
+        for override_key, override_value in raw.items():
+            if not isinstance(override_key, str) or override_key not in allowed_keys:
+                raise PolicyError(
+                    "invalid_request", "unsupported override field"
+                )
+            if isinstance(override_value, Mapping) or isinstance(
+                override_value, (list, tuple)
+            ):
+                raise PolicyError(
+                    "invalid_request", "override values must be scalar"
+                )
+        return dict(raw)
+
+    def _managed_request_presence(
+        self, body: Mapping[str, Any]
+    ) -> tuple[frozenset[str], dict[str, object]]:
+        supplied: set[str] = set()
+        raw_supplied: dict[str, object] = {}
+        for key in ("queue", "environment", "walltime"):
+            if key in body:
+                supplied.add(key)
+                raw_supplied[key] = body.get(key)
+        present = [key for key in ("parameters", "overrides", "set") if key in body]
+        if len(present) == 1:
+            source = body.get(present[0])
+            raw_map: Mapping[str, Any] = {}
+            if present[0] == "parameters":
+                if isinstance(source, Mapping) and isinstance(
+                    source.get("set"), Mapping
+                ):
+                    raw_map = source["set"]  # type: ignore[assignment]
+            elif isinstance(source, Mapping):
+                raw_map = source
+            for key, value in raw_map.items():
+                if isinstance(key, str):
+                    supplied.add(f"overrides.{key}")
+                    raw_supplied[f"overrides.{key}"] = value
+        return frozenset(supplied), raw_supplied
+
+    async def _transport_capability_dict(self, target: TargetConfig) -> dict[str, Any]:
+        fallback = {
+            "available": False,
+            "reason": "operator_action_required",
+            "operations": [],
+            "inspect_kinds": [],
+            "protocol": None,
+            "helper_protocol": 1,
+            "min_helper_protocol": 1,
+            "mux_protocol": None,
+            "environment_support": False,
+            "managed_binding_v1": False,
+            "stdout_stderr_separated": False,
+            "test_only_estimate": False,
+            "build_manifest_v2": False,
+            "parser_version": "",
+            "parser_versions": {},
+        }
+        try:
+            transport = self._slurm_transport()
+            fn = getattr(transport, "deployed_capabilities", None)
+            if not callable(fn):
+                fn = getattr(transport, "capabilities", None)
+            if not callable(fn):
+                return fallback
+            caps = fn(target)
+            if inspect.isawaitable(caps):
+                caps = await caps
+        except Exception:  # noqa: BLE001 - fail closed capability view
+            return fallback
+        if hasattr(caps, "to_dict"):
+            try:
+                raw = dict(caps.to_dict())
+            except Exception:  # noqa: BLE001
+                return fallback
+        elif isinstance(caps, Mapping):
+            raw = dict(caps)
+        else:
+            raw = {
+                "available": bool(getattr(caps, "available", False)),
+                "reason": getattr(caps, "reason", None),
+                "operations": sorted(
+                    str(op)
+                    for op in (
+                        getattr(caps, "operations", ())
+                        or getattr(caps, "capabilities", ())
+                    )
+                ),
+                "inspect_kinds": sorted(
+                    str(op)
+                    for op in (
+                        getattr(caps, "inspect_kinds", ())
+                        or getattr(caps, "inspect_operations", ())
+                    )
+                ),
+                "protocol": getattr(caps, "protocol", None),
+                "helper_protocol": getattr(caps, "helper_protocol", 1),
+                "min_helper_protocol": getattr(caps, "min_helper_protocol", 1),
+                "mux_protocol": getattr(caps, "mux_protocol", None),
+                "environment_support": bool(
+                    getattr(caps, "environment_support", False)
+                ),
+                "managed_binding_v1": getattr(caps, "managed_binding_v1", False)
+                is True,
+                "stdout_stderr_separated": getattr(
+                    caps, "stdout_stderr_separated", False
+                )
+                is True,
+                "test_only_estimate": getattr(caps, "test_only_estimate", False)
+                is True,
+                "build_manifest_v2": getattr(caps, "build_manifest_v2", False)
+                is True,
+                "parser_version": getattr(caps, "parser_version", ""),
+                "renderer_revision": getattr(caps, "renderer_revision", ""),
+                "bundle_revision": getattr(caps, "bundle_revision", ""),
+                "parser_versions": dict(
+                    getattr(caps, "parser_versions", {}) or {}
+                ),
+            }
+        ops = raw.get("operations") or raw.get("capabilities") or ()
+        if isinstance(ops, str):
+            ops = [ops]
+        try:
+            raw["operations"] = sorted(str(op) for op in ops)
+        except TypeError:
+            raw["operations"] = []
+        kinds = raw.get("inspect_kinds") or raw.get("inspect_operations") or ()
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        try:
+            raw["inspect_kinds"] = sorted(str(item) for item in kinds)
+        except TypeError:
+            raw["inspect_kinds"] = []
+        if "available" not in raw:
+            raw["available"] = bool(getattr(caps, "available", False))
+        if "reason" not in raw:
+            raw["reason"] = getattr(caps, "reason", None)
+        if "environment_support" not in raw:
+            raw["environment_support"] = bool(
+                getattr(caps, "environment_support", False)
+            )
+        parser_versions = raw.get("parser_versions")
+        raw["parser_versions"] = (
+            {str(k): str(v) for k, v in parser_versions.items()}
+            if isinstance(parser_versions, Mapping)
+            else {}
+        )
+        return raw
+
+    async def _require_environment_support(
+        self, name: str, plan: Any
+    ) -> None:
+        """Reject a canonical queue-local environment flow on an old helper."""
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "environment_support"):
+            raise PolicyError(
+                "unsupported",
+                "target helper does not support queue-local environments; "
+                "update the installed helper before starting environment jobs",
+            )
+
+    async def _require_build_manifest_support(
+        self, name: str, plan: Any
+    ) -> None:
+        """Reject a new canonical build when the helper lacks manifest v2."""
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "build_manifest_v2"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support build manifest v2; "
+                "update the installed helper before starting new builds",
+            )
+
+    async def _require_stdout_stderr_capability(self, name: str) -> None:
+        """Require explicit stdout/stderr separation for typed outcomes."""
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "stdout_stderr_separated"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support stdout/stderr separation; "
+                "update the installed helper before managed results",
+            )
+
+    @staticmethod
+    def _settings_require_build_manifest_v2(
+        settings: Mapping[str, Any] | None,
+    ) -> bool:
+        if not isinstance(settings, Mapping):
+            return False
+        keys = (
+            "COMPUTEMCP_BUILD_REVISION",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+        )
+        return all(
+            isinstance(settings.get(key), str) and bool(settings.get(key))
+            for key in keys
+        )
+
+    async def _capabilities_payload(
+        self, client: Client, name: str
+    ) -> dict[str, Any]:
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        target = self.config.targets[name]
+        helper = await self._transport_capability_dict(target)
+        snapshot = self._policy_snapshot()
+        try:
+            payload = dict(
+                snapshot.capabilities(
+                    client.client_id,
+                    name,
+                    environment_support=bool(helper.get("environment_support")),
+                ).to_dict()
+            )
+        except PolicyError:
+            raise
+        if self._preset_policy_nonempty(snapshot):
+            payload["presets"] = self._preset_discovery_map(
+                snapshot, client.client_id, name
+            )
+        payload["version"] = 1
+        payload["helper"] = helper
+        payload["helper_available"] = bool(helper.get("available"))
+        payload["helper_operations"] = list(helper.get("operations") or [])
+        payload["helper_protocol_capabilities"] = {
+            "protocol": helper.get("protocol"),
+            "helper_protocol": helper.get("helper_protocol"),
+            "min_helper_protocol": helper.get("min_helper_protocol"),
+            "mux_protocol": helper.get("mux_protocol"),
+            "inspect_kinds": list(helper.get("inspect_kinds") or []),
+            "available": bool(helper.get("available")),
+            "reason": helper.get("reason"),
+            "environment_support": bool(helper.get("environment_support")),
+        }
+        return payload
+
+    def _ensure_snapshot_current(self, snapshot) -> None:
+        current = self._policy_snapshot()
+        if str(current.revision) != str(snapshot.revision):
+            raise StalePolicy(
+                "policy revision changed during the operation"
+            )
+
+    async def _with_remote_audit(self, request: web.Request, fn):
+        context: dict[str, Any] = {}
+        try:
+            request["remote_audit"] = context
+        except Exception:  # noqa: BLE001
+            pass
+        token = _SLURM_REMOTE_AUDIT.set(context)
+        try:
+            return await fn()
+        finally:
+            _SLURM_REMOTE_AUDIT.reset(token)
+
     def _auth(self, request: web.Request) -> Client:
         try:
-            return self.auth.authenticate_bearer(request.headers.get("Authorization"))
+            client = self.auth.authenticate_bearer(
+                request.headers.get("Authorization")
+            )
         except AuthError as exc:
             raise web.HTTPUnauthorized(
                 text=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
+        _set_audit_context(request, principal=client.client_id)
+        return client
 
     async def h_list_targets(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -3754,10 +10172,18 @@ class Gateway:
     async def h_get_target(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if name not in self.config.targets:
-            raise web.HTTPNotFound(text="unknown target")
-        return web.json_response(self.public_status(name))
+        self._deny_alias_operation(name, client, "inspect")
+        self._require_http_target_access(client, name)
+        status = self.public_status(name, client=client)
+        try:
+            status["slurm_capabilities"] = await self._capabilities_payload(
+                client, name
+            )
+        except PolicyError:
+            raise
+        except Exception:  # noqa: BLE001 - status keeps core fields
+            pass
+        return web.json_response(status)
 
     async def _request_json(self, request: web.Request) -> dict:
         """Read and validate the optional JSON object body once.
@@ -3835,27 +10261,28 @@ class Gateway:
             raise web.HTTPBadRequest(text="'clean_home' must be a string")
         return value
 
-    @staticmethod
-    def _body_job_limits(body: dict) -> dict[str, int] | None:
-        """Parse and validate the operator's ``{"job_limits": {...}}`` map."""
-        value = body.get("job_limits")
-        if value is None:
-            return None
-        if not isinstance(value, dict):
-            raise web.HTTPBadRequest(
-                text="'job_limits' must be an object mapping target to limit"
-            )
-        entries = [f"{target}={limit}" for target, limit in value.items()]
-        try:
-            return parse_job_limits(entries)
-        except ConfigError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
     async def h_connect(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
+        self._deny_alias_operation(name, client, "connect")
+        self._require_http_target_access(client, name)
+        if name in self.config.targets and self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "connect")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(body, {"factor"})
+            factor = body.get("factor")
+            if factor is not None and not isinstance(factor, str):
+                raise PolicyError("invalid_request", "'factor' must be a string")
+            factor = factor or None
+            result = await self.connect_target(
+                name, factor=factor, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
@@ -3867,16 +10294,36 @@ class Gateway:
     async def h_refresh(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if (
-            name in self.config.targets
-            and self._is_multijob(self.config.targets[name])
-            and not client.is_admin
-        ):
+        self._deny_alias_operation(name, client, "refresh")
+        self._require_http_target_access(client, name)
+        target_cfg = self.config.targets.get(name)
+        if self._operator_only_route_target(target_cfg) and not client.is_admin:
             # A destructive route refresh (and any future shared-job replace)
-            # is operator-only.
-            raise web.HTTPForbidden(text="forbidden")
+            # is operator-only; non-admin callers receive the hidden-target
+            # not_found rather than an admin-only disclosure.
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+        managed = target_cfg is not None and self._policy_enabled_target(name)
+        if managed:
+            self._begin_audit(request, client, name, "refresh")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on refresh; use target-open or "
+                    "target-connect to establish a connection",
+                )
+            _require_allowed_fields(body, set())
+            result = await self.refresh_target(
+                name, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on refresh; use target-open or "
@@ -3884,14 +10331,102 @@ class Gateway:
             )
         overrides = self._body_overrides(body)
         return web.json_response(
-            await self.refresh_target(name, overrides=overrides)
+            await self.refresh_target(name, overrides=overrides, client=client)
         )
 
     async def h_preview(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
+        snapshot = self._policy_snapshot()
+        is_alias = self._selector_is_alias(snapshot, name)
+        if not is_alias:
+            self._require_http_target_access(client, name)
+        else:
+            # Authorize the alias selector before parsing the body so an
+            # ungranted alias returns the same non-enumerating 404 as an
+            # unknown target, even when the body itself is malformed.
+            self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind="private",
+                mode="preview",
+                operation="preview",
+            )
+        if is_alias or (
+            name in self.config.targets and self._policy_enabled_target(name)
+        ):
+            self._begin_audit(request, client, name, "preview")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(
+                body,
+                {
+                    "set",
+                    "overrides",
+                    "parameters",
+                    "queue",
+                    "environment",
+                    "walltime",
+                    "root_mode",
+                    "clean_home",
+                    "kind",
+                },
+            )
+            overrides = self._parse_managed_overrides(body)
+            supplied_fields, raw_supplied = self._managed_request_presence(body)
+            queue = body.get("queue")
+            if queue is not None and not isinstance(queue, str):
+                raise PolicyError("invalid_request", "'queue' must be a string")
+            environment = self._body_environment(body)
+            walltime = body.get("walltime")
+            if walltime is not None and not isinstance(walltime, str):
+                raise PolicyError("invalid_request", "'walltime' must be a string")
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            kind = body.get("kind", "private")
+            if not isinstance(kind, str) or kind not in ("private", "shared"):
+                raise PolicyError(
+                    "invalid_request", "kind must be 'private' or 'shared'"
+                )
+            result = self.preview_target(
+                name,
+                overrides=overrides or None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                client=client,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                kind=kind,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+            self._audit_success(
+                request,
+                queue=result.get("queue"),
+                environment=result.get("environment"),
+                deployment_id=result.get("deployment_id"),
+                plan_digest=result.get("plan_digest"),
+                policy_revision=result.get("policy_revision"),
+                resources=result.get("resources"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         overrides = self._body_overrides(body)
         return web.json_response(
             self.preview_target(
@@ -3906,23 +10441,38 @@ class Gateway:
     async def h_stop(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if (
-            name in self.config.targets
-            and self._is_multijob(self.config.targets[name])
-            and not client.is_admin
-        ):
-            raise web.HTTPForbidden(text="forbidden")
-        return web.json_response(await self.stop_target(name))
+        self._deny_alias_operation(name, client, "stop")
+        self._require_http_target_access(client, name)
+        target_cfg = self.config.targets.get(name)
+        if self._operator_only_route_target(target_cfg) and not client.is_admin:
+            raise PolicyError(
+                "not_found", "the requested object is not available"
+            )
+        return web.json_response(await self.stop_target(name, client=client))
 
     # -- route/job HTTP endpoints -----------------------------------------
     async def h_target_open(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if name not in self.config.targets:
-            raise web.HTTPNotFound(text="unknown target")
+        self._deny_alias_operation(name, client, "open")
+        self._require_http_target_access(client, name)
+        if self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "open")
+            body = await _read_closed_json(request)
+            _require_allowed_fields(body, {"factor"})
+            factor = body.get("factor")
+            if factor is not None and not isinstance(factor, str):
+                raise PolicyError("invalid_request", "'factor' must be a string")
+            factor = factor or None
+            result = await self.open_target(
+                name, factor=factor, overrides=None, client=client
+            )
+            self._audit_success(request)
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         factor = self._body_factor(body)
         overrides = self._body_overrides(body)
         return web.json_response(
@@ -3932,10 +10482,69 @@ class Gateway:
     async def h_target_shared(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if name not in self.config.targets:
-            raise web.HTTPNotFound(text="unknown target")
+        self._deny_alias_operation(name, client, "shared")
+        self._require_http_target_access(client, name)
+        if self._policy_enabled_target(name):
+            self._begin_audit(request, client, name, "shared")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on target-shared; run "
+                    "target-open first to establish a connection",
+                )
+            _require_allowed_fields(
+                body,
+                {
+                    "set",
+                    "overrides",
+                    "parameters",
+                    "environment",
+                    "root_mode",
+                    "clean_home",
+                },
+            )
+            overrides = self._parse_managed_overrides(body)
+            environment = self._body_environment(body)
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            result = await self.target_shared(
+                name,
+                client,
+                overrides=overrides or None,
+                parameters=None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=None,
+                environment=environment,
+            )
+            job = result.get("job") if isinstance(result.get("job"), Mapping) else {}
+            self._audit_success(
+                request,
+                queue=(job or {}).get("queue"),
+                environment=(job or {}).get("environment"),
+                deployment_id=(job or {}).get("deployment_id"),
+                policy_revision=(job or {}).get("policy_revision"),
+                resources=(job or {}).get("resources"),
+                job_id=result.get("job_id"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-shared; run "
@@ -3956,10 +10565,105 @@ class Gateway:
     async def h_target_sbatch(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         name = request.match_info["target"]
-        client.require_target(name)
-        if name not in self.config.targets:
-            raise web.HTTPNotFound(text="unknown target")
+        snapshot = self._policy_snapshot()
+        is_alias = self._selector_is_alias(snapshot, name)
+        if not is_alias:
+            self._require_http_target_access(client, name)
+        else:
+            # Authorize the alias selector before body validation so an
+            # ungranted alias is not distinguishable from an unknown target.
+            self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind="private",
+                mode="submit",
+                operation="submit",
+            )
+        if is_alias or (
+            name in self.config.targets and self._policy_enabled_target(name)
+        ):
+            self._begin_audit(request, client, name, "sbatch")
+            body = await _read_closed_json(request)
+            if "factor" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "'factor' is not accepted on target-sbatch; run "
+                    "target-open first to establish a connection",
+                )
+            _require_allowed_fields(
+                body,
+                {
+                    "set",
+                    "overrides",
+                    "parameters",
+                    "queue",
+                    "environment",
+                    "walltime",
+                    "root_mode",
+                    "clean_home",
+                    "request_id",
+                },
+            )
+            overrides = self._parse_managed_overrides(body)
+            supplied_fields, raw_supplied = self._managed_request_presence(body)
+            queue = body.get("queue")
+            if queue is not None and not isinstance(queue, str):
+                raise PolicyError("invalid_request", "'queue' must be a string")
+            environment = self._body_environment(body)
+            walltime = body.get("walltime")
+            if walltime is not None and not isinstance(walltime, str):
+                raise PolicyError("invalid_request", "'walltime' must be a string")
+            root_mode = body.get("root_mode")
+            if root_mode is not None and (
+                not isinstance(root_mode, str)
+                or root_mode not in ("fakeroot", "clean")
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'root_mode' must be 'fakeroot' or 'clean'",
+                )
+            clean_home = body.get("clean_home")
+            if clean_home is not None and not isinstance(clean_home, str):
+                raise PolicyError(
+                    "invalid_request", "'clean_home' must be a string"
+                )
+            request_id = body.get("request_id")
+            if request_id is not None and (
+                not isinstance(request_id, str) or not request_id
+            ):
+                raise PolicyError(
+                    "invalid_request", "'request_id' must be a non-empty string"
+                )
+            result = await self.target_sbatch(
+                name,
+                client,
+                request_id=request_id,
+                parameters=None,
+                overrides=overrides or None,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                walltime=walltime,
+                environment=environment,
+                supplied_fields=supplied_fields,
+                raw_supplied=raw_supplied,
+            )
+            self._audit_success(
+                request,
+                queue=result.get("queue"),
+                environment=result.get("environment"),
+                deployment_id=result.get("deployment_id"),
+                plan_digest=result.get("plan_digest"),
+                policy_revision=result.get("policy_revision"),
+                resources=result.get("resources"),
+                job_id=result.get("job_id"),
+            )
+            return _bounded_json_response(
+                result, correlation_id=request.get("correlation_id")
+            )
         body = await self._request_json(request)
+        self._reject_unsupported_policy_body(body)
         if "factor" in body:
             raise web.HTTPBadRequest(
                 text="'factor' is not accepted on target-sbatch; run "
@@ -3977,6 +10681,595 @@ class Gateway:
             )
         )
 
+    # -- managed Slurm HTTP endpoints -------------------------------------
+    @staticmethod
+    def _query_revision(request: web.Request) -> int | None:
+        raw = request.query.get("revision")
+        if raw is None:
+            return None
+        if not raw.isdigit() or int(raw) < 1:
+            raise PolicyError("invalid_request", "invalid draft revision")
+        return int(raw)
+
+    async def h_slurm_capabilities(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._deny_alias_operation(name, client, "slurm-capabilities")
+        self._begin_audit(request, client, name, "slurm-capabilities")
+        payload = await self._capabilities_payload(client, name)
+        self._audit_success(
+            request, policy_revision=payload.get("policy_revision")
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_slurm(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._deny_alias_operation(name, client, "slurm")
+        self._begin_audit(request, client, name, "slurm")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "Slurm inspection and accounting")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body,
+            {
+                "operation",
+                "queue",
+                "environment",
+                "job_id",
+                "partition",
+                "cursor",
+            },
+        )
+        operation = body.get("operation")
+        if not isinstance(operation, str) or not operation:
+            raise PolicyError("invalid_request", "'operation' is required")
+        for key in ("queue", "environment", "job_id", "partition", "cursor"):
+            value = body.get(key)
+            if value is not None and not isinstance(value, str):
+                raise PolicyError(
+                    "invalid_request", f"'{key}' must be a string"
+                )
+        if body.get("environment") is not None:
+            self._body_environment(body)
+        inspection, _draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        page = await self._with_remote_audit(
+            request,
+            lambda: inspection.inspect(
+                snapshot,
+                client.client_id,
+                name,
+                operation,
+                queue=body.get("queue"),
+                job_id=body.get("job_id"),
+                partition=body.get("partition"),
+                environment=body.get("environment"),
+                cursor=body.get("cursor"),
+            ),
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = page.to_dict()
+        if page.unavailable:
+            target_cfg = self.config.targets.get(name)
+            runtime = self.runtimes.get(name)
+            if (
+                target_cfg is not None
+                and runtime is not None
+                and not self._target_connected_live(target_cfg, runtime)
+            ):
+                payload["code"] = "route_not_connected"
+            outcome, code = "unavailable", payload.get("code", "unavailable")
+        elif page.stale:
+            outcome, code = "stale", "stale"
+        else:
+            outcome, code = "success", ""
+        selection = payload.get("selection")
+        audit_environment = body.get("environment")
+        if audit_environment is None and isinstance(selection, Mapping):
+            audit_environment = selection.get("environment")
+        self._audit_success(
+            request,
+            outcome=outcome,
+            code=code,
+            environment=audit_environment,
+            policy_revision=page.policy_revision,
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_sbatch_test(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._deny_alias_operation(name, client, "sbatch-test")
+        self._begin_audit(request, client, name, "sbatch-test")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "scheduler test")
+        body = await _read_closed_json(request)
+        validated = validate_sbatch_test_request(body)
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        if validated["mode"] == "draft":
+            result = await self._with_remote_audit(
+                request,
+                lambda: draft.test_draft(
+                    snapshot,
+                    client.client_id,
+                    name,
+                    validated["draft_id"],
+                    validated["revision"],
+                ),
+            )
+        else:
+            result = await self._with_remote_audit(
+                request,
+                lambda: draft.test_queue(
+                    snapshot,
+                    client.client_id,
+                    name,
+                    validated["queue"],
+                    environment=validated.get("environment"),
+                    walltime=validated["walltime"],
+                    overrides=validated["overrides"],
+                ),
+            )
+        self._ensure_snapshot_current(snapshot)
+        payload = result.to_dict()
+        code = ""
+        diagnostics = payload.get("diagnostics") or []
+        if diagnostics and isinstance(diagnostics[0], Mapping):
+            code = str(diagnostics[0].get("code", "") or "")
+        if result.status == "passed":
+            outcome = "success"
+        elif result.status == "rejected":
+            outcome = "rejected"
+            code = code or "rejected"
+        elif result.status == "unsupported":
+            outcome = "unavailable"
+            code = code or "unsupported"
+        elif "timeout" in code or "malformed" in code:
+            outcome = "timeout" if "timeout" in code else "malformed"
+            code = code or result.status
+        else:
+            outcome = "inconclusive"
+            code = code or result.status
+        self._audit_success(
+            request,
+            outcome=outcome,
+            code=code,
+            environment=validated.get("environment"),
+            plan_digest=result.plan_digest,
+        )
+        return _bounded_json_response(
+            payload, correlation_id=request.get("correlation_id")
+        )
+
+    async def h_draft_create(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        self._deny_alias_operation(name, client, "drafts")
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft creation")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body,
+            {
+                "partition",
+                "name",
+                "environment",
+                "overrides",
+                "walltime",
+                "association",
+                "association_confirmed",
+                "previous",
+            },
+        )
+        association_confirmed = body.get("association_confirmed", False)
+        if type(association_confirmed) is not bool:
+            raise PolicyError(
+                "invalid_request",
+                "'association_confirmed' must be a boolean",
+            )
+        if association_confirmed and not client.is_admin:
+            raise PolicyError(
+                "operation_denied",
+                "only an administrator may confirm a proposed association",
+            )
+        environment = self._body_environment(body)
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision = await self._with_remote_audit(
+            request,
+            lambda: draft.create(
+                snapshot,
+                client.client_id,
+                name,
+                body.get("partition"),
+                body.get("name"),
+                overrides=body.get("overrides"),
+                walltime=body.get("walltime"),
+                association=body.get("association"),
+                association_confirmed=association_confirmed,
+                previous=body.get("previous"),
+                environment=environment,
+            ),
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = revision.to_dict()
+        self._audit_success(
+            request,
+            outcome="success" if revision.status == "complete" else "incomplete",
+            code=revision.status,
+            environment=(
+                payload.get("environment")
+                if isinstance(payload.get("environment"), str)
+                else environment
+            ),
+            policy_revision=revision.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_get(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "drafts")
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft lookup")
+        revision = self._query_revision(request)
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj = draft.get(
+            client.client_id, draft_id, revision, snapshot=snapshot
+        )
+        if revision_obj.source_target != name:
+            raise PolicyError("not_found", "draft not found")
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome=(
+                "success" if revision_obj.status == "complete" else revision_obj.status
+            ),
+            code=revision_obj.status,
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_revoke(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "drafts")
+        self._begin_audit(request, client, name, "drafts")
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft revocation")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, set())
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        current = draft.get(client.client_id, draft_id, snapshot=snapshot)
+        if current.source_target != name:
+            raise PolicyError("not_found", "draft not found")
+        revision_obj = draft.revoke(client.client_id, draft_id)
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome="revoked",
+            code=revision_obj.status,
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_export(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "drafts")
+        self._begin_audit(request, client, name, "drafts")
+        client.require_admin()
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft export")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, {"revision"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj, artifacts = draft.export_artifacts(
+            draft_id,
+            revision=revision,
+            source_target=name,
+            snapshot=snapshot,
+        )
+        if "association_operator_confirmation_required" in artifacts.unresolved:
+            raise PolicyError(
+                "unresolved_artifact",
+                "client-proposed association requires operator confirmation",
+            )
+        payload = {
+            "draft_id": revision_obj.draft_id,
+            "revision": revision_obj.revision,
+            "name": revision_obj.name,
+            "source_target": revision_obj.source_target,
+            "partition": revision_obj.partition,
+            **artifacts.to_dict(),
+        }
+        self._audit_success(
+            request,
+            outcome="success",
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_confirm(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "draft-confirm")
+        self._begin_audit(request, client, name, "draft-confirm")
+        client.require_admin()
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft association confirmation")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, {"revision"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj = draft.confirm_association(
+            draft_id,
+            revision=revision,
+            source_target=name,
+            snapshot=snapshot,
+        )
+        self._ensure_snapshot_current(snapshot)
+        payload = revision_obj.to_dict()
+        self._audit_success(
+            request,
+            outcome=(
+                "success"
+                if revision_obj.status == "complete"
+                else revision_obj.status
+            ),
+            code=revision_obj.status,
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def _draft_installer_action(
+        self, request: web.Request, *, apply: bool
+    ) -> web.Response:
+        client = self._auth(request)
+        name = request.match_info["target"]
+        draft_id = request.match_info["draft_id"]
+        self._deny_alias_operation(name, client, "draft-installer")
+        self._begin_audit(
+            request, client, name, "draft-installer-apply" if apply else "draft-installer-preview"
+        )
+        client.require_admin()
+        self._require_policy_target_access(client, name)
+        self._require_known_target(name)
+        self._require_managed_slurm_target(name, "draft installer")
+        body = await _read_closed_json(request)
+        if apply:
+            _require_allowed_fields(
+                body,
+                {
+                    "revision",
+                    "include_entry",
+                    "confirm_digest",
+                    "expected_revision",
+                },
+            )
+        else:
+            _require_allowed_fields(body, {"revision", "include_entry"})
+        revision = body.get("revision")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PolicyError("invalid_request", "invalid draft revision")
+        include_entry = body.get("include_entry")
+        if include_entry is not None and not isinstance(include_entry, str):
+            raise PolicyError(
+                "invalid_request", "'include_entry' must be a string"
+            )
+        if apply:
+            expected_revision = body.get("expected_revision")
+            if expected_revision is None:
+                raise PolicyError(
+                    "expected_revision_required",
+                    "installer apply requires an explicit expected_revision",
+                )
+            if not isinstance(expected_revision, str) or not expected_revision:
+                raise PolicyError(
+                    "invalid_request",
+                    "'expected_revision' must be a non-empty string",
+                )
+            confirm_digest = body.get("confirm_digest")
+            if confirm_digest is not None and not isinstance(
+                confirm_digest, str
+            ):
+                raise PolicyError(
+                    "invalid_request",
+                    "'confirm_digest' must be a string",
+                )
+        _inspection, draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        revision_obj, artifacts = draft.export_artifacts(
+            draft_id,
+            revision=revision,
+            source_target=name,
+            snapshot=snapshot,
+        )
+        if artifacts.unresolved:
+            # An unresolved/blocking draft decision (including a provenance
+            # block for a client-proposed association) cannot be installed or
+            # previewed as a finished operator artifact, even with a matching
+            # digest supplied by hand.
+            raise PolicyError(
+                "unresolved_artifact",
+                "redacted or unresolved draft artifacts cannot be installed",
+            )
+        if not self.config.config_path:
+            raise PolicyError(
+                "config_not_found", "no config path is recorded"
+            )
+        try:
+            if apply:
+                result = installer_apply(
+                    self.config.config_path,
+                    artifacts.toml_fragment,
+                    target_name=revision_obj.name,
+                    include_entry=include_entry,
+                    expected_revision=expected_revision,
+                    confirm_digest=confirm_digest,
+                    redacted=False,
+                )
+            else:
+                result = installer_preview(
+                    self.config.config_path,
+                    artifacts.toml_fragment,
+                    target_name=revision_obj.name,
+                    include_entry=include_entry,
+                    redacted=False,
+                )
+        except InstallerError as exc:
+            raise PolicyError(exc.code, exc.safe_message) from exc
+        payload = result.to_dict()
+        self._audit_success(
+            request,
+            outcome="success",
+            code=str(payload.get("status", "")),
+            policy_revision=revision_obj.policy_revision,
+        )
+        return _bounded_json_response(
+            payload,
+            max_bytes=DRAFT_RESPONSE_MAX_BYTES,
+            correlation_id=request.get("correlation_id"),
+        )
+
+    async def h_draft_installer_preview(
+        self, request: web.Request
+    ) -> web.Response:
+        return await self._draft_installer_action(request, apply=False)
+
+    async def h_draft_installer_apply(
+        self, request: web.Request
+    ) -> web.Response:
+        return await self._draft_installer_action(request, apply=True)
+
+    async def h_diagnose(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        job_id = request.match_info["job_id"]
+        self._begin_audit(request, client, None, "diagnose")
+        body = await _read_closed_json(request)
+        _require_allowed_fields(body, {"environment"})
+        environment = self._body_environment(body)
+        try:
+            record = self._authorized_job(client, job_id, admin_control=True)
+        except web.HTTPNotFound:
+            raise
+        self._require_managed_slurm_target(record.target, "job diagnosis")
+        if environment is not None:
+            record_environment = getattr(record, "environment", None)
+            if record_environment is None:
+                raise PolicyError(
+                    "invalid_request",
+                    "environment selection is not supported for this job",
+                )
+            if record_environment != environment:
+                raise PolicyError(
+                    "not_found", "the requested object is not available"
+                )
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        inspection, _draft = self._ensure_slurm_services()
+        snapshot = self._policy_snapshot()
+        try:
+            mapping = await self._with_remote_audit(
+                request,
+                lambda: inspection.diagnose(
+                    snapshot,
+                    record,
+                    principal=client.client_id,
+                    admin=client.is_admin,
+                ),
+            )
+        except PolicyError as exc:
+            if exc.code == "not_found":
+                # A revoked/no-longer-authorized owner must get the identical
+                # hidden-job answer as an unknown/foreign job id.
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
+            raise
+        self._ensure_snapshot_current(snapshot)
+        if mapping.get("unavailable"):
+            target_cfg = self.config.targets.get(record.target)
+            runtime = self.runtimes.get(record.target)
+            if (
+                target_cfg is not None
+                and runtime is not None
+                and not self._target_connected_live(target_cfg, runtime)
+            ):
+                mapping["code"] = "route_not_connected"
+            outcome, code = "unavailable", mapping.get("code", "unavailable")
+        else:
+            outcome, code = "success", ""
+        self._audit_success(
+            request,
+            outcome=outcome,
+            code=code,
+            environment=getattr(record, "environment", None),
+            deployment_id=getattr(record, "deployment_id", None),
+            job_id=record.job_id,
+        )
+        return _bounded_json_response(
+            dict(mapping), correlation_id=request.get("correlation_id")
+        )
+
     async def h_list_jobs(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         target = request.query.get("target")
@@ -3989,40 +11282,205 @@ class Gateway:
         record = self._authorized_job(client, job_id)
         if self._query_bool(request, "wait"):
             try:
-                timeout = float(request.query.get("timeout", "30"))
-            except (TypeError, ValueError):
-                raise web.HTTPBadRequest(text="'timeout' must be a number")
+                timeout = _validated_job_wait_timeout(
+                    request.query.get("timeout", "30")
+                )
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=f"'timeout' {exc}") from None
             record = await self.wait_job(record.job_id, timeout=timeout)
         else:
             record = await self.refresh_job_if_stale(record.job_id)
-        return web.json_response(_public_job(record))
+        return web.json_response(self._job_public(record))
 
     async def h_cancel_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         job_id = request.match_info["job_id"]
-        return web.json_response(await self.cancel_job(client, job_id))
+        result = await self.cancel_job(client, job_id)
+        _set_audit_context(
+            request,
+            target=result.get("target"),
+            job_id=result.get("job_id"),
+            policy_revision=result.get("policy_revision"),
+            resources=result.get("resources"),
+        )
+        return web.json_response(result)
+
+    async def h_detach_job(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        job_id = request.match_info["job_id"]
+        result = await self.detach_job(client, job_id)
+        _set_audit_context(
+            request,
+            target=result.get("target"),
+            job_id=result.get("job_id"),
+            policy_revision=result.get("policy_revision"),
+            resources=result.get("resources"),
+        )
+        return web.json_response(result)
+
+    async def h_release_job(self, request: web.Request) -> web.Response:
+        """Operator-only release of a proven-unsent or confirmed-absent job.
+
+        Refuses any record with a scheduler id, runs a fresh binding check for
+        submission-unknown records, requires explicit operator confirmation and
+        scheduler evidence, and records the reason/operator/evidence in both
+        the terminal payload and the structured audit log.
+        """
+        client = self._auth(request)
+        client.require_admin()
+        job_id = request.match_info["job_id"]
+        self._begin_audit(request, client, None, "job-release")
+        manager = self._ensure_jobs()
+        store = manager.store
+        # Enforce the administrator's target ACL before body validation or any
+        # mutation; foreign and unknown job ids collapse to the same 404.
+        record = self._authorized_admin_control_record(client, job_id)
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        body = await _read_closed_json(request)
+        _require_allowed_fields(
+            body, {"reason", "scheduler_evidence", "confirm_absent"}
+        )
+        reason = body.get("reason")
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > 1024
+            or "\x00" in reason
+            or "\r" in reason
+        ):
+            raise PolicyError(
+                "invalid_request",
+                "operator release requires a bounded non-empty reason",
+            )
+        evidence = body.get("scheduler_evidence")
+        if evidence is not None and (
+            not isinstance(evidence, str)
+            or len(evidence) > 2048
+            or "\x00" in evidence
+            or "\r" in evidence
+        ):
+            raise PolicyError(
+                "invalid_request", "invalid scheduler_evidence"
+            )
+        confirm_absent = body.get("confirm_absent", False)
+        if not isinstance(confirm_absent, bool):
+            raise PolicyError(
+                "invalid_request", "confirm_absent must be a boolean"
+            )
+        if record.state == jobcore.TERMINAL:
+            return web.json_response(self._job_public(record))
+        if record.slurm_job_id:
+            raise PolicyError(
+                "conflict",
+                "job has a scheduler id; reconcile or cancel instead",
+            )
+        persisted = store.load_scheduler(record.job_id)
+        if persisted is not None and jobcore._valid_slurm_id(
+            persisted.get("slurm_job_id")
+        ):
+            raise PolicyError(
+                "conflict",
+                "job has a persisted scheduler id; reconcile instead",
+            )
+        submission = store.load_submission(record.job_id)
+        if not jobcore._submission_is_unsent(submission):
+            if not confirm_absent:
+                raise PolicyError(
+                    "invalid_request",
+                    "operator release requires confirm_absent=true",
+                )
+            if not isinstance(evidence, str) or not evidence.strip():
+                raise PolicyError(
+                    "invalid_request",
+                    "operator release requires scheduler_evidence",
+                )
+            # Fresh binding check: never release a record that can be bound.
+            await manager.reconcile_job(record.job_id)
+            record = store.load_record(record.job_id)
+            if record.state == jobcore.TERMINAL:
+                self._wake_job_monitor()
+                return web.json_response(self._job_public(record))
+            if record.slurm_job_id:
+                raise PolicyError(
+                    "conflict",
+                    "scheduler binding found; reconcile instead of releasing",
+                )
+            persisted = store.load_scheduler(record.job_id)
+            if persisted is not None and jobcore._valid_slurm_id(
+                persisted.get("slurm_job_id")
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "scheduler binding found; reconcile instead of releasing",
+                )
+            if record.state not in (
+                jobcore.SUBMITTING,
+                jobcore.SUBMISSION_UNKNOWN,
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "record is not an unsent or uncertain submission",
+                )
+        released = await manager.operator_release(
+            record.job_id,
+            reason=reason,
+            operator=client.client_id,
+            scheduler_evidence=evidence,
+            confirmed_absent=confirm_absent,
+        )
+        self._wake_job_monitor()
+        released_state = store.load_submission(released.job_id)
+        if not isinstance(released_state, Mapping):
+            released_state = store.load_terminal(released.job_id)
+        unsent_before_dispatch = bool(
+            isinstance(released_state, Mapping)
+            and released_state.get("unsent_before_dispatch") is True
+        )
+        self._audit_success(
+            request,
+            outcome="success",
+            code="released",
+            job_id=released.job_id,
+            reason=reason.strip(),
+            operator=client.client_id,
+            scheduler_evidence=evidence,
+            confirm_absent=bool(confirm_absent),
+            unsent_before_dispatch=unsent_before_dispatch,
+            unsent=unsent_before_dispatch,
+        )
+        return web.json_response(self._job_public(released))
 
     async def h_exec(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        name = body.get("target")
+        body = await _read_closed_json(request)
+        name = _body_required_string(body, "target")
         command = body.get("command")
-        if not name or not isinstance(command, str):
-            raise web.HTTPBadRequest(text="'target' and 'command' are required")
-        client.require_target(name)
-        target = self.config.targets.get(name)
+        if not isinstance(command, str):
+            raise PolicyError(
+                "invalid_request", "'target' and 'command' are required"
+            )
+        _set_audit_context(request, target=name)
         raw_job_id = self._request_job_id(request, body)
-        if target is not None and self._is_multijob(target):
-            # Slurm jobs are addressed explicitly (or the target's shared job
-            # when omitted); exec never falls back to the target-keyed legacy
-            # container cache.
-            try:
-                record = self.resolve_job(client, name, raw_job_id)
-            except web.HTTPNotFound:
-                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
+        snapshot = self._policy_snapshot()
+        route_name = name
+        alias_record = None
+        emitted_job_id = None
+        if self._selector_is_alias(snapshot, name) or raw_job_id:
+            alias_record = self._authorized_alias_job(
+                client, name, raw_job_id
+            )
+        if alias_record is not None:
+            route_name = alias_record.target
+            emitted_job_id = alias_record.job_id
+            target = self.config.targets.get(route_name)
+            if target is None or not self._is_multijob(target):
+                raise web.HTTPBadRequest(
+                    text="'job_id' is only valid on a Slurm job target"
+                )
             try:
                 target, conn = await self._job_connection_provider(
-                    name, record.job_id
+                    route_name, alias_record.job_id
                 )
             except JobAccessError:
                 raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
@@ -4030,28 +11488,66 @@ class Gateway:
                 raise web.HTTPConflict(text=str(exc)) from exc
             job_scoped = True
         else:
-            if raw_job_id:
-                raise web.HTTPBadRequest(
-                    text="'job_id' is only valid on a Slurm job target"
-                )
-            target, conn = await self._connection_provider(name)
-            job_scoped = False
-        timeout = body.get("timeout")
-        if timeout is None:
-            timeout = self.config.server.exec_timeout
+            client.require_target(name)
+            target = self.config.targets.get(name)
+            if target is not None and self._is_multijob(target):
+                # Slurm jobs are addressed explicitly (or the target's shared job
+                # when omitted); exec never falls back to the target-keyed legacy
+                # container cache.
+                try:
+                    record = self.resolve_job(client, name, raw_job_id)
+                except web.HTTPNotFound:
+                    raise web.HTTPNotFound(
+                        text=JOB_ACCESS_DENIED_MESSAGE
+                    ) from None
+                emitted_job_id = record.job_id
+                try:
+                    target, conn = await self._job_connection_provider(
+                        route_name, record.job_id
+                    )
+                except JobAccessError:
+                    raise web.HTTPNotFound(
+                        text=JOB_ACCESS_DENIED_MESSAGE
+                    ) from None
+                except JobNotReady as exc:
+                    raise web.HTTPConflict(text=str(exc)) from exc
+                job_scoped = True
+            else:
+                if raw_job_id:
+                    raise web.HTTPBadRequest(
+                        text="'job_id' is only valid on a Slurm job target"
+                    )
+                target, conn = await self._connection_provider(route_name)
+                job_scoped = False
+        _set_audit_context(
+            request, target=route_name, job_id=emitted_job_id
+        )
+        timeout = (
+            _body_number(
+                body,
+                "timeout",
+                default=float(self.config.server.exec_timeout),
+            )
+            if "timeout" in body
+            else float(self.config.server.exec_timeout)
+        )
+        cwd = _body_optional_string(body, "cwd")
+        stdin = _body_optional_string(body, "stdin")
         env = body.get("env")
         if env is not None and not isinstance(env, dict):
-            raise web.HTTPBadRequest(text="'env' must be an object of strings")
+            raise PolicyError(
+                "invalid_request", "'env' must be an object of strings"
+            )
         env = {str(k): str(v) for k, v in env.items()} if env else None
         try:
-            with self._using(name):
+            with self._using(route_name):
                 result = await self.backend.run(
                     conn,
                     command,
-                    cwd=body.get("cwd"),
-                    timeout=float(timeout),
+                    cwd=cwd,
+                    timeout=timeout,
                     env=env,
-                    stdin=body.get("stdin"),
+                    stdin=stdin,
                 )
         finally:
             # A job connection is cached per (job, generation) and shared by
@@ -4071,37 +11567,56 @@ class Gateway:
     # sessions
     async def h_session_create(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        name = body.get("target")
-        if not name:
-            raise web.HTTPBadRequest(text="'target' is required")
-        client.require_target(name)
-        target = self._target(name)
+        body = await _read_closed_json(request)
+        name = _body_required_string(body, "target")
         raw_job_id = self._request_job_id(request, body)
-        if self._is_multijob(target):
-            # An omitted id selects the shared job only; an explicit id is
-            # resolved (and authorized) before any PTY work starts.
-            try:
-                record = self.resolve_job(client, name, raw_job_id or None)
-            except web.HTTPNotFound:
-                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
-            job_id: str | None = record.job_id
-            token = self._session_client.set(client)
-        else:
-            if raw_job_id:
+        snapshot = self._policy_snapshot()
+        alias_record = None
+        if self._selector_is_alias(snapshot, name) or raw_job_id:
+            alias_record = self._authorized_alias_job(
+                client, name, raw_job_id
+            )
+        if alias_record is not None:
+            physical = alias_record.target
+            target = self._target(physical)
+            if not self._is_multijob(target):
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"
                 )
-            job_id = None
-            token = None
+            job_id: str | None = alias_record.job_id
+            token = self._session_client.set(client)
+        else:
+            client.require_target(name)
+            target = self._target(name)
+            if self._is_multijob(target):
+                # An omitted id selects the shared job only; an explicit id is
+                # resolved (and authorized) before any PTY work starts.
+                try:
+                    record = self.resolve_job(client, name, raw_job_id or None)
+                except web.HTTPNotFound:
+                    raise web.HTTPNotFound(
+                        text=JOB_ACCESS_DENIED_MESSAGE
+                    ) from None
+                job_id = record.job_id
+                token = self._session_client.set(client)
+            else:
+                if raw_job_id:
+                    raise web.HTTPBadRequest(
+                        text="'job_id' is only valid on a Slurm job target"
+                    )
+                job_id = None
+                token = None
         try:
             session = await self.sessions.create(
                 client.client_id,
                 target,
-                cwd=body.get("cwd"),
-                columns=int(body.get("columns", 160)),
-                rows=int(body.get("rows", 50)),
+                cwd=_body_optional_string(body, "cwd"),
+                columns=_body_int(body, "columns", default=160),
+                rows=_body_int(body, "rows", default=50),
                 job_id=job_id,
+                recheck=self._session_access_recheck(
+                    client, target.name, job_id
+                ),
             )
         except JobAccessError:
             raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
@@ -4110,6 +11625,9 @@ class Gateway:
         finally:
             if token is not None:
                 self._session_client.reset(token)
+        _set_audit_context(
+            request, target=session.target, job_id=session.job_id
+        )
         return web.json_response(
             {
                 "session_id": session.id,
@@ -4124,12 +11642,24 @@ class Gateway:
         target = request.query.get("target")
         job_id = self._query_job_id(request)
         if target is not None:
-            client.require_target(target)
-            cfg = self.config.targets.get(target)
-            if job_id is not None and cfg is not None and not self._is_multijob(cfg):
-                raise web.HTTPBadRequest(
-                    text="'job_id' is only valid on a Slurm job target"
+            snapshot = self._policy_snapshot()
+            alias_resolved = False
+            if self._selector_is_alias(snapshot, target) or job_id:
+                alias_record = self._authorized_alias_job(
+                    client, target, job_id
                 )
+                if alias_record is not None:
+                    target = alias_record.target
+                    job_id = alias_record.job_id
+                    alias_resolved = True
+            if target is not None:
+                if not alias_resolved:
+                    client.require_target(target)
+                cfg = self.config.targets.get(target)
+                if job_id is not None and cfg is not None and not self._is_multijob(cfg):
+                    raise web.HTTPBadRequest(
+                        text="'job_id' is only valid on a Slurm job target"
+                    )
         all_clients = self._query_bool(request, "all")
         client_filter = request.query.get("client")
         if all_clients or client_filter is not None:
@@ -4140,15 +11670,33 @@ class Gateway:
                     target, client_filter, job_id=job_id
                 )}
             )
-        return web.json_response(
-            {"sessions": self.sessions.list(
-                client.client_id, target, job_id=job_id
-            )}
-        )
+        visible = []
+        for item in self.sessions.list(
+            client.client_id, target, job_id=job_id
+        ):
+            session_target = item.get("target")
+            session_job = item.get("job_id")
+            if (
+                not isinstance(session_target, str)
+                or session_target not in self.config.targets
+                or not self._client_may_access_target(client, session_target)
+            ):
+                continue
+            if session_job is not None:
+                try:
+                    record = self._authorized_job(client, session_job)
+                except web.HTTPNotFound:
+                    continue
+                if record.target != session_target:
+                    continue
+            visible.append(item)
+        return web.json_response({"sessions": visible})
 
     async def h_session_get(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        session = self._session_for_job_check(client, request, admin=client.is_admin)
+        session = await self._session_for_job_check(
+            client, request, admin=client.is_admin
+        )
         return web.json_response(
             {
                 "session_id": session.id,
@@ -4163,45 +11711,75 @@ class Gateway:
 
     async def h_session_write(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
         data = body.get("data", "")
-        self._session_for_job_check(client, request, body)
+        if not isinstance(data, str):
+            raise PolicyError("invalid_request", "'data' must be a string")
+        session = await self._session_for_job_check(client, request, body)
         written = await self.sessions.write(
-            request.match_info["session"], client.client_id, data
+            request.match_info["session"],
+            client.client_id,
+            data,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response({"written": written})
 
     async def h_session_read(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = {}
-        if request.can_read_body:
-            with contextlib.suppress(Exception):
-                body = await request.json()
-        max_bytes = int(body.get("max_bytes", 0))
-        wait = float(body.get("wait", 0) or 0)
-        self._session_for_job_check(client, request, body)
+        body = await _read_closed_json(request)
+        max_bytes = _body_int(body, "max_bytes", default=0)
+        wait = _body_number(body, "wait", default=0.0)
+        if max_bytes < 0:
+            raise PolicyError(
+                "invalid_request", "'max_bytes' must be non-negative"
+            )
+        session = await self._session_for_job_check(client, request, body)
         result = await self.sessions.read(
-            request.match_info["session"], client.client_id, max_bytes, wait=wait
+            request.match_info["session"],
+            client.client_id,
+            max_bytes,
+            wait=wait,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response(result)
 
     async def h_session_resize(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        self._session_for_job_check(client, request, body)
+        body = await _read_closed_json(request)
+        columns = _body_int(body, "columns", required=True)
+        rows = _body_int(body, "rows", required=True)
+        session = await self._session_for_job_check(client, request, body)
         await self.sessions.resize(
             request.match_info["session"],
             client.client_id,
-            int(body["columns"]),
-            int(body["rows"]),
+            columns,
+            rows,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response({"resized": True})
 
     async def h_session_delete(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        self._session_for_job_check(client, request, admin=client.is_admin)
+        session = await self._session_for_job_check(
+            client, request, admin=client.is_admin
+        )
         owner = None if client.is_admin else client.client_id
-        await self.sessions.close(request.match_info["session"], owner=owner)
+        recheck = (
+            None
+            if client.is_admin
+            else self._session_access_recheck(
+                client, session.target, session.job_id
+            )
+        )
+        await self.sessions.close(
+            request.match_info["session"], owner=owner, recheck=recheck
+        )
         return web.json_response({"closed": True})
 
     # -- operator / admin endpoints ---------------------------------------
@@ -4209,14 +11787,24 @@ class Gateway:
         return request.query.get(name, "").lower() in ("1", "true", "yes")
 
     def _client_public(self, cfg) -> dict:
-        return {
+        payload = {
             "name": cfg.client_id,
             "label": cfg.label,
             "allow_all": cfg.allow_all,
+            "admin": bool(cfg.admin),
             "targets": sorted(self.config.targets) if cfg.allow_all else list(cfg.targets),
-            "job_limits": dict(cfg.job_limits),
             "session_count": self.sessions.count_for_client(cfg.client_id),
+            "config_version": 2,
         }
+        try:
+            payload["effective_rights"] = dict(
+                self._effective_rights_with_presets(
+                    self._policy_snapshot(), cfg.client_id
+                )
+            )
+        except Exception:  # noqa: BLE001 - keep core client fields
+            payload["effective_rights"] = {}
+        return payload
 
     async def h_list_clients(self, request: web.Request) -> web.Response:
         """List every configured client/token with its ACL and live sessions.
@@ -4281,10 +11869,11 @@ class Gateway:
         known = set(self.config.targets)
         for target in targets:
             if target != "*" and target not in known:
-                raise web.HTTPBadRequest(
-                    text=f"unknown target {target!r}; known: "
-                    f"{', '.join(sorted(known)) or '(none)'}"
-                )
+                # The enrollment endpoint is unauthenticated: reject an
+                # unknown/unavailable target with one uniform response that
+                # never echoes the caller's selector or enumerates configured
+                # target names.
+                raise web.HTTPBadRequest(text="unknown target")
 
     async def h_enroll_create(self, request: web.Request) -> web.Response:
         """Unauthenticated: queue an enrollment request for operator approval."""
@@ -4295,6 +11884,10 @@ class Gateway:
             raise web.HTTPBadRequest(text="body must be JSON") from exc
         if not isinstance(body, dict):
             raise web.HTTPBadRequest(text="body must be a JSON object")
+        if "admin" in body:
+            raise web.HTTPBadRequest(
+                text="'admin' cannot be requested or granted through enrollment"
+            )
         client_id = body.get("client_id")
         if not isinstance(client_id, str) or not client_id:
             raise web.HTTPBadRequest(text="'client_id' is required")
@@ -4345,66 +11938,159 @@ class Gateway:
         self._enrollment_enabled()
         request_id = request.match_info["request"]
         secret = request.headers.get("X-Enroll-Secret", "")
-        try:
-            pending = self.enrollments.get(request_id, secret)
-        except EnrollmentError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        if pending.status == PENDING:
-            return web.json_response({"status": PENDING})
-        if pending.status == APPROVED:
-            token = self.enrollments.consume(pending)
-            return web.json_response(
-                {"status": APPROVED, "client_id": pending.client_id, "token": token}
-            )
-        # DENIED / CONSUMED / EXPIRED are all terminal for the requester.
-        return web.json_response({"status": pending.status})
+        async with self._enrollment_lock:
+            try:
+                pending = self.enrollments.get(request_id, secret)
+            except EnrollmentError as exc:
+                raise web.HTTPNotFound(text=str(exc)) from exc
+            if pending.status == PENDING:
+                return web.json_response({"status": PENDING})
+            if pending.status == APPROVED:
+                token = self.enrollments.consume(pending)
+                if token is None:
+                    raise web.HTTPConflict(
+                        text="enrollment request is being processed"
+                    )
+                return web.json_response(
+                    {
+                        "status": APPROVED,
+                        "client_id": pending.client_id,
+                        "token": token,
+                    }
+                )
+            # DENIED / CONSUMED / EXPIRED are all terminal for the requester.
+            return web.json_response({"status": pending.status})
+
+    @staticmethod
+    def _body_enroll_grants(body: dict) -> dict[str, object]:
+        return normalize_enrollment_grants(
+            access=body.get("access"),
+            resource_limits=body.get("resource_limits"),
+        )
 
     async def approve_enrollment(
         self,
         request_id: str,
         *,
-        job_limits: dict[str, int] | None = None,
+        resource_limits: object = None,
+        access: object = None,
     ) -> PendingEnrollment:
         """Operator action: mint a token, append the client, reload, approve.
 
-        ``job_limits`` is the already-validated operator quota map.  It is
-        written to the client block and recorded on the pending request, so a
-        reload applies it and a later poll can report it.
+        Approval requires the validated ``access`` tree (with optional pool
+        ``resource_limits``) and appends the client with that access tree.
         """
         path = self.config.config_path
         if not path:
             raise ConfigError("no config path recorded; cannot enroll")
+        if resource_limits is not None and access is None:
+            raise EnrollmentError(
+                "enrollment approval requires an access tree for resource_limits"
+            )
+        if access is None:
+            raise EnrollmentError(
+                "enrollment approval requires an access tree"
+            )
+        if isinstance(access, Mapping):
+            policy = self._preset_policy_for(self._policy_snapshot())
+            definitions = (
+                getattr(policy, "definitions", None)
+                if policy is not None
+                else None
+            )
+            if isinstance(definitions, Mapping):
+                for target_name in access:
+                    if (
+                        isinstance(target_name, str)
+                        and target_name in definitions
+                        and target_name not in self.config.targets
+                    ):
+                        raise ConfigError(
+                            "preset aliases cannot be granted through enrollment"
+                        )
+        grants = normalize_enrollment_grants(
+            access=access,
+            resource_limits=resource_limits,
+        )
         pending = self.enrollments.get_by_id(request_id)
         if pending.status != PENDING:
             raise EnrollmentError(f"request is {pending.status}, not pending")
         if pending.client_id in self.config.clients:
             self.enrollments.deny(request_id)
             raise ConfigError(f"client {pending.client_id!r} already exists")
-
+        # Claim the request before any file mutation or await so a concurrent
+        # approve/deny cannot race the writes or flip the request underneath us.
+        pending = self.enrollments.claim(request_id)
         # Mint the token with the same generator the CLI uses, so the hash is
         # consistent; the plaintext is written nowhere but returned later.
         from .auth import new_token
 
         token = new_token()
         token_path = self.config.token_file or str(Path(path).parent / "tokens.toml")
-        # Write the hash first: append_client re-validates the whole config, and
-        # a client with neither an inline token nor a token-file entry would be
-        # rejected.  If the config append then fails, drop the orphan hash.
-        append_token_hash(token_path, pending.client_id, token)
+        config_path = Path(path)
+        token_file = Path(token_path)
+        reloaded = False
         try:
-            append_client(
-                path,
-                pending.client_id,
-                pending.targets,
-                pending.label,
-                job_limits=job_limits,
-            )
-        except Exception:
-            self._rollback_token(token_path, pending.client_id)
-            raise
-
-        await self.reload()
-        self.enrollments.approve(request_id, job_limits=job_limits)
+            async with self._enrollment_lock:
+                # Snapshot inside the serialization lock: two approvals must
+                # not both capture pre-approval files and let the second
+                # rollback resurrect a stale snapshot over the first one.
+                config_snapshot = _snapshot_file(config_path)
+                token_snapshot = _snapshot_file(token_file)
+                try:
+                    # Write the hash first: append_client re-validates the
+                    # whole config, and a client with neither an inline token
+                    # nor a token-file entry would be rejected.  Snapshot both
+                    # files so any failure restores their exact prior
+                    # bytes/mode.
+                    append_token_hash(token_path, pending.client_id, token)
+                    append_client(
+                        path,
+                        pending.client_id,
+                        label=pending.label,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                    )
+                    await self.reload()
+                    reloaded = True
+                    self.enrollments.approve(
+                        request_id,
+                        access=grants["access"],
+                        resource_limits=grants.get("resource_limits"),
+                    )
+                except Exception:
+                    # Compensating rollback under the same lock: restore the
+                    # exact token file and config snapshot.  Restoring config
+                    # first and token second is safe: both writes use atomic
+                    # replace and any reload failure left the active config
+                    # untouched.  If reload succeeded but a later step failed,
+                    # best-effort reload the restored files back into active
+                    # state before another approval can observe them.
+                    try:
+                        _restore_file_snapshot(config_path, config_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of config for enrollment %s failed",
+                            request_id,
+                        )
+                    try:
+                        _restore_file_snapshot(token_file, token_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of token for enrollment %s failed",
+                            request_id,
+                        )
+                    if reloaded or pending.client_id in self.config.clients:
+                        # The active config was published (or the reload
+                        # wrapper failed after publishing); reload the restored
+                        # files back while still serialized.
+                        with contextlib.suppress(Exception):
+                            await self.reload()
+                    raise
+        finally:
+            # On success approve() cleared the claim; on failure release it so
+            # the request returns to a clean pending state.
+            self.enrollments.release_claim(request_id)
         pending.token = token
         log.info(
             "approved enrollment %s: client %r -> targets %s",
@@ -4414,29 +12100,67 @@ class Gateway:
         )
         return pending
 
-    @staticmethod
-    def _rollback_token(token_path: str, client_id: str) -> None:
-        """Best-effort removal of an orphan token entry after a failed append."""
-        try:
-            from .config import _atomic_write, _toml_quote
+    async def deny_enrollment(self, request_id: str) -> PendingEnrollment:
+        """Deny an enrollment request and atomically undo an approved grant.
 
-            path = Path(token_path)
-            lines = path.read_text().splitlines()
-            out = [
-                line
-                for line in lines
-                if not line.strip().startswith(f"{_toml_quote(client_id)} =")
-                and not line.strip().startswith(f"{client_id} =")
-            ]
-            _atomic_write(path, "\n".join(out).rstrip("\n") + "\n", mode=0o600)
-        except Exception:  # noqa: BLE001
-            log.exception("rollback of token for %r failed", client_id)
+        A pending request is denied in memory.  An approved-but-uncollected
+        request already appended ``[clients.<id>]`` and a token hash to the
+        configuration files; denial removes both under the enrollment lock and
+        reloads the active configuration before marking the request denied, so
+        a pre-approved token cannot authenticate afterwards.  A consumed
+        request already received its token and is left consumed.
+        """
+        pending = self.enrollments.begin_deny(request_id)
+        try:
+            if pending.status != APPROVED:
+                return self.enrollments.finish_deny(request_id)
+            path = self.config.config_path
+            if not path:
+                return self.enrollments.finish_deny(request_id)
+            config_path = Path(path)
+            token_path = Path(
+                self.config.token_file
+                or str(config_path.parent / "tokens.toml")
+            )
+            async with self._enrollment_lock:
+                config_snapshot = _snapshot_file(config_path)
+                token_snapshot = _snapshot_file(token_path)
+                reloaded = False
+                try:
+                    _remove_appended_client(config_path, pending.client_id)
+                    _remove_token_entry(token_path, pending.client_id)
+                    await self.reload()
+                    reloaded = True
+                except Exception:
+                    try:
+                        _restore_file_snapshot(config_path, config_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of config for enrollment deny %s failed",
+                            request_id,
+                        )
+                    try:
+                        _restore_file_snapshot(token_path, token_snapshot)
+                    except Exception:  # noqa: BLE001
+                        log.exception(
+                            "rollback of token for enrollment deny %s failed",
+                            request_id,
+                        )
+                    if reloaded or pending.client_id in self.config.clients:
+                        with contextlib.suppress(Exception):
+                            await self.reload()
+                    raise
+            return self.enrollments.finish_deny(request_id)
+        except BaseException:
+            self.enrollments.abort_deny(request_id)
+            raise
 
     async def h_enroll_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         client.require_admin()
-        pending = [
-            {
+        pending = []
+        for r in self.enrollments.list_pending():
+            entry: dict[str, object] = {
                 "request_id": r.request_id,
                 "client_id": r.client_id,
                 "targets": list(r.targets),
@@ -4446,39 +12170,78 @@ class Gateway:
                 "created_at": r.created_at,
                 "expires_at": r.expires_at,
             }
-            for r in self.enrollments.list_pending()
-        ]
+            if r.access is not None:
+                entry.update(r.client_grant_kwargs())
+            pending.append(entry)
         return web.json_response({"pending": pending})
 
     async def h_enroll_approve(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         client.require_admin()
         body = await self._request_json(request)
-        job_limits = self._body_job_limits(body)
+        if "admin" in body:
+            raise web.HTTPBadRequest(
+                text="'admin' cannot be granted or elevated through enrollment approval"
+            )
+        unsupported_fields = (
+            "allowed_queues",
+            "queue_limits",
+            "slurm_discovery",
+            "slurm_tests",
+            "shared_create",
+            "job_limits",
+        )
+        present = [
+            key for key in unsupported_fields if body.get(key) is not None
+        ]
+        if present:
+            raise web.HTTPBadRequest(
+                text=(
+                    "unsupported enrollment approval field(s) "
+                    + ", ".join(sorted(present))
+                    + "; use access grants instead"
+                )
+            )
+        if body.get("access") is None:
+            raise web.HTTPBadRequest(
+                text="enrollment approval requires an access tree"
+            )
+        try:
+            grants = self._body_enroll_grants(body)
+        except EnrollmentError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         try:
             pending = await self.approve_enrollment(
-                request.match_info["request"], job_limits=job_limits
+                request.match_info["request"],
+                access=grants["access"],
+                resource_limits=grants.get("resource_limits"),
             )
+        except EnrollmentBusy as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except EnrollmentError as exc:
             # An unknown or expired id, and a request already consumed, all
             # share one message after _expire(), so 404 is the honest status
             # here, mirroring h_enroll_deny.
             raise web.HTTPNotFound(text=str(exc)) from exc
-        return web.json_response(
-            {
-                "request_id": pending.request_id,
-                "client_id": pending.client_id,
-                "targets": list(pending.targets),
-                "job_limits": dict(pending.job_limits),
-                "status": pending.status,
-            }
-        )
+        payload: dict[str, object] = {
+            "request_id": pending.request_id,
+            "client_id": pending.client_id,
+            "targets": list(pending.targets),
+            "status": pending.status,
+        }
+        if pending.access is not None:
+            payload.update(pending.client_grant_kwargs())
+        return web.json_response(payload)
 
     async def h_enroll_deny(self, request: web.Request) -> web.Response:
         client = self._auth(request)
         client.require_admin()
         try:
-            pending = self.enrollments.deny(request.match_info["request"])
+            pending = await self.deny_enrollment(
+                request.match_info["request"]
+            )
+        except EnrollmentBusy as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except EnrollmentError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
         return web.json_response(
@@ -4494,10 +12257,9 @@ class Gateway:
         own transport, which is closed on exit.  Shared targets reuse the
         cached connection.
         """
-        target_name = request.query.get("target")
-        if not target_name:
-            raise web.HTTPBadRequest(text="'target' query parameter is required")
+        target_name = _query_required_string(request, "target")
         client.require_target(target_name)
+        _set_audit_context(request, target=target_name)
         target, conn = await self._connection_provider(target_name)
         owned = target.connect_mode == "dedicated"
         try:
@@ -4509,7 +12271,7 @@ class Gateway:
 
     async def h_file_stat(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             return web.json_response(
@@ -4522,7 +12284,7 @@ class Gateway:
 
     async def h_file_list(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         job_id = self._file_job_id(client, request)
         if job_id is not None:
             entries = await self._run_file_op(
@@ -4534,7 +12296,7 @@ class Gateway:
 
     async def h_file_read(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         encoding = request.query.get("encoding")
         target_name = request.query.get("target")
         job_id = self._file_job_id(client, request)
@@ -4643,12 +12405,25 @@ class Gateway:
         import base64
 
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
-        if body.get("encoding") == "base64":
-            content = base64.b64decode(body.get("content", ""))
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
+        encoding = _body_optional_string(body, "encoding")
+        raw_content = body.get("content", "")
+        if not isinstance(raw_content, str):
+            raise PolicyError("invalid_request", "'content' must be a string")
+        if encoding == "base64":
+            try:
+                content = base64.b64decode(raw_content, validate=True)
+            except Exception as exc:  # noqa: BLE001 - malformed client input
+                raise PolicyError(
+                    "invalid_request", "'content' is not valid base64"
+                ) from exc
+        elif encoding in (None, "utf-8", "utf8"):
+            content = raw_content.encode("utf-8")
         else:
-            content = body.get("content", "").encode("utf-8")
+            raise PolicyError(
+                "invalid_request", "'encoding' must be base64 or utf-8"
+            )
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -4666,7 +12441,7 @@ class Gateway:
         beyond one chunk and no bytes are returned to the caller.
         """
         client = self._auth(request)
-        path = request.query["path"]
+        path = _query_required_string(request, "path")
         append = request.query.get("append", "false").lower() in ("1", "true", "yes")
         parents = request.query.get("parents", "false").lower() in ("1", "true", "yes")
         content_length = request.content_length
@@ -4716,8 +12491,8 @@ class Gateway:
 
     async def h_file_mkdir(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -4730,8 +12505,8 @@ class Gateway:
 
     async def h_file_remove(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
-        path = body["path"]
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
@@ -4744,36 +12519,39 @@ class Gateway:
 
     async def h_file_rename(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
+        source = _body_required_string(body, "source")
+        destination = _body_required_string(body, "destination")
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
                     client,
                     job_id,
-                    lambda j: self.files.rename(
-                        j, body["source"], body["destination"]
-                    ),
+                    lambda j: self.files.rename(j, source, destination),
                 )
             )
         async with self._sftp_session(client, request) as sftp:
             return web.json_response(
-                await files_rename(sftp, body["source"], body["destination"])
+                await files_rename(sftp, source, destination)
             )
 
     async def h_file_chmod(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        body = await request.json()
+        body = await _read_closed_json(request)
+        path = _body_required_string(body, "path")
+        if "mode" not in body:
+            raise PolicyError("invalid_request", "'mode' is required")
         mode = files_parse_mode(body["mode"])
         job_id = self._file_job_id(client, request, body)
         if job_id is not None:
             return web.json_response(
                 await self._run_file_op(
-                    client, job_id, lambda j: self.files.chmod(j, body["path"], mode)
+                    client, job_id, lambda j: self.files.chmod(j, path, mode)
                 )
             )
         async with self._sftp_session(client, request) as sftp:
-            return web.json_response(await files_chmod(sftp, body["path"], mode))
+            return web.json_response(await files_chmod(sftp, path, mode))
 
     async def h_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "version": __version__})
@@ -4793,9 +12571,44 @@ class Gateway:
         router.add_post("/v1/targets/{target}/refresh", self.h_refresh)
         router.add_post("/v1/targets/{target}/preview", self.h_preview)
         router.add_post("/v1/targets/{target}/stop", self.h_stop)
+        router.add_get(
+            "/v1/targets/{target}/slurm-capabilities",
+            self.h_slurm_capabilities,
+        )
+        router.add_post("/v1/targets/{target}/slurm", self.h_slurm)
+        router.add_post(
+            "/v1/targets/{target}/sbatch-test", self.h_sbatch_test
+        )
+        router.add_post("/v1/targets/{target}/drafts", self.h_draft_create)
+        router.add_get(
+            "/v1/targets/{target}/drafts/{draft_id}", self.h_draft_get
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/revoke",
+            self.h_draft_revoke,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/confirm",
+            self.h_draft_confirm,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/export",
+            self.h_draft_export,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/installer-preview",
+            self.h_draft_installer_preview,
+        )
+        router.add_post(
+            "/v1/targets/{target}/drafts/{draft_id}/installer-apply",
+            self.h_draft_installer_apply,
+        )
         router.add_get("/v1/jobs", self.h_list_jobs)
         router.add_get("/v1/jobs/{job_id}", self.h_get_job)
         router.add_post("/v1/jobs/{job_id}/cancel", self.h_cancel_job)
+        router.add_post("/v1/jobs/{job_id}/detach", self.h_detach_job)
+        router.add_post("/v1/jobs/{job_id}/release", self.h_release_job)
+        router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_post("/v1/exec", self.h_exec)
         router.add_post("/v1/sessions", self.h_session_create)
         router.add_get("/v1/sessions", self.h_session_list)
@@ -4842,8 +12655,9 @@ class Gateway:
         )
         if self.config.server.allow_enrollment:
             banner += (
-                "\nEnrollment is enabled: approve a request with 'approve <id>' "
-                "(list with 'enrollments')."
+                "\nEnrollment is enabled: list requests with 'enrollments' and "
+                "approve them with 'computeMCP-gatewayctl approve <id> "
+                "--access-json ...'."
             )
         print(banner)
         try:
@@ -4892,7 +12706,7 @@ class Gateway:
                 "clients | client <name> | client-refresh <name> | "
                 "client-connect <name> | client-stop <name> | client-kill <name> |\n"
                 "sessions [target] | close-session <id> |\n"
-                "enrollments | approve <id> | deny <id> | quit"
+                "enrollments | deny <id> | quit"
             )
         elif cmd == "targets":
             for name in self.config.targets:
@@ -4955,7 +12769,11 @@ class Gateway:
                 print(f"usage: {cmd} <job-id>")
                 return True
             if cmd == "job":
-                print(_public_job(self._authorized_job(self._operator_client(), args[0])))
+                print(
+                    self._job_public(
+                        self._authorized_job(self._operator_client(), args[0])
+                    )
+                )
             else:
                 print(await self.cancel_job(self._operator_client(), args[0]))
         elif cmd in ("reconnect", "stop"):
@@ -4989,7 +12807,12 @@ class Gateway:
             await self._client_target_action(cmd, args)
         elif cmd == "enrollments":
             self._print_enrollments()
-        elif cmd in ("approve", "deny"):
+        elif cmd == "approve":
+            print(
+                "approval requires an access tree; run "
+                "'computeMCP-gatewayctl approve <request-id> --access-json ...'"
+            )
+        elif cmd == "deny":
             if not args:
                 print(f"usage: {cmd} <request-id>")
                 return True
@@ -5041,6 +12864,7 @@ class Gateway:
         print(f"label:       {cfg.label or '-'}")
         print(f"token fp:    sha256:{digest[:12]}")
         print(f"allow_all:   {cfg.allow_all}")
+        print(f"admin:       {bool(cfg.admin)}")
         print(f"targets:     {', '.join(self._client_targets(cfg)) or '-'}")
         print(f"sessions:    {self.sessions.count_for_client(name)}")
         for s in self.sessions.list(client_id=name):
@@ -5063,16 +12887,11 @@ class Gateway:
 
     async def _console_enrollment(self, action: str, request_id: str) -> None:
         try:
-            if action == "approve":
-                pending = await self.approve_enrollment(request_id)
-                print(
-                    f"approved {pending.request_id}: client {pending.client_id!r} "
-                    f"targets {', '.join(pending.targets) or '(none)'}; the "
-                    "requester will receive its token on the next poll"
-                )
-            else:
-                pending = self.enrollments.deny(request_id)
-                print(f"denied {pending.request_id}")
+            if action != "deny":
+                print("only deny is available in the console")
+                return
+            pending = await self.deny_enrollment(request_id)
+            print(f"denied {pending.request_id}")
         except (ConfigError, EnrollmentError) as exc:
             print(f"error: {exc}")
 
@@ -5144,59 +12963,330 @@ def _decode(value) -> str:
     return str(value)
 
 
+def _http_code_for(exc: web.HTTPException) -> str:
+    status = int(exc.status or 500)
+    if status == 400:
+        return "invalid_request"
+    if status == 401:
+        return "unauthorized"
+    if status == 403:
+        return "operation_denied"
+    if status == 404:
+        return "not_found"
+    if status == 409:
+        return "conflict"
+    if status == 413:
+        return "request_too_large"
+    if status == 429:
+        return "rate_limited"
+    if status == 503:
+        return "unavailable"
+    if status == 502:
+        return "transport_error"
+    return "error"
+
+
+def _is_new_structured_route(request: web.Request) -> bool:
+    """Whether *request* targets a new managed route with JSON error contract."""
+    path = getattr(request, "path", "") or ""
+    if not isinstance(path, str):
+        return False
+    if path.startswith("/v1/targets/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 4:
+            suffix = parts[3]
+            if suffix in (
+                "preview",
+                "sbatch",
+                "shared",
+                "open",
+                "slurm",
+                "slurm-capabilities",
+                "sbatch-test",
+                "drafts",
+            ):
+                return True
+        # Explicit GET for a draft revision is a new route too.
+        if len(parts) >= 5 and parts[3] == "drafts":
+            return True
+        return False
+    if path.startswith("/v1/jobs/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 4 and parts[3] in (
+            "diagnose",
+            "cancel",
+            "detach",
+            "release",
+        ):
+            return True
+        try:
+            wait = request.query.get("wait")
+        except Exception:  # noqa: BLE001 - synthetic request
+            wait = None
+        return len(parts) >= 3 and wait is not None
+    return False
+
+
 @web.middleware
 async def _error_middleware(request: web.Request, handler):
+    correlation_id = _correlation_for(request)
     try:
-        return await handler(request)
-    except web.HTTPException:
-        raise
+        request["correlation_id"] = correlation_id
+        request["_audited"] = False
+        request["_audit_started_at"] = time.monotonic()
+    except Exception:  # noqa: BLE001 - synthetic request in unit tests
+        pass
+    _seed_audit_context(request)
+
+    def _audit_error(code: str, status: int, outcome: str | None = None) -> None:
+        if _request_get(request, "_audited"):
+            return
+        resolved_outcome = outcome or _outcome_for_code(code, status)
+        resolved_code = code
+        if code not in ("rate_limited", "request_too_large"):
+            remote_outcome, remote_code = _remote_error_audit(request)
+            if remote_outcome is not None:
+                resolved_outcome = remote_outcome
+                resolved_code = remote_code or code
+        _audit_request(
+            request,
+            outcome=resolved_outcome,
+            code=resolved_code,
+            http_status=status,
+        )
+
+    def _with_header(exc: web.HTTPException) -> web.HTTPException:
+        try:
+            exc.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        except Exception:  # noqa: BLE001 - header is best-effort
+            pass
+        return exc
+
+    def _structured_http_error(exc: web.HTTPException) -> web.Response:
+        status = int(exc.status or 500)
+        code = _http_code_for(exc)
+        if status == 401:
+            code = "unauthorized"
+        message = getattr(exc, "text", None) or getattr(exc, "reason", None) or code
+        response = _structured_error(
+            code=code,
+            message=str(message),
+            status=status,
+            correlation_id=correlation_id,
+            include_correlation_id=False,
+        )
+        try:
+            for header, value in exc.headers.items():
+                if header.lower() in ("content-type", "content-length"):
+                    continue
+                response.headers.setdefault(header, value)
+        except Exception:  # noqa: BLE001 - header copy is best-effort
+            pass
+        response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        _audit_error(code, status)
+        return response
+
+    try:
+        response = await handler(request)
+        if isinstance(response, web.StreamResponse):
+            response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+        if not _request_get(request, "_audited") and isinstance(
+            _request_get(request, "audit_context"), dict
+        ):
+            _audit_request(
+                request,
+                outcome="success",
+                code="",
+                http_status=getattr(response, "status", 200),
+            )
+        return response
+    except PolicyError as exc:
+        status = _policy_status(exc.code)
+        response = _structured_error(
+            code=exc.code,
+            message=exc.safe_message,
+            status=status,
+            correlation_id=correlation_id,
+            retry_after=exc.retry_after,
+            path=getattr(exc, "path", None),
+            reason=getattr(exc, "reason", None),
+        )
+        _audit_error(exc.code, status)
+        return response
+    except jobcore.AdmissionDenied as exc:
+        code = exc.code or "admission_denied"
+        status = _policy_status(code)
+        message = getattr(exc, "safe_message", None) or str(exc)
+        response = _structured_error(
+            code=code,
+            message=message,
+            status=status,
+            correlation_id=correlation_id,
+            retry_after=exc.retry_after,
+        )
+        _audit_error(code, status)
+        return response
+    except web.HTTPException as exc:
+        if _is_new_structured_route(request):
+            if _request_get(request, "_audited"):
+                # A handler audited the attempt; still return the structured
+                # error body instead of aiohttp's plain-text default.
+                status = int(exc.status or 500)
+                code = "unauthorized" if status == 401 else _http_code_for(exc)
+                message = (
+                    getattr(exc, "text", None)
+                    or getattr(exc, "reason", None)
+                    or code
+                )
+                response = _structured_error(
+                    code=code,
+                    message=str(message),
+                    status=status,
+                    correlation_id=correlation_id,
+                    include_correlation_id=False,
+                )
+                try:
+                    for header, value in exc.headers.items():
+                        if header.lower() in ("content-type", "content-length"):
+                            continue
+                        response.headers.setdefault(header, value)
+                except Exception:  # noqa: BLE001
+                    pass
+                response.headers.setdefault(CORRELATION_HEADER, correlation_id)
+                return response
+            return _structured_http_error(exc)
+        if not _request_get(request, "_audited"):
+            _audit_error(_http_code_for(exc), int(exc.status or 500))
+        raise _with_header(exc)
     except AuthError as exc:
-        raise web.HTTPUnauthorized(text=str(exc)) from exc
+        if _is_new_structured_route(request):
+            _audit_error("unauthorized", 401)
+            response = _structured_error(
+                code="unauthorized",
+                message=str(exc),
+                status=401,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            response.headers.setdefault("WWW-Authenticate", "Bearer")
+            return response
+        _audit_error("unauthorized", 401)
+        raise _with_header(web.HTTPUnauthorized(text=str(exc))) from exc
     except ForbiddenTarget:
-        # Do not leak whether an unauthorized target exists.
-        raise web.HTTPForbidden(text="forbidden") from None
+        # Do not leak whether an unauthorized target exists.  Administrator
+        # and target ACL denials use the same structured new-interface error
+        # body (`operation_denied`, 403) as every other policy denial.
+        response = _structured_error(
+            code="operation_denied",
+            message="forbidden",
+            status=403,
+            correlation_id=correlation_id,
+        )
+        _audit_error("operation_denied", 403)
+        return response
     except InteractiveAuthRequired as exc:
-        raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        _audit_error("unavailable", 503)
+        raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
     except (HostKeyError, SSHError, TunnelError) as exc:
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except MuxError as exc:
         # The helper rejected OPEN (for example a relay that does not answer).
         # Surface its text as an upstream failure instead of a generic 500.
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except asyncssh.Error as exc:
         # Defense in depth: an SSH failure that escapes a handler-specific
         # mapping must be an upstream failure (502), never a raw 500.
-        raise web.HTTPBadGateway(text=str(exc)) from exc
+        _audit_error("transport_error", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
     except SessionNotFound:
-        raise web.HTTPNotFound(text="unknown session") from None
+        _audit_error("not_found", 404)
+        raise _with_header(web.HTTPNotFound(text="unknown session")) from None
     except SessionLimitError as exc:
-        raise web.HTTPTooManyRequests(text=str(exc)) from exc
+        _audit_error("rate_limited", 429)
+        raise _with_header(web.HTTPTooManyRequests(text=str(exc))) from exc
     except SessionForbidden:
-        raise web.HTTPForbidden(text="forbidden") from None
+        _audit_error("operation_denied", 403)
+        raise _with_header(web.HTTPForbidden(text="forbidden")) from None
     except SessionError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
     except JobAccessError:
         # One public answer for an unknown or foreign job id on any job-scoped
         # file/exec path; never distinguish the two.
-        raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
+        _audit_error("not_found", 404)
+        raise _with_header(
+            web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE)
+        ) from None
     except JobNotReady as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        _audit_error("conflict", 409)
+        raise _with_header(web.HTTPConflict(text=str(exc))) from exc
     except jobcore.QuotaExceeded as exc:
-        raise web.HTTPTooManyRequests(text=str(exc)) from exc
+        _audit_error("quota_exceeded", 429)
+        raise _with_header(web.HTTPTooManyRequests(text=str(exc))) from exc
     except (jobcore.JobNotFound, jobcore.InvalidJobId):
         # Foreign and unknown ids already collapse to the same 404 in the
         # handler; this is the defence-in-depth mapping.
-        raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
+        _audit_error("not_found", 404)
+        raise _with_header(web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)) from None
     except jobcore.RequestIdConflict as exc:
-        raise web.HTTPConflict(text=str(exc)) from exc
+        _audit_error("request_id_conflict", 409)
+        raise _with_header(web.HTTPConflict(text=str(exc))) from exc
     except jobcore.SubmissionRejected as exc:
-        raise web.HTTPBadGateway(text=str(exc)) from exc
-    except jobcore.SubmissionUncertain as exc:
-        raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        _audit_error("submission_rejected", 502)
+        raise _with_header(web.HTTPBadGateway(text=str(exc))) from exc
+    except (jobcore.SubmissionUncertain, StalePolicy) as exc:
+        status = 409 if isinstance(exc, StalePolicy) else 503
+        code = exc.code if isinstance(exc, PolicyError) else "submission_uncertain"
+        if isinstance(exc, PolicyError):
+            response = _structured_error(
+                code=code,
+                message=exc.safe_message,
+                status=status,
+                correlation_id=correlation_id,
+                retry_after=exc.retry_after,
+            )
+            _audit_error(code, status)
+            return response
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code=code,
+                message=str(exc),
+                status=503,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error(code, 503)
+            return response
+        _audit_error(code, 503)
+        raise _with_header(web.HTTPServiceUnavailable(text=str(exc))) from exc
     except jobcore.JobError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code="invalid_request",
+                message=str(exc),
+                status=400,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error("invalid_request", 400)
+            return response
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
     except ConfigError as exc:
-        raise web.HTTPBadRequest(text=str(exc)) from exc
+        if _is_new_structured_route(request):
+            response = _structured_error(
+                code="invalid_request",
+                message=str(exc),
+                status=400,
+                correlation_id=correlation_id,
+                include_correlation_id=False,
+            )
+            _audit_error("invalid_request", 400)
+            return response
+        _audit_error("invalid_request", 400)
+        raise _with_header(web.HTTPBadRequest(text=str(exc))) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -5250,6 +13340,15 @@ def build_parser() -> argparse.ArgumentParser:
         "auth, a hashed client token and optionally a target) and exit",
     )
     parser.add_argument(
+        "--config-version",
+        type=int,
+        choices=(2,),
+        default=2,
+        help="with --bootstrap, write this config schema version (only 2 is "
+        "supported; managed Slurm queues, environments, presets and resource "
+        "pools)",
+    )
+    parser.add_argument(
         "--config-dir",
         metavar="DIR",
         help="directory for --bootstrap (default: the directory of --config)",
@@ -5274,22 +13373,53 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
 
     The plaintext is printed once for the operator to inject into the matching
     Terok project's credential store.  The gateway TOML keeps only hashes, so a
-    leaked config file does not reveal usable tokens.
+    leaked config file does not reveal usable tokens.  Configuration is
+    validated through the config-v2 loader (including entries from ``include``)
+    before any token is minted; versionless/v1 files are rejected.
     """
-    import tomllib
+    import tempfile
 
     from .auth import hash_token, new_token
-    from .config import ConfigError
+    from .config import (
+        ConfigError,
+        _atomic_write,
+        _config_file_lock,
+        _load_toml_files,
+    )
 
     try:
-        with Path(config_path).open("rb") as handle:
-            raw = tomllib.load(handle)
+        # Discover client ids across the include graph so the temporary
+        # validation token file satisfies every client; load_config below then
+        # performs the real v2 schema/include validation.
+        merged, _ordered, _sources = _load_toml_files(Path(config_path))
+        raw_clients = merged.get("clients", {})
+        client_names = (
+            list(raw_clients.keys()) if isinstance(raw_clients, Mapping) else []
+        )
+        if not client_names:
+            raise ConfigError(
+                "no [clients.*] configured; nothing to generate"
+            )
+        with tempfile.TemporaryDirectory(prefix="computemcp-token-validate-") as td:
+            placeholder = Path(td) / "tokens.toml"
+            placeholder_lines = ["[tokens]"]
+            for client_id in sorted(str(name) for name in client_names):
+                placeholder_lines.append(
+                    f"{json.dumps(client_id)} = "
+                    f'"{hash_token(new_token())}"'
+                )
+            placeholder.write_text("\n".join(placeholder_lines) + "\n")
+            validated = load_config(config_path, token_file=str(placeholder))
     except FileNotFoundError as exc:
         raise ConfigError(f"configuration file not found: {config_path}") from exc
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"malformed TOML in {config_path}: {exc}") from exc
+    except ConfigError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, OSError):
+            raise ConfigError(f"could not read configuration {config_path}: {exc}") from exc
+        raise
 
-    client_ids = list(raw.get("clients", {}))
+    client_ids = sorted(validated.clients)
     if not client_ids:
         raise ConfigError("no [clients.*] configured; nothing to generate")
 
@@ -5302,15 +13432,12 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
         "[tokens]",
     ]
     printed = []
-    for client_id in sorted(client_ids):
+    for client_id in client_ids:
         token = new_token()
         lines.append(f'"{client_id}" = "{hash_token(token)}"')
         printed.append((client_id, token))
-    token_path.write_text("\n".join(lines) + "\n")
-    try:
-        token_path.chmod(0o600)
-    except OSError:
-        pass
+    with _config_file_lock(token_path):
+        _atomic_write(token_path, "\n".join(lines) + "\n", mode=0o600)
     print(f"Wrote hashed tokens for {len(printed)} client(s) to {token_path}")
     print("Inject these plaintext tokens into the matching Terok projects:")
     for client_id, token in printed:
@@ -5322,7 +13449,7 @@ def generate_tokens(config_path: str, out_path: str, token_file: str | None) -> 
     print(
         "\nAlternatively, a container can request its own token interactively with\n"
         "  computeMCP-handshake <client-id> --port <gateway port> [--system hal,fwk394]\n"
-        "and you approve it on the gateway console ('approve <id>')."
+        "and approve it with 'computeMCP-gatewayctl approve <id> --access-json ...'."
     )
     return 0
 
@@ -5361,34 +13488,17 @@ def build_production_gateway(
     *,
     transport_override: str | None = None,
     state_root: str | os.PathLike[str] | None = None,
-    stage_runner: Callable[..., Any] | None = None,
-    stage_deploy_dir: str | None = None,
-    stage_connection: Any = None,
+    slurm_transport: Any = None,
 ) -> Gateway:
-    """Construct the gateway with its real job/provisioning wiring.
-
-    ``_amain`` uses this so production never runs with a temp state root or a
-    squeue-only placeholder.  The tests inject a fake ``stage_runner`` to drive
-    the same construction and submission path without SSH or a cluster.
-    """
+    """Construct the gateway with its managed Slurm transport wiring."""
     if state_root is None:
         state_root = _configured_state_root(config)
     gateway = Gateway(
         config,
         transport_override=transport_override,
         state_root=state_root,
+        slurm_transport=slurm_transport,
     )
-
-    def factory(target: TargetConfig) -> BundleStageProvisioner:
-        return BundleStageProvisioner(
-            gateway,
-            target,
-            run=stage_runner,
-            deploy_dir=stage_deploy_dir,
-            connection=stage_connection,
-        )
-
-    gateway.provisioner_factory = factory
     gateway.route_opener = _production_route_opener(gateway)
     return gateway
 
@@ -5476,9 +13586,14 @@ def main(argv: list[str] | None = None) -> int:
                 target_path = Path(args.config_dir) / Path(default_config_path()).name
             else:
                 target_path = Path(config_arg)
-            wizard = Wizard(terminal=False if args.non_interactive else None)
             try:
-                return run_bootstrap(target_path, force=args.force, wizard=wizard)
+                wizard = Wizard(terminal=False if args.non_interactive else None)
+                return run_bootstrap(
+                    target_path,
+                    force=args.force,
+                    wizard=wizard,
+                    config_version=args.config_version,
+                )
             except WizardAbort as exc:
                 print(f"bootstrap: {exc}", file=sys.stderr)
                 return 2

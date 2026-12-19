@@ -18,11 +18,14 @@ import asyncio
 import contextlib
 import errno
 import logging
+import os
 import re
 import shlex
+import signal
 import socket
+import stat as stat_module
 from dataclasses import dataclass, field
-from typing import Awaitable, Protocol
+from typing import Awaitable, Mapping, Protocol
 
 import asyncssh
 
@@ -52,6 +55,26 @@ _SFTP_OPEN_PROHIBITED = asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED
 
 class HostKeyError(SSHError):
     pass
+
+
+class StaleConnectionError(SSHError):
+    """A dial raced a target invalidation and must not be cached/returned."""
+
+
+class HelperError(SSHError):
+    """A fixed helper invocation failed before a protocol response arrived."""
+
+
+class HelperUnavailable(HelperError):
+    """The route/channel/helper is absent or could not be started."""
+
+
+class HelperTimeout(HelperError):
+    """The helper exceeded the transport wall-clock deadline."""
+
+
+class HelperTruncated(HelperError):
+    """The helper's combined stdout+stderr exceeded the transport bound."""
 
 
 def is_channel_open_error(exc: BaseException) -> bool:
@@ -271,6 +294,552 @@ def _stderr_detail(tail: bytes | bytearray, limit: int = 500) -> str:
     return detail[-limit:]
 
 
+# -- fixed typed helper invocation -------------------------------------------
+#
+# Managed Slurm operations invoke ONE fixed helper path over the already-open
+# route connection.  No request data is ever placed in argv or the environment:
+# the request arrives as one JSON object on stdin and the response is bounded
+# stdout.  The remote command uses ``env -i`` so the helper process sees only
+# the fixed allowlist, not inherited loader hooks or SLURM_*/SBATCH_* state.
+HELPER_SYSTEM_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+HELPER_SYSTEM_PATH = ":".join(HELPER_SYSTEM_DIRS)
+HELPER_ENV_ALLOWED = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "COMPUTEMCP_SLURM_TOOLS_DIR",
+        "COMPUTEMCP_SLURM_PATH",
+        "COMPUTEMCP_SLURM_CONF",
+    }
+)
+HELPER_DEFAULT_MAX_OUTPUT = 256 * 1024
+HELPER_KILL_GRACE = 2.0
+_HELPER_SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+
+
+def _validate_visible_trusted_directory(value: str, label: str) -> None:
+    """Best-effort gateway-side validation of a trusted PATH directory.
+
+    A path that exists only on the remote login host is validated there by
+    the helper/mux, so a component missing on this host ends the local check.
+    Otherwise every component from ``/`` to ``value`` must be a real
+    directory owned by root or the current user and not group/world writable.
+    A root-owned sticky ancestor (notably ``/tmp``) is allowed; the final
+    entry must never be group/world writable.  ``lstat`` checks are followed
+    by a reopen walk with ``O_NOFOLLOW|O_DIRECTORY`` relative to the parent
+    descriptor and an ``fstat`` re-check so symlinks at any level fail.
+    Same-uid/root races after validation remain trusted; unprivileged users
+    cannot replace a validated component because ownership and write bits are
+    enforced.
+    """
+    parts = [part for part in value.split("/") if part]
+    current_uid = os.geteuid()
+
+    def check(info, component: str, is_final: bool) -> None:
+        if stat_module.S_ISLNK(info.st_mode):
+            raise HelperUnavailable(
+                f"{label} must not contain symlinks: {component}"
+            )
+        if not stat_module.S_ISDIR(info.st_mode):
+            raise HelperUnavailable(f"{label} must be a directory: {component}")
+        if info.st_uid not in (0, current_uid):
+            raise HelperUnavailable(
+                f"{label} must be owned by the current user or root: {component}"
+            )
+        if info.st_mode & 0o022:
+            if not (
+                not is_final
+                and info.st_uid == 0
+                and (info.st_mode & stat_module.S_ISVTX)
+            ):
+                raise HelperUnavailable(
+                    f"{label} must not be group- or world-writable: {component}"
+                )
+
+    current = ""
+    if not parts:
+        try:
+            info = os.lstat("/")
+        except OSError as exc:
+            raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+        check(info, "/", True)
+    else:
+        for index, part in enumerate(parts):
+            current += "/" + part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            check(info, current, index == len(parts) - 1)
+    try:
+        if os.path.realpath(value) != value:
+            raise HelperUnavailable(f"{label} must not traverse symlinks")
+    except OSError as exc:
+        raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(
+            "/",
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+    except OSError as exc:
+        raise HelperUnavailable(f"{label} cannot be inspected: {exc}") from None
+    try:
+        for index, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, open_flags, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:
+                    raise HelperUnavailable(
+                        f"{label} must not contain symlinks"
+                    ) from None
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            try:
+                info = os.fstat(next_fd)
+                check(
+                    info,
+                    "/" + "/".join(parts[: index + 1]),
+                    index == len(parts) - 1,
+                )
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        if not parts:
+            try:
+                info = os.fstat(fd)
+            except OSError as exc:
+                raise HelperUnavailable(
+                    f"{label} cannot be inspected: {exc}"
+                ) from None
+            check(info, "/", True)
+    finally:
+        os.close(fd)
+
+
+def _validate_helper_tools_dir(value) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or not value.startswith("/")
+        or ":" in value
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_TOOLS_DIR must be one absolute directory"
+        )
+    # Gateway-side best-effort check when the configured path is visible on
+    # this host (shared filesystem or local adapter).  A path that exists only
+    # on the remote login host is validated there by the helper/mux.
+    _validate_visible_trusted_directory(value, "COMPUTEMCP_SLURM_TOOLS_DIR")
+    return value
+
+
+def _validate_helper_site_path(value) -> list[str]:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+        )
+    result = []
+    for part in value.split(":"):
+        if (
+            not part
+            or len(part) > 1024
+            or not part.startswith("/")
+            or not _HELPER_SAFE_PATH_RE.match(part)
+            or any(seg in ("", ".", "..") for seg in part.split("/")[1:])
+        ):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+            )
+        # Same gateway-side best-effort check as the tools directory: site
+        # dirs precede the fixed system PATH and could otherwise inject
+        # wrappers.
+        _validate_visible_trusted_directory(part, "COMPUTEMCP_SLURM_PATH")
+        result.append(part)
+    return result
+
+
+def _validate_slurm_conf(value) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or not value.startswith("/")
+        or not _HELPER_SAFE_PATH_RE.match(value)
+        or value.endswith("/")
+        or "//" in value
+        or any(seg in ("", ".", "..") for seg in value.split("/")[1:])
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_CONF must be one absolute file path"
+        )
+    return value
+
+
+def _validate_helper_search_path(value) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
+        )
+    dirs: list[str] = []
+    for part in value.split(":"):
+        # Fixed system PATH entries are constants, not operator input; some
+        # distributions ship /bin as a symlink to /usr/bin.  Operator-supplied
+        # tools/site entries are validated below.
+        if part in HELPER_SYSTEM_DIRS:
+            dirs.append(part)
+            continue
+        dirs.extend(_validate_helper_site_path(part))
+    return ":".join(dirs)
+
+
+def _compose_helper_search_path(tools_dir, site_dirs) -> str:
+    dirs = []
+    if tools_dir is not None:
+        dirs.append(tools_dir)
+    dirs.extend(site_dirs)
+    dirs.extend(HELPER_SYSTEM_DIRS)
+    deduped = []
+    for entry in dirs:
+        if entry not in deduped:
+            deduped.append(entry)
+    return ":".join(deduped)
+
+
+def slurm_transport_env(environ=None) -> tuple[str | None, dict[str, str]]:
+    """Read trusted gateway operator settings for Slurm helper children.
+
+    Returns ``(tools_dir, extra_env)``.  Only explicit ``COMPUTEMCP_SLURM_*``
+    variables are considered; inherited ``SLURM_*`` variables stay stripped.
+    The removed ``COMPUTEMCP_SLURM_HELPER_PATH`` alias is rejected fail-closed
+    instead of being silently ignored or used as a fallback for
+    ``COMPUTEMCP_SLURM_PATH``.  Values are validated by
+    :func:`helper_environment` when a helper is launched, so an invalid
+    setting fails closed as unavailable instead of reaching a shell.
+    """
+    source = os.environ if environ is None else environ
+    if "COMPUTEMCP_SLURM_HELPER_PATH" in source:
+        raise HelperUnavailable(
+            "COMPUTEMCP_SLURM_HELPER_PATH has been removed; "
+            "use COMPUTEMCP_SLURM_PATH"
+        )
+    tools_dir = source.get("COMPUTEMCP_SLURM_TOOLS_DIR")
+    extra = {}
+    if "COMPUTEMCP_SLURM_PATH" in source:
+        extra["COMPUTEMCP_SLURM_PATH"] = str(source["COMPUTEMCP_SLURM_PATH"])
+    if "COMPUTEMCP_SLURM_CONF" in source:
+        extra["COMPUTEMCP_SLURM_CONF"] = str(source["COMPUTEMCP_SLURM_CONF"])
+    return tools_dir, extra
+
+
+@dataclass(frozen=True)
+class HelperResult:
+    exit_status: int | None
+    stdout: bytes
+    stderr: bytes
+
+
+def helper_environment(
+    *,
+    tools_dir: str | None = None,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the exact, clean environment for the fixed helper process.
+
+    Only ``LANG``/``LC_ALL`` (``C``), the optional trusted single
+    ``COMPUTEMCP_SLURM_TOOLS_DIR``, optional trusted site ``PATH`` additions
+    ``COMPUTEMCP_SLURM_PATH`` and an explicit ``COMPUTEMCP_SLURM_CONF`` are
+    accepted.  ``PATH`` is composed from those trusted directories plus the
+    fixed system directories; inherited/caller-supplied hostile keys are
+    rejected and never passed on.
+    """
+    env = {"LANG": "C", "LC_ALL": "C"}
+    validated_tools = None
+    site_dirs: list[str] = []
+    if tools_dir is not None:
+        validated_tools = _validate_helper_tools_dir(tools_dir)
+        env["COMPUTEMCP_SLURM_TOOLS_DIR"] = validated_tools
+    path_override = None
+    if extra:
+        for raw_key, raw_value in extra.items():
+            key = str(raw_key)
+            value = str(raw_value)
+            if key not in HELPER_ENV_ALLOWED:
+                raise HelperUnavailable(
+                    f"helper environment key {key!r} is not allowed"
+                )
+            if "\x00" in value or "\n" in value or "\r" in value:
+                raise HelperUnavailable(
+                    f"helper environment key {key!r} has an invalid value"
+                )
+            if key == "COMPUTEMCP_SLURM_TOOLS_DIR":
+                validated_tools = _validate_helper_tools_dir(value)
+                env[key] = validated_tools
+            elif key == "COMPUTEMCP_SLURM_PATH":
+                site_dirs = _validate_helper_site_path(value)
+                env[key] = ":".join(site_dirs)
+            elif key == "COMPUTEMCP_SLURM_CONF":
+                env[key] = _validate_slurm_conf(value)
+            elif key == "PATH":
+                path_override = _validate_helper_search_path(value)
+            elif key in ("LANG", "LC_ALL") and value != "C":
+                raise HelperUnavailable(f"helper {key} must be C")
+            else:
+                env[key] = value
+    composed = _compose_helper_search_path(validated_tools, site_dirs)
+    if path_override is not None and path_override != composed:
+        raise HelperUnavailable(
+            "helper PATH is fixed by the transport contract"
+        )
+    env["PATH"] = composed
+    return env
+
+
+def build_helper_command(
+    helper_argv,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Build the fixed, shell-quoted argv line for one helper invocation."""
+    argv = validate_helper_argv(helper_argv)
+    for token in argv:
+        if "\x00" in token or "\n" in token or "\r" in token:
+            raise HelperUnavailable("helper argv contains a control character")
+    env_values = dict(env) if env is not None else helper_environment()
+    for key, value in env_values.items():
+        value = str(value)
+        if key not in HELPER_ENV_ALLOWED:
+            raise HelperUnavailable(
+                f"helper environment key {key!r} is not allowed"
+            )
+        if "\x00" in value or "\n" in value or "\r" in value:
+            raise HelperUnavailable(
+                f"helper environment key {key!r} has an invalid value"
+            )
+        if key == "PATH":
+            value = _validate_helper_search_path(value)
+        elif key in ("LANG", "LC_ALL") and value != "C":
+            raise HelperUnavailable(f"helper {key} must be C")
+        elif key == "COMPUTEMCP_SLURM_TOOLS_DIR":
+            value = _validate_helper_tools_dir(value)
+        elif key == "COMPUTEMCP_SLURM_PATH":
+            value = ":".join(_validate_helper_site_path(value))
+        elif key == "COMPUTEMCP_SLURM_CONF":
+            value = _validate_slurm_conf(value)
+        env_values[key] = value
+    pieces = ["/usr/bin/env", "-i"]
+    pieces.extend(f"{key}={env_values[key]}" for key in sorted(env_values))
+    pieces.extend(argv)
+    return shlex.join(pieces)
+
+
+def _helper_process_call(process, name: str) -> None:
+    method = getattr(process, name, None)
+    if callable(method):
+        with contextlib.suppress(Exception):
+            method()
+
+
+async def _stop_helper_process(process, grace: float = HELPER_KILL_GRACE) -> None:
+    """Terminate then kill a helper process; best effort, never raises."""
+    send_signal = getattr(process, "send_signal", None)
+    if callable(send_signal):
+        with contextlib.suppress(Exception):
+            send_signal(signal.SIGTERM)
+    else:
+        _helper_process_call(process, "terminate")
+    wait_closed = getattr(process, "wait_closed", None)
+    if callable(wait_closed):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(wait_closed(), grace)
+    _helper_process_call(process, "kill")
+    if callable(wait_closed):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(wait_closed(), grace)
+    _helper_process_call(process, "close")
+
+
+async def run_helper(
+    connection,
+    helper_argv,
+    *,
+    stdin: bytes | str = b"",
+    timeout: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
+    kill_grace: float = HELPER_KILL_GRACE,
+) -> HelperResult:
+    """Run one fixed helper over *connection* and return bounded output.
+
+    The call opens exactly one session channel on the existing connection, does
+    not redial, does not log in again and does not build a command from request
+    fields.  Timeout, cancellation and oversize output kill the helper process
+    (its own signal handler tears down the scheduler child process group).
+    """
+    if max_output_bytes < 1:
+        raise ValueError("max_output_bytes must be positive")
+    if isinstance(stdin, str):
+        stdin_bytes = stdin.encode("utf-8")
+    else:
+        stdin_bytes = bytes(stdin or b"")
+    env_values = dict(env) if env is not None else helper_environment()
+    command = build_helper_command(helper_argv, env_values)
+    if connection is None:
+        raise HelperUnavailable("no live route connection for the helper")
+    is_closed = getattr(connection, "is_closed", None)
+    if callable(is_closed) and is_closed():
+        raise HelperUnavailable("route connection is closed")
+    try:
+        process = await connection.create_process(
+            command,
+            encoding=None,
+            request_pty=False,
+            stdin=asyncssh.PIPE,
+            stdout=asyncssh.PIPE,
+            stderr=asyncssh.PIPE,
+        )
+    except asyncssh.Error as exc:
+        if is_channel_open_error(exc):
+            raise HelperUnavailable(
+                _channel_open_message(
+                    "failed to open fixed helper session channel", exc
+                )
+            ) from exc
+        raise HelperUnavailable(f"fixed helper could not start: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - wrapped as an unavailable helper
+        raise HelperUnavailable(f"fixed helper could not start: {exc}") from exc
+
+    stdout = bytearray()
+    stderr = bytearray()
+    total = 0
+
+    class _OutputExceeded(Exception):
+        pass
+
+    async def _write_stdin() -> None:
+        writer = getattr(process, "stdin", None)
+        if writer is None:
+            return
+        try:
+            if stdin_bytes:
+                writer.write(stdin_bytes)
+                drain = getattr(writer, "drain", None)
+                if callable(drain):
+                    await drain()
+            write_eof = getattr(writer, "write_eof", None)
+            if callable(write_eof):
+                write_eof()
+            else:
+                close = getattr(writer, "close", None)
+                if callable(close):
+                    close()
+        except (OSError, BrokenPipeError, ConnectionError):
+            return
+
+    async def _read_into(reader, target: bytearray) -> None:
+        nonlocal total
+        if reader is None:
+            return
+        while True:
+            chunk = await reader.read(4096)
+            if not chunk:
+                return
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            remaining = max_output_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    target.extend(chunk[:remaining])
+                    total += remaining
+                raise _OutputExceeded()
+            target.extend(chunk)
+            total += len(chunk)
+
+    async def _collect() -> None:
+        tasks = [
+            asyncio.ensure_future(_read_into(getattr(process, "stdout", None), stdout)),
+            asyncio.ensure_future(_read_into(getattr(process, "stderr", None), stderr)),
+            asyncio.ensure_future(_write_stdin()),
+        ]
+        try:
+            await asyncio.gather(tasks[0], tasks[1])
+            # The response has arrived; make sure the input pump finished.
+            with contextlib.suppress(Exception):
+                await tasks[2]
+            wait_closed = getattr(process, "wait_closed", None)
+            if callable(wait_closed):
+                await wait_closed()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    try:
+        await asyncio.wait_for(_collect(), max(0.01, float(timeout)))
+    except asyncio.TimeoutError as exc:
+        await _stop_helper_process(process, kill_grace)
+        raise HelperTimeout(
+            f"fixed helper exceeded {timeout:g}s"
+        ) from exc
+    except asyncio.CancelledError:
+        await _stop_helper_process(process, kill_grace)
+        raise
+    except _OutputExceeded:
+        await _stop_helper_process(process, kill_grace)
+        raise HelperTruncated(
+            f"helper output exceeded {max_output_bytes} bytes"
+        ) from None
+    except HelperError:
+        await _stop_helper_process(process, kill_grace)
+        raise
+    except Exception as exc:  # noqa: BLE001 - channel/IO failures
+        await _stop_helper_process(process, kill_grace)
+        raise HelperUnavailable(f"fixed helper transport failed: {exc}") from exc
+    exit_status = getattr(process, "exit_status", None)
+    if isinstance(exit_status, bool) or not isinstance(exit_status, int):
+        exit_status = None
+    return HelperResult(
+        exit_status=exit_status,
+        stdout=bytes(stdout),
+        stderr=bytes(stderr),
+    )
+
+
 class RouteMuxTransport:
     """One persistent helper process over a single outer SSH channel.
 
@@ -288,11 +857,13 @@ class RouteMuxTransport:
         *,
         limits: MuxLimits | None = None,
         stderr_keep: int = MUX_STDERR_KEEP,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.connection = connection
         self.helper_argv = validate_helper_argv(helper_argv)
         self.limits = limits or MuxLimits()
         self._stderr_keep = stderr_keep
+        self._env = dict(env) if env is not None else None
         self.process: asyncssh.SSHClientProcess | None = None
         self.mux: mux_module.Multiplexer | None = None
         self._started = False
@@ -328,9 +899,20 @@ class RouteMuxTransport:
             if self.connection.is_closed():
                 raise MuxTransportError("route connection is closed")
             await _wait_for_no_session_channels(self.connection)
+            if self._env is None:
+                command = shlex.join(self.helper_argv)
+            else:
+                try:
+                    command = build_helper_command(
+                        self.helper_argv, self._env
+                    )
+                except HelperUnavailable as exc:
+                    raise MuxTransportError(
+                        f"route mux helper environment is invalid: {exc}"
+                    ) from exc
             try:
                 process = await self.connection.create_process(
-                    shlex.join(self.helper_argv),
+                    command,
                     encoding=None,
                     request_pty=False,
                     stdin=asyncssh.PIPE,
@@ -713,10 +1295,51 @@ class _JobConnection:
     pump_writer: object | None = None
     pump_tasks: tuple[asyncio.Task, ...] = ()
     transport: object | None = None
+    target_name: str = ""
+    target_generation: int = 0
+    target_signature: tuple = ()
 
     @property
     def key(self) -> tuple[str, int]:
         return (self.job_id, self.generation)
+
+
+def _target_dial_signature(target: TargetConfig) -> tuple:
+    """Fields that determine the container SSH connection for *target*.
+
+    A cache entry is only reusable for the exact target configuration that
+    dialed it: endpoint-only reuse can hand out a connection authenticated with
+    old credentials/account/host-key policy after a config reload.
+    """
+    return (
+        target.name,
+        target.user,
+        target.transport.kind,
+        target.transport.remote_host,
+        target.transport.remote_port,
+        target.transport.ssh_targets,
+        target.transport.proxy_jump,
+        target.container_user,
+        target.client_key,
+        target.client_public_key,
+        target.agent_path,
+        target.known_hosts,
+        target.host_key_sha256,
+        target.route_host_key_sha256,
+        target.host_key_algorithms,
+        target.host_key_check,
+        target.connect_mode,
+        target.job_transport,
+        target.interactive_auth,
+        target.login,
+        target.native_access,
+        target.provision_command,
+        target.connect_command,
+        target.connect_command_mode,
+        target.close_command,
+        repr(target.container),
+        repr(target.bundle),
+    )
 
 
 class SSHBackend:
@@ -737,6 +1360,14 @@ class SSHBackend:
         # the job-keyed cache below instead.
         self._connections: dict[str, tuple[asyncssh.SSHClientConnection, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # Monotonic per-target generation, bumped synchronously when a target
+        # config is invalidated/removed.  Dials capture it and refuse to
+        # publish a connection when the generation changed while they ran.
+        self._target_generations: dict[str, int] = {}
+        # Metadata for the legacy/direct cache entry, kept out of the tuple to
+        # preserve the existing (connection, endpoint) shape.
+        self._connection_generations: dict[str, int] = {}
+        self._connection_signatures: dict[str, tuple] = {}
         # Slurm/mux path: maps (job_id, endpoint_generation) -> JobConnection.
         # The generation fences a stale endpoint: a newer generation evicts and
         # closes older entries for the same job, and a stopped job only ever
@@ -774,14 +1405,60 @@ class SSHBackend:
     def _job_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._job_locks.setdefault(key, asyncio.Lock())
 
-    async def disconnect(self, target: str) -> None:
-        entry = self._connections.pop(target, None)
-        if entry is not None:
-            conn = entry[0]
-            self._release_sftp_state(conn)
-            conn.close()
-            with contextlib.suppress(Exception):
-                await conn.wait_closed()
+    def target_generation(self, target: str) -> int:
+        """Return the current invalidation generation for *target*."""
+        return self._target_generations.get(target, 0)
+
+    def invalidate_target(self, target: str) -> int:
+        """Synchronously fence target state before awaiting cleanup.
+
+        In-flight dials capture the generation before connecting and check it
+        again before publishing; bumping here makes an old-config dial unable
+        to repopulate either cache after a reload/removal.
+        """
+        previous = self._target_generations.get(target, 0)
+        self._target_generations[target] = previous + 1
+        return previous
+
+    async def _drop_jobs_for_target(
+        self, target: str, *, generation: int, reason: str
+    ) -> None:
+        entries = [
+            entry
+            for entry in list(self._job_connections.values())
+            if entry.target_name == target
+            and entry.target_generation < generation
+        ]
+        for entry in entries:
+            await self._drop_job_key_if_entry(entry, reason=reason)
+
+    async def disconnect(self, target: str, *, include_jobs: bool = True) -> None:
+        """Drop route and job-keyed cached connections for one target.
+
+        The generation bump happens before any await so an in-flight dial
+        started with the old target/config cannot publish a stale connection
+        after this disconnect starts.  Only entries older than the new
+        generation are removed; a connection created for the new generation
+        while cleanup waits is preserved.
+        """
+        self.invalidate_target(target)
+        generation = self.target_generation(target)
+        async with self._lock(target):
+            entry = self._connections.get(target)
+            entry_generation = self._connection_generations.get(target, 0)
+            if entry is not None and entry_generation < generation:
+                self._connections.pop(target, None)
+                self._connection_generations.pop(target, None)
+                self._connection_signatures.pop(target, None)
+                conn = entry[0]
+                self._release_sftp_state(conn)
+                conn.close()
+                with contextlib.suppress(Exception):
+                    await conn.wait_closed()
+        if include_jobs:
+            await self._drop_jobs_for_target(
+                target, generation=generation, reason="target disconnected"
+            )
 
     async def discard_connection(
         self, name_or_conn: str | asyncssh.SSHClientConnection
@@ -825,7 +1502,12 @@ class SSHBackend:
         return self._conn_job_keys.get(id(conn))
 
     async def close_all(self) -> None:
-        for name in list(self._connections):
+        targets = list(self._connections) + [
+            entry.target_name
+            for entry in list(self._job_connections.values())
+            if entry.target_name
+        ]
+        for name in dict.fromkeys(targets):
             await self.disconnect(name)
         for key in list(self._job_connections):
             await self._drop_job_key(key, reason="shutdown")
@@ -833,7 +1515,9 @@ class SSHBackend:
     def has_connection(self, target: str) -> bool:
         """Whether an open container connection is cached for ``target``."""
         cached = self._connections.get(target)
-        return cached is not None and not cached[0].is_closed()
+        if cached is None or cached[0].is_closed():
+            return False
+        return self._connection_generations.get(target, 0) == self.target_generation(target)
 
     def known_targets(self) -> list[str]:
         return list(self._connections)
@@ -848,21 +1532,43 @@ class SSHBackend:
         port: int,
         prompter: _Prompter | None = None,
     ) -> asyncssh.SSHClientConnection:
-        async with self._lock(target.name):
-            existing = self._connections.get(target.name)
+        name = target.name
+        async with self._lock(name):
+            epoch = self.target_generation(name)
+            existing = self._connections.get(name)
             key = self._endpoint_key(host, port)
+            signature = _target_dial_signature(target)
+            cached_epoch = self._connection_generations.get(name, 0)
+            cached_signature = self._connection_signatures.get(name)
+            # Legacy/externally injected entries may have no metadata; treat
+            # them as belonging to the current generation/signature so tests
+            # and callers that seed the old two-tuple keep working.
+            same_generation = cached_epoch == epoch
+            same_signature = (
+                cached_signature is None or cached_signature == signature
+            )
             if (
                 existing is not None
                 and existing[1] == key  # same endpoint a refresh did not change
                 and not existing[0].is_closed()
+                and same_generation
+                and same_signature
             ):
                 return existing[0]
 
-            # No cached connection, it is dead, or it was dialed to a different
-            # (stale) endpoint.  Keep the old cached connection in place until
-            # the replacement is established: a failed redial must not destroy
-            # a still-usable connection and turn an exec into a 502.
             old = existing
+            stale = existing is not None and not (
+                same_generation and same_signature
+            )
+            if stale:
+                # Never keep a cached connection from an old target config or
+                # invalidated generation: drop it before redialing.
+                self._connections.pop(name, None)
+                self._connection_generations.pop(name, None)
+                self._connection_signatures.pop(name, None)
+                self._release_sftp_state(old[0])
+                await self.close_connection(old[0])
+                old = None
             if old is not None and not old[0].is_closed():
                 log.info(
                     "target %s: redialing container connection from %s to %s; "
@@ -870,6 +1576,10 @@ class SSHBackend:
                     target.name,
                     old[1],
                     key,
+                )
+            if self.target_generation(name) != epoch:
+                raise StaleConnectionError(
+                    f"target {name!r}: config changed during SSH dial"
                 )
             try:
                 conn = await self._dial(target, host, port, prompter)
@@ -884,10 +1594,28 @@ class SSHBackend:
                             old[1],
                         )
                     else:
-                        self._connections.pop(target.name, None)
+                        self._connections.pop(name, None)
+                        self._connection_generations.pop(name, None)
+                        self._connection_signatures.pop(name, None)
                         self._release_sftp_state(old[0])
                 raise
-            self._connections[target.name] = (conn, key)
+            if self.target_generation(name) != epoch:
+                # The target was invalidated/reloaded while this dial ran.
+                # Close the stale connection and refuse to publish it.
+                await self.close_connection(conn)
+                current = self._connections.get(name)
+                if current is not None and old is not None and current[0] is old[0]:
+                    self._connections.pop(name, None)
+                    self._connection_generations.pop(name, None)
+                    self._connection_signatures.pop(name, None)
+                    self._release_sftp_state(old[0])
+                    await self.close_connection(old[0])
+                raise StaleConnectionError(
+                    f"target {name!r}: config changed during SSH dial"
+                )
+            self._connections[name] = (conn, key)
+            self._connection_generations[name] = epoch
+            self._connection_signatures[name] = signature
             if old is not None and old[0] is not conn:
                 self._release_sftp_state(old[0])
                 await self.close_connection(old[0])
@@ -923,6 +1651,8 @@ class SSHBackend:
         generation = int(generation)
         key = (job_id, generation)
         async with self._job_lock(key):
+            target_epoch = self.target_generation(target.name)
+            target_signature = _target_dial_signature(target)
             highest = self._job_generations.get(job_id)
             if highest is not None and generation < highest:
                 raise SSHError(
@@ -934,14 +1664,28 @@ class SSHBackend:
             await self._fence_older_generations(job_id, generation)
             existing = self._job_connections.get(key)
             endpoint = self._endpoint_key(host, port)
+            same_target = (
+                existing is not None
+                and existing.target_name == target.name
+                and existing.target_generation == target_epoch
+                and existing.target_signature == target_signature
+            )
             if (
                 existing is not None
+                and same_target
                 and existing.endpoint_key == endpoint
                 and not existing.conn.is_closed()
             ):
                 return existing.conn
             if existing is not None:
-                await self._drop_job_entry(existing, reason="redial")
+                await self._drop_job_entry(
+                    existing,
+                    reason="target config changed" if not same_target else "redial",
+                )
+            if self.target_generation(target.name) != target_epoch:
+                raise StaleConnectionError(
+                    f"target {target.name!r}: config changed during job SSH dial"
+                )
             if transport is None:
                 conn = await self._dial(target, host, port, prompter)
                 entry = _JobConnection(
@@ -949,6 +1693,9 @@ class SSHBackend:
                     generation=generation,
                     endpoint_key=endpoint,
                     conn=conn,
+                    target_name=target.name,
+                    target_generation=target_epoch,
+                    target_signature=target_signature,
                 )
             else:
                 entry = await self._dial_job_over_mux(
@@ -960,6 +1707,16 @@ class SSHBackend:
                     endpoint,
                     transport,
                     prompter,
+                )
+                entry.target_name = target.name
+                entry.target_generation = target_epoch
+                entry.target_signature = target_signature
+            if self.target_generation(target.name) != target_epoch:
+                await self._dispose_job_entry(
+                    entry, reason="target config changed"
+                )
+                raise StaleConnectionError(
+                    f"target {target.name!r}: config changed during job SSH dial"
                 )
             self._job_connections[key] = entry
             self._conn_job_keys[id(entry.conn)] = key
@@ -1094,12 +1851,9 @@ class SSHBackend:
                 )
                 await self._drop_job_entry(entry, reason="generation fenced")
 
-    async def _drop_job_entry(self, entry: _JobConnection, *, reason: str) -> None:
-        self._job_connections.pop(entry.key, None)
-        # Release the job-keyed SFTP state before dropping the reverse
-        # mapping, which is what resolves the key.
-        self._release_sftp_state(entry.conn)
-        self._conn_job_keys.pop(id(entry.conn), None)
+    async def _dispose_job_entry(
+        self, entry: _JobConnection, *, reason: str
+    ) -> None:
         for task in entry.pump_tasks:
             if not task.done():
                 task.cancel()
@@ -1123,12 +1877,30 @@ class SSHBackend:
                     3.0,
                 )
 
+    async def _drop_job_entry(self, entry: _JobConnection, *, reason: str) -> None:
+        if self._job_connections.get(entry.key) is entry:
+            self._job_connections.pop(entry.key, None)
+        # Release the job-keyed SFTP state before dropping the reverse
+        # mapping, which is what resolves the key.
+        self._release_sftp_state(entry.conn)
+        if self._conn_job_keys.get(id(entry.conn)) == entry.key:
+            self._conn_job_keys.pop(id(entry.conn), None)
+        await self._dispose_job_entry(entry, reason=reason)
+
     async def _drop_job_key(
         self, key: tuple[str, int], *, reason: str
     ) -> None:
         async with self._job_lock(key):
             entry = self._job_connections.get(key)
             if entry is not None:
+                await self._drop_job_entry(entry, reason=reason)
+
+    async def _drop_job_key_if_entry(
+        self, entry: _JobConnection, *, reason: str
+    ) -> None:
+        async with self._job_lock(entry.key):
+            current = self._job_connections.get(entry.key)
+            if current is entry:
                 await self._drop_job_entry(entry, reason=reason)
 
     async def disconnect_job(
@@ -1155,7 +1927,14 @@ class SSHBackend:
         its own transport and is not bounded by the remote sshd's
         ``MaxSessions`` limit on a single connection.  The caller must close it.
         """
-        return await self._dial(target, host, port, prompter)
+        epoch = self.target_generation(target.name)
+        conn = await self._dial(target, host, port, prompter)
+        if self.target_generation(target.name) != epoch:
+            await self.close_connection(conn)
+            raise StaleConnectionError(
+                f"target {target.name!r}: config changed during SSH dial"
+            )
+        return conn
 
     @staticmethod
     async def close_connection(conn: asyncssh.SSHClientConnection | None) -> None:
@@ -1305,6 +2084,33 @@ class SSHBackend:
                     )
                 ) from exc
             raise SSHError(f"{self._conn_slot(conn)}remote command failed: {exc}") from exc
+
+    async def run_helper(
+        self,
+        conn: asyncssh.SSHClientConnection,
+        helper_argv,
+        *,
+        stdin: bytes | str = b"",
+        timeout: float = 15.0,
+        env: Mapping[str, str] | None = None,
+        max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
+        kill_grace: float = HELPER_KILL_GRACE,
+    ) -> HelperResult:
+        """Invoke one fixed helper over the existing route connection.
+
+        Unlike :meth:`run`, a refused channel is reported as an unavailable
+        helper and never discards or redials the connection: managed work must
+        not fall back to a second login or a generic command string.
+        """
+        return await run_helper(
+            conn,
+            helper_argv,
+            stdin=stdin,
+            timeout=timeout,
+            env=env,
+            max_output_bytes=max_output_bytes,
+            kill_grace=kill_grace,
+        )
 
     async def create_session(
         self,

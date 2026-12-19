@@ -824,6 +824,21 @@ def mux_helper_argv(
     )
 
 
+def slurm_ops_helper_argv(
+    target: TargetConfig,
+    deploy_dir: str,
+    *,
+    python: str = "python3",
+) -> tuple[str, ...]:
+    """Return the fixed argv for the typed Slurm operations helper.
+
+    Mirrors :func:`mux_helper_argv`; the helper runs from the already deployed
+    bundle directory and receives typed JSON on stdin (never request data in
+    argv).
+    """
+    return bundle_module.slurm_ops_helper_argv(deploy_dir, python=python)
+
+
 @dataclass
 class JobRouteTunnel:
     """A route connection plus the per-job transport that rides on it.
@@ -843,6 +858,8 @@ class JobRouteTunnel:
     mux: RouteMuxTransport | None
     generation: int = 0
     provisioned_endpoint: tuple[str, int] | None = None
+    deploy_dir: str | None = None
+    deployed_manifest: object | None = None
     _forwards: dict[tuple[str, int], RouteTunnel] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1005,8 +1022,14 @@ class JobRouteTunnel:
 class TunnelManager:
     """Owns one :class:`RouteTunnel` per target and handles failover."""
 
-    def __init__(self, ssh: SSHConfig) -> None:
+    def __init__(
+        self,
+        ssh: SSHConfig,
+        *,
+        helper_env_provider=None,
+    ) -> None:
         self.ssh = ssh
+        self._helper_env_provider = helper_env_provider
         self._reserved: set[int] = set()
         # SSH logins and mux helpers used by several environments, by login name.
         self._logins: dict[str, _Shared] = {}
@@ -1230,6 +1253,8 @@ class TunnelManager:
                 prompter.clear()
         try:
             provisioned: tuple[str, int] | None = None
+            deploy_dir: str | None = None
+            deployed_manifest: object | None = None
             if provision and (target.provision_command or target.bundle):
                 _, _, provisioned = await self._provision_on_connection(
                     target, route, connection, target.transport, provision_env
@@ -1237,16 +1262,49 @@ class TunnelManager:
             mux_transport: RouteMuxTransport | None = None
             if direct_jobs:
                 if target.bundle is not None:
-                    await self._deploy_bundle(target, route, connection)
-            else:
-                if helper_argv is None:
-                    helper_argv = await self._bundle_helper_argv(
+                    deploy_dir = await self._deploy_bundle(
                         target, route, connection
                     )
+            else:
+                if helper_argv is None:
+                    deploy_dir = await self._deploy_bundle(
+                        target, route, connection
+                    )
+                    helper_argv = mux_helper_argv(target, deploy_dir)
+                if deploy_dir:
+                    # Read the actually deployed manifest before a
+                    # MaxSessions=1 mux channel occupies the route, so
+                    # capability/parser gates reflect the remote bundle rather
+                    # than the local package.
+                    with contextlib.suppress(Exception):
+                        deployed_manifest = (
+                            await bundle_module.read_deployed_manifest(
+                                connection, deploy_dir
+                            )
+                        )
+                mux_env = None
+                if self._helper_env_provider is not None:
+                    try:
+                        mux_env = self._helper_env_provider()
+                    except Exception as exc:  # noqa: BLE001 - fail closed
+                        raise TunnelError(
+                            "route mux helper environment is invalid: "
+                            f"{exc}"
+                        ) from exc
                 mux_transport = RouteMuxTransport(
-                    connection, helper_argv, limits=limits
+                    connection,
+                    helper_argv,
+                    limits=limits,
+                    env=mux_env,
                 )
                 await mux_transport.start()
+            if direct_jobs and deploy_dir:
+                with contextlib.suppress(Exception):
+                    deployed_manifest = (
+                        await bundle_module.read_deployed_manifest(
+                            connection, deploy_dir
+                        )
+                    )
         except Exception:
             if owns_connection:
                 await _close_connection(connection)
@@ -1264,6 +1322,8 @@ class TunnelManager:
                 mux=None,
                 generation=int(generation),
                 provisioned_endpoint=provisioned,
+                deploy_dir=deploy_dir,
+                deployed_manifest=deployed_manifest,
                 _allocate_port=lambda: allocate_loopback_port(
                     self.ssh, self._reserved
                 ),
@@ -1281,6 +1341,8 @@ class TunnelManager:
             mux=mux_transport,
             generation=int(generation),
             provisioned_endpoint=provisioned,
+            deploy_dir=deploy_dir,
+            deployed_manifest=deployed_manifest,
         )
 
     async def _deploy_bundle(

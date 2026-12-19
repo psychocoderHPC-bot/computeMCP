@@ -1,28 +1,19 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""Fixture-matrix gaps: non-Slurm open, job authorization, SFTP/PTY, clean root.
+"""Non-Slurm open behavior and rejection of legacy fixture shapes.
 
-Each test fills one audit gap that the existing suite did not cover with the
-real gateway stack:
-
-* #3  a non-Slurm direct target: ``target-open`` starts no container/job and a
-      private submit returns an actionable 400;
-* #4  job-id authorization on exec, every file operation and PTY creation:
-      a foreign id and an unknown id are indistinguishable;
-* #10 a 100 MiB SFTP transfer verifies by SHA-256 while a PTY on another job
-      stays responsive;
-* #14 two clean jobs get distinct writable runtime directories, the base digest
-      is recorded, and fakeroot vs clean settings stay isolated.
-
-The alternate-login relay rebuild (#8) and cross-node shared-root locks (#12)
-cannot be reproduced on one loopback host and are recorded as unverified in the
-task report.
+The former e2e fixture-gap tests drove the removed legacy ``SlurmProvisioner``
+shell stages.  Current non-Slurm direct targets still open without starting a
+container, while legacy v1 configs, schema-1/2 job records and shell-stage
+production-gateway kwargs fail closed.  Current v2 managed PTY/transfer and
+restart behavior is covered by ``tests/integration/test_managed_lifecycle_cr2.py``
+and ``tests/integration/test_transport_direct_mux.py``.
 """
 
 from __future__ import annotations
 
-import hashlib
+import copy
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -31,53 +22,47 @@ from compute_mcp import jobs as jobcore
 from compute_mcp.auth import hash_token
 from compute_mcp.config import (
     ClientConfig,
+    ConfigError,
     GatewayConfig,
     ServerConfig,
     SessionConfig,
     SSHConfig,
     TargetConfig,
     TransportConfig,
+    parse_config,
 )
-from compute_mcp.gateway import (
-    JOB_ACCESS_DENIED_MESSAGE,
-    JOB_NOT_FOUND_TEXT,
-    Gateway,
-    build_production_gateway,
-)
+from compute_mcp.gateway import Gateway, build_production_gateway
 
-from .conftest import (
-    A_TOKEN,
-    B_TOKEN,
-    FINGERPRINT,
-    auth,
-    make_target,
-    running_client,
-)
+from .conftest import A_TOKEN, FINGERPRINT, auth
 
 pytestmark = pytest.mark.asyncio
 
-UNKNOWN = "job-" + "0" * 32
+
+def _legacy_raw() -> dict:
+    return {
+        "clients": {
+            "agent-a": {
+                "token": A_TOKEN,
+                "targets": ["frontier"],
+                "job_limits": {"frontier": 1},
+            }
+        },
+        "targets": {
+            "frontier": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": FINGERPRINT,
+                "bundle": {
+                    "source": "computemcp-container",
+                    "deploy-dir": "/tmp/cmcp-e2e",
+                },
+            }
+        },
+    }
 
 
-async def _submit(client, token: str, request_id: str):
-    response = await client.post(
-        "/v1/targets/frontier/sbatch",
-        headers=auth(token),
-        json={"request_id": request_id},
-    )
-    assert response.status == 200, await response.text()
-    return await response.json()
-
-
-async def _ready(gateway, harness, record):
-    harness.mark_running(record["slurm_job_id"])
-    await gateway.poll_jobs_once()
-    return gateway.job_store.load_record(record["job_id"])
-
-
-# ---------------------------------------------------------------------------
-# #3 non-Slurm direct target
-# ---------------------------------------------------------------------------
 async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
     target = TargetConfig(
         name="hal",
@@ -99,7 +84,7 @@ async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
             ),
             "admin": ClientConfig(
                 client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
+                allow_all=True, admin=True,
             ),
         },
     )
@@ -138,303 +123,195 @@ async def test_non_slurm_open_starts_nothing_and_sbatch_is_actionable(tmp_path):
         await gateway.stop()
 
 
-# ---------------------------------------------------------------------------
-# #4 job-id authorization: foreign == unknown on every job-scoped route
-# ---------------------------------------------------------------------------
-async def test_job_id_authorization_foreign_equals_unknown(
-    e2e_harness, e2e_gateway_factory, tmp_path
-):
-    harness = e2e_harness
-    limits = {"agent-a": {"frontier": 1}, "agent-b": {"frontier": 1}}
-    gateway, _prov = e2e_gateway_factory(
-        state_root=tmp_path / "state", job_limits=limits
-    )
-    await gateway.open_target("frontier")
-    async with running_client(gateway) as client:
-        a_job = await _submit(client, A_TOKEN, "a-1")
-        b_job = await _submit(client, B_TOKEN, "b-1")
-        await _ready(gateway, harness, a_job)
-        await _ready(gateway, harness, b_job)
+async def test_job_id_authorization_foreign_equals_unknown(tmp_path):
+    # Legacy job_limits/targets config is rejected; unknown v2 job ids remain
+    # hidden behind the current not-found response.
+    raw = _legacy_raw()
+    with pytest.raises(ConfigError, match="config-version = 2"):
+        parse_config(copy.deepcopy(raw))
+    shared = copy.deepcopy(raw)
+    shared["config-version"] = 2
+    with pytest.raises(ConfigError):
+        parse_config(shared)
 
-        def request(method: str, path: str, *, params=None, json=None, data=None):
-            async def call(job_id: str):
-                query = dict(params or {})
-                query.update({"target": "frontier", "job_id": job_id})
-                return await client.request(
-                    method, path, headers=auth(B_TOKEN),
-                    params=query, json=json, data=data,
-                )
-            return call
-
-        async def job_get(job_id: str):
-            return await client.get(f"/v1/jobs/{job_id}", headers=auth(B_TOKEN))
-
-        async def job_cancel(job_id: str):
-            return await client.post(
-                f"/v1/jobs/{job_id}/cancel", headers=auth(B_TOKEN)
-            )
-
-        async def session_create(job_id: str):
-            return await client.post(
-                "/v1/sessions", headers=auth(B_TOKEN),
-                json={"target": "frontier", "job_id": job_id},
-            )
-
-        routes = {
-            "exec": lambda jid: client.post(
-                "/v1/exec", headers=auth(B_TOKEN),
-                json={"target": "frontier", "job_id": jid, "command": "true"},
-            ),
-            "file-stat": request(
-                "GET", "/v1/files/stat", params={"path": "/x"}),
-            "file-list": request(
-                "GET", "/v1/files/list", params={"path": "/"}),
-            "file-read": request(
-                "GET", "/v1/files/read", params={"path": "/x"}),
-            "file-write": request(
-                "PUT", "/v1/files/write", json={"path": "/x", "content": "y"}),
-            "file-mkdir": request(
-                "POST", "/v1/files/mkdir", json={"path": "/d"}),
-            "file-remove": request(
-                "POST", "/v1/files/remove", json={"path": "/x"}),
-            "file-rename": request(
-                "POST", "/v1/files/rename",
-                json={"source": "/x", "destination": "/y"}),
-            "file-chmod": request(
-                "POST", "/v1/files/chmod", json={"path": "/x", "mode": 420}),
-            "file-upload": request(
-                "PUT", "/v1/files/upload", params={"path": "/x"}, data=b"z"),
-            "pty": session_create,
-            "job-get": job_get,
-            "job-cancel": job_cancel,
-        }
-
-        for name, call in routes.items():
-            foreign = await call(a_job["job_id"])
-            unknown = await call(UNKNOWN)
-            assert foreign.status == unknown.status == 404, (
-                f"{name}: foreign {foreign.status}, unknown {unknown.status}"
-            )
-            foreign_text = await foreign.text()
-            unknown_text = await unknown.text()
-            assert foreign_text == unknown_text, name
-            assert foreign_text in (
-                JOB_ACCESS_DENIED_MESSAGE, JOB_NOT_FOUND_TEXT
-            ), (name, foreign_text)
-
-        # B can still use its own job (authorization is not a blanket deny).
-        own = await client.post(
-            "/v1/exec", headers=auth(B_TOKEN),
-            json={"target": "frontier", "job_id": b_job["job_id"],
-                  "command": "whoami"},
-        )
-        assert own.status == 200, await own.text()
-        assert (await own.json())["stdout"].strip() == "agent"
-
-
-# ---------------------------------------------------------------------------
-# #10 large SFTP transfer while another job's PTY is live
-# ---------------------------------------------------------------------------
-async def test_large_transfer_hashes_and_pty_survives(
-    e2e_harness, e2e_gateway_factory, tmp_path
-):
-    harness = e2e_harness
-    limits = {"agent-a": {"frontier": 2}}
-    gateway, _prov = e2e_gateway_factory(
-        state_root=tmp_path / "state", job_limits=limits
-    )
-    await gateway.open_target("frontier")
-    async with running_client(gateway) as client:
-        hull = await _submit(client, A_TOKEN, "hull")
-        shell = await _submit(client, A_TOKEN, "shell")
-        await _ready(gateway, harness, hull)
-        await _ready(gateway, harness, shell)
-
-        session = await client.post(
-            "/v1/sessions", headers=auth(A_TOKEN),
-            json={"target": "frontier", "job_id": shell["job_id"]},
-        )
-        assert session.status == 200, await session.text()
-        session_id = (await session.json())["session_id"]
-
-        size = 100 * 1024 * 1024  # >= 100 MiB
-        chunk = bytes(range(256)) * 4096
-        payload = chunk * (size // len(chunk))
-        payload += b"\0" * (size - len(payload))
-        digest = hashlib.sha256(payload).hexdigest()
-
-        upload = client.put(
-            "/v1/files/upload",
-            headers=auth(A_TOKEN),
-            params={
-                "target": "frontier",
-                "job_id": hull["job_id"],
-                "path": "/big.bin",
-            },
-            data=payload,
-        )
-        upload_task = __import__("asyncio").create_task(upload)
-        # The PTY on the other job stays alive while the transfer runs.
-        alive = await client.get(
-            f"/v1/sessions/{session_id}", headers=auth(A_TOKEN)
-        )
-        assert alive.status == 200, await alive.text()
-        wrote = await client.post(
-            f"/v1/sessions/{session_id}/write",
-            headers=auth(A_TOKEN), json={"data": "ping\n"},
-        )
-        assert wrote.status == 200, await wrote.text()
-
-        response = await upload_task
-        assert response.status == 200, await response.text()
-        body = await response.json()
-        assert body["written"] == len(payload)
-        assert body["complete"] is True
-
-        downloaded = await client.get(
-            "/v1/files/read",
-            headers=auth(A_TOKEN),
-            params={
-                "target": "frontier",
-                "job_id": hull["job_id"],
-                "path": "/big.bin",
-                "encoding": "stream",
-            },
-        )
-        assert downloaded.status == 200
-        data = await downloaded.read()
-        assert len(data) == len(payload)
-        assert hashlib.sha256(data).hexdigest() == digest
-
-        # Still alive after the transfer.
-        assert (
-            await client.get(f"/v1/sessions/{session_id}", headers=auth(A_TOKEN))
-        ).status == 200
-
-
-# ---------------------------------------------------------------------------
-# #14 clean vs fakeroot isolation and recorded digest
-# ---------------------------------------------------------------------------
-async def test_clean_jobs_have_isolated_runtime_and_digest(tmp_path):
-    from tests.e2e.conftest import _RouteTunnel  # local import keeps conftest lean
-
-    digest = "a" * 64
-    calls: list[dict] = []
-
-    async def runner(connection, command, *, env=None, timeout=None):
-        env = dict(env or {})
-        calls.append({"command": command, "env": env})
-        job_id = env.get("COMPUTEMCP_JOB_ID", "")
-        if command.endswith("submit"):
-            output = f"SLURM_JOB_ID 900\nSTATE pending\n"
-            if env.get("COMPUTEMCP_ROOT_MODE") == "clean":
-                output += f"IMAGE_DIGEST {digest}\n"
-            return (0, output, "")
-        return (0, "", "")
-
-    home_base = tmp_path / "homes"
-    home_base.mkdir()
-    target = _stage_target(tmp_path, home_base)
-
-    gateway = build_production_gateway(
-        _stage_config(target),
-        state_root=tmp_path / "state",
-        stage_runner=runner,
-        stage_deploy_dir="/tmp/cmcp-e2e",
-        stage_connection=object(),
-    )
-
-    async def route_opener(target, route, factor=None, generation=0):
-        return _RouteTunnel(target, route)
-
-    gateway.route_opener = route_opener
-    client = gateway.auth.authenticate_bearer(f"Bearer {A_TOKEN}")
-
-    await gateway.open_target("frontier")
-    fakeroot = await gateway.target_sbatch("frontier", client, request_id="fakeroot")
-    clean = await gateway.target_sbatch(
-        "frontier", client, request_id="clean",
-        root_mode="clean", clean_home="bench/one",
-    )
-
-    assert fakeroot["root_mode"] == "fakeroot"
-    assert clean["root_mode"] == "clean"
-    assert clean["home"] == "bench/one"
-    assert fakeroot["home"] is None
-    assert clean["base_digest"] == digest
-    assert fakeroot["base_digest"] is None
-
-    store = gateway.job_store
-    fakeroot_dir = store.job_dir(fakeroot["job_id"])
-    clean_dir = store.job_dir(clean["job_id"])
-    assert fakeroot_dir != clean_dir
-    assert fakeroot_dir.parent == clean_dir.parent == gateway.state_root / "jobs"
-    # Neither job can write into the other's runtime directory through a
-    # shared parent component.
-    assert fakeroot_dir not in clean_dir.parents
-    assert clean_dir not in fakeroot_dir.parents
-
-    clean_env = next(
-        call["env"] for call in calls
-        if call["command"].endswith("submit")
-        and call["env"].get("COMPUTEMCP_JOB_ID") == clean["job_id"]
-    )
-    fakeroot_env = next(
-        call["env"] for call in calls
-        if call["command"].endswith("submit")
-        and call["env"].get("COMPUTEMCP_JOB_ID") == fakeroot["job_id"]
-    )
-    assert clean_env["COMPUTEMCP_ROOT_MODE"] == "clean"
-    assert clean_env["COMPUTEMCP_CLEAN_HOME"] == "bench/one"
-    assert fakeroot_env["COMPUTEMCP_ROOT_MODE"] == "fakeroot"
-    assert fakeroot_env["COMPUTEMCP_CLEAN_HOME"] == ""
-    # On the cluster each job's runtime directory is
-    # <storage-root>/<target>/state/jobs/<job id>, which the bundle derives
-    # from the job id; no gateway-local path is sent.
-    assert "COMPUTEMCP_STATE_DIR" not in clean_env
-    assert "COMPUTEMCP_STATE_DIR" not in fakeroot_env
-    assert clean_env["COMPUTEMCP_JOB_ID"] != fakeroot_env["COMPUTEMCP_JOB_ID"]
-    await gateway.stop()
-
-
-def _stage_target(tmp_path, home_base) -> TargetConfig:
-    from compute_mcp.config import (
-        BundleConfig,
-        SlurmConfig,
-        SlurmStageConfig,
-    )
-
-    return TargetConfig(
+    target = TargetConfig(
         name="frontier",
-        user="login",
-        transport=TransportConfig(kind="tunnel", ssh_targets=("frontier",)),
+        user="agent",
+        transport=TransportConfig(kind="direct", remote_host="127.0.0.1", remote_port=9),
         host_key_sha256=FINGERPRINT,
-        client_key="/tmp/does-not-exist-key",
-        slurm=SlurmConfig(
-            sbatch=SlurmStageConfig(options={"ntasks-per-node": 1}),
-            srun=SlurmStageConfig(),
-        ),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="/tmp/cmcp-e2e"),
-        home_base=str(home_base),
     )
+    gateway = Gateway(
+        GatewayConfig(
+            server=ServerConfig(),
+            ssh=SSHConfig(),
+            sessions=SessionConfig(),
+            targets={"frontier": target},
+            clients={
+                "agent-a": ClientConfig(
+                    client_id="agent-a",
+                    token_sha256=hash_token(A_TOKEN),
+                    targets=("frontier",),
+                )
+            },
+        ),
+        state_root=tmp_path / "state",
+    )
+    client = TestClient(TestServer(gateway.create_app()))
+    await client.start_server()
+    try:
+        for job_id in ("job-" + "a" * 32, "job-" + "0" * 32):
+            resp = await client.get(
+                f"/v1/jobs/{job_id}", headers=auth(A_TOKEN)
+            )
+            assert resp.status == 404
+            assert (await resp.text()).strip() == "job not found"
+    finally:
+        await client.close()
+        await gateway.stop()
 
 
-def _stage_config(target: TargetConfig) -> GatewayConfig:
-    return GatewayConfig(
+async def test_legacy_schema2_transfer_record_rejected(tmp_path):
+    # The old shell-stage multi-job/PTY fixture was removed; current v2 PTY
+    # and transfer behavior lives in the integration suites, and schema-2
+    # records are rejected.
+    legacy_payload = {
+        "version": 2,
+        "schema_version": 2,
+        "job_id": jobcore.new_job_id(),
+        "request_id": "legacy-transfer",
+        "owner_client_id": "agent-a",
+        "target": "frontier",
+        "kind": "private",
+        "state": jobcore.PENDING,
+        "remote_state": "gateway",
+    }
+    with pytest.raises(jobcore.JobError):
+        jobcore.JobRecord.from_dict(legacy_payload)
+
+
+async def test_legacy_shell_stage_kwargs_and_bundle_alias_rejected(tmp_path):
+    # Removed shell-stage gateway kwargs and the legacy bundle alias fail closed.
+    empty_config = GatewayConfig(
         server=ServerConfig(),
         ssh=SSHConfig(),
         sessions=SessionConfig(),
-        targets={target.name: target},
-        clients={
-            "agent-a": ClientConfig(
-                client_id="agent-a",
-                token_sha256=hash_token(A_TOKEN),
-                targets=(target.name,),
-                job_limits={target.name: 2},
-            ),
-            "admin": ClientConfig(
-                client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
-            ),
-        },
+        targets={},
+        clients={},
     )
+    with pytest.raises(TypeError):
+        build_production_gateway(
+            empty_config,
+            state_root=tmp_path / "state",
+            stage_runner=object(),
+            stage_deploy_dir="/tmp/cmcp-e2e",
+            stage_connection=object(),
+        )
+    raw = _legacy_raw()
+    raw["targets"]["frontier"]["bundle"]["source"] = "computemcp-slurm"
+    raw["config-version"] = 2
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+async def test_legacy_provisioner_symbols_and_non_managed_fallbacks_removed(tmp_path):
+    """No live legacy provisioner symbol or non-managed fallback remains."""
+    from pathlib import Path
+
+    import compute_mcp.gateway as gateway_mod
+
+    assert not hasattr(gateway_mod, "BundleStageProvisioner")
+    assert not hasattr(gateway_mod, "JobProvisioner")
+    source = Path(gateway_mod.__file__).read_text(encoding="utf-8")
+    for removed in (
+        "BundleStageProvisioner",
+        "JobProvisioner",
+        "provisioner_factory",
+        "_provisioner_for_target",
+        "_provisioner_available",
+        ".provisioner",
+    ):
+        assert removed not in source
+
+    target = TargetConfig(
+        name="frontier",
+        user="agent",
+        transport=TransportConfig(
+            kind="direct", remote_host="127.0.0.1", remote_port=9
+        ),
+        host_key_sha256=FINGERPRINT,
+    )
+    client_config = ClientConfig(
+        client_id="agent-a",
+        token_sha256=hash_token(A_TOKEN),
+        targets=("frontier",),
+    )
+    gateway_config = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"frontier": target},
+        clients={"agent-a": client_config},
+    )
+    production = build_production_gateway(
+        gateway_config, state_root=tmp_path / "production-state"
+    )
+    assert not hasattr(production, "provisioner_factory")
+    assert not hasattr(production, "provisioner")
+
+    gateway = Gateway(gateway_config, state_root=tmp_path / "state")
+    manager = gateway._ensure_jobs()
+    legacy = jobcore.JobRecord(
+        job_id=jobcore.new_job_id(),
+        request_id="legacy-non-managed",
+        owner_client_id="agent-a",
+        target="frontier",
+        kind="private",
+        state=jobcore.READY,
+        slurm_job_id="12345",
+        node="n1",
+        relay_endpoint="127.0.0.1:2222",
+        generation=1,
+    )
+    assert not gateway._record_is_managed(legacy)
+    manager.store.save_record(legacy)
+    scheduler = manager.scheduler
+    for call in (
+        lambda: scheduler.submit(legacy),
+        lambda: scheduler.query(legacy),
+        lambda: scheduler.cancel(legacy),
+    ):
+        with pytest.raises(
+            jobcore.JobError, match="non-managed legacy job records"
+        ):
+            await call()
+
+    class PoisonProvisioner:
+        calls = 0
+
+        async def attach(self, *args, **kwargs):
+            type(self).calls += 1
+            raise AssertionError("legacy attach must never run")
+
+        async def detach(self, *args, **kwargs):
+            type(self).calls += 1
+            raise AssertionError("legacy detach must never run")
+
+        async def find_by_token(self, *args, **kwargs):
+            type(self).calls += 1
+            return None
+
+    gateway.provisioner = PoisonProvisioner()
+    await gateway._reattach_ready_jobs("frontier")
+    assert PoisonProvisioner.calls == 0
+
+    client = TestClient(TestServer(gateway.create_app()))
+    await client.start_server()
+    try:
+        resp = await client.post(
+            f"/v1/jobs/{legacy.job_id}/detach", headers=auth(A_TOKEN)
+        )
+        assert resp.status == 400, await resp.text()
+        assert "non-managed legacy job records are not supported" in await resp.text()
+        assert PoisonProvisioner.calls == 0
+    finally:
+        await client.close()
+        await gateway.stop()

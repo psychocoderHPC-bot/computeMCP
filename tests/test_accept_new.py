@@ -17,7 +17,11 @@ def first_contact(tmp_path, port, *, included=False, policy="accept-new", extra=
     """Keep unrelated settings and a comment next to the opt-in."""
     root = tmp_path / "config.toml"
     source = tmp_path / "system.toml" if included else root
-    header = '[clients.local]\ntoken = "test-token"\ntargets = ["test"]\n'
+    header = (
+        'config-version = 2\n\n'
+        '[clients.local]\ntoken = "test-token"\n'
+        'access = { "test" = {}, "other" = {} }\n'
+    )
     if included:
         root.write_text(f'include = ["{source.name}"]\n{header}')
     source.write_text(
@@ -27,9 +31,11 @@ remote_host = "{LOCALHOST}"
 remote_port = {port}
 host_key_algorithms = ["ssh-ed25519"]
 host_key_check = "{policy}" # retain comment
+native_access = true
 {extra}
 [targets.other]
 host_key_check = "off"
+native_access = true
 '''
     )
     source.chmod(0o600)
@@ -170,3 +176,46 @@ def test_refuses_stale_config(tmp_path):
 def test_known_hosts_remains_authoritative(tmp_path):
     path, _ = first_contact(tmp_path, 22, extra='known_hosts = "trusted-hosts"')
     assert not load_config(path).targets["test"].needs_host_key
+
+def test_pin_host_key_waits_for_shared_entry_config_lock(tmp_path):
+    import fcntl
+    import threading
+
+    path, source = first_contact(tmp_path, 22, included=True)
+    config = load_config(path)
+    lock_path = path.with_name(path.name + ".lock")
+    done = threading.Event()
+    results = []
+    errors = []
+
+    def writer():
+        try:
+            results.append(
+                pin_host_key(
+                    config,
+                    config.targets["test"],
+                    "SHA256:" + "A" * 43,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            done.set()
+
+    handle = open(lock_path, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        thread = threading.Thread(target=writer)
+        thread.start()
+        assert not done.wait(0.3)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        assert done.wait(5)
+        thread.join(5)
+    finally:
+        handle.close()
+    assert not errors, errors
+    assert results[0].targets["test"].host_key_sha256 == "SHA256:" + "A" * 43
+    reloaded = load_config(path)
+    assert reloaded.targets["test"].host_key_sha256 == "SHA256:" + "A" * 43
+    assert lock_path.exists()
+    assert source.exists()

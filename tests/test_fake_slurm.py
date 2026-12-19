@@ -31,6 +31,7 @@ if str(_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(_TEST_DIR))
 
 from fakes.conftest import fake_slurm_ctl, fake_slurm_env  # noqa: E402,F401
+from fakes.slurm_ops import RecordingSlurmHelper  # noqa: E402
 
 
 def _script(tmp_path: Path, name: str = "job.sh", body: str = "#!/bin/bash\necho job\n"):
@@ -343,3 +344,487 @@ def test_scancel_unknown_job_errors(fake_slurm_env):
     proc = env.run("scancel", "999")
     assert proc.returncode == 1
     assert "Invalid job id" in proc.stderr
+
+
+def test_squeue_unknown_job_errors_and_legacy_empty_variant(fake_slurm_env):
+    """Real squeue rejects an unknown/purged -j id with bounded nonzero stderr."""
+    env = fake_slurm_env
+    proc = env.run("squeue", "--noheader", "--jobs", "999")
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert "slurm_load_jobs error: Invalid job id specified" in proc.stderr
+    entries = [e for e in env.read_log() if e.get("command") == "squeue"]
+    assert entries[-1]["exit_code"] == 1
+    assert entries[-1]["result"] == "error"
+
+    # Dedicated fixture variant preserves the legacy empty-success behavior.
+    env.set_squeue_missing_job_mode("empty")
+    legacy = env.run("squeue", "--noheader", "--jobs", "999")
+    assert legacy.returncode == 0
+    assert legacy.stdout == ""
+    assert legacy.stderr == ""
+
+
+def test_fake_real_quirks_node_suffixes_gres_partition_list_and_pipe(
+    fake_slurm_env, tmp_path
+):
+    """Fake rows model real sinfo/squeue shapes without claiming captures."""
+    env = fake_slurm_env
+    env.add_partition(
+        "gpu",
+        nodes=[
+            {
+                "name": "n1",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "idle%",
+                "gpus": 4,
+                "gpu_type": "a100",
+                "gres": "gpu:a100:4(S:0,2)",
+                "features": ["gpu"],
+            },
+            {
+                "name": "n2",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "mixed@",
+                "gpus": 4,
+                "gpu_type": "a100",
+                "gres": "gpu:a100:4(S:0,2)",
+                "features": ["gpu"],
+            },
+            {
+                "name": "n3",
+                "cpus": 96,
+                "memory_mib": 256000,
+                "state": "mixed-",
+                "gpus": 0,
+                "features": ["gpu"],
+            },
+        ],
+        max_time_minutes=60,
+    )
+    sinfo = env.run(
+        "sinfo",
+        "-h",
+        "-N",
+        "-o",
+        "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
+    )
+    assert sinfo.returncode == 0, sinfo.stderr
+    lines = sinfo.stdout.splitlines()
+    assert (
+        "n1|gpu|up|01:00:00|1|idle%|96|256000|"
+        "gpu:a100:4(S:0,2)|gpu" in lines
+    )
+    assert (
+        "n2|gpu|up|01:00:00|1|mixed@|96|256000|"
+        "gpu:a100:4(S:0,2)|gpu" in lines
+    )
+    assert "n3|gpu|up|01:00:00|1|mixed-|96|256000||gpu" in lines
+
+    submitted = env.submit(
+        _script(tmp_path),
+        "--partition",
+        "gpu,cpu",
+        "--job-name",
+        "name|with|pipes",
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    queued = env.run("squeue", "-h", "-o", "%i\x1f%T\x1f%P\x1f%j")
+    assert queued.returncode == 0, queued.stderr
+    fields = queued.stdout.strip().split("\x1f")
+    assert len(fields) == 4
+    assert fields[1:] == ["PENDING", "gpu,cpu", "name|with|pipes"]
+
+
+def test_sacct_zoneless_timestamp_mode_optional_fixture(fake_slurm_env):
+    """Zoneless mode models site-local Slurm rendering under helper TZ=UTC."""
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "500",
+                "State": "COMPLETED",
+                "User": "agent",
+                "JobName": "computemcp-job-1",
+                "Comment": "tok-abc123",
+                "Submit": "2026-12-17T11:59:00Z",
+                "Start": "2026-12-17T12:00:00Z",
+                "End": "2026-12-17T12:10:00Z",
+            }
+        ]
+    )
+    utc = env.run("sacct", "-X", "-n", "-P", "-o", "Submit,Start,End")
+    assert utc.returncode == 0, utc.stderr
+    assert utc.stdout == (
+        "2026-12-17T11:59:00Z|2026-12-17T12:00:00Z|2026-12-17T12:10:00Z\n"
+    )
+
+    env.set_sacct_timestamp_mode("zoneless")
+    local = env.run("sacct", "-X", "-n", "-P", "-o", "Submit,Start,End")
+    assert local.returncode == 0, local.stderr
+    assert local.stdout == (
+        "2026-12-17T11:59:00|2026-12-17T12:00:00|2026-12-17T12:10:00\n"
+    )
+    as_json = env.run("sacct", "--json")
+    payload = json.loads(as_json.stdout)
+    assert payload["jobs"][0]["submit"] == "2026-12-17T11:59:00"
+
+
+def test_squeue_jobs_option_reveals_hidden_partition_and_state(
+    fake_slurm_env, tmp_path
+):
+    """Default squeue hides hidden partitions/states; explicit -j sees them."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    proc = env.submit(
+        _script(tmp_path), "--partition", "secret", "--job-name", "hidden"
+    )
+    assert proc.returncode == 0, proc.stderr
+    job_id, _ = _split_parsable(proc.stdout)
+
+    default = env.run("squeue", "--noheader", "--format", "%i|%T")
+    assert default.returncode == 0, default.stderr
+    assert str(job_id) not in default.stdout
+    explicit = env.run(
+        "squeue",
+        "--noheader",
+        "--jobs",
+        str(job_id),
+        "--all",
+        "--states",
+        "all",
+        "--format",
+        "%i|%T",
+    )
+    assert explicit.returncode == 0, explicit.stderr
+    assert f"{job_id}|PENDING" in explicit.stdout
+
+    env.configure(squeue_hidden_states=["SUSPENDED"])
+    state = env.read_state()
+    state["jobs"][str(job_id)]["state"] = "SUSPENDED"
+    env.queue_path.write_text(json.dumps(state), encoding="utf-8")
+    hidden_state = env.run("squeue", "--noheader", "--format", "%i|%T")
+    assert hidden_state.returncode == 0, hidden_state.stderr
+    assert str(job_id) not in hidden_state.stdout
+    explicit_state = env.run(
+        "squeue",
+        "--noheader",
+        "--jobs",
+        str(job_id),
+        "--all",
+        "--states",
+        "all",
+        "--format",
+        "%i|%T",
+    )
+    assert explicit_state.returncode == 0, explicit_state.stderr
+    assert f"{job_id}|SUSPENDED" in explicit_state.stdout
+
+
+def test_sacct_local_flag_scopes_to_local_cluster(fake_slurm_env):
+    """--local filters accounting rows to the fake's local cluster."""
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "500",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": env.cluster,
+            },
+            {
+                "JobID": "501",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "othercluster",
+            },
+        ]
+    )
+    local = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--local",
+        "-j",
+        "500",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert local.returncode == 0, local.stderr
+    assert local.stdout == "500|RUNNING|%s\n" % env.cluster
+
+    foreign_local = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--local",
+        "-j",
+        "501",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert foreign_local.returncode == 0, foreign_local.stderr
+    assert foreign_local.stdout == ""
+
+    explicit = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--clusters=othercluster",
+        "-j",
+        "501",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert explicit.returncode == 0, explicit.stderr
+    assert explicit.stdout == "501|RUNNING|othercluster\n"
+
+def test_sinfo_cluster_filter_scopes_configured_partitions(fake_slurm_env):
+    env = fake_slurm_env
+    env.add_partition(
+        "local", nodes=[{"name": "n1"}], cluster=env.cluster
+    )
+    env.add_partition(
+        "remote", nodes=[{"name": "n2"}], cluster="othercluster"
+    )
+    both = env.run("sinfo", "-h", "-N", "-o", "%N|%P")
+    assert both.returncode == 0, both.stderr
+    assert "n1|local" in both.stdout
+    assert "n2|remote" in both.stdout
+
+    remote = env.run(
+        "sinfo", "-h", "-N", "-o", "%N|%P", "--clusters=othercluster"
+    )
+    assert remote.returncode == 0, remote.stderr
+    assert remote.stdout.strip() == "n2|remote"
+    missing = env.run(
+        "sinfo", "-h", "-N", "-o", "%N|%P", "--clusters=missing"
+    )
+    assert missing.returncode == 0, missing.stderr
+    assert missing.stdout == ""
+
+
+def test_sinfo_hidden_partition_requires_all_flag(fake_slurm_env):
+    """sinfo hides hidden partitions unless -a/--all (or explicit -p) is used."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    default = env.run("sinfo", "-h", "-N", "-o", "%N|%P")
+    assert default.returncode == 0, default.stderr
+    assert "secret" not in default.stdout
+    all_rows = env.run("sinfo", "-h", "-N", "-a", "-o", "%N|%P")
+    assert all_rows.returncode == 0, all_rows.stderr
+    assert "n1|secret" in all_rows.stdout
+    long_all = env.run("sinfo", "-h", "-N", "--all", "-o", "%N|%P")
+    assert long_all.returncode == 0, long_all.stderr
+    assert "n1|secret" in long_all.stdout
+    explicit = env.run("sinfo", "-h", "-N", "-p", "secret", "-o", "%N|%P")
+    assert explicit.returncode == 0, explicit.stderr
+    assert "n1|secret" in explicit.stdout
+
+
+def test_squeue_all_reveals_hidden_partition_without_jobs_filter(
+    fake_slurm_env, tmp_path
+):
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    script = tmp_path / "hidden.sh"
+    script.write_text("#!/bin/bash\ntrue\n", encoding="utf-8")
+    proc = env.submit(script, "--partition", "secret", "--job-name", "hidden")
+    assert proc.returncode == 0, proc.stderr
+    job_id, _ = _split_parsable(proc.stdout)
+    default = env.run("squeue", "--noheader", "--format", "%i|%P")
+    assert default.returncode == 0, default.stderr
+    assert str(job_id) not in default.stdout
+    all_rows = env.run(
+        "squeue", "--noheader", "--all", "--format", "%i|%P"
+    )
+    assert all_rows.returncode == 0, all_rows.stderr
+    assert f"{job_id}|secret" in all_rows.stdout
+
+
+def test_sacct_starttime_and_endtime_filter_rows(fake_slurm_env):
+    import datetime
+
+    env = fake_slurm_env
+    now = datetime.datetime(
+        2026, 12, 17, 13, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    env.set_clock_epoch(now.timestamp())
+
+    def stamp(minutes):
+        return (now + datetime.timedelta(minutes=minutes)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "700",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-120),
+                "Start": stamp(-115),
+                "End": stamp(-90),
+            },
+            {
+                "JobID": "701",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-65),
+                "Start": stamp(-55),
+                "End": stamp(-30),
+            },
+            {
+                "JobID": "702",
+                "State": "COMPLETED",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(15),
+                "Start": stamp(25),
+                "End": stamp(35),
+            },
+            {
+                "JobID": "703",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": env.cluster,
+                "Submit": stamp(-40),
+                "Start": stamp(-35),
+                "End": "",
+            },
+        ]
+    )
+    windowed = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        "agent",
+        "--starttime=2026-12-17T12:00:00Z",
+        "--endtime=2026-12-17T13:00:00Z",
+        "--format=JobID,State",
+    )
+    assert windowed.returncode == 0, windowed.stderr
+    assert windowed.stdout.splitlines() == ["701|COMPLETED", "703|RUNNING"]
+
+    relative = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        "agent",
+        "-S",
+        "now-1hours",
+        "-E",
+        "now",
+        "--format=JobID",
+    )
+    assert relative.returncode == 0, relative.stderr
+    assert relative.stdout.splitlines() == ["701", "703"]
+
+
+def test_sacct_cluster_aliases_union_lists_and_repeats(fake_slurm_env):
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "800",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c1",
+            },
+            {
+                "JobID": "801",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c2",
+            },
+            {
+                "JobID": "802",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "c3",
+            },
+        ]
+    )
+    cases = (
+        ["--clusters=c1,c2"],
+        ["--cluster=c1", "-M", "c2"],
+        ["-M", "c1,c2", "--clusters=c2"],
+    )
+    for argv in cases:
+        result = env.run(
+            "sacct",
+            "-X",
+            "-n",
+            "-P",
+            *argv,
+            "-u",
+            "agent",
+            "--format=JobID,Cluster",
+        )
+        assert result.returncode == 0, (argv, result.stderr)
+        assert result.stdout.splitlines() == ["800|c1", "801|c2"], argv
+
+
+def test_sacctmgr_clusters_plural_normalizes_to_cluster_filter(fake_slurm_env):
+    env = fake_slurm_env
+    env.add_association("proj", "normal", user="agent", cluster="c1")
+    env.add_association("proj", "normal", user="agent", cluster="c2")
+    by_option = env.run(
+        "sacctmgr",
+        "-n",
+        "-P",
+        "--clusters=c1",
+        "show",
+        "assoc",
+        "where",
+        "user=agent",
+        "format=Account,Cluster",
+    )
+    assert by_option.returncode == 0, by_option.stderr
+    assert by_option.stdout.splitlines() == ["proj|c1"]
+    by_where = env.run(
+        "sacctmgr",
+        "-n",
+        "-P",
+        "show",
+        "assoc",
+        "where",
+        "user=agent",
+        "clusters=c2",
+        "format=Account,Cluster",
+    )
+    assert by_where.returncode == 0, by_where.stderr
+    assert by_where.stdout.splitlines() == ["proj|c2"]
+
+
+def test_recording_helper_supports_attach_detach_capabilities(tmp_path):
+    helper = RecordingSlurmHelper(root=tmp_path / "helper")
+    assert {"ATTACH", "DETACH"} <= set(helper.capabilities)
+    for op in ("ATTACH", "DETACH"):
+        helper.set_result(op, records=[{"op": op.lower()}])
+        request = {"request_id": "req-" + op.lower(), "op": op}
+        response = helper.handle_json(request)
+        assert response["status"] == "ok", response
+        assert response["records"] == [{"op": op.lower()}]
+        assert response["parser_version"] == (
+            "computemcp-provision-" + op.lower() + "-v1"
+        )
+        proc = helper.run(
+            {"request_id": "proc-" + op.lower(), "op": op}
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout.decode("utf-8"))["status"] == "ok"

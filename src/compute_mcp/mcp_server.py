@@ -10,25 +10,252 @@ MCP Python SDK (v2 ``MCPServer``) with stdio transport.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import fnmatch
 import json as _json
+import math
 import os
 import posixpath
+import re
 import sys
-from typing import Any, IO
+import urllib.parse
+from contextvars import ContextVar
+from typing import Any, IO, Literal
 
 import aiohttp
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import StrictInt
+
+from .slurm_cli import (
+    InterfaceError,
+    build_diagnose_body,
+    build_draft_body,
+    build_inspection_body,
+    build_plan_body,
+    build_sbatch_test_body,
+    attach_multi_node_scope,
+    multi_node_scope_notice,
+    parse_gateway_error_payload,
+    validate_target_selector,
+)
+from .slurm_policy import PolicyError
 
 DEFAULT_TIMEOUT = 60.0
 EXEC_TIMEOUT_PADDING = 30.0
 # Extra slack on top of a job-wait deadline so the MCP client does not time out
 # before the gateway's bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
+# Must match the gateway's bounded job-wait deadline.
+JOB_WAIT_MAX_TIMEOUT = 86400.0
 # One public message for an unknown job and another client's job.
 JOB_NOT_FOUND_TEXT = "job not found"
+
+# Tool names exposed by build_server(); listed in the CLI help epilog.
+MCP_TOOL_NAMES: tuple[str, ...] = (
+    "computeMCP_targets",
+    "computeMCP_status",
+    "computeMCP_exec",
+    "computeMCP_job_start",
+    "computeMCP_job_preview",
+    "computeMCP_slurm",
+    "computeMCP_target_draft",
+    "computeMCP_job_test",
+    "computeMCP_job_diagnose",
+    "computeMCP_job_list",
+    "computeMCP_job_status",
+    "computeMCP_job_wait",
+    "computeMCP_job_stop",
+    "computeMCP_session_create",
+    "computeMCP_session_write",
+    "computeMCP_session_read",
+    "computeMCP_session_resize",
+    "computeMCP_session_close",
+    "computeMCP_sessions",
+    "computeMCP_file_read",
+    "computeMCP_file_read_base64",
+    "computeMCP_file_write",
+    "computeMCP_file_list",
+    "computeMCP_file_stat",
+    "computeMCP_file_mkdir",
+    "computeMCP_file_remove",
+    "computeMCP_file_rename",
+    "computeMCP_file_upload",
+    "computeMCP_file_upload_tree",
+    "computeMCP_file_download",
+    "computeMCP_file_chmod",
+)
+
+
+class GatewayRequestError(RuntimeError):
+    """Gateway HTTP error carrying status and bounded response text."""
+
+    def __init__(self, method: str, path: str, status: int, text: str) -> None:
+        self.method = method
+        self.path = path
+        self.status = int(status)
+        self.text = text
+        super().__init__(
+            f"gateway {method} {path} failed with {status}: {text[:500]}"
+        )
+
+
+class GatewayToolError(ToolError):
+    """Stable structured error surfaced by the new Slurm MCP tools."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        retry_after: int | None = None,
+        *,
+        path: str | None = None,
+        reason: str | None = None,
+        correlation_id: str | None = None,
+    ) -> None:
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+        self.path = path
+        self.reason = reason
+        self.correlation_id = correlation_id
+        super().__init__(_json.dumps(self.to_dict(), sort_keys=True))
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "code": self.code,
+            "message": self.message,
+        }
+        if self.retry_after is not None:
+            payload["retry_after"] = self.retry_after
+        if self.path is not None:
+            payload["path"] = self.path
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        if self.correlation_id is not None:
+            payload["correlation_id"] = self.correlation_id
+        return payload
+
+
+def _gateway_tool_error_from_payload(
+    payload: dict[str, object],
+    *,
+    default_code: str = "gateway_error",
+    default_message: str = "gateway error",
+) -> GatewayToolError:
+    retry = payload.get("retry_after")
+    retry_after = (
+        retry
+        if isinstance(retry, int) and not isinstance(retry, bool)
+        else None
+    )
+    path = payload.get("path")
+    reason = payload.get("reason")
+    correlation = payload.get("correlation_id")
+    return GatewayToolError(
+        str(payload.get("code", default_code)),
+        str(payload.get("message", default_message)),
+        retry_after,
+        path=path if isinstance(path, str) and path else None,
+        reason=reason if isinstance(reason, str) and reason else None,
+        correlation_id=(
+            correlation
+            if isinstance(correlation, str) and correlation
+            else None
+        ),
+    )
+
+
+def _interface_error_payload(exc: BaseException) -> dict[str, object]:
+    if isinstance(exc, InterfaceError):
+        return exc.to_dict()
+    if isinstance(exc, PolicyError):
+        return exc.to_dict()
+    raise exc
+
+
+def _local_validate(fn):
+    try:
+        return fn()
+    except (InterfaceError, PolicyError) as exc:
+        payload = _interface_error_payload(exc)
+        raise _gateway_tool_error_from_payload(
+            payload,
+            default_code="invalid_request",
+            default_message="invalid request",
+        ) from None
+
+
+# One URL path identifier: target names share the gateway's target grammar;
+# job and session ids use the safe single-segment gateway identifiers (token
+# URL-safe session ids may begin with '-' or '_').  Slashes, query markers,
+# percent escapes, whitespace, control characters and dot segments are rejected
+# before any URL is built.
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
+
+
+def _quote_path_segment(value: object, field: str = "id") -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or not _PATH_SEGMENT_RE.fullmatch(value)
+    ):
+        raise InterfaceError(
+            "invalid_request", f"'{field}' must be a single path identifier"
+        )
+    return urllib.parse.quote(value, safe="")
+
+
+def _quote_target_segment(value: object, field: str = "target") -> str:
+    selector = validate_target_selector(value, field)
+    return urllib.parse.quote(selector, safe="")
+
+
+def _reject_shared_selector(
+    field: str, value: object, supplied: frozenset[str]
+) -> None:
+    if value is not None or field in supplied:
+        raise InterfaceError(
+            "invalid_request",
+            f"'{field}' is not accepted for kind='shared'; shared jobs use "
+            "the pinned shared queue and default environment",
+        )
+
+
+async def _request_structured(
+    client: Any,
+    method: str,
+    path: str,
+    *,
+    json: Any = None,
+    params: dict | None = None,
+    timeout: float | None = None,
+) -> Any:
+    try:
+        return await client.request(
+            method, path, json=json, params=params, timeout=timeout
+        )
+    except GatewayRequestError as exc:
+        payload = parse_gateway_error_payload(exc.status, exc.text)
+        raise _gateway_tool_error_from_payload(
+            payload, default_code="gateway_error"
+        ) from None
+    except RuntimeError as exc:
+        matched = re.search(r"failed with (\d+):\s*(.*)", str(exc), re.S)
+        if matched:
+            payload = parse_gateway_error_payload(
+                int(matched.group(1)), matched.group(2)
+            )
+            raise _gateway_tool_error_from_payload(
+                payload, default_code="gateway_error"
+            ) from None
+        raise GatewayToolError(
+            "gateway_unavailable", "gateway request failed"
+        ) from None
 
 
 def _split_route_job(result: Any) -> Any:
@@ -90,8 +317,8 @@ class GatewayClient:
             ) as response:
                 text = await response.text()
                 if response.status >= 400:
-                    raise RuntimeError(
-                        f"gateway {method} {path} failed with {response.status}: {text[:500]}"
+                    raise GatewayRequestError(
+                        method, path, response.status, text
                     )
                 if not text:
                     return {}
@@ -366,6 +593,123 @@ def _client_from_env() -> GatewayClient:
     return GatewayClient(url, token)
 
 
+_SUPPLIED_FIELDS: ContextVar[frozenset[str]] = ContextVar(
+    "compute_mcp_supplied_fields", default=frozenset()
+)
+
+
+def _take_supplied_fields() -> frozenset[str]:
+    """Return then clear the raw tool argument keys supplied by the caller."""
+    supplied = _SUPPLIED_FIELDS.get()
+    _SUPPLIED_FIELDS.set(frozenset())
+    return supplied
+
+
+def _install_presence_tracking(
+    server: MCPServer, names: tuple[str, ...]
+) -> None:
+    """Record which tool arguments were explicitly supplied before validation.
+
+    The MCP SDK validates arguments into a Pydantic model and passes every
+    field (including unset defaults) to the tool function.  Wrapping the
+    metadata validator preserves the caller's key set so explicit JSON null is
+    forwarded instead of being collapsed into an omitted field.
+    """
+    for name in names:
+        tool = server._tool_manager.get_tool(name)
+        if tool is None:  # pragma: no cover - registration guard
+            continue
+        metadata = tool.fn_metadata
+        original = metadata.validate_arguments
+
+        def make_validator(orig):
+            def validate_arguments(arguments):
+                supplied = frozenset(arguments.keys())
+                result = orig(arguments)
+                _SUPPLIED_FIELDS.set(supplied)
+                return result
+
+            return validate_arguments
+
+        object.__setattr__(
+            metadata, "validate_arguments", make_validator(original)
+        )
+
+
+def _close_tool_schemas(server: MCPServer, names: tuple[str, ...]) -> None:
+    """Make the new Slurm tool argument models reject unknown extra fields."""
+    from pydantic import ConfigDict
+
+    for name in names:
+        tool = server._tool_manager.get_tool(name)
+        if tool is None:  # pragma: no cover - registration guard
+            continue
+        model = tool.fn_metadata.arg_model
+        model.model_config = ConfigDict(
+            extra="forbid", arbitrary_types_allowed=True
+        )
+        model.model_rebuild(force=True)
+        schema = model.model_json_schema(by_alias=True)
+        schema["additionalProperties"] = False
+        tool.parameters = schema
+
+
+# Host-visible tool semantics: (read_only, destructive).  Read-only inspection/
+# preview/test/diagnose tools never mutate remote state; stop, exec, write,
+# remove, upload and close may destroy or overwrite state.
+_TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
+    "computeMCP_targets": (True, False),
+    "computeMCP_status": (True, False),
+    "computeMCP_exec": (False, True),
+    "computeMCP_job_start": (False, False),
+    "computeMCP_job_preview": (True, False),
+    "computeMCP_slurm": (True, False),
+    "computeMCP_target_draft": (False, False),
+    "computeMCP_job_test": (True, False),
+    "computeMCP_job_diagnose": (True, False),
+    "computeMCP_job_list": (True, False),
+    "computeMCP_job_status": (True, False),
+    "computeMCP_job_wait": (True, False),
+    "computeMCP_job_stop": (False, True),
+    "computeMCP_session_create": (False, False),
+    "computeMCP_session_write": (False, True),
+    "computeMCP_session_read": (False, False),
+    "computeMCP_session_resize": (False, False),
+    "computeMCP_session_close": (False, True),
+    "computeMCP_sessions": (True, False),
+    "computeMCP_file_read": (True, False),
+    "computeMCP_file_read_base64": (True, False),
+    "computeMCP_file_write": (False, True),
+    "computeMCP_file_list": (True, False),
+    "computeMCP_file_stat": (True, False),
+    "computeMCP_file_mkdir": (False, False),
+    "computeMCP_file_remove": (False, True),
+    "computeMCP_file_rename": (False, True),
+    "computeMCP_file_upload": (False, True),
+    "computeMCP_file_upload_tree": (False, True),
+    "computeMCP_file_download": (False, False),
+    "computeMCP_file_chmod": (False, True),
+}
+
+
+def _apply_tool_annotations(
+    server: MCPServer, semantics: dict[str, tuple[bool, bool]]
+) -> None:
+    """Attach read-only/destructive hints to every registered MCP tool."""
+    for name, (read_only, destructive) in semantics.items():
+        tool = server._tool_manager.get_tool(name)
+        if tool is None:  # pragma: no cover - registration guard
+            continue
+        object.__setattr__(
+            tool,
+            "annotations",
+            ToolAnnotations(
+                readOnlyHint=read_only,
+                destructiveHint=destructive,
+            ),
+        )
+
+
 def build_server(client: GatewayClient) -> MCPServer:
     mcp = MCPServer(
         "computeMCP",
@@ -463,8 +807,17 @@ def build_server(client: GatewayClient) -> MCPServer:
         container is the configured `container_user` (default `ubuntu`), which is
         distinct from the route-host `user`; the status payload does not echo
         either account.
+
+        Authorized Slurm capabilities are exposed additively under
+        `slurm_capabilities` (visible queue profiles, inspection operations,
+        draft/test grants, helper protocol and policy revision). A missing
+        capability never grants access and is not permission to retry a real
+        submission with optional flags removed.
         """
-        return await client.request("GET", f"/v1/targets/{target}")
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
+        return await client.request("GET", f"/v1/targets/{selector}")
 
     @mcp.tool()
     async def computeMCP_exec(
@@ -513,46 +866,385 @@ def build_server(client: GatewayClient) -> MCPServer:
         root_mode: str | None = None,
         clean_home: str | None = None,
         request_id: str | None = None,
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
     ) -> dict:
         """Start or submit a job on a target.
 
-        `kind="shared"` gets or creates the target's single shared job. Any
-        authorized client may start it, concurrent calls converge on one
-        job_id, and a settings conflict returns the existing job instead of
-        replacing it.
+        `kind="shared"` gets or creates the target's single shared job on the
+        pinned shared queue and default environment. Attach/use requires the
+        `shared-use` grant with the named environment grant on that queue;
+        creation additionally requires `shared-create` and positive target and
+        queue allowances. A client with those grants may start the shared job,
+        concurrent calls converge on one job_id, and a settings conflict
+        returns the existing job instead of replacing it. `queue` and
+        `walltime` are rejected locally for shared jobs because the shared plan
+        is pinned.
 
         `kind="private"` submits one private Slurm job owned by this client
         and consumes one quota slot; it is rejected on a non-Slurm target.
+        `target` may be a physical target name or a granted locked preset
+        alias. Alias selectors work only for private preview/submit; shared
+        jobs, tests, inspection, drafts and admin operations deny aliases.
+        Locked fields must be omitted or supplied once with the same
+        normalized value; a conflict returns `preset_locked` with the safe
+        canonical path. There is no separate `preset` tool argument.
 
         `overrides` maps to the gateway's allocation overrides (`--set`).
+        Known keys are retained with their explicitly supplied value and type
+        (including null, boolean, float and container values), which are
+        forwarded to the gateway so lock-aware validation returns
+        `preset_locked` with its safe `path`/`reason` (`invalid_value` or
+        `unsupported_precision`) or the gateway's normal validation error
+        instead of silently omitting them. Unknown override keys are rejected.
+        A multi-node allocation reserves all requested nodes, but computeMCP
+        launches the container and relay on the first allocated node only;
+        per-node container steps and system MPI are deferred (the allocation
+        still charges all requested nodes).
+        Optional `queue` and `environment` select an authorized managed queue
+        and queue-local environment on a config v2 canonical target; optional
+        `walltime` requests a managed duration. Omitting all selectors keeps
+        only the base job fields and lets the gateway apply target defaults.
         `root_mode` is `fakeroot` or `clean`. `clean_home` selects a home
         subdirectory for a private job. `request_id` is an idempotency key.
+        Queues and environments hidden from this client return the same
+        not-found error as names that do not exist.
 
         The result reports route state separately from job state: for a shared
         start the response carries `route` (`open`/`absent`), `route_state`,
         `job` and `job_state`. A successful submit can return a job that is
         still `pending`; use computeMCP_job_wait instead of resubmitting.
         The target route must already be open; neither shared nor private
-        start opens a connection or accepts a second factor.
+        start opens a connection or accepts a second factor. New route errors
+        carry a stable code and safe message; shared/private submissions on a
+        managed config v2 target never honor raw or nested parameters.
         """
+        supplied = _take_supplied_fields()
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
-        body: dict[str, Any] = {}
-        if overrides:
-            body["set"] = overrides
-        if root_mode:
-            body["root_mode"] = root_mode
+        supplied = supplied - {"target", "kind"}
         if kind == "shared":
-            result = await client.request(
-                "POST", f"/v1/targets/{target}/shared", json=body or None
+            supplied = supplied - {"clean_home", "request_id"}
+            _local_validate(
+                lambda: _reject_shared_selector("queue", queue, supplied)
             )
-            return _split_route_job(result)
-        if clean_home:
-            body["clean_home"] = clean_home
-        if request_id:
-            body["request_id"] = request_id
-        return await client.request(
-            "POST", f"/v1/targets/{target}/sbatch", json=body or None
+            _local_validate(
+                lambda: _reject_shared_selector("walltime", walltime, supplied)
+            )
+        body = _local_validate(
+            lambda: build_plan_body(
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home if kind == "private" else None,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                request_id=request_id if kind == "private" else None,
+                supplied=supplied,
+                preserve_overrides=True,
+            )
+        )
+        requested_nodes = (
+            overrides.get("nodes")
+            if isinstance(overrides, dict)
+            else None
+        )
+        if kind == "shared":
+            result = await _request_structured(
+                client, "POST", f"/v1/targets/{selector}/shared", json=body
+            )
+            result = _split_route_job(result)
+            nodes = requested_nodes
+            if isinstance(result, dict):
+                job = result.get("job")
+                resources = (
+                    job.get("resources") if isinstance(job, dict) else None
+                )
+                if nodes is None:
+                    nodes = (
+                        job.get("nodes")
+                        if isinstance(job, dict)
+                        else None
+                    )
+                if nodes is None and isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+            return attach_multi_node_scope(result, nodes)
+        result = await _request_structured(
+            client, "POST", f"/v1/targets/{selector}/sbatch", json=body
+        )
+        nodes = requested_nodes
+        if isinstance(result, dict):
+            if nodes is None:
+                nodes = result.get("nodes")
+            resources = result.get("resources")
+            if nodes is None and isinstance(resources, dict):
+                nodes = resources.get("nodes")
+        return attach_multi_node_scope(result, nodes)
+
+    @mcp.tool()
+    async def computeMCP_job_preview(
+        target: str,
+        kind: str = "private",
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        overrides: dict[str, Any] | None = None,
+        root_mode: str | None = None,
+        clean_home: str | None = None,
+    ) -> dict:
+        """Preview a managed allocation without reserving or submitting it.
+
+        Returns the gateway's sanitized preview: effective queue and
+        environment selection, resolved resources, duration, rendered
+        sbatch/srun arguments, remaining quota and origin of defaults. A
+        multi-node preview reserves all requested nodes; the container and
+        relay launch on the first allocated node only (per-node container steps
+        and system MPI are deferred). Optional
+        `queue`/`environment`/`walltime` select a managed config v2 target;
+        omitting them previews the target defaults without selector fields.
+        `kind` must be
+        `private` or `shared`. A preview never opens a route, allocates
+        capacity, creates a job or changes configuration. Queue-local
+        environments are resolved by the gateway policy; hidden names are
+        indistinguishable from absent ones.
+
+        `target` may be a physical target name or a granted locked preset
+        alias. Only private preview/submit accepts alias selectors; a shared
+        alias preview is denied by the gateway. Omitted fields stay omitted
+        while explicitly supplied null values are forwarded for lock
+        checking; locked fields must be omitted or match once after native
+        normalization, otherwise `preset_locked` returns the canonical path.
+        Additive preview fields (`selector`, `physical_target`, `preset`,
+        `preset_locks`, binding/lock digests and `budgets`) pass through when
+        the gateway provides them. There is no `preset` tool argument.
+        """
+        supplied = _take_supplied_fields()
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
+        if kind not in ("private", "shared"):
+            raise ValueError("kind must be 'private' or 'shared'")
+        body = _local_validate(
+            lambda: build_plan_body(
+                overrides=overrides,
+                root_mode=root_mode,
+                clean_home=clean_home,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                kind=kind,
+                supplied=supplied,
+                preserve_overrides=True,
+            )
+        )
+        result = await _request_structured(
+            client, "POST", f"/v1/targets/{selector}/preview", json=body
+        )
+        requested_nodes = (
+            overrides.get("nodes")
+            if isinstance(overrides, dict)
+            else None
+        )
+        nodes = requested_nodes
+        if isinstance(result, dict):
+            planned = result.get("planned")
+            plan = planned.get("plan") if isinstance(planned, dict) else None
+            if nodes is None and isinstance(plan, dict):
+                nodes = plan.get("nodes")
+            if nodes is None:
+                resources = result.get("resources")
+                if isinstance(resources, dict):
+                    nodes = resources.get("nodes")
+            if nodes is None:
+                nodes = result.get("nodes")
+        return attach_multi_node_scope(result, nodes)
+
+    @mcp.tool()
+    async def computeMCP_slurm(
+        target: str,
+        operation: Literal[
+            "partitions",
+            "jobs",
+            "accounting",
+            "diagnose",
+            "discover_partitions",
+            "own_associations",
+        ],
+        queue: str | None = None,
+        environment: str | None = None,
+        job_id: str | None = None,
+        partition: str | None = None,
+        cursor: str | None = None,
+    ) -> dict:
+        """Run one closed, read-only managed Slurm inspection operation.
+
+        Requires a config-version = 2 canonical Slurm target. `operation` is a
+        closed enum. `queue` is always a configured queue
+        alias filter (never a physical partition name); `partition` is always
+        a physical Slurm partition name or inventory selector and is accepted
+        only by `discover_partitions` and `own_associations`. Any selector not
+        listed for the chosen operation is rejected locally:
+          - `partitions`: configured queue capacity, node states and effective
+            caps; optional `queue` configured-alias filter;
+          - `jobs`: caller-visible managed jobs enriched only from verified
+            matches; optional `queue` configured-alias filter;
+          - `accounting`: selected accounting fields for one owned `job_id`; no
+            `queue` or `partition` filter;
+          - `diagnose`: projected state/reason/estimate for one owned `job_id`;
+            no `queue` or `partition` filter;
+          - `discover_partitions`: authorized physical partition inventory
+            addressed by physical Slurm partition names; optional `partition`
+            filter (not a queue alias);
+          - `own_associations`: authorized own billing associations for a
+            physical `partition` when the operator granted
+            `own-associations`; optional `partition` filter (not a queue
+            alias).
+
+        Optional `environment` filters v2 inventory/accounting views to one
+        permitted queue-local environment; hidden names are not disclosed.
+        `cursor` continues a paginated result and is bound to the caller,
+        filter and policy revision. Responses are sanitized rows with
+        unavailable/stale/zero-capacity flags; hidden records are
+        indistinguishable from absent ones. This tool never runs a host
+        command and never exposes raw scheduler text. Preset aliases are not
+        accepted for raw inspection; use a physical target name here.
+        """
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
+        body = _local_validate(
+            lambda: build_inspection_body(
+                operation,
+                queue=queue,
+                environment=environment,
+                job_id=job_id,
+                partition=partition,
+                cursor=cursor,
+            )
+        )
+        return await _request_structured(
+            client, "POST", f"/v1/targets/{selector}/slurm", json=body
+        )
+
+    @mcp.tool()
+    async def computeMCP_target_draft(
+        source_target: str,
+        partition: str,
+        name: str,
+        overrides: dict[str, Any] | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        association: dict[str, Any] | None = None,
+        previous: str | dict[str, Any] | None = None,
+    ) -> dict:
+        """Generate an offline, immutable draft target for a physical partition.
+
+        Drafts are generated deterministically by the gateway from a sanitized
+        template using authorized discovery inventory; no live configuration
+        is written and no scheduler job is submitted. Drafts require a
+        config-version = 2 canonical Slurm source target; optional
+        `environment` selects a permitted source environment.
+        `association` is a closed selector object with one of
+        `account`/`use-site-account` and one of `qos`/`use-site-qos`.
+        `previous` is a prior draft id (or `{draft_id, revision}` reference)
+        for a new immutable revision. Redacted host/key references stay marked
+        incomplete; full operator export is a local operator command, never an
+        MCP tool.
+        """
+        selector = _local_validate(
+            lambda: _quote_target_segment(source_target, "source_target")
+        )
+        body = _local_validate(
+            lambda: build_draft_body(
+                partition,
+                name,
+                overrides=overrides,
+                environment=environment,
+                walltime=walltime,
+                association=association,
+                previous=previous,
+            )
+        )
+        return await _request_structured(
+            client,
+            "POST",
+            f"/v1/targets/{selector}/drafts",
+            json=body,
+        )
+
+    @mcp.tool()
+    async def computeMCP_job_test(
+        target: str,
+        draft_id: str | None = None,
+        revision: StrictInt | None = None,
+        queue: str | None = None,
+        environment: str | None = None,
+        walltime: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict:
+        """Run a dedicated scheduler `--test-only` validation (never submits).
+
+        Supply exactly one selector form: either both `draft_id` and
+        `revision`, or a configured `queue` with optional `environment`,
+        `walltime` and typed `overrides`. Mixed payloads (including a draft
+        selector with `environment`) and unknown fields are rejected locally
+        and at the gateway. The response reports `status`
+        (`passed`/`rejected`/`inconclusive`/`unsupported`), `tested_at`,
+        `estimated_start` (epoch or null) and `estimate_status`
+        (`parsed`/`absent`/`unparseable`/`unknown`), `plan_digest` and
+        sanitized `diagnostics`; `submitted`,
+        `resources_allocated` and `authorization_guaranteed` are always false
+        and no job id is ever returned. A successful check is not a
+        submission grant; call computeMCP_job_preview/start separately under
+        the approved managed policy.
+        """
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
+        body = _local_validate(
+            lambda: build_sbatch_test_body(
+                draft_id=draft_id,
+                revision=revision,
+                queue=queue,
+                environment=environment,
+                walltime=walltime,
+                overrides=overrides,
+            )
+        )
+        return await _request_structured(
+            client, "POST", f"/v1/targets/{selector}/sbatch-test", json=body
+        )
+
+    @mcp.tool()
+    async def computeMCP_job_diagnose(
+        job_id: str, environment: str | None = None
+    ) -> dict:
+        """Diagnose an owned managed job without cancelling or resubmitting it.
+
+        Returns projected `state`, raw sanitized `reason` code,
+        `estimated_start` (may be null), `observed_at`, `unavailable`/`stale`
+        flags and a safe `suggestion`. Optional `environment` filters a
+        schema-3/4 job by its queue-local environment; a different or hidden
+        environment returns the same not-found answer as an absent job. A
+        foreign job id and an unknown job id return the identical not-found
+        error; this tool never exposes another principal's job or account data
+        and never starts a diagnostic job.
+        """
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        body = _local_validate(
+            lambda: build_diagnose_body(environment=environment)
+        )
+        return await _request_structured(
+            client,
+            "POST",
+            f"/v1/jobs/{segment}/diagnose",
+            json=body,
         )
 
     @mcp.tool()
@@ -572,7 +1264,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         A job belonging to another client and an unknown job id return the
         same `job not found` error.
         """
-        return await client.job_request("GET", f"/v1/jobs/{job_id}")
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        return await client.job_request("GET", f"/v1/jobs/{segment}")
 
     @mcp.tool()
     async def computeMCP_job_wait(job_id: str, timeout: float = 30.0) -> dict:
@@ -582,9 +1277,21 @@ def build_server(client: GatewayClient) -> MCPServer:
         again instead of resubmitting. Prefer this over polling
         computeMCP_job_status in a loop.
         """
+        if (
+            not math.isfinite(timeout)
+            or timeout < 0
+            or timeout > JOB_WAIT_MAX_TIMEOUT
+        ):
+            raise ValueError(
+                "timeout must be a finite number between 0 and "
+                f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
+            )
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
         return await client.job_request(
             "GET",
-            f"/v1/jobs/{job_id}",
+            f"/v1/jobs/{segment}",
             params={"wait": "true", "timeout": timeout},
             timeout=timeout + JOB_WAIT_MARGIN,
         )
@@ -597,7 +1304,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         operator. Repeated requests are safe. A foreign and an unknown id
         return the same `job not found` error.
         """
-        return await client.job_request("POST", f"/v1/jobs/{job_id}/cancel")
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        return await client.job_request("POST", f"/v1/jobs/{segment}/cancel")
 
     @mcp.tool()
     async def computeMCP_session_create(
@@ -633,8 +1343,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"data": data}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "POST", f"/v1/sessions/{session_id}/write", json=body
+            "POST", f"/v1/sessions/{segment}/write", json=body
         )
 
     @mcp.tool()
@@ -655,9 +1368,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
             "POST",
-            f"/v1/sessions/{session_id}/read",
+            f"/v1/sessions/{segment}/read",
             json=body,
             # allow the gateway to hold the HTTP request while we wait
             timeout=(wait + 15) if wait else None,
@@ -674,8 +1390,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"columns": columns, "rows": rows}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "POST", f"/v1/sessions/{session_id}/resize", json=body
+            "POST", f"/v1/sessions/{segment}/resize", json=body
         )
 
     @mcp.tool()
@@ -687,8 +1406,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         `job_id`, when supplied, must match the session's job.
         """
         params = {"job_id": job_id} if job_id else None
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "DELETE", f"/v1/sessions/{session_id}", params=params
+            "DELETE", f"/v1/sessions/{segment}", params=params
         )
 
     @mcp.tool()
@@ -916,17 +1638,53 @@ def build_server(client: GatewayClient) -> MCPServer:
             json={"path": path, "mode": mode},
         )
 
+    _close_tool_schemas(
+        mcp,
+        (
+            "computeMCP_status",
+            "computeMCP_job_start",
+            "computeMCP_job_preview",
+            "computeMCP_slurm",
+            "computeMCP_target_draft",
+            "computeMCP_job_test",
+            "computeMCP_job_diagnose",
+        ),
+    )
+    _install_presence_tracking(
+        mcp,
+        (
+            "computeMCP_job_start",
+            "computeMCP_job_preview",
+        ),
+    )
+    _apply_tool_annotations(mcp, _TOOL_SEMANTICS)
     return mcp
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        prog="computeMCP-mcp",
+        description=(
+            "Run the computeMCP MCP server over stdio. It reads "
+            "COMPUTEMCP_GATEWAY and COMPUTEMCP_TOKEN from the environment and "
+            "speaks MCP on stdin/stdout to the authenticated gateway."
+        ),
+        epilog="Available tools:\n  " + "\n  ".join(MCP_TOOL_NAMES),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    # argparse handles -h/--help (exit 0) and rejects unknown arguments (exit 2).
+    build_parser().parse_args(argv)
     client = _client_from_env()
     mcp = build_server(client)
     try:
         mcp.run("stdio")
     finally:
         asyncio.run(client.close())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

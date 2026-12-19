@@ -2,15 +2,21 @@
 #
 # SPDX-License-Identifier: ISC
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from compute_mcp.handshake import (
     BEGIN_MARK,
     END_MARK,
+    HandshakeError,
     _mcp_snippet,
     _parse_system,
     _render_env_file,
     _update_bashrc,
+    _write_env_file,
+    _validate_system_targets,
 )
 
 
@@ -50,6 +56,104 @@ def test_mcp_snippet_is_valid_json_fragment():
     assert parsed["compute"]["environment"]["COMPUTEMCP_TOKEN"] == "tok"
 
 
+def test_env_file_creation_is_0600_and_replaces_broad_mode(tmp_path, monkeypatch):
+    import compute_mcp.handshake as handshake_mod
+
+    env = tmp_path / "nested" / "env"
+    env.parent.mkdir(parents=True)
+    env.write_text("old-secret\n")
+    env.chmod(0o644)
+    old_umask = os.umask(0)
+    try:
+        _write_env_file(env, _render_env_file("http://gw:2223", "new-token"))
+    finally:
+        os.umask(old_umask)
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert "new-token" in env.read_text()
+    assert "old-secret" not in env.read_text()
+    leftovers = [
+        item.name
+        for item in env.parent.iterdir()
+        if item.name != env.name
+    ]
+    assert leftovers == []
+
+    # A failed mode hardening must fail closed before any token is written.
+    before = env.read_bytes()
+    mode_before = env.stat().st_mode & 0o777
+
+    def deny_fchmod(*args, **kwargs):
+        raise PermissionError("fchmod denied")
+
+    monkeypatch.setattr(handshake_mod.os, "fchmod", deny_fchmod)
+    with pytest.raises(HandshakeError):
+        _write_env_file(env, _render_env_file("http://gw:2223", "leaked-token"))
+    assert env.read_bytes() == before
+    assert env.stat().st_mode & 0o777 == mode_before
+    assert [
+        item.name for item in env.parent.iterdir() if item.name != env.name
+    ] == []
+
+
+async def test_run_env_file_writes_0600_and_sources_from_bashrc(
+    tmp_path, monkeypatch
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "approved", "client_id": "ci", "token": "tok-secret"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    env = tmp_path / "private" / "env"
+    rc = tmp_path / ".bashrc"
+    args = handshake_mod.build_parser().parse_args(
+        ["--env-file", str(env), "--bashrc", str(rc), "--json", "ci"]
+    )
+    assert await handshake_mod._run(args) == 0
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert "tok-secret" in env.read_text()
+    assert f'. "{env}"' in rc.read_text()
+    assert "tok-secret" not in rc.read_text()
+
+
+async def test_handshake_printed_approval_command_has_explicit_access_tree(
+    monkeypatch, capsys
+):
+    import compute_mcp.handshake as handshake_mod
+
+    async def fake_request(base, client_id, targets, label, timeout):
+        return {"request_id": "req-1", "poll_secret": "secret"}
+
+    async def fake_poll(base, request_id, secret, timeout, interval):
+        return {"status": "denied"}
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", fake_request)
+    monkeypatch.setattr(handshake_mod, "_poll", fake_poll)
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "hal,rosi", "--no-write", "ci"]
+    )
+    assert await handshake_mod._run(args) == 2
+    out = capsys.readouterr().out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-json '{\"hal\": {}}'"
+    ) in out
+
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "*", "--no-write", "ci"]
+    )
+    assert await handshake_mod._run(args) == 2
+    out = capsys.readouterr().out
+    assert (
+        "computeMCP-gatewayctl approve req-1 "
+        "--access-json '{\"<target>\": {}}'"
+    ) in out
+
+
 async def test_handshake_end_to_end(tmp_path):
     """Drive request -> approve -> poll -> .bashrc against a live gateway."""
     from aiohttp import web
@@ -65,12 +169,14 @@ async def test_handshake_end_to_end(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [server]
         allow_enrollment = true
 
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -78,6 +184,7 @@ async def test_handshake_end_to_end(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -98,7 +205,10 @@ async def test_handshake_end_to_end(tmp_path):
         async with aiohttp.ClientSession(
             headers={"Authorization": "Bearer admin-token"}
         ) as s:
-            async with s.post(f"{base}/v1/enroll-requests/{rid}/approve") as r:
+            async with s.post(
+                f"{base}/v1/enroll-requests/{rid}/approve",
+                json={"access": {"hal": {}}},
+            ) as r:
                 assert r.status == 200
 
         result = await _poll(base, rid, secret, timeout=5.0, interval=0.05)
@@ -115,5 +225,92 @@ async def test_handshake_end_to_end(tmp_path):
         ) as s:
             async with s.get(f"{base}/v1/targets") as r:
                 assert r.status == 200
+    finally:
+        await runner.cleanup()
+
+
+def test_validate_system_targets_is_physical_acl_without_alias_mapping():
+    assert _validate_system_targets([]) == []
+    assert _validate_system_targets(["hal", "fwk394", "*"]) == [
+        "hal", "fwk394", "*",
+    ]
+    # Alias-shaped names are valid target identifiers; handshake never maps
+    # them to a physical target, so the gateway rejects unknown entries.
+    assert _validate_system_targets(["rosi-short"]) == ["rosi-short"]
+    for bad in ("bad/name", "bad name", "-leading", "."):
+        with pytest.raises(HandshakeError):
+            _validate_system_targets([bad])
+
+
+async def test_handshake_system_acl_sends_exact_selectors_and_rejects_invalid(
+    monkeypatch,
+):
+    import compute_mcp.handshake as handshake_mod
+
+    seen = []
+
+    async def capture(base, client_id, targets, label, timeout):
+        seen.append(list(targets))
+        raise HandshakeError("stop before polling")
+
+    monkeypatch.setattr(handshake_mod, "_request_enrollment", capture)
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "hal,rosi-short", "--no-write", "ci"]
+    )
+    with pytest.raises(HandshakeError):
+        await handshake_mod._run(args)
+    assert seen == [["hal", "rosi-short"]]
+
+    seen.clear()
+    args = handshake_mod.build_parser().parse_args(
+        ["--system", "bad/name", "--no-write", "ci"]
+    )
+    with pytest.raises(HandshakeError):
+        await handshake_mod._run(args)
+    assert seen == []
+
+
+async def test_handshake_cannot_enroll_alias_like_target_on_gateway(tmp_path):
+    """The gateway accepts only physical target IDs; alias-looking entries fail."""
+    from aiohttp import web
+
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.handshake import _request_enrollment
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+        config-version = 2
+        [server]
+        allow_enrollment = true
+
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    app = gw.create_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(HandshakeError) as excinfo:
+            await _request_enrollment(
+                f"http://127.0.0.1:{port}", "newci", ["rosi-short"], None, 5.0
+            )
+        assert "unknown target" in str(excinfo.value)
     finally:
         await runner.cleanup()

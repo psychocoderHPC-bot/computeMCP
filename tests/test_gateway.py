@@ -56,6 +56,7 @@ def make_gateway():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -115,10 +116,10 @@ async def test_unauthorized_target_is_forbidden_not_leaked():
     client = await make_client(gw)
     try:
         resp = await client.get("/v1/targets/gpu03", headers=auth("alpaka-token"))
-        assert resp.status == 403
+        assert resp.status == 404
         # unknown target behaves the same for a legit client of its own ACL
         resp = await client.get("/v1/targets/does-not-exist", headers=auth("alpaka-token"))
-        assert resp.status == 403
+        assert resp.status == 404
     finally:
         await client.close()
 
@@ -394,9 +395,11 @@ async def test_reload_add_remove_unchanged(tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         """
+        config-version = 2
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -404,6 +407,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     from compute_mcp.config import load_config
@@ -415,9 +419,11 @@ async def test_reload_add_remove_unchanged(tmp_path):
     # add gpu03, remove hal
     cfg_file.write_text(
         """
+        config-version = 2
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "gpu03" = {} }
+        admin = true
 
         [targets.gpu03]
         transport = "direct"
@@ -425,6 +431,7 @@ async def test_reload_add_remove_unchanged(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     report = await gw.reload()
@@ -433,13 +440,16 @@ async def test_reload_add_remove_unchanged(tmp_path):
     assert set(gw.runtimes) == {"gpu03"}
 
 
-async def test_reload_malformed_keeps_old_config(tmp_path):
+async def test_reload_versionless_legacy_config_rejected(tmp_path):
+    from compute_mcp.config import ConfigError, load_config
+
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         """
         [clients.admin]
         token = "admin-token"
         targets = ["*"]
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -447,6 +457,287 @@ async def test_reload_malformed_keeps_old_config(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    good = cfg_file.read_text().replace(
+        "[clients.admin]",
+        "config-version = 2\n\n[clients.admin]",
+    ).replace(
+        'targets = ["*"]',
+        'access = { "hal" = {} }',
+    )
+    cfg_file.write_text(good)
+    gw = Gateway(load_config(cfg_file))
+    cfg_file.write_text(
+        """
+        [clients.admin]
+        token = "admin-token"
+        targets = ["*"]
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    with pytest.raises(ConfigError, match="config-version"):
+        await gw.reload()
+    assert "hal" in gw.config.targets
+
+
+async def test_reload_unchanged_keeps_direct_cached_connection(tmp_path):
+    from compute_mcp.config import load_config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        container_user = "agent"
+        client_key = "/tmp/key-a"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg_file))
+    runtime = gw.runtimes["hal"]
+    runtime.state = "connected"
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def is_closed(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    cached = FakeConn()
+    gw.backend._connections["hal"] = (cached, "127.0.0.1:9")
+    try:
+        report = await gw.reload()
+        assert report["changed"] == []
+        assert report["unchanged"] == ["hal"]
+        assert cached.closed is False
+        assert gw.backend.has_connection("hal")
+    finally:
+        await gw.backend.close_all()
+
+
+@pytest.mark.parametrize(
+    "field,old,new",
+    [
+        ("client_key", "/tmp/key-a", "/tmp/key-b"),
+        ("container_user", "agent", "builder"),
+        ("user", "agent", "operator"),
+        ("remote_host", "127.0.0.1", "127.0.0.2"),
+    ],
+)
+async def test_reload_detects_direct_target_credential_account_host_edits(
+    tmp_path, field, old, new
+):
+    from compute_mcp.config import load_config
+
+    home = tmp_path
+    cfg_file = home / "config.toml"
+    base = """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        container_user = "agent"
+        client_key = "/tmp/key-a"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    cfg_file.write_text(base)
+    gw = Gateway(load_config(cfg_file))
+    runtime = gw.runtimes["hal"]
+    runtime.state = "connected"
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def is_closed(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    cached = FakeConn()
+    gw.backend._connections["hal"] = (cached, "127.0.0.1:9")
+    edited = base
+    if field in ("user", "container_user", "remote_host"):
+        edited = base.replace(f'{field} = "{old}"', f'{field} = "{new}"')
+    else:
+        edited = base.replace(f'{field} = "{old}"', f'{field} = "{new}"')
+    assert edited != base
+    cfg_file.write_text(edited)
+    try:
+        report = await gw.reload()
+        assert report["changed"] == ["hal"], report
+        assert report["unchanged"] == []
+        assert cached.closed is True
+        assert "hal" not in gw.backend.known_targets()
+        assert runtime.needs_refresh is True
+        if field == "remote_host":
+            assert runtime.applied_target.transport.remote_host == new
+        else:
+            assert getattr(runtime.applied_target, field) == new
+
+        # The next direct dial uses the reloaded credential/account/host.
+        dialed = []
+
+        async def fake_dial(target, host, port, *args, **kwargs):
+            dialed.append((target, host, port))
+            return FakeConn()
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(gw.backend, "_dial", fake_dial)
+        try:
+            target, conn = await gw._open_container_conn("hal")
+            assert dialed, "direct target did not redial after reload"
+            target_arg, host_arg, port_arg = dialed[-1]
+            if field == "remote_host":
+                assert target_arg.transport.remote_host == new
+            else:
+                assert getattr(target_arg, field) == new
+            expected_host = new if field == "remote_host" else "127.0.0.1"
+            assert host_arg == expected_host
+            assert port_arg == 9
+        finally:
+            monkeypatch.undo()
+            await gw.backend.close_all()
+            await gw.stop()
+    finally:
+        await gw.stop()
+
+
+async def test_direct_native_exec_honors_container_user_and_client_key(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import ssh_backend
+    from compute_mcp.config import load_config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 2222
+        user = "route-user"
+        container_user = "nativeuser"
+        client_key = "/tmp/native-host-key"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg_file))
+    gw.runtimes["hal"].state = "connected"
+
+    class FakeConn:
+        def __init__(self):
+            self.closed = False
+
+        def is_closed(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    connect_calls = []
+
+    async def fake_connect_ssh(host, **kwargs):
+        connect_calls.append((host, kwargs))
+        return FakeConn()
+
+    class FakeResult:
+        exit_status = 0
+        stdout = b"native-ok\n"
+        stderr = b""
+
+    async def fake_run(conn, command, cwd=None, timeout=None, env=None, stdin=None):
+        return FakeResult()
+
+    monkeypatch.setattr(ssh_backend, "connect_ssh", fake_connect_ssh)
+    monkeypatch.setattr(gw.backend, "run", fake_run)
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/exec",
+            headers=auth("admin-token"),
+            json={"target": "hal", "command": "id"},
+        )
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["stdout"] == "native-ok\n"
+    finally:
+        await client.close()
+        await gw.backend.close_all()
+        await gw.stop()
+    assert connect_calls
+    host, kwargs = connect_calls[-1]
+    assert host == "127.0.0.1"
+    assert kwargs["port"] == 2222
+    assert kwargs["username"] == "nativeuser"
+    assert kwargs["client_keys"] == ["/tmp/native-host-key"]
+
+
+async def test_reload_malformed_keeps_old_config(tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     from compute_mcp.config import ConfigError, load_config
@@ -493,6 +784,7 @@ def make_dedicated_gateway():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1477,9 +1769,11 @@ async def test_reload_endpoint_admin_only(tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         """
+        config-version = 2
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -1487,6 +1781,7 @@ async def test_reload_endpoint_admin_only(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg_file))
@@ -1549,8 +1844,9 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         """
+        config-version = 2
         [clients.alpaka]
-        targets = ["hal"]
+        access = { "hal" = {} }
 
         [targets.hal]
         transport = "direct"
@@ -1558,6 +1854,7 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     out = tmp_path / "tokens.toml"
@@ -1575,6 +1872,82 @@ async def test_generate_tokens_writes_hashes_and_authenticates(tmp_path):
     assert hash_token(match.group(1)) in text
     # token file mode must be restrictive
     assert (out.stat().st_mode & 0o077) == 0
+
+
+async def test_generate_tokens_validates_v2_includes_and_rejects_legacy(tmp_path):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import generate_tokens
+    import contextlib
+    import io
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "clients.toml").write_text(
+        """
+[clients.alpha]
+access = { "hal" = {} }
+
+[clients.beta]
+access = { "hal" = {} }
+"""
+    )
+    (cfg_dir / "targets.toml").write_text(
+        """
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
+"""
+    )
+    entry = cfg_dir / "config.toml"
+    entry.write_text(
+        """
+include = ["clients.toml", "targets.toml"]
+config-version = 2
+
+[clients.admin]
+access = { "hal" = {} }
+admin = true
+"""
+    )
+    out = tmp_path / "tokens.toml"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert generate_tokens(str(entry), str(out), None) == 0
+    text = out.read_text()
+    for client_id in ("admin", "alpha", "beta"):
+        assert f'"{client_id}" = "sha256:' in text
+        assert f"{client_id}:" in buf.getvalue()
+    assert (out.stat().st_mode & 0o077) == 0
+
+    # Versionless and explicit v1 files are rejected before any output is
+    # written, even though a raw tomllib scan would see their clients.
+    for name, header in (("versionless", ""), ("v1", "config-version = 1\n")):
+        legacy = tmp_path / f"{name}.toml"
+        legacy.write_text(
+            header
+            + """
+[clients.old]
+token = "old-token"
+targets = ["hal"]
+admin = true
+
+[targets.hal]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 9
+user = "agent"
+host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+native_access = true
+"""
+        )
+        bad_out = tmp_path / f"{name}-tokens.toml"
+        with pytest.raises(ConfigError, match="config-version"):
+            generate_tokens(str(legacy), str(bad_out), None)
+        assert not bad_out.exists()
 
 
 async def test_upload_requires_target_acl(monkeypatch):
@@ -1600,16 +1973,18 @@ async def _enroll_flow(tmp_path, monkeypatch):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [server]
         allow_enrollment = true
 
         [clients.ci]
         token = "ci-secret"
-        targets = ["hal"]
+        access = { "hal" = {} }
 
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -1617,6 +1992,7 @@ async def _enroll_flow(tmp_path, monkeypatch):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1646,7 +2022,9 @@ async def test_enroll_request_approve_delivers_token(tmp_path, monkeypatch):
             "picongpu-bot-dev2"
         ]
         resp = await client.post(
-            f"/v1/enroll-requests/{rid}/approve", headers=auth("admin-token")
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("admin-token"),
+            json={"access": {"hal": {}}},
         )
         assert resp.status == 200, await resp.text()
 
@@ -1694,6 +2072,17 @@ async def test_enroll_rejects_existing_client_and_unknown_target(tmp_path, monke
             "/v1/enroll", json={"client_id": "newci", "targets": ["nope"]}
         )
         assert resp.status == 400
+        body = await resp.text()
+        assert body.strip() == "unknown target"
+        assert "hal" not in body
+        # A mixed known/unknown list returns the same uniform error without
+        # naming the configured targets or the requested selector.
+        mixed = await client.post(
+            "/v1/enroll",
+            json={"client_id": "newci2", "targets": ["hal", "nope"]},
+        )
+        assert mixed.status == 400
+        assert (await mixed.text()).strip() == "unknown target"
     finally:
         await client.close()
 
@@ -1714,10 +2103,12 @@ async def test_enroll_approve_include_based_config_succeeds(tmp_path, monkeypatc
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     cfg.write_text(
         """
+        config-version = 2
         include = ["systems/hal.toml"]
 
         [server]
@@ -1725,7 +2116,8 @@ async def test_enroll_approve_include_based_config_succeeds(tmp_path, monkeypatc
 
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1738,7 +2130,9 @@ async def test_enroll_approve_include_based_config_succeeds(tmp_path, monkeypatc
         assert resp.status == 200, await resp.text()
         rid = (await resp.json())["request_id"]
         resp = await client.post(
-            f"/v1/enroll-requests/{rid}/approve", headers=auth("admin-token")
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("admin-token"),
+            json={"access": {"hal": {}}},
         )
         assert resp.status == 200, await resp.text()
         body = await resp.json()
@@ -1759,7 +2153,9 @@ async def test_enroll_approve_unknown_request_id_returns_404(tmp_path, monkeypat
     client = await make_client(gw)
     try:
         resp = await client.post(
-            "/v1/enroll-requests/00000000000/approve", headers=auth("admin-token")
+            "/v1/enroll-requests/00000000000/approve",
+            headers=auth("admin-token"),
+            json={"access": {}},
         )
         assert resp.status == 404
         assert resp.status != 500
@@ -1775,12 +2171,13 @@ async def test_enroll_disabled_returns_403(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [server]
         allow_enrollment = false
 
         [clients.ci]
         token = "ci-secret"
-        targets = ["hal"]
+        access = { "hal" = {} }
 
         [targets.hal]
         transport = "direct"
@@ -1788,6 +2185,7 @@ async def test_enroll_disabled_returns_403(tmp_path):
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1822,6 +2220,7 @@ def _colliding_gateway():
                 client_id="extra",
                 token_sha256=hash_token("shared-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1867,6 +2266,7 @@ async def test_enroll_disabled_by_default_returns_403():
                 client_id="admin",
                 token_sha256=hash_token("admin-token"),
                 allow_all=True,
+                admin=True,
             ),
         },
     )
@@ -1902,9 +2302,11 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         """
+        config-version = 2
         [clients.admin]
         token = "admin-token"
-        targets = ["*"]
+        access = { "hal" = {} }
+        admin = true
 
         [targets.hal]
         transport = "direct"
@@ -1912,6 +2314,7 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
         remote_port = 9
         user = "agent"
         host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
         """
     )
     gw = Gateway(load_config(cfg))
@@ -1923,11 +2326,280 @@ async def test_approve_rolls_back_token_when_config_append_fails(tmp_path, monke
     # Fail only the config append, after the token hash was already written.
     monkeypatch.setattr(gwmod, "append_client", boom)
     with pytest.raises(RuntimeError):
-        await gw.approve_enrollment(pending.request_id)
+        await gw.approve_enrollment(pending.request_id, access={"hal": {}})
 
     tokens = tmp_path / "tokens.toml"
-    assert tokens.exists()
-    assert "newci" not in load_tokens(tokens)
+    # Exact pre-approval snapshot: append_token_hash created the file, so a
+    # compensating rollback removes it again (no orphan credential file).
+    assert not tokens.exists()
+
+
+async def test_approve_reload_failure_restores_exact_files_and_request(
+    tmp_path, monkeypatch
+):
+    """A reload failure after both writes restores config, token and pending."""
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '# operator comment\n[ "tokens" ]\n"existing-ci" = "plain-old"\n',
+        encoding="utf-8",
+    )
+    tokens.chmod(0o640)
+    cfg.write_text(
+        f"""
+        config-version = 2
+        [auth]
+        token_file = "{tokens}"
+
+        [clients.admin]
+        token = "admin-token"
+        access = {{ "hal" = {{}} }}
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    original_config = cfg.read_text()
+    original_tokens = tokens.read_text()
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+
+    async def broken_reload():
+        raise RuntimeError("simulated reload failure")
+
+    monkeypatch.setattr(gw, "reload", broken_reload)
+    with pytest.raises(RuntimeError, match="simulated reload failure"):
+        await gw.approve_enrollment(pending.request_id, access={"hal": {}})
+
+    assert cfg.read_text() == original_config
+    assert tokens.read_text() == original_tokens
+    assert tokens.stat().st_mode & 0o777 == 0o640
+    assert "newci" not in gw.config.clients
+    assert pending.status == "pending"
+    assert pending.token is None
+    assert pending.request_id not in gw.enrollments._claimed
+    # The request stays approvable after the compensating rollback.
+    monkeypatch.undo()
+    await gw.approve_enrollment(pending.request_id, access={"hal": {}})
+    assert pending.status == "approved"
+    assert "newci" in load_config(cfg).clients
+
+
+@pytest.mark.parametrize(
+    "token_text",
+    [
+        # Non-canonical header + spacing
+        '# comment\n[ "tokens" ]\n"other" = "sha256:' + 'a' * 64 + '"\n',
+        # Inline tokens table
+        'tokens = { "other" = "sha256:' + 'b' * 64 + '" }\n',
+        # Same key name in another table must survive rollback
+        '[other]\nnewci = "keep-me"\n[tokens]\n"existing" = "old"\n',
+    ],
+    ids=["noncanonical", "inline", "other-table"],
+)
+async def test_approve_failure_restores_noncanonical_token_file(
+    tmp_path, monkeypatch, token_text
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+    import compute_mcp.gateway as gwmod
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(token_text, encoding="utf-8")
+    tokens.chmod(0o600)
+    cfg.write_text(
+        f"""
+        config-version = 2
+        [auth]
+        token_file = "{tokens}"
+
+        [clients.admin]
+        token = "admin-token"
+        access = {{ "hal" = {{}} }}
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    original_config = cfg.read_text()
+    original_tokens = tokens.read_text()
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated append failure")
+
+    monkeypatch.setattr(gwmod, "append_client", boom)
+    with pytest.raises(RuntimeError, match="simulated append failure"):
+        await gw.approve_enrollment(pending.request_id, access={"hal": {}})
+
+    assert tokens.read_text() == original_tokens
+    assert cfg.read_text() == original_config
+    assert pending.status == "pending"
+    assert pending.request_id not in gw.enrollments._claimed
+
+
+async def test_two_concurrent_enroll_approvals_rollback_preserves_first(
+    tmp_path, monkeypatch
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    tokens = tmp_path / "tokens.toml"
+    cfg.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    first, _ = gw.enrollments.create("first-ci", ("hal",), None, None)
+    second, _ = gw.enrollments.create("second-ci", ("hal",), None, None)
+    original_reload = gw.reload
+    first_reload_started = asyncio.Event()
+    release_first = asyncio.Event()
+    reload_calls = 0
+
+    async def controlled_reload():
+        nonlocal reload_calls
+        reload_calls += 1
+        if reload_calls == 1:
+            first_reload_started.set()
+            await release_first.wait()
+            return await original_reload()
+        raise RuntimeError("forced second approval reload failure")
+
+    monkeypatch.setattr(gw, "reload", controlled_reload)
+    task1 = asyncio.create_task(
+        gw.approve_enrollment(first.request_id, access={"hal": {}})
+    )
+    await first_reload_started.wait()
+    task2 = asyncio.create_task(
+        gw.approve_enrollment(second.request_id, access={"hal": {}})
+    )
+    for _ in range(100):
+        if second.request_id in gw.enrollments._claimed:
+            break
+        await asyncio.sleep(0.01)
+    assert second.request_id in gw.enrollments._claimed
+    release_first.set()
+    approved_first = await task1
+    assert approved_first.status == "approved"
+    with pytest.raises(RuntimeError, match="forced second approval"):
+        await task2
+
+    # The failed second approval must roll back only its own writes; the first
+    # approval's client and token hash survive in files and active auth.
+    assert "first-ci" in load_config(cfg).clients
+    assert "second-ci" not in load_config(cfg).clients
+    token_text = tokens.read_text()
+    assert 'first-ci' in token_text
+    assert 'second-ci' not in token_text
+    assert "first-ci" in gw.config.clients
+    assert "second-ci" not in gw.config.clients
+    assert (
+        gw.auth.authenticate_bearer(
+            f"Bearer {approved_first.token}"
+        ).client_id
+        == "first-ci"
+    )
+    assert first.status == "approved"
+    assert second.status == "pending"
+    assert second.token is None
+    assert second.request_id not in gw.enrollments._claimed
+
+    monkeypatch.undo()
+    retried = await gw.approve_enrollment(second.request_id, access={"hal": {}})
+    assert retried.status == "approved"
+    assert {"first-ci", "second-ci"} <= set(load_config(cfg).clients)
+
+
+async def test_concurrent_deny_while_approve_claimed_is_rejected(
+    tmp_path, monkeypatch
+):
+    from compute_mcp.config import load_config
+    from compute_mcp.gateway import Gateway
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        """
+        config-version = 2
+        [clients.admin]
+        token = "admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg))
+    pending, _ = gw.enrollments.create("newci", ("hal",), None, None)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_reload = gw.reload
+
+    async def slow_reload():
+        started.set()
+        await release.wait()
+        return await original_reload()
+
+    monkeypatch.setattr(gw, "reload", slow_reload)
+    client = await make_client(gw)
+    try:
+        task = asyncio.create_task(gw.approve_enrollment(pending.request_id, access={"hal": {}}))
+        await started.wait()
+        # The in-flight approval already wrote the token/client files; a
+        # concurrent deny must be refused while the request is claimed.
+        denied = await client.post(
+            f"/v1/enroll-requests/{pending.request_id}/deny",
+            headers=auth("admin-token"),
+        )
+        assert denied.status == 409, await denied.text()
+        # A second approve also fails rather than racing the first.
+        with pytest.raises(Exception):
+            await gw.approve_enrollment(pending.request_id, access={"hal": {}})
+        assert pending.status == "pending"
+        release.set()
+        await task
+        assert pending.status == "approved"
+        assert "newci" in gw.config.clients
+    finally:
+        release.set()
+        await client.close()
 
 
 # -- connect_command recovery ------------------------------------------------
@@ -2580,7 +3252,7 @@ async def test_http_factor_not_echoed_on_warning(monkeypatch):
 
 
 # ============================================================================
-# F1: real tunnel errors vs InteractiveAuthRequired; awaiting_factor lifecycle
+# Real tunnel errors vs InteractiveAuthRequired; awaiting_factor lifecycle
 # ============================================================================
 
 async def test_open_container_conn_reraises_real_tunnel_error(monkeypatch):
@@ -2632,7 +3304,7 @@ async def test_open_container_conn_maps_to_interactive_when_awaiting(monkeypatch
 
 
 async def test_http_exec_surfaces_real_dial_error_not_2fa(monkeypatch):
-    """F1 regression: a connected interactive target whose container hop fails
+    """Regression: a connected interactive target whose container hop fails
     must return the real dial error (502), never the misleading 2FA 503."""
     from compute_mcp.ssh_backend import SSHError
 
@@ -2767,7 +3439,7 @@ async def test_awaiting_factor_set_on_skip_cleared_on_success_and_stop(monkeypat
 
 
 # ============================================================================
-# F2: reconnect task dedup / cancellation / obsolete runtime
+# Reconnect task dedup / cancellation / obsolete runtime
 # ============================================================================
 
 def _non_interactive_tunnel_gateway(**overrides):
@@ -3019,7 +3691,7 @@ async def test_stop_target_runs_bundle_stop_when_close_command_unset(monkeypatch
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     gw.config = dataclasses.replace(
         gw.config, targets={**gw.config.targets, "hal": target}
@@ -3390,7 +4062,7 @@ def test_build_provision_env_includes_derived_public_key_for_bundle(tmp_path):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     plan = compute_plan(target)
     sbatch, srun = render_args(target, plan)
@@ -3428,7 +4100,7 @@ def test_build_provision_env_joins_bundle_provision_env(tmp_path):
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
         bundle=BundleConfig(
-            source="computemcp-slurm",
+            source="computemcp-container",
             provision_env=("module load apptainer", "source /etc/profile.d/spack.sh"),
         ),
     )
@@ -3463,7 +4135,7 @@ def test_env_configured_includes_bundle_only_target():
         client_key="/home/user/.ssh/key",
         host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
         container=ContainerConfig(runtime="apptainer", storage_root="/scratch/b"),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     assert Gateway._env_configured(target) is True
 
@@ -3478,6 +4150,7 @@ def test_build_provision_env_exact_contract():
     env = build_provision_env(target, plan, sbatch, srun)
     assert env["COMPUTEMCP_SYSTEM"] == "hal"
     assert env["COMPUTEMCP_NODES"] == "1"
+    assert env["COMPUTEMCP_MAX_NODES"] == "1"
     assert env["COMPUTEMCP_CPUS_PER_NODE"] == "12"
     assert env["COMPUTEMCP_GPUS_PER_NODE"] == "2"
     assert env["COMPUTEMCP_MEMORY_PER_NODE_MIB"] == "189000"
@@ -3495,6 +4168,23 @@ def test_build_provision_env_exact_contract():
     assert env["COMPUTEMCP_BUILD_LOCATION"] == "login"
     # The container hop dials this account; the helper creates/AllowUsers it.
     assert env["COMPUTEMCP_SSH_USER"] == "ubuntu"
+
+
+def test_build_provision_env_carries_explicit_max_nodes():
+    from compute_mcp.allocation import compute_plan, render_args
+    from compute_mcp.config import AllocationConfig
+    from compute_mcp.gateway import build_provision_env
+
+    target = _allocation_target(
+        allocation=AllocationConfig(
+            single_node="gpu-proportional", max_nodes=4
+        )
+    )
+    plan = compute_plan(target, {"nodes": 2})
+    sbatch, srun = render_args(target, plan)
+    env = build_provision_env(target, plan, sbatch, srun)
+    assert env["COMPUTEMCP_NODES"] == "2"
+    assert env["COMPUTEMCP_MAX_NODES"] == "4"
 
 
 def test_build_provision_env_emits_container_user_override():
@@ -3774,7 +4464,7 @@ def test_validate_config_allocations_rejects_conflicting_config():
         clients={
             "admin": ClientConfig(
                 client_id="admin", token_sha256=hash_token("admin-token"),
-                allow_all=True,
+                allow_all=True, admin=True,
             )
         },
     )
@@ -3911,6 +4601,12 @@ def test_parser_accepts_bootstrap_flags():
     assert args.force is True
     args = parser.parse_args(["--bootstrap", "--non-interactive"])
     assert args.non_interactive is True
+    assert args.config_version == 2
+    args = parser.parse_args(["--bootstrap", "--config-version", "2"])
+    assert args.config_version == 2
+    for bad in ("1", "3"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--bootstrap", "--config-version", bad])
 
 
 def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
@@ -3919,10 +4615,13 @@ def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         seen["path"] = str(config_path)
         seen["force"] = force
         seen["terminal"] = wizard.terminal if wizard is not None else None
+        seen["config_version"] = config_version
         return 0
 
     def explode(*a, **k):  # the server must never start
@@ -3935,8 +4634,15 @@ def test_bootstrap_dispatches_to_setup(monkeypatch, tmp_path):
     assert rc == 0
     assert seen["path"] == str(tmp_path / "config.toml")
     assert seen["force"] is False
+    assert seen["config_version"] == 2
     # Without --non-interactive the wizard's terminal state follows isatty().
     assert seen["terminal"] in (True, False)
+
+    rc = gateway_mod.main(
+        ["--bootstrap", "--config-dir", str(tmp_path), "--config-version", "2"]
+    )
+    assert rc == 0
+    assert seen["config_version"] == 2
 
 
 def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
@@ -3945,8 +4651,11 @@ def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         seen["terminal"] = wizard.terminal
+        seen["config_version"] = config_version
         return 0
 
     monkeypatch.setattr(setup_mod, "run_bootstrap", fake_run_bootstrap)
@@ -3955,18 +4664,74 @@ def test_bootstrap_non_interactive_disables_terminal(monkeypatch, tmp_path):
     )
     assert rc == 0
     assert seen["terminal"] is False
+    assert seen["config_version"] == 2
 
 
 def test_bootstrap_abort_returns_2(monkeypatch, tmp_path):
     import compute_mcp.gateway as gateway_mod
     import compute_mcp.setup as setup_mod
 
-    def fake_run_bootstrap(config_path, *, force=False, wizard=None):
+    def fake_run_bootstrap(
+        config_path, *, force=False, wizard=None, config_version=None
+    ):
         raise setup_mod.WizardAbort("stop")
 
     monkeypatch.setattr(setup_mod, "run_bootstrap", fake_run_bootstrap)
     rc = gateway_mod.main(["--bootstrap", "--config-dir", str(tmp_path)])
     assert rc == 2
+
+
+def test_bootstrap_config_version_2_generates_loadable_v2_config(
+    monkeypatch, tmp_path
+):
+    import compute_mcp.gateway as gateway_mod
+    import compute_mcp.setup as setup_mod
+    from compute_mcp.config import load_config
+
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps(["127.0.0.1", "2222", "n", "n"]))
+    monkeypatch.setenv(setup_mod.SETUP_ANSWERS_ENV, str(answers))
+    rc = gateway_mod.main(
+        [
+            "--bootstrap",
+            "--config-dir",
+            str(tmp_path),
+            "--non-interactive",
+            "--config-version",
+            "2",
+        ]
+    )
+    assert rc == 0
+    config_path = tmp_path / "config.toml"
+    assert "config-version = 2" in config_path.read_text()
+    cfg = load_config(config_path)
+    assert cfg.config_version == 2
+
+
+def test_bootstrap_malformed_answers_file_returns_2_without_writes(
+    monkeypatch, tmp_path, capsys
+):
+    import compute_mcp.gateway as gateway_mod
+    import compute_mcp.setup as setup_mod
+
+    bad = tmp_path / "bad-answers.json"
+    bad.write_text('{"answers": [', encoding="utf-8")
+    monkeypatch.setenv(setup_mod.SETUP_ANSWERS_ENV, str(bad))
+    out_dir = tmp_path / "out"
+    rc = gateway_mod.main(
+        [
+            "--bootstrap",
+            "--config-dir",
+            str(out_dir),
+            "--non-interactive",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "bootstrap:" in captured.err
+    assert "not valid JSON" in captured.err
+    assert not (out_dir / "config.toml").exists()
+    assert not (out_dir / "tokens.toml").exists()
 
 
 # ============================================================================
@@ -3979,7 +4744,7 @@ def _bundle_target(**overrides):
 
     base = _tunnel_target(
         container=ContainerConfig(runtime="docker", storage_root="/scratch/hal"),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
     if overrides:
         base = dataclasses.replace(base, **overrides)
@@ -3994,7 +4759,7 @@ def test_bundle_target_without_provision_command_uses_helper_argv():
     assert target.provision_command == ()
     argv = provision_argv(target, "provision")
     assert argv and argv[0] == "bash"
-    assert argv[-1] == "provision"
+    assert argv[-1] == "submit"
     assert "computemcp-provision.sh" in argv[1]
     # It is the helper, not an empty argv, that makes the tunnel gate run.
     assert argv != (
@@ -4833,3 +5598,1011 @@ async def test_console_open_accepts_2fa_and_job_commands_reject_it(monkeypatch):
             await gw._console_command(line)
         assert buf.getvalue().startswith(f"usage: {cmd}")
     assert len(seen) == 1
+
+
+# ---------------------------------------------------------------------------
+# Legacy C01 regression, enrollment grant wiring, audit (E03)
+# ---------------------------------------------------------------------------
+async def test_c01_legacy_target_routes_payloads_and_preview_unchanged():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        resp = await client.get("/v1/targets/hal", headers=auth("alpaka-token"))
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        for key in ("name", "state", "node_info", "agent", "sharing"):
+            assert key in body
+        assert "slurm_capabilities" in body
+        assert body["slurm_capabilities"]["queue_profiles"] == {}
+        assert "usage" in body and "effective_rights" in body
+        # Legacy preview ignores unknown body fields and keeps its old fields.
+        resp = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"unknown_legacy_key": 1},
+        )
+        assert resp.status == 200, await resp.text()
+        preview = await resp.json()
+        for key in (
+            "target",
+            "connected",
+            "planned",
+            "sbatch_args",
+            "srun_args",
+            "provision_env",
+            "root_mode",
+            "home",
+            "clean_home",
+            "shared_reuse",
+            "settings_conflict",
+            "quota_available",
+            "would_emit",
+        ):
+            assert key in preview, key
+        # Policy-only flags fail closed on non-policy targets instead of
+        # being silently dropped.
+        resp = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"queue": "long"},
+        )
+        assert resp.status == 400
+        body = await resp.json()
+        assert body["code"] == "invalid_request"
+        assert "config-version" not in body["message"]
+        assert "managed Slurm target" in body["message"]
+        assert resp.headers.get("X-Correlation-ID")
+    finally:
+        await client.close()
+
+
+async def test_c02_l2_enroll_approval_persists_grants_atomically(tmp_path):
+    from test_gateway_multijob import managed_raw
+    from test_gateway_production import _dump_toml
+    from compute_mcp.config import load_config, load_tokens
+
+    raw = managed_raw()
+    raw["clients"] = {
+        "admin": {"token": "tok-admin", "admin": True, "access": {}}
+    }
+    raw["server"] = {"allow_enrollment": True}
+    path = tmp_path / "config.toml"
+    path.write_text(_dump_toml(raw))
+    gw = Gateway(load_config(path))
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "newci", "targets": ["rosi"], "label": "new"},
+        )
+        assert resp.status == 200, await resp.text()
+        rid = (await resp.json())["request_id"]
+        grants = {
+            "access": {
+                "rosi": {
+                    "max-jobs": 2,
+                    "shared-create": True,
+                    "queues": {
+                        "short": {
+                            "environments": ["development"],
+                            "max-jobs": 1,
+                            "shared-use": True,
+                        },
+                        "long": {"environments": ["development"]},
+                    },
+                }
+            },
+            "resource_limits": {"rosi-pool": {"max-active-jobs": 2}},
+        }
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json=grants,
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["access"] == grants["access"]
+        assert body["resource_limits"] == grants["resource_limits"]
+        reloaded = load_config(path)
+        policy = reloaded.clients["newci"].slurm_policy
+        access = policy.access["rosi"]
+        assert access.max_jobs == 2
+        assert access.shared_create is True
+        assert set(access.queues) == {"short", "long"}
+        assert access.queues["short"].max_jobs == 1
+        assert dict(policy.resource_limits["rosi-pool"]) == {
+            "max-active-jobs": 2
+        }
+        # Pending list exposes the approved v2 access grants additively.
+        resp = await client.get(
+            "/v1/enroll-requests", headers=auth("tok-admin")
+        )
+        assert resp.status == 200
+        pending = (await resp.json())["pending"]
+        assert pending and pending[0]["access"] == grants["access"]
+        assert pending[0]["resource_limits"] == grants["resource_limits"]
+
+        # Removed v1 grant fields are rejected 400 before any pending mutation.
+        resp = await client.post(
+            "/v1/enroll", json={"client_id": "badci", "targets": ["rosi"]}
+        )
+        rid2 = (await resp.json())["request_id"]
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={"allowed_queues": {"rosi": ["short"]}},
+        )
+        assert resp.status == 400
+        assert "badci" not in gw.config.clients
+        assert "badci" not in load_config(path).clients
+        # Invalid v2 access shape is rejected 400 before any pending mutation.
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={
+                "access": {
+                    "rosi": {"queues": {"no-such-queue": {}}}
+                }
+            },
+        )
+        assert resp.status == 400
+        assert "badci" not in load_config(path).clients
+        tokens = tmp_path / "tokens.toml"
+        if tokens.exists():
+            assert "badci" not in load_tokens(tokens)
+        # Config v2 approval requires an access tree; the failed approvals did
+        # not consume or deny the request.
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert resp.status == 400
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid2}/approve",
+            headers=auth("tok-admin"),
+            json={"access": {}},
+        )
+        assert resp.status == 200, await resp.text()
+        assert "badci" in load_config(path).clients
+    finally:
+        await client.close()
+
+
+async def test_e03_audit_records_success_rejection_timeout_malformed_rate_limit(
+    tmp_path, monkeypatch, fake_clock, caplog
+):
+    import logging
+    from test_gateway_multijob import managed_raw, open_managed_gateway
+
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = managed_raw()
+    raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1
+    raw["resource_pools"]["rosi-pool"]["max-tests-per-minute"] = 10
+    for queue in raw["targets"]["rosi"]["queues"].values():
+        if isinstance(queue.get("test"), dict):
+            queue["test"]["min-interval-seconds"] = 0
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    audited = {}
+
+    def audit_for(correlation_id):
+        return audited.get(correlation_id)
+
+    def remember(response):
+        cid = response.headers.get("X-Correlation-ID")
+        assert cid
+        record = audit_for(cid)
+        assert record is not None, cid
+        return record
+
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    try:
+        client = await make_client(env.gw)
+        headers_a = auth("tok-a")
+        # Success: preview is pure and audited with correlation ID.
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids = []
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Rate-limit setup: first inspection succeeds, next exceeds 1/min.
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers_a,
+            json={"operation": "partitions", "queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids.append(resp.headers["X-Correlation-ID"])
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=headers_a,
+            json={"operation": "partitions", "queue": "long"},
+        )
+        assert resp.status == 429, await resp.text()
+        assert int(resp.headers["Retry-After"]) >= 1
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Rejection: B cannot submit long (no queue grant).
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-b"),
+            json={"queue": "long", "request_id": "e03-b"},
+        )
+        assert resp.status == 404
+        body = await resp.text()
+        assert "tok-a" not in body and "tok-b" not in body
+        cids.append(resp.headers["X-Correlation-ID"])
+        # Malformed request (duplicate JSON keys / unknown field).
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers={**headers_a, "Content-Type": "application/json"},
+            data='{"request_id":"x","request_id":"y"}',
+        )
+        assert resp.status == 400
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # Timeout and malformed scheduler output on the dedicated test path.
+        env.helper.set_result("TEST_ONLY", status="timeout")
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        timeout_body = await resp.json()
+        assert timeout_body["status"] in ("inconclusive", "rejected", "unsupported")
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        env.helper.set_result("TEST_ONLY", status="malformed")
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # A scheduler rejection with a secret/raw marker must be sanitized.
+        env.helper.set_result(
+            "TEST_ONLY",
+            status="rejected",
+            code="unsupported_gres",
+            records=[
+                {
+                    "submitted": False,
+                    "test_only": True,
+                    "exit_status": 1,
+                    "diagnostics": [
+                        "SECRET_RAW_MARKER gpu:a100:2 tok-a"
+                    ],
+                }
+            ],
+        )
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=headers_a,
+            json={"queue": "short"},
+        )
+        assert resp.status == 200, await resp.text()
+        rejected_body = await resp.text()
+        assert "SECRET_RAW_MARKER" not in rejected_body
+        assert "tok-a" not in rejected_body
+        cids.append(resp.headers["X-Correlation-ID"])
+
+        # Parse structured audit records and verify fields/outcomes.
+        for record in caplog.records:
+            message = record.getMessage()
+            if message.startswith("slurm_audit "):
+                payload = json.loads(message[len("slurm_audit ") :])
+                audited[payload["correlation_id"]] = payload
+        assert "SECRET_RAW_MARKER" not in caplog.text
+        assert "tok-a" not in caplog.text
+        assert "tok-b" not in caplog.text
+        assert "tok-admin" not in caplog.text
+        assert "#!/usr/bin/env" not in caplog.text
+        outcomes = [audited[cid]["outcome"] for cid in cids]
+        assert "success" in outcomes
+        assert "rate_limited" in outcomes
+        assert "rejected" in outcomes
+        assert "malformed" in outcomes
+        assert "timeout" in outcomes
+        for cid in cids:
+            payload = audited[cid]
+            assert payload["correlation_id"] == cid
+            assert payload["principal"] in ("A", "B", None)
+            assert payload["target"] == "rosi"
+            assert payload["operation"] in (
+                "preview",
+                "slurm",
+                "sbatch",
+                "sbatch-test",
+            )
+        # Bookkeeping: zero real submissions in inspect/draft/test paths.
+        assert env.helper.submission_requests == 0
+        assert env.helper.real_submissions == 0
+        await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+# ---------------------------------------------------------------------------
+# Legacy regression: v1/unprofiled routes keep old contracts
+# ---------------------------------------------------------------------------
+
+
+async def test_f2_legacy_preview_contract_and_environment_selector_rejected():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        status = await client.get(
+            "/v1/targets/hal", headers=auth("alpaka-token")
+        )
+        assert status.status == 200, await status.text()
+        body = await status.json()
+        assert "usage" in body
+        assert "effective_rights" in body
+        assert body["slurm_capabilities"]["version"] == 1
+        assert body["slurm_capabilities"]["config_versions"] == [2]
+
+        caps = await client.get(
+            "/v1/targets/hal/slurm-capabilities",
+            headers=auth("alpaka-token"),
+        )
+        assert caps.status == 200
+        caps_body = await caps.json()
+        assert caps_body["version"] == 1
+        assert caps_body["queue_profiles"] == {}
+
+        # Unknown legacy preview fields are still ignored.
+        preview = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"unknown_legacy_key": 1},
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        for key in (
+            "target",
+            "connected",
+            "planned",
+            "sbatch_args",
+            "srun_args",
+            "provision_env",
+            "root_mode",
+            "home",
+            "clean_home",
+            "shared_reuse",
+            "settings_conflict",
+            "quota_available",
+            "would_emit",
+        ):
+            assert key in preview_body, key
+        assert "environment" not in preview_body
+
+        # The new environment selector fails closed on a non-canonical target.
+        rejected = await client.post(
+            "/v1/targets/hal/preview",
+            headers=auth("alpaka-token"),
+            json={"environment": "development"},
+        )
+        assert rejected.status == 400
+        assert (await rejected.json())["code"] == "invalid_request"
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# Issue #22: explicit admin independent of wildcard target access
+# ---------------------------------------------------------------------------
+
+
+async def test_wildcard_target_access_without_admin_denies_operator_routes(tmp_path):
+    from compute_mcp.config import load_config
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+        config-version = 2
+        [server]
+        allow_enrollment = true
+
+        [clients.wild]
+        token = "wild-token"
+        access = { "hal" = {}, "gpu03" = {} }
+
+        [clients.scoped-admin]
+        token = "scoped-admin-token"
+        access = { "hal" = {} }
+        admin = true
+
+        [clients.operator]
+        token = "operator-token"
+        access = { "hal" = {}, "gpu03" = {} }
+        admin = true
+
+        [targets.hal]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+
+        [targets.gpu03]
+        transport = "direct"
+        remote_host = "127.0.0.1"
+        remote_port = 9
+        user = "agent"
+        host_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+        native_access = true
+        """
+    )
+    gw = Gateway(load_config(cfg_path))
+    client = await make_client(gw)
+    try:
+        # The wildcard client reaches every configured target ...
+        resp = await client.get("/v1/targets", headers=auth("wild-token"))
+        assert resp.status == 200, await resp.text()
+        names = {t["name"] for t in (await resp.json())["targets"]}
+        assert names == {"hal", "gpu03"}
+        resp = await client.get("/v1/targets/gpu03", headers=auth("wild-token"))
+        assert resp.status == 200, await resp.text()
+
+        # ... but no administrator route accepts it.
+        admin_requests = (
+            ("GET", "/v1/clients", None),
+            ("GET", "/v1/clients/wild", None),
+            ("GET", "/v1/clients/wild/sessions", None),
+            ("DELETE", "/v1/clients/wild/sessions", None),
+            ("POST", "/v1/reload", None),
+            ("GET", "/v1/sessions?all=true", None),
+            ("GET", "/v1/sessions?client=wild", None),
+            ("GET", "/v1/enroll-requests", None),
+            ("POST", "/v1/enroll-requests/00000000000/approve", {}),
+            ("POST", "/v1/enroll-requests/00000000000/deny", None),
+            (
+                "POST",
+                "/v1/targets/hal/drafts/draft-does-not-exist/export",
+                {},
+            ),
+            (
+                "POST",
+                "/v1/targets/hal/drafts/draft-does-not-exist/installer-preview",
+                {},
+            ),
+        )
+        for method, path, body in admin_requests:
+            resp = await client.request(
+                method,
+                path,
+                headers=auth("wild-token"),
+                json=body,
+            )
+            assert resp.status == 403, (method, path, resp.status, await resp.text())
+            payload = await resp.json()
+            assert payload["code"] == "operation_denied", (method, path, payload)
+            assert payload["message"] == "forbidden", (method, path, payload)
+
+        # Explicit admin keeps administration; a client with every target
+        # access grant is still non-admin.
+        resp = await client.get("/v1/clients", headers=auth("operator-token"))
+        assert resp.status == 200, await resp.text()
+        by_name = {item["name"]: item for item in (await resp.json())["clients"]}
+        assert by_name["wild"]["admin"] is False
+        assert by_name["wild"]["allow_all"] is False
+        assert set(by_name["wild"]["targets"]) == {"hal", "gpu03"}
+        assert by_name["operator"]["admin"] is True
+        assert by_name["scoped-admin"]["admin"] is True
+        reloaded = await client.post("/v1/reload", headers=auth("operator-token"))
+        assert reloaded.status == 200, await reloaded.text()
+
+        # A scoped administrator can administer but target restrictions still
+        # apply independently of the admin flag.
+        resp = await client.get("/v1/clients", headers=auth("scoped-admin-token"))
+        assert resp.status == 200, await resp.text()
+        resp = await client.get("/v1/targets", headers=auth("scoped-admin-token"))
+        names = {t["name"] for t in (await resp.json())["targets"]}
+        assert names == {"hal"}
+        resp = await client.get("/v1/targets/gpu03", headers=auth("scoped-admin-token"))
+        assert resp.status == 404
+        # Scoped administrators cannot use draft export/installer operator
+        # routes on targets outside their ACL (hidden as 404 before body).
+        for suffix in ("export", "installer-preview", "installer-apply"):
+            path = f"/v1/targets/gpu03/drafts/draft-x/{suffix}"
+            denied = await client.post(
+                path, headers=auth("scoped-admin-token"), json={"revision": 1}
+            )
+            assert denied.status == 404, (path, await denied.text())
+            assert (await denied.json())["code"] == "not_found"
+            malformed = await client.post(
+                path,
+                headers={
+                    **auth("scoped-admin-token"),
+                    "Content-Type": "application/json",
+                },
+                data="{not-json",
+            )
+            assert malformed.status == 404, (path, await malformed.text())
+    finally:
+        await client.close()
+
+
+async def test_wildcard_enrollment_stays_non_admin_and_cannot_elevate(tmp_path):
+    from compute_mcp.config import load_config
+
+    gw, cfg_path = await _enroll_flow(tmp_path, None)
+    client = await make_client(gw)
+    try:
+        # A requester cannot ask for admin at creation or approval.
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "wild", "targets": ["hal"], "admin": True},
+        )
+        assert resp.status == 400
+        assert "admin" in await resp.text()
+        resp = await client.post(
+            "/v1/enroll", json={"client_id": "wild", "targets": ["hal"]}
+        )
+        assert resp.status == 200, await resp.text()
+        created = await resp.json()
+        rid, secret = created["request_id"], created["poll_secret"]
+
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("admin-token"),
+            json={"admin": True},
+        )
+        assert resp.status == 400
+        assert "admin" in await resp.text()
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("admin-token"),
+            json={"access": {"hal": {}}},
+        )
+        assert resp.status == 200, await resp.text()
+
+        resp = await client.get(
+            f"/v1/enroll/{rid}", headers={"X-Enroll-Secret": secret}
+        )
+        body = await resp.json()
+        assert body["status"] == "approved" and body["token"]
+        token = body["token"]
+
+        loaded = load_config(cfg_path)
+        assert loaded.clients["wild"].allow_all is False
+        assert loaded.clients["wild"].admin is False
+        assert loaded.clients["wild"].may_access("hal")
+
+        # The approved non-admin token reaches its granted target but no admin route.
+        resp = await client.get("/v1/targets", headers=auth(token))
+        assert resp.status == 200, await resp.text()
+        assert {t["name"] for t in (await resp.json())["targets"]} == {"hal"}
+        for method, path in (
+            ("GET", "/v1/clients"),
+            ("POST", "/v1/reload"),
+            ("GET", "/v1/enroll-requests"),
+            ("GET", "/v1/sessions?all=true"),
+        ):
+            resp = await client.request(method, path, headers=auth(token))
+            assert resp.status == 403, (method, path, resp.status)
+    finally:
+        await client.close()
+
+
+def test_internal_operator_selection_uses_explicit_admin_not_wildcard(tmp_path):
+    from compute_mcp import jobs as jobcore
+    from compute_mcp.slurm_policy import PolicyError
+
+    target = TargetConfig(
+        name="hal",
+        user="agent",
+        transport=TransportConfig(kind="direct", remote_host="127.0.0.1", remote_port=9),
+        host_key_sha256="SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+    )
+    wild_cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": target},
+        clients={
+            "wild": ClientConfig(
+                client_id="wild",
+                token_sha256=hash_token("wild-token"),
+                allow_all=True,
+                admin=False,
+            )
+        },
+    )
+    wild_gw = Gateway(wild_cfg)
+    operator = wild_gw._operator_client()
+    assert operator.client_id == jobcore.OPERATOR_PRINCIPAL
+    assert operator.is_admin is True
+    assert operator.allow_all is True
+    with pytest.raises(PolicyError) as denied:
+        wild_gw._principal_for_managed(None)
+    assert denied.value.code == "operation_denied"
+
+    admin_cfg = GatewayConfig(
+        server=ServerConfig(),
+        ssh=SSHConfig(),
+        sessions=SessionConfig(),
+        targets={"hal": target},
+        clients={
+            "wild": wild_cfg.clients["wild"],
+            "operator": ClientConfig(
+                client_id="operator",
+                token_sha256=hash_token("operator-token"),
+                targets=("hal",),
+                admin=True,
+            ),
+        },
+    )
+    admin_gw = Gateway(admin_cfg)
+    selected = admin_gw._operator_client()
+    assert selected.client_id == "operator"
+    assert selected.is_admin is True
+    assert selected.allow_all is False
+    assert admin_gw._principal_for_managed(None) == "operator"
+    assert admin_gw._client_public(admin_cfg.clients["wild"])["admin"] is False
+    assert admin_gw._client_public(admin_cfg.clients["operator"])["admin"] is True
+
+
+def test_gateway_wires_slurm_tools_path_and_conf_from_environment(
+    monkeypatch, tmp_path
+):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    site = tmp_path / "site-bin"
+    site.mkdir()
+    conf = tmp_path / "slurm.conf"
+    conf.write_text("ClusterName=site\n", encoding="utf-8")
+    monkeypatch.setenv("COMPUTEMCP_SLURM_TOOLS_DIR", str(tools))
+    monkeypatch.setenv("COMPUTEMCP_SLURM_PATH", str(site))
+    monkeypatch.setenv("COMPUTEMCP_SLURM_CONF", str(conf))
+    monkeypatch.setenv("SLURM_CONF", "/hostile/inherited-slurm.conf")
+    gw = make_gateway()
+    transport = gw._slurm_transport()
+    assert transport._tools_dir == str(tools)
+    assert transport._helper_env == {
+        "COMPUTEMCP_SLURM_PATH": str(site),
+        "COMPUTEMCP_SLURM_CONF": str(conf),
+    }
+    helper_env = gw._slurm_tunnel_helper_env()
+    assert helper_env is not None
+    assert helper_env["PATH"].startswith(f"{tools}:{site}:")
+    assert helper_env["COMPUTEMCP_SLURM_PATH"] == str(site)
+    assert helper_env["COMPUTEMCP_SLURM_CONF"] == str(conf)
+    assert "SLURM_CONF" not in helper_env
+
+
+def test_gateway_without_slurm_helper_env_keeps_default_transport_env(
+    monkeypatch
+):
+    for name in (
+        "COMPUTEMCP_SLURM_TOOLS_DIR",
+        "COMPUTEMCP_SLURM_PATH",
+        "COMPUTEMCP_SLURM_HELPER_PATH",
+        "COMPUTEMCP_SLURM_CONF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SLURM_CONF", "/hostile/inherited-slurm.conf")
+    gw = make_gateway()
+    transport = gw._slurm_transport()
+    assert transport._tools_dir is None
+    assert transport._helper_env is None
+    assert gw._slurm_tunnel_helper_env() is None
+
+
+def test_gateway_rejects_removed_slurm_helper_path_alias(monkeypatch):
+    from compute_mcp.ssh_backend import HelperUnavailable
+
+    monkeypatch.setenv("COMPUTEMCP_SLURM_HELPER_PATH", "/opt/site/bin")
+    gw = make_gateway()
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        gw._slurm_transport()
+
+
+async def test_job_release_enforces_scoped_admin_target_acl(tmp_path):
+    from compute_mcp import jobs as jobcore
+
+    pin = "SHA256:" + "A" * 43
+    raw = {
+        "config-version": 2,
+        "targets": {
+            "frontier": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": pin,
+                "native_access": True,
+            },
+            "gpu03": {
+                "transport": "direct",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9,
+                "user": "agent",
+                "host_key_sha256": pin,
+                "native_access": True,
+            },
+        },
+        "clients": {
+            "agent": {
+                "token": "agent-token",
+                "access": {"frontier": {}, "gpu03": {}},
+            },
+            "scoped-admin": {
+                "token": "scoped-token",
+                "access": {"frontier": {}},
+                "admin": True,
+            },
+            "target-admin": {
+                "token": "target-admin-token",
+                "access": {"frontier": {}, "gpu03": {}},
+                "admin": True,
+            },
+        },
+    }
+    gw = Gateway(parse_config(raw), state_root=tmp_path / "state")
+    store = gw._ensure_jobs().store
+
+    def _seed(job_id, target="gpu03"):
+        record = jobcore.JobRecord(
+            job_id=job_id,
+            request_id="req-" + job_id,
+            owner_client_id="agent",
+            target=target,
+            kind="private",
+        )
+        store.save_record(record)
+        store.save_submission(
+            job_id, {"status": "intent", "dispatch_state": "reserved"}
+        )
+        return record
+
+    job_id = "job-" + "a" * 32
+    _seed(job_id)
+    client = await make_client(gw)
+    try:
+        # Scoped admin cannot release a job outside its target ACL; foreign
+        # and unknown ids look identical and the record is untouched.
+        denied = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("scoped-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert denied.status == 404, await denied.text()
+        denied_body = await denied.text()
+        missing = await client.post(
+            "/v1/jobs/" + "job-" + "0" * 32 + "/release",
+            headers=auth("scoped-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert missing.status == 404
+        # Foreign-denied and unknown job ids produce the same 404 body.
+        assert await missing.text() == denied_body
+        assert store.load_record(job_id).state != jobcore.TERMINAL
+        assert store.load_submission(job_id)["status"] == "intent"
+
+        # The administrator target ACL is authorized before body validation:
+        # malformed or non-object JSON from a scoped admin still returns the
+        # same 404 instead of a 400 parse error.
+        json_headers = {**auth("scoped-token"), "Content-Type": "application/json"}
+        for kwargs in (
+            {"data": "{not-json", "headers": json_headers},
+            {"json": [], "headers": auth("scoped-token")},
+        ):
+            rejected = await client.post(
+                f"/v1/jobs/{job_id}/release", **kwargs
+            )
+            assert rejected.status == 404, await rejected.text()
+            assert await rejected.text() == denied_body
+        assert store.load_record(job_id).state != jobcore.TERMINAL
+
+        # An in-ACL target admin reaches body validation and gets 400 for
+        # malformed JSON, a non-object body, and missing/blank reasons.
+        admin_headers = {
+            **auth("target-admin-token"),
+            "Content-Type": "application/json",
+        }
+        malformed = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=admin_headers,
+            data="{not-json",
+        )
+        assert malformed.status == 400, await malformed.text()
+        assert (await malformed.json())["code"] == "invalid_request"
+        non_object = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("target-admin-token"),
+            json=[],
+        )
+        assert non_object.status == 400, await non_object.text()
+        assert (await non_object.json())["code"] == "invalid_request"
+        for payload in ({}, {"reason": "   "}, {"reason": None}):
+            bad_reason = await client.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("target-admin-token"),
+                json=payload,
+            )
+            assert bad_reason.status == 400, await bad_reason.text()
+            assert (await bad_reason.json())["code"] == "invalid_request"
+        assert store.load_record(job_id).state != jobcore.TERMINAL
+
+        allowed = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("target-admin-token"),
+            json={"reason": "operator cleanup"},
+        )
+        assert allowed.status == 200, await allowed.text()
+        assert store.load_record(job_id).state == jobcore.TERMINAL
+
+        # Removed-target cleanup still succeeds while the admin ACL covers it.
+        removed_job = "job-" + "b" * 32
+        _seed(removed_job)
+        gw.config = dataclasses.replace(
+            gw.config,
+            targets={
+                name: target
+                for name, target in gw.config.targets.items()
+                if name != "gpu03"
+            },
+        )
+        removed = await client.post(
+            f"/v1/jobs/{removed_job}/release",
+            headers=auth("target-admin-token"),
+            json={"reason": "removed target cleanup"},
+        )
+        assert removed.status == 200, await removed.text()
+        assert store.load_record(removed_job).state == jobcore.TERMINAL
+    finally:
+        await client.close()
+        await gw.stop()
+
+
+async def test_malformed_json_missing_params_and_bad_ints_are_400():
+    gw = make_gateway()
+    client = await make_client(gw)
+    try:
+        cases = (
+            ("POST", "/v1/exec", auth("alpaka-token"), {"json": []}),
+            (
+                "POST",
+                "/v1/exec",
+                {**auth("alpaka-token"), "Content-Type": "application/json"},
+                {"data": "not-json"},
+            ),
+            ("POST", "/v1/exec", auth("alpaka-token"), {"json": {}}),
+            (
+                "GET",
+                "/v1/files/stat?target=hal",
+                auth("alpaka-token"),
+                {},
+            ),
+            (
+                "GET",
+                "/v1/files/list?target=hal&path=",
+                auth("alpaka-token"),
+                {},
+            ),
+            (
+                "PUT",
+                "/v1/files/upload?target=hal",
+                auth("alpaka-token"),
+                {"data": b"payload"},
+            ),
+            (
+                "PUT",
+                "/v1/files/write?target=hal",
+                auth("alpaka-token"),
+                {"json": []},
+            ),
+            (
+                "PUT",
+                "/v1/files/write?target=hal",
+                auth("alpaka-token"),
+                {"json": {"content": "x"}},
+            ),
+            (
+                "POST",
+                "/v1/files/mkdir?target=hal",
+                auth("alpaka-token"),
+                {"json": {}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/resize",
+                auth("alpaka-token"),
+                {"json": {}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/resize",
+                auth("alpaka-token"),
+                {"json": {"columns": "80", "rows": 24}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/read",
+                auth("alpaka-token"),
+                {"json": {"max_bytes": "lots"}},
+            ),
+            (
+                "POST",
+                "/v1/sessions/session-x/write",
+                auth("alpaka-token"),
+                {"json": {"data": ["x"]}},
+            ),
+        )
+        for method, path, headers, kwargs in cases:
+            response = await client.request(method, path, headers=headers, **kwargs)
+            assert response.status == 400, (
+                method,
+                path,
+                response.status,
+                await response.text(),
+            )
+            body = await response.json()
+            assert body["code"] == "invalid_request", (path, body)
+    finally:
+        await client.close()
+
+
+async def test_enrollment_rejects_invalid_resource_limits_before_mutation(
+    tmp_path,
+):
+    from compute_mcp.config import load_config, load_tokens
+    from test_gateway_multijob import managed_raw
+    from test_gateway_production import _dump_toml
+
+    raw = managed_raw()
+    raw["clients"] = {
+        "admin": {"token": "tok-admin", "admin": True, "access": {}}
+    }
+    raw["server"] = {"allow_enrollment": True}
+    path = tmp_path / "config.toml"
+    path.write_text(_dump_toml(raw))
+    gw = Gateway(load_config(path))
+    client = await make_client(gw)
+    try:
+        resp = await client.post(
+            "/v1/enroll",
+            json={"client_id": "limitci", "targets": ["rosi"]},
+        )
+        assert resp.status == 200, await resp.text()
+        rid = (await resp.json())["request_id"]
+        for limits in (
+            {"rosi-pool": {"max-active-job": 1}},
+            {"rosi-pool": {"max-active-jobs": 2**31}},
+            {"rosi-pool": {"max-total-memory": "1.5M"}},
+        ):
+            resp = await client.post(
+                f"/v1/enroll-requests/{rid}/approve",
+                headers=auth("tok-admin"),
+                json={
+                    "access": {"rosi": {"max-jobs": 1}},
+                    "resource_limits": limits,
+                },
+            )
+            assert resp.status == 400, (limits, await resp.text())
+            assert "limitci" not in load_config(path).clients
+            tokens = tmp_path / "tokens.toml"
+            if tokens.exists():
+                assert "limitci" not in load_tokens(tokens)
+            assert "limitci" not in path.read_text()
+        # Request is still pending and approvable with valid limits.
+        resp = await client.post(
+            f"/v1/enroll-requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={
+                "access": {"rosi": {"max-jobs": 1}},
+                "resource_limits": {"rosi-pool": {"max-active-jobs": 1}},
+            },
+        )
+        assert resp.status == 200, await resp.text()
+    finally:
+        await client.close()

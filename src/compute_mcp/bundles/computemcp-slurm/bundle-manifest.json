@@ -1,0 +1,72 @@
+{
+  "bundle": "computemcp-container",
+  "bundle_revision": 1,
+  "helper": "computemcp-slurm-ops.py",
+  "helper_protocol": 1,
+  "min_helper_protocol": 1,
+  "renderer_revision": "computemcp-slurm-renderer-v1",
+  "parser_version": "computemcp-slurm-ops-parser-v4",
+  "operations": [
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH"
+  ],
+  "inspect_kinds": [
+    "partitions",
+    "jobs",
+    "accounting",
+    "diagnose",
+    "discover_partitions",
+    "own_associations"
+  ],
+  "remote_costs": {
+    "partitions": 1,
+    "jobs": 1,
+    "accounting": 1,
+    "diagnose": 1,
+    "discover_partitions": 2,
+    "own_associations": 1,
+    "TEST_ONLY": 1,
+    "SUBMIT": 1,
+    "OBSERVE": 1,
+    "CANCEL": 1,
+    "ATTACH": 1,
+    "DETACH": 1
+  },
+  "fixed_tools": [
+    "sbatch",
+    "sinfo",
+    "squeue",
+    "sacct",
+    "sacctmgr",
+    "scancel"
+  ],
+  "environment_support": true,
+  "files": [
+    "computemcp-container.sh",
+    "computemcp-job.sh",
+    "computemcp-mux.py",
+    "computemcp-provision.sh",
+    "computemcp-relay.py",
+    "computemcp-slurm-ops.py",
+    "bundle-manifest.json",
+    "README.md"
+  ],
+  "managed_binding_v1": true,
+  "stdout_stderr_separated": true,
+  "test_only_estimate": true,
+  "build_manifest_v2": true,
+  "parser_versions": {
+    "sinfo": "sinfo-delimited-v2",
+    "squeue": "squeue-delimited-v4",
+    "sacct": "sacct-delimited-v3",
+    "sacctmgr": "sacctmgr-delimited-v1",
+    "squeue_binding": "squeue-binding-v3",
+    "sacct_binding": "sacct-binding-v3",
+    "sbatch": "sbatch-delimited-v1"
+  }
+}

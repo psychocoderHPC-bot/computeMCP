@@ -1271,3 +1271,402 @@ async def test_mux_handshake_failure_names_what_the_helper_printed():
     )
     assert "No such file or directory" in text
     assert connection.commands == ["python3 /home/u/cmcp/computemcp-mux.py"]
+
+
+# ---------------------------------------------------------------------------
+# Fixed typed helper invocation
+# ---------------------------------------------------------------------------
+
+
+class _HelperWriter:
+    def __init__(self) -> None:
+        self.written = bytearray()
+        self.eof = False
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.written.extend(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def write_eof(self) -> None:
+        self.eof = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _HelperReader:
+    def __init__(self, chunks) -> None:
+        self._chunks = list(chunks)
+
+    async def read(self, _n=-1) -> bytes:
+        if self._chunks:
+            return self._chunks.pop(0)
+        return b""
+
+
+class _HelperProcess:
+    def __init__(self, stdout_chunks, stderr_chunks=(b"",), exit_status=0) -> None:
+        self.stdin = _HelperWriter()
+        self.stdout = _HelperReader(stdout_chunks)
+        self.stderr = _HelperReader(stderr_chunks)
+        self.exit_status = exit_status
+        self.calls: list[str] = []
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _RunHelperConn:
+    def __init__(self, process=None, error=None) -> None:
+        self.process = process
+        self.error = error
+        self.commands: list[str] = []
+        self.kwargs: list[dict] = []
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def create_process(self, command, **kwargs):
+        self.commands.append(command)
+        self.kwargs.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.process
+
+
+async def test_t01_run_helper_fixed_argv_clean_env_and_bounded_io():
+    from compute_mcp.ssh_backend import (
+        HELPER_SYSTEM_PATH,
+        HelperUnavailable,
+        helper_environment,
+        run_helper,
+    )
+
+    process = _HelperProcess(
+        [b'{"status":"ok"}'],
+        [b"diagnostic"],
+        exit_status=0,
+    )
+    conn = _RunHelperConn(process)
+    env = helper_environment(tools_dir="/opt/slurm-tools")
+    result = await run_helper(
+        conn,
+        ("python3", "/scratch/agent/bundle/computemcp-slurm-ops.py"),
+        stdin=b'{"op":"INSPECT","request_id":"r1"}',
+        timeout=5.0,
+        env=env,
+        max_output_bytes=1024,
+    )
+    assert result.exit_status == 0
+    assert result.stdout == b'{"status":"ok"}'
+    assert result.stderr == b"diagnostic"
+    assert len(conn.commands) == 1
+    command = conn.commands[0]
+    assert command.startswith("/usr/bin/env -i ")
+    assert f"PATH=/opt/slurm-tools:{HELPER_SYSTEM_PATH}" in command
+    assert "LANG=C" in command
+    assert "LC_ALL=C" in command
+    assert "COMPUTEMCP_SLURM_TOOLS_DIR=/opt/slurm-tools" in command
+    assert "python3" in command
+    assert "/scratch/agent/bundle/computemcp-slurm-ops.py" in command
+    # No request data or shell is present in the fixed command line.
+    assert "request_id" not in command
+    assert "INSPECT" not in command
+    assert "bash" not in command and " -c " not in command
+    assert conn.kwargs[0]["request_pty"] is False
+    assert conn.kwargs[0]["encoding"] is None
+    assert bytes(process.stdin.written) == b'{"op":"INSPECT","request_id":"r1"}'
+    assert process.stdin.eof is True
+
+    for hostile in (
+        {"LD_PRELOAD": "/tmp/evil.so"},
+        {"SBATCH_OPTIONS": "--wrap=evil"},
+        {"SLURM_CONF": "/tmp/slurm.conf"},
+        {"PATH": "/tmp/evil"},
+        {"LANG": "C.UTF-8"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=hostile)
+    with pytest.raises(HelperUnavailable):
+        helper_environment(tools_dir="relative")
+    with pytest.raises(HelperUnavailable):
+        helper_environment(tools_dir="/opt/a:/opt/b")
+    for bad in (
+        {"COMPUTEMCP_SLURM_PATH": "relative/bin"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/a:/opt/b:c"},
+        {"COMPUTEMCP_SLURM_CONF": "relative.conf"},
+        {"COMPUTEMCP_SLURM_CONF": "/etc/slurm.conf\r"},
+    ):
+        with pytest.raises(HelperUnavailable):
+            helper_environment(extra=bad)
+
+
+async def test_t03_run_helper_channel_refusal_is_unavailable_without_redial():
+    from compute_mcp.ssh_backend import HelperUnavailable, run_helper
+
+    error = asyncssh.ChannelOpenError(
+        asyncssh.OPEN_CONNECT_FAILED, "channel refused"
+    )
+    conn = _RunHelperConn(error=error)
+    with pytest.raises(HelperUnavailable) as excinfo:
+        await run_helper(
+            conn,
+            ("python3", "/scratch/agent/bundle/computemcp-slurm-ops.py"),
+            stdin=b"{}",
+            timeout=1.0,
+        )
+    message = str(excinfo.value)
+    assert "session channel" in message
+    assert "MaxSessions" in message
+    # No redial/discard/close and no second attempt.
+    assert conn.closed is False
+    assert len(conn.commands) == 1
+
+
+def test_slurm_transport_env_rejects_removed_helper_path_alias():
+    from compute_mcp.ssh_backend import HelperUnavailable, slurm_transport_env
+
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        slurm_transport_env(
+            {"COMPUTEMCP_SLURM_HELPER_PATH": "/opt/site/bin"}
+        )
+    with pytest.raises(HelperUnavailable, match="COMPUTEMCP_SLURM_HELPER_PATH"):
+        slurm_transport_env(
+            {
+                "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+                "COMPUTEMCP_SLURM_HELPER_PATH": "/opt/other",
+            }
+        )
+    tools, extra = slurm_transport_env(
+        {"COMPUTEMCP_SLURM_PATH": "/opt/site/bin"}
+    )
+    assert tools is None
+    assert extra == {"COMPUTEMCP_SLURM_PATH": "/opt/site/bin"}
+
+
+async def test_disconnect_clears_target_job_connections_and_sftp(monkeypatch):
+    target = _tunnel_target_for_cache()
+    backend, _dialed, _conns = _job_cache_backend(monkeypatch)
+    conn = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=1
+    )
+    backend._sftp_sem(conn, 4)
+    backend._sftp_open_lock(conn)
+    assert ("A", 1) in backend._sftp_locks
+    await backend.disconnect(target.name)
+    assert conn.is_closed() is True
+    assert backend.known_jobs() == []
+    assert ("A", 1) not in backend._sftp_locks
+    assert ("A", 1) not in backend._sftp_sems
+
+
+async def test_inflight_job_dial_racing_disconnect_cannot_cache_stale(monkeypatch):
+    from compute_mcp.ssh_backend import SSHBackend, StaleConnectionError
+
+    target = _tunnel_target_for_cache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    conns = []
+    dialed = []
+
+    async def fake_dial(
+        self, tgt, host, port, prompter=None, passphrase=None,
+        username=None, sock=None,
+    ):
+        conn = _FakeSessionConn()
+        conns.append(conn)
+        dialed.append((host, port))
+        if len(conns) == 1:
+            started.set()
+            await release.wait()
+        return conn
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    backend = SSHBackend()
+    dial_task = asyncio.create_task(
+        backend.job_connection(
+            target, "A", "127.0.0.1", 2222, generation=1
+        )
+    )
+    await started.wait()
+    disconnect_task = asyncio.create_task(backend.disconnect(target.name))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(StaleConnectionError):
+        await dial_task
+    await disconnect_task
+    assert conns[0].is_closed() is True
+    assert backend.known_jobs() == []
+    # A fresh request after the invalidation redials and caches the new
+    # connection, with no stale generation resurrected.
+    fresh = await backend.job_connection(
+        target, "A", "127.0.0.1", 2222, generation=1
+    )
+    assert fresh is conns[1]
+    assert fresh.is_closed() is False
+    assert backend.known_jobs() == [("A", 1)]
+    assert dialed == [("127.0.0.1", 2222), ("127.0.0.1", 2222)]
+
+
+def test_tools_dir_owner_and_write_bits_validated(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    env = ssh_backend.helper_environment(tools_dir=str(tools))
+    assert env["COMPUTEMCP_SLURM_TOOLS_DIR"] == str(tools)
+
+    os.chmod(tools, 0o777)
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(tools_dir=str(tools))
+    os.chmod(tools, 0o755)
+
+    real_lstat = os.lstat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "lstat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(tools)
+        else real_lstat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(tools_dir=str(tools))
+
+
+def test_site_path_owner_and_write_bits_validated(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    site = tmp_path / "site-bin"
+    site.mkdir()
+    env = ssh_backend.helper_environment(
+        extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+    )
+    assert env["COMPUTEMCP_SLURM_PATH"] == str(site)
+    assert env["PATH"].startswith(f"{site}:/usr/local/bin:/usr/bin:/bin")
+
+    for mode in (0o775, 0o777):
+        os.chmod(site, mode)
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend.helper_environment(
+                extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+            )
+    os.chmod(site, 0o755)
+
+    real_lstat = os.lstat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "lstat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(site)
+        else real_lstat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+        )
+
+
+def test_site_path_rejects_symlinks_and_unsafe_ancestors(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    real_site = tmp_path / "real-site"
+    real_site.mkdir()
+    # Normal tmp_path lives below the root-owned sticky /tmp ancestor and is
+    # accepted.
+    assert ssh_backend.helper_environment(
+        extra={"COMPUTEMCP_SLURM_PATH": str(real_site)}
+    )["COMPUTEMCP_SLURM_PATH"] == str(real_site)
+
+    link_site = tmp_path / "link-site"
+    link_site.symlink_to(real_site, target_is_directory=True)
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(link_site)}
+        )
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    (real_parent / "site").mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(link_parent / "site")}
+        )
+
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir()
+    unsafe_child = unsafe_parent / "site"
+    unsafe_child.mkdir()
+    unsafe_child.chmod(0o755)
+    unsafe_parent.chmod(0o777)
+    try:
+        with pytest.raises(ssh_backend.HelperUnavailable, match="writable"):
+            ssh_backend.helper_environment(
+                extra={"COMPUTEMCP_SLURM_PATH": str(unsafe_child)}
+            )
+    finally:
+        unsafe_parent.chmod(0o700)
+
+    foreign_parent = tmp_path / "foreign-parent"
+    foreign_parent.mkdir()
+    foreign_child = foreign_parent / "site"
+    foreign_child.mkdir()
+    real_lstat = os.lstat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=os.geteuid() + 12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "lstat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(foreign_parent)
+        else real_lstat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable, match="owned"):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(foreign_child)}
+        )
+
+    # Tools directory follows the same final/ancestor rules.
+    with pytest.raises(ssh_backend.HelperUnavailable, match="symlink"):
+        ssh_backend.helper_environment(
+            tools_dir=str(link_site), extra={"COMPUTEMCP_SLURM_PATH": str(real_site)}
+        )

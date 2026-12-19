@@ -23,11 +23,14 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
+import math
 import os
 import sys
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 
 import aiohttp
@@ -38,9 +41,27 @@ from .config import (
     GatewayConfig,
     default_config_path,
     load_config,
-    parse_job_limits,
+    validate_target_name,
 )
 from .factor import FactorPromptError, prompt_factor
+from .slurm_cli import (
+    INSPECTION_OPERATIONS,
+    InterfaceError,
+    build_diagnose_body,
+    build_draft_body,
+    build_inspection_body,
+    build_plan_body,
+    build_sbatch_test_body,
+    multi_node_scope_notice,
+    parse_gateway_error_payload,
+    render_artifacts,
+    render_diagnosis,
+    render_inspection_page,
+    render_test_result,
+    validate_overrides,
+    validate_target_selector,
+)
+from .slurm_policy import PolicyError
 
 log = logging.getLogger("compute_mcp.control")
 
@@ -53,6 +74,8 @@ PROVISION_HANDSHAKE_MARGIN = 60.0
 # Extra slack on top of a job-wait deadline so the client does not time out
 # before the gateway's own bounded wait returns.
 JOB_WAIT_MARGIN = 15.0
+# Must match the gateway's bounded job-wait deadline.
+JOB_WAIT_MAX_TIMEOUT = 86400.0
 # One public message for an unknown job and another client's job.  The gateway
 # already collapses both to 404 with this text; the CLI normalizes to it so a
 # caller can never tell the two cases apart.
@@ -64,6 +87,16 @@ def _normalize_gateway_error(message: str) -> str:
     if message.startswith("gateway error 404"):
         return JOB_NOT_FOUND_TEXT
     return message
+
+
+def _quote_path(value: object) -> str:
+    """Quote one URL path segment so '/', '?' and '%' cannot split routes."""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _approval_error(message: str) -> InterfaceError:
+    """Local approval validation error (structured JSON, exit 2)."""
+    return InterfaceError("invalid_request", message)
 
 
 def _resolve_gateway(config: GatewayConfig, override: str | None) -> str:
@@ -140,45 +173,514 @@ def _resolve_timeout(
         return action_timeout
     if getattr(args, "timeout", None) is not None:
         return args.timeout
-    provisions = [
-        config.targets[name].provision_timeout
-        for name in target_names
-        if name in config.targets and config.targets[name].provision_timeout > 0
-    ]
+    provisions = []
+    for selector in target_names:
+        physical = selector
+        if physical not in config.targets:
+            physical = _alias_physical_target(config, selector) or selector
+        if (
+            physical in config.targets
+            and config.targets[physical].provision_timeout > 0
+        ):
+            provisions.append(config.targets[physical].provision_timeout)
     if provisions:
         return max(provisions) + PROVISION_HANDSHAKE_MARGIN
     return DEFAULT_TIMEOUT
 
 
+def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
+    resource_limits: dict = {}
+    for entry in getattr(args, "resource_limits", None) or ():
+        pool, sep, rest = entry.partition(":")
+        key, sep2, raw = rest.partition("=")
+        pool = pool.strip()
+        key = key.strip()
+        raw = raw.strip()
+        if not sep or not sep2 or not pool or not key or not raw:
+            raise _approval_error(
+                f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
+            )
+        if raw.isdigit():
+            value: object = int(raw)
+        else:
+            value = raw
+        resource_limits.setdefault(pool, {})[key] = value
+    return resource_limits or None
+
+
+_ACCESS_FLAG_ATTRS = (
+    "access_json",
+    "access_target",
+    "access_environment",
+    "access_queue_max_jobs",
+    "access_queue_test",
+    "access_queue_associations",
+    "access_queue_shared_use",
+    "access_environment_limit",
+)
+
+
+def _has_access_grant_flags(args: argparse.Namespace) -> bool:
+    return any(getattr(args, attr, None) is not None for attr in _ACCESS_FLAG_ATTRS)
+
+
+def _access_name(raw: str, entry: str, flag: str, what: str) -> str:
+    value = raw.strip()
+    if not value:
+        raise _approval_error(f"malformed {flag} {entry!r}: missing {what}")
+    try:
+        return validate_target_name(value)
+    except ConfigError as exc:
+        raise _approval_error(f"malformed {flag} {entry!r}: {exc}") from None
+
+
+def _access_bool(raw: str, entry: str, flag: str) -> bool:
+    lowered = raw.strip().lower()
+    if lowered not in ("true", "false"):
+        raise _approval_error(
+            f"malformed {flag} {entry!r}: expected true|false"
+        )
+    return lowered == "true"
+
+
+def _access_int(raw: str, entry: str, flag: str) -> int:
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError:
+        raise _approval_error(
+            f"malformed {flag} {entry!r}: expected a non-negative integer"
+        ) from None
+    if value < 0:
+        raise _approval_error(
+            f"malformed {flag} {entry!r}: value must be non-negative"
+        )
+    return value
+
+
+def _access_target_table(tree: dict, target: str, entry: str, flag: str) -> dict:
+    table = tree.setdefault(target, {})
+    if not isinstance(table, dict):
+        raise _approval_error(f"malformed {flag} {entry!r}: target table conflict")
+    return table
+
+
+def _access_queue_table(
+    tree: dict, target: str, queue: str, entry: str, flag: str
+) -> dict:
+    tdata = _access_target_table(tree, target, entry, flag)
+    queues = tdata.setdefault("queues", {})
+    if not isinstance(queues, dict):
+        raise _approval_error(f"malformed {flag} {entry!r}: queue table conflict")
+    qtable = queues.setdefault(queue, {})
+    if not isinstance(qtable, dict):
+        raise _approval_error(f"malformed {flag} {entry!r}: queue table conflict")
+    return qtable
+
+
+def _parse_access_flags(args: argparse.Namespace) -> dict:
+    """Build the config v2 access tree from closed CLI approval flags."""
+    if getattr(args, "access_json", None) is not None:
+        other = [
+            attr
+            for attr in _ACCESS_FLAG_ATTRS
+            if attr != "access_json" and getattr(args, attr, None) is not None
+        ]
+        if other:
+            raise _approval_error(
+                "cannot combine --access-json with other access grant flags"
+            )
+        try:
+            parsed = json.loads(args.access_json)
+        except (TypeError, ValueError):
+            raise _approval_error("malformed --access-json: invalid JSON") from None
+        if not isinstance(parsed, dict):
+            raise _approval_error(
+                "malformed --access-json: expected a JSON object"
+            )
+        return parsed
+    tree: dict = {}
+    for entry in getattr(args, "access_target", None) or ():
+        target_part, sep, rest = entry.partition("=")
+        if not sep or not target_part.strip() or not rest.strip():
+            raise _approval_error(
+                f"malformed --access-target {entry!r}: expected "
+                "TARGET=max-jobs=N,shared-create=BOOL"
+            )
+        target = _access_name(target_part, entry, "--access-target", "target")
+        tdata = _access_target_table(tree, target, entry, "--access-target")
+        for item in rest.split(","):
+            item = item.strip()
+            key_raw, eq, raw = item.partition("=")
+            key = key_raw.strip().replace("_", "-")
+            raw = raw.strip()
+            if not eq or not key or not raw:
+                raise _approval_error(
+                    f"malformed --access-target {entry!r}: expected key=value "
+                    "options (max-jobs, shared-create)"
+                )
+            if key not in ("max-jobs", "shared-create"):
+                raise _approval_error(
+                    f"malformed --access-target {entry!r}: unsupported option "
+                    f"{key_raw.strip()!r}"
+                )
+            if key in tdata:
+                raise _approval_error(
+                    f"malformed --access-target {entry!r}: duplicate option {key!r}"
+                )
+            if key == "max-jobs":
+                tdata[key] = _access_int(raw, entry, "--access-target")
+            else:
+                tdata[key] = _access_bool(raw, entry, "--access-target")
+    for entry in getattr(args, "access_environment", None) or ():
+        parts = entry.split(":")
+        if len(parts) != 3:
+            raise _approval_error(
+                f"malformed --access-environment {entry!r}: expected "
+                "TARGET:QUEUE:ENVIRONMENT"
+            )
+        target = _access_name(parts[0], entry, "--access-environment", "target")
+        queue = _access_name(parts[1], entry, "--access-environment", "queue")
+        env = _access_name(
+            parts[2], entry, "--access-environment", "environment"
+        )
+        qtable = _access_queue_table(
+            tree, target, queue, entry, "--access-environment"
+        )
+        envs = qtable.setdefault("environments", [])
+        if not isinstance(envs, list):
+            raise _approval_error(
+                f"malformed --access-environment {entry!r}: environment conflict"
+            )
+        if env not in envs:
+            envs.append(env)
+    for attr, flag, key, parser in (
+        ("access_queue_max_jobs", "--access-queue-max-jobs", "max-jobs", _access_int),
+        ("access_queue_test", "--access-queue-test", "test", _access_bool),
+        (
+            "access_queue_associations",
+            "--access-queue-associations",
+            "associations",
+            _access_bool,
+        ),
+        (
+            "access_queue_shared_use",
+            "--access-queue-shared-use",
+            "shared-use",
+            _access_bool,
+        ),
+    ):
+        for entry in getattr(args, attr, None) or ():
+            left, eq, raw = entry.partition("=")
+            parts = left.split(":")
+            if not eq or len(parts) != 2:
+                kind = "N" if parser is _access_int else "BOOL"
+                raise _approval_error(
+                    f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
+                )
+            target = _access_name(parts[0], entry, flag, "target")
+            queue = _access_name(parts[1], entry, flag, "queue")
+            if not raw.strip():
+                kind = "N" if parser is _access_int else "BOOL"
+                raise _approval_error(
+                    f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
+                )
+            qtable = _access_queue_table(tree, target, queue, entry, flag)
+            qtable[key] = parser(raw, entry, flag)
+    for entry in getattr(args, "access_environment_limit", None) or ():
+        left, eq, raw = entry.partition("=")
+        parts = left.split(":")
+        if not eq or len(parts) != 2 or not raw.strip():
+            raise _approval_error(
+                f"malformed --access-environment-limit {entry!r}: expected "
+                "TARGET:ENVIRONMENT=N"
+            )
+        target = _access_name(
+            parts[0], entry, "--access-environment-limit", "target"
+        )
+        env = _access_name(
+            parts[1], entry, "--access-environment-limit", "environment"
+        )
+        tdata = _access_target_table(
+            tree, target, entry, "--access-environment-limit"
+        )
+        limits = tdata.setdefault("environment-limits", {})
+        if not isinstance(limits, dict):
+            raise _approval_error(
+                f"malformed --access-environment-limit {entry!r}: "
+                "environment limit conflict"
+            )
+        limits[env] = _access_int(
+            raw, entry, "--access-environment-limit"
+        )
+    return tree
+
+
 def _parse_overrides(entries: list[str] | None) -> dict | None:
     """Parse repeated ``--set key=value`` entries into an override dict.
 
-    Malformed entries (no ``=``, empty key) are rejected here; unknown keys and
-    invalid values are rejected by the allocation layer on the gateway, so the
-    CLI does not duplicate that vocabulary.  Returns ``None`` when no entry was
-    given, keeping the request body byte-for-byte as before.
+    Every entry is collected before mapping: a repeated key is rejected even
+    when the numeric value would normalize to the same number, so a
+    last-write-wins dict can never hide a duplicate or conflicting spelling.
+    Malformed entries, unknown/raw keys, container/boolean/null values and
+    alternate walltime slots are rejected locally with a structured
+    ``invalid_request`` before any gateway request.  A single normalized value
+    is forwarded once; lock conflicts are decided by the gateway and surface
+    as ``preset_locked`` with the canonical path.  Returns ``None`` when no
+    entry was given, keeping the request body byte-for-byte as before.
     """
     if not entries:
         return None
-    overrides: dict = {}
+    collected: dict[str, object] = {}
+    seen: set[str] = set()
     for entry in entries:
         key, sep, value = entry.partition("=")
         key = key.strip()
         if not sep or not key:
-            raise SystemExit(
-                f"malformed --set {entry!r}: expected KEY=VALUE "
-                "(e.g. --set gpus-per-node=2)"
+            _fail_structured(
+                {
+                    "code": "invalid_request",
+                    "message": (
+                        f"malformed --set {entry!r}: expected KEY=VALUE "
+                        "(e.g. --set gpus-per-node=2)"
+                    ),
+                },
+                code=2,
             )
+        if key in seen:
+            _fail_structured(
+                {
+                    "code": "invalid_request",
+                    "message": f"duplicate --set key {key!r}",
+                },
+                code=2,
+            )
+        seen.add(key)
         # A shell/argparse value is always a string; numeric-looking values are
         # handed to the gateway as integers so the allocation layer's type
         # checks accept them.  Memory quantities (e.g. 100G) and mode names stay
-        # strings.  Unknown keys still fail in the allocation layer.
-        overrides[key] = int(value) if value.isdigit() else value
-    return overrides
+        # strings.
+        collected[key] = int(value) if value.isdigit() else value
+    try:
+        validated = validate_overrides(collected)
+    except InterfaceError as exc:
+        _fail_structured(exc.to_dict(), code=2)
+    return validated or {}
+
+
+def _option_value_arity(parser: argparse.ArgumentParser) -> dict[str, bool]:
+    """Map each option string of ``parser`` to whether it consumes a value."""
+    arity: dict[str, bool] = {}
+    for action in parser._actions:
+        consumes_value = action.nargs != 0
+        for option in action.option_strings:
+            arity[option] = consumes_value
+    return arity
+
+
+def _is_known_option(token: str, known: set[str]) -> bool:
+    if token in known:
+        return True
+    if token.startswith("--"):
+        name = token.split("=", 1)[0]
+        if name in known:
+            return True
+        # argparse accepts unambiguous long-option prefixes; keep those for
+        # argparse so typos/abbreviations still produce the usual errors.
+        if len(token) > 2 and any(
+            option.startswith(token) for option in known if option.startswith("--")
+        ):
+            return True
+    return False
+
+
+def _subparser_for(
+    parser: argparse.ArgumentParser, command: str
+) -> argparse.ArgumentParser | None:
+    subparsers = getattr(parser, "_subparsers", None)
+    if subparsers is None:
+        return None
+    for action in subparsers._group_actions:
+        choices = getattr(action, "choices", None)
+        if choices and command in choices:
+            return choices[command]
+    return None
+
+
+def _normalize_request_id_tail(
+    parser: argparse.ArgumentParser, tail: list[str]
+) -> list[str]:
+    """Rewrite a leading-dash positional request id to ``--request-id=ID``.
+
+    ``argparse`` treats a positional token beginning with ``-`` as an option,
+    so a URL-safe enrollment id that starts with ``-`` makes
+    ``approve <id>`` fail with ``request_id required``.  Known options and
+    option values are left untouched; other leading-dash tokens in the
+    request-id position are converted to the explicit equals form, which also
+    keeps later grant flags working.  A literal ``--`` delimiter is preserved.
+    """
+    option_arity = _option_value_arity(parser)
+    known = set(option_arity)
+    out: list[str] = []
+    seen_request_id = False
+    i = 0
+    while i < len(tail):
+        token = tail[i]
+        next_token = tail[i + 1] if i + 1 < len(tail) else None
+        if token == "--":
+            out.extend(tail[i:])
+            break
+        if token == "--request-id":
+            if next_token is not None:
+                is_option_like = (
+                    next_token != "-"
+                    and next_token.startswith("-")
+                    and _is_known_option(next_token, known)
+                )
+                if next_token == "--" or is_option_like:
+                    # Leave the missing value/delimiter for argparse.
+                    out.append(token)
+                    i += 1
+                    continue
+                if next_token != "-" and next_token.startswith("-"):
+                    out.append(f"--request-id={next_token}")
+                else:
+                    out.append(token)
+                    out.append(next_token)
+                seen_request_id = True
+                i += 2
+                continue
+            out.append(token)
+            i += 1
+            continue
+        if token.startswith("--") and "=" in token:
+            out.append(token)
+            if token.split("=", 1)[0] == "--request-id":
+                seen_request_id = True
+            i += 1
+            continue
+        if _is_known_option(token, known):
+            out.append(token)
+            if (
+                option_arity.get(token)
+                and next_token is not None
+            ):
+                next_is_option = (
+                    next_token != "-"
+                    and next_token.startswith("-")
+                    and _is_known_option(next_token, known)
+                )
+                if next_is_option:
+                    i += 1
+                else:
+                    out.append(next_token)
+                    i += 2
+                continue
+            i += 1
+            continue
+        if (
+            token.startswith("-")
+            and token != "-"
+            and not token.startswith("--")
+        ):
+            if not seen_request_id:
+                out.append(f"--request-id={token}")
+                seen_request_id = True
+            else:
+                out.append(token)
+            i += 1
+            continue
+        out.append(token)
+        if not token.startswith("--") and not seen_request_id:
+            seen_request_id = True
+        i += 1
+    return out
+
+
+def _normalize_control_argv(
+    parser: argparse.ArgumentParser, argv: list[str]
+) -> list[str]:
+    if getattr(parser, "_request_id_command", False):
+        return _normalize_request_id_tail(parser, argv)
+    if getattr(parser, "_subparsers", None) is None:
+        return argv
+    root_options = _option_value_arity(parser)
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            return argv
+        if token.startswith("-") and token != "-":
+            name = token.split("=", 1)[0]
+            if name not in root_options:
+                return argv
+            if "=" not in token and root_options[name]:
+                i += 2
+            else:
+                i += 1
+            continue
+        subparser = _subparser_for(parser, token)
+        if subparser is None or not getattr(
+            subparser, "_request_id_command", False
+        ):
+            return argv
+        return (
+            argv[: i + 1]
+            + _normalize_request_id_tail(subparser, argv[i + 1:])
+        )
+    return argv
+
+
+def _validate_request_id_namespace(
+    parser: argparse.ArgumentParser | None, args: argparse.Namespace
+) -> None:
+    positional = getattr(args, "request_id", None)
+    option = getattr(args, "request_id_option", None)
+    if positional is not None and option is not None and positional != option:
+        message = "request_id given both positionally and via --request-id"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
+    if positional is None and option is None:
+        message = "the following arguments are required: request_id"
+        if parser is not None:
+            parser.error(message)
+        raise SystemExit(message)
+    if positional is None:
+        args.request_id = option
+
+
+class _TrackedTimeoutAction(argparse.Action):
+    """Record that a subcommand ``--timeout`` was explicitly supplied."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_action_timeout_supplied", True)
+
+
+class _ControlArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that accepts leading-dash enrollment request ids."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        argv = list(args)
+        if getattr(self, "_request_id_command", False):
+            argv = _normalize_request_id_tail(self, argv)
+            return super().parse_known_args(argv, namespace)
+        if getattr(self, "_subparsers", None) is not None:
+            argv = _normalize_control_argv(self, argv)
+        ns, extras = super().parse_known_args(argv, namespace)
+        if getattr(self, "_subparsers", None) is not None:
+            command = getattr(ns, "command", None)
+            if command in ("approve", "deny"):
+                _validate_request_id_namespace(
+                    _subparser_for(self, command), ns
+                )
+        return ns, extras
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="computeMCP-gatewayctl")
+    parser = _ControlArgumentParser(prog="computeMCP-gatewayctl")
     parser.add_argument(
         "--config",
         default=str(default_config_path()),
@@ -200,28 +702,113 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
-    sub.add_parser("status", help="show targets and their state")
+    p = sub.add_parser(
+        "status", help="show targets and their state, or one target in detail"
+    )
+    p.add_argument(
+        "target", nargs="?", default=None,
+        help="show detail for one target (default: all targets)",
+    )
     sub.add_parser("targets", help="list target names")
     sub.add_parser("clients", help="list clients, ACLs and live sessions")
-    sub.add_parser("sessions", help="list live sessions (all clients)")
+    p = sub.add_parser(
+        "sessions",
+        help="list live sessions (caller-scoped; --all/--client for admins)",
+    )
+    p.add_argument(
+        "target", nargs="?", default=None, help="limit to one target"
+    )
+    p.add_argument(
+        "--client", dest="session_client", default=None, metavar="NAME",
+        help="show sessions for one client (admin only)",
+    )
+    p.add_argument(
+        "--all", dest="session_all", action="store_true",
+        help="show sessions for all clients (admin only)",
+    )
     sub.add_parser("reload", help="reload the gateway configuration")
     sub.add_parser("enrollments", help="list pending enrollment requests (admin)")
 
     p = sub.add_parser("approve", help="approve an enrollment request (admin)")
-    p.add_argument("request_id")
+    p._request_id_command = True
     p.add_argument(
-        "--job-limit", dest="job_limit", action="append", default=None,
-        metavar="TARGET=N",
-        help="per-target private-job limit for the approved client "
-        "(repeatable), e.g. --job-limit frontier=2 --job-limit juwels=0",
+        "request_id", nargs="?", default=None,
+        help="enrollment request id (positional form; ids beginning with '-' "
+        "are also accepted via --request-id=ID or '-- ID')",
+    )
+    p.add_argument(
+        "--request-id", dest="request_id_option", default=None, metavar="ID",
+        help="enrollment request id (alternative to the positional form; "
+        "use --request-id=ID when the id begins with '-')",
+    )
+    p.add_argument(
+        "--resource-limit", dest="resource_limits", action="append", default=None,
+        metavar="POOL:KEY=VALUE",
+        help="config v2 client resource-pool limit, used with access flags "
+        "(repeatable), e.g. --resource-limit rosi-site:max-active-jobs=2",
+    )
+    p.add_argument(
+        "--access-json", "--access", dest="access_json", default=None,
+        metavar="JSON",
+        help="access tree as a JSON object (cannot mix with other "
+        "--access-* flags)",
+    )
+    p.add_argument(
+        "--access-target", dest="access_target", action="append", default=None,
+        metavar="TARGET=OPTIONS",
+        help="config v2 target access options (repeatable), e.g. "
+        "--access-target rosi=max-jobs=2,shared-create=true",
+    )
+    p.add_argument(
+        "--access-environment", dest="access_environment", action="append",
+        default=None, metavar="TARGET:QUEUE:ENV",
+        help="grant a queue-local environment (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-max-jobs", dest="access_queue_max_jobs",
+        action="append", default=None, metavar="TARGET:QUEUE=N",
+        help="config v2 queue max-jobs (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-test", dest="access_queue_test", action="append",
+        default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 scheduler test grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-associations", dest="access_queue_associations",
+        action="append", default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 own-association inspection grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-queue-shared-use", dest="access_queue_shared_use",
+        action="append", default=None, metavar="TARGET:QUEUE=BOOL",
+        help="config v2 shared-use grant true|false (repeatable)",
+    )
+    p.add_argument(
+        "--access-environment-limit", dest="access_environment_limit",
+        action="append", default=None, metavar="TARGET:ENV=N",
+        help="config v2 target-wide environment max-jobs (repeatable)",
     )
     p = sub.add_parser("deny", help="deny an enrollment request (admin)")
-    p.add_argument("request_id")
+    p._request_id_command = True
+    p.add_argument(
+        "request_id", nargs="?", default=None,
+        help="enrollment request id (positional form; ids beginning with '-' "
+        "are also accepted via --request-id=ID or '-- ID')",
+    )
+    p.add_argument(
+        "--request-id", dest="request_id_option", default=None, metavar="ID",
+        help="enrollment request id (alternative to the positional form; "
+        "use --request-id=ID when the id begins with '-')",
+    )
 
     p = sub.add_parser("client", help="show one client")
     p.add_argument("name")
 
-    p = sub.add_parser("target-connect", help="connect a target")
+    p = sub.add_parser(
+        "target-connect",
+        help="connect a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--2fa",
@@ -244,7 +831,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="preview the allocation without connecting (no allocation)",
     )
 
-    p = sub.add_parser("target-refresh", help="refresh a target")
+    p = sub.add_parser(
+        "target-refresh",
+        help="refresh a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
@@ -259,11 +849,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="preview the allocation without connecting (no allocation)",
     )
-    p = sub.add_parser("target-stop", help="stop a target")
+    p = sub.add_parser(
+        "target-stop",
+        help="stop a physical target (preset aliases are not accepted)",
+    )
     p.add_argument("target")
 
     p = sub.add_parser(
-        "target-open", help="open or reuse a target's login route (never submits)"
+        "target-open",
+        help="open or reuse a physical target's login route (never submits; "
+        "preset aliases are not accepted)",
     )
     p.add_argument("target")
     p.add_argument(
@@ -286,12 +881,21 @@ def build_parser() -> argparse.ArgumentParser:
                    default=argparse.SUPPRESS, metavar="SECONDS",
                    help="override the request timeout")
 
-    p = sub.add_parser("target-shared", help="start or reuse a target's shared job")
+    p = sub.add_parser(
+        "target-shared",
+        help="start or reuse a physical target's shared job (preset aliases "
+        "are not accepted)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment (config v2; shared pins its fixed "
+        "default environment)",
     )
     p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
@@ -309,12 +913,29 @@ def build_parser() -> argparse.ArgumentParser:
                    default=argparse.SUPPRESS, metavar="SECONDS",
                    help="override the request timeout")
 
-    p = sub.add_parser("target-sbatch", help="submit a private Slurm job")
+    p = sub.add_parser(
+        "target-sbatch",
+        help="submit a private Slurm job; TARGET may be a physical target or "
+        "a granted locked preset alias (private preview/submit only; locked "
+        "fields must be omitted or equal after normalization)",
+    )
     p.add_argument("target")
     p.add_argument(
         "--set", dest="overrides", action="append", default=None,
         metavar="KEY=VALUE",
         help="allocation override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="managed queue alias (config v2 canonical targets)",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment (config v2 canonical targets)",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="requested managed walltime",
     )
     p.add_argument(
         "--root-mode", choices=("fakeroot", "clean"), default=None,
@@ -330,7 +951,126 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--dry-run", action="store_true",
-        help="preview the allocation without submitting (no job is created)",
+        help="preview the allocation without submitting (no job is created; "
+        "strictly offline: only the gateway /preview endpoint is called)",
+    )
+    p.add_argument("--timeout", dest="action_timeout", type=float,
+                   default=argparse.SUPPRESS, metavar="SECONDS",
+                   help="override the request timeout")
+
+    p = sub.add_parser(
+        "slurm-inspect",
+        help="inspect managed Slurm views through the gateway (physical "
+        "targets only; preset aliases are not accepted)",
+    )
+    p.add_argument("target")
+    p.add_argument(
+        "operation",
+        choices=INSPECTION_OPERATIONS,
+        help="closed inspection operation",
+    )
+    p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="configured queue alias for partitions/jobs views",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local environment filter (config v2 inventory views)",
+    )
+    p.add_argument(
+        "--job-id", default=None, metavar="JOB_ID",
+        help="owned computeMCP job id for accounting/diagnose",
+    )
+    p.add_argument(
+        "--partition", default=None, metavar="PARTITION",
+        help="physical partition for discovery/own_associations",
+    )
+    p.add_argument(
+        "--cursor", default=None, metavar="CURSOR",
+        help="opaque pagination cursor from a previous page",
+    )
+
+    p = sub.add_parser(
+        "target-draft",
+        help="generate an offline draft target for a physical partition "
+        "(physical source target only; preset aliases are not accepted)",
+    )
+    p.add_argument("source_target")
+    p.add_argument(
+        "--partition", required=True, metavar="PARTITION",
+        help="observed physical Slurm partition",
+    )
+    p.add_argument(
+        "--name", required=True, metavar="NAME",
+        help="validated destination target name",
+    )
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="typed resource override (repeatable), e.g. --set gpus-per-node=2",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue-local source environment (config v2 canonical source)",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="requested draft walltime",
+    )
+    p.add_argument(
+        "--account", default=None, metavar="ACCOUNT",
+        help="explicit approved billing account (with --qos or --use-site-qos)",
+    )
+    p.add_argument(
+        "--qos", default=None, metavar="QOS",
+        help="explicit approved QoS (with --account or --use-site-account)",
+    )
+    p.add_argument(
+        "--use-site-account", action="store_true",
+        help="explicitly request the site-default account (mutually exclusive "
+        "with --account)",
+    )
+    p.add_argument(
+        "--use-site-qos", action="store_true",
+        help="explicitly request the site-default QoS (mutually exclusive "
+        "with --qos)",
+    )
+    p.add_argument(
+        "--previous", default=None, metavar="DRAFT_ID",
+        help="previous draft id for a new immutable revision",
+    )
+
+    p = sub.add_parser(
+        "target-sbatch-test",
+        help="run a dedicated scheduler TEST_ONLY validation (never submits; "
+        "physical targets only, preset aliases are not accepted)",
+    )
+    p.add_argument("target")
+    p.add_argument(
+        "--draft-id", default=None, metavar="DRAFT_ID",
+        help="draft selector: immutable draft id (requires --revision)",
+    )
+    p.add_argument(
+        "--revision", type=int, default=None, metavar="REV",
+        help="draft selector: positive draft revision",
+    )
+    p.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="configured queue selector (mutually exclusive with draft flags)",
+    )
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="queue selector: queue-local environment (mutually exclusive "
+        "with draft flags)",
+    )
+    p.add_argument(
+        "--walltime", default=None, metavar="HH:MM:SS",
+        help="queue selector: requested walltime",
+    )
+    p.add_argument(
+        "--set", dest="overrides", action="append", default=None,
+        metavar="KEY=VALUE",
+        help="queue selector: typed resource override (repeatable)",
     )
     p.add_argument("--timeout", dest="action_timeout", type=float,
                    default=argparse.SUPPRESS, metavar="SECONDS",
@@ -345,13 +1085,95 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("job-wait", help="wait until a job is ready or terminal")
     p.add_argument("job_id")
     p.add_argument(
-        "--timeout", dest="action_timeout", type=float, default=30.0,
-        metavar="SECONDS",
+        "--timeout", dest="action_timeout", action=_TrackedTimeoutAction,
+        type=float, default=30.0, metavar="SECONDS",
         help="maximum wait in seconds (default: 30); the job is left intact",
     )
 
     p = sub.add_parser("job-stop", help="cancel a job")
     p.add_argument("job_id")
+
+    p = sub.add_parser(
+        "job-release",
+        help="operator-only release of a proven-unsent or confirmed-absent stuck job",
+    )
+    p.add_argument("job_id")
+    p.add_argument(
+        "--reason", required=True, metavar="TEXT",
+        help="audit reason for the release (recorded on the job)",
+    )
+    p.add_argument(
+        "--scheduler-evidence", default=None, metavar="TEXT",
+        help="scheduler proof of absence (required for submission_unknown; "
+        "e.g. squeue/sacct command output summary)",
+    )
+    p.add_argument(
+        "--confirm-absent", action="store_true",
+        help="explicitly confirm the scheduler has no record of this job "
+        "(required for submission_unknown)",
+    )
+
+    p = sub.add_parser(
+        "job-diagnose",
+        help="diagnose an owned managed job from projected scheduler state",
+    )
+    p.add_argument("job_id")
+    p.add_argument(
+        "--environment", default=None, metavar="ENVIRONMENT",
+        help="environment filter for a schema-3/4 job",
+    )
+
+    p = sub.add_parser(
+        "draft-export",
+        help="operator-only local export of full (unredacted) draft artifacts",
+    )
+    p.add_argument("draft_id")
+    p.add_argument(
+        "--revision", type=int, default=None, metavar="REV",
+        help="draft revision (default: latest)",
+    )
+    p.add_argument(
+        "--owner", default=None, metavar="PRINCIPAL",
+        help="draft owner principal (default: --client)",
+    )
+    p.add_argument(
+        "--state-dir", default=None, metavar="DIR",
+        help="gateway state root holding the draft store (default: "
+        "COMPUTEMCP_STATE_DIR or <config-dir>/state)",
+    )
+    p.add_argument(
+        "--output-dir", default=None, metavar="DIR",
+        help="write the artifact files with restrictive permissions here",
+    )
+
+    for local_name, local_help in (
+        ("installer-preview", "preview a draft target fragment install (read-only)"),
+        ("installer-apply", "explicitly apply a reviewed draft target fragment"),
+    ):
+        p = sub.add_parser(local_name, help=local_help)
+        p.add_argument(
+            "config_file", nargs="?", default=None, metavar="CONFIG",
+            help="gateway config.toml (default: global --config)",
+        )
+        p.add_argument("--fragment", required=True, metavar="FILE",
+                       help="candidate TOML fragment file")
+        p.add_argument("--target", required=True, metavar="NAME",
+                       help="target name declared by the fragment")
+        p.add_argument("--include-entry", default=None, metavar="PATH",
+                       help="include entry path (default: systems/<target>.toml)")
+        p.add_argument("--expected-revision", required=(local_name == "installer-apply"),
+                       default=None, metavar="REV",
+                       help="expected root config policy revision")
+        p.add_argument("--expected-digest", default=None, metavar="DIGEST",
+                       help="expected fragment digest")
+        if local_name == "installer-apply":
+            p.add_argument("--confirm-digest", required=True, metavar="DIGEST",
+                           help="exact fragment digest confirmation")
+        p.add_argument(
+            "--redacted", action="store_true",
+            help="redact the preview/apply diff output (unresolved or "
+            "redacted placeholders in the fragment are always rejected)",
+        )
 
     for name, help_ in (
         ("client-connect", "connect every target a client may access"),
@@ -422,6 +1244,220 @@ class Control:
         except SystemExit as exc:
             raise SystemExit(_normalize_gateway_error(str(exc))) from None
 
+    async def slurm_request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Issue a new-route Slurm request with a stable structured error.
+
+        New routes return bounded structured error bodies (code/message/
+        retry_after).  The base ``request``/``job_request`` behavior and error
+        text stay unchanged.
+        """
+        assert self._session is not None
+        effective_timeout = self.timeout if timeout is None else timeout
+        async with self._session.request(
+            method, f"{self.base}{path}",
+            json=json_body,
+            timeout=aiohttp.ClientTimeout(total=effective_timeout),
+        ) as response:
+            text = await response.text()
+            if response.status >= 400:
+                payload = parse_gateway_error_payload(response.status, text)
+                print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+                raise SystemExit(1)
+            return json.loads(text) if text else {}
+
+
+async def _structured_request(
+    control,
+    method: str,
+    path: str,
+    json_body: dict | None = None,
+    timeout: float | None = None,
+) -> dict:
+    """Route through Control.slurm_request when available, else request."""
+    fn = getattr(control, "slurm_request", None)
+    if callable(fn):
+        return await fn(
+            method, path, json_body=json_body, timeout=timeout
+        )
+    return await control.request(
+        method, path, json_body=json_body, timeout=timeout
+    )
+
+
+def _config_preset_aliases(config: GatewayConfig) -> set[str]:
+    """Return alias names the loaded local config knows about.
+
+    Reads names from config v2 preset definitions and the frozen snapshot
+    ``presets.definitions``/``grants``; configurations without presets yield
+    an empty set.  Only names are read; values and hidden grants are never
+    displayed.
+    """
+    aliases: set[str] = set()
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        aliases.update(str(key) for key in definitions)
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    if presets is not None:
+        resolved = getattr(presets, "definitions", None)
+        if isinstance(resolved, Mapping):
+            aliases.update(str(key) for key in resolved)
+        grants = getattr(presets, "grants", None)
+        if isinstance(grants, Mapping):
+            for key in grants:
+                if isinstance(key, tuple) and len(key) == 2:
+                    aliases.add(str(key[1]))
+                elif isinstance(key, str):
+                    aliases.add(key)
+    raw = getattr(config, "raw", None)
+    if isinstance(raw, Mapping) and isinstance(raw.get("presets"), Mapping):
+        aliases.update(str(key) for key in raw["presets"])
+    return aliases
+
+
+def _alias_definition(config: GatewayConfig, alias: str):
+    definitions = getattr(config, "preset_definitions", None)
+    if isinstance(definitions, Mapping):
+        return definitions.get(alias)
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    resolved = getattr(presets, "definitions", None)
+    if isinstance(resolved, Mapping):
+        return resolved.get(alias)
+    return None
+
+
+def _alias_physical_target(config: GatewayConfig, alias: str) -> str | None:
+    definition = _alias_definition(config, alias)
+    target = getattr(definition, "target", None)
+    if isinstance(target, str) and target:
+        return target
+    return None
+
+
+def _is_alias_selector(config: GatewayConfig, target: str) -> bool:
+    return target in _config_preset_aliases(config)
+
+
+def _is_managed_v2_target(config: GatewayConfig, target: str) -> bool:
+    """Whether ``target`` selects managed config v2 preview semantics."""
+    snapshot = getattr(config, "policy_snapshot", None)
+    if snapshot is not None:
+        from .slurm_policy import policy_enables_managed_submit
+
+        policy = (getattr(snapshot, "targets", None) or {}).get(target)
+        if policy_enables_managed_submit(policy):
+            return True
+    target_cfg = (getattr(config, "targets", None) or {}).get(target)
+    slurm = getattr(target_cfg, "slurm", None)
+    if slurm is None:
+        return False
+    return bool(
+        getattr(slurm, "resource_pool", None) is not None
+        or getattr(slurm, "default_queue", None) is not None
+        or getattr(slurm, "shared_queue", None) is not None
+        or getattr(slurm, "queues", None)
+    )
+
+
+def _config_preset_granted(
+    config: GatewayConfig, client_id: str | None, alias: str
+) -> bool | None:
+    """Return grant presence for ``client_id``/``alias`` if config knows it.
+
+    ``None`` means the local config carries no grant metadata (e.g. a
+    hand-built config in front of a live gateway); callers then fail closed on
+    the requested surface while the gateway remains the live authority.
+    """
+    if not client_id:
+        return None
+    snapshot = getattr(config, "policy_snapshot", None)
+    presets = getattr(snapshot, "presets", None)
+    if presets is not None:
+        getter = getattr(presets, "get_grant", None)
+        if callable(getter):
+            try:
+                return getter(client_id, alias) is not None
+            except Exception:
+                return None
+        grants = getattr(presets, "grants", None)
+        if isinstance(grants, Mapping):
+            return (client_id, alias) in grants
+    client = None
+    clients = getattr(config, "clients", None)
+    if isinstance(clients, Mapping):
+        client = clients.get(client_id)
+    preset_grants = getattr(client, "preset_grants", None)
+    if isinstance(preset_grants, Mapping):
+        return alias in preset_grants
+    return None
+
+
+def _reject_alias_surface(
+    config: GatewayConfig,
+    target: str,
+    *,
+    command: str,
+    client_id: str | None = None,
+) -> None:
+    """Reject an alias selector locally on a non-private-preview/submit surface.
+
+    Authorized/granted aliases see ``operation_denied``; aliases known but not
+    granted to the selected local client use the same non-enumerating
+    ``not_found`` answer as the gateway.  The gateway still validates the live
+    configuration and remains the authority.
+    """
+    if not _is_alias_selector(config, target):
+        return
+    granted = _config_preset_granted(config, client_id, target)
+    if granted is False:
+        _fail_structured(
+            {
+                "code": "not_found",
+                "message": "the requested object is not available",
+            },
+            code=2,
+        )
+    _fail_structured(
+        {
+            "code": "operation_denied",
+            "message": (
+                f"preset alias selectors are not supported for {command}; "
+                "private preview and submit are the only alias operations"
+            ),
+        },
+        code=2,
+    )
+
+
+def _reject_alias_target_keys(
+    config: GatewayConfig,
+    mapping: object,
+    *,
+    command: str,
+    client_id: str | None,
+) -> None:
+    if not isinstance(mapping, Mapping):
+        return
+    for key in mapping:
+        if isinstance(key, str):
+            _reject_alias_surface(
+                config, key, command=command, client_id=client_id
+            )
+
+
+def _checked_selector(value: object, field: str = "target") -> str:
+    try:
+        return validate_target_selector(value, field)
+    except InterfaceError as exc:
+        _fail_structured(exc.to_dict(), code=2)
+
 
 async def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config, token_file=args.token_file)
@@ -440,22 +1476,46 @@ async def _run(args: argparse.Namespace) -> int:
         )
     except FactorPromptError as exc:
         raise SystemExit(str(exc)) from None
+    rc = 0
     async with Control(base, token, default_timeout) as control:
         cmd = args.command
         if cmd == "targets":
             body = await control.request("GET", "/v1/targets")
             _emit(args, body, lambda b: "\n".join(t["name"] for t in b["targets"]))
         elif cmd == "status":
-            body = await control.request("GET", "/v1/targets")
-            _emit_status(args, body)
+            if getattr(args, "target", None):
+                target = _checked_selector(args.target)
+                _reject_alias_surface(
+                    config, target, command="status",
+                    client_id=getattr(args, "client", None),
+                )
+                body = await control.request(
+                    "GET", f"/v1/targets/{_quote_path(target)}"
+                )
+                _emit_status_detail(args, body)
+            else:
+                body = await control.request("GET", "/v1/targets")
+                _emit_status(args, body)
         elif cmd == "clients":
             body = await control.request("GET", "/v1/clients")
             _emit_clients(args, body)
         elif cmd == "client":
-            body = await control.request("GET", f"/v1/clients/{args.name}")
+            body = await control.request(
+                "GET", f"/v1/clients/{_quote_path(args.name)}"
+            )
             _emit_client(args, body)
         elif cmd == "sessions":
-            body = await control.request("GET", "/v1/sessions?all=true")
+            params = []
+            if getattr(args, "target", None):
+                params.append(("target", args.target))
+            if getattr(args, "session_all", False):
+                params.append(("all", "true"))
+            if getattr(args, "session_client", None):
+                params.append(("client", args.session_client))
+            path = "/v1/sessions"
+            if params:
+                path += "?" + urllib.parse.urlencode(params)
+            body = await control.request("GET", path)
             _emit_sessions(args, body)
         elif cmd == "reload":
             body = await control.request("POST", "/v1/reload")
@@ -464,14 +1524,43 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.request("GET", "/v1/enroll-requests")
             _emit(args, body, _render_enrollments)
         elif cmd == "approve":
+            access_present = _has_access_grant_flags(args)
             try:
-                limits = parse_job_limits(args.job_limit)
-            except ConfigError as exc:
-                raise SystemExit(str(exc)) from None
-            payload = {"job_limits": limits} if limits else None
+                resource_limits = _parse_resource_limits(args)
+                if not access_present and resource_limits is not None:
+                    raise _approval_error(
+                        "--resource-limit requires access grant flags"
+                    )
+                payload: dict = {}
+                if access_present:
+                    from .enrollment import (
+                        EnrollmentError,
+                        normalize_enrollment_grants,
+                    )
+
+                    access_tree = _parse_access_flags(args)
+                    try:
+                        normalized = normalize_enrollment_grants(
+                            access=access_tree,
+                            resource_limits=resource_limits,
+                        )
+                    except EnrollmentError as exc:
+                        raise _approval_error(str(exc)) from None
+                    payload["access"] = normalized["access"]
+                    if normalized.get("resource_limits"):
+                        payload["resource_limits"] = normalized["resource_limits"]
+                    _reject_alias_target_keys(
+                        config,
+                        payload.get("access"),
+                        command="approve",
+                        client_id=getattr(args, "client", None),
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             body = await control.request(
-                "POST", f"/v1/enroll-requests/{args.request_id}/approve",
-                json_body=payload,
+                "POST",
+                f"/v1/enroll-requests/{_quote_path(args.request_id)}/approve",
+                json_body=payload or None,
             )
             _emit(
                 args,
@@ -480,126 +1569,312 @@ async def _run(args: argparse.Namespace) -> int:
             )
         elif cmd == "deny":
             body = await control.request(
-                "POST", f"/v1/enroll-requests/{args.request_id}/deny"
+                "POST",
+                f"/v1/enroll-requests/{_quote_path(args.request_id)}/deny",
             )
             _emit(args, body, lambda b: f"denied {b['request_id']}")
         elif cmd == "target-connect":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(args.overrides)
             if args.dry_run:
                 payload = _target_body(factor, overrides)
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=payload,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/connect",
+                    "POST", f"/v1/targets/{_quote_path(target)}/connect",
                     json_body=_target_body(factor, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_target(args, body)
         elif cmd == "target-refresh":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(args.overrides)
             if getattr(args, "dry_run", False):
                 payload = _target_body(None, overrides)
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=payload,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/refresh",
+                    "POST", f"/v1/targets/{_quote_path(target)}/refresh",
                     json_body=_target_body(None, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_target(args, body)
         elif cmd == "target-stop":
-            body = await control.request("POST", f"/v1/targets/{args.target}/stop")
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            body = await control.request(
+                "POST", f"/v1/targets/{_quote_path(target)}/stop"
+            )
             _emit(args, body, lambda b: f"{b['name']} -> {b['state']}")
         elif cmd == "target-open":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(getattr(args, "overrides", None))
             if getattr(args, "dry_run", False):
                 # A dry-run must never open the route; reuse the preview path.
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=_target_body(None, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/open",
+                    "POST", f"/v1/targets/{_quote_path(target)}/open",
                     json_body=_target_body(factor, None),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_route(args, body)
         elif cmd == "target-shared":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
             overrides = _parse_overrides(args.overrides)
+            try:
+                if args.dry_run:
+                    shared_preview = _preview_body(
+                        overrides, args.root_mode, args.clean_home,
+                        environment=getattr(args, "environment", None),
+                        kind=(
+                            "shared"
+                            if _is_managed_v2_target(config, target)
+                            else None
+                        ),
+                    )
+                    shared_submit = None
+                else:
+                    shared_preview = None
+                    shared_submit = _submit_body(
+                        None, overrides, args.root_mode, args.clean_home, None,
+                        environment=getattr(args, "environment", None),
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             if args.dry_run:
                 # Same preview contract as target-sbatch; no route dial and no
                 # shared-job start or reuse happens on a dry-run.
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
-                    json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
-                    ),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                body = await _structured_request(control,
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
+                    json_body=shared_preview,
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 # The shared endpoint accepts the same allocation fields as
                 # target-sbatch; only the submit idempotency id stays private.
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/shared",
-                    json_body=_submit_body(
-                        None, overrides, args.root_mode, args.clean_home, None
-                    ),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                body = await _structured_request(control,
+                    "POST", f"/v1/targets/{_quote_path(target)}/shared",
+                    json_body=shared_submit,
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
+            target = _checked_selector(args.target)
             overrides = _parse_overrides(args.overrides)
+            try:
+                if args.dry_run:
+                    payload = _preview_body(
+                        overrides, args.root_mode, args.clean_home,
+                        queue=args.queue,
+                        environment=getattr(args, "environment", None),
+                        walltime=args.walltime,
+                    )
+                else:
+                    payload = _submit_body(
+                        None, overrides, args.root_mode, args.clean_home,
+                        args.request_id, queue=args.queue,
+                        environment=getattr(args, "environment", None),
+                        walltime=args.walltime,
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            alias_target = _is_alias_selector(config, target)
             if args.dry_run:
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
-                    json_body=_preview_body(
-                        overrides, args.root_mode, args.clean_home
-                    ),
-                    timeout=_resolve_timeout(args, config, [args.target]),
-                )
+                # Strictly offline: only the read-only preview endpoint is
+                # called; no route open, scheduler RPC or config mutation.
+                # Alias previews use the structured error path so a
+                # preset_locked conflict surfaces its code/path; non-alias
+                # calls keep their historical error text.
+                if alias_target:
+                    body = await _structured_request(control,
+                        "POST", f"/v1/targets/{_quote_path(target)}/preview",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
+                else:
+                    body = await control.request(
+                        "POST", f"/v1/targets/{_quote_path(target)}/preview",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
                 _emit_preview(args, body)
             else:
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/sbatch",
-                    json_body=_submit_body(
-                        None, overrides, args.root_mode, args.clean_home,
-                        args.request_id,
-                    ),
-                    timeout=_resolve_timeout(args, config, [args.target]),
-                )
+                # Preserve the exact error/output contract for calls
+                # that do not use the managed queue/environment selectors
+                # or an alias selector.
+                if (
+                    alias_target
+                    or args.queue is not None
+                    or getattr(args, "environment", None) is not None
+                    or args.walltime is not None
+                ):
+                    body = await _structured_request(control,
+                        "POST", f"/v1/targets/{_quote_path(target)}/sbatch",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
+                else:
+                    body = await control.request(
+                        "POST", f"/v1/targets/{_quote_path(target)}/sbatch",
+                        json_body=payload,
+                        timeout=_resolve_timeout(args, config, [target]),
+                    )
                 _emit_job(args, body)
+        elif cmd == "slurm-inspect":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            try:
+                payload = build_inspection_body(
+                    args.operation,
+                    queue=args.queue,
+                    environment=getattr(args, "environment", None),
+                    job_id=args.job_id,
+                    partition=args.partition,
+                    cursor=args.cursor,
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{_quote_path(target)}/slurm",
+                json_body=payload,
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_inspection_page(args.operation, body))
+        elif cmd == "target-draft":
+            source_target = _checked_selector(args.source_target, "source_target")
+            _reject_alias_surface(
+                config, source_target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            if isinstance(args.name, str) and _is_alias_selector(config, args.name):
+                _reject_alias_surface(
+                    config, args.name, command=cmd,
+                    client_id=getattr(args, "client", None),
+                )
+            try:
+                association = _association_from_args(args)
+                payload = build_draft_body(
+                    args.partition,
+                    args.name,
+                    overrides=_parse_overrides(args.overrides),
+                    environment=getattr(args, "environment", None),
+                    walltime=args.walltime,
+                    association=association,
+                    previous=args.previous,
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{_quote_path(source_target)}/drafts",
+                json_body=payload,
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_artifacts(body))
+        elif cmd == "target-sbatch-test":
+            target = _checked_selector(args.target)
+            _reject_alias_surface(
+                config, target, command=cmd,
+                client_id=getattr(args, "client", None),
+            )
+            try:
+                payload = build_sbatch_test_body(
+                    draft_id=args.draft_id,
+                    revision=args.revision,
+                    queue=args.queue,
+                    environment=getattr(args, "environment", None),
+                    walltime=args.walltime,
+                    overrides=_parse_overrides(args.overrides),
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            except PolicyError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/targets/{_quote_path(target)}/sbatch-test",
+                json_body=payload,
+                timeout=_resolve_timeout(args, config, [target]),
+            )
+            _emit_test_result(args, body)
+            # CLI exits zero only for a passed scheduler test.
+            rc = 0 if body.get("status") == "passed" else 1
         elif cmd == "job-list":
             path = "/v1/jobs"
             if args.target:
-                path = f"{path}?target={urllib.parse.quote(args.target)}"
+                path = f"{path}?target={_quote_path(args.target)}"
             body = await control.request("GET", path)
             _emit_jobs(args, body)
         elif cmd == "job-status":
             body = await control.job_request(
-                "GET", f"/v1/jobs/{urllib.parse.quote(args.job_id)}"
+                "GET", f"/v1/jobs/{_quote_path(args.job_id)}"
             )
             _emit_job(args, body)
         elif cmd == "job-wait":
             wait_for = args.action_timeout
+            if (
+                not getattr(args, "_action_timeout_supplied", False)
+                and getattr(args, "timeout", None) is not None
+            ):
+                wait_for = args.timeout
             if wait_for is None:
                 wait_for = 30.0
+            if (
+                not math.isfinite(wait_for)
+                or wait_for < 0
+                or wait_for > JOB_WAIT_MAX_TIMEOUT
+            ):
+                raise SystemExit(
+                    "--timeout must be a finite number between 0 and "
+                    f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
+                )
             body = await control.job_request(
                 "GET",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}"
+                f"/v1/jobs/{_quote_path(args.job_id)}"
                 f"?wait=true&timeout={wait_for:g}",
                 timeout=wait_for + JOB_WAIT_MARGIN,
             )
@@ -607,23 +1882,60 @@ async def _run(args: argparse.Namespace) -> int:
         elif cmd == "job-stop":
             body = await control.job_request(
                 "POST",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/cancel",
+                f"/v1/jobs/{_quote_path(args.job_id)}/cancel",
             )
             _emit_job(args, body)
+        elif cmd == "job-release":
+            payload: dict = {
+                "reason": args.reason,
+                "confirm_absent": bool(args.confirm_absent),
+            }
+            if args.scheduler_evidence is not None:
+                payload["scheduler_evidence"] = args.scheduler_evidence
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/jobs/{_quote_path(args.job_id)}/release",
+                json_body=payload,
+            )
+            _emit_job(args, body)
+        elif cmd == "job-diagnose":
+            try:
+                diag_body = build_diagnose_body(
+                    environment=getattr(args, "environment", None)
+                )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
+            body = await _structured_request(control,
+                "POST",
+                f"/v1/jobs/{_quote_path(args.job_id)}/diagnose",
+                json_body=diag_body,
+            )
+            if args.json:
+                print(json.dumps(body, indent=2))
+            else:
+                print(render_diagnosis(body))
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:
             raise SystemExit(f"unknown command: {cmd}")
-    return 0
+    return rc
 
 
 async def _client_action(
     args, control: Control, config: GatewayConfig, action: str
 ) -> None:
     name = args.name
-    body = await control.request("GET", f"/v1/clients/{name}")
+    if getattr(args, "target", None):
+        _reject_alias_surface(
+            config, args.target,
+            command=f"client-{action}",
+            client_id=getattr(args, "client", None),
+        )
+    body = await control.request("GET", f"/v1/clients/{_quote_path(name)}")
     if action == "kill":
-        result = await control.request("DELETE", f"/v1/clients/{name}/sessions")
+        result = await control.request(
+            "DELETE", f"/v1/clients/{_quote_path(name)}/sessions"
+        )
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -639,7 +1951,7 @@ async def _client_action(
         else None
     )
     for target in targets:
-        path = f"/v1/targets/{target}/{action}"
+        path = f"/v1/targets/{_quote_path(target)}/{action}"
         result = await control.request("POST", path, timeout=request_timeout)
         if args.json:
             print(json.dumps(result, indent=2))
@@ -674,43 +1986,99 @@ def _submit_body(
     root_mode: str | None,
     clean_home: str | None,
     request_id: str | None,
+    *,
+    queue: str | None = None,
+    environment: str | None = None,
+    walltime: str | None = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
 
     Shared and private submits carry the same allocation-selecting fields; only
     the private sbatch passes a submit idempotency ``request_id``.
     """
-    body: dict = {}
+    body = build_plan_body(
+        overrides=overrides,
+        root_mode=root_mode,
+        clean_home=clean_home,
+        queue=queue,
+        environment=environment,
+        walltime=walltime,
+        request_id=request_id,
+    )
+    result = dict(body) if body else {}
     if factor is not None:
-        body["factor"] = factor
-    if overrides is not None:
-        body["set"] = overrides
-    if root_mode is not None:
-        body["root_mode"] = root_mode
-    if clean_home is not None:
-        body["clean_home"] = clean_home
-    if request_id is not None:
-        body["request_id"] = request_id
-    return body or None
+        result["factor"] = factor
+    return result or None
 
 
 def _preview_body(
     overrides: dict | None,
     root_mode: str | None,
     clean_home: str | None,
+    *,
+    queue: str | None = None,
+    environment: str | None = None,
+    walltime: str | None = None,
+    kind: str | None = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
 
     The preview mirrors the allocation-selecting submit fields: repeatable
-    overrides plus the requested private root mode and clean home.  A 2FA
-    factor and a submit idempotency id are never part of a preview.
+    overrides plus the requested private root mode and clean home, and the
+    optional managed queue/environment/walltime selectors. A 2FA factor and a
+    submit idempotency id are never part of a preview. Managed shared dry-runs
+    carry ``kind = "shared"``; calls without selectors keep the base body.
     """
-    body = _target_body(None, overrides) or {}
-    if root_mode is not None:
-        body["root_mode"] = root_mode
-    if clean_home is not None:
-        body["clean_home"] = clean_home
-    return body or None
+    return build_plan_body(
+        overrides=overrides,
+        root_mode=root_mode,
+        clean_home=clean_home,
+        queue=queue,
+        environment=environment,
+        walltime=walltime,
+        kind=kind,
+    )
+
+
+def _fail_structured(payload: dict, *, code: int = 1):
+    """Print a stable JSON error and exit nonzero."""
+    print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _association_from_args(args: argparse.Namespace) -> dict | None:
+    raw: dict = {}
+    use_site_account = bool(getattr(args, "use_site_account", False))
+    use_site_qos = bool(getattr(args, "use_site_qos", False))
+    account = getattr(args, "account", None)
+    qos = getattr(args, "qos", None)
+    if use_site_account and account is not None:
+        raise InterfaceError(
+            "invalid_request",
+            "association sets both 'account' and 'use-site-account'",
+        )
+    if use_site_qos and qos is not None:
+        raise InterfaceError(
+            "invalid_request",
+            "association sets both 'qos' and 'use-site-qos'",
+        )
+    if use_site_account:
+        raw["use-site-account"] = True
+    elif account is not None:
+        raw["account"] = account
+    if use_site_qos:
+        raw["use-site-qos"] = True
+    elif qos is not None:
+        raw["qos"] = qos
+    return raw or None
+
+
+def _emit_test_result(args, body: dict) -> None:
+    """Emit a scheduler test result; failures are structured JSON."""
+    if getattr(args, "json", False) or body.get("status") != "passed":
+        print(json.dumps(body, indent=2, sort_keys=True))
+    else:
+        print(render_test_result(body))
 
 
 def _emit_target(args, body: dict) -> None:
@@ -739,7 +2107,7 @@ def _route_lines(body: dict) -> list[str]:
 
 
 def _job_lines(job: dict) -> list[str]:
-    return [
+    lines = [
         f"job: {job.get('job_id') or '-'}",
         f"target: {job.get('target') or '-'}",
         f"kind: {job.get('kind') or '-'}",
@@ -752,6 +2120,63 @@ def _job_lines(job: dict) -> list[str]:
         f"node: {job.get('node') or '-'}",
         f"terminal_reason: {job.get('terminal_reason') or '-'}",
     ]
+    # Additive readiness fields when present in the payload/record.  Preserve
+    # existing output for records that do not carry them.
+    rendered_readiness: set[str] = set()
+    for key in (
+        "scheduler_running",
+        "endpoint_published",
+        "authenticated_ready",
+    ):
+        if key in job and job.get(key) is not None:
+            lines.append(f"{key}: {_preview_display(job.get(key))}")
+            rendered_readiness.add(key)
+    readiness = job.get("readiness")
+    if isinstance(readiness, dict):
+        for key in (
+            "scheduler_running",
+            "endpoint_published",
+            "authenticated_ready",
+        ):
+            if (
+                key not in rendered_readiness
+                and key in readiness
+                and readiness.get(key) is not None
+            ):
+                lines.append(f"{key}: {_preview_display(readiness.get(key))}")
+        if readiness.get("state") is not None:
+            lines.append(
+                "readiness.state: "
+                f"{_display_text(readiness.get('state')) or '-'}"
+            )
+    # Additive v2 selection fields only when present; deployment_identity is
+    # internal (host pin and protected paths) and is never rendered.
+    for key in ("environment", "deployment_id", "recipe_build_revision"):
+        if job.get(key) is not None:
+            lines.append(f"{key}: {job.get(key)}")
+    # Additive locked-preset provenance fields only when present; parent
+    # chains stay hidden so ungranted ancestor aliases are not disclosed.
+    for key in (
+        "selector",
+        "preset_alias",
+        "preset_binding_digest",
+        "preset_lock_digest",
+    ):
+        if job.get(key) is not None:
+            lines.append(f"{key}: {_display_text(job.get(key))}")
+    selectors = job.get("requested_selectors")
+    if isinstance(selectors, dict) and selectors:
+        lines.append(
+            "requested_selectors: " + json.dumps(selectors, sort_keys=True)
+        )
+    resources = job.get("resources")
+    nodes = job.get("nodes")
+    if nodes is None and isinstance(resources, dict):
+        nodes = resources.get("nodes")
+    notice = multi_node_scope_notice(nodes)
+    if notice is not None:
+        lines.append(f"multi_node_scope: {notice}")
+    return lines
 
 
 def _emit_route(args, body: dict) -> None:
@@ -798,12 +2223,20 @@ def _emit_jobs(args, body: dict) -> None:
     if not jobs:
         print("no jobs")
         return
-    print(
+    show_selector = any(
+        isinstance(job, dict)
+        and (job.get("selector") is not None or job.get("preset_alias") is not None)
+        for job in jobs
+    )
+    header = (
         f"{'JOB_ID':<22}{'TARGET':<16}{'KIND':<8}{'STATE':<12}"
         f"{'SLURM_JOB_ID':<16}CLUSTER"
     )
+    if show_selector:
+        header += " SELECTOR"
+    print(header)
     for job in jobs:
-        print(
+        row = (
             f"{str(job.get('job_id') or '-'):<22}"
             f"{str(job.get('target') or '-'):<16}"
             f"{str(job.get('kind') or '-'):<8}"
@@ -811,6 +2244,11 @@ def _emit_jobs(args, body: dict) -> None:
             f"{str(job.get('slurm_job_id') or '-'):<16}"
             f"{job.get('cluster') or '-'}"
         )
+        if show_selector:
+            row += " " + (
+                f"{str(job.get('selector') or job.get('preset_alias') or '-'):<16}"
+            )
+        print(row)
 
 
 def _preview_lookup(body: dict, *keys):
@@ -863,6 +2301,25 @@ def _emit_preview(args, body: dict) -> None:
     if body.get("needs_refresh"):
         print("needs_refresh: true")
 
+    # Additive locked-preset selector/binding/window fields.  Only fields
+    # actually present are rendered (no invented defaults), and values are
+    # JSON-safe escaped/sanitized so sanitized gateway payloads stay sanitized.
+    for label in ("selector", "physical_target", "preset"):
+        value = _preview_lookup(body, label)
+        if value is not None:
+            print(f"{label}: {_preview_display(value)}")
+    for label in (
+        "preset_locks",
+        "preset_binding_digest",
+        "preset_lock_digest",
+    ):
+        value = _preview_lookup(body, label)
+        if value is not None:
+            print(f"{label}: {_preview_display(value)}")
+    budgets = _preview_lookup(body, "budgets")
+    if budgets is not None:
+        print(f"budgets: {_preview_display(budgets)}")
+
     # Root mode, home selection, shared reuse/conflict and private quota are
     # part of the design's preview contract (design section 8).  The current
     # gateway preview route does not return them yet, so missing fields render
@@ -883,14 +2340,43 @@ def _emit_preview(args, body: dict) -> None:
         body, "quota_available", "private_quota_available", "quota"
     )
     print(f"  quota_available: {_preview_display(quota)}")
+    quota_remaining = _preview_lookup(body, "quota_remaining")
+    if isinstance(quota_remaining, dict) and quota_remaining.get("unavailable"):
+        code = _display_text(quota_remaining.get("code")) or "unavailable"
+        print(
+            f"  quota_remaining: unavailable code={code}; "
+            "admission blocked (fail closed until state is reconciled)"
+        )
+    elif isinstance(quota_remaining, dict):
+        preset_slots = quota_remaining.get("preset_slots")
+        if preset_slots is not None:
+            print(f"  preset_slots: {_preview_display(preset_slots)}")
+    for label, keys in (
+        ("environment", ("environment",)),
+        ("deployment_id", ("deployment_id",)),
+        ("defaults_origin", ("defaults_origin",)),
+        ("requested_selectors", ("requested_selectors",)),
+    ):
+        value = _preview_lookup(body, *keys)
+        if value is not None:
+            print(f"  {label}: {_preview_display(value)}")
+    usage = body.get("usage")
+    if isinstance(usage, dict) and usage:
+        print(f"  usage: {_preview_display(usage)}")
 
     print("planned:")
     print(f"  mode: {plan.get('mode')}")
     print(f"  nodes: {plan.get('nodes')}")
+    scope_notice = multi_node_scope_notice(plan.get("nodes"))
+    if scope_notice is not None:
+        print(f"  multi_node_scope: {scope_notice}")
     print(f"  cpus_per_node: {plan.get('cpus_per_node')}")
     print(f"  gpus_per_node: {plan.get('gpus_per_node')}")
     print(f"  memory_per_node_mib: {plan.get('memory_per_node_mib')}")
     print(f"  exclusive: {plan.get('exclusive')}")
+    queue_limits = _preview_lookup(body, "queue_limits")
+    if queue_limits is not None:
+        print(f"  queue_limits: {_preview_display(queue_limits)}")
     print(f"  defaults_used: {planned.get('defaults_used')}")
 
     print("manual:")
@@ -910,6 +2396,129 @@ def _emit_preview(args, body: dict) -> None:
     print(provision_env.get("COMPUTEMCP_SBATCH_ARGS", ""))
     print("COMPUTEMCP_SRUN_ARGS:")
     print(provision_env.get("COMPUTEMCP_SRUN_ARGS", ""))
+
+
+def _rights_lines(summary: object, *, indent: str = "") -> list[str]:
+    """Render a sanitized effective-rights summary (no hidden names)."""
+    if not isinstance(summary, dict):
+        return []
+    lines: list[str] = []
+    for target in sorted(summary):
+        info = summary[target]
+        if not isinstance(info, dict):
+            continue
+        lines.append(
+            f"{indent}target {target}: max-jobs={info.get('max_jobs')} "
+            f"effective-max-jobs={info.get('effective_max_jobs')} "
+            f"shared-create={'yes' if info.get('shared_create') else 'no'}"
+        )
+        limits = info.get("environment_limits") or {}
+        if isinstance(limits, dict) and limits:
+            rendered = ", ".join(
+                f"{name}={limits[name]}" for name in sorted(limits)
+            )
+            lines.append(f"{indent}  environment-limits: {rendered}")
+        presets = info.get("presets") or {}
+        if isinstance(presets, dict):
+            for alias in sorted(presets):
+                preset = presets[alias] or {}
+                if not isinstance(preset, dict):
+                    continue
+                parts: list[str] = []
+                for key in ("fixed_pair", "runnable", "can_submit"):
+                    if key in preset:
+                        parts.append(
+                            f"{key.replace('_', '-')}="
+                            f"{'yes' if preset.get(key) else 'no'}"
+                        )
+                max_jobs = preset.get("max_jobs", preset.get("max-jobs"))
+                if max_jobs is not None:
+                    parts.append(f"max-jobs={max_jobs}")
+                locks = preset.get("locks")
+                if isinstance(locks, dict) and locks:
+                    parts.append(
+                        "locks=" + json.dumps(locks, sort_keys=True)
+                    )
+                suffix = (" " + " ".join(parts)) if parts else ""
+                lines.append(
+                    f"{indent}  preset {_display_text(alias)}:{suffix}"
+                )
+        queues = info.get("queues") or {}
+        if not isinstance(queues, dict):
+            continue
+        for alias in sorted(queues):
+            queue = queues[alias] or {}
+            if not isinstance(queue, dict):
+                continue
+            envs = ", ".join(queue.get("environments") or ()) or "(none)"
+            line = (
+                f"{indent}  queue {alias}: "
+                f"runnable={'yes' if queue.get('runnable') else 'no'} "
+                f"max-jobs={queue.get('max_jobs')} "
+                f"effective-max-jobs={queue.get('effective_max_jobs')} "
+                f"environments={envs} "
+                f"default-environment={queue.get('default_environment') or '(none)'} "
+                f"submit={'yes' if queue.get('can_submit') else 'no'} "
+                f"test={'yes' if queue.get('can_test') else 'no'} "
+                f"associations={'yes' if queue.get('can_associate') else 'no'} "
+                f"shared-use={'yes' if queue.get('shared_use') else 'no'}"
+            )
+            reasons = queue.get("reasons") or ()
+            if reasons:
+                line += " reasons=" + ",".join(str(reason) for reason in reasons)
+            lines.append(line)
+    return lines
+
+
+def _display_text(value: object) -> str:
+    text = "" if value is None else str(value)
+    return "".join(
+        ch if 32 <= ord(ch) < 127 else " " for ch in text
+    ).strip()
+
+
+def _usage_lines(usage: object, *, indent: str = "") -> list[str]:
+    """Render a sanitized ``usage_report`` summary."""
+    if not isinstance(usage, dict):
+        return []
+    if usage.get("unavailable"):
+        code = _display_text(usage.get("code")) or "unavailable"
+        return [f"{indent}unavailable: true code={code}"]
+    lines: list[str] = []
+    target = usage.get("target") or {}
+    if isinstance(target, dict) and target:
+        lines.append(
+            f"{indent}target max-jobs={target.get('max_jobs')} "
+            f"effective-max-jobs={target.get('effective_max_jobs')} "
+            f"used={target.get('used')} remaining={target.get('remaining')}"
+        )
+    queues = usage.get("queues") or {}
+    if isinstance(queues, dict):
+        for alias in sorted(queues):
+            info = queues[alias] or {}
+            if not isinstance(info, dict):
+                continue
+            line = (
+                f"{indent}queue {alias}: max-jobs={info.get('max_jobs')} "
+                f"effective-max-jobs={info.get('effective_max_jobs')} "
+                f"used={info.get('used')} remaining={info.get('remaining')} "
+                f"runnable={'yes' if info.get('runnable') else 'no'}"
+            )
+            reasons = info.get("reasons") or ()
+            if reasons:
+                line += " reasons=" + ",".join(str(reason) for reason in reasons)
+            lines.append(line)
+    environments = usage.get("environments") or {}
+    if isinstance(environments, dict):
+        for name in sorted(environments):
+            info = environments[name] or {}
+            if not isinstance(info, dict):
+                continue
+            lines.append(
+                f"{indent}environment {name}: limit={info.get('limit')} "
+                f"used={info.get('used')} remaining={info.get('remaining')}"
+            )
+    return lines
 
 
 def _emit_status(args, body: dict) -> None:
@@ -935,17 +2544,84 @@ def _emit_status(args, body: dict) -> None:
             f"{t.get('local_port') or '-':<7} {t.get('sharing', 'unknown'):<10} "
             f"{node_info:<41} {agent or '-':<29} {t.get('clients', 0)}"
         )
+    # Additive v2 access/usage summary; payloads that omit these keys keep
+    # keep the exact pre-existing table output.
+    for t in body["targets"]:
+        rights = t.get("effective_rights")
+        if isinstance(rights, dict) and rights:
+            print(f"effective_rights ({t['name']}):")
+            for line in _rights_lines({t["name"]: rights}, indent="  "):
+                print(line)
+        usage = t.get("usage")
+        if isinstance(usage, dict) and usage:
+            lines = _usage_lines(usage, indent="  ")
+            if lines:
+                print(f"usage ({t['name']}):")
+                for line in lines:
+                    print(line)
+
+
+_STATUS_DETAIL_ORDER = (
+    "name",
+    "state",
+    "active_route",
+    "local_port",
+    "provisioned_endpoint",
+    "last_error",
+    "connected_since",
+    "awaiting_factor",
+    "needs_refresh",
+    "clients",
+    "sharing",
+    "node_info",
+    "agent",
+    "environment_of",
+    "container_limits",
+    "job_transport",
+    "shared_job_id",
+    "resolved_plan",
+    "resolved_overrides",
+    "usage",
+    "effective_rights",
+    "slurm_capabilities",
+)
+
+
+def _status_detail_value(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (Mapping, list, tuple)):
+        rendered = json.dumps(value, sort_keys=True, default=str)
+        return _display_text(rendered) or "-"
+    return _display_text(value) or "-"
+
+
+def _emit_status_detail(args, body: dict) -> None:
+    """Print one target status mapping as labeled detail lines."""
+    if args.json:
+        print(json.dumps(body, indent=2))
+        return
+    seen: set[str] = set()
+    for key in _STATUS_DETAIL_ORDER:
+        if key in body:
+            print(f"{key}: {_status_detail_value(body.get(key))}")
+            seen.add(key)
+    for key in sorted(key for key in body if key not in seen):
+        print(f"{key}: {_status_detail_value(body.get(key))}")
 
 
 def _render_enrollments(body: dict) -> str:
     pending = body["pending"]
     if not pending:
         return "no pending enrollment requests"
-    lines = [f"{'REQUEST':<14}{'CLIENT':<22}{'TARGETS':<28}SOURCE"]
+    lines = [f"{'REQUEST':<14}{'CLIENT':<22}{'TARGETS':<28}{'STATUS':<10}SOURCE"]
     for r in pending:
         lines.append(
             f"{r['request_id']:<14}{r['client_id']:<22}"
-            f"{','.join(r['targets']) or '-':<28}{r.get('source') or '-'}"
+            f"{','.join(r['targets']) or '-':<28}"
+            f"{r.get('status') or '-':<10}{r.get('source') or '-'}"
         )
     return "\n".join(lines)
 
@@ -961,6 +2637,16 @@ def _emit_clients(args, body: dict) -> None:
             f"{c['name']:<18}{(c.get('label') or '-'):<22}{targets:<40}"
             f"{c['session_count']}"
         )
+    for c in body["clients"]:
+        rights = c.get("effective_rights")
+        if isinstance(rights, dict):
+            print(f"effective_rights ({c['name']}):")
+            lines = _rights_lines(rights, indent="  ")
+            if lines:
+                for line in lines:
+                    print(line)
+            else:
+                print("  (none)")
 
 
 def _emit_client(args, body: dict) -> None:
@@ -971,10 +2657,20 @@ def _emit_client(args, body: dict) -> None:
     print(f"label:     {body.get('label') or '-'}")
     print(f"token fp:  {body['token_fingerprint']}")
     print(f"allow_all: {body['allow_all']}")
+    print(f"admin:     {bool(body.get('admin', False))}")
     print(f"targets:   {', '.join(body['targets']) or '-'}")
     print(f"sessions:  {body['session_count']}")
     for s in body["sessions"]:
         print(f"  {s['session_id']}  target={s['target']}  idle={s['idle']}")
+    rights = body.get("effective_rights")
+    if isinstance(rights, dict):
+        print("effective_rights:")
+        lines = _rights_lines(rights, indent="  ")
+        if lines:
+            for line in lines:
+                print(line)
+        else:
+            print("  (none)")
 
 
 def _emit_sessions(args, body: dict) -> None:
@@ -988,8 +2684,225 @@ def _emit_sessions(args, body: dict) -> None:
         )
 
 
+def _artifact_filename(name: str | None, default: str) -> str:
+    candidate = name or default
+    if (
+        not isinstance(candidate, str)
+        or not candidate
+        or candidate in (".", "..")
+        or "/" in candidate
+        or "\\" in candidate
+        or "\x00" in candidate
+    ):
+        raise InterfaceError("invalid_request", "unsafe artifact filename")
+    return candidate
+
+
+def _write_export_artifacts(output_dir: str, revision, artifacts) -> list[Path]:
+    root = Path(output_dir)
+    if root.is_symlink():
+        raise InterfaceError("invalid_request", "output directory must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not root.is_dir() or root.is_symlink():
+        raise InterfaceError("invalid_request", "output directory is not a directory")
+    files: list[tuple[str, str, int]] = []
+    name = getattr(revision, "name", "target")
+    default_toml = f"{name}.toml"
+    files.append((
+        _artifact_filename(artifacts.toml_filename, default_toml),
+        artifacts.toml_fragment,
+        0o600,
+    ))
+    files.append(("acl-patch.toml", artifacts.acl_patch, 0o600))
+    files.append(("report.txt", artifacts.report, 0o600))
+    if artifacts.queue_profile_fragment:
+        files.append((
+            "queue-profile-alternative.toml",
+            artifacts.queue_profile_fragment,
+            0o600,
+        ))
+    if artifacts.installer:
+        files.append((
+            _artifact_filename(
+                artifacts.installer_filename, f"configure-{name}.sh"
+            ),
+            artifacts.installer,
+            0o700,
+        ))
+    destinations: list[tuple[Path, str, int]] = []
+    for filename, content, mode in files:
+        path = root / filename
+        if path.is_symlink():
+            raise InterfaceError("invalid_request", "artifact destination must not be a symlink")
+        if path.exists():
+            raise InterfaceError("conflict", "artifact destination already exists")
+        destinations.append((path, content, mode))
+    written: list[Path] = []
+    for path, content, mode in destinations:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        try:
+            data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+            view = memoryview(data)
+            while view:
+                written_count = os.write(fd, view)
+                view = view[written_count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+        written.append(path)
+    return written
+
+
+def _run_draft_export(args: argparse.Namespace) -> int:
+    from .slurm_draft import SlurmDraftService
+
+    try:
+        config = load_config(args.config, token_file=args.token_file)
+        snapshot = config.policy_snapshot
+        if snapshot is None:
+            raise PolicyError(
+                "invalid_request", "configuration has no policy snapshot"
+            )
+        state_root = args.state_dir or os.environ.get("COMPUTEMCP_STATE_DIR")
+        if not state_root and getattr(config, "config_path", None):
+            state_root = str(Path(config.config_path).resolve().parent / "state")
+        if not state_root:
+            raise PolicyError(
+                "invalid_request", "no draft state root is configured"
+            )
+        owner = args.owner or args.client
+        service = SlurmDraftService(state_root=state_root)
+        revision = service.get(
+            owner, args.draft_id, args.revision, snapshot=snapshot
+        )
+        artifacts = service.render_installer_artifacts(
+            revision, redact=False, principal=owner, snapshot=snapshot
+        )
+        payload: dict[str, object] = {
+            "draft_id": revision.draft_id,
+            "revision": revision.revision,
+            "name": revision.name,
+            "source_target": revision.source_target,
+            "partition": revision.partition,
+            "artifacts": artifacts.to_dict(),
+        }
+        if args.output_dir:
+            written = _write_export_artifacts(
+                args.output_dir, revision, artifacts
+            )
+            payload["written_files"] = [str(path) for path in written]
+    except InterfaceError as exc:
+        print(json.dumps({"error": exc.to_dict()}, sort_keys=True), file=sys.stderr)
+        return 1
+    except PolicyError as exc:
+        print(json.dumps({"error": exc.to_dict()}, sort_keys=True), file=sys.stderr)
+        return 1
+    except ConfigError as exc:
+        print(
+            json.dumps(
+                {"error": {"code": "invalid_config", "message": str(exc)[:500]}},
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    except OSError:
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "draft_store_unavailable",
+                        "message": "draft store or output directory is unavailable",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_installer_local(args: argparse.Namespace) -> int:
+    from .slurm_draft import (
+        InstallerError,
+        installer_apply,
+        installer_preview,
+    )
+
+    config_path = getattr(args, "config_file", None) or args.config
+    try:
+        fragment = Path(args.fragment).read_text(encoding="utf-8")
+    except OSError:
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "invalid_fragment",
+                        "message": "fragment file is unreadable",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        if args.command == "installer-preview":
+            result = installer_preview(
+                config_path,
+                fragment,
+                target_name=args.target,
+                include_entry=args.include_entry,
+                expected_revision=args.expected_revision,
+                expected_digest=args.expected_digest,
+                redacted=bool(args.redacted),
+            )
+        else:
+            result = installer_apply(
+                config_path,
+                fragment,
+                target_name=args.target,
+                include_entry=args.include_entry,
+                expected_revision=args.expected_revision,
+                expected_digest=args.expected_digest,
+                confirm_digest=args.confirm_digest,
+                redacted=bool(args.redacted),
+            )
+    except InstallerError as exc:
+        payload: dict[str, object] = {"error": exc.to_dict()}
+        notes = getattr(exc, "recovery_notes", None)
+        if notes:
+            payload["recovery_notes"] = list(notes)
+        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, ConfigError):
+        print(
+            json.dumps(
+                {
+                    "error": {
+                        "code": "apply_failed",
+                        "message": "installer operation failed",
+                    }
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result.to_dict(), sort_keys=True, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "command", None) == "draft-export":
+        return _run_draft_export(args)
+    if getattr(args, "command", None) in ("installer-preview", "installer-apply"):
+        return _run_installer_local(args)
     if args.add_target:
         # Setup wizard: no gateway connection, no token needed.
         from .setup import Wizard, WizardAbort, run_add_target

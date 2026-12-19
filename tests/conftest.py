@@ -11,13 +11,42 @@ agent identity with their bearer tokens, and one minimal target.
 
 from __future__ import annotations
 
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from compute_mcp.auth import Authenticator, hash_token
-from compute_mcp.config import ClientConfig, load_config, parse_config
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+# Re-export the shared fake Slurm/transport fixtures so every test module can
+# request them without local imports.  Existing per-module imports from
+# ``fakes.conftest`` continue to resolve to the same fixture objects.
+from fakes.conftest import (  # noqa: E402,F401
+    fake_clock,
+    fake_slurm,
+    fake_slurm_ctl,
+    fake_slurm_env,
+    fake_slurm_factory,
+    file_barrier,
+    mux_harness,
+    mux_harness_factory,
+    recording_helper,
+    recording_helper_factory,
+)
+
+from compute_mcp.auth import Authenticator, hash_token  # noqa: E402
+from compute_mcp.config import (  # noqa: E402
+    ClientConfig,
+    load_config,
+    parse_config,
+)
+from compute_mcp.slurm_policy import (  # noqa: E402
+    ClientSlurmPolicy,
+    TargetAccess,
+)
 
 # Plaintext tokens used by the shared identity fixtures.  They never reach a
 # real config file; ``ClientConfig`` stores only the hash.
@@ -45,25 +74,34 @@ def state_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def minimal_target() -> dict:
-    """One direct-transport target that loads without SSH or a container."""
+    """One direct-transport native target (explicit opt-in, no container)."""
     return {
         "transport": "direct",
         "remote_host": "127.0.0.1",
         "remote_port": 2222,
         "user": "agent",
         "host_key_sha256": TEST_FINGERPRINT,
+        "native_access": True,
     }
 
 
 @pytest.fixture
 def minimal_raw(minimal_target: dict) -> dict:
-    """A complete, valid raw config table with the minimal target."""
+    """A complete, valid raw config v2 table with the minimal target."""
     return {
+        "config-version": 2,
         "server": {"listen": "127.0.0.1", "port": 2222},
         "auth": {},
         "clients": {
-            "agent": {"token": AGENT_TOKEN, "targets": ["hal"]},
-            "admin": {"token": ADMIN_TOKEN, "targets": ["*"]},
+            "agent": {
+                "token": AGENT_TOKEN,
+                "access": {"hal": {"max-jobs": 1}},
+            },
+            "admin": {
+                "token": ADMIN_TOKEN,
+                "access": {"hal": {"max-jobs": 1}},
+                "admin": True,
+            },
         },
         "targets": {"hal": dict(minimal_target)},
     }
@@ -97,11 +135,17 @@ def client_configs() -> dict[str, ClientConfig]:
             client_id="agent",
             token_sha256=hash_token(AGENT_TOKEN),
             targets=("hal",),
+            slurm_policy=ClientSlurmPolicy(
+                access={"hal": TargetAccess(max_jobs=1)}
+            ),
+            config_version=2,
         ),
         "admin": ClientConfig(
             client_id="admin",
             token_sha256=hash_token(ADMIN_TOKEN),
             allow_all=True,
+            admin=True,
+            config_version=2,
         ),
     }
 

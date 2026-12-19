@@ -16,21 +16,39 @@ SFTP subsystem when available, otherwise a base64 stream over ``conn.run``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
 import contextlib
 import hashlib
 import importlib.resources
+import inspect
+import json
 import logging
+import math
 import os
 import posixpath
+import re
 import shlex
 import stat as stat_module
 import subprocess
+import types
+import weakref
+from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 import asyncssh
 
 from .config import TargetConfig
-from .ssh_backend import with_channel_open_retry
+from .ssh_backend import (
+    HELPER_DEFAULT_MAX_OUTPUT,
+    HelperTimeout,
+    HelperTruncated,
+    HelperUnavailable,
+    helper_environment,
+    run_helper,
+    with_channel_open_retry,
+)
 
 log = logging.getLogger(__name__)
 
@@ -59,20 +77,46 @@ async def _sftp_client(conn):
 
 MARKER_PREFIX = ".computemcp-bundle-"
 PROVISION_SCRIPT = "computemcp-provision.sh"
+MANIFEST_NAME = "bundle-manifest.json"
+SLURM_OPS_HELPER = "computemcp-slurm-ops.py"
+REQUIRED_BUNDLE_FILES = (
+    "computemcp-provision.sh",
+    "computemcp-container.sh",
+    "computemcp-job.sh",
+    "computemcp-relay.py",
+    "computemcp-mux.py",
+)
+TYPED_HELPER_OPERATIONS = (
+    "INSPECT",
+    "TEST_ONLY",
+    "SUBMIT",
+    "OBSERVE",
+    "CANCEL",
+    "ATTACH",
+    "DETACH",
+)
+HELPER_PROTOCOL_VERSION = 1
+#: Hard bounds applied before buffering/sending one helper JSON frame.
+MAX_HELPER_REQUEST_BYTES = 65536
+MAX_HELPER_RESPONSE_BYTES = 256 * 1024
+#: Read one byte past the manifest bound so an oversized file is detectable
+#: without transferring the whole remote file.
+_DEPLOYED_MANIFEST_READ_BYTES = MAX_HELPER_RESPONSE_BYTES + 1
+MAX_SCRIPT_BYTES = 65536
+DEFAULT_INSPECT_TIMEOUT_S = 10
+DEFAULT_MAX_OUTPUT_BYTES = 262144
 # The shipped bundle is the generic container provisioner: it builds and starts
 # the container on the login node and, when the target has a scheduler, also
-# submits the Slurm allocation.  ``computemcp-container`` is the canonical name;
-# ``computemcp-slurm`` is the legacy alias kept for existing configurations.
-# Both resolve to the same directory in the ``compute_mcp.bundles`` package, so
-# they yield the same content digest.
+# submits the Slurm allocation.  Only the canonical name is accepted; the
+# historical ``computemcp-slurm`` alias is rejected.
 CANONICAL_BUNDLE = "computemcp-container"
-# The shipped directory keeps its historical name, so both source names resolve
-# to it and yield the same content digest.
-_BUNDLE_DIRS: dict[str, str] = {CANONICAL_BUNDLE: "computemcp-slurm"}
+# The package directory keeps its historical layout name.
+_BUNDLE_DIR = "computemcp-slurm"
 _EXECUTABLE = {
     "computemcp-container.sh",
     "computemcp-job.sh",
     "computemcp-provision.sh",
+    "computemcp-slurm-ops.py",
 }
 
 
@@ -80,13 +124,1313 @@ class BundleError(Exception):
     """A bundle could not be loaded or deployed."""
 
 
+class DeploymentLayoutError(BundleError, ValueError):
+    """A queue-local environment deployment layout or setting is invalid."""
+
+
+# ---------------------------------------------------------------------------
+# Queue-local environment deployment layout (config v2)
+# ---------------------------------------------------------------------------
+
+#: Additive manifest flag advertising queue-local environment support.
+ENVIRONMENT_SUPPORT_KEY = "environment_support"
+#: Additive helper/settings keys carrying the frozen deployment identity.
+ENVIRONMENT_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_QUEUE",
+        "COMPUTEMCP_ENVIRONMENT",
+        "COMPUTEMCP_DEPLOYMENT_ID",
+        "COMPUTEMCP_RECIPE_BUILD_REVISION",
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_IMAGE_DIGEST",
+        "COMPUTEMCP_ARCHITECTURE",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
+    }
+)
+#: Base helper settings allowlist, kept byte-compatible with the helper.
+BASE_SETTINGS_KEYS = frozenset(
+    {
+        "COMPUTEMCP_SYSTEM",
+        "COMPUTEMCP_STORAGE_ROOT",
+        "COMPUTEMCP_STATE_DIR",
+        "COMPUTEMCP_JOB_ID",
+        "COMPUTEMCP_CONTAINER_NAME",
+        "COMPUTEMCP_BUNDLE_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOST_HOME",
+        "COMPUTEMCP_CONTAINER_RUNTIME",
+        "COMPUTEMCP_ROOT_MODE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_JOB_KIND",
+        "COMPUTEMCP_CLIENT_ID",
+        "COMPUTEMCP_CLEAN_HOME",
+        "COMPUTEMCP_IMAGE",
+        "COMPUTEMCP_GPU_VENDORS",
+        "COMPUTEMCP_BUILD_LOCATION",
+        "COMPUTEMCP_CPUS_PER_NODE",
+        "COMPUTEMCP_GPUS_PER_NODE",
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB",
+        "COMPUTEMCP_CONTAINER_PORT",
+        "COMPUTEMCP_SSH_WAIT_SECONDS",
+        "COMPUTEMCP_SSH_USER",
+        "COMPUTEMCP_SSH_PUBLIC_KEY",
+        "COMPUTEMCP_CPU_BIND",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CORRELATION_TOKEN",
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_NODES",
+        "COMPUTEMCP_MAX_NODES",
+        "COMPUTEMCP_EXCLUSIVE",
+        "COMPUTEMCP_MODE",
+        "COMPUTEMCP_CONTAINER_CPUS",
+        "COMPUTEMCP_CONTAINER_MEMORY_MIB",
+        "COMPUTEMCP_SANDBOX",
+        "COMPUTEMCP_WAIT_SECONDS",
+    }
+)
+MANAGED_SETTINGS_ALLOWED_KEYS = BASE_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS
+_V2_IDENTITY_KEYS = (
+    "COMPUTEMCP_QUEUE",
+    "COMPUTEMCP_ENVIRONMENT",
+    "COMPUTEMCP_DEPLOYMENT_ID",
+    "COMPUTEMCP_RECIPE_BUILD_REVISION",
+    "COMPUTEMCP_ENVIRONMENT_DIR",
+    "COMPUTEMCP_IMAGE_DIR",
+)
+_V2_OPTIONAL_KEYS = (
+    "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+    "COMPUTEMCP_IMAGE_DIGEST",
+    "COMPUTEMCP_ARCHITECTURE",
+    "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+    "COMPUTEMCP_BUILD_REVISION",
+    "COMPUTEMCP_BUILD_SETUP_DIGEST",
+    "COMPUTEMCP_BUILD_HELPER_REVISION",
+)
+_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+_ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_ROOT_MODES = ("fakeroot", "clean")
+
+
+@dataclass(frozen=True)
+class DeploymentLayout:
+    """Validated cluster-side paths for one queue-local environment deployment."""
+
+    target: str
+    queue: str
+    environment: str
+    storage_root: str
+    environment_dir: str
+    generation: str
+    image_dir: str
+    sandbox_template: str
+    clean_image_target: str
+    manifest_path: str
+    writable_root: str
+    private_sandbox: str | None
+    shared_sandbox: str
+    home_base: str
+    private_home: str | None
+    shared_home: str
+
+
+def validate_path_component(value: str, what: str) -> str:
+    """Validate one literal path component (target/queue/environment/client/gen)."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or not _COMPONENT_RE.match(value)
+    ):
+        raise DeploymentLayoutError(f"invalid {what} path component {value!r}")
+    return value
+
+
+def _validate_safe_absolute_path(value: object, what: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not _MANAGED_PATH_RE.match(value)
+    ):
+        raise DeploymentLayoutError(f"{what} must be an absolute safe path")
+    if value == "/":
+        return value
+    if value.endswith("/") or "//" in value:
+        raise DeploymentLayoutError(f"{what} must be an absolute safe path")
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        raise DeploymentLayoutError(f"{what} must not contain traversal components")
+    return value
+
+
+def _join_safe(base: str, *parts: str) -> str:
+    base = _validate_safe_absolute_path(base, "base path")
+    return "/".join([base.rstrip("/")] + list(parts))
+
+
+def _recipe_field(recipe: object, name: str, fallback: object) -> object:
+    """Read a recipe field from a QueueEnvironment, Mapping or None."""
+    aliases = {
+        "build_location": ("build_location", "build-location"),
+        "clean_image": ("clean_image", "clean-image"),
+        "image_digest": ("image_digest", "image-digest"),
+        "container_user": ("container_user", "container-user"),
+        "root_mode": ("root_mode", "root-mode"),
+        "build_revision": ("build_revision", "build-revision"),
+    }.get(name, (name,))
+    if recipe is None:
+        return fallback
+    if isinstance(recipe, Mapping):
+        for key in aliases:
+            if key in recipe:
+                value = recipe[key]
+                return fallback if value is None and name not in (
+                    "image", "clean_image", "image_digest", "architecture"
+                ) else value
+        return fallback
+    if any(hasattr(recipe, key) for key in aliases):
+        for key in aliases:
+            if hasattr(recipe, key):
+                value = getattr(recipe, key)
+                return value
+    return fallback
+
+
+def _profile_for(target: TargetConfig, queue: str):
+    policy = getattr(target, "slurm_policy", None)
+    queues = getattr(policy, "queues", None) if policy is not None else None
+    if not isinstance(queues, Mapping):
+        return None, None
+    profile = queues.get(queue)
+    if profile is None or not hasattr(profile, "environments"):
+        return None, profile
+    return profile, profile
+
+
+def _effective_recipe_values(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+) -> dict[str, object]:
+    container = target.container
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if recipe is None and profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    source = recipe if recipe is not None else profile_env
+    defaults: dict[str, object] = {
+        "image": container.image if container is not None else None,
+        "gpus": tuple(container.gpus) if container is not None else (),
+        "sandbox": bool(container.sandbox) if container is not None else False,
+        "build_location": (
+            container.build_location if container is not None else "login"
+        ),
+        "architecture": None,
+        "clean_image": None,
+        "image_digest": None,
+        "container_user": None,
+        "root_mode": None,
+        "build_revision": "0",
+        "host_key_sha256": None,
+    }
+    values: dict[str, object] = {}
+    for key, default in defaults.items():
+        value = _recipe_field(source, key, default)
+        values[key] = value
+    gpus = values["gpus"]
+    if gpus is None:
+        gpus = ()
+    if isinstance(gpus, str):
+        gpus = tuple(g for g in gpus.split(",") if g)
+    else:
+        gpus = tuple(gpus)
+    values["gpus"] = gpus
+    values["sandbox"] = bool(values["sandbox"])
+    build_location = values["build_location"]
+    if not isinstance(build_location, str):
+        raise DeploymentLayoutError("environment build_location must be a string")
+    build_location = build_location.strip().lower()
+    if build_location not in ("login", "compute"):
+        raise DeploymentLayoutError(
+            f"invalid environment build_location {build_location!r}"
+        )
+    values["build_location"] = build_location
+    root_mode = values["root_mode"]
+    if root_mode is None:
+        root_mode = target.root_mode
+    if root_mode not in _ROOT_MODES:
+        raise DeploymentLayoutError(f"invalid root_mode {root_mode!r}")
+    values["root_mode"] = root_mode
+    user_candidate = values["container_user"]
+    if user_candidate is None:
+        user_candidate = target.container_user
+    if user_candidate is None:
+        user_candidate = os.environ.get("COMPUTEMCP_SSH_USER") or "ubuntu"
+    if (
+        not isinstance(user_candidate, str)
+        or not _CONTAINER_USER_RE.match(user_candidate)
+        or user_candidate == "root"
+    ):
+        raise DeploymentLayoutError(
+            "effective container_user must match '^[a-z_][a-z0-9_-]*$' "
+            "and must not be 'root'"
+        )
+    values["container_user"] = user_candidate
+    if values["clean_image"] is not None:
+        values["clean_image"] = _validate_safe_absolute_path(
+            values["clean_image"], "clean-image"
+        )
+    if values["image_digest"] is not None:
+        if not isinstance(values["image_digest"], str) or not _IMAGE_DIGEST_RE.match(
+            values["image_digest"]
+        ):
+            raise DeploymentLayoutError("image-digest is not a valid sha256 digest")
+    if values["architecture"] is not None:
+        if not isinstance(values["architecture"], str) or not _ARCHITECTURE_RE.match(
+            values["architecture"]
+        ):
+            raise DeploymentLayoutError("invalid environment architecture")
+    build_revision = values["build_revision"]
+    if (
+        not isinstance(build_revision, str)
+        or not _BUILD_REVISION_RE.match(build_revision)
+    ):
+        raise DeploymentLayoutError(
+            "build-revision must be a safe non-empty token matching "
+            "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+        )
+    if root_mode == "clean":
+        if values["clean_image"] is None or values["image_digest"] is None:
+            raise DeploymentLayoutError(
+                "clean root_mode requires clean-image and image-digest"
+            )
+    elif values["clean_image"] is not None or values["image_digest"] is not None:
+        raise DeploymentLayoutError(
+            "clean-image/image-digest require root_mode 'clean'"
+        )
+    if values["host_key_sha256"] is None and profile is not None and profile_env is not None:
+        values["host_key_sha256"] = getattr(profile_env, "host_key_sha256", None)
+    host_pin = values["host_key_sha256"]
+    if host_pin is not None and (
+        not isinstance(host_pin, str)
+        or not host_pin.startswith("SHA256:")
+        or len(host_pin) < 12
+    ):
+        raise DeploymentLayoutError("host_key_sha256 is not a valid fingerprint")
+    return values
+
+
+def _recipe_revision(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+    values: Mapping[str, object],
+) -> str:
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    if (
+        profile is not None
+        and profile_env is not None
+        and (recipe is None or recipe is profile_env)
+    ):
+        try:
+            from .slurm_policy import recipe_build_revision_for
+
+            return recipe_build_revision_for(
+                target,
+                profile,
+                environment,
+                root_mode=str(values["root_mode"]),
+                container_user=str(values["container_user"]),
+            )
+        except Exception:  # noqa: BLE001 - fall back to local digest
+            pass
+    runtime = target.container.runtime if target.container is not None else None
+    try:
+        from .slurm_policy import (
+            BUILD_MANIFEST_VERSION,
+            build_helper_revision,
+            build_setup_digest_for,
+            source_identity_for,
+        )
+
+        source_identity = source_identity_for(
+            str(values["root_mode"]),
+            image=values["image"],
+            clean_image=values["clean_image"],
+            image_digest=values["image_digest"],
+        )
+        bundle_cfg = getattr(target, "bundle", None)
+        bundle_hooks = (
+            tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+            if bundle_cfg is not None
+            else ()
+        )
+        setup_digest = build_setup_digest_for(
+            profile,
+            build_location=str(values["build_location"]),
+            bundle_provision_env=bundle_hooks,
+        )
+        helper_revision = build_helper_revision()
+        manifest_version = BUILD_MANIFEST_VERSION
+    except Exception:  # noqa: BLE001 - deterministic fallback
+        source_identity = {
+            "kind": "mutable-tag",
+            "ref": str(values["image"] or ""),
+            "digest": None,
+            "verified": False,
+        }
+        setup_digest = "sha256:" + ("0" * 64)
+        helper_revision = "sha256:" + ("0" * 64)
+        manifest_version = 2
+    payload = {
+        "build_manifest_version": manifest_version,
+        "target": target.name,
+        "queue": queue,
+        "environment": environment,
+        "image": values["image"],
+        "gpus": list(values["gpus"]),
+        "sandbox": values["sandbox"],
+        "build_location": values["build_location"],
+        "architecture": values["architecture"],
+        "clean_image": values["clean_image"],
+        "image_digest": values["image_digest"],
+        "root_mode": values["root_mode"],
+        "container_user": values["container_user"],
+        "runtime": runtime,
+        "source_identity": dict(source_identity),
+        "source_identity_verified": bool(source_identity.get("verified")),
+        "build_setup_digest": setup_digest,
+        "build_helper_revision": helper_revision,
+        "build_revision": values["build_revision"],
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _generation_from_revision(recipe_build_revision: str) -> str:
+    if not isinstance(recipe_build_revision, str) or not _RECIPE_REVISION_RE.match(
+        recipe_build_revision
+    ):
+        raise DeploymentLayoutError(
+            "recipe_build_revision must look like 'sha256:<hex>'"
+        )
+    return recipe_build_revision.split(":", 1)[1]
+
+
+def generation_from_recipe_revision(recipe_build_revision: str | None) -> str:
+    """Return the safe image/writable generation component for a build revision."""
+    if recipe_build_revision is None:
+        raise DeploymentLayoutError("recipe build revision is required")
+    return _generation_from_revision(recipe_build_revision)
+
+
+def resolved_home_base(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    layout: DeploymentLayout | None = None,
+) -> str:
+    """Resolve the environment home base once (no legacy dotted suffix)."""
+    if layout is not None:
+        return _validate_safe_absolute_path(layout.home_base, "home base")
+    validate_path_component(target.name, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if target.home_base is not None:
+        base = _validate_safe_absolute_path(target.home_base, "home_base")
+        return _join_safe(
+            base, target.name, "queues", queue, "environments", environment
+        )
+    storage_root = (
+        target.container.storage_root if target.container is not None else None
+    )
+    if storage_root is None:
+        raise DeploymentLayoutError(
+            "environment home_base requires a container storage-root or "
+            "target home_base"
+        )
+    root = _validate_safe_absolute_path(storage_root, "container storage-root")
+    if root == "/":
+        raise DeploymentLayoutError(
+            "environment home_base requires an explicit home_base when "
+            "container storage-root is /"
+        )
+    # The historical fallback nested homes under <environment-dir>/home,
+    # which overlaps the environment tree the container mounts read-write and
+    # is rejected by the runtime layout check.  Use a sibling root that the
+    # overlap validation below proves disjoint from storage and deploy paths.
+    try:
+        fallback_base = _validate_safe_absolute_path(
+            root + "-homes", "derived home_base"
+        )
+    except DeploymentLayoutError as exc:
+        raise DeploymentLayoutError(
+            "environment home_base cannot be derived from container "
+            f"storage-root {root!r}: {exc}"
+        ) from exc
+    return _join_safe(
+        fallback_base,
+        target.name,
+        "queues",
+        queue,
+        "environments",
+        environment,
+    )
+
+
+def environment_deployment_layout(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    *,
+    recipe: Mapping[str, object] | object | None = None,
+    principal: str | None = None,
+    kind: str = "private",
+    generation: str | None = None,
+) -> DeploymentLayout:
+    """Compute the validated deployment layout for one queue environment."""
+    validate_path_component(target.name, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if kind not in ("private", "shared"):
+        raise DeploymentLayoutError(f"invalid job kind {kind!r}")
+    if principal is not None:
+        validate_path_component(principal, "client")
+    if kind == "shared" and principal is not None:
+        # A shared job ignores a client identity, but it is still validated.
+        principal = principal
+    storage_root = (
+        target.container.storage_root if target.container is not None else None
+    )
+    if storage_root is None:
+        raise DeploymentLayoutError(
+            "queue-local environment deployment requires container.storage-root"
+        )
+    storage_root = _validate_safe_absolute_path(
+        storage_root, "container storage-root"
+    )
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    revision = _recipe_revision(target, queue, environment, recipe, values)
+    if generation is None:
+        generation = _generation_from_revision(revision)
+    else:
+        if isinstance(generation, str) and generation.startswith("sha256:"):
+            generation = _generation_from_revision(generation)
+        generation = validate_path_component(generation, "generation")
+    environment_dir = _join_safe(
+        storage_root,
+        target.name,
+        "queues",
+        queue,
+        "environments",
+        environment,
+    )
+    image_dir = _join_safe(environment_dir, "images", generation)
+    sandbox_template = _join_safe(image_dir, "sandbox")
+    clean_image_target = _join_safe(image_dir, "base.sif")
+    manifest_path = _join_safe(image_dir, "manifest.json")
+    writable_root = _join_safe(environment_dir, "writable", generation)
+    shared_sandbox = _join_safe(writable_root, "shared", "sandbox")
+    private_sandbox = (
+        _join_safe(writable_root, "agents", principal, "sandbox")
+        if kind == "private" and principal is not None
+        else None
+    )
+    home_base = resolved_home_base(target, queue, environment)
+    from .config import (
+        ConfigError,
+        _layout_paths_overlap,
+        _validate_canonical_host_home,
+    )
+
+    state_path = _join_safe(storage_root, target.name, "state")
+    protected_paths: list[tuple[str, str]] = [("state", state_path)]
+    bundle_cfg = getattr(target, "bundle", None)
+    if bundle_cfg is not None:
+        raw_deploy_dir = bundle_cfg.deploy_dir or _join_safe(
+            storage_root, "bundle"
+        )
+        try:
+            deploy_dir = _validate_canonical_host_home(
+                raw_deploy_dir, "bundle.deploy_dir"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+        if deploy_dir == "/":
+            raise DeploymentLayoutError(
+                "bundle.deploy_dir must not be the filesystem root"
+            )
+        if _layout_paths_overlap(state_path, deploy_dir):
+            raise DeploymentLayoutError(
+                f"deploy path {deploy_dir!r} overlaps the state path "
+                f"{state_path!r}"
+            )
+        protected_paths.append(("deploy", deploy_dir))
+    protected_paths.extend(
+        [
+            ("environment", environment_dir),
+            ("image", image_dir),
+            ("writable", writable_root),
+            ("storage-root", storage_root),
+        ]
+    )
+    host_home = (
+        target.container.host_home
+        if target.container is not None
+        else None
+    )
+    if host_home is not None:
+        try:
+            host_home = _validate_canonical_host_home(
+                host_home, "container.host_home"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+    for label, protected_path in protected_paths:
+        if _layout_paths_overlap(home_base, protected_path):
+            raise DeploymentLayoutError(
+                f"resolved home_base {home_base!r} overlaps the {label} "
+                f"path {protected_path!r}"
+            )
+        if host_home is not None and _layout_paths_overlap(
+            host_home, protected_path
+        ):
+            raise DeploymentLayoutError(
+                f"container host-home {host_home!r} overlaps the {label} "
+                f"path {protected_path!r}"
+            )
+    shared_home = _join_safe(home_base, "shared")
+    private_home = (
+        _join_safe(home_base, "agents", principal)
+        if kind == "private" and principal is not None
+        else None
+    )
+    return DeploymentLayout(
+        target=target.name,
+        queue=queue,
+        environment=environment,
+        storage_root=storage_root,
+        environment_dir=environment_dir,
+        generation=generation,
+        image_dir=image_dir,
+        sandbox_template=sandbox_template,
+        clean_image_target=clean_image_target,
+        manifest_path=manifest_path,
+        writable_root=writable_root,
+        private_sandbox=private_sandbox,
+        shared_sandbox=shared_sandbox,
+        home_base=home_base,
+        private_home=private_home,
+        shared_home=shared_home,
+    )
+
+
+def environment_container_key(deployment_id: str) -> str:
+    """Deterministic 12-hex runtime container discriminator for a deployment."""
+    if not isinstance(deployment_id, str) or not deployment_id:
+        raise DeploymentLayoutError("deployment_id must be a non-empty string")
+    return hashlib.sha256(deployment_id.encode("utf-8")).hexdigest()[:12]
+
+
+def deployment_id_text(target: str, queue: str, environment: str) -> str:
+    validate_path_component(target, "target")
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    return f"{target}/queues/{queue}/environments/{environment}"
+
+
+def environment_deployment_identity(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    *,
+    recipe: Mapping[str, object] | object | None = None,
+    principal: str | None = None,
+    kind: str = "private",
+    generation: str | None = None,
+) -> Mapping[str, object]:
+    """Frozen deployment identity including paths, generation and local pin."""
+    layout = environment_deployment_layout(
+        target,
+        queue,
+        environment,
+        recipe=recipe,
+        principal=principal,
+        kind=kind,
+        generation=generation,
+    )
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    profile, _ = _profile_for(target, queue)
+    revision = _recipe_revision(target, queue, environment, recipe, values)
+    deployment_id = deployment_id_text(target.name, queue, environment)
+    runtime = target.container.runtime if target.container is not None else None
+    partition = getattr(profile, "partition", None) if profile is not None else None
+    writable_sandbox = (
+        layout.private_sandbox
+        if kind == "private" and layout.private_sandbox is not None
+        else layout.shared_sandbox
+    )
+    identity = {
+        "target": target.name,
+        "queue": queue,
+        "environment": environment,
+        "partition": partition,
+        "deployment_id": deployment_id,
+        "generation": layout.generation,
+        "architecture": values["architecture"],
+        "image": values["image"],
+        "gpus": list(values["gpus"]),
+        "sandbox": values["sandbox"],
+        "build_location": values["build_location"],
+        "container_user": values["container_user"],
+        "root_mode": values["root_mode"],
+        "clean_image": values["clean_image"],
+        "image_digest": values["image_digest"],
+        "host_key_sha256": values["host_key_sha256"],
+        "runtime": runtime,
+        "storage_root": layout.storage_root,
+        "recipe_build_revision": revision,
+        "environment_dir": layout.environment_dir,
+        "image_dir": layout.image_dir,
+        "sandbox_template": layout.sandbox_template,
+        "clean_image_target": layout.clean_image_target,
+        "manifest_path": layout.manifest_path,
+        "writable_root": layout.writable_root,
+        "writable_sandbox": writable_sandbox,
+        "home_base": layout.home_base,
+        "private_home": layout.private_home,
+        "shared_home": layout.shared_home,
+        "container_key": environment_container_key(deployment_id),
+    }
+    return types.MappingProxyType(identity)
+
+
+def environment_deployment_digest(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    **kwargs: Any,
+) -> str:
+    identity = environment_deployment_identity(
+        target, queue, environment, **kwargs
+    )
+    canonical = json.dumps(
+        dict(identity),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def deployment_manifest_payload(
+    layout: DeploymentLayout,
+    *,
+    recipe_build_revision: str,
+    root_mode: str,
+    container_user: str,
+    runtime: str | None = None,
+    image: str | None = None,
+    gpus: Any = (),
+    build_location: str | None = None,
+    architecture: str | None = None,
+    clean_image: str | None = None,
+    image_digest: str | None = None,
+    build_manifest_version: int = 2,
+    build_setup_digest: str | None = None,
+    build_helper_revision: str | None = None,
+    build_revision: str = "0",
+    source_identity: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Deterministic provenance payload written to ``<image-dir>/manifest.json``."""
+    validate_path_component(layout.target, "target")
+    if not _RECIPE_REVISION_RE.match(recipe_build_revision):
+        raise DeploymentLayoutError("invalid recipe_build_revision")
+    if root_mode not in _ROOT_MODES:
+        raise DeploymentLayoutError("invalid root_mode")
+    if (
+        not isinstance(container_user, str)
+        or not _CONTAINER_USER_RE.match(container_user)
+        or container_user == "root"
+    ):
+        raise DeploymentLayoutError("invalid container_user")
+    if build_manifest_version != 2:
+        raise DeploymentLayoutError("invalid build_manifest_version")
+    if (
+        not isinstance(build_revision, str)
+        or not _BUILD_REVISION_RE.match(build_revision)
+    ):
+        raise DeploymentLayoutError("invalid build_revision")
+    from .slurm_policy import (
+        build_helper_revision as _current_build_helper_revision,
+        build_setup_digest_from_hooks,
+        source_identity_for,
+    )
+
+    effective_location = (
+        (build_location or "login") if root_mode == "fakeroot" else "login"
+    )
+    if build_setup_digest is None:
+        build_setup_digest = build_setup_digest_from_hooks(
+            "compute" if effective_location == "compute" else "login", ()
+        )
+    if not isinstance(build_setup_digest, str) or not _RECIPE_REVISION_RE.match(
+        build_setup_digest
+    ):
+        raise DeploymentLayoutError("invalid build_setup_digest")
+    if build_helper_revision is None:
+        build_helper_revision = _current_build_helper_revision()
+    if (
+        not isinstance(build_helper_revision, str)
+        or not _RECIPE_REVISION_RE.match(build_helper_revision)
+    ):
+        raise DeploymentLayoutError("invalid build_helper_revision")
+    if source_identity is None:
+        source_identity = source_identity_for(
+            root_mode,
+            image=image,
+            clean_image=clean_image,
+            image_digest=image_digest,
+        )
+    if not isinstance(source_identity, Mapping):
+        raise DeploymentLayoutError("invalid source_identity")
+    normalized_source = {
+        "kind": str(source_identity.get("kind") or ""),
+        "ref": str(source_identity.get("ref") or ""),
+        "digest": source_identity.get("digest"),
+        "verified": bool(source_identity.get("verified")),
+    }
+    if normalized_source["kind"] not in (
+        "clean-sif",
+        "oci-digest",
+        "mutable-tag",
+    ):
+        raise DeploymentLayoutError("invalid source_identity kind")
+    if normalized_source["kind"] == "mutable-tag" and normalized_source["verified"]:
+        raise DeploymentLayoutError(
+            "a mutable OCI tag cannot claim verified source identity"
+        )
+    if isinstance(gpus, str):
+        gpus_list = [g for g in gpus.split(",") if g]
+    else:
+        gpus_list = list(gpus or ())
+    deployment_id = deployment_id_text(
+        layout.target, layout.queue, layout.environment
+    )
+    return {
+        "format_version": 2,
+        "build_manifest_version": build_manifest_version,
+        "target": layout.target,
+        "queue": layout.queue,
+        "environment": layout.environment,
+        "deployment_id": deployment_id,
+        "generation": layout.generation,
+        "recipe_build_revision": recipe_build_revision,
+        "root_mode": root_mode,
+        "container_user": container_user,
+        "runtime": runtime or "",
+        "image": (image or "") if root_mode == "fakeroot" else "",
+        "gpus": gpus_list,
+        "build_location": effective_location,
+        "architecture": architecture or "",
+        "clean_image": (clean_image or "") if root_mode == "clean" else "",
+        "image_digest": (image_digest or "") if root_mode == "clean" else "",
+        "source_identity": normalized_source,
+        "source_identity_verified": normalized_source["verified"],
+        "build_setup_digest": build_setup_digest,
+        "build_helper_revision": build_helper_revision,
+        "build_revision": build_revision,
+    }
+
+
+def environment_host_key_pin(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+) -> str | None:
+    """Return only the declaring queue-local environment host pin (never recipes)."""
+    profile, _ = _profile_for(target, queue)
+    if profile is None:
+        return None
+    env_obj = getattr(profile, "environments", {}).get(environment)
+    if env_obj is None:
+        return None
+    pin = getattr(env_obj, "host_key_sha256", None)
+    if pin is None:
+        return None
+    if not isinstance(pin, str) or not pin.startswith("SHA256:") or len(pin) < 12:
+        raise DeploymentLayoutError("invalid queue-local host key pin")
+    return pin
+
+
+def pin_environment_host_key(
+    config,
+    target_name: str,
+    queue: str,
+    environment: str,
+    fingerprint: str,
+):
+    """Commit a first host pin to the queue-local environment table only."""
+    from .config import pin_queue_environment_host_key
+
+    return pin_queue_environment_host_key(
+        config, target_name, queue, environment, fingerprint
+    )
+
+
+def sanitize_environment_settings(
+    settings: Mapping[str, str], *, keep_hooks: bool = False
+) -> dict[str, str]:
+    """Remove protected v2 paths and operator hooks from preview settings."""
+    result = {str(key): str(value) for key, value in settings.items()}
+    protected = (
+        "COMPUTEMCP_ENVIRONMENT_DIR",
+        "COMPUTEMCP_IMAGE_DIR",
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
+        "COMPUTEMCP_SANDBOX_DIR",
+        "COMPUTEMCP_HOME_BASE",
+        "COMPUTEMCP_CLEAN_IMAGE",
+    )
+    for key in protected:
+        if key in result:
+            result[key] = ""
+    if not keep_hooks:
+        for key in ("COMPUTEMCP_PROVISION_ENV", "COMPUTEMCP_COMPUTE_PROVISION_ENV"):
+            if key in result:
+                result[key] = ""
+    return result
+
+
+def environment_settings_for_plan(
+    target: TargetConfig,
+    plan: object,
+    *,
+    principal: str | None = None,
+    kind: str | None = None,
+    generation: str | None = None,
+) -> dict[str, str]:
+    """Build the v2 environment portion of provision env / managed settings.
+
+    Pure: performs no filesystem, hook, build or pin operation.  Requires the
+    canonical queue-local environment.  Raises :class:`DeploymentLayoutError`
+    when the resolved plan conflicts with the configured environment (never
+    downgrades clean mode or switches account).
+    """
+    environment = getattr(plan, "environment", None)
+    queue = getattr(plan, "queue", None)
+    if not environment or not queue:
+        raise DeploymentLayoutError(
+            "queue-local environment is required for managed settings"
+        )
+    validate_path_component(queue, "queue")
+    validate_path_component(environment, "environment")
+    if principal is None:
+        principal = getattr(plan, "principal", None)
+    if kind is None:
+        kind = getattr(plan, "kind", None)
+    if kind not in ("private", "shared"):
+        kind = "shared" if getattr(plan, "shared", False) else "private"
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    recipe = profile_env
+    values = _effective_recipe_values(target, queue, environment, recipe)
+    deployment_id = deployment_id_text(target.name, queue, environment)
+    plan_deployment = getattr(plan, "deployment_id", None)
+    if plan_deployment is not None and plan_deployment != deployment_id:
+        raise DeploymentLayoutError(
+            "resolved plan deployment_id does not match the environment"
+        )
+    plan_root = getattr(plan, "root_mode", None)
+    if plan_root is not None and plan_root != values["root_mode"]:
+        raise DeploymentLayoutError(
+            "resolved root_mode conflicts with the configured environment"
+        )
+    eff_root = plan_root or values["root_mode"]
+    plan_user = getattr(plan, "container_user", None)
+    if plan_user is not None and plan_user != values["container_user"]:
+        raise DeploymentLayoutError(
+            "resolved container_user conflicts with the configured environment"
+        )
+    eff_user = plan_user or values["container_user"]
+    plan_clean = getattr(plan, "clean_image", None)
+    plan_digest = getattr(plan, "image_digest", None)
+    if plan_clean is not None and plan_clean != values["clean_image"]:
+        raise DeploymentLayoutError(
+            "resolved clean_image conflicts with the configured environment"
+        )
+    if plan_digest is not None and plan_digest != values["image_digest"]:
+        raise DeploymentLayoutError(
+            "resolved image_digest conflicts with the configured environment"
+        )
+    if eff_root == "clean":
+        clean_image = plan_clean or values["clean_image"]
+        image_digest = plan_digest or values["image_digest"]
+        if not clean_image or not image_digest:
+            raise DeploymentLayoutError(
+                "clean root_mode requires clean-image and image-digest"
+            )
+        _validate_safe_absolute_path(clean_image, "clean-image")
+        if not _IMAGE_DIGEST_RE.match(image_digest):
+            raise DeploymentLayoutError("invalid image-digest")
+    else:
+        if plan_clean or plan_digest or values["clean_image"] or values["image_digest"]:
+            raise DeploymentLayoutError(
+                "clean-image/image-digest require root_mode 'clean'"
+            )
+        clean_image = ""
+        image_digest = ""
+    revision = getattr(plan, "recipe_build_revision", None)
+    expected_revision = _recipe_revision(
+        target, queue, environment, recipe, values
+    )
+    if revision is None:
+        revision = expected_revision
+    elif revision != expected_revision:
+        raise DeploymentLayoutError(
+            "resolved recipe_build_revision does not match the environment"
+        )
+    if generation is None:
+        generation = _generation_from_revision(revision)
+    layout = environment_deployment_layout(
+        target,
+        queue,
+        environment,
+        recipe=recipe,
+        principal=principal,
+        kind=kind,
+        generation=generation,
+    )
+    plan_home = getattr(plan, "home_base", None)
+    if plan_home is not None and plan_home != layout.home_base:
+        raise DeploymentLayoutError(
+            "resolved home_base conflicts with the environment layout"
+        )
+    writable_sandbox = (
+        layout.private_sandbox if kind == "private" else layout.shared_sandbox
+    )
+    if not writable_sandbox:
+        raise DeploymentLayoutError(
+            "private environment settings require a client identity"
+        )
+    runtime = target.container.runtime if target.container is not None else ""
+    image = str(values["image"]) if eff_root == "fakeroot" and values["image"] else ""
+    build_location = (
+        str(values["build_location"]) if eff_root == "fakeroot" else "login"
+    )
+    if profile is not None and hasattr(profile, "provision_env"):
+        login_hooks = tuple(getattr(profile.provision_env, "login", ()) or ())
+        compute_hooks = tuple(getattr(profile.provision_env, "compute", ()) or ())
+    else:
+        bundle_cfg = getattr(target, "bundle", None)
+        hooks = tuple(getattr(bundle_cfg, "provision_env", ()) or ()) if bundle_cfg else ()
+        login_hooks = hooks
+        compute_hooks = ()
+    from .slurm_policy import (
+        build_helper_revision,
+        build_setup_digest_for,
+    )
+
+    bundle_cfg = getattr(target, "bundle", None)
+    bundle_hooks = (
+        tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+        if bundle_cfg is not None
+        else ()
+    )
+    build_setup_digest = build_setup_digest_for(
+        profile,
+        build_location=build_location,
+        bundle_provision_env=bundle_hooks,
+    )
+    settings = {
+        "COMPUTEMCP_SYSTEM": target.name,
+        "COMPUTEMCP_STORAGE_ROOT": layout.storage_root,
+        "COMPUTEMCP_CONTAINER_RUNTIME": runtime or "",
+        "COMPUTEMCP_IMAGE": image,
+        "COMPUTEMCP_GPU_VENDORS": ",".join(str(v) for v in values["gpus"]),
+        "COMPUTEMCP_BUILD_LOCATION": build_location,
+        "COMPUTEMCP_QUEUE": queue,
+        "COMPUTEMCP_ENVIRONMENT": environment,
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": str(revision),
+        "COMPUTEMCP_ENVIRONMENT_DIR": layout.environment_dir,
+        "COMPUTEMCP_IMAGE_DIR": layout.image_dir,
+        "COMPUTEMCP_SANDBOX_DIR": layout.sandbox_template,
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": writable_sandbox,
+        "COMPUTEMCP_HOME_BASE": layout.home_base,
+        "COMPUTEMCP_SSH_USER": eff_user,
+        "COMPUTEMCP_ROOT_MODE": eff_root,
+        "COMPUTEMCP_CLEAN_IMAGE": clean_image,
+        "COMPUTEMCP_IMAGE_DIGEST": image_digest,
+        "COMPUTEMCP_ARCHITECTURE": str(values["architecture"] or ""),
+        "COMPUTEMCP_PROVISION_ENV": "\n".join(login_hooks),
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV": "\n".join(compute_hooks),
+        "COMPUTEMCP_BUILD_REVISION": str(values["build_revision"]),
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": build_setup_digest,
+        "COMPUTEMCP_BUILD_HELPER_REVISION": build_helper_revision(),
+    }
+    return settings
+
+
+def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
+    """Validate the complete v2 deployment identity carried by settings."""
+    for key in _V2_IDENTITY_KEYS:
+        if key not in settings or not settings.get(key):
+            raise _RequestRejected("invalid_settings")
+    system = settings.get("COMPUTEMCP_SYSTEM", "")
+    queue = settings.get("COMPUTEMCP_QUEUE", "")
+    environment = settings.get("COMPUTEMCP_ENVIRONMENT", "")
+    try:
+        target_c = validate_path_component(system, "target")
+        queue_c = validate_path_component(queue, "queue")
+        env_c = validate_path_component(environment, "environment")
+    except DeploymentLayoutError:
+        raise _RequestRejected("invalid_settings") from None
+    deployment_id = deployment_id_text(target_c, queue_c, env_c)
+    if settings.get("COMPUTEMCP_DEPLOYMENT_ID") != deployment_id:
+        raise _RequestRejected("invalid_settings")
+    storage_root = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_STORAGE_ROOT"), "invalid_settings"
+    )
+    environment_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_ENVIRONMENT_DIR"), "invalid_settings"
+    )
+    if environment_dir != f"{storage_root}/{deployment_id}":
+        raise _RequestRejected("invalid_settings")
+    image_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_IMAGE_DIR"), "invalid_settings"
+    )
+    prefix = f"{environment_dir}/images/"
+    if not image_dir.startswith(prefix):
+        raise _RequestRejected("invalid_settings")
+    generation = image_dir[len(prefix) :]
+    try:
+        validate_path_component(generation, "generation")
+    except DeploymentLayoutError:
+        raise _RequestRejected("invalid_settings") from None
+    if "/" in generation:
+        raise _RequestRejected("invalid_settings")
+    sandbox_dir = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_SANDBOX_DIR"), "invalid_settings"
+    )
+    if sandbox_dir != f"{image_dir}/sandbox":
+        raise _RequestRejected("invalid_settings")
+    writable = _validate_managed_path_bundle(
+        settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR"), "invalid_settings"
+    )
+    kind = settings.get("COMPUTEMCP_JOB_KIND", "")
+    if kind == "private":
+        client_id = settings.get("COMPUTEMCP_CLIENT_ID", "")
+        try:
+            validate_path_component(client_id, "client")
+        except DeploymentLayoutError:
+            raise _RequestRejected("invalid_settings") from None
+        expected_writable = (
+            f"{environment_dir}/writable/{generation}/agents/{client_id}/sandbox"
+        )
+    elif kind == "shared":
+        expected_writable = (
+            f"{environment_dir}/writable/{generation}/shared/sandbox"
+        )
+    else:
+        raise _RequestRejected("invalid_settings")
+    if writable != expected_writable:
+        raise _RequestRejected("invalid_settings")
+    recipe_revision = settings.get("COMPUTEMCP_RECIPE_BUILD_REVISION", "")
+    if not _RECIPE_REVISION_RE.match(recipe_revision):
+        raise _RequestRejected("invalid_settings")
+    if recipe_revision.split(":", 1)[-1] != generation:
+        raise _RequestRejected("invalid_settings")
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    if root_mode not in _ROOT_MODES:
+        raise _RequestRejected("invalid_settings")
+    container_user = settings.get("COMPUTEMCP_SSH_USER")
+    if (
+        not isinstance(container_user, str)
+        or not _CONTAINER_USER_RE.match(container_user)
+        or container_user == "root"
+    ):
+        raise _RequestRejected("invalid_settings")
+    architecture = settings.get("COMPUTEMCP_ARCHITECTURE", "")
+    if architecture and not _ARCHITECTURE_RE.match(architecture):
+        raise _RequestRejected("invalid_settings")
+    clean_image = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
+    image_digest = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    if root_mode == "clean":
+        if not clean_image or not image_digest:
+            raise _RequestRejected("invalid_settings")
+        try:
+            _validate_managed_path_bundle(clean_image, "invalid_settings")
+        except _RequestRejected:
+            raise _RequestRejected("invalid_settings") from None
+        if not _IMAGE_DIGEST_RE.match(image_digest):
+            raise _RequestRejected("invalid_settings")
+    else:
+        if clean_image or image_digest:
+            raise _RequestRejected("invalid_settings")
+        if not settings.get("COMPUTEMCP_IMAGE"):
+            raise _RequestRejected("invalid_settings")
+    home_base = settings.get("COMPUTEMCP_HOME_BASE", "")
+    if not home_base:
+        raise _RequestRejected("invalid_settings")
+    home_base = _validate_managed_path_bundle(home_base, "invalid_settings")
+    from .config import (
+        ConfigError,
+        _layout_path_contains,
+        _layout_paths_overlap,
+        _validate_canonical_host_home,
+    )
+
+    default_state_dir = f"{storage_root}/{system}/state"
+    default_deploy_dir = f"{storage_root}/bundle"
+    for forbidden in (
+        storage_root,
+        environment_dir,
+        image_dir,
+        f"{environment_dir}/writable/{generation}",
+        default_deploy_dir,
+        default_state_dir,
+    ):
+        if _layout_paths_overlap(home_base, forbidden):
+            raise _RequestRejected("invalid_settings")
+    state_dir = settings.get("COMPUTEMCP_STATE_DIR", "")
+    if state_dir:
+        state_dir = _validate_managed_path_bundle(state_dir, "invalid_settings")
+        if _layout_paths_overlap(home_base, state_dir) or _layout_paths_overlap(
+            home_base, default_state_dir
+        ):
+            raise _RequestRejected("invalid_settings")
+        for forbidden in (
+            environment_dir,
+            image_dir,
+            f"{environment_dir}/writable/{generation}",
+            default_deploy_dir,
+        ):
+            if _layout_paths_overlap(state_dir, forbidden):
+                raise _RequestRejected("invalid_settings")
+        # An explicit state directory may live under storage-root (the default
+        # layout), but it must not contain the storage root itself.
+        if _layout_path_contains(state_dir, storage_root):
+            raise _RequestRejected("invalid_settings")
+    host_home = settings.get("COMPUTEMCP_HOST_HOME", "")
+    if host_home:
+        try:
+            host_home = _validate_canonical_host_home(
+                host_home, "COMPUTEMCP_HOST_HOME"
+            )
+        except ConfigError:
+            raise _RequestRejected("invalid_settings") from None
+        for forbidden in (
+            storage_root,
+            environment_dir,
+            image_dir,
+            f"{environment_dir}/writable/{generation}",
+            default_deploy_dir,
+            default_state_dir,
+        ):
+            if _layout_paths_overlap(host_home, forbidden):
+                raise _RequestRejected("invalid_settings")
+        if state_dir and _layout_paths_overlap(host_home, state_dir):
+            raise _RequestRejected("invalid_settings")
+        if _layout_paths_overlap(host_home, default_state_dir):
+            raise _RequestRejected("invalid_settings")
+    build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+    if build_location not in ("login", "compute"):
+        raise _RequestRejected("invalid_settings")
+    build_keys = (
+        "COMPUTEMCP_BUILD_REVISION",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST",
+        "COMPUTEMCP_BUILD_HELPER_REVISION",
+    )
+    present = [key for key in build_keys if key in settings]
+    if present:
+        if len(present) != len(build_keys) or not all(
+            settings.get(key) for key in build_keys
+        ):
+            raise _RequestRejected("invalid_settings")
+        if not _BUILD_REVISION_RE.match(settings["COMPUTEMCP_BUILD_REVISION"]):
+            raise _RequestRejected("invalid_settings")
+        for key in (
+            "COMPUTEMCP_BUILD_SETUP_DIGEST",
+            "COMPUTEMCP_BUILD_HELPER_REVISION",
+        ):
+            if not _RECIPE_REVISION_RE.match(settings[key]):
+                raise _RequestRejected("invalid_settings")
+        from .slurm_policy import build_setup_digest_from_hooks
+
+        stage = "compute" if build_location == "compute" else "login"
+        hook_value = (
+            settings.get("COMPUTEMCP_COMPUTE_PROVISION_ENV", "")
+            if stage == "compute"
+            else settings.get("COMPUTEMCP_PROVISION_ENV", "")
+        )
+        hooks = [line for line in hook_value.split("\n") if line]
+        if build_setup_digest_from_hooks(stage, hooks) != settings[
+            "COMPUTEMCP_BUILD_SETUP_DIGEST"
+        ]:
+            raise _RequestRejected("invalid_settings")
+
+
 def _bundle_dir(source: str) -> str:
-    """Map a source name (canonical or legacy alias) to its shipped directory."""
-    return _BUNDLE_DIRS.get(source, source)
+    """Validate the canonical bundle source and return its package directory."""
+    if source != CANONICAL_BUNDLE:
+        raise BundleError(
+            f"bundle {source!r} is not available; only {CANONICAL_BUNDLE!r} "
+            "is supported"
+        )
+    return _BUNDLE_DIR
 
 
-def load_bundle(source: str) -> "BundleContents":
-    """Read a shipped bundle and compute its content digest."""
+@dataclass(frozen=True)
+class BundleManifest:
+    """Validated ``bundle-manifest.json`` for a shipped bundle."""
+
+    bundle: str
+    bundle_revision: int | str
+    helper: str
+    helper_protocol: int
+    min_helper_protocol: int
+    renderer_revision: str
+    parser_version: str
+    operations: tuple[str, ...]
+    inspect_kinds: tuple[str, ...]
+    files: tuple[str, ...]
+    fixed_tools: tuple[str, ...] = ()
+    remote_costs: Mapping[str, int] = field(default_factory=dict)
+    environment_support: bool = False
+    managed_binding_v1: bool = False
+    stdout_stderr_separated: bool = False
+    test_only_estimate: bool = False
+    build_manifest_v2: bool = False
+    parser_versions: Mapping[str, str] = field(default_factory=dict)
+
+
+def _read_bundle_files(source: str) -> tuple[list[str], dict[str, bytes]]:
     root = importlib.resources.files("compute_mcp.bundles").joinpath(
         _bundle_dir(source)
     )
@@ -100,11 +1444,378 @@ def load_bundle(source: str) -> "BundleContents":
         raise BundleError(
             f"bundle {source!r} is missing {PROVISION_SCRIPT}"
         )
-    files_: list[tuple[str, bytes]] = []
+    data_by_name: dict[str, bytes] = {}
     for name in names:
-        data = (root / name).read_bytes()
-        files_.append((name, data))
-    return BundleContents(tuple(files_), _digest(files_))
+        try:
+            data_by_name[name] = (root / name).read_bytes()
+        except OSError as exc:
+            raise BundleError(
+                f"bundle {source!r} could not read {name!r}: {exc}"
+            ) from exc
+    return names, data_by_name
+
+
+def _decode_manifest_json(source: str, raw_bytes: bytes) -> dict[str, Any]:
+    def _reject_duplicates(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise BundleError(
+                    f"bundle {source!r} manifest has duplicate key {key!r}"
+                )
+            result[key] = value
+        return result
+
+    def _reject_nan(text):
+        raise BundleError(f"bundle {source!r} manifest has a non-finite number")
+
+    try:
+        raw = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_reject_duplicates,
+            parse_constant=_reject_nan,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BundleError(f"bundle {source!r} manifest is invalid: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise BundleError(f"bundle {source!r} manifest is not a JSON object")
+    return raw
+
+
+def _parse_manifest_mapping(
+    source: str,
+    raw: dict[str, Any],
+    *,
+    names: list[str] | None = None,
+) -> BundleManifest:
+    required = (
+        "bundle",
+        "bundle_revision",
+        "helper",
+        "helper_protocol",
+        "min_helper_protocol",
+        "renderer_revision",
+        "parser_version",
+        "operations",
+        "inspect_kinds",
+        "files",
+    )
+    missing = [key for key in required if key not in raw]
+    if missing:
+        raise BundleError(
+            f"bundle {source!r} manifest is missing fields: {missing}"
+        )
+
+    def _string(key: str) -> str:
+        value = raw[key]
+        if not isinstance(value, str) or not value:
+            raise BundleError(
+                f"bundle {source!r} manifest field {key!r} must be a non-empty string"
+            )
+        return value
+
+    def _positive_int(key: str) -> int:
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise BundleError(
+                f"bundle {source!r} manifest field {key!r} must be a positive integer"
+            )
+        return value
+
+    def _string_tuple(key: str) -> tuple[str, ...]:
+        value = raw[key]
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) and item for item in value
+        ):
+            raise BundleError(
+                f"bundle {source!r} manifest field {key!r} must be a string list"
+            )
+        return tuple(value)
+
+    bundle = _string("bundle")
+    revision = raw["bundle_revision"]
+    if isinstance(revision, bool) or not (
+        (isinstance(revision, int) and revision >= 1)
+        or (isinstance(revision, str) and bool(revision))
+    ):
+        raise BundleError(
+            f"bundle {source!r} manifest field 'bundle_revision' is invalid"
+        )
+    helper = _string("helper")
+    if helper != SLURM_OPS_HELPER:
+        raise BundleError(
+            f"bundle {source!r} manifest helper {helper!r} is not "
+            f"{SLURM_OPS_HELPER!r}"
+        )
+    if names is not None and helper not in names:
+        raise BundleError(
+            f"bundle {source!r} declares helper {helper!r} but does not ship it"
+        )
+    if bundle != CANONICAL_BUNDLE:
+        raise BundleError(
+            f"bundle {source!r} manifest bundle {bundle!r} is not the current "
+            f"typed bundle {CANONICAL_BUNDLE!r}"
+        )
+    helper_protocol = _positive_int("helper_protocol")
+    min_protocol = _positive_int("min_helper_protocol")
+    if helper_protocol != HELPER_PROTOCOL_VERSION:
+        raise BundleError(
+            f"bundle {source!r} helper protocol {helper_protocol} is unsupported"
+        )
+    if min_protocol != HELPER_PROTOCOL_VERSION:
+        raise BundleError(
+            f"bundle {source!r} manifest requires an outdated minimum helper "
+            f"protocol {min_protocol}"
+        )
+    renderer_revision = _string("renderer_revision")
+    parser_version = _string("parser_version")
+    operations = _string_tuple("operations")
+    if frozenset(operations) != frozenset(TYPED_HELPER_OPERATIONS):
+        raise BundleError(
+            f"bundle {source!r} manifest operations do not match the typed helper"
+        )
+    if len(set(operations)) != len(operations):
+        raise BundleError(
+            f"bundle {source!r} manifest operations contain duplicates"
+        )
+    inspect_kinds = _string_tuple("inspect_kinds")
+    if len(set(inspect_kinds)) != len(inspect_kinds):
+        raise BundleError(
+            f"bundle {source!r} manifest inspect_kinds contain duplicates"
+        )
+    declared_files = _string_tuple("files")
+    if len(set(declared_files)) != len(declared_files):
+        raise BundleError(
+            f"bundle {source!r} manifest files contain duplicates"
+        )
+    if names is not None:
+        if set(declared_files) != set(names):
+            raise BundleError(
+                f"bundle {source!r} manifest files do not match the shipped bundle: "
+                f"declared={sorted(declared_files)!r} actual={sorted(names)!r}"
+            )
+        for helper_file in REQUIRED_BUNDLE_FILES:
+            if helper_file not in names:
+                raise BundleError(
+                    f"bundle {source!r} is missing required helper "
+                    f"{helper_file!r}"
+                )
+        if MANIFEST_NAME not in names:
+            raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
+    fixed_tools = (
+        _string_tuple("fixed_tools") if "fixed_tools" in raw else ()
+    )
+    costs_raw = raw.get("remote_costs", {})
+    if not isinstance(costs_raw, dict):
+        raise BundleError(
+            f"bundle {source!r} manifest field 'remote_costs' must be an object"
+        )
+    remote_costs: dict[str, int] = {}
+    for key, value in costs_raw.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+        ):
+            raise BundleError(
+                f"bundle {source!r} manifest remote_costs is invalid"
+            )
+        remote_costs[key] = value
+    def _required_current_bool(key: str) -> bool:
+        value = raw.get(key)
+        if type(value) is not bool or value is not True:
+            raise BundleError(
+                f"bundle {source!r} manifest requires current capability "
+                f"{key!r}=true"
+            )
+        return value
+
+    environment_support = _required_current_bool(ENVIRONMENT_SUPPORT_KEY)
+    managed_binding_v1 = _required_current_bool("managed_binding_v1")
+    stdout_stderr_separated = _required_current_bool(
+        "stdout_stderr_separated"
+    )
+    test_only_estimate = _required_current_bool("test_only_estimate")
+    build_manifest_v2 = _required_current_bool("build_manifest_v2")
+    if "parser_versions" not in raw:
+        raise BundleError(
+            f"bundle {source!r} manifest is missing 'parser_versions'"
+        )
+    parser_versions_raw = raw.get("parser_versions")
+    if not isinstance(parser_versions_raw, dict):
+        raise BundleError(
+            f"bundle {source!r} manifest field 'parser_versions' must be an object"
+        )
+    parser_versions: dict[str, str] = {}
+    for key, value in parser_versions_raw.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(value, str)
+            or not value
+        ):
+            raise BundleError(
+                f"bundle {source!r} manifest parser_versions is invalid"
+            )
+        parser_versions[key] = value
+    known_manifest_keys = {
+        "bundle",
+        "bundle_revision",
+        "helper",
+        "helper_protocol",
+        "min_helper_protocol",
+        "renderer_revision",
+        "parser_version",
+        "operations",
+        "inspect_kinds",
+        "files",
+        "fixed_tools",
+        "remote_costs",
+        ENVIRONMENT_SUPPORT_KEY,
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "build_manifest_v2",
+        "parser_versions",
+    }
+    unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
+    if unknown_manifest_keys:
+        raise BundleError(
+            f"bundle {source!r} manifest has unsupported fields: "
+            f"{unknown_manifest_keys}"
+        )
+    return BundleManifest(
+        bundle=bundle,
+        bundle_revision=revision,
+        helper=helper,
+        helper_protocol=helper_protocol,
+        min_helper_protocol=min_protocol,
+        renderer_revision=renderer_revision,
+        parser_version=parser_version,
+        operations=operations,
+        inspect_kinds=inspect_kinds,
+        files=declared_files,
+        fixed_tools=fixed_tools,
+        remote_costs=remote_costs,
+        environment_support=environment_support,
+        managed_binding_v1=managed_binding_v1,
+        stdout_stderr_separated=stdout_stderr_separated,
+        test_only_estimate=test_only_estimate,
+        build_manifest_v2=build_manifest_v2,
+        parser_versions=parser_versions,
+    )
+
+
+def _parse_manifest(
+    source: str, names: list[str], data_by_name: dict[str, bytes]
+) -> BundleManifest:
+    raw_bytes = data_by_name.get(MANIFEST_NAME)
+    if raw_bytes is None:
+        raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
+    raw = _decode_manifest_json(source, raw_bytes)
+    return _parse_manifest_mapping(source, raw, names=names)
+
+
+def _parse_deployed_manifest(source: str, raw_bytes: bytes) -> BundleManifest:
+    """Validate a deployed ``bundle-manifest.json`` without package pairing."""
+    raw = _decode_manifest_json(source, raw_bytes)
+    return _parse_manifest_mapping(source, raw)
+
+
+async def read_deployed_manifest(
+    conn,
+    deploy_dir: str,
+    *,
+    run=None,
+    source: str = "computemcp-deployed",
+) -> BundleManifest:
+    """Read and validate ``bundle-manifest.json`` from a deployed bundle.
+
+    Uses the same fixed route connection as bundle deployment (one bounded
+    ``head -c`` read of the validated manifest path, limited to one byte past
+    :data:`MAX_HELPER_RESPONSE_BYTES`).  A missing, malformed or
+    oversized manifest raises :class:`BundleError`; callers fail closed for
+    required helper capabilities.
+    """
+    if (
+        not isinstance(deploy_dir, str)
+        or not deploy_dir
+        or not deploy_dir.startswith("/")
+        or any(ch in deploy_dir for ch in ("\x00", "\n", "\r"))
+    ):
+        raise BundleError(
+            f"helper deploy directory must be absolute: {deploy_dir!r}"
+        )
+    path = posixpath.join(deploy_dir, MANIFEST_NAME)
+    runner = run or _run
+    command = (
+        f"head -c {_DEPLOYED_MANIFEST_READ_BYTES} -- {shlex.quote(path)}"
+    )
+    try:
+        result = await runner(conn, command)
+    except BundleError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - transport failure
+        raise BundleError(
+            f"could not read deployed manifest {path!r}: {exc}"
+        ) from exc
+    exit_status = getattr(result, "exit_status", 1)
+    if exit_status != 0:
+        raise BundleError(
+            f"deployed manifest {path!r} is unavailable "
+            f"(exit status {exit_status})"
+        )
+    data = getattr(result, "stdout", b"") or b""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    else:
+        data = bytes(data)
+    if not data or len(data) > MAX_HELPER_RESPONSE_BYTES:
+        raise BundleError(
+            f"deployed manifest {path!r} is empty or oversized"
+        )
+    return _parse_deployed_manifest(source, data)
+
+
+def load_bundle(source: str) -> "BundleContents":
+    """Read a shipped bundle, validate its manifest and compute its digest."""
+    names, data_by_name = _read_bundle_files(source)
+    manifest = _parse_manifest(source, names, data_by_name)
+    files_ = [(name, data_by_name[name]) for name in names]
+    return BundleContents(tuple(files_), _digest(files_), manifest)
+
+
+def load_bundle_manifest(source: str = CANONICAL_BUNDLE) -> BundleManifest:
+    """Return the validated manifest for a shipped bundle."""
+    return load_bundle(source).manifest
+
+
+def slurm_ops_helper_argv(
+    deploy_dir: str,
+    *,
+    python: str = "python3",
+) -> tuple[str, ...]:
+    """Return the fixed argv that launches the typed Slurm helper.
+
+    The repository launches shipped Python helpers through ``python3`` from the
+    resolved deploy directory (same pattern as the mux helper); no shell or
+    request-derived path is ever involved.
+    """
+    if not isinstance(deploy_dir, str) or not deploy_dir:
+        raise BundleError("helper deploy directory must be a non-empty string")
+    if any(ch in deploy_dir for ch in ("\x00", "\n", "\r")):
+        raise BundleError("helper deploy directory contains a control character")
+    if not deploy_dir.startswith("/"):
+        raise BundleError(
+            f"helper deploy directory must be absolute: {deploy_dir!r}"
+        )
+    if not isinstance(python, str) or not python or not re.match(
+        r"^[A-Za-z0-9_./-]+$", python
+    ):
+        raise BundleError(f"invalid helper interpreter: {python!r}")
+    return (python, posixpath.join(deploy_dir, SLURM_OPS_HELPER))
 
 
 def _digest(files_: list[tuple[str, bytes]]) -> str:
@@ -119,17 +1830,47 @@ def _digest(files_: list[tuple[str, bytes]]) -> str:
 
 
 class BundleContents:
-    """Immutable bundle payload and its content digest."""
+    """Immutable bundle payload, its content digest and validated manifest."""
 
-    __slots__ = ("files", "digest")
+    __slots__ = ("files", "digest", "manifest")
 
-    def __init__(self, files_: tuple[tuple[str, bytes], ...], digest: str) -> None:
+    def __init__(
+        self,
+        files_: tuple[tuple[str, bytes], ...],
+        digest: str,
+        manifest: BundleManifest | None = None,
+    ) -> None:
         self.files = files_
         self.digest = digest
+        self.manifest = manifest
 
 
 def marker_name(digest: str) -> str:
     return f"{MARKER_PREFIX}{digest}"
+
+
+def _validate_target_deploy_layout(target: TargetConfig) -> None:
+    """Fail closed on a deploy path overlapping target state or mounted homes.
+
+    Config loading validates v2 targets, but bundle resolution is also used on
+    programmatically assembled targets (and non-Slurm targets share this
+    path).  Re-run the shared layout separation here so a custom deploy-dir
+    inside the state tree or over a host-home can never reach remote deploy.
+    """
+    from .config import ConfigError, _validate_canonical_layout_separation
+
+    policy = getattr(target, "slurm_policy", None)
+    queues = getattr(policy, "queues", None) or {}
+    try:
+        _validate_canonical_layout_separation(
+            target.name,
+            target.container,
+            target.home_base,
+            target.bundle,
+            queues,
+        )
+    except ConfigError as exc:
+        raise DeploymentLayoutError(str(exc)) from exc
 
 
 def resolve_deploy_dir(target: TargetConfig) -> str:
@@ -137,11 +1878,13 @@ def resolve_deploy_dir(target: TargetConfig) -> str:
 
     An explicit ``bundle.deploy-dir`` wins; otherwise the container
     ``storage-root`` with ``/bundle`` appended.  Load-time validation guarantees
-    one of the two is present.
+    one of the two is present and the deploy path stays disjoint from state and
+    mounted homes; the same rule is rechecked here fail-closed.
     """
     bundle = target.bundle
     if bundle is None:
         raise BundleError(f"target {target.name!r} has no bundle configured")
+    _validate_target_deploy_layout(target)
     if bundle.deploy_dir:
         return bundle.deploy_dir
     root = target.container.storage_root if target.container else None
@@ -206,9 +1949,11 @@ def provision_argv(
     """Provisioning argv for ``action`` ('provision'/'stop').
 
     An explicit ``provision_command``/``close_command`` always wins; a bundle
-    target without one uses the deployed helper.  ``deploy_dir`` is the already
-    resolved remote directory (``$HOME`` expanded); without it the configured
-    value is used verbatim, which the caller must not shell-quote-escape.
+    target without one uses the deployed helper's current stages.  ``provision``
+    maps to the direct ``submit`` stage; the legacy synchronous provision action
+    no longer exists.  ``deploy_dir`` is the already resolved remote directory
+    (``$HOME`` expanded); without it the configured value is used verbatim,
+    which the caller must not shell-quote-escape.
     """
     if action == "provision" and target.provision_command:
         return target.provision_command
@@ -218,7 +1963,11 @@ def provision_argv(
         return ()
     directory = deploy_dir or resolve_deploy_dir(target)
     script = posixpath.join(directory, PROVISION_SCRIPT)
-    return ("bash", script, "provision" if action == "provision" else "stop")
+    if action == "provision":
+        return ("bash", script, "submit")
+    if action == "stop":
+        return ("bash", script, "stop")
+    raise BundleError(f"unsupported provision action: {action!r}")
 
 
 async def resolve_remote_dir(conn, path: str, run=None) -> str:
@@ -310,10 +2059,19 @@ async def ensure_deployed(
     return deploy_dir
 
 
-async def _run(conn, command: str, timeout: float = 120.0):
-    return await with_channel_open_retry(
-        lambda: conn.run(command, check=False, encoding=None, timeout=timeout)
-    )
+async def _run(
+    conn,
+    command: str,
+    timeout: float = 120.0,
+    stdin: bytes | None = None,
+):
+    async def _open():
+        kwargs = {"check": False, "encoding": None, "timeout": timeout}
+        if stdin is not None:
+            kwargs["input"] = stdin
+        return await conn.run(command, **kwargs)
+
+    return await with_channel_open_retry(_open)
 
 
 async def _marker_present(conn, deploy_dir: str, marker: str, run) -> bool:
@@ -347,25 +2105,52 @@ async def _deploy_sftp(factory, conn, deploy_dir, contents: BundleContents, mark
         await sftp.chmod(posixpath.join(deploy_dir, marker), 0o600)
 
 
+def _result_stderr_text(result, *, limit: int = 512) -> str:
+    stderr = getattr(result, "stderr", b"") or b""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    stderr = stderr.strip()
+    if len(stderr) > limit:
+        stderr = stderr[:limit] + "..."
+    return stderr
+
+
 async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker: str, run) -> None:
     quoted_dir = shlex.quote(deploy_dir)
     result = await run(conn, f"mkdir -p {quoted_dir}")
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError(f"could not create deploy dir {deploy_dir}")
     for name, data in contents.files:
-        payload = base64.b64encode(data).decode("ascii")
-        path = shlex.quote(posixpath.join(deploy_dir, name))
+        # Stream the base64 payload over stdin instead of embedding it in the
+        # command line: a shipped helper exceeds Linux MAX_ARG_STRLEN
+        # (131072 bytes) once base64-encoded.  decode into a same-directory
+        # temp file and publish with an atomic rename; the trap removes the
+        # temp file if any step fails or is interrupted.
+        payload = base64.b64encode(data) + b"\n"
+        target = posixpath.join(deploy_dir, name)
+        path = shlex.quote(target)
+        tmp_template = shlex.quote(
+            posixpath.join(deploy_dir, ".computemcp-tmp.XXXXXX")
+        )
         mode = "700" if name in _EXECUTABLE else "600"
         # Refuse a planted symlink before writing, matching the SFTP path.
         # `> path` would otherwise follow it outside the deploy directory.
         command = (
             f'[ -L {path} ] && {{ echo "refusing symlink: " {path} >&2; exit 1; }}; '
-            f"printf %s {shlex.quote(payload)} | base64 -d > {path} && "
-            f"chmod {mode} {path}"
+            f"tmp=$(mktemp {tmp_template}) || exit 1; "
+            f'trap \'rm -f "$tmp"\' 0 1 2 15; '
+            f'base64 -d > "$tmp" || exit 1; '
+            f'chmod {mode} "$tmp" || exit 1; '
+            f'mv -f "$tmp" {path} || exit 1; '
+            f"trap - 0 1 2 15"
         )
-        result = await run(conn, command)
+        result = await run(conn, command, stdin=payload)
         if getattr(result, "exit_status", 1) != 0:
-            raise BundleError(f"could not write {name} to {deploy_dir}")
+            detail = _result_stderr_text(result)
+            message = f"could not write {name} to {deploy_dir}"
+            if detail:
+                message += f": {detail}"
+            raise BundleError(message)
     marker_path = shlex.quote(posixpath.join(deploy_dir, marker))
     cleanup = (
         f"for f in {quoted_dir}/{MARKER_PREFIX}*; do "
@@ -379,3 +2164,2641 @@ async def _deploy_shell(conn, deploy_dir: str, contents: BundleContents, marker:
     )
     if getattr(result, "exit_status", 1) != 0:
         raise BundleError(f"could not write bundle marker in {deploy_dir}")
+
+
+# ---------------------------------------------------------------------------
+# Frozen typed transport contract (helper protocol 1)
+# ---------------------------------------------------------------------------
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_SCHEDULER_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+INSPECT_KINDS = frozenset(
+    {
+        "partitions",
+        "jobs",
+        "accounting",
+        "diagnose",
+        "discover_partitions",
+        "own_associations",
+    }
+)
+INSPECT_OPERATIONS = frozenset(TYPED_HELPER_OPERATIONS)
+RESPONSE_STATUSES = frozenset(
+    {
+        "ok",
+        "rejected",
+        "inconclusive",
+        "unsupported",
+        "timeout",
+        "truncated",
+        "unavailable",
+    }
+)
+#: Additive keys the shared F1 fake helper echoes; the shipped helper returns
+#: exactly the six RemoteResult fields.
+_TOLERATED_RESPONSE_EXTRAS = frozenset({"protocol", "request_id", "op"})
+
+
+@dataclass(frozen=True)
+class InspectFilters:
+    partition: str | None = None
+    queue: str | None = None
+    managed_job_id: str | None = None
+    scheduler_id: str | None = None
+    # Additive protocol-1 filter: scope federated accounting to one cluster
+    # (helper omits --local when set).  None keeps the local/default scope.
+    cluster: str | None = None
+
+
+@dataclass(frozen=True)
+class InspectRequest:
+    request_id: str
+    op: str = "INSPECT"
+    kind: str = "partitions"
+    filters: InspectFilters = field(default_factory=InspectFilters)
+    timeout_s: int = DEFAULT_INSPECT_TIMEOUT_S
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+
+
+@dataclass(frozen=True)
+class TestConstraints:
+    __test__ = False
+    account: str | None
+    partition: str
+    qos: str | None
+    time_minutes: int
+    nodes: int
+    gpus_per_node: int
+    cpus_per_node: int
+    mem_mib_per_node: int
+    # Additive protocol-1 site-default authorization bits.  When True the
+    # corresponding named field must be None and the rendered sbatch argv must
+    # omit --account/--qos; the helper never fabricates or adds a value.
+    use_site_account: bool = False
+    use_site_qos: bool = False
+
+
+@dataclass(frozen=True)
+class TestOnlyRequest:
+    __test__ = False
+    request_id: str
+    op: str = "TEST_ONLY"
+    plan_digest: str = ""
+    renderer_revision: str = ""
+    sbatch_argv: tuple[str, ...] = ()
+    sbatch_script: bytes | str = b""
+    constraints: TestConstraints | Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class LifecycleRequest:
+    request_id: str
+    op: str
+    plan_digest: str | None = None
+    managed_job_id: str | None = None
+    scheduler_id: str | None = None
+    correlation_token: str | None = None
+    rounded_walltime_minutes: int | None = None
+    # Additive SUBMIT fields (helper protocol 1 schema).  The optional
+    # renderer_revision/constraints fields let callers carry the rendered plan
+    # context for local validation; the v1 helper rejects them as unknown
+    # fields on the wire, so the client validates them locally and transmits
+    # only the helper-accepted keys.
+    sbatch_argv: tuple[str, ...] | list[str] | None = None
+    sbatch_script: bytes | str | None = None
+    renderer_revision: str | None = None
+    constraints: TestConstraints | Mapping[str, object] | None = None
+    # Additive managed lifecycle fields.
+    settings: Mapping[str, str] | None = None
+    settings_path: str | None = None
+    timeout_s: int | None = None
+    # Additive capability-gated known-ID binding fields (OBSERVE/CANCEL).
+    partition: str | None = None
+    cluster: str | None = None
+    site_user: str | None = None
+    # Additive OBSERVE binding-recovery lookback (seconds); omitted when the
+    # operator keeps the historical one-day default.
+    accounting_lookback_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class RemoteResult:
+    status: str
+    code: str = ""
+    records: tuple[Mapping[str, object], ...] = ()
+    observed_at: str | None = None
+    parser_version: str = ""
+    remote_cost: int = 0
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "status": self.status,
+            "code": self.code,
+            "records": [dict(record) for record in self.records],
+            "observed_at": self.observed_at,
+            "parser_version": self.parser_version,
+            "remote_cost": int(self.remote_cost),
+        }
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
+        return payload
+
+
+@dataclass(frozen=True)
+class CapabilitySet:
+    """Transport/helper capabilities for one target (no policy visibility)."""
+
+    target: str = ""
+    operations: frozenset[str] = field(default_factory=frozenset)
+    inspect_kinds: frozenset[str] = field(default_factory=frozenset)
+    helper_protocol: int = HELPER_PROTOCOL_VERSION
+    min_helper_protocol: int = HELPER_PROTOCOL_VERSION
+    renderer_revision: str = ""
+    parser_version: str = ""
+    bundle_revision: int | str = ""
+    bundle_digest: str | None = None
+    available: bool = True
+    reason: str | None = None
+    protocol: int = HELPER_PROTOCOL_VERSION
+    mux_protocol: int | None = None
+    helper: str = SLURM_OPS_HELPER
+    environment_support: bool = False
+    managed_binding_v1: bool = False
+    stdout_stderr_separated: bool = False
+    test_only_estimate: bool = False
+    build_manifest_v2: bool = False
+    parser_versions: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def inspect_operations(self) -> frozenset[str]:
+        return self.inspect_kinds
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self.operations
+
+    @property
+    def supported(self) -> bool:
+        return bool(self.available and self.operations)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "target": self.target,
+            "operations": sorted(self.operations),
+            "inspect_kinds": sorted(self.inspect_kinds),
+            "helper_protocol": self.helper_protocol,
+            "min_helper_protocol": self.min_helper_protocol,
+            "renderer_revision": self.renderer_revision,
+            "parser_version": self.parser_version,
+            "bundle_revision": self.bundle_revision,
+            "bundle_digest": self.bundle_digest,
+            "available": self.available,
+            "reason": self.reason,
+            "protocol": self.protocol,
+            "mux_protocol": self.mux_protocol,
+            "helper": self.helper,
+            "environment_support": self.environment_support,
+            "managed_binding_v1": self.managed_binding_v1,
+            "stdout_stderr_separated": self.stdout_stderr_separated,
+            "test_only_estimate": self.test_only_estimate,
+            "build_manifest_v2": self.build_manifest_v2,
+            "parser_versions": {
+                str(key): str(value)
+                for key, value in sorted(self.parser_versions.items())
+            },
+        }
+
+    def __await__(self):
+        # Convenience: ``await client.capabilities(target)`` and a synchronous
+        # read both work; the view does no network I/O.
+        if False:  # pragma: no cover - generator marker
+            yield None
+        return self
+
+
+class _RequestRejected(Exception):
+    def __init__(self, code: str, status: str = "rejected") -> None:
+        super().__init__(code)
+        self.code = code
+        self.status = status
+
+
+def _reject(code: str, *, status: str = "rejected") -> RemoteResult:
+    return RemoteResult(
+        status=status,
+        code=code,
+        records=(),
+        observed_at=None,
+        parser_version="transport",
+        remote_cost=0,
+    )
+
+
+def _validate_optional_ident(
+    value: object, pattern: re.Pattern[str], code: str
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not pattern.match(value):
+        raise _RequestRejected(code)
+    return value
+
+
+def _script_bytes_from_value(value: object, *, strict_base64_str: bool) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+    elif isinstance(value, str):
+        if strict_base64_str:
+            if len(value) > MAX_SCRIPT_BYTES * 2:
+                raise _RequestRejected("invalid_sbatch_script")
+            try:
+                raw = base64.b64decode(
+                    value.encode("ascii"), validate=True
+                )
+            except (UnicodeEncodeError, ValueError, binascii.Error):
+                raise _RequestRejected("invalid_sbatch_script") from None
+        else:
+            raw = value.encode("utf-8")
+    else:
+        raise _RequestRejected("invalid_sbatch_script")
+    if not raw or len(raw) > MAX_SCRIPT_BYTES or b"\x00" in raw:
+        raise _RequestRejected("invalid_sbatch_script")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _RequestRejected("invalid_sbatch_script") from None
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t").upper()
+        if (
+            stripped.startswith("#SBATCH")
+            or stripped.startswith("#PBS")
+            or stripped.startswith("#BSUB")
+        ):
+            raise _RequestRejected("prohibited_script_directive")
+    return raw
+
+
+def _encode_script(value: object, *, strict_base64_str: bool = False) -> str:
+    raw = _script_bytes_from_value(value, strict_base64_str=strict_base64_str)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _argv_list(value: object) -> list[str]:
+    if isinstance(value, (tuple, list)):
+        argv = list(value)
+    else:
+        raise _RequestRejected("invalid_sbatch_argv")
+    if not argv:
+        raise _RequestRejected("invalid_sbatch_argv")
+    for arg in argv:
+        if not isinstance(arg, str) or not arg:
+            raise _RequestRejected("invalid_sbatch_argv")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
+            raise _RequestRejected("invalid_sbatch_argv")
+        if not arg.startswith("--") or len(arg) <= 2:
+            raise _RequestRejected("forbidden_option")
+    return argv
+
+
+def _constraints_dict(value: object) -> dict[str, object]:
+    if isinstance(value, TestConstraints):
+        raw = {
+            "account": value.account,
+            "partition": value.partition,
+            "qos": value.qos,
+            "time_minutes": value.time_minutes,
+            "nodes": value.nodes,
+            "gpus_per_node": value.gpus_per_node,
+            "cpus_per_node": value.cpus_per_node,
+            "mem_mib_per_node": value.mem_mib_per_node,
+            "use_site_account": value.use_site_account,
+            "use_site_qos": value.use_site_qos,
+        }
+    elif isinstance(value, Mapping):
+        raw = dict(value)
+    else:
+        raise _RequestRejected("invalid_constraints")
+    required = {
+        "account",
+        "partition",
+        "qos",
+        "time_minutes",
+        "nodes",
+        "gpus_per_node",
+        "cpus_per_node",
+        "mem_mib_per_node",
+    }
+    optional = {"use_site_account", "use_site_qos"}
+    keys = set(raw)
+    if not required.issubset(keys) or not keys.issubset(required | optional):
+        raise _RequestRejected("invalid_constraints")
+    use_site_account = raw.get("use_site_account", False)
+    use_site_qos = raw.get("use_site_qos", False)
+    if not isinstance(use_site_account, bool) or not isinstance(
+        use_site_qos, bool
+    ):
+        raise _RequestRejected("invalid_constraints")
+    account = raw["account"]
+    partition = raw["partition"]
+    if use_site_account:
+        if account is not None:
+            raise _RequestRejected("invalid_constraints")
+    elif not isinstance(account, str) or not _IDENT_RE.match(account):
+        raise _RequestRejected("invalid_constraints")
+    if not isinstance(partition, str) or not _IDENT_RE.match(partition):
+        raise _RequestRejected("invalid_constraints")
+    qos = raw["qos"]
+    if use_site_qos:
+        if qos is not None:
+            raise _RequestRejected("invalid_constraints")
+    elif qos is not None and (
+        not isinstance(qos, str) or not _IDENT_RE.match(qos)
+    ):
+        # qos=null remains the frozen "no --qos option" encoding.
+        raise _RequestRejected("invalid_constraints")
+    bounds = {
+        "time_minutes": (1, 525600),
+        "nodes": (1, 100000),
+        "gpus_per_node": (0, 100000),
+        "cpus_per_node": (1, 1000000),
+        "mem_mib_per_node": (1, 1000000000000),
+    }
+    result: dict[str, object] = {
+        "account": account,
+        "partition": partition,
+        "qos": qos,
+        "use_site_account": use_site_account,
+        "use_site_qos": use_site_qos,
+    }
+    for key, (minimum, maximum) in bounds.items():
+        number = raw[key]
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or not minimum <= number <= maximum
+        ):
+            raise _RequestRejected("invalid_constraints")
+        result[key] = number
+    return result
+
+
+def _validate_plan_digest(value: object, *, required: bool) -> str | None:
+    if value is None:
+        if required:
+            raise _RequestRejected("missing_plan_digest")
+        return None
+    if not isinstance(value, str) or not _PLAN_DIGEST_RE.match(value):
+        raise _RequestRejected("invalid_plan_digest")
+    return value
+
+
+def _build_inspect_payload(
+    request: "InspectRequest", manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    if request.op != "INSPECT":
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    allowed_kinds = frozenset(manifest.inspect_kinds)
+    if not allowed_kinds:
+        # An explicitly empty advertised list fails closed rather than
+        # falling back to the generic parser vocabulary.
+        raise _RequestRejected("unsupported_capability", status="unavailable")
+    if not isinstance(request.kind, str) or request.kind not in allowed_kinds:
+        raise _RequestRejected("unsupported_kind", status="unsupported")
+    filters = request.filters
+    if isinstance(filters, Mapping):
+        filters = InspectFilters(
+            partition=filters.get("partition"),
+            queue=filters.get("queue"),
+            managed_job_id=filters.get("managed_job_id"),
+            scheduler_id=filters.get("scheduler_id"),
+            cluster=filters.get("cluster"),
+        )
+    if not isinstance(filters, InspectFilters):
+        raise _RequestRejected("invalid_filters")
+    partition = _validate_optional_ident(
+        filters.partition, _IDENT_RE, "invalid_partition"
+    )
+    queue = _validate_optional_ident(
+        filters.queue, _IDENT_RE, "invalid_queue"
+    )
+    managed_job_id = _validate_optional_ident(
+        filters.managed_job_id, _JOB_ID_RE, "invalid_managed_job_id"
+    )
+    scheduler_id = _validate_optional_ident(
+        filters.scheduler_id, _SCHEDULER_ID_RE, "invalid_scheduler_id"
+    )
+    cluster = _validate_optional_ident(
+        filters.cluster, _IDENT_RE, "invalid_cluster"
+    )
+    if queue is not None and partition is None:
+        raise _RequestRejected("partition_required")
+    if (
+        isinstance(request.timeout_s, bool)
+        or not isinstance(request.timeout_s, int)
+        or not 1 <= request.timeout_s <= 120
+    ):
+        raise _RequestRejected("invalid_timeout")
+    if (
+        isinstance(request.max_output_bytes, bool)
+        or not isinstance(request.max_output_bytes, int)
+        or not 1 <= request.max_output_bytes <= 1048576
+    ):
+        raise _RequestRejected("invalid_max_output_bytes")
+    if request.kind == "accounting" and (
+        managed_job_id is None or scheduler_id is None
+    ):
+        raise _RequestRejected("missing_required_filter")
+    if request.kind == "diagnose" and scheduler_id is None:
+        raise _RequestRejected("missing_required_filter")
+    wire_filters: dict[str, object] = {
+        "partition": partition,
+        "queue": queue,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+        "cluster": cluster,
+    }
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": "INSPECT",
+        "kind": request.kind,
+        "filters": wire_filters,
+        "timeout_s": request.timeout_s,
+        "max_output_bytes": request.max_output_bytes,
+    }
+
+
+def _build_test_only_payload(
+    request: "TestOnlyRequest", manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    if request.op != "TEST_ONLY":
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    plan_digest = _validate_plan_digest(request.plan_digest, required=True)
+    renderer_revision = request.renderer_revision
+    if not isinstance(renderer_revision, str) or not renderer_revision:
+        raise _RequestRejected("invalid_renderer_revision")
+    if renderer_revision != manifest.renderer_revision:
+        raise _RequestRejected("renderer_revision_mismatch")
+    constraints = _constraints_dict(request.constraints)
+    argv = _argv_list(request.sbatch_argv)
+    # Mandatory test-only token is checked before any remote call; a missing
+    # flag is never upgraded to a submit.
+    if "--test-only" not in argv:
+        raise _RequestRejected("test_only_required")
+    script = _encode_script(request.sbatch_script, strict_base64_str=False)
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": "TEST_ONLY",
+        "plan_digest": plan_digest,
+        "renderer_revision": renderer_revision,
+        "sbatch_argv": argv,
+        "sbatch_script": script,
+        "constraints": constraints,
+    }
+
+
+_MANAGED_SETTINGS_KEY_RE = re.compile(r"^COMPUTEMCP_[A-Z0-9_]{1,64}$")
+_MANAGED_SETTINGS_MULTILINE = frozenset(
+    {
+        "COMPUTEMCP_SBATCH_ARGS",
+        "COMPUTEMCP_SRUN_ARGS",
+        "COMPUTEMCP_PROVISION_ENV",
+        "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+    }
+)
+_MANAGED_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+_LIFECYCLE_MAX_TIMEOUT = 7200
+_ACCOUNTING_LOOKBACK_MAX = 30 * 24 * 60 * 60
+
+
+def _validate_managed_path_bundle(value: object, code: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise _RequestRejected(code)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise _RequestRejected(code)
+    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+        raise _RequestRejected(code)
+    if value.endswith("/") or "//" in value:
+        raise _RequestRejected(code)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        raise _RequestRejected(code)
+    return value
+
+
+def _managed_settings_dict_bundle(value: object) -> dict[str, str]:
+    if not isinstance(value, Mapping) or not value:
+        raise _RequestRejected("invalid_settings")
+    result: dict[str, str] = {}
+    total = 0
+    for key, item in value.items():
+        if (
+            not isinstance(key, str)
+            or not _MANAGED_SETTINGS_KEY_RE.match(key)
+            or key not in MANAGED_SETTINGS_ALLOWED_KEYS
+        ):
+            raise _RequestRejected("invalid_settings")
+        if not isinstance(item, str):
+            raise _RequestRejected("invalid_settings")
+        if "\x00" in item or "\r" in item:
+            raise _RequestRejected("invalid_settings")
+        if "\n" in item and key not in _MANAGED_SETTINGS_MULTILINE:
+            raise _RequestRejected("invalid_settings")
+        if len(item) > 32768:
+            raise _RequestRejected("request_too_large")
+        total += len(key) + len(item)
+        result[key] = item
+    if total > 48000:
+        raise _RequestRejected("request_too_large")
+    return result
+
+
+def _validate_managed_binding_fields(
+    *,
+    settings: object,
+    settings_path: object,
+    managed_job_id: str | None,
+) -> tuple[dict[str, str], str]:
+    parsed = _managed_settings_dict_bundle(settings)
+    path = _validate_managed_path_bundle(
+        settings_path, "invalid_settings_path"
+    )
+    if managed_job_id is None:
+        raise _RequestRejected("missing_managed_job_id")
+    if parsed.get("COMPUTEMCP_JOB_ID") != managed_job_id:
+        raise _RequestRejected("settings_path_mismatch")
+    state_dir = parsed.get("COMPUTEMCP_STATE_DIR")
+    system = parsed.get("COMPUTEMCP_SYSTEM")
+    if state_dir is None or system is None:
+        raise _RequestRejected("invalid_settings")
+    _validate_managed_path_bundle(state_dir, "invalid_settings")
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", system) or system in (
+        ".",
+        "..",
+    ):
+        raise _RequestRejected("invalid_settings")
+    expected = f"{state_dir}/srun-{system}.settings"
+    if path != expected:
+        raise _RequestRejected("settings_path_mismatch")
+    storage_root = parsed.get("COMPUTEMCP_STORAGE_ROOT")
+    if storage_root is not None:
+        _validate_managed_path_bundle(storage_root, "invalid_settings")
+        if state_dir != f"{storage_root}/{system}/state/jobs/{managed_job_id}":
+            raise _RequestRejected("settings_path_mismatch")
+    _validate_v2_settings_dict(parsed)
+    return parsed, path
+
+
+def _validate_lifecycle_timeout(value: object) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= _LIFECYCLE_MAX_TIMEOUT
+    ):
+        raise _RequestRejected("invalid_timeout")
+    return value
+
+
+def _validate_accounting_lookback(value: object) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= _ACCOUNTING_LOOKBACK_MAX
+    ):
+        raise _RequestRejected("invalid_accounting_lookback")
+    return value
+
+
+def _argv_option_values(argv: list[str], name: str) -> list[str | None]:
+    found: list[str | None] = []
+    for arg in argv:
+        body = arg[2:] if arg.startswith("--") else ""
+        if not body:
+            continue
+        if "=" in body:
+            opt, value = body.split("=", 1)
+            if opt == name:
+                found.append(value)
+        elif body == name:
+            found.append(None)
+    return found
+
+
+def _build_lifecycle_payload(
+    request: "LifecycleRequest", manifest: BundleManifest
+) -> dict[str, object]:
+    if not isinstance(request.request_id, str) or not _REQUEST_ID_RE.match(
+        request.request_id
+    ):
+        raise _RequestRejected("invalid_request_id")
+    op = request.op
+    if op not in ("SUBMIT", "OBSERVE", "CANCEL", "ATTACH", "DETACH"):
+        raise _RequestRejected("unsupported_operation", status="unsupported")
+    plan_digest = _validate_plan_digest(
+        request.plan_digest, required=False
+    )
+    managed_job_id = _validate_optional_ident(
+        request.managed_job_id, _JOB_ID_RE, "invalid_managed_job_id"
+    )
+    scheduler_id = _validate_optional_ident(
+        request.scheduler_id, _SCHEDULER_ID_RE, "invalid_scheduler_id"
+    )
+    correlation_token = _validate_optional_ident(
+        request.correlation_token,
+        re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
+        "invalid_correlation_token",
+    )
+    rounded = request.rounded_walltime_minutes
+    if rounded is not None and (
+        isinstance(rounded, bool)
+        or not isinstance(rounded, int)
+        or not 1 <= rounded <= 525600
+    ):
+        raise _RequestRejected("invalid_rounded_walltime")
+    partition_extra = _validate_optional_ident(
+        request.partition, _IDENT_RE, "invalid_partition"
+    )
+    cluster_extra = _validate_optional_ident(
+        request.cluster, _IDENT_RE, "invalid_cluster"
+    )
+    site_user_extra = _validate_optional_ident(
+        request.site_user, _USER_RE, "invalid_site_user"
+    )
+    accounting_lookback_seconds = _validate_accounting_lookback(
+        request.accounting_lookback_seconds
+    )
+    timeout_s = _validate_lifecycle_timeout(request.timeout_s)
+    if op in ("OBSERVE", "CANCEL"):
+        if (
+            request.sbatch_argv is not None
+            or request.sbatch_script is not None
+            or request.settings is not None
+            or request.settings_path is not None
+            or timeout_s is not None
+        ):
+            raise _RequestRejected("unknown_field")
+        if op != "OBSERVE" and accounting_lookback_seconds is not None:
+            raise _RequestRejected("unknown_field")
+        if op == "OBSERVE":
+            if scheduler_id is None and (
+                managed_job_id is None or correlation_token is None
+            ):
+                # Additive protocol-1 binding recovery: OBSERVE may omit the
+                # scheduler id only when the gateway-generated managed binding
+                # (managed job id + correlation token) is supplied.
+                raise _RequestRejected("missing_required_filter")
+        elif scheduler_id is None:
+            raise _RequestRejected("missing_required_filter")
+        return {
+            "protocol_version": HELPER_PROTOCOL_VERSION,
+            "request_id": request.request_id,
+            "op": op,
+            "plan_digest": plan_digest,
+            "managed_job_id": managed_job_id,
+            "scheduler_id": scheduler_id,
+            "correlation_token": correlation_token,
+            "rounded_walltime_minutes": rounded,
+            "partition": partition_extra,
+            "cluster": cluster_extra,
+            "site_user": site_user_extra,
+            "accounting_lookback_seconds": accounting_lookback_seconds,
+        }
+    if request.sbatch_argv is not None or request.sbatch_script is not None:
+        if op != "SUBMIT":
+            raise _RequestRejected("unknown_field")
+    if op == "SUBMIT":
+        if request.sbatch_argv is None or request.sbatch_script is None:
+            raise _RequestRejected(
+                "submit_argv_required", status="unsupported"
+            )
+        if plan_digest is None:
+            raise _RequestRejected("missing_plan_digest")
+        if managed_job_id is None:
+            raise _RequestRejected("missing_managed_job_id")
+        if correlation_token is None:
+            raise _RequestRejected("missing_correlation_token")
+        if rounded is None:
+            raise _RequestRejected("missing_rounded_walltime")
+        if request.scheduler_id is not None:
+            raise _RequestRejected("invalid_scheduler_id")
+        renderer_revision = request.renderer_revision
+        if not isinstance(renderer_revision, str) or not renderer_revision:
+            raise _RequestRejected("invalid_renderer_revision")
+        if renderer_revision != manifest.renderer_revision:
+            raise _RequestRejected("renderer_revision_mismatch")
+        if request.constraints is None:
+            raise _RequestRejected("missing_constraints")
+        if partition_extra is None:
+            raise _RequestRejected("partition_required")
+        constraints = _constraints_dict(request.constraints)
+        constraints_payload = dict(constraints)
+        use_site_account = bool(constraints["use_site_account"])
+        use_site_qos = bool(constraints["use_site_qos"])
+        argv = _argv_list(request.sbatch_argv)
+        if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
+            raise _RequestRejected("test_only_not_allowed")
+        if not _argv_option_values(argv, "parsable"):
+            raise _RequestRejected("parsable_required")
+        comments = _argv_option_values(argv, "comment")
+        if len(comments) != 1 or comments[0] != correlation_token:
+            raise _RequestRejected("correlation_mismatch")
+        settings, settings_path = _validate_managed_binding_fields(
+            settings=request.settings,
+            settings_path=request.settings_path,
+            managed_job_id=managed_job_id,
+        )
+        script = _encode_script(
+            request.sbatch_script, strict_base64_str=True
+        )
+        payload: dict[str, object] = {
+            "protocol_version": HELPER_PROTOCOL_VERSION,
+            "request_id": request.request_id,
+            "op": "SUBMIT",
+            "plan_digest": plan_digest,
+            "managed_job_id": managed_job_id,
+            "scheduler_id": None,
+            "correlation_token": correlation_token,
+            "rounded_walltime_minutes": rounded,
+            "renderer_revision": renderer_revision,
+            "sbatch_argv": argv,
+            "sbatch_script": script,
+            "settings": settings,
+            "settings_path": settings_path,
+        }
+        payload["timeout_s"] = timeout_s
+        payload["partition"] = partition_extra
+        payload["cluster"] = cluster_extra
+        payload["site_user"] = site_user_extra
+        payload["accounting_lookback_seconds"] = accounting_lookback_seconds
+        payload["constraints"] = constraints_payload
+        payload["use_site_account"] = use_site_account
+        payload["use_site_qos"] = use_site_qos
+        return payload
+    # ATTACH / DETACH
+    if plan_digest is None:
+        raise _RequestRejected("missing_plan_digest")
+    if managed_job_id is None:
+        raise _RequestRejected("missing_managed_job_id")
+    settings, settings_path = _validate_managed_binding_fields(
+        settings=request.settings,
+        settings_path=request.settings_path,
+        managed_job_id=managed_job_id,
+    )
+    if op == "ATTACH" and scheduler_id is None:
+        raise _RequestRejected("missing_required_filter")
+    return {
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "request_id": request.request_id,
+        "op": op,
+        "plan_digest": plan_digest,
+        "managed_job_id": managed_job_id,
+        "scheduler_id": scheduler_id,
+        "correlation_token": correlation_token,
+        "rounded_walltime_minutes": rounded,
+        "partition": partition_extra,
+        "cluster": cluster_extra,
+        "site_user": site_user_extra,
+        "accounting_lookback_seconds": accounting_lookback_seconds,
+        "settings": settings,
+        "settings_path": settings_path,
+        "timeout_s": timeout_s,
+    }
+
+
+def _reject_json_constant(text: str):
+    raise ValueError(f"non-finite JSON constant {text}")
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _parse_remote_mapping(
+    body: object,
+    *,
+    exit_status: int | None = None,
+    expected_request_id: str | None = None,
+) -> RemoteResult:
+    if not isinstance(body, Mapping):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    allowed = {
+        "status",
+        "code",
+        "records",
+        "observed_at",
+        "parser_version",
+        "remote_cost",
+    }
+    optional = {"warnings"}
+    keys = set(body)
+    unknown = keys - allowed - optional - _TOLERATED_RESPONSE_EXTRAS
+    if unknown or not allowed.issubset(keys):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    warnings: list[str] = []
+    if "warnings" in body:
+        warnings_raw = body.get("warnings")
+        if not isinstance(warnings_raw, list) or len(warnings_raw) > 10:
+            return RemoteResult(
+                status="inconclusive",
+                code="malformed_response",
+                parser_version="transport",
+            )
+        for item in warnings_raw:
+            if (
+                not isinstance(item, str)
+                or len(item) > 64
+                or not re.match(r"^[A-Za-z0-9_.:-]{1,64}$", item)
+            ):
+                return RemoteResult(
+                    status="inconclusive",
+                    code="malformed_response",
+                    parser_version="transport",
+                )
+            warnings.append(item)
+    if "request_id" in body and expected_request_id is not None:
+        echoed = body.get("request_id")
+        if echoed != expected_request_id:
+            return RemoteResult(
+                status="inconclusive",
+                code="malformed_response",
+                parser_version="transport",
+            )
+    status = body.get("status")
+    code = body.get("code")
+    records = body.get("records")
+    observed_at = body.get("observed_at")
+    parser_version = body.get("parser_version")
+    remote_cost = body.get("remote_cost")
+    if not isinstance(status, str) or status not in RESPONSE_STATUSES:
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    if not isinstance(code, str):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    if not isinstance(records, list):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    frozen_records: list[dict[str, object]] = []
+    for item in records:
+        if not isinstance(item, Mapping):
+            return RemoteResult(
+                status="inconclusive",
+                code="malformed_response",
+                parser_version="transport",
+            )
+        try:
+            frozen_records.append(json.loads(json.dumps(dict(item), allow_nan=False)))
+        except (TypeError, ValueError):
+            return RemoteResult(
+                status="inconclusive",
+                code="malformed_response",
+                parser_version="transport",
+            )
+    if observed_at is not None and not isinstance(observed_at, str):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    if not isinstance(parser_version, str):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    if (
+        isinstance(remote_cost, bool)
+        or not isinstance(remote_cost, int)
+        or remote_cost < 0
+    ):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    if exit_status not in (None, 0) and status == "ok":
+        return RemoteResult(
+            status="unavailable",
+            code="helper_failed",
+            parser_version="transport",
+        )
+    return RemoteResult(
+        status=status,
+        code=code,
+        records=tuple(frozen_records),
+        observed_at=observed_at,
+        parser_version=parser_version,
+        remote_cost=remote_cost,
+        warnings=tuple(warnings),
+    )
+
+
+def _reject_json_float(text: str):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text}")
+    return value
+
+
+def _remote_json_body(text: str) -> object:
+    """Decode one helper JSON response, tolerating leading shell start-up lines.
+
+    Direct helper invocation goes through the account's remote shell, so a
+    site start-up file can print a banner before the helper's JSON.  Strict
+    full-buffer JSON stays the primary path; when it fails, decode the last
+    complete JSON object that reaches the end of the output.  Leading lines are
+    never interpreted as part of the response, and trailing content is
+    rejected, so malformed or truncated output still fails closed.
+    """
+    def _loads(candidate: str) -> object:
+        return json.loads(
+            candidate,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_reject_json_float,
+        )
+
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("empty helper response")
+    try:
+        return _loads(stripped)
+    except (ValueError, json.JSONDecodeError):
+        pass
+
+    # Candidate JSON starts are line beginnings that open an object (plus the
+    # both compact single-line and pretty-printed shapes).  We try the latest
+    # starts first so startup output preceding the helper response is ignored.
+    starts: list[int] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped_line = line.lstrip()
+        if stripped_line.startswith("{"):
+            starts.append(offset + (len(line) - len(stripped_line)))
+        else:
+            brace = line.find("{")
+            if brace >= 0:
+                starts.append(offset + brace)
+        offset += len(line)
+    if text.startswith("{") and 0 not in starts:
+        starts.append(0)
+    end = len(text.rstrip())
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_reject_json_float,
+    )
+    for pos in reversed(starts[-512:]):
+        if pos >= end:
+            continue
+        candidate = text[pos:end]
+        if any(
+            ord(ch) < 0x20 and ch not in ("\t", "\n", "\r")
+            or ord(ch) == 0x7F
+            for ch in candidate
+        ):
+            continue
+        try:
+            body, consumed = decoder.raw_decode(candidate)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if consumed != len(candidate):
+            continue
+        if isinstance(body, Mapping):
+            return body
+    raise ValueError("no complete helper JSON response at end of output")
+
+
+def _parse_remote_response(
+    data: bytes | str,
+    *,
+    exit_status: int | None = None,
+    expected_request_id: str | None = None,
+    max_bytes: int = MAX_HELPER_RESPONSE_BYTES,
+) -> RemoteResult:
+    if isinstance(data, str):
+        raw = data.encode("utf-8")
+    else:
+        raw = bytes(data or b"")
+    if len(raw) > max_bytes:
+        return RemoteResult(
+            status="truncated",
+            code="output_truncated",
+            parser_version="transport",
+        )
+    try:
+        text = raw.decode("utf-8")
+        body = _remote_json_body(text)
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
+    return _parse_remote_mapping(
+        body,
+        exit_status=exit_status,
+        expected_request_id=expected_request_id,
+    )
+
+
+def _session_capability_state(session) -> tuple[int | None, frozenset[str] | None, str | None]:
+    """Return (agreement version, advertised ops, refusal reason)."""
+    transport = getattr(session, "transport", None)
+    negotiated = getattr(session, "negotiated_protocol", None)
+    caps = getattr(session, "capabilities", None)
+    harness = getattr(session, "harness", None)
+    helper = getattr(harness, "helper", None)
+    helper_protocol = getattr(helper, "protocol", None)
+    helper_caps = getattr(helper, "capabilities", None)
+    if transport == "mux":
+        if isinstance(negotiated, int):
+            if negotiated < 3:
+                return negotiated, frozenset(), "unsupported_protocol"
+            if caps is not None:
+                return negotiated, frozenset(caps), None
+            return negotiated, frozenset(TYPED_HELPER_OPERATIONS), None
+        return None, frozenset(), "route_not_connected"
+    if transport == "direct":
+        if isinstance(helper_protocol, int) and helper_protocol < 3:
+            return None, frozenset(), "unsupported_capability"
+        if helper_caps is not None:
+            return helper_protocol, frozenset(helper_caps), None
+        if isinstance(helper_protocol, int):
+            return helper_protocol, frozenset(TYPED_HELPER_OPERATIONS), None
+        return None, None, None
+    # Unknown/injected session object: honor explicit protocol attributes when
+    # present, otherwise trust its request() contract.
+    if isinstance(negotiated, int) and negotiated < 3:
+        return negotiated, frozenset(), "unsupported_protocol"
+    if isinstance(helper_protocol, int) and helper_protocol < 3:
+        return None, frozenset(), "unsupported_capability"
+    if caps is not None:
+        return negotiated, frozenset(caps), None
+    return negotiated, None, None
+
+
+class TransportClient:
+    """Frozen typed transport client for helper protocol 1.
+
+    Supports three transports behind one API:
+
+    * an injected shared session object (the F1 ``MuxSession``/``DirectSession``
+      test harness or adopter),
+    * a v3 mux (:class:`RouteMuxTransport` or :class:`~compute_mcp.mux.Multiplexer`)
+      over the existing outer route channel,
+    * direct invocation of the fixed helper over an already-open route
+      connection (``SSHBackend.run_helper``).
+
+    No mode dials a new SSH connection, opens an extra login or builds a shell
+    command from request data.  Results are never cached.
+    """
+
+    def __init__(
+        self,
+        target: TargetConfig | str | None = None,
+        *,
+        backend=None,
+        connection=None,
+        connection_provider=None,
+        mux=None,
+        mux_provider=None,
+        session=None,
+        session_provider=None,
+        deploy_dir=None,
+        helper_runner=None,
+        helper_env: Mapping[str, str] | None = None,
+        tools_dir: str | None = None,
+        python: str = "python3",
+        timeout: float | None = None,
+        max_response_bytes: int = MAX_HELPER_RESPONSE_BYTES,
+        max_output_bytes: int = HELPER_DEFAULT_MAX_OUTPUT,
+        manifest: BundleManifest | None = None,
+        deployed_manifest=None,
+        deployed_manifest_provider=None,
+        deployed_manifest_reader=None,
+        request_id_factory=None,
+    ) -> None:
+        self._target = target
+        self._backend = backend
+        self._connection = connection
+        self._connection_provider = connection_provider
+        self._mux = mux
+        self._mux_provider = mux_provider
+        self._session = session
+        self._session_provider = session_provider
+        self._deploy_dir = deploy_dir
+        self._deployed_manifest = deployed_manifest
+        self._deployed_manifest_provider = deployed_manifest_provider
+        self._deployed_manifest_reader = deployed_manifest_reader
+        # Keyed by id(connection) with a weak reference guard so a recycled
+        # address after GC can never alias an old connection's cached manifest
+        # or failure.  Unweakrefable connection doubles skip caching.
+        self._deployed_manifest_cache: dict[
+            int,
+            tuple[
+                weakref.ReferenceType,
+                dict[tuple[str, str], object],
+            ],
+        ] = {}
+        self._helper_runner = helper_runner
+        self._helper_env = dict(helper_env) if helper_env else None
+        self._tools_dir = tools_dir
+        self._python = python
+        self._timeout = timeout
+        self._max_response_bytes = int(max_response_bytes)
+        self._max_output_bytes = int(max_output_bytes)
+        self._manifest = manifest
+        self._request_id_factory = request_id_factory
+        self._inspect_sems: dict[object, asyncio.Semaphore] = {}
+        self._test_sems: dict[object, asyncio.Semaphore] = {}
+        self._lifecycle_sems: dict[object, asyncio.Semaphore] = {}
+        self._active_streams: dict[str, object] = {}
+        self._active_tasks: dict[str, asyncio.Task] = {}
+        self._cancelled_requests: set[str] = set()
+        self._request_counter = 0
+
+    # -- dependency resolution -------------------------------------------
+
+    def _resolve_target(self, target) -> TargetConfig | str | None:
+        return target if target is not None else self._target
+
+    def _target_name(self, target) -> str:
+        if target is None:
+            return ""
+        return str(getattr(target, "name", target))
+
+    def _bundle_source(self, target) -> str:
+        bundle_cfg = getattr(target, "bundle", None)
+        source = getattr(bundle_cfg, "source", None)
+        return source or CANONICAL_BUNDLE
+
+    def _get_manifest(self, target) -> BundleManifest:
+        if self._manifest is not None:
+            return self._manifest
+        return load_bundle_manifest(self._bundle_source(target))
+
+    def _resolve_session(self, target):
+        if self._session is not None:
+            return self._session
+        provider = self._session_provider
+        if provider is None:
+            return None
+        try:
+            return provider(target)
+        except Exception:  # noqa: BLE001 - missing session is unavailable
+            return None
+
+    def _resolve_mux(self, target):
+        if self._mux is not None:
+            return self._mux
+        provider = self._mux_provider
+        if provider is None:
+            return None
+        try:
+            return provider(target)
+        except Exception:  # noqa: BLE001 - missing mux is unavailable
+            return None
+
+    def _resolve_connection(self, target):
+        if self._connection is not None:
+            if isinstance(self._connection, Mapping):
+                return self._connection.get(self._target_name(target))
+            if callable(self._connection) and not hasattr(
+                self._connection, "create_process"
+            ):
+                return self._connection(target)
+            return self._connection
+        provider = self._connection_provider
+        if provider is None:
+            return None
+        try:
+            return provider(target)
+        except Exception:  # noqa: BLE001 - missing route is unavailable
+            return None
+
+    def _resolve_deploy_dir(self, target) -> str | None:
+        value = self._deploy_dir
+        if callable(value) and not isinstance(value, str):
+            try:
+                value = value(target)
+            except Exception:  # noqa: BLE001
+                value = None
+        elif isinstance(value, Mapping):
+            value = value.get(self._target_name(target))
+        if value:
+            return str(value)
+        bundle_cfg = getattr(target, "bundle", None)
+        if bundle_cfg is None:
+            return None
+        try:
+            return resolve_deploy_dir(target)
+        except BundleError:
+            return None
+
+    @staticmethod
+    def _mux_multiplexer(mux):
+        return getattr(mux, "mux", mux)
+
+    def _mux_state(self, target):
+        mux = self._resolve_mux(target)
+        if mux is None:
+            return None, None, "route_not_connected"
+        transport = getattr(mux, "is_alive", None)
+        if callable(transport) and not transport():
+            return None, None, "route_not_connected"
+        multiplexer = self._mux_multiplexer(mux)
+        negotiated = getattr(multiplexer, "negotiated_version", None)
+        if negotiated is None:
+            return None, None, "route_not_connected"
+        return mux, multiplexer, None
+
+    # -- capabilities ----------------------------------------------------
+
+    def _capability_set(
+        self,
+        target,
+        name: str,
+        manifest: BundleManifest,
+        *,
+        digest: str | None,
+    ) -> CapabilitySet:
+        base = dict(
+            target=name,
+            inspect_kinds=frozenset(manifest.inspect_kinds),
+            helper_protocol=manifest.helper_protocol,
+            min_helper_protocol=manifest.min_helper_protocol,
+            renderer_revision=manifest.renderer_revision,
+            parser_version=manifest.parser_version,
+            bundle_revision=manifest.bundle_revision,
+            bundle_digest=digest,
+            helper=manifest.helper,
+            environment_support=manifest.environment_support,
+            managed_binding_v1=manifest.managed_binding_v1,
+            stdout_stderr_separated=manifest.stdout_stderr_separated,
+            test_only_estimate=manifest.test_only_estimate,
+            build_manifest_v2=manifest.build_manifest_v2,
+            parser_versions=dict(manifest.parser_versions),
+        )
+        session = self._resolve_session(target)
+        if session is not None:
+            negotiated, caps, refusal = _session_capability_state(session)
+            if refusal is not None:
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason=refusal,
+                    protocol=negotiated or 0,
+                    mux_protocol=negotiated,
+                )
+            if caps is None:
+                operations = frozenset(manifest.operations)
+            else:
+                operations = frozenset(manifest.operations) & caps
+            if not operations:
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason="unsupported_capability",
+                    protocol=negotiated or manifest.helper_protocol,
+                    mux_protocol=negotiated,
+                )
+            return CapabilitySet(
+                **base,
+                operations=operations,
+                available=True,
+                protocol=negotiated or manifest.helper_protocol,
+                mux_protocol=negotiated,
+            )
+        mux = self._resolve_mux(target)
+        if mux is not None:
+            transport_ok = getattr(mux, "is_alive", None)
+            if callable(transport_ok) and not transport_ok():
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason="route_not_connected",
+                )
+            multiplexer = self._mux_multiplexer(mux)
+            negotiated = getattr(multiplexer, "negotiated_version", None)
+            if negotiated is None:
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason="route_not_connected",
+                )
+            if negotiated < 3:
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason="unsupported_protocol",
+                    protocol=negotiated,
+                    mux_protocol=negotiated,
+                )
+            negotiated_caps = getattr(
+                multiplexer,
+                "negotiated_capabilities",
+                frozenset(manifest.operations),
+            )
+            operations = frozenset(manifest.operations) & frozenset(
+                negotiated_caps
+            )
+            if not operations:
+                return CapabilitySet(
+                    **base,
+                    operations=frozenset(),
+                    available=False,
+                    reason="unsupported_capability",
+                    protocol=negotiated,
+                    mux_protocol=negotiated,
+                )
+            return CapabilitySet(
+                **base,
+                operations=operations,
+                available=True,
+                protocol=negotiated,
+                mux_protocol=negotiated,
+            )
+        # Direct transport requires an injected connection/runner and a
+        # resolved absolute bundle directory; capabilities reports it locally.
+        connection = self._resolve_connection(target)
+        deploy_dir = self._resolve_deploy_dir(target)
+        runner_ok = (
+            self._helper_runner is not None
+            or connection is not None
+        )
+        deploy_ok = bool(deploy_dir) and str(deploy_dir).startswith("/")
+        if not runner_ok or not deploy_ok:
+            return CapabilitySet(
+                **base,
+                operations=frozenset(),
+                available=False,
+                reason="operator_action_required",
+            )
+        return CapabilitySet(
+            **base,
+            operations=frozenset(manifest.operations),
+            available=True,
+        )
+
+    def capabilities(self, target=None) -> CapabilitySet:
+        """Return the transport/helper capability view for *target*.
+
+        This is a local view (shipped manifest + negotiated mux/session state);
+        it performs no remote command and opens no session.  The returned
+        object is also awaitable for async callers.  Gateways that require
+        deployed-helper verification use :meth:`deployed_capabilities`.
+        """
+        target = self._resolve_target(target)
+        name = self._target_name(target)
+        try:
+            manifest = self._get_manifest(target)
+        except BundleError:
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="operator_action_required",
+            )
+        try:
+            contents = load_bundle(self._bundle_source(target))
+            digest = contents.digest
+        except BundleError:
+            digest = None
+        return self._capability_set(target, name, manifest, digest=digest)
+
+    @staticmethod
+    def _coerce_manifest_value(value, source: str) -> BundleManifest | None:
+        if value is None:
+            return None
+        if isinstance(value, BundleManifest):
+            return value
+        if isinstance(value, Mapping):
+            return _parse_manifest_mapping(source, dict(value))
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return _parse_deployed_manifest(source, bytes(value))
+        raise BundleError(f"unsupported deployed manifest value for {source!r}")
+
+    def _injected_adapter(self) -> bool:
+        # In-process/test adapters own the helper directly (session/mux double
+        # or injected runner) and may not have a remote connection abstraction.
+        return (
+            self._helper_runner is not None
+            or self._session is not None
+            or self._session_provider is not None
+            or self._mux is not None
+        )
+
+    async def _resolve_deployed_manifest(
+        self, target, deploy_dir: str
+    ) -> tuple[BundleManifest | None, bool]:
+        """Return (manifest, authoritative).
+
+        ``authoritative`` is True when a deployed manifest was actually read
+        (or its absence was a real read failure); False means an injected
+        adapter without any readable deployed bundle defers to the local view.
+        """
+        source = "computemcp-deployed"
+        if self._deployed_manifest is not None:
+            value = self._deployed_manifest
+            if callable(value) and not isinstance(value, (BundleManifest, Mapping, bytes, str)):
+                value = value(target)
+                if inspect.isawaitable(value):
+                    value = await value
+            return self._coerce_manifest_value(value, source), True
+        provider = self._deployed_manifest_provider
+        if callable(provider):
+            try:
+                value = provider(target)
+                if inspect.isawaitable(value):
+                    value = await value
+            except Exception:  # noqa: BLE001
+                value = None
+            if value is not None:
+                return self._coerce_manifest_value(value, source), True
+        reader = self._deployed_manifest_reader
+        if callable(reader):
+            try:
+                value = reader(target, deploy_dir)
+            except TypeError:
+                value = reader(deploy_dir)
+            if inspect.isawaitable(value):
+                value = await value
+            if value is not None:
+                return self._coerce_manifest_value(value, source), True
+        connection = self._resolve_connection(target)
+        # An injected in-process runner/session may use a local deploy dir as
+        # its helper root; never use a local filesystem fallback for the
+        # default remote transport (helper_runner is unset there).
+        if self._injected_adapter():
+            manifest_path = posixpath.join(deploy_dir, MANIFEST_NAME)
+            try:
+                with open(manifest_path, "rb") as handle:
+                    data = handle.read(_DEPLOYED_MANIFEST_READ_BYTES)
+            except OSError:
+                data = None
+            if data is not None:
+                if len(data) > MAX_HELPER_RESPONSE_BYTES:
+                    raise BundleError(
+                        f"deployed manifest {manifest_path!r} is oversized"
+                    )
+                return _parse_deployed_manifest(source, data), True
+            if os.path.isdir(deploy_dir):
+                raise BundleError(
+                    f"deployed manifest {manifest_path!r} is missing"
+                )
+            if connection is not None:
+                return await self._read_remote_manifest(
+                    target, connection, deploy_dir
+                ), True
+            return None, False
+        if connection is None:
+            raise BundleError("no live route connection to read deployed manifest")
+        return await self._read_remote_manifest(
+            target, connection, deploy_dir
+        ), True
+
+    def _deployed_manifest_bucket(
+        self, connection
+    ) -> dict[tuple[str, str], object] | None:
+        """Return the cache bucket owned by this exact connection object."""
+        conn_id = id(connection)
+        cache = self._deployed_manifest_cache
+        entry = cache.get(conn_id)
+        if entry is not None:
+            conn_ref, bucket = entry
+            if conn_ref() is connection:
+                return bucket
+
+        def _evict(ref, *, conn_id=conn_id, cache=cache):
+            current = cache.get(conn_id)
+            if current is not None and current[0] is ref:
+                cache.pop(conn_id, None)
+
+        try:
+            conn_ref = weakref.ref(connection, _evict)
+        except TypeError:
+            # Without weakref support a connection address cannot be safely
+            # distinguished after GC; skip caching rather than risk staleness.
+            return None
+        bucket: dict[tuple[str, str], object] = {}
+        cache[conn_id] = (conn_ref, bucket)
+        return bucket
+
+    async def _read_remote_manifest(
+        self, target, connection, deploy_dir: str
+    ) -> BundleManifest:
+        name = self._target_name(target)
+        key = (name, deploy_dir)
+        bucket = self._deployed_manifest_bucket(connection)
+        cached = bucket.get(key) if bucket is not None else None
+        if isinstance(cached, BundleManifest):
+            return cached
+        if isinstance(cached, Exception):
+            raise cached
+        try:
+            manifest = await read_deployed_manifest(connection, deploy_dir)
+        except Exception as exc:  # noqa: BLE001 - cached read failure
+            if bucket is not None:
+                bucket[key] = (
+                    exc
+                    if isinstance(exc, BundleError)
+                    else BundleError(str(exc))
+                )
+            raise
+        if bucket is not None:
+            bucket[key] = manifest
+        return manifest
+
+    async def deployed_capabilities(self, target=None) -> CapabilitySet:
+        """Capability view verified from the deployed bundle manifest.
+
+        Unlike :meth:`capabilities` (local shipped manifest only), this reads
+        ``bundle-manifest.json`` from the resolved deploy directory through the
+        live route connection (or an explicitly injected provider/reader) and
+        rejects a deployed parser/protocol contract that differs from the
+        gateway's shipped contract.  Injected in-process adapters without a
+        readable deployed bundle defer to the local capability view.
+        """
+        target = self._resolve_target(target)
+        name = self._target_name(target)
+        deploy_dir_raw = self._resolve_deploy_dir(target)
+        if not deploy_dir_raw or not str(deploy_dir_raw).startswith("/"):
+            if self._injected_adapter():
+                return self.capabilities(target)
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        deploy_dir = str(deploy_dir_raw)
+        try:
+            manifest, authoritative = await self._resolve_deployed_manifest(
+                target, deploy_dir
+            )
+        except Exception:  # noqa: BLE001 - fail closed unverified helper
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        if manifest is None:
+            if not authoritative and self._injected_adapter():
+                return self.capabilities(target)
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        try:
+            local_manifest = self._get_manifest(target)
+        except BundleError:
+            return CapabilitySet(
+                target=name,
+                available=False,
+                reason="unsupported_capability",
+                operations=frozenset(),
+            )
+        contract_mismatch = (
+            manifest.parser_version != local_manifest.parser_version
+            or dict(manifest.parser_versions)
+            != dict(local_manifest.parser_versions)
+            or manifest.renderer_revision != local_manifest.renderer_revision
+            or frozenset(manifest.inspect_kinds)
+            != frozenset(local_manifest.inspect_kinds)
+        )
+        view = self._capability_set(target, name, manifest, digest=None)
+        if contract_mismatch:
+            return CapabilitySet(
+                target=view.target,
+                operations=frozenset(),
+                inspect_kinds=view.inspect_kinds,
+                helper_protocol=view.helper_protocol,
+                min_helper_protocol=view.min_helper_protocol,
+                renderer_revision=view.renderer_revision,
+                parser_version=view.parser_version,
+                bundle_revision=view.bundle_revision,
+                bundle_digest=view.bundle_digest,
+                available=False,
+                reason="unsupported_capability",
+                protocol=view.protocol,
+                mux_protocol=view.mux_protocol,
+                helper=view.helper,
+                environment_support=view.environment_support,
+                managed_binding_v1=view.managed_binding_v1,
+                stdout_stderr_separated=view.stdout_stderr_separated,
+                test_only_estimate=view.test_only_estimate,
+                build_manifest_v2=view.build_manifest_v2,
+                parser_versions=dict(view.parser_versions),
+            )
+        return view
+
+    # -- public operations ----------------------------------------------
+
+    async def inspect(self, target, request: InspectRequest, *, timeout=None):
+        target = self._resolve_target(target)
+        if isinstance(request, Mapping):
+            filters = request.get("filters")
+            if isinstance(filters, Mapping):
+                filters = InspectFilters(
+                    partition=filters.get("partition"),
+                    queue=filters.get("queue"),
+                    managed_job_id=filters.get("managed_job_id"),
+                    scheduler_id=filters.get("scheduler_id"),
+                    cluster=filters.get("cluster"),
+                )
+            request = InspectRequest(
+                request_id=str(request.get("request_id", "")),
+                op=str(request.get("op", "INSPECT")),
+                kind=str(request.get("kind", "partitions")),
+                filters=filters if isinstance(filters, InspectFilters) else InspectFilters(),
+                timeout_s=request.get(
+                    "timeout_s", DEFAULT_INSPECT_TIMEOUT_S
+                ),
+                max_output_bytes=request.get(
+                    "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES
+                ),
+            )
+        if not isinstance(request, InspectRequest):
+            raise TypeError("inspect() requires an InspectRequest")
+        try:
+            manifest = self._get_manifest(target)
+            payload = _build_inspect_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        deadline = (
+            timeout
+            if timeout is not None
+            else self._timeout
+            if self._timeout is not None
+            else float(request.timeout_s) + 5.0
+        )
+        return await self._dispatch(
+            target,
+            "INSPECT",
+            request.request_id,
+            payload,
+            timeout=deadline,
+            bucket="inspect",
+        )
+
+    async def test_only(self, target, request: TestOnlyRequest, *, timeout=None):
+        target = self._resolve_target(target)
+        if isinstance(request, Mapping):
+            constraints = request.get("constraints")
+            if isinstance(constraints, Mapping):
+                constraints = dict(constraints)
+            request = TestOnlyRequest(
+                request_id=str(request.get("request_id", "")),
+                op=str(request.get("op", "TEST_ONLY")),
+                plan_digest=str(request.get("plan_digest", "")),
+                renderer_revision=str(request.get("renderer_revision", "")),
+                sbatch_argv=tuple(request.get("sbatch_argv", ()) or ()),
+                sbatch_script=request.get("sbatch_script", b""),
+                constraints=constraints,
+            )
+        if not isinstance(request, TestOnlyRequest):
+            raise TypeError("test_only() requires a TestOnlyRequest")
+        try:
+            manifest = self._get_manifest(target)
+            payload = _build_test_only_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        deadline = (
+            timeout
+            if timeout is not None
+            else self._timeout
+            if self._timeout is not None
+            else 15.0
+        )
+        return await self._dispatch(
+            target,
+            "TEST_ONLY",
+            request.request_id,
+            payload,
+            timeout=deadline,
+            bucket="test_only",
+        )
+
+    async def lifecycle(self, target, request: LifecycleRequest, *, timeout=None):
+        target = self._resolve_target(target)
+        if isinstance(request, Mapping):
+            request = LifecycleRequest(
+                request_id=str(request.get("request_id", "")),
+                op=str(request.get("op", "")),
+                plan_digest=request.get("plan_digest"),
+                managed_job_id=request.get("managed_job_id"),
+                scheduler_id=request.get("scheduler_id"),
+                correlation_token=request.get("correlation_token"),
+                rounded_walltime_minutes=request.get("rounded_walltime_minutes"),
+                sbatch_argv=request.get("sbatch_argv"),
+                sbatch_script=request.get("sbatch_script"),
+                renderer_revision=request.get("renderer_revision"),
+                constraints=request.get("constraints"),
+                settings=request.get("settings"),
+                settings_path=request.get("settings_path"),
+                timeout_s=request.get("timeout_s"),
+                partition=request.get("partition"),
+                cluster=request.get("cluster"),
+                site_user=request.get("site_user"),
+                accounting_lookback_seconds=request.get(
+                    "accounting_lookback_seconds"
+                ),
+            )
+        if not isinstance(request, LifecycleRequest):
+            raise TypeError("lifecycle() requires a LifecycleRequest")
+        try:
+            manifest = self._get_manifest(target)
+            payload = _build_lifecycle_payload(request, manifest)
+        except BundleError:
+            return _reject("operator_action_required", status="unavailable")
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        if timeout is not None:
+            deadline = timeout
+        elif self._timeout is not None:
+            deadline = self._timeout
+        else:
+            # Match the mux/helper lifecycle contract instead of the old 15 s
+            # generic transport default: a valid timeout_s gets its 5 s grace,
+            # and an absent timeout falls back to the 900 s lifecycle budget
+            # plus grace (905 s).
+            request_timeout_s = request.timeout_s
+            if (
+                type(request_timeout_s) is int
+                and 1 <= request_timeout_s <= 7200
+            ):
+                deadline = min(7205.0, float(request_timeout_s) + 5.0)
+            else:
+                deadline = 905.0
+        return await self._dispatch(
+            target,
+            request.op,
+            request.request_id,
+            payload,
+            timeout=deadline,
+            bucket="lifecycle",
+        )
+
+    # -- cancellation ----------------------------------------------------
+
+    async def cancel_operation(self, request_id: str) -> bool:
+        """Cancel an in-flight typed operation by request id, if still active."""
+        cancelled = False
+        stream = self._active_streams.get(request_id)
+        if stream is not None:
+            self._cancelled_requests.add(request_id)
+            with contextlib.suppress(Exception):
+                await stream.reset("cancelled by caller")
+            cancelled = True
+        task = self._active_tasks.get(request_id)
+        if task is not None and not task.done():
+            self._cancelled_requests.add(request_id)
+            task.cancel()
+            cancelled = True
+        return cancelled
+
+    # -- dispatch --------------------------------------------------------
+
+    def _semaphores(self, key: object, bucket: str) -> asyncio.Semaphore:
+        if bucket == "inspect":
+            table = self._inspect_sems
+            limit = 4
+        elif bucket == "test_only":
+            table = self._test_sems
+            limit = 1
+        else:
+            table = self._lifecycle_sems
+            limit = 4
+        if key not in table:
+            table[key] = asyncio.Semaphore(limit)
+        return table[key]
+
+    async def _dispatch(
+        self,
+        target,
+        op: str,
+        request_id: str,
+        payload: Mapping[str, object],
+        *,
+        timeout: float | None,
+        bucket: str,
+    ) -> RemoteResult:
+        try:
+            request_bytes = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return _reject("invalid_request")
+        if len(request_bytes) > MAX_HELPER_REQUEST_BYTES:
+            return _reject("request_too_large")
+        if request_id in self._active_streams or request_id in self._active_tasks:
+            return _reject("duplicate_request_id")
+
+        session = self._resolve_session(target)
+        if session is not None:
+            return await self._dispatch_session(
+                session,
+                op,
+                request_id,
+                payload,
+                request_bytes,
+                timeout=timeout,
+                bucket=bucket,
+            )
+        mux = self._resolve_mux(target)
+        if mux is not None:
+            return await self._dispatch_mux(
+                mux,
+                op,
+                request_id,
+                request_bytes,
+                timeout=timeout,
+                bucket=bucket,
+            )
+        return await self._dispatch_direct(
+            target,
+            op,
+            request_id,
+            request_bytes,
+            timeout=timeout,
+            bucket=bucket,
+        )
+
+    async def _dispatch_session(
+        self,
+        session,
+        op: str,
+        request_id: str,
+        payload: Mapping[str, object],
+        request_bytes: bytes,
+        *,
+        timeout: float | None,
+        bucket: str = "lifecycle",
+    ) -> RemoteResult:
+        negotiated, caps, refusal = _session_capability_state(session)
+        if refusal is not None:
+            return _reject(
+                refusal,
+                status=(
+                    "unavailable"
+                    if refusal == "route_not_connected"
+                    else "unsupported"
+                ),
+            )
+        if caps is not None and op not in caps:
+            return _reject("unsupported_capability", status="unsupported")
+
+        sem = self._semaphores(("session", id(session)), bucket)
+
+        async def _invoke():
+            request = getattr(session, "request", None)
+            if not callable(request):
+                raise AttributeError("session has no request() method")
+            if sem is not None:
+                await sem.acquire()
+            try:
+                return await request(
+                    op,
+                    dict(payload),
+                    request_id=request_id,
+                    timeout=timeout,
+                )
+            finally:
+                if sem is not None:
+                    sem.release()
+
+        task = asyncio.create_task(_invoke())
+        self._active_tasks[request_id] = task
+        try:
+            try:
+                response = await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                if request_id in self._cancelled_requests:
+                    self._cancelled_requests.discard(request_id)
+                    return _reject("cancelled", status="inconclusive")
+                raise
+            except asyncio.TimeoutError:
+                return _reject("timeout", status="timeout")
+            except Exception as exc:  # noqa: BLE001 - mapped by contract codes
+                name = exc.__class__.__name__
+                if name in ("HarnessTimeoutError", "TimeoutError"):
+                    return _reject("timeout", status="timeout")
+                if name == "DuplicateFrameError":
+                    return _reject("duplicate_frame", status="inconclusive")
+                if name == "UnsupportedProtocolError":
+                    return _reject("unsupported_protocol", status="unsupported")
+                if name in (
+                    "ConnectionClosedError",
+                    "RouteNotOpenError",
+                    "ConnectionClosed",
+                ):
+                    return _reject(
+                        "route_not_connected", status="unavailable"
+                    )
+                if isinstance(exc, (json.JSONDecodeError, ValueError, TypeError)):
+                    return _reject("malformed_response", status="inconclusive")
+                return _reject("transport_error", status="unavailable")
+            if isinstance(response, (bytes, bytearray, str)):
+                return _parse_remote_response(
+                    response,
+                    expected_request_id=request_id,
+                    max_bytes=self._max_response_bytes,
+                )
+            return _parse_remote_mapping(
+                response, expected_request_id=request_id
+            )
+        finally:
+            self._active_tasks.pop(request_id, None)
+
+    async def _dispatch_mux(
+        self,
+        mux,
+        op: str,
+        request_id: str,
+        request_bytes: bytes,
+        *,
+        timeout: float | None,
+        bucket: str,
+    ) -> RemoteResult:
+        transport_ok = getattr(mux, "is_alive", None)
+        if callable(transport_ok) and not transport_ok():
+            return _reject("route_not_connected", status="unavailable")
+        multiplexer = self._mux_multiplexer(mux)
+        negotiated = getattr(multiplexer, "negotiated_version", None)
+        if negotiated is None:
+            return _reject("route_not_connected", status="unavailable")
+        if negotiated < 3:
+            return _reject("unsupported_protocol", status="unsupported")
+        caps = getattr(
+            multiplexer, "negotiated_capabilities", frozenset()
+        )
+        if op not in frozenset(caps):
+            return _reject("unsupported_capability", status="unsupported")
+        sem = self._semaphores(id(multiplexer), bucket)
+
+        async def _perform() -> bytes:
+            if sem is not None:
+                await sem.acquire()
+            try:
+                return await multiplexer.typed_request(
+                    op,
+                    request_id,
+                    request_bytes,
+                    timeout=timeout,
+                    max_response_bytes=self._max_response_bytes,
+                    on_stream=lambda stream: self._track_stream(
+                        request_id, stream
+                    ),
+                )
+            finally:
+                if sem is not None:
+                    sem.release()
+
+        task = asyncio.create_task(_perform())
+        self._active_tasks[request_id] = task
+        try:
+            try:
+                raw = await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                if request_id in self._cancelled_requests:
+                    self._cancelled_requests.discard(request_id)
+                    return _reject("cancelled", status="inconclusive")
+                raise
+            except asyncio.TimeoutError:
+                return _reject("timeout", status="timeout")
+            except Exception as exc:  # noqa: BLE001
+                from .mux import (
+                    ConnectionClosed,
+                    MuxError,
+                    ResponseTooLarge,
+                    StreamReset,
+                    UnsupportedOperation,
+                )
+
+                if isinstance(exc, UnsupportedOperation):
+                    return _reject(exc.code, status="unsupported")
+                if isinstance(exc, ResponseTooLarge):
+                    return _reject("output_truncated", status="truncated")
+                if isinstance(exc, StreamReset):
+                    if request_id in self._cancelled_requests:
+                        self._cancelled_requests.discard(request_id)
+                        return _reject("cancelled", status="inconclusive")
+                    return _reject("stream_reset", status="unavailable")
+                if isinstance(exc, (ConnectionClosed, MuxError)):
+                    return _reject("transport_error", status="unavailable")
+                return _reject("transport_error", status="unavailable")
+            return _parse_remote_response(
+                raw,
+                expected_request_id=request_id,
+                max_bytes=self._max_response_bytes,
+            )
+        finally:
+            self._active_tasks.pop(request_id, None)
+            self._active_streams.pop(request_id, None)
+
+    def _track_stream(self, request_id: str, stream) -> None:
+        if stream is None:
+            self._active_streams.pop(request_id, None)
+        else:
+            self._active_streams[request_id] = stream
+
+    @staticmethod
+    def _coerce_helper_result(result) -> tuple[int | None, bytes, bytes]:
+        if result is None:
+            return None, b"", b""
+        if isinstance(result, (bytes, bytearray, str)):
+            raw = result.encode("utf-8") if isinstance(result, str) else bytes(result)
+            return None, raw, b""
+        if isinstance(result, Mapping):
+            return (
+                None,
+                json.dumps(
+                    dict(result),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8"),
+                b"",
+            )
+        if hasattr(result, "stdout") or hasattr(result, "exit_status"):
+            stdout = getattr(result, "stdout", b"") or b""
+            stderr = getattr(result, "stderr", b"") or b""
+            if isinstance(stdout, str):
+                stdout = stdout.encode("utf-8")
+            if isinstance(stderr, str):
+                stderr = stderr.encode("utf-8")
+            exit_status = getattr(result, "exit_status", None)
+            if isinstance(exit_status, bool) or not isinstance(exit_status, int):
+                exit_status = None
+            return exit_status, bytes(stdout), bytes(stderr)
+        if isinstance(result, tuple) and len(result) >= 3:
+            exit_status, stdout, stderr = result[0], result[1], result[2]
+            if isinstance(stdout, str):
+                stdout = stdout.encode("utf-8")
+            if isinstance(stderr, str):
+                stderr = stderr.encode("utf-8")
+            return (
+                exit_status if isinstance(exit_status, int) and not isinstance(exit_status, bool) else None,
+                bytes(stdout or b""),
+                bytes(stderr or b""),
+            )
+        raise TypeError("unsupported helper runner result")
+
+    async def _dispatch_direct(
+        self,
+        target,
+        op: str,
+        request_id: str,
+        request_bytes: bytes,
+        *,
+        timeout: float | None,
+        bucket: str = "lifecycle",
+    ) -> RemoteResult:
+        connection = self._resolve_connection(target)
+        if connection is None and self._helper_runner is None:
+            return _reject("route_not_connected", status="unavailable")
+        deploy_dir = self._resolve_deploy_dir(target)
+        if not deploy_dir or not str(deploy_dir).startswith("/") or any(
+            ch in str(deploy_dir) for ch in ("\x00", "\n", "\r")
+        ):
+            return _reject("operator_action_required", status="unavailable")
+        try:
+            helper_argv = slurm_ops_helper_argv(
+                deploy_dir, python=self._python
+            )
+            env = helper_environment(
+                tools_dir=self._tools_dir, extra=self._helper_env
+            )
+        except (BundleError, HelperUnavailable):
+            return _reject("operator_action_required", status="unavailable")
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else self._timeout
+            if self._timeout is not None
+            else 15.0
+        )
+        runner = self._helper_runner
+        if runner is None:
+            backend = self._backend
+            if backend is not None and hasattr(backend, "run_helper"):
+                runner = backend.run_helper
+            else:
+                runner = run_helper
+
+        sem = self._semaphores(("connection", id(connection)), bucket)
+
+        async def _invoke():
+            if sem is not None:
+                await sem.acquire()
+            try:
+                return await runner(
+                    connection,
+                    helper_argv,
+                    stdin=request_bytes,
+                    timeout=effective_timeout,
+                    env=env,
+                    max_output_bytes=self._max_output_bytes,
+                )
+            finally:
+                if sem is not None:
+                    sem.release()
+
+        task = asyncio.create_task(_invoke())
+        self._active_tasks[request_id] = task
+        try:
+            try:
+                result = await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                if request_id in self._cancelled_requests:
+                    self._cancelled_requests.discard(request_id)
+                    return _reject("cancelled", status="inconclusive")
+                raise
+            except asyncio.TimeoutError:
+                return _reject("timeout", status="timeout")
+            except HelperTimeout:
+                return _reject("timeout", status="timeout")
+            except HelperTruncated:
+                return _reject("output_truncated", status="truncated")
+            except HelperUnavailable:
+                return _reject("operator_action_required", status="unavailable")
+            except Exception as exc:  # noqa: BLE001
+                name = exc.__class__.__name__
+                if name in ("HelperTimeout", "TimeoutError"):
+                    return _reject("timeout", status="timeout")
+                if name == "HelperTruncated":
+                    return _reject("output_truncated", status="truncated")
+                if name == "HelperUnavailable":
+                    return _reject(
+                        "operator_action_required", status="unavailable"
+                    )
+                return _reject("transport_error", status="unavailable")
+            exit_status, stdout, stderr = self._coerce_helper_result(result)
+            if not stdout:
+                if exit_status not in (None, 0):
+                    detail = stderr.decode("utf-8", errors="replace")
+                    if (
+                        "No such file" in detail
+                        or "can't open file" in detail
+                        or "not found" in detail
+                    ):
+                        return _reject(
+                            "operator_action_required", status="unavailable"
+                        )
+                    return _reject("helper_failed", status="unavailable")
+                return _reject("malformed_response", status="inconclusive")
+            parsed = _parse_remote_response(
+                stdout,
+                exit_status=exit_status,
+                expected_request_id=request_id,
+                max_bytes=self._max_response_bytes,
+            )
+            return parsed
+        finally:
+            self._active_tasks.pop(request_id, None)
+
+
+def _validate_binding_argv(
+    argv: tuple[str, ...], correlation_token: str
+) -> None:
+    if not isinstance(correlation_token, str) or not re.match(
+        r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", correlation_token
+    ):
+        raise _RequestRejected("invalid_correlation_token")
+    if not argv:
+        raise _RequestRejected("invalid_sbatch_argv")
+    if not _argv_option_values(list(argv), "parsable"):
+        raise _RequestRejected("parsable_required")
+    comments = _argv_option_values(list(argv), "comment")
+    if len(comments) != 1 or comments[0] != correlation_token:
+        raise _RequestRejected("correlation_mismatch")
+
+
+class SlurmOpsTransport(TransportClient):
+    """Typed transport plus managed-plan helpers for S4b/L2.
+
+    The managed helpers accept frozen :class:`EffectivePlan` /
+    :class:`RenderedPlan` objects and never read legacy ``parameters`` such as
+    ``sbatch_script`` or ``wrap``.  ``test_plan`` always uses the dedicated
+    TEST_ONLY operation; ``submit_plan`` exclusively uses SUBMIT.
+    """
+
+    @staticmethod
+    def _constraints_from_plan(plan) -> TestConstraints:
+        association = getattr(plan, "association", None)
+        node = getattr(plan, "node_shape", None)
+        account = getattr(association, "account", None)
+        qos = getattr(association, "qos", None)
+        use_site_account = getattr(association, "use_site_account", False)
+        use_site_qos = getattr(association, "use_site_qos", False)
+        partition = getattr(plan, "partition", None)
+        if not isinstance(use_site_account, bool) or not isinstance(
+            use_site_qos, bool
+        ):
+            raise _RequestRejected("invalid_constraints")
+        if use_site_account:
+            if account is not None:
+                raise _RequestRejected("invalid_constraints")
+        elif not isinstance(account, str) or not account:
+            # A missing concrete account is only valid when the plan's
+            # association explicitly authorizes the site default.
+            raise _RequestRejected("site_account_unresolved")
+        if use_site_qos:
+            if qos is not None:
+                raise _RequestRejected("invalid_constraints")
+        elif qos is not None and (not isinstance(qos, str) or not qos):
+            raise _RequestRejected("invalid_constraints")
+        if not isinstance(partition, str) or not partition:
+            raise _RequestRejected("invalid_partition")
+        resources = getattr(plan, "resources", None)
+        nodes = int(getattr(resources, "nodes", 0) or 0)
+        if nodes <= 0:
+            raise _RequestRejected("invalid_constraints")
+
+        def _per_node(attr: str, shape_attr: str) -> int:
+            total = getattr(resources, attr, None)
+            if total is None:
+                total = getattr(node, shape_attr, None)
+            if total is None:
+                raise _RequestRejected("invalid_constraints")
+            value = int(total)
+            if attr != "nodes" and value % nodes != 0:
+                raise _RequestRejected("invalid_constraints")
+            return value if attr == "nodes" else value // nodes
+
+        return TestConstraints(
+            account=account,
+            partition=partition,
+            qos=qos,
+            time_minutes=int(getattr(plan, "walltime_minutes")),
+            nodes=nodes,
+            gpus_per_node=_per_node("gpus", "gpus"),
+            cpus_per_node=_per_node("cpus", "cpus"),
+            mem_mib_per_node=_per_node("memory_mib", "memory_mib"),
+            use_site_account=use_site_account,
+            use_site_qos=use_site_qos,
+        )
+
+    @staticmethod
+    def _rendered_for_mode(plan, rendered, mode: str):
+        candidate = rendered if rendered is not None else getattr(plan, "rendered", None)
+        if candidate is None:
+            raise _RequestRejected("missing_rendered_plan")
+        if mode == "test_only":
+            has_flag = "--test-only" in tuple(
+                getattr(candidate, "sbatch_argv", ())
+            )
+            if not has_flag:
+                try:
+                    from .slurm_policy import render_plan as _render_plan
+                except Exception:  # noqa: BLE001
+                    raise _RequestRejected("renderer_unavailable") from None
+                candidate = _render_plan(plan, mode="test_only")
+        else:
+            if getattr(candidate, "mode", None) == "test_only" or "--test-only" in tuple(
+                getattr(candidate, "sbatch_argv", ())
+            ):
+                raise _RequestRejected("test_only_not_allowed")
+        plan_digest = getattr(plan, "plan_digest", None)
+        rendered_digest = getattr(candidate, "plan_digest", None)
+        if (
+            isinstance(plan_digest, str)
+            and isinstance(rendered_digest, str)
+            and rendered_digest != plan_digest
+        ):
+            raise _RequestRejected("invalid_rendered_plan")
+        renderer_revision = getattr(candidate, "renderer_revision", None)
+        if not isinstance(renderer_revision, str) or not renderer_revision:
+            raise _RequestRejected("invalid_renderer_revision")
+        return candidate
+
+    async def test_plan(
+        self,
+        target,
+        plan,
+        *,
+        request_id: str,
+        rendered=None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            candidate = self._rendered_for_mode(plan, rendered, "test_only")
+            constraints = self._constraints_from_plan(plan)
+            script = getattr(candidate, "sbatch_script", None)
+            if not script:
+                raise _RequestRejected("invalid_sbatch_script")
+            request = TestOnlyRequest(
+                request_id=request_id,
+                plan_digest=str(getattr(plan, "plan_digest")),
+                renderer_revision=str(
+                    getattr(candidate, "renderer_revision")
+                ),
+                sbatch_argv=tuple(getattr(candidate, "sbatch_argv")),
+                sbatch_script=script,
+                constraints=constraints,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.test_only(target, request, timeout=timeout)
+
+    async def submit_plan(
+        self,
+        target,
+        plan,
+        *,
+        managed_job_id: str,
+        correlation_token: str,
+        request_id: str,
+        rendered=None,
+        settings: Mapping[str, str] | None = None,
+        settings_path: str | None = None,
+        timeout_s: int | None = None,
+        cluster: str | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            candidate = self._rendered_for_mode(plan, rendered, "submit")
+            script = getattr(candidate, "sbatch_script", None)
+            if not script:
+                raise _RequestRejected("invalid_sbatch_script")
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            argv = tuple(getattr(candidate, "sbatch_argv"))
+            _validate_binding_argv(argv, correlation_token)
+            constraints = self._constraints_from_plan(plan)
+            request = LifecycleRequest(
+                request_id=request_id,
+                op="SUBMIT",
+                plan_digest=str(getattr(plan, "plan_digest")),
+                managed_job_id=managed_job_id,
+                scheduler_id=None,
+                correlation_token=correlation_token,
+                rounded_walltime_minutes=int(
+                    getattr(plan, "walltime_minutes")
+                ),
+                sbatch_argv=argv,
+                sbatch_script=script,
+                renderer_revision=str(
+                    getattr(candidate, "renderer_revision")
+                ),
+                constraints=constraints,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
+                partition=constraints.partition,
+                cluster=cluster,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def attach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        scheduler_id: str,
+        plan_digest: str,
+        settings: Mapping[str, str] | None,
+        settings_path: str | None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            request = LifecycleRequest(
+                request_id=request_id,
+                op="ATTACH",
+                plan_digest=plan_digest,
+                managed_job_id=managed_job_id,
+                scheduler_id=scheduler_id,
+                correlation_token=correlation_token,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def detach_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        plan_digest: str | None = None,
+        scheduler_id: str | None = None,
+        settings: Mapping[str, str] | None,
+        settings_path: str | None,
+        correlation_token: str | None = None,
+        timeout_s: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        try:
+            if not settings or not settings_path:
+                raise _RequestRejected("managed_settings_required")
+            request = LifecycleRequest(
+                request_id=request_id,
+                op="DETACH",
+                plan_digest=plan_digest,
+                managed_job_id=managed_job_id,
+                scheduler_id=scheduler_id,
+                correlation_token=correlation_token,
+                settings=settings,
+                settings_path=settings_path,
+                timeout_s=timeout_s,
+            )
+        except _RequestRejected as exc:
+            return _reject(exc.code, status=exc.status)
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def observe_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str | None = None,
+        scheduler_id: str | None = None,
+        plan_digest: str | None = None,
+        correlation_token: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
+        accounting_lookback_seconds: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        request = LifecycleRequest(
+            request_id=request_id,
+            op="OBSERVE",
+            plan_digest=plan_digest,
+            managed_job_id=managed_job_id,
+            scheduler_id=scheduler_id,
+            correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
+            accounting_lookback_seconds=accounting_lookback_seconds,
+        )
+        return await self.lifecycle(target, request, timeout=timeout)
+
+    async def observe_binding(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str,
+        correlation_token: str,
+        plan_digest: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
+        accounting_lookback_seconds: int | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        """OBSERVE a managed job by its stable binding when the id is unknown."""
+        return await self.observe_job(
+            target,
+            request_id=request_id,
+            managed_job_id=managed_job_id,
+            scheduler_id=None,
+            plan_digest=plan_digest,
+            correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
+            accounting_lookback_seconds=accounting_lookback_seconds,
+            timeout=timeout,
+        )
+
+    async def cancel_job(
+        self,
+        target,
+        *,
+        request_id: str,
+        managed_job_id: str | None = None,
+        scheduler_id: str | None = None,
+        plan_digest: str | None = None,
+        correlation_token: str | None = None,
+        partition: str | None = None,
+        cluster: str | None = None,
+        site_user: str | None = None,
+        timeout=None,
+    ) -> RemoteResult:
+        request = LifecycleRequest(
+            request_id=request_id,
+            op="CANCEL",
+            plan_digest=plan_digest,
+            managed_job_id=managed_job_id,
+            scheduler_id=scheduler_id,
+            correlation_token=correlation_token,
+            partition=partition,
+            cluster=cluster,
+            site_user=site_user,
+        )
+        return await self.lifecycle(target, request, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Module-level convenience entry points (thin wrappers over TransportClient)
+# ---------------------------------------------------------------------------
+
+
+def capabilities(target, **client_kwargs) -> CapabilitySet:
+    """Return the transport capability view for *target* (awaitable result)."""
+    return TransportClient(target, **client_kwargs).capabilities(target)
+
+
+async def inspect(
+    target, request: InspectRequest, **client_kwargs
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).inspect(
+        target, request
+    )
+
+
+async def test_only(
+    target, request: TestOnlyRequest, **client_kwargs
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).test_only(
+        target, request
+    )
+
+
+async def lifecycle(
+    target, request: LifecycleRequest, **client_kwargs
+) -> RemoteResult:
+    return await TransportClient(target, **client_kwargs).lifecycle(
+        target, request
+    )

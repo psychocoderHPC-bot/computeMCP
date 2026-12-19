@@ -35,6 +35,8 @@ FACTOR = "123456"
 
 # -- configuration ---------------------------------------------------------
 CONFIG = """
+config-version = 2
+
 [targets.host]
 user = "me"
 ssh_targets = ["host"]
@@ -51,7 +53,7 @@ gpus = ["nvidia"]
 host-home = "/srv/home"
 
 [targets.host.bundle]
-source = "computemcp-slurm"
+source = "computemcp-container"
 
 [targets.host.environments.a]
 
@@ -62,12 +64,11 @@ idle_stop = 60
 
 [clients.one]
 token = "one"
-targets = ["host.a"]
-job_limits = {{ "host.a" = 2 }}
+access = {{ "host.a" = {{ max-jobs = 2 }} }}
 
 [clients.all]
 token = "all"
-targets = ["*"]
+access = {{ "host.b" = {{ max-jobs = 1 }} }}
 """
 
 
@@ -135,18 +136,23 @@ def test_access_to_environments_is_explicit(config_file):
     assert not clients["one"].may_access("host.b")
     assert clients["one"].job_limit("host.a") == 2
     assert clients["all"].may_access("host.b")
+    assert not clients["all"].may_access("host.a")
     append_token_hash(config_file.with_name("tokens.toml"), "two", "two")
-    append_client(config_file, "two", ("host.b",), job_limits={"host.b": 3})
+    append_client(config_file, "two", access={"host.b": {"max-jobs": 3}})
     assert load_config(config_file).clients["two"].job_limit("host.b") == 3
+    append_token_hash(config_file.with_name("tokens.toml"), "three", "three")
     with pytest.raises(ConfigError, match="unknown target"):
-        append_client(config_file, "three", ("host.c",))
+        append_client(config_file, "three", access={"host.c": {"max-jobs": 1}})
 
 
 def test_target_without_environments_is_unchanged(config_file):
     text = config_file.read_text()
     start, end = text.index("[targets.host.environments.a]"), text.index("[clients.one]")
     config_file.write_text(
-        text[:start] + text[end:].replace('"host.a"', '"host"')
+        text[:start]
+        + text[end:]
+        .replace('access = { "host.a"', 'access = { "host"')
+        .replace('access = { "host.b"', 'access = { "host"')
     )
     (target,) = load_config(config_file).targets.values()
     assert target.login is None and target.environment_of is None
@@ -158,7 +164,7 @@ def test_target_without_environments_is_unchanged(config_file):
         (("[clients.one]", '[targets."host.a"]\nuser = "x"\n[clients.one]'), "unique name"),
         (('image = "rocm"', 'user = "other"'), "unknown key"),
         (("idle_stop = 60", "idle_stop = -1"), "must not be negative"),
-        (('[targets.host.bundle]\nsource = "computemcp-slurm"', ""), "require"),
+        (('[targets.host.bundle]\nsource = "computemcp-container"', ""), "require"),
     ],
 )
 def test_invalid_environments_are_rejected(config_file, change, message):
@@ -209,21 +215,27 @@ def test_environment_split_over_files_cannot_save_a_host_key(config_file):
 
 def test_environments_get_separate_home_bases():
     raw = {
+        "config-version": 2,
         "targets": {
             "host": {
                 "ssh_targets": ["host"],
                 "client_key": "key",
-                "home-base": "/srv/homes/",
+                "home_base": "/srv-homes/",
                 "container": {"runtime": "docker", "storage-root": "/srv"},
-                "bundle": {"source": "computemcp-slurm"},
+                "bundle": {"source": "computemcp-container"},
                 "environments": {"a": {}},
             }
         },
-        "clients": {"all": {"token": "all", "targets": ["*"]}},
+        "clients": {
+            "all": {
+                "token": "all",
+                "access": {"host.a": {"max-jobs": 1}},
+            }
+        },
     }
     targets = parse_config(raw).targets
-    assert targets["host"].home_base == "/srv/homes/"
-    assert targets["host.a"].home_base == "/srv/homes/host.a"
+    assert targets["host"].home_base == "/srv-homes/"
+    assert targets["host.a"].home_base == "/srv-homes/host.a"
 
 
 # -- the machine -----------------------------------------------------------
@@ -294,9 +306,9 @@ class Machine:
         command = process.command
         name = re.search(r"COMPUTEMCP_SYSTEM='?([^';]+)", command)
         # The command may be wrapped, e.g. in ``timeout ... bash -c '...'``.
-        verb = re.search(r"computemcp-provision\.sh (provision|stop)\b", command)
+        verb = re.search(r"computemcp-provision\.sh (provision|submit|stop)\b", command)
         verb = verb[1] if verb else None
-        if verb == "provision":
+        if verb in ("provision", "submit"):
             if name[1] in self.broken:
                 process.exit(1)
                 return
@@ -547,51 +559,40 @@ async def test_unused_environment_is_stopped(machine, make_gateway):
     assert await run(gateway, "host.b") == "host.b"
 
 
+async def test_target_idle_stop_watches_environments_not_default(
+    machine, make_gateway
+):
+    gateway = await make_gateway(
+        "idle_stop = 45\n", **{"idle_stop = 60\n": ""}
+    )
+    # The declaring target keeps its default container out of the idle policy;
+    # environments inherit the target-level value.
+    assert gateway.config.targets["host"].idle_stop == 0
+    assert gateway.config.targets["host.a"].idle_stop == 45
+    assert gateway.config.targets["host.b"].idle_stop == 45
+    assert gateway._watched_environment_names() == ["host.a", "host.b"]
+
+    for name in ("host", "host.a"):
+        await run(gateway, name)
+        gateway.runtimes[name].last_used -= 46
+    await gateway._check_environment("host")
+    for name in gateway._watched_environment_names():
+        await gateway._check_environment(name)
+    assert "host" in machine.containers
+    assert "host.a" not in machine.containers
+    assert await run(gateway, "host") == "host"
+
+
 # -- Slurm -----------------------------------------------------------------
 async def test_slurm_environments_share_one_route(config_file, tmp_path):
     config_file.write_text(
         config_file.read_text()
         .replace('runtime = "docker"', 'runtime = "apptainer"')
         .replace("[targets.host.bundle]", "[targets.host.slurm]\n"
-                 "[targets.host.slurm.sbatch]\nargs = []\n"
-                 "[targets.host.slurm.srun]\nargs = []\n[targets.host.bundle]")
+                 "[targets.host.slurm.sbatch]\n"
+                 "ntasks-per-node = 1\n"
+                 "[targets.host.slurm.srun]\n"
+                 "ntasks-per-node = 1\n[targets.host.bundle]")
     )
-    gateway = Gateway(load_config(config_file), state_root=tmp_path / "state")
-    opened = []
-
-    class Route:
-        route, alive, stopped = "host", True, False
-
-        def is_alive(self):
-            return self.alive
-
-        async def stop(self, *, close_connection=True):
-            self.alive, self.stopped = False, True
-
-    async def opener(target, route, factor):
-        opened.append(Route())
-        return opened[-1]
-
-    gateway.route_opener = opener
-    names = ["host", "host.a", "host.b"]
-    await asyncio.gather(*(gateway.open_target(name) for name in names))
-    assert len(opened) == 1
-    for name in names[:2]:
-        await gateway.stop_target(name)
-    assert opened[0].alive
-    await gateway.stop_target("host.b")
-    assert not opened[0].alive
-
-    # A helper that died is replaced once for all.
-    await asyncio.gather(*(gateway.open_target(name) for name in names))
-    opened[1].alive = False
-    await asyncio.gather(*(gateway.open_target(name) for name in names))
-    assert len(opened) == 3 and opened[1].stopped
-
-    # It also gives up the login when nobody connects again.
-    opened[2].alive = False
-    for name in names:
-        await gateway._handle_loss(name, "helper died")
-        await gateway.stop_target(name)
-    await until(lambda: opened[2].stopped)
-    assert len(opened) == 3
+    with pytest.raises(ConfigError, match="unprofiled Slurm target"):
+        load_config(config_file)

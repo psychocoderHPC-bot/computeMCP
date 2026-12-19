@@ -1,0 +1,5126 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Tests for the fixed typed Slurm helper (protocol 1).
+
+Every test runs the REAL shipped helper from
+``src/compute_mcp/bundles/computemcp-slurm/computemcp-slurm-ops.py`` as a
+subprocess against local fake scheduler executables created in ``tmp_path``.
+The fakes record exact argv, stdin and environment for every invocation, so the
+tests prove bounded output, fixed argv construction, clean environment, timeout
+and process-group cleanup without depending on the shared tests/fakes module or
+any live Slurm installation.
+
+Acceptance coverage: T01 (exact argv/stdin/env, no shell/injection), T03
+(old/unknown frames, bad version, unsupported, timeout/cancel), T04 (packaged
+helper + manifest + capabilities/help), I04 (malformed/delimited/JSON/control/
+huge output), D04 (TEST_ONLY never submits and never falls back).
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import pwd
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+BUNDLE_DIR = REPO / "src" / "compute_mcp" / "bundles" / "computemcp-slurm"
+HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
+MANIFEST = BUNDLE_DIR / "bundle-manifest.json"
+
+REQUIRED_BUNDLE_FILES = (
+    "computemcp-provision.sh",
+    "computemcp-container.sh",
+    "computemcp-job.sh",
+    "computemcp-relay.py",
+    "computemcp-mux.py",
+)
+FAKE_TOOLS = (
+    "sbatch",
+    "sinfo",
+    "squeue",
+    "sacct",
+    "sacctmgr",
+    "scancel",
+    "srun",
+)
+
+PLAN_DIGEST = "sha256:" + "a" * 64
+RENDERER_REVISION = "computemcp-slurm-renderer-v1"
+TRUSTED_SCRIPT = b"#!/bin/bash\necho trusted-test-only-script\n"
+USER = __import__("pwd").getpwuid(os.getuid()).pw_name
+
+
+FAKE_TOOL_SOURCE = r'''#!/usr/bin/env python3
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+LOG = __LOG__
+BEHAVIOR = __BEHAVIOR__
+
+
+def main():
+    tool = os.path.basename(sys.argv[0])
+    args = sys.argv[1:]
+    try:
+        stdin_data = sys.stdin.buffer.read()
+    except Exception:
+        stdin_data = b""
+    record = {
+        "tool": tool,
+        "argv": args,
+        "stdin_b64": base64.b64encode(stdin_data).decode("ascii"),
+        "env": dict(os.environ),
+        "cwd": os.getcwd(),
+        "pid": os.getpid(),
+    }
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+    try:
+        with open(BEHAVIOR, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {}
+    cfg = data.get(tool, {})
+    if cfg.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child_cmd = cfg.get("spawn_child")
+    if child_cmd:
+        child = subprocess.Popen(child_cmd)
+        child_pid_file = cfg.get("child_pid_file")
+        if child_pid_file:
+            with open(child_pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(child.pid))
+                fh.flush()
+    delay = cfg.get("delay", 0)
+    if delay:
+        time.sleep(delay)
+    if cfg.get("signal"):
+        os.kill(os.getpid(), int(cfg["signal"]))
+        time.sleep(1)
+    if cfg.get("stdout_repeat"):
+        chunk = cfg.get("stdout_char", "x") * 1024
+        total = int(cfg["stdout_repeat"])
+        written = 0
+        while written < total:
+            part = chunk[: min(len(chunk), total - written)]
+            try:
+                sys.stdout.write(part)
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
+            written += len(part)
+    if cfg.get("stderr_repeat"):
+        chunk = cfg.get("stderr_char", "e") * 1024
+        total = int(cfg["stderr_repeat"])
+        written = 0
+        while written < total:
+            part = chunk[: min(len(chunk), total - written)]
+            try:
+                sys.stderr.write(part)
+                sys.stderr.flush()
+            except (BrokenPipeError, OSError):
+                break
+            written += len(part)
+    if cfg.get("stdout"):
+        sys.stdout.write(cfg["stdout"])
+        sys.stdout.flush()
+    if cfg.get("stdout_hex"):
+        sys.stdout.buffer.write(bytes.fromhex(cfg["stdout_hex"]))
+        sys.stdout.buffer.flush()
+    if cfg.get("stderr"):
+        sys.stderr.write(cfg["stderr"])
+        sys.stderr.flush()
+    return int(cfg.get("exit_code", 0))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+class FakeScheduler:
+    """Local fake scheduler binaries that record every invocation."""
+
+    def __init__(self, root: Path, *, tools=FAKE_TOOLS):
+        self.root = root
+        self.bin_dir = root / "bin"
+        self.bin_dir.mkdir()
+        self.log_path = root / "invocations.jsonl"
+        self.behavior_path = root / "behavior.json"
+        source = FAKE_TOOL_SOURCE.replace(
+            "#!/usr/bin/env python3", "#!" + sys.executable
+        ).replace(
+            "__LOG__", repr(str(self.log_path))
+        ).replace("__BEHAVIOR__", repr(str(self.behavior_path)))
+        for tool in tools:
+            path = self.bin_dir / tool
+            path.write_text(source, encoding="utf-8")
+            path.chmod(0o755)
+        self.behavior_path.write_text("{}", encoding="utf-8")
+        self.storage_root = root / "storage"
+        self.storage_root.mkdir()
+        self.provision_log = root / "provision.log"
+        self.bundle_dir = root / "bundle"
+        shutil.copytree(BUNDLE_DIR, self.bundle_dir)
+        self.helper = self.bundle_dir / "computemcp-slurm-ops.py"
+        self._write_provision_stub()
+
+    def _write_provision_stub(self) -> None:
+        log = str(self.provision_log)
+        script = """#!/usr/bin/env bash
+set -euo pipefail
+ACTION="${1:-}"
+JOB_ID="${2:-}"
+LOG=__LOG__
+{
+  printf 'ACTION %s\n' "$ACTION"
+  printf 'JOB_ID %s\n' "$JOB_ID"
+  env | LC_ALL=C sort
+  printf -- '--\n'
+} >> "$LOG"
+if [ -e __FAIL__ ]; then
+  echo "injected prepare failure" >&2
+  exit 7
+fi
+if [ -e __PREPARE_SLEEP__ ]; then
+  sleep "$(cat __PREPARE_SLEEP__)"
+fi
+if [ -e __PREPARE_TRUNC__ ]; then
+  head -c 300000 /dev/zero | tr '\0' 'x' >&2
+  exit 7
+fi
+if [ "$ACTION" = prepare ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  SYSTEM="${COMPUTEMCP_SYSTEM:?}"
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+  SETTINGS="$STATE/srun-$SYSTEM.settings"
+  {
+    printf '# computeMCP per-job settings for job %s (slurm none)\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_JOB_ID=%q\n' "$JOB_ID"
+    printf 'export COMPUTEMCP_STATE_DIR=%q\n' "$STATE"
+    printf 'export COMPUTEMCP_CPUS_PER_NODE=%q\n' "${COMPUTEMCP_CPUS_PER_NODE:-}"
+    printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
+    printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
+  } > "$SETTINGS.tmp"
+  chmod 600 "$SETTINGS.tmp"
+  mv -- "$SETTINGS.tmp" "$SETTINGS"
+elif [ "$ACTION" = attach ]; then
+  STATE="${COMPUTEMCP_STATE_DIR:?}"
+  printf 'cn1\n' > "$STATE/ready"
+  printf '2345\n' > "$STATE/container.port"
+  printf 'ENDPOINT 127.0.0.1:43210\n'
+elif [ "$ACTION" = detach ]; then
+  :
+else
+  exit 2
+fi
+exit 0
+""".replace("__LOG__", repr(log)).replace(
+            "__FAIL__", repr(str(self.root / "prepare_fail"))
+        ).replace(
+            "__PREPARE_SLEEP__", repr(str(self.root / "prepare_sleep"))
+        ).replace(
+            "__PREPARE_TRUNC__", repr(str(self.root / "prepare_trunc"))
+        )
+        path = self.bundle_dir / "computemcp-provision.sh"
+        path.write_text(script, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _managed_defaults(self, request):
+        op = request.get("op")
+        if op not in ("SUBMIT", "ATTACH", "DETACH"):
+            return request
+        job_id = request.get("managed_job_id") or "job-1"
+        if request.get("settings") is None:
+            deployment_id = "rosi/queues/q1/environments/dev"
+            environment_dir = self.storage_root / deployment_id
+            generation = "a" * 16
+            image_dir = environment_dir / "images" / generation
+            sandbox_dir = image_dir / "sandbox"
+            writable = (
+                environment_dir
+                / "writable"
+                / generation
+                / "agents"
+                / "agent"
+                / "sandbox"
+            )
+            state_dir = self.storage_root / "rosi" / "state" / "jobs" / job_id
+            setup_digest = "sha256:" + hashlib.sha256(
+                b'{"hooks":[],"stage":"login"}'
+            ).hexdigest()
+            helper_revision = "sha256:" + "b" * 64
+            build_revision = "build-1"
+            recipe_revision = "sha256:" + generation
+            manifest = {
+                "format_version": 2,
+                "target": "rosi",
+                "queue": "q1",
+                "environment": "dev",
+                "deployment_id": deployment_id,
+                "generation": generation,
+                "recipe_build_revision": recipe_revision,
+                "root_mode": "fakeroot",
+                "container_user": "agent",
+                "runtime": "docker",
+                "image": "docker://ubuntu:22.04",
+                "gpus": [],
+                "build_location": "login",
+                "architecture": "",
+                "clean_image": "",
+                "image_digest": "",
+                "build_manifest_version": 2,
+                "source_identity": {
+                    "kind": "mutable-tag",
+                    "ref": "docker://ubuntu:22.04",
+                    "digest": None,
+                    "verified": False,
+                },
+                "source_identity_verified": False,
+                "build_setup_digest": setup_digest,
+                "build_helper_revision": helper_revision,
+                "build_revision": build_revision,
+            }
+            image_dir.mkdir(parents=True, exist_ok=True)
+            (image_dir / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            request["settings"] = {
+                "COMPUTEMCP_SYSTEM": "rosi",
+                "COMPUTEMCP_STORAGE_ROOT": str(self.storage_root),
+                "COMPUTEMCP_STATE_DIR": str(state_dir),
+                "COMPUTEMCP_JOB_ID": job_id,
+                "COMPUTEMCP_JOB_KIND": "private",
+                "COMPUTEMCP_CLIENT_ID": "agent",
+                "COMPUTEMCP_QUEUE": "q1",
+                "COMPUTEMCP_ENVIRONMENT": "dev",
+                "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+                "COMPUTEMCP_RECIPE_BUILD_REVISION": recipe_revision,
+                "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+                "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox_dir),
+                "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+                "COMPUTEMCP_HOME_BASE": str(self.storage_root) + "-homes",
+                "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+                "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+                "COMPUTEMCP_SSH_USER": "agent",
+                "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+                "COMPUTEMCP_GPU_VENDORS": "",
+                "COMPUTEMCP_BUILD_LOCATION": "login",
+                "COMPUTEMCP_BUILD_REVISION": build_revision,
+                "COMPUTEMCP_BUILD_SETUP_DIGEST": setup_digest,
+                "COMPUTEMCP_BUILD_HELPER_REVISION": helper_revision,
+                "COMPUTEMCP_NODES": "1",
+                "COMPUTEMCP_MAX_NODES": "1",
+                "COMPUTEMCP_CPUS_PER_NODE": "24",
+                "COMPUTEMCP_GPUS_PER_NODE": "1",
+                "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+                "COMPUTEMCP_EXCLUSIVE": "false",
+                "COMPUTEMCP_MODE": "gpu-proportional",
+                "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+            }
+            allocation_args = [
+                arg
+                for arg in (request.get("sbatch_argv") or [])
+                if arg.startswith("--")
+                and arg[2:].split("=", 1)[0]
+                not in ("job-name", "comment", "parsable")
+            ]
+            request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+                allocation_args
+            )
+        if request.get("settings_path") is None:
+            settings = request["settings"]
+            request["settings_path"] = (
+                settings["COMPUTEMCP_STATE_DIR"]
+                + "/srun-"
+                + settings["COMPUTEMCP_SYSTEM"]
+                + ".settings"
+            )
+        if request.get("timeout_s") is None:
+            request["timeout_s"] = 10
+        if op == "SUBMIT" and request.get("sbatch_script") == "__BOUND__":
+            job_script = (self.bundle_dir / "computemcp-job.sh").read_bytes()
+            marker = b'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"' + b"\n"
+            bound = job_script.replace(
+                marker,
+                (
+                    "export COMPUTEMCP_SRUN_SETTINGS_FILE='%s'\n"
+                    % request["settings_path"]
+                ).encode("utf-8")
+                + marker,
+                1,
+            )
+            request["sbatch_script"] = base64.b64encode(bound).decode("ascii")
+        return request
+
+    def bound_script(self, settings_path: str) -> bytes:
+        job_script = (self.bundle_dir / "computemcp-job.sh").read_bytes()
+        marker = b'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"' + b"\n"
+        return job_script.replace(
+            marker,
+            (
+                "export COMPUTEMCP_SRUN_SETTINGS_FILE='%s'\n"
+                % settings_path
+            ).encode("utf-8")
+            + marker,
+            1,
+        )
+
+    def provision_entries(self) -> list[dict]:
+        if not self.provision_log.exists():
+            return []
+        entries = []
+        current = None
+        for line in self.provision_log.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ACTION "):
+                current = {"ACTION": line.split(" ", 1)[1], "env": {}}
+                entries.append(current)
+            elif line == "--":
+                current = None
+            elif current is not None and line.startswith("JOB_ID "):
+                current["JOB_ID"] = line.split(" ", 1)[1]
+            elif current is not None and "=" in line:
+                key, value = line.split("=", 1)
+                current["env"][key] = value
+        return entries
+
+    def set_behavior(self, tool: str, **config) -> None:
+        data = json.loads(self.behavior_path.read_text(encoding="utf-8"))
+        data[tool] = config
+        self.behavior_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def reset_log(self) -> None:
+        if self.log_path.exists():
+            self.log_path.unlink()
+
+    def invocations(self, tool: str | None = None) -> list[dict]:
+        if not self.log_path.exists():
+            return []
+        records = []
+        for line in self.log_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if tool is None or record["tool"] == tool:
+                records.append(record)
+        return records
+
+    def helper_env(self, **extra) -> dict:
+        env = {
+            "COMPUTEMCP_SLURM_TOOLS_DIR": str(self.bin_dir),
+            "PATH": "/nonexistent-hostile-path",
+            "LANG": "C.UTF-8",
+            # Hostile/misleading parent variables that must never reach the
+            # scheduler child.
+            "SLURM_CONF": "/nonexistent/slurm.conf",
+            "SLURM_JOB_ID": "999999",
+            "SLURM_PARTITION": "evil",
+            "SBATCH_OPTIONS": "--wrap=evil",
+            "SBATCH_EXPORT": "ALL",
+            "BASH_ENV": "/nonexistent/bash-env",
+            "ENV": "/nonexistent/env",
+            "PYTHONPATH": "/nonexistent/pythonpath",
+            "HOME": "/nonexistent/home",
+            "TMPDIR": "/nonexistent/tmp",
+            "USER": "hostile-user",
+        }
+        env.update({str(k): str(v) for k, v in extra.items()})
+        return env
+
+    def call_raw(
+        self,
+        payload: bytes,
+        *,
+        env_extra=None,
+        timeout: float = 30.0,
+        helper_env=None,
+    ):
+        env = helper_env if helper_env is not None else self.helper_env(**(env_extra or {}))
+        proc = subprocess.run(
+            [sys.executable, str(self.helper)],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=timeout,
+        )
+        assert proc.returncode == 0, (
+            proc.returncode,
+            proc.stdout,
+            proc.stderr,
+        )
+        assert b"Traceback" not in proc.stderr, proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        assert len(lines) == 1, proc.stdout
+        return proc, json.loads(lines[0].decode("utf-8"))
+
+    def call(self, request, **kwargs):
+        if isinstance(request, dict):
+            request = self._managed_defaults(request)
+        return self.call_raw(
+            json.dumps(request).encode("utf-8"), **kwargs
+        )
+
+
+@pytest.fixture
+def scheduler(tmp_path):
+    return FakeScheduler(tmp_path)
+
+
+def inspect_request(
+    kind,
+    filters=None,
+    *,
+    timeout_s=5,
+    max_output_bytes=10000,
+    request_id="req-1",
+):
+    base_filters = {
+        "partition": None,
+        "queue": None,
+        "managed_job_id": None,
+        "scheduler_id": None,
+    }
+    if filters:
+        base_filters.update(filters)
+    return {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "op": "INSPECT",
+        "kind": kind,
+        "filters": base_filters,
+        "timeout_s": timeout_s,
+        "max_output_bytes": max_output_bytes,
+    }
+
+
+TEST_CONSTRAINTS = {
+    "account": "proj",
+    "partition": "gpu-long",
+    "qos": "normal",
+    "time_minutes": 10,
+    "nodes": 1,
+    "gpus_per_node": 1,
+    "cpus_per_node": 24,
+    "mem_mib_per_node": 64000,
+}
+
+TEST_ONLY_ARGV = [
+    "--account=proj",
+    "--partition=gpu-long",
+    "--qos=normal",
+    "--time=00:10:00",
+    "--ntasks-per-node=1",
+    "--nodes=1",
+    "--gres=gpu:1",
+    "--cpus-per-task=24",
+    "--mem=64000M",
+    "--test-only",
+]
+
+
+def make_test_only_request(
+    *,
+    argv=None,
+    script=TRUSTED_SCRIPT,
+    constraints=None,
+    renderer_revision=RENDERER_REVISION,
+    plan_digest=PLAN_DIGEST,
+    request_id="test-1",
+):
+    return {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "op": "TEST_ONLY",
+        "plan_digest": plan_digest,
+        "renderer_revision": renderer_revision,
+        "sbatch_argv": list(TEST_ONLY_ARGV if argv is None else argv),
+        "sbatch_script": base64.b64encode(script).decode("ascii"),
+        "constraints": dict(
+            TEST_CONSTRAINTS if constraints is None else constraints
+        ),
+    }
+
+
+def lifecycle_request(op, **fields):
+    request = {
+        "protocol_version": 1,
+        "request_id": "life-1",
+        "op": op,
+        "plan_digest": None,
+        "managed_job_id": None,
+        "scheduler_id": None,
+        "correlation_token": None,
+        "rounded_walltime_minutes": None,
+    }
+    request.update(fields)
+    return request
+
+
+def submit_request(**overrides):
+    argv = overrides.pop(
+        "argv",
+        [
+            "--account=proj",
+            "--partition=gpu-long",
+            "--qos=normal",
+            "--time=00:10:00",
+            "--ntasks-per-node=1",
+            "--nodes=1",
+            "--gres=gpu:1",
+            "--cpus-per-task=24",
+            "--mem=64000M",
+            "--job-name=computemcp-job-1",
+            "--comment=tok-abc123",
+            "--parsable",
+        ],
+    )
+    request = lifecycle_request(
+        "SUBMIT",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        scheduler_id=None,
+        correlation_token="tok-abc123",
+        rounded_walltime_minutes=10,
+        renderer_revision=RENDERER_REVISION,
+        sbatch_argv=list(argv),
+        sbatch_script="__BOUND__",
+        settings=None,
+        settings_path=None,
+        partition="gpu-long",
+        constraints=dict(TEST_CONSTRAINTS),
+    )
+    request.update(overrides)
+    return request
+
+
+def _clean_env_expected(bin_dir: Path) -> dict:
+    return {
+        "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "HOME": pwd.getpwuid(os.getuid()).pw_dir,
+    }
+
+
+def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text(encoding="utf-8").strip():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for %s" % path)
+
+
+def _process_alive(pid: int) -> bool:
+    stat_path = Path("/proc") / str(pid) / "stat"
+    try:
+        text = stat_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    fields = text.rsplit(")", 1)[-1].split()
+    if not fields:
+        return False
+    return fields[0] not in ("Z", "X", "x")
+
+
+# ---------------------------------------------------------------------------
+# Protocol / version / unsupported behavior (T03)
+# ---------------------------------------------------------------------------
+
+
+def test_helper_version_capabilities_and_help():
+    version = subprocess.run(
+        [sys.executable, str(HELPER), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert version.returncode == 0, version.stderr
+    assert "computemcp-slurm-ops protocol 1" in version.stdout
+
+    caps = subprocess.run(
+        [sys.executable, str(HELPER), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0, caps.stderr
+    payload = json.loads(caps.stdout)
+    assert payload["protocol_version"] == 1
+    assert payload["operations"] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    ]
+    assert payload["renderer_revision"] == RENDERER_REVISION
+    assert payload["managed_binding_v1"] is True
+    assert payload["stdout_stderr_separated"] is True
+    assert payload["test_only_estimate"] is True
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v4"
+    assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
+    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v3"
+    assert "EXEC" not in payload["operations"]
+
+    helped = subprocess.run(
+        [sys.executable, str(HELPER), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert helped.returncode == 0, helped.stderr
+    for name in (
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    ):
+        assert name in helped.stdout
+
+
+def test_helper_rejects_arbitrary_argv_without_executing(tmp_path):
+    marker = tmp_path / "executed"
+    argv = [
+        sys.executable,
+        str(HELPER),
+        "/bin/sh",
+        "-c",
+        "touch " + str(marker),
+    ]
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 2
+    assert not marker.exists()
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "payload, status, code",
+    [
+        (
+            b"not json at all\n",
+            "unsupported",
+            "unsupported_frame",
+        ),
+        (
+            b"\xff\xfe\x00not utf8",
+            "unsupported",
+            "unsupported_frame",
+        ),
+        (
+            b'{"protocol_version":2,"request_id":"r1","op":"INSPECT",'
+            b'"kind":"partitions","filters":{},"timeout_s":1,'
+            b'"max_output_bytes":10}',
+            "unsupported",
+            "unsupported_protocol_version",
+        ),
+        (
+            b'{"protocol_version":"1","request_id":"r1","op":"INSPECT",'
+            b'"kind":"partitions","filters":{},"timeout_s":1,'
+            b'"max_output_bytes":10}',
+            "unsupported",
+            "unsupported_protocol_version",
+        ),
+        (
+            b'{"request_id":"r1","op":"INSPECT","kind":"partitions",'
+            b'"filters":{},"timeout_s":1,"max_output_bytes":10}',
+            "unsupported",
+            "unsupported_protocol_version",
+        ),
+        (
+            json.dumps(
+                {
+                    "protocol_version": 1,
+                    "request_id": "r1",
+                    "op": "EXEC",
+                    "argv": ["/bin/sh"],
+                }
+            ).encode(),
+            "unsupported",
+            "unsupported_operation",
+        ),
+        (
+            json.dumps(inspect_request("not-a-kind")).encode(),
+            "unsupported",
+            "unsupported_kind",
+        ),
+        (
+            b'{"protocol_version":1,"protocol_version":1,"request_id":"r1",'
+            b'"op":"INSPECT","kind":"partitions","filters":{},"timeout_s":1,'
+            b'"max_output_bytes":10}',
+            "rejected",
+            "duplicate_key",
+        ),
+        (
+            b'{"protocol_version":1,"request_id":"r1","op":"INSPECT",'
+            b'"kind":"partitions","filters":{},"timeout_s":NaN,'
+            b'"max_output_bytes":10}',
+            "rejected",
+            "invalid_number",
+        ),
+        (
+            json.dumps(
+                {
+                    **inspect_request("partitions"),
+                    "unexpected": True,
+                }
+            ).encode(),
+            "rejected",
+            "unknown_field",
+        ),
+        (
+            json.dumps(
+                {
+                    **inspect_request("partitions"),
+                    "timeout_s": True,
+                }
+            ).encode(),
+            "rejected",
+            "invalid_timeout",
+        ),
+    ],
+)
+def test_bad_frames_and_versions_are_graceful_and_run_nothing(
+    scheduler, payload, status, code
+):
+    _proc, result = scheduler.call_raw(payload)
+    assert result["status"] == status
+    assert result["code"] == code
+    assert result["remote_cost"] == 0
+    assert result["records"] == []
+    assert scheduler.invocations() == []
+
+
+def test_missing_or_overlong_request_is_rejected_without_execution(
+    scheduler,
+):
+    _proc, result = scheduler.call_raw(b'{"pad":"' + b"x" * 70000 + b'"}')
+    assert result["status"] == "rejected"
+    assert result["code"] == "request_too_large"
+    assert scheduler.invocations() == []
+
+    # Oversized non-JSON input still fails closed as an unknown frame and
+    # never runs anything.
+    _proc, result = scheduler.call_raw(b"x" * 70000)
+    assert result["status"] == "unsupported"
+    assert result["code"] == "unsupported_frame"
+    assert scheduler.invocations() == []
+
+    _proc, result = scheduler.call_raw(b"")
+    assert result["status"] == "unsupported"
+    assert result["code"] == "unsupported_frame"
+    assert scheduler.invocations() == []
+
+
+# ---------------------------------------------------------------------------
+# INSPECT: fixed commands, projections, filtering, clean environment (T01/I04)
+# ---------------------------------------------------------------------------
+
+SINFO_OUTPUT = (
+    "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
+    "gpu-node2|gpu-long*|up|01:00:00|2|mixed+drain|96|256000|gpu:a100:4|gpu,volta\n"
+    "gpu-node2|gpu-debug|up|00:30:00|1|allocated|24|64000|gpu:a100:1|gpu\n"
+    "gpu-node3|gpu-long*|up|infinite|2|down*|96|256000|(null)|gpu\n"
+)
+
+
+def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
+    scheduler,
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "sinfo-delimited-v2"
+    assert result["observed_at"].endswith("Z")
+    rows = result["records"]
+    assert [row["node"] for row in rows] == [
+        "gpu-node1",
+        "gpu-node2",
+        "gpu-node3",
+    ]
+    first = rows[0]
+    assert first["partition"] == "gpu-long"
+    assert first["state"] == "idle"
+    assert first["unavailable"] is False
+    assert first["cpus"] == 96
+    assert first["memory_mib"] == 256000
+    assert first["gpu_count"] == 4
+    assert first["gpus"] == [{"type": "a100", "count": 4}]
+    assert first["features"] == ["gpu", "volta"]
+    assert first["partition_state"] == "up"
+    assert first["partition_unavailable"] is False
+    assert first["partition_time_limit_minutes"] == 60
+    assert first["partition_time_limit_unlimited"] is False
+    assert first["partition_node_count"] == 3
+    drained = rows[1]
+    assert drained["state"] == "mixed"
+    assert "drain" in drained["state_flags"]
+    assert drained["unavailable"] is True
+    down = rows[2]
+    assert down["state"] == "down"
+    assert "not_responding" in down["state_flags"]
+    assert down["unavailable"] is True
+    assert down["gpu_count"] == 0
+    assert down["gpus"] == []
+    assert down["partition_time_limit_unlimited"] is True
+    assert down["partition_time_limit_minutes"] is None
+
+    invocations = scheduler.invocations("sinfo")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == [
+        "-h",
+        "-N",
+        "-a",
+        "-o",
+        "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f",
+        "-p",
+        "gpu-long",
+    ]
+    assert invocation["stdin_b64"] == ""
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
+    for hostile in (
+        "SLURM_CONF",
+        "SLURM_JOB_ID",
+        "SBATCH_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "PYTHONPATH",
+        "USER",
+    ):
+        assert hostile not in invocation["env"]
+    assert scheduler.invocations("scontrol") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_inspect_discover_partitions_reserves_cost_two_and_dedups_exact_rows(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sinfo", stdout=SINFO_OUTPUT + "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
+    )
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    assert result["remote_cost"] == 2
+    # Identical duplicate (partition, node) rows collapse; overlapping
+    # partitions remain distinct rows.
+    assert len(result["records"]) == 3
+    assert scheduler.invocations("scontrol") == []
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_rejects_injection_and_unresolved_queue_filter(
+    scheduler,
+):
+    for bad_filter in (
+        {"partition": "gpu-long;touch /tmp/x"},
+        {"partition": "--wrap=evil"},
+        {"partition": "gpu-long,other"},
+        {"partition": "-gpu"},
+        {"scheduler_id": "123,456"},
+        {"scheduler_id": "123_1"},
+        {"managed_job_id": "../escape"},
+        {"partition": None, "queue": "short"},
+    ):
+        _proc, result = scheduler.call(
+            inspect_request("partitions", bad_filter)
+        )
+        assert result["status"] == "rejected", (bad_filter, result)
+        assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+
+
+def test_inspect_malformed_json_control_and_non_utf8_output_fail_closed(
+    scheduler,
+):
+    cases = [
+        ("stdout", '{"sinfo": []}\n'),
+        ("stdout", "only|three|fields\n"),
+        (
+            "stdout",
+            "node1|gpu|up|01:00:00|1|idle|96|1000|gpu:1|bad\x07feature\n",
+        ),
+        ("stdout_hex", b"node1|gpu|up|01:00:00|1|idle|96|1000|gpu:1|\xff\n".hex()),
+    ]
+    for key, value in cases:
+        scheduler.set_behavior("sinfo", **{key: value})
+        _proc, result = scheduler.call(inspect_request("discover_partitions"))
+        assert result["status"] == "inconclusive", (key, value, result)
+        assert result["code"] == "parser_error"
+        assert result["records"] == []
+        assert result["remote_cost"] == 2
+    # No scheduler mutation ever occurred.
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_truncation_and_huge_stderr_are_bounded(scheduler):
+    scheduler.set_behavior("sinfo", stdout_repeat=200000)
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        inspect_request("partitions", max_output_bytes=64, timeout_s=5)
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "truncated"
+    assert result["code"] == "output_truncated"
+    assert result["records"] == []
+    assert elapsed < 10.0
+
+    scheduler.set_behavior("sinfo", stderr_repeat=200000)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", max_output_bytes=64, timeout_s=5)
+    )
+    assert result["status"] == "truncated"
+    assert result["code"] == "output_truncated"
+    assert result["records"] == []
+
+
+def test_inspect_timeout_kills_process_group(scheduler, tmp_path):
+    child_pid_file = tmp_path / "child.pid"
+    scheduler.set_behavior(
+        "sinfo",
+        delay=30,
+        ignore_term=True,
+        spawn_child=[
+            sys.executable,
+            "-c",
+            "import signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ],
+        child_pid_file=str(child_pid_file),
+    )
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        inspect_request("partitions", timeout_s=1),
+        timeout=20,
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "timeout"
+    assert result["code"] == "timeout"
+    assert result["records"] == []
+    assert elapsed < 12.0
+    invocations = scheduler.invocations("sinfo")
+    assert len(invocations) == 1
+    tool_pid = invocations[0]["pid"]
+    _wait_for_file(child_pid_file)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and (
+        _process_alive(tool_pid) or _process_alive(child_pid)
+    ):
+        time.sleep(0.05)
+    assert not _process_alive(tool_pid)
+    assert not _process_alive(child_pid)
+
+
+def test_inspect_sigterm_cancellation_kills_child_group(scheduler, tmp_path):
+    child_pid_file = tmp_path / "cancel-child.pid"
+    scheduler.set_behavior(
+        "sinfo",
+        delay=30,
+        spawn_child=[
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+        ],
+        child_pid_file=str(child_pid_file),
+    )
+    env = scheduler.helper_env()
+    proc = subprocess.Popen(
+        [sys.executable, str(HELPER)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    proc.stdin.write(
+        json.dumps(inspect_request("partitions", timeout_s=30)).encode("utf-8")
+    )
+    proc.stdin.close()
+    _wait_for_file(child_pid_file)
+    invocations = scheduler.invocations("sinfo")
+    assert len(invocations) == 1
+    tool_pid = invocations[0]["pid"]
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    proc.terminate()
+    proc.wait(timeout=10)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and (
+        _process_alive(tool_pid) or _process_alive(child_pid)
+    ):
+        time.sleep(0.05)
+    assert not _process_alive(tool_pid)
+    assert not _process_alive(child_pid)
+
+
+def test_missing_tool_is_unavailable_distinct_from_parser_error(tmp_path):
+    scheduler = FakeScheduler(tmp_path, tools=("squeue",))
+    _proc, result = scheduler.call(inspect_request("partitions"))
+    assert result["status"] == "unavailable"
+    assert result["code"] == "scheduler_unavailable"
+    assert result["records"] == []
+
+    acct_root = tmp_path / "acct"
+    acct_root.mkdir()
+    missing_accounting = FakeScheduler(acct_root, tools=())
+    _proc, result = missing_accounting.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "unavailable"
+    assert result["code"] == "accounting_unavailable"
+
+
+SQUEUE_OUTPUT = (
+    "12345\x1fPENDING\x1fgpu-long\x1fjob-one\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+    "2026-12-17T12:00:00\x1f\n"
+    "22222\x1fRUNNING\x1fgpu-long\x1fother-job\x1fother-user\x1f4\x1f1\x1f1:00\x1fNone\x1fnode9\x1fN/A\x1f\n"
+    "33333\x1fRUNNING\x1fgpu-debug\x1fjob-three\x1f{user}\x1f4\x1f1\x1f1:00\x1fNone\x1fnode7\x1fN/A\x1f\n"
+)
+
+SACCT_OUTPUT = (
+    "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+    "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+    "computemcp-job-1|tok-abc123|testcluster\n"
+    "12345|CANCELLED by 1000|gpu-long|proj|other-user|00:01:00|0:15|"
+    "2026-12-17T12:00:00|2026-12-17T12:01:00|2026-12-17T11:59:00|"
+    "computemcp-job-1|tok-abc123|testcluster\n"
+)
+
+SACCTMGR_OUTPUT = (
+    "{user}|proj|gpu-long|normal,debug|normal|2\n"
+    "{user}|proj-all||normal|normal|unlimited\n"
+    "other-user|other|gpu-long|normal|normal|1\n"
+)
+
+
+def test_inspect_jobs_scopes_to_own_user_and_fixed_argv(scheduler):
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request(
+            "jobs",
+            {"partition": "gpu-long", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "squeue-delimited-v4"
+    rows = result["records"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["scheduler_id"] == "12345"
+    assert row["state"] == "PENDING"
+    assert row["normalized_state"] == "PENDING"
+    assert row["state_class"] == "pending"
+    assert row["partition"] == "gpu-long"
+    assert row["user"] == USER
+    assert row["reason"] == "Resources"
+    assert row["nodelist"] is None
+    assert row["estimated_start"] == "2026-12-17T12:00:00Z"
+    assert row["source"] == "squeue"
+    assert row["comment"] == ""
+    invocations = scheduler.invocations("squeue")
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == [
+        "-h",
+        "-o",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%C\x1f%D\x1f%M\x1f%r\x1f%N\x1f%S\x1f%k",
+        "-u",
+        USER,
+        "--all",
+        "-j",
+        "12345",
+        "-p",
+        "gpu-long",
+    ]
+    assert invocations[0]["env"] == _clean_env_expected(scheduler.bin_dir)
+    # Own-user listing without a scheduler id still never asks for --me or
+    # another user and filters foreign rows.
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok"
+    assert [r["scheduler_id"] for r in result["records"]] == [
+        "12345",
+        "33333",
+    ]
+    assert all(r["user"] == USER for r in result["records"])
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_inspect_diagnose_requires_scheduler_id_and_uses_squeue_only(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("diagnose")
+    )
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+    _proc, result = scheduler.call(
+        inspect_request(
+            "diagnose",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["records"][0]["reason"] == "Resources"
+    assert result["remote_cost"] == 1
+    assert len(scheduler.invocations("squeue")) == 1
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_accounting_requires_binding_and_filters_own_user(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sacct", stdout=SACCT_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("accounting", {"managed_job_id": "job-1"})
+    )
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+    _proc, result = scheduler.call(
+        inspect_request("accounting", {"scheduler_id": "12345"})
+    )
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "sacct-delimited-v3"
+    rows = result["records"]
+    assert len(rows) == 1
+    assert rows[0]["scheduler_id"] == "12345"
+    assert rows[0]["user"] == USER
+    assert rows[0]["state"] == "COMPLETED"
+    assert rows[0]["normalized_state"] == "COMPLETED"
+    assert rows[0]["state_class"] == "terminal"
+    assert rows[0]["exit_code"] == "0:0"
+    assert rows[0]["submit"] == "2026-12-17T11:59:00Z"
+    assert rows[0]["start"] == "2026-12-17T12:00:00Z"
+    assert rows[0]["end"] == "2026-12-17T12:10:00Z"
+    assert rows[0]["job_name"] == "computemcp-job-1"
+    assert rows[0]["comment"] == "tok-abc123"
+    assert rows[0]["cluster"] == "testcluster"
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "12345",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
+        "Start,End,Submit,JobName,Comment,Cluster",
+        "--local",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
+    scheduler,
+):
+    row = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-1|tok-abc123|{cluster}\n"
+    )
+    scheduler.set_behavior(
+        "sacct",
+        stdout=row.format(user=USER, cluster="testcluster")
+        + row.format(user=USER, cluster="foreigncluster"),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "cluster": "testcluster",
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    assert len(result["records"]) == 1
+    assert result["records"][0]["cluster"] == "testcluster"
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"][-1] == "--clusters=testcluster"
+    assert "--local" not in invocation["argv"]
+    assert "Cluster" in " ".join(invocation["argv"])
+
+
+def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
+    scheduler,
+):
+    plain = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-1|tok-abc123|testcluster"
+    ).format(user=USER)
+    unrelated_array = (
+        "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "unrelated-step|cmcp-other|testcluster"
+    ).format(user=USER)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=unrelated_array + "\n" + plain + "\n",
+        exit_code=0,
+    )
+    filters = {"managed_job_id": "job-1", "scheduler_id": "12345"}
+    _proc, result = scheduler.call(inspect_request("accounting", filters))
+    assert result["status"] == "ok", result
+    assert [row["scheduler_id"] for row in result["records"]] == ["12345"]
+
+    # An array/step row claiming the canonical managed name, protected id or
+    # durable token must fail closed before the gateway can accept evidence.
+    for bad_line in (
+        (
+            "12345_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+            "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+            "2026-12-17T11:59:00|other-name|cmcp-other|testcluster"
+        ).format(user=USER),
+        (
+            "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+            "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+            "2026-12-17T11:59:00|computemcp-job-1|cmcp-other|testcluster"
+        ).format(user=USER),
+    ):
+        scheduler.reset_log()
+        scheduler.set_behavior("sacct", stdout=bad_line + "\n", exit_code=0)
+        _proc, result = scheduler.call(
+            inspect_request("accounting", filters)
+        )
+        assert result["status"] == "inconclusive", bad_line
+        assert result["code"] == "parser_error", bad_line
+        assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.parse_sacct_rows(
+        unrelated_array,
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    ) == []
+    with pytest.raises(module.ParserError):
+        module.parse_sacct_rows(
+            (
+                "99999_1|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+                "2026-12-17T12:00:00|2026-12-17T12:10:00|"
+                "2026-12-17T11:59:00|unrelated-step|tok-abc123|testcluster"
+            ).format(user=USER),
+            correlation_token="tok-abc123",
+        )
+
+
+def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"cluster": "site-a"})
+    )
+    assert result["status"] == "ok", result
+    jobs_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert jobs_argv[-1] == "--clusters=site-a"
+    assert "--local" not in jobs_argv
+
+    _proc, result = scheduler.call(
+        inspect_request(
+            "diagnose",
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "cluster": "site-b",
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    diagnose_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert diagnose_argv[-1] == "--clusters=site-b"
+    assert "-j" in diagnose_argv and "12345" in diagnose_argv
+
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "partitions", {"partition": "gpu-long", "cluster": "site-c"}
+        )
+    )
+    assert result["status"] == "ok", result
+    sinfo_argv = scheduler.invocations("sinfo")[-1]["argv"]
+    assert sinfo_argv[-1] == "--clusters=site-c"
+    assert "-p" in sinfo_argv and "gpu-long" in sinfo_argv
+
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"cluster": "site-d"})
+    )
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sinfo")[-1]["argv"][-1] == "--clusters=site-d"
+
+    scheduler.set_behavior(
+        "sacctmgr", stdout=SACCTMGR_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("own_associations", {"cluster": "site-e"})
+    )
+    assert result["status"] == "ok", result
+    mgr_argv = scheduler.invocations("sacctmgr")[-1]["argv"]
+    assert "cluster=site-e" in mgr_argv
+
+    # Local behavior is unchanged when no cluster filter is supplied.
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    local_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert not any(arg.startswith("--clusters=") for arg in local_argv)
+
+
+def test_inspect_own_associations_uses_read_only_scoped_sacctmgr(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sacctmgr", stdout=SACCTMGR_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("own_associations", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "sacctmgr-delimited-v1"
+    rows = result["records"]
+    # other-user is filtered; the partition-less association applies to the
+    # filtered partition as well.
+    assert len(rows) == 2
+    assert all(row["user"] == USER for row in rows)
+    by_account = {row["account"]: row for row in rows}
+    assert by_account["proj"]["partition"] == "gpu-long"
+    assert by_account["proj"]["qos"] == "normal,debug"
+    assert by_account["proj"]["max_nodes"] == 2
+    assert by_account["proj"]["max_nodes_unlimited"] is False
+    assert by_account["proj-all"]["partition"] is None
+    assert by_account["proj-all"]["max_nodes"] is None
+    assert by_account["proj-all"]["max_nodes_unlimited"] is True
+    invocation = scheduler.invocations("sacctmgr")[0]
+    assert invocation["argv"] == [
+        "-n",
+        "-P",
+        "show",
+        "assoc",
+        "where",
+        "user=" + USER,
+        "format=User,Account,Partition,QOS,DefaultQOS,MaxNodes",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("scontrol") == []
+
+
+# ---------------------------------------------------------------------------
+# TEST_ONLY: verified fixed sbatch, script on stdin, never submits (T01/D04)
+# ---------------------------------------------------------------------------
+
+
+def test_test_only_invokes_fixed_sbatch_records_exact_argv_stdin_env(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "sbatch-delimited-v1"
+    assert result["observed_at"].endswith("Z")
+    assert len(result["records"]) == 1
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["test_only"] is True
+    assert record["exit_status"] == 0
+    assert record["plan_digest"] == PLAN_DIGEST
+    assert record["renderer_revision"] == RENDERER_REVISION
+    assert "job_id" not in record
+    assert "scheduler_id" not in record
+    assert record["diagnostics"] == []
+
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == TEST_ONLY_ARGV
+    assert "--test-only" in invocation["argv"]
+    assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["PATH"] == (
+        f"{scheduler.bin_dir}:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert invocation["env"]["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
+    for hostile in (
+        "SLURM_CONF",
+        "SLURM_JOB_ID",
+        "SBATCH_OPTIONS",
+        "SBATCH_EXPORT",
+        "BASH_ENV",
+        "ENV",
+        "PYTHONPATH",
+        "TMPDIR",
+        "USER",
+    ):
+        assert hostile not in invocation["env"]
+    # The validation path must never look like a real submission.
+    real = [
+        inv
+        for inv in invocations
+        if "--test-only" not in inv["argv"]
+    ]
+    assert real == []
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("srun") == []
+
+
+def test_test_only_scheduler_rejection_is_rejected_and_never_retries(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr="sbatch: error: Invalid account\nsbatch: error: Batch job submission failed\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "rejected"
+    assert result["code"] == "scheduler_rejected"
+    assert result["remote_cost"] == 1
+    records = result["records"]
+    assert len(records) == 1
+    assert records[0]["submitted"] is False
+    assert records[0]["exit_status"] == 1
+    assert any("Invalid account" in line for line in records[0]["diagnostics"])
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert "--test-only" in invocations[0]["argv"]
+    assert [
+        inv for inv in invocations if "--test-only" not in inv["argv"]
+    ] == []
+
+
+def test_test_only_diagnostics_strip_control_characters(scheduler):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr="sbatch: error: Invalid account \x1b[31mname\x07\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "rejected"
+    diagnostics = result["records"][0]["diagnostics"]
+    assert diagnostics
+    for line in diagnostics:
+        assert "\x1b" not in line
+        assert "\x07" not in line
+
+
+def _replace_option(argv, name, replacement):
+    result = []
+    replaced = False
+    for item in argv:
+        if item == "--" + name or item.startswith("--" + name + "="):
+            if replacement is not None:
+                result.append(replacement)
+            replaced = True
+        else:
+            result.append(item)
+    if replacement is not None and not replaced:
+        result.append(replacement)
+    return result
+
+
+def _without_test_only():
+    return [item for item in TEST_ONLY_ARGV if item != "--test-only"]
+
+
+def _invalid_test_only_cases():
+    cases = []
+    cases.append(("missing_test_only", {"argv": _without_test_only()}, "test_only_required"))
+    cases.append(("duplicate_test_only", {"argv": TEST_ONLY_ARGV + ["--test-only"]}, "duplicate_option"))
+    cases.append(("test_only_value", {"argv": _replace_option(TEST_ONLY_ARGV, "test-only", "--test-only=true")}, "invalid_option_value"))
+    for forbidden in (
+        "--wrap=evil",
+        "--export=ALL",
+        "--get-user-env",
+        "--array=1-2",
+        "--dependency=afterok:1",
+        "--reservation=blocked",
+        "--licenses=foo",
+        "--foo-plugin=bar",
+        "-J=job",
+        "/tmp/script.sh",
+    ):
+        argv = TEST_ONLY_ARGV[:-1] + [forbidden, "--test-only"]
+        cases.append(("forbidden:" + forbidden, {"argv": argv}, "forbidden_option"))
+    cases.append(("duplicate_nodes", {"argv": TEST_ONLY_ARGV + ["--nodes=2"]}, "duplicate_option"))
+    cases.append(("account_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "account", "--account=other")}, "constraint_mismatch"))
+    cases.append(("partition_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "partition", "--partition=other")}, "constraint_mismatch"))
+    cases.append(("qos_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "qos", "--qos=debug")}, "constraint_mismatch"))
+    cases.append(("qos_unexpected", {"argv": _replace_option(TEST_ONLY_ARGV, "qos", None)}, "constraint_mismatch"))
+    cases.append(("time_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "time", "--time=00:30:00")}, "constraint_mismatch"))
+    cases.append(("nodes_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "nodes", "--nodes=2")}, "constraint_mismatch"))
+    cases.append(("gres_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "gres", "--gres=gpu:2")}, "constraint_mismatch"))
+    cases.append(("gpus_zero_conflict", {"constraints": {**TEST_CONSTRAINTS, "gpus_per_node": 0}}, "constraint_mismatch"))
+    cases.append(("cpus_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "cpus-per-task", "--cpus-per-task=48")}, "constraint_mismatch"))
+    cases.append(("mem_mismatch", {"argv": _replace_option(TEST_ONLY_ARGV, "mem", "--mem=128000M")}, "constraint_mismatch"))
+    cases.append(("gpu_family_conflict", {"argv": TEST_ONLY_ARGV[:-1] + ["--gpus-per-node=1", "--test-only"]}, "conflicting_options"))
+    cases.append(("mem_family_conflict", {"argv": TEST_ONLY_ARGV[:-1] + ["--mem-per-cpu=1000M", "--test-only"]}, "conflicting_options"))
+    cases.append(("script_sbatch_directive", {"script": b"#!/bin/bash\n#SBATCH --partition=evil\n"}, "prohibited_script_directive"))
+    cases.append(("script_indented_directive", {"script": b"#!/bin/bash\n  #sbatch --export=ALL\n"}, "prohibited_script_directive"))
+    cases.append(("renderer_mismatch", {"renderer_revision": "other-renderer"}, "renderer_revision_mismatch"))
+    cases.append(("plan_digest_invalid", {"plan_digest": "not-a-digest"}, "invalid_plan_digest"))
+    cases.append(("script_bad_base64", {"script": "not base64 !!"}, "invalid_sbatch_script"))
+    cases.append(("missing_sbatch_argv", {"argv": "not-a-list"}, "invalid_sbatch_argv"))
+    cases.append(("account_injection", {"argv": _replace_option(TEST_ONLY_ARGV, "account", "--account=proj;rm")}, "invalid_option_value"))
+    cases.append(("option_newline", {"argv": _replace_option(TEST_ONLY_ARGV, "account", "--account=proj\n--wrap=x")}, "invalid_sbatch_argv"))
+    return cases
+
+
+@pytest.mark.parametrize(
+    "name, kwargs, code",
+    _invalid_test_only_cases(),
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_test_only_rejects_unsafe_or_mismatched_requests_before_sbatch(
+    scheduler, name, kwargs, code
+):
+    request = make_test_only_request()
+    if "argv" in kwargs:
+        request["sbatch_argv"] = kwargs["argv"]
+    if "script" in kwargs:
+        script = kwargs["script"]
+        if isinstance(script, str):
+            request["sbatch_script"] = script
+        else:
+            request["sbatch_script"] = base64.b64encode(script).decode(
+                "ascii"
+            )
+    for key in ("constraints", "renderer_revision", "plan_digest"):
+        if key in kwargs:
+            request[key] = kwargs[key]
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (name, result)
+    assert result["code"] == code, (name, result)
+    assert result["remote_cost"] == 0, (name, result)
+    assert result["records"] == []
+    assert scheduler.invocations() == [], name
+
+
+def test_test_only_missing_sbatch_is_unavailable_without_fallback(tmp_path):
+    root = tmp_path / "no-sbatch"
+    root.mkdir()
+    scheduler = FakeScheduler(root, tools=("sinfo", "squeue", "scancel"))
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "unavailable"
+    assert result["code"] == "sbatch_unavailable"
+    assert result["remote_cost"] == 1
+    assert scheduler.invocations("sbatch") == []
+
+
+# ---------------------------------------------------------------------------
+# Site-default account/QoS authorization (use-site-account / use-site-qos)
+# ---------------------------------------------------------------------------
+
+SITE_DEFAULT_ACCOUNT_ARGV = _replace_option(TEST_ONLY_ARGV, "account", None)
+SITE_DEFAULT_QOS_ARGV = _replace_option(TEST_ONLY_ARGV, "qos", None)
+SITE_DEFAULT_BOTH_ARGV = _replace_option(
+    SITE_DEFAULT_ACCOUNT_ARGV, "qos", None
+)
+
+
+def _has_account_or_qos_arg(argv):
+    for arg in argv:
+        if arg in ("-A", "-q") or arg.startswith("-A"):
+            return True
+        if arg.startswith("--account") or arg.startswith("--qos"):
+            return True
+    return False
+
+
+def _assert_test_only_invocation(scheduler, argv):
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == list(argv)
+    assert "--test-only" in invocation["argv"]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert base64.b64decode(invocation["stdin_b64"]) == TRUSTED_SCRIPT
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("srun") == []
+
+
+def test_site_default_account_test_only_omits_account_and_records_exact_argv_env(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "use_site_account": True,
+        "use_site_qos": False,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_ACCOUNT_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["test_only"] is True
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_ACCOUNT_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not any(
+        arg == "--account" or arg.startswith("--account=") or arg.startswith("-A")
+        for arg in argv
+    )
+    assert "--qos=normal" in argv
+
+
+def test_site_default_qos_test_only_omits_qos_and_records_exact_argv_env(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": "proj",
+        "use_site_account": False,
+        "qos": None,
+        "use_site_qos": True,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_QOS_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert result["records"][0]["submitted"] is False
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_QOS_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not any(
+        arg == "--qos" or arg.startswith("--qos=") or arg == "-q"
+        for arg in argv
+    )
+    assert "--account=proj" in argv
+
+
+def test_site_default_account_and_qos_test_only_omits_both_without_fabrication(
+    scheduler,
+):
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "use_site_account": True,
+        "qos": None,
+        "use_site_qos": True,
+    }
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_BOTH_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert result["records"][0]["submitted"] is False
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_BOTH_ARGV)
+    argv = scheduler.invocations("sbatch")[0]["argv"]
+    assert not _has_account_or_qos_arg(argv)
+
+
+def test_legacy_qos_null_constraints_still_omit_qos(scheduler):
+    # The frozen TestConstraints.qos=str|None encoding of "no --qos option"
+    # stays accepted alongside the explicit use_site_qos boolean.
+    constraints = {**TEST_CONSTRAINTS, "qos": None}
+    request = make_test_only_request(
+        argv=SITE_DEFAULT_QOS_ARGV, constraints=constraints
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    _assert_test_only_invocation(scheduler, SITE_DEFAULT_QOS_ARGV)
+
+
+def test_concrete_account_and_qos_test_only_regression(scheduler):
+    # Explicit concrete constraints (with and without explicit false bits)
+    # preserve the pre-rework argv and environment exactly.
+    for constraints in (
+        TEST_CONSTRAINTS,
+        {
+            **TEST_CONSTRAINTS,
+            "use_site_account": False,
+            "use_site_qos": False,
+        },
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            make_test_only_request(constraints=constraints)
+        )
+        assert result["status"] == "ok", result
+        assert result["code"] == "test_passed"
+        _assert_test_only_invocation(scheduler, TEST_ONLY_ARGV)
+        argv = scheduler.invocations("sbatch")[0]["argv"]
+        assert "--account=proj" in argv
+        assert "--qos=normal" in argv
+
+
+@pytest.mark.parametrize(
+    "name, argv, constraints, code",
+    [
+        (
+            "concrete_account_but_argv_omits",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            TEST_CONSTRAINTS,
+            "constraint_mismatch",
+        ),
+        (
+            "site_account_but_argv_includes",
+            TEST_ONLY_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": None,
+                "use_site_account": True,
+            },
+            "constraint_mismatch",
+        ),
+        (
+            "concrete_qos_but_argv_omits",
+            SITE_DEFAULT_QOS_ARGV,
+            TEST_CONSTRAINTS,
+            "constraint_mismatch",
+        ),
+        (
+            "site_qos_but_argv_includes",
+            TEST_ONLY_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": None,
+                "use_site_qos": True,
+            },
+            "constraint_mismatch",
+        ),
+        (
+            "named_account_and_site_default",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": "proj",
+                "use_site_account": True,
+            },
+            "invalid_constraints",
+        ),
+        (
+            "named_qos_and_site_default",
+            SITE_DEFAULT_QOS_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": "normal",
+                "use_site_qos": True,
+            },
+            "invalid_constraints",
+        ),
+        (
+            "account_omitted_without_authorization",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {**TEST_CONSTRAINTS, "account": None},
+            "invalid_constraints",
+        ),
+        (
+            "site_account_not_bool",
+            SITE_DEFAULT_ACCOUNT_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "account": None,
+                "use_site_account": "yes",
+            },
+            "invalid_constraints",
+        ),
+        (
+            "site_qos_not_bool",
+            SITE_DEFAULT_QOS_ARGV,
+            {
+                **TEST_CONSTRAINTS,
+                "qos": None,
+                "use_site_qos": 1,
+            },
+            "invalid_constraints",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_site_default_rejects_mismatched_or_unauthorized_states_before_sbatch(
+    scheduler, name, argv, constraints, code
+):
+    request = make_test_only_request(argv=argv, constraints=constraints)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (name, result)
+    assert result["code"] == code, (name, result)
+    assert result["remote_cost"] == 0
+    assert result["records"] == []
+    assert scheduler.invocations() == []
+
+
+# ---------------------------------------------------------------------------
+# Management lifecycle: SUBMIT / OBSERVE / CANCEL with the same safety rules
+# ---------------------------------------------------------------------------
+
+
+def test_submit_runs_fixed_parsable_sbatch_and_returns_binding(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;testcluster\n", exit_code=0
+    )
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "submitted"
+    assert result["remote_cost"] == 1
+    assert len(result["records"]) == 1
+    record = result["records"][0]
+    assert record["scheduler_id"] == "12345"
+    assert record["cluster"] == "testcluster"
+    assert record["managed_job_id"] == "job-1"
+    assert record["plan_digest"] == PLAN_DIGEST
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == request["sbatch_argv"]
+    assert "--test-only" not in invocations[0]["argv"]
+    assert "--parsable" in invocations[0]["argv"]
+    assert base64.b64decode(invocations[0]["stdin_b64"]) == scheduler.bound_script(
+        request["settings_path"]
+    )
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    assert entries[0]["env"]["COMPUTEMCP_JOB_ID"] == "job-1"
+    assert invocations[0]["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("scancel") == []
+
+
+def test_submit_ack_malformed_is_inconclusive_and_never_retried(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="Submitted batch job 12345\n", exit_code=0
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "inconclusive"
+    assert result["code"] == "submit_ack_malformed"
+    assert result["remote_cost"] == 1
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_submit_scheduler_rejection_is_rejected(scheduler):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr="sbatch: error: Invalid partition\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "rejected"
+    assert result["code"] == "scheduler_rejected"
+    assert result["records"][0]["exit_status"] == 1
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_job9_signal_and_unknown_nonzero_sbatch_are_uncertain(scheduler):
+    request = submit_request()
+
+    # A signaled sbatch may have created the job before its reply was lost.
+    scheduler.set_behavior("sbatch", signal=int(signal.SIGKILL))
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+    assert result["records"][0]["exit_status"] < 0
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Non-zero with empty/unrecognised diagnostics is not proven rejection.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="", stderr="wrapper exited unexpectedly\n", exit_code=3
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # A possible acknowledgement on stdout keeps a non-zero exit ambiguous.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr="sbatch: error: Invalid partition\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # Transport/controller failures are ambiguous even with a known pattern.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: error: Batch job submission failed: "
+            "Socket timed out on send/recv operation\n"
+        ),
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+
+    # Only a recognised validation rejection stays definitively rejected.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr="sbatch: error: Batch job submission failed: queue is full\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
+
+
+@pytest.mark.parametrize(
+    "mutate, code",
+    [
+        (
+            lambda req: req.pop("sbatch_argv"),
+            "submit_argv_required",
+        ),
+        (
+            lambda req: req.pop("sbatch_script"),
+            "submit_argv_required",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                ["--partition=gpu", "--time=00:10:00",
+                 "--nodes=1", "--comment=tok-abc123", "--parsable"],
+            ),
+            None,
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                _replace_option(req["sbatch_argv"], "parsable", None),
+            ),
+            "parsable_required",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                req["sbatch_argv"] + ["--test-only"],
+            ),
+            "test_only_not_allowed",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                _replace_option(req["sbatch_argv"], "comment", "--comment=other"),
+            ),
+            "correlation_mismatch",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                _replace_option(req["sbatch_argv"], "time", "--time=00:30:00"),
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                req["sbatch_argv"] + ["--wrap=evil"],
+            ),
+            "forbidden_option",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_argv",
+                req["sbatch_argv"] + ["--nodes=2"],
+            ),
+            "duplicate_option",
+        ),
+        (
+            lambda req: req.__setitem__(
+                "sbatch_script",
+                base64.b64encode(b"#!/bin/bash\n#SBATCH --wrap=x\n").decode(),
+            ),
+            "prohibited_script_directive",
+        ),
+        (
+            lambda req: req.__setitem__("scheduler_id", "999"),
+            "invalid_scheduler_id",
+        ),
+        (
+            lambda req: req.__setitem__("rounded_walltime_minutes", None),
+            "missing_rounded_walltime",
+        ),
+    ],
+)
+def test_submit_rejects_unsafe_rendered_argv_before_sbatch(
+    scheduler, mutate, code
+):
+    request = submit_request()
+    mutate(request)
+    _proc, result = scheduler.call(request)
+    if code is None:
+        # The mutated argv omitted resources entirely; the constraint check on
+        # required allocation options rejects it without invoking sbatch.
+        assert result["status"] == "rejected", result
+        assert result["code"] == "constraint_mismatch", result
+    elif code == "submit_argv_required":
+        # The frozen LifecycleRequest lacks argv/script, so an old caller gets
+        # an explicit unsupported and never a live submission fallback.
+        assert result["status"] == "unsupported", result
+        assert result["code"] == code, result
+    else:
+        assert result["status"] == "rejected", (code, result)
+        assert result["code"] == code, result
+    assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+
+
+def test_submit_site_default_account_and_qos_never_fabricates_options(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sbatch", stdout="12346;testcluster\n", exit_code=0
+    )
+    argv = _replace_option(
+        _replace_option(submit_request()["sbatch_argv"], "account", None),
+        "qos",
+        None,
+    )
+    request = submit_request(
+        argv=argv,
+        use_site_account=True,
+        use_site_qos=True,
+        constraints={
+            **TEST_CONSTRAINTS,
+            "account": None,
+            "qos": None,
+            "use_site_account": True,
+            "use_site_qos": True,
+        },
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "submitted"
+    assert result["records"][0]["scheduler_id"] == "12346"
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    invocation = invocations[0]
+    assert invocation["argv"] == argv
+    assert not _has_account_or_qos_arg(invocation["argv"])
+    assert "--parsable" in invocation["argv"]
+    assert "--test-only" not in invocation["argv"]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert base64.b64decode(invocation["stdin_b64"]) == scheduler.bound_script(
+        request["settings_path"]
+    )
+
+
+@pytest.mark.parametrize(
+    "name, overrides, code",
+    [
+        (
+            "account_option_present_under_site_default",
+            {"use_site_account": True},
+            "constraint_mismatch",
+        ),
+        (
+            "qos_option_present_under_site_default",
+            {"use_site_qos": True},
+            "constraint_mismatch",
+        ),
+        (
+            "site_account_not_bool",
+            {"use_site_account": "yes"},
+            "invalid_constraints",
+        ),
+        (
+            "site_qos_not_bool",
+            {"use_site_qos": 1},
+            "invalid_constraints",
+        ),
+        (
+            "account_omitted_without_authorization",
+            {},
+            "constraint_mismatch",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_submit_site_default_rejects_mismatched_or_invalid_flags(
+    scheduler, name, overrides, code
+):
+    request = submit_request(**dict(overrides))
+    if name == "account_omitted_without_authorization":
+        request["sbatch_argv"] = _replace_option(
+            request["sbatch_argv"], "account", None
+        )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (name, result)
+    assert result["code"] == code, (name, result)
+    assert result["remote_cost"] == 0
+    assert result["records"] == []
+    assert scheduler.invocations() == []
+
+
+def test_observe_and_cancel_reject_site_default_fields_as_unknown(scheduler):
+    for op, extra in (
+        ("OBSERVE", {"scheduler_id": "12345"}),
+        ("CANCEL", {"scheduler_id": "12345"}),
+    ):
+        for field in ("use_site_account", "use_site_qos"):
+            _proc, result = scheduler.call(
+                lifecycle_request(op, **extra, **{field: True})
+            )
+            assert result["status"] == "rejected"
+            assert result["code"] == "unknown_field"
+    assert scheduler.invocations() == []
+
+
+def test_v2_submit_requires_constraints_and_partition_fail_closed(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;testcluster\n", exit_code=0
+    )
+    for mutate, code in (
+        (lambda req: req.pop("constraints"), "missing_constraints"),
+        (lambda req: req.__setitem__("constraints", None), "missing_constraints"),
+        (lambda req: req.pop("partition"), "partition_required"),
+        (lambda req: req.__setitem__("partition", None), "partition_required"),
+    ):
+        request = submit_request()
+        mutate(request)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", result
+        assert result["code"] == code, result
+        assert result["remote_cost"] == 0
+        assert result["records"] == []
+        assert scheduler.invocations() == []
+        assert scheduler.provision_entries() == []
+
+
+BINDING_SQUEUE_LINE = (
+    "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123"
+)
+BINDING_SACCT_LINE = (
+    "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+    "testcluster|2026-12-17T11:59:00|2026-12-17T12:00:00|"
+    "2026-12-17T12:10:00"
+)
+
+
+def test_observe_uses_fixed_squeue_scoped_to_own_user(scheduler):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "squeue-binding-v3"
+    rows = result["records"]
+    assert len(rows) == 1
+    assert rows[0]["scheduler_id"] == "55555"
+    assert rows[0]["state"] == "PENDING"
+    assert rows[0]["normalized_state"] == "PENDING"
+    assert rows[0]["state_class"] == "pending"
+    assert rows[0]["job_name"] == "computemcp-job-1"
+    assert rows[0]["comment"] == "tok-abc123"
+    invocation = scheduler.invocations("squeue")[0]
+    assert invocation["argv"] == [
+        "-h",
+        "-o",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
+        "-u",
+        USER,
+        "-j",
+        "55555",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_falls_back_to_fixed_sacct_when_squeue_hides_terminal(
+    scheduler,
+):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=BINDING_SACCT_LINE.format(user=USER) + "\n",
+        exit_code=0,
+    )
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v3"
+    rows = result["records"]
+    assert len(rows) == 1
+    assert rows[0]["scheduler_id"] == "55555"
+    assert rows[0]["state"] == "COMPLETED"
+    assert rows[0]["normalized_state"] == "COMPLETED"
+    assert rows[0]["state_class"] == "terminal"
+    assert rows[0]["user"] == USER
+    assert rows[0]["submit"] == "2026-12-17T11:59:00Z"
+    assert rows[0]["start"] == "2026-12-17T12:00:00Z"
+    assert rows[0]["end"] == "2026-12-17T12:10:00Z"
+    assert len(scheduler.invocations("squeue")) == 1
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "55555",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+        "--local",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("scancel") == []
+
+
+def test_observe_requires_scheduler_id(scheduler):
+    _proc, result = scheduler.call(
+        lifecycle_request("OBSERVE", managed_job_id="job-1")
+    )
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+
+def _observe_binding_request(**fields):
+    return lifecycle_request(
+        "OBSERVE",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        **fields,
+    )
+
+
+def test_observe_binding_recovers_unique_squeue_match_with_fixed_user_query(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "squeue-binding-v3"
+    assert result["records"] == [
+        {
+            "source": "squeue",
+            "scheduler_id": "55555",
+            "state": "PENDING",
+            "normalized_state": "PENDING",
+            "state_class": "pending",
+            "partition": "gpu-debug",
+            "job_name": "computemcp-job-1",
+            "user": USER,
+            "comment": "tok-abc123",
+            "cluster": None,
+            "managed_job_id": "job-1",
+        }
+    ]
+    invocation = scheduler.invocations("squeue")[0]
+    assert invocation["argv"] == [
+        "-h",
+        "-o",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
+        "-u",
+        USER,
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("scancel") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_binding_falls_back_to_bounded_own_user_sacct(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=BINDING_SACCT_LINE.format(user=USER) + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v3"
+    row = result["records"][0]
+    assert row["scheduler_id"] == "55555"
+    assert row["state"] == "COMPLETED"
+    assert row["normalized_state"] == "COMPLETED"
+    assert row["state_class"] == "terminal"
+    assert row["partition"] == "gpu-debug"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+    assert row["user"] == USER
+    assert row["cluster"] == "testcluster"
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    sacct_invocation = scheduler.invocations("sacct")[0]
+    assert sacct_invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        USER,
+        "--starttime=now-1days",
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+        "--local",
+    ]
+    assert sacct_invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+@pytest.mark.parametrize(
+    "seconds,expected",
+    [
+        (60, "now-1minutes"),
+        (90, "now-90seconds"),
+        (3600, "now-1hours"),
+        (7200, "now-2hours"),
+        (86400, "now-1days"),
+        (172800, "now-2days"),
+        (30 * 24 * 60 * 60, "now-30days"),
+    ],
+)
+def test_observe_binding_accounting_lookback_window_rendered_and_bounded(
+    scheduler, seconds, expected
+):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout="", exit_code=0)
+    request = _observe_binding_request(accounting_lookback_seconds=seconds)
+    _proc, result = scheduler.call(request)
+    # Zero rows, including expired/purged jobs outside the configured window,
+    # fail closed as inconclusive missing evidence without state guesses.
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-u",
+        USER,
+        "--starttime=" + expected,
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+        "--local",
+    ]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+
+
+@pytest.mark.parametrize(
+    "bad", [0, -1, True, "3600", 1.5, 30 * 24 * 60 * 60 + 1]
+)
+def test_observe_binding_accounting_lookback_rejects_invalid_values(
+    scheduler, bad
+):
+    request = _observe_binding_request(accounting_lookback_seconds=bad)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (bad, result)
+    assert result["code"] == "invalid_accounting_lookback"
+    assert scheduler.invocations() == []
+
+
+def test_cancel_rejects_accounting_lookback_field_as_unknown(scheduler):
+    request = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        accounting_lookback_seconds=3600,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected"
+    assert result["code"] == "unknown_field"
+    assert scheduler.invocations() == []
+
+
+def test_observe_binding_zero_or_mismatched_matches_are_inconclusive(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    mismatched = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|wrong-token|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55556|COMPLETED|gpu-debug|proj|{user}|computemcp-other|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55557|COMPLETED|gpu-debug|proj|other-user|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=mismatched, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    assert result["remote_cost"] == 1
+    assert scheduler.invocations("sbatch") == []
+    assert scheduler.invocations("scancel") == []
+
+
+@pytest.mark.parametrize("source", ["squeue", "sacct"])
+def test_observe_binding_multiple_matches_fail_closed(scheduler, source):
+    rows = (
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "55556\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+    ).format(user=USER)
+    if source == "squeue":
+        scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    else:
+        scheduler.set_behavior("squeue", stdout="", exit_code=0)
+        sacct_rows = (
+            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+            "testcluster|Unknown|Unknown|Unknown\n"
+            "55556|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+            "testcluster|Unknown|Unknown|Unknown\n"
+        ).format(user=USER)
+        scheduler.set_behavior("sacct", stdout=sacct_rows, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert result["records"] == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_binding_validates_token_and_job_id_formats(scheduler):
+    for fields, code in (
+        ({"correlation_token": "bad token"}, "invalid_correlation_token"),
+        ({"correlation_token": "-leading"}, "invalid_correlation_token"),
+        ({"managed_job_id": "../job"}, "invalid_managed_job_id"),
+        ({"managed_job_id": "job 1"}, "invalid_managed_job_id"),
+        ({"managed_job_id": "job-1", "correlation_token": None},
+         "missing_required_filter"),
+    ):
+        request = lifecycle_request("OBSERVE", **fields)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (fields, result)
+        assert result["code"] == code, (fields, result)
+    assert scheduler.invocations() == []
+
+
+def test_observe_binding_scheduler_failure_is_unavailable_not_guessed(scheduler):
+    scheduler.set_behavior("squeue", stdout="", exit_code=1)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "unavailable"
+    assert result["code"] == "scheduler_unavailable"
+    assert result["records"] == []
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_observe_with_scheduler_id_keeps_existing_query_when_token_also_set(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+    invocation = scheduler.invocations("squeue")[0]
+    assert invocation["argv"] == [
+        "-h",
+        "-o",
+        "%i\x1f%T\x1f%P\x1f%j\x1f%u\x1f%k",
+        "-u",
+        USER,
+        "-j",
+        "55555",
+    ]
+
+
+def test_cancel_runs_only_fixed_scancel_with_validated_id(scheduler):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    scheduler.set_behavior("scancel", stdout="", exit_code=0)
+    request = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "cancel_requested"
+    assert result["records"] == [
+        {"scheduler_id": "55555", "cancel_requested": True}
+    ]
+    invocation = scheduler.invocations("scancel")[0]
+    assert invocation["argv"] == ["55555"]
+    assert invocation["stdin_b64"] == ""
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert len(scheduler.invocations("squeue")) == 1
+    assert scheduler.invocations("sacct") == []
+    assert scheduler.invocations("sbatch") == []
+
+
+@pytest.mark.parametrize(
+    "scheduler_id",
+    ["123,456", "123-130", "1;evil", "123_1", "--help", "-1", "", "../1"],
+)
+def test_cancel_rejects_ranges_ids_and_injection(scheduler, scheduler_id):
+    request = lifecycle_request(
+        "CANCEL", managed_job_id="job-1", scheduler_id=scheduler_id
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected"
+    assert result["code"] == "invalid_scheduler_id"
+    assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+
+
+def test_cancel_nonzero_exit_is_rejected_not_ok(scheduler):
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    scheduler.set_behavior(
+        "scancel",
+        stderr="scancel: error: Invalid job id\n",
+        exit_code=1,
+    )
+    request = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected"
+    assert result["code"] == "cancel_rejected"
+    assert result["records"][0]["exit_status"] == 1
+    assert len(scheduler.invocations("scancel")) == 1
+
+
+def test_lifecycle_unknown_fields_and_missing_request_id_rejected(scheduler):
+    _proc, result = scheduler.call(
+        {
+            **submit_request(),
+            "unexpected": 1,
+        }
+    )
+    assert result["status"] == "rejected"
+    assert result["code"] == "unknown_field"
+    request = submit_request()
+    request.pop("request_id")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_field"
+    assert scheduler.invocations() == []
+
+
+def test_helper_responds_without_stdin_eof_for_stream_transport(
+    scheduler,
+):
+    """A typed mux stream can send one JSON object without half-closing."""
+    import select
+
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    proc = subprocess.Popen(
+        [sys.executable, str(HELPER)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=scheduler.helper_env(),
+    )
+    try:
+        payload = json.dumps(
+            inspect_request("partitions", {"partition": "gpu-long"})
+        ).encode("utf-8")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 10.0)
+        assert ready, "helper did not answer before stdin EOF"
+        line = proc.stdout.readline()
+        result = json.loads(line.decode("utf-8"))
+        assert result["status"] == "ok", result
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+def test_helper_gres_parser_distinguishes_count_from_type():
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_helper", str(HELPER)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.parse_gres("gpu:4") == (
+        "gpu:4",
+        [{"type": None, "count": 4}],
+        4,
+    )
+    assert module.parse_gres("gpu:a100:4(S:0-1),gpu:2") == (
+        "gpu:a100:4(S:0-1),gpu:2",
+        [{"type": "a100", "count": 4}, {"type": None, "count": 2}],
+        6,
+    )
+    assert module.parse_time_minutes("01:00:00") == 60
+    assert module.parse_time_minutes("1-02:03:00") == 1440 + 123
+    # Slurm time-spec grammar: a lone field is minutes and may exceed 59;
+    # post-dash fields on day specs are hours[:minutes[:seconds]].
+    for spec, expected in {
+        "90": 90,
+        "90:00": 90,
+        "1-12": 2160,
+        "1-12:00": 2160,
+        "1-12:30": 2190,
+        "1-12:30:00": 2190,
+    }.items():
+        assert module.parse_time_minutes(spec) == expected, spec
+    for bad in (
+        "90:30",
+        "1-12:30:01",
+        "1-12:60",
+        "1-12:30:60",
+        "1-",
+        "-12",
+        "1:2:3:4",
+    ):
+        with pytest.raises(module.ParserError):
+            module.parse_time_minutes(bad)
+    assert module.parse_memory_mib("64000M") == 64000
+    assert module.parse_memory_mib("1G") == 1024
+
+
+# ---------------------------------------------------------------------------
+# Managed lifecycle: settings preparation, attach/detach, fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_submit_prepares_protected_settings_before_sbatch(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    rec = result["records"][0]
+    assert rec["settings_path"] == request["settings_path"]
+    assert rec["settings_digest"].startswith("sha256:")
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    env = entries[0]["env"]
+    assert env["COMPUTEMCP_JOB_ID"] == "job-1"
+    assert env["COMPUTEMCP_SYSTEM"] == "rosi"
+    assert env["COMPUTEMCP_STATE_DIR"] == request["settings"]["COMPUTEMCP_STATE_DIR"]
+    assert env["COMPUTEMCP_BUNDLE_DIR"] == str(scheduler.bundle_dir)
+    assert env["LANG"] == "C" and env["LC_ALL"] == "C"
+    assert "COMPUTEMCP_SLURM_TOOLS_DIR" not in env
+    # The prepare stub wrote the per-job settings file; helper verifies it.
+    settings_file = Path(request["settings_path"])
+    assert settings_file.is_file()
+    assert settings_file.stat().st_mode & 0o077 == 0
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert "--comment=tok-abc123" in invocations[0]["argv"]
+    assert "--parsable" in invocations[0]["argv"]
+    assert invocations[0]["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert scheduler.provision_entries()[-1]["ACTION"] == "prepare"
+    state_dir = Path(request["settings"]["COMPUTEMCP_STATE_DIR"])
+    assert (state_dir / "jobid").read_text().strip() == "9001"
+    assert (state_dir / "cluster").read_text().strip() == "site"
+    assert (state_dir / "correlation_token").read_text().strip() == "tok-abc123"
+
+
+def test_submit_prepare_failure_never_invokes_sbatch(scheduler):
+    (scheduler.root / "prepare_fail").write_text("1")
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["exit_status"] == 7
+    assert scheduler.invocations() == []
+    assert not Path(request["settings_path"]).exists()
+
+
+def test_job9_prepare_timeout_and_truncated_are_definitive_rejections(scheduler):
+    # A prepare timeout happens before sbatch: no scheduler job can exist, so
+    # it is a definitive rejected/released outcome, not an uncertainty.
+    (scheduler.root / "prepare_sleep").write_text("5")
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request(timeout_s=1)
+    _proc, result = scheduler.call(request, timeout=20)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "timeout"
+    assert scheduler.invocations("sbatch") == []
+    assert not Path(request["settings_path"]).exists()
+    (scheduler.root / "prepare_sleep").unlink()
+
+    # Prepare stdout/stderr truncation also proves sbatch never ran.
+    (scheduler.root / "prepare_trunc").write_text("1")
+    _proc, result = scheduler.call(submit_request(), timeout=20)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "truncated"
+    assert scheduler.invocations("sbatch") == []
+    (scheduler.root / "prepare_trunc").unlink()
+
+
+@pytest.mark.parametrize(
+    "mutate, code",
+    [
+        (
+            lambda req: req.__setitem__("sbatch_script", base64.b64encode(TRUSTED_SCRIPT).decode()),
+            "untrusted_script",
+        ),
+        (
+            lambda req: req.__setitem__("settings_path", req["settings_path"] + ".other"),
+            "settings_path_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("COMPUTEMCP_JOB_ID", "job-2"),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("COMPUTEMCP_STATE_DIR", "/tmp/elsewhere"),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req["settings"].__setitem__("UNEXPECTED_KEY", "x"),
+            "invalid_settings",
+        ),
+        (
+            lambda req: req["settings"].pop("COMPUTEMCP_SYSTEM"),
+            "invalid_settings",
+        ),
+        (
+            lambda req: req["settings"].__setitem__(
+                "COMPUTEMCP_CPUS_PER_NODE", "8"
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            lambda req: req.__setitem__("renderer_revision", "other"),
+            "renderer_revision_mismatch",
+        ),
+    ],
+)
+def test_submit_rejects_invalid_managed_binding_before_prepare(
+    scheduler, mutate, code
+):
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    mutate(request)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", (code, result)
+    assert result["code"] == code, (code, result)
+    assert result["remote_cost"] == 0
+    assert scheduler.invocations() == []
+    assert scheduler.provision_entries() == []
+
+
+def test_attach_and_detach_use_frozen_settings_without_rebuilding(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    attach = {
+        "protocol_version": 1,
+        "request_id": "attach-1",
+        "op": "ATTACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    _proc, result = scheduler.call(attach)
+    assert result["status"] == "ok", result
+    assert result["code"] == "attached"
+    rec = result["records"][0]
+    assert rec["node"] == "cn1"
+    assert rec["relay_endpoint"] == "127.0.0.1:43210"
+    assert rec["container_endpoint"] == "cn1:2345"
+    assert [entry["ACTION"] for entry in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+    detach = {
+        "protocol_version": 1,
+        "request_id": "detach-1",
+        "op": "DETACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    _proc, result = scheduler.call(detach)
+    assert result["status"] == "ok", result
+    assert result["code"] == "detached"
+    assert result["records"][0] == {
+        "managed_job_id": "job-1",
+        "detached": True,
+    }
+    actions = [entry["ACTION"] for entry in scheduler.provision_entries()]
+    assert actions == ["prepare", "attach", "detach"]
+    assert len(scheduler.invocations("scancel")) == 0
+
+
+def test_attach_fails_closed_when_settings_missing_or_insecure(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    settings_file = Path(request["settings_path"])
+    attach = {
+        "protocol_version": 1,
+        "request_id": "attach-1",
+        "op": "ATTACH",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": "job-1",
+        "scheduler_id": "9001",
+        "correlation_token": "tok-abc123",
+        "rounded_walltime_minutes": None,
+        "settings": request["settings"],
+        "settings_path": request["settings_path"],
+        "timeout_s": 10,
+    }
+    settings_file.chmod(0o644)
+    _proc, result = scheduler.call(copy.deepcopy(attach))
+    assert result["status"] == "unavailable"
+    assert result["code"] == "settings_insecure"
+    settings_file.unlink()
+    _proc, result = scheduler.call(copy.deepcopy(attach))
+    assert result["status"] == "unavailable"
+    assert result["code"] == "settings_missing"
+    assert [entry["ACTION"] for entry in scheduler.provision_entries()] == [
+        "prepare"
+    ]
+
+
+def test_test_only_never_prepares_or_requires_settings(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="sbatch: Job validation passed (test-only)\n", exit_code=0
+    )
+    request = make_test_only_request()
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    assert scheduler.provision_entries() == []
+    invocations = scheduler.invocations("sbatch")
+    assert len(invocations) == 1
+    assert "--test-only" in invocations[0]["argv"]
+
+
+# ---------------------------------------------------------------------------
+# Scheduler binding, parsing, accounting and transport regressions
+# ---------------------------------------------------------------------------
+
+
+def _load_helper_module():
+    spec = importlib.util.spec_from_file_location(
+        "computemcp_slurm_ops_under_test", str(HELPER)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_real_squeue_rows_pending_reason_multinode_ranges_running_completing_and_unrelated_arrays(
+    scheduler,
+):
+    rows = (
+        "10001\x1fPENDING\x1fgpu-long\x1fjob-pending\x1f{user}\x1f24\x1f1\x1f0:00\x1f"
+        "(Resources)\x1f\x1f2026-12-17T12:00:00\x1f\n"
+        "10002\x1fRUNNING\x1fgpu-long\x1fjob-run\x1f{user}\x1f48\x1f2\x1f0:10\x1fNone\x1f"
+        "gpu[01-02,06]\x1f2026-12-17T12:00:00\x1f\n"
+        "10003\x1fCOMPLETING\x1fgpu-long\x1fjob-comp\x1f{user}\x1f48\x1f2\x1f0:10\x1fNone\x1f"
+        "gpu[01-02],gpu06\x1fN/A\x1f\n"
+        "10004_1\x1fPENDING\x1fgpu-long\x1farray-task\x1f{user}\x1f1\x1f1\x1f0:00\x1f"
+        "(Priority)\x1f\x1fN/A\x1f\n"
+        "10004_[1-9]\x1fPENDING\x1fgpu-long\x1farray-job\x1f{user}\x1f1\x1f1\x1f0:00\x1f"
+        "(Priority)\x1f\x1fN/A\x1f\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v4"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert sorted(by_id) == ["10001", "10002", "10003"]
+    assert by_id["10001"]["reason"] == "Resources"
+    assert by_id["10001"]["nodelist"] is None
+    assert by_id["10001"]["estimated_start"] == "2026-12-17T12:00:00Z"
+    assert by_id["10002"]["nodelist"] == "gpu[01-02,06]"
+    assert by_id["10002"]["reason"] is None
+    assert by_id["10002"]["normalized_state"] == "RUNNING"
+    assert by_id["10002"]["state_class"] == "running"
+    assert by_id["10003"]["nodelist"] == "gpu[01-02],gpu06"
+    assert by_id["10003"]["normalized_state"] == "COMPLETING"
+    assert by_id["10003"]["state_class"] == "running"
+
+    # A valid binding surrounded by unrelated array tasks recovers normally.
+    binding_rows = (
+        "10004_1\x1fPENDING\x1fgpu-debug\x1fother-array\x1f{user}\x1ftok-other\n"
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "10004_[1-9]\x1fPENDING\x1fgpu-debug\x1farray-job\x1f{user}\x1ftok-array\n"
+    ).format(user=USER)
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout=binding_rows, exit_code=0)
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+
+    # A matching managed binding on an array id fails closed, not as a managed
+    # numeric scheduler id.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555_[1-9]\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f"
+            "{user}\x1ftok-abc123\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert result["records"] == []
+    assert scheduler.invocations("sacct") == []
+
+    module = _load_helper_module()
+    assert module.validate_slurm_nodelist("rack[1-2]node[01-02]") == (
+        "rack[1-2]node[01-02]"
+    )
+    for bad in (
+        "gpu[",
+        "gpu[]",
+        "gpu[2-1]",
+        "gpu[1-99999999999999999999]",
+        "gpu[1-2],,gpu3",
+    ):
+        with pytest.raises(module.ParserError):
+            module.validate_slurm_nodelist(bad)
+
+
+def test_squeue_comment_schema_is_bounded_and_versioned():
+    module = _load_helper_module()
+    assert module.SQUEUE_PARSER == "squeue-delimited-v4"
+    assert module.PARSER_VERSIONS["squeue"] == "squeue-delimited-v4"
+    line = (
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1f2026-12-17T12:00:00\x1ftok-abc123\n"
+    ).format(user=USER)
+    rows = module.parse_squeue_rows(line)
+    assert rows[0]["comment"] == "tok-abc123"
+    unmanaged = (
+        "10002\x1fPENDING\x1fgpu-long\x1fjob-two\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+        "2026-12-17T12:00:00\x1f\n"
+    ).format(user=USER)
+    assert module.parse_squeue_rows(unmanaged)[0]["comment"] == ""
+    for bad in (
+        # Legacy schema missing the durable comment column fails closed.
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1f2026-12-17T12:00:00\n",
+        # Overlong comment text.
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1f" + "x" * 257 + "\n",
+        # Extra delimiter attempts to inject fields.
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1ftok\x1fextra\n",
+        # Control character in comment text.
+        "10001\x1fRUNNING\x1fgpu-long\x1fcomputemcp-job-1\x1f{user}\x1f24\x1f1\x1f0:00\x1fNone\x1f"
+        "node1\x1fN/A\x1ftok\x01\n",
+    ):
+        with pytest.raises(module.ParserError):
+            module.parse_squeue_rows(bad.format(user=USER))
+
+
+def test_inspect_jobs_and_diagnose_return_bounded_comment(scheduler):
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "55555\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1f"
+            "node1\x1fN/A\x1ftok-abc123\n"
+            "55556\x1fRUNNING\x1fgpu-debug\x1fjob-other\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1f"
+            "node2\x1fN/A\x1f\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v4"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert by_id["55555"]["comment"] == "tok-abc123"
+    assert by_id["55555"]["job_name"] == "computemcp-job-1"
+    assert by_id["55556"]["comment"] == ""
+    _proc, diag = scheduler.call(
+        inspect_request(
+            "diagnose",
+            {"managed_job_id": "job-1", "scheduler_id": "55555"},
+        )
+    )
+    assert diag["status"] == "ok", diag
+    assert diag["records"][0]["comment"] == "tok-abc123"
+    assert diag["records"][0]["scheduler_id"] == "55555"
+
+
+def test_purged_missing_id_bounded_sacct_fallback_and_failure_codes_distinct(
+    scheduler,
+):
+    terminal_sacct = (
+        "55555|CANCELLED by 1000|gpu-debug|proj|{user}|computemcp-job-1|"
+        "tok-abc123|testcluster|2026-12-17T11:59:00|Unknown|"
+        "2026-12-17T12:01:00\n"
+    ).format(user=USER)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+    )
+
+    # Purged job: squeue single-id nonzero invalid-job response falls back to
+    # bounded own-user accounting instead of exiting as scheduler_unavailable.
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    scheduler.set_behavior("sacct", stdout=terminal_sacct, exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    row = result["records"][0]
+    assert row["state"] == "CANCELLED by 1000"
+    assert row["normalized_state"] == "CANCELLED"
+    assert row["state_class"] == "terminal"
+    assert row["start"] is None
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert len(scheduler.invocations("squeue")) == 1
+    sacct_calls = scheduler.invocations("sacct")
+    assert len(sacct_calls) == 1
+    assert sacct_calls[0]["argv"] == [
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "55555",
+        "-u",
+        USER,
+        "--format=JobID,State,Partition,Account,User,JobName,Comment,"
+        "Cluster,Submit,Start,End",
+        "--local",
+    ]
+
+    # Normal empty output + delayed accounting: no terminal guess.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout="", exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_not_found"
+    assert result["records"] == []
+    assert len(scheduler.invocations("squeue")) == 1
+    assert len(scheduler.invocations("sacct")) == 1
+
+    # Controller outage remains scheduler_unavailable, no accounting call.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Socket timed out on send/recv operation\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "scheduler_unavailable"
+    assert scheduler.invocations("sacct") == []
+
+    # Permission failure is distinct from outage, on both scheduler and
+    # accounting legs.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Permission denied\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "permission_denied"
+    assert scheduler.invocations("sacct") == []
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    scheduler.set_behavior(
+        "sacct",
+        stdout="",
+        stderr="sacct: error: Access denied\n",
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "unavailable"
+    assert result["code"] == "permission_denied"
+    assert len(scheduler.invocations("sacct")) == 1
+
+    # Ambiguous/multiple accounting rows fail closed distinctly.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "squeue",
+        stdout="",
+        stderr="slurm_load_jobs error: Invalid job id specified\n",
+        exit_code=1,
+    )
+    ambiguous_rows = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+        "55555|CANCELLED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|Unknown|Unknown|Unknown\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=ambiguous_rows, exit_code=0)
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "accounting_ambiguous"
+    assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.normalize_scheduler_state("CANCELLED by 1000") == "CANCELLED"
+    assert module.normalize_scheduler_state("CANCELED") == "CANCELLED"
+    assert module.normalize_scheduler_state("CANCELLED+") == "CANCELLED"
+    assert module.scheduler_state_is_terminal("DEADLINE") is True
+    assert module.scheduler_state_is_terminal("BOOT_FAIL") is True
+    assert module.scheduler_state_is_terminal("REVOKED") is True
+    assert module.normalize_scheduler_state("  revoked  ") == "REVOKED"
+    assert module.scheduler_state_is_terminal("Revoked by 1000") is True
+    assert module.scheduler_state_is_terminal("CANCELLED by 1000") is True
+    for nonterminal in (
+        "REQUEUED",
+        "REQUEUE_HOLD",
+        "REQUEUE_FED",
+        "SUSPENDED",
+        "STOPPED",
+        "RESIZING",
+        "SIGNALING",
+        "STAGE_OUT",
+        "SPECIAL_EXIT",
+        "POWER_UP_NODE",
+        "RESV_DEL_HOLD",
+        "CANCELLING",
+    ):
+        assert module.scheduler_state_is_terminal(nonterminal) is False
+        assert module.scheduler_state_class(nonterminal) == "other"
+    assert module.scheduler_state_class("SOMETHING_NEW") == "unknown"
+    assert module.scheduler_state_is_terminal("SOMETHING_NEW") is False
+    assert module.normalize_scheduler_state("") is None
+    assert module.scheduler_state_class(None) == "unknown"
+
+
+def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
+    scheduler,
+):
+    canonical_row = (
+        "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00-05:00|2026-12-17T12:10:00.123456Z|"
+        "2026-12-17T11:59:00|computemcp-job-1|tok-abc123|testcluster\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=canonical_row, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-delimited-v3"
+    row = result["records"][0]
+    assert row["start"] == "2026-12-17T17:00:00Z"
+    assert row["end"] == "2026-12-17T12:10:00.123456Z"
+    assert row["submit"] == "2026-12-17T11:59:00Z"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+    invocation = scheduler.invocations("sacct")[0]
+    assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
+    assert invocation["env"]["TZ"] == "UTC"
+
+    # Cancellation before start with unknown/unparseable times stays unknown,
+    # never affirmative; submit/end identity remain explicit.
+    cancelled = (
+        "12346|CANCELLED by 1000|gpu-debug|proj|{user}|00:01:00|0:15|"
+        "Unknown|not-a-time|2026-12-17T11:59:00.5|computemcp-job-2|"
+        "tok-def456|testcluster\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=cancelled, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-2", "scheduler_id": "12346"},
+        )
+    )
+    assert result["status"] == "ok", result
+    row = result["records"][0]
+    assert row["start"] is None
+    assert row["end"] is None
+    assert row["submit"] == "2026-12-17T11:59:00.5Z"
+    assert row["normalized_state"] == "CANCELLED"
+    assert row["state_class"] == "terminal"
+    assert row["job_name"] == "computemcp-job-2"
+    assert row["comment"] == "tok-def456"
+
+    # Reused numeric IDs retain their distinct submit identities for the
+    # shared verifier to reject ambiguity rather than matching by number alone.
+    reused = (
+        "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
+        "computemcp-job-3|tok-aaa|testcluster\n"
+        "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
+        "2026-12-17T13:00:00|2026-12-17T13:10:00|2026-12-17T12:59:00|"
+        "computemcp-job-4|tok-bbb|testcluster\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacct", stdout=reused, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-3", "scheduler_id": "12347"},
+        )
+    )
+    assert result["status"] == "ok", result
+    assert {
+        (row["job_name"], row["comment"], row["submit"])
+        for row in result["records"]
+    } == {
+        ("computemcp-job-3", "tok-aaa", "2026-12-17T11:59:00Z"),
+        ("computemcp-job-4", "tok-bbb", "2026-12-17T12:59:00Z"),
+    }
+
+    # Accounting fallback without independent submit identity is unavailable,
+    # never an affirmative terminal observation.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior(
+        "sacct",
+        stdout=(
+            "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|"
+            "tok-abc123|testcluster|Unknown|Unknown|"
+            "2026-12-17T12:10:00\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        lifecycle_request(
+            "OBSERVE",
+            managed_job_id="job-1",
+            scheduler_id="55555",
+            correlation_token="tok-abc123",
+            partition="gpu-debug",
+        )
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "accounting_unavailable"
+    assert result["records"] == []
+
+    module = _load_helper_module()
+    assert module.normalize_scheduler_timestamp("2026-03-08T01:30:00-05:00") == (
+        "2026-03-08T06:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-03-08T03:30:00-04:00") == (
+        "2026-03-08T07:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-11-01T01:30:00-04:00") == (
+        "2026-11-01T05:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("2026-11-01T01:30:00-05:00") == (
+        "2026-11-01T06:30:00Z"
+    )
+    assert module.normalize_scheduler_timestamp("1700000000.250000") == (
+        "2023-11-14T22:13:20.250000Z"
+    )
+    for unknown in ("", "Unknown", "N/A", "None", "unparseable", None):
+        assert module.normalize_scheduler_timestamp(unknown) is None
+
+
+def test_known_id_observe_and_cancel_verify_name_token_partition_user_and_refuse_mismatch(
+    scheduler,
+):
+    good_sacct = (
+        "55555|COMPLETED|gpu-debug|proj|{user}|computemcp-job-1|tok-abc123|"
+        "testcluster|2026-12-17T11:59:00|2026-12-17T12:00:00|"
+        "2026-12-17T12:10:00\n"
+    ).format(user=USER)
+    observe = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user=USER,
+    )
+    cancel = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+        site_user=USER,
+    )
+
+    # Positive matching cancellation verifies immediately before scancel.
+    scheduler.set_behavior(
+        "squeue", stdout=BINDING_SQUEUE_LINE.format(user=USER) + "\n"
+    )
+    scheduler.set_behavior("scancel", stdout="", exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "ok", result
+    assert result["code"] == "cancel_requested"
+    scancel_calls = scheduler.invocations("scancel")
+    assert len(scancel_calls) == 1
+    assert scancel_calls[0]["argv"] == ["--clusters=testcluster", "55555"]
+    squeue_calls = scheduler.invocations("squeue")
+    assert len(squeue_calls) == 1
+    assert "--clusters=testcluster" in squeue_calls[0]["argv"]
+
+    # Same number/user/partition but different managed name or comment must
+    # never reach scancel or accounting fallback.
+    bad_rows = (
+        ("55555\x1fPENDING\x1fgpu-debug\x1fforeign-name\x1f{user}\x1ftok-abc123\n").format(
+            user=USER
+        ),
+        ("55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-other\n").format(
+            user=USER
+        ),
+        ("55555\x1fPENDING\x1fgpu-other\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n").format(
+            user=USER
+        ),
+    )
+    for bad_row in bad_rows:
+        scheduler.reset_log()
+        scheduler.set_behavior("squeue", stdout=bad_row, exit_code=0)
+        _proc, result = scheduler.call(observe)
+        assert result["status"] == "inconclusive", (bad_row, result)
+        assert result["code"] == "binding_mismatch"
+        assert result["records"] == []
+        assert scheduler.invocations("scancel") == []
+        assert scheduler.invocations("sacct") == []
+        _proc, result = scheduler.call(cancel)
+        assert result["status"] == "inconclusive", (bad_row, result)
+        assert result["code"] == "binding_mismatch"
+        assert scheduler.invocations("scancel") == []
+
+    # Expected site user must match the authenticated helper user.
+    scheduler.reset_log()
+    wrong_user = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        site_user="someone-else",
+    )
+    _proc, result = scheduler.call(wrong_user)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "site_user_mismatch"
+    assert scheduler.invocations() == []
+
+    # Duplicate contradictory rows for one scheduler id fail closed.
+    scheduler.reset_log()
+    duplicate_rows = (
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+        "55555\x1fRUNNING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=duplicate_rows, exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "ambiguous_binding"
+    assert scheduler.invocations("scancel") == []
+
+    # Stale/foreign accounting metadata (cluster mismatch) fails closed and
+    # never invokes scancel.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    foreign = good_sacct.replace("|testcluster|", "|foreigncluster|")
+    scheduler.set_behavior("sacct", stdout=foreign, exit_code=0)
+    _proc, result = scheduler.call(cancel)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "binding_mismatch"
+    assert scheduler.invocations("scancel") == []
+
+    # Matching accounting fallback verifies and returns canonical identity.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=good_sacct, exit_code=0)
+    _proc, result = scheduler.call(observe)
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-binding-v3"
+    row = result["records"][0]
+    assert row["scheduler_id"] == "55555"
+    assert row["cluster"] == "testcluster"
+    assert row["job_name"] == "computemcp-job-1"
+    assert row["comment"] == "tok-abc123"
+
+    # Missing binding fields are rejected without any scheduler call.
+    scheduler.reset_log()
+    missing = lifecycle_request(
+        "CANCEL",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        partition="gpu-debug",
+    )
+    _proc, result = scheduler.call(missing)
+    assert result["status"] == "rejected"
+    assert result["code"] == "missing_required_filter"
+    assert scheduler.invocations() == []
+
+
+def test_runner_warning_before_and_after_valid_id_multiple_ids_noisy_stderr_backpressure_timeout_single_sbatch(
+    scheduler,
+):
+    request = submit_request()
+
+    # stderr warnings before/after the single valid stdout id are sanitized
+    # separately and never corrupt the acknowledgment.
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr="warning: wrapper init\n12346;fake\nwarning: wrapper done\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["code"] == "submitted"
+    assert result["records"][0]["scheduler_id"] == "12345"
+    assert result["records"][0]["diagnostics"] == [
+        "warning: wrapper init",
+        "12346;fake",
+        "warning: wrapper done",
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Multiple stdout IDs conflict and are never retried.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n12346;testcluster\n",
+        stderr="warning: noisy\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_ack_malformed"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Noisy stderr under backpressure is drained concurrently with stdout and
+    # bounded without losing the valid stdout ack.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="12345;testcluster\n",
+        stderr_repeat=120000,
+        stderr_char="w",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request, timeout=30)
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "12345"
+    diagnostics = result["records"][0]["diagnostics"]
+    assert diagnostics and len(diagnostics) <= 10
+    assert all(len(line) <= 240 for line in diagnostics)
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Timeout still returns no parseable ack and executes sbatch exactly once.
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", delay=30, exit_code=0)
+    _proc, result = scheduler.call(request, timeout=20)
+    assert result["status"] == "timeout", result
+    assert result["code"] == "timeout"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_inspection_warning_success_and_malformed_ack_no_retry(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "sinfo",
+        stdout=SINFO_OUTPUT,
+        stderr="sinfo: warning: site wrapper notice\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    assert result["records"][0]["partition"] == "gpu-long"
+    assert len(scheduler.invocations("sinfo")) == 1
+
+    # Malformed stdout ack with warning stderr remains inconclusive and is not
+    # retried.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="Submitted batch job 12345\n",
+        stderr="warning: harmless\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_ack_malformed"
+    assert result["records"] == []
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_test_only_estimate_parsed_absent_unparseable_and_diagnostics(
+    scheduler,
+):
+    import datetime
+
+    expected_epoch = int(
+        datetime.datetime(
+            2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+        ).timestamp()
+    )
+
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T12:00:00\n",
+        stderr="sbatch: warning: test-only wrapper notice\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] == expected_epoch
+    assert record["estimate_status"] == "parsed"
+    assert record["diagnostics"] == [
+        "sbatch: warning: test-only wrapper notice"
+    ]
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Explicit non-UTC offset in documented output is normalized at the
+    # boundary and preserves the same instant.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at 2026-12-17T07:00:00-05:00\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["estimated_start"] == expected_epoch
+    assert result["records"][0]["estimate_status"] == "parsed"
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job validation passed (test-only)\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] is None
+    assert record["estimate_status"] == "absent"
+    assert record["diagnostics"] == []
+
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="sbatch: Job 4242 to start at not-a-time\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["estimated_start"] is None
+    assert record["estimate_status"] == "unparseable"
+
+
+def test_test_only_estimate_parsed_from_sanitized_stderr(scheduler):
+    import datetime
+
+    expected_epoch = int(
+        datetime.datetime(
+            2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc
+        ).timestamp()
+    )
+    # Slurm 22.05/23.02/24.05 emit the --test-only estimate on stderr while
+    # stdout stays empty.  Control characters are sanitized before parsing.
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: warning: site hook notice\n"
+            "sbatch: Job 4242 to start at \x1b[31m"
+            "2026-12-17T12:00:00\x1b[0m\n"
+        ),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "ok", result
+    assert result["code"] == "test_passed"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["estimated_start"] == expected_epoch
+    assert record["estimate_status"] == "parsed"
+    assert any("site hook notice" in line for line in record["diagnostics"])
+    for line in record["diagnostics"]:
+        assert "\x1b" not in line
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "sbatch: error: allocation failure: Requested node configuration is not available\n",
+        "sbatch: error: unusual site policy message\n",
+    ],
+)
+def test_test_only_nonzero_exit_is_always_rejected(scheduler, stderr):
+    scheduler.set_behavior(
+        "sbatch", stdout="", stderr=stderr, exit_code=1
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["exit_status"] == 1
+    assert record["diagnostics"]
+    assert len(scheduler.invocations("sbatch")) == 1
+    assert [
+        inv for inv in scheduler.invocations("sbatch") if "--test-only" not in inv["argv"]
+    ] == []
+
+
+def test_test_only_signaled_exit_is_uncertain_not_rejected(scheduler):
+    scheduler.set_behavior(
+        "sbatch", signal=int(signal.SIGKILL), stderr="partial site message\n"
+    )
+    _proc, result = scheduler.call(make_test_only_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "submit_outcome_uncertain"
+    record = result["records"][0]
+    assert record["submitted"] is False
+    assert record["exit_status"] < 0
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_submit_allocation_failure_diagnostic_is_rejected(scheduler):
+    scheduler.set_behavior(
+        "sbatch",
+        stdout="",
+        stderr=(
+            "sbatch: error: allocation failure: "
+            "Requested node configuration is not available\n"
+        ),
+        exit_code=1,
+    )
+    _proc, result = scheduler.call(submit_request())
+    assert result["status"] == "rejected", result
+    assert result["code"] == "scheduler_rejected"
+    assert any(
+        "allocation failure" in line
+        for line in result["records"][0]["diagnostics"]
+    )
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_scheduler_children_use_configured_site_path_and_slurm_conf(
+    scheduler, tmp_path
+):
+    site_a = tmp_path / "site-a"
+    site_b = tmp_path / "site-b"
+    site_a.mkdir()
+    site_b.mkdir()
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"}),
+        env_extra={
+            "COMPUTEMCP_SLURM_PATH": f"{site_a}:{site_b}",
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    assert result["status"] == "ok", result
+    invocation = scheduler.invocations("sinfo")[0]
+    assert invocation["env"] == {
+        "PATH": (
+            f"{scheduler.bin_dir}:{site_a}:{site_b}:"
+            "/usr/local/bin:/usr/bin:/bin"
+        ),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "HOME": pwd.getpwuid(os.getuid()).pw_dir,
+        "SLURM_CONF": "/etc/slurm/site-slurm.conf",
+    }
+    # The hostile inherited SLURM_CONF value never reaches the child.
+    assert invocation["env"]["SLURM_CONF"] != "/nonexistent/slurm.conf"
+    assert not any(
+        key.startswith("COMPUTEMCP_") for key in invocation["env"]
+    )
+
+
+def test_scheduler_children_reject_invalid_site_path_or_conf(scheduler, tmp_path):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    for extra in (
+        {"COMPUTEMCP_SLURM_PATH": "relative/path"},
+        {"COMPUTEMCP_SLURM_PATH": "/opt/a:/opt/b"},
+        {"COMPUTEMCP_SLURM_CONF": "relative.conf"},
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra=extra,
+        )
+        assert result["status"] == "unavailable", (extra, result)
+        assert result["code"] == "tool_path_invalid", (extra, result)
+        assert scheduler.invocations("sinfo") == []
+
+
+def test_bundle_provision_child_gets_configured_path_conf_and_home(
+    scheduler, tmp_path
+):
+    site = tmp_path / "site"
+    site.mkdir()
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    _proc, result = scheduler.call(
+        submit_request(),
+        env_extra={
+            "COMPUTEMCP_SLURM_PATH": str(site),
+            "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
+        },
+    )
+    assert result["status"] == "ok", result
+    entries = scheduler.provision_entries()
+    assert [entry["ACTION"] for entry in entries] == ["prepare"]
+    env = entries[0]["env"]
+    assert env["PATH"] == (
+        f"{scheduler.bin_dir}:{site}:/usr/local/bin:/usr/bin:/bin"
+    )
+    assert env["SLURM_CONF"] == "/etc/slurm/site-slurm.conf"
+    assert env["HOME"] == pwd.getpwuid(os.getuid()).pw_dir
+
+
+def test_federation_cluster_scopes_sacct_and_known_id_fallback(scheduler):
+    accepted = BINDING_SACCT_LINE.format(user=USER) + "\n"
+    # Recovery by binding with no scheduler id scopes both squeue and sacct.
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=accepted, exit_code=0)
+    _proc, result = scheduler.call(
+        _observe_binding_request(cluster="testcluster")
+    )
+    assert result["status"] == "ok", result
+    squeue_calls = scheduler.invocations("squeue")
+    sacct_calls = scheduler.invocations("sacct")
+    assert "--clusters=testcluster" in squeue_calls[0]["argv"]
+    assert sacct_calls[0]["argv"][-1] == "--clusters=testcluster"
+
+    # Known-id accounting fallback must also be scoped to the same cluster.
+    scheduler.reset_log()
+    scheduler.set_behavior("squeue", stdout="", exit_code=0)
+    scheduler.set_behavior("sacct", stdout=accepted, exit_code=0)
+    request = lifecycle_request(
+        "OBSERVE",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        correlation_token="tok-abc123",
+        partition="gpu-debug",
+        cluster="testcluster",
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    campo = scheduler.invocations("sacct")[0]["argv"]
+    assert campo[-1] == "--clusters=testcluster"
+    assert "--clusters=testcluster" in scheduler.invocations("squeue")[0]["argv"]
+
+
+def test_inspect_hidden_partition_and_hidden_partition_job_with_fake_slurm(
+    tmp_path, fake_slurm_env
+):
+    """INSPECT requests sinfo -a and squeue --all so hidden queues stay visible."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    script = tmp_path / "hidden.sh"
+    script.write_text("#!/bin/bash\ntrue\n", encoding="utf-8")
+    submitted = env.submit(
+        script, "--partition", "secret", "--job-name", "hidden-job"
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    job_id = submitted.stdout.strip().split(";", 1)[0]
+
+    # Helper children run with a clean environment; wrap the fake tools so the
+    # per-test fake cluster state reaches them without changing the helper.
+    tools = tmp_path / "wrapper-tools"
+    tools.mkdir()
+    exports = "\n".join(
+        (
+            f"export FAKE_SLURM_STATE={_sh_quote(str(env.state_dir))}",
+            f"export FAKE_SLURM_LOG={_sh_quote(str(env.log_path))}",
+            f"export FAKE_SLURM_CLUSTER={_sh_quote(env.cluster)}",
+            f"export FAKE_SLURM_CONFIG={_sh_quote(str(env.config_path))}",
+        )
+    )
+    for name in ("sinfo", "squeue"):
+        wrapper = tools / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            + exports
+            + f"\nexec {_sh_quote(sys.executable)} "
+            + f"{_sh_quote(str(env.module_path))} {name} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+    helper_env = {
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+    }
+
+    def call(request):
+        proc = subprocess.run(
+            [sys.executable, str(HELPER)],
+            input=json.dumps(request).encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            env=helper_env,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        return json.loads(proc.stdout.decode("utf-8").splitlines()[0])
+
+    partitions = call(inspect_request("partitions"))
+    assert partitions["status"] == "ok", partitions
+    assert [row["partition"] for row in partitions["records"]] == ["secret"]
+
+    jobs = call(inspect_request("jobs"))
+    assert jobs["status"] == "ok", jobs
+    assert [row["scheduler_id"] for row in jobs["records"]] == [job_id]
+    assert jobs["records"][0]["partition"] == "secret"
+
+
+def _sh_quote(value):
+    return "'" + str(value).replace("'", "'\\''") + "'"
+
+
+# ---------------------------------------------------------------------------
+# Packaging / manifest / wheel integration (T04)
+# ---------------------------------------------------------------------------
+
+
+def test_bundle_manifest_matches_helper_capabilities_and_files():
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    assert manifest["helper"] == HELPER.name
+    assert manifest["helper_protocol"] == 1
+    assert manifest["renderer_revision"] == RENDERER_REVISION
+    assert manifest["operations"] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    ]
+    actual_files = {
+        path.name for path in BUNDLE_DIR.iterdir() if path.is_file()
+    }
+    assert set(manifest["files"]) == actual_files
+    for helper_file in REQUIRED_BUNDLE_FILES:
+        assert helper_file in actual_files
+    caps = subprocess.run(
+        [sys.executable, str(HELPER), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0, caps.stderr
+    payload = json.loads(caps.stdout)
+    assert payload["renderer_revision"] == manifest["renderer_revision"]
+    assert payload["protocol_version"] == manifest["helper_protocol"]
+    assert payload["operations"] == manifest["operations"]
+    assert payload["inspect_kinds"] == manifest["inspect_kinds"]
+    assert payload["parser_version"] == manifest["parser_version"]
+    assert payload["parser_versions"] == manifest["parser_versions"]
+    assert payload["managed_binding_v1"] == manifest["managed_binding_v1"]
+    assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
+    assert payload["test_only_estimate"] == manifest["test_only_estimate"]
+
+
+def test_bundle_loader_includes_helper_and_manifest_with_required_files():
+    from compute_mcp.bundle import load_bundle
+
+    contents = load_bundle("computemcp-container")
+    names = {name for name, _ in contents.files}
+    assert "computemcp-slurm-ops.py" in names
+    assert "bundle-manifest.json" in names
+    for helper_file in REQUIRED_BUNDLE_FILES:
+        assert helper_file in names
+    assert len(contents.digest) == 64
+    helper_data = dict(contents.files)
+    if len(helper_data["computemcp-slurm-ops.py"]) > 0:
+        assert b"PROTOCOL_VERSION = 1" in helper_data[
+            "computemcp-slurm-ops.py"
+        ]
+
+
+def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
+    pytest.importorskip("setuptools")
+    pytest.importorskip("wheel")
+    root = tmp_path / "wheel-src"
+    root.mkdir()
+    shutil.copy2(REPO / "pyproject.toml", root / "pyproject.toml")
+    shutil.copytree(
+        REPO / "src",
+        root / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+    wheel_dir = root / "dist"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            str(root),
+            "--no-deps",
+            "--no-build-isolation",
+            "--wheel-dir",
+            str(wheel_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr[-1000:]
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    assert len(wheels) == 1
+    with zipfile.ZipFile(wheels[0]) as archive:
+        names = set(archive.namelist())
+    base = "compute_mcp/bundles/computemcp-slurm/"
+    for helper in REQUIRED_BUNDLE_FILES + ("computemcp-slurm-ops.py",):
+        assert base + helper in names, (helper, sorted(names))
+    assert base + "bundle-manifest.json" in names
+
+
+def test_slm1_partition_list_pipe_name_and_row_isolation(scheduler):
+    rows = (
+        "10001\x1fPENDING\x1fgpu,cpu\x1fname|with|pipes\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+        "2026-12-17T12:00:00\x1f\n"
+        "malformed-row-with-three-fields\n"
+        "10002\x1fRUNNING\x1fgpu\x1fjob-two\x1f{user}\x1f4\x1f1\x1f0:05\x1fNone\x1fnode1\x1fN/A\x1fcomment|also\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "squeue-delimited-v4"
+    by_id = {row["scheduler_id"]: row for row in result["records"]}
+    assert sorted(by_id) == ["10001", "10002"]
+    assert by_id["10001"]["partition"] == "gpu,cpu"
+    assert by_id["10001"]["job_name"] == "name|with|pipes"
+    assert by_id["10002"]["comment"] == "comment|also"
+    assert result["warnings"] == ["skipped_malformed_squeue_row_2"]
+
+    # A page consisting only of malformed rows still fails closed.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "10001\x1fPENDING\x1fgpu\x1fname\x1f{user}\x1f1\x1f1\x1f0:00\x1fNone\x1fnode\x1fN/A\x1ftok\x1fextra\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+    # A malformed row that names a managed job fails closed even beside a
+    # valid unrelated row.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "10001\x1fPENDING\x1fgpu,cpu\x1fjob-one\x1f{user}\x1f24\x1f1\x1f0:00\x1f(Resources)\x1f\x1f"
+            "2026-12-17T12:00:00\x1f\n"
+            "bad-managed-row\x1fcomputemcp-job-1\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+def test_short_protected_scheduler_id_does_not_overmark_other_rows(
+    scheduler,
+):
+    rows = (
+        "42\x1fRUNNING\x1fgpu-debug\x1fjob-x\x1f{user}\x1f4\x1f1\x1f1:42\x1fNone\x1fnode1\x1f2026-12-17T12:42:00\x1f\n"
+        "420_1\x1fPENDING\x1fgpu-debug\x1fjob-y\x1f{user}\x1f4\x1f1\x1f0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+        "99999\x1fPENDING\x1fgpu-debug\x1fjob-z\x1f{user}\x1fbad\x1f1\x1f0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+    ).format(user=USER)
+    scheduler.set_behavior("squeue", stdout=rows, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
+    assert result["status"] == "ok", result
+    assert [row["scheduler_id"] for row in result["records"]] == ["42"]
+    assert result["warnings"] == ["skipped_malformed_squeue_row_3"]
+
+    # An array row whose id genuinely prefixes the protected id must still
+    # fail closed when malformed.
+    scheduler.set_behavior(
+        "squeue",
+        stdout=(
+            "42_1\x1fPENDING\x1fgpu-debug\x1fjob-y\x1f{user}\x1fbad\x1f1\x1f"
+            "0:04\x1fNone\x1f\x1f2026-12-17T12:42:00\x1f\n"
+        ).format(user=USER),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"scheduler_id": "42"})
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+def test_slm1_binding_skips_unrelated_bad_row_but_protects_managed_row(
+    scheduler,
+):
+    good_binding = BINDING_SQUEUE_LINE.format(user=USER)
+    scheduler.set_behavior(
+        "squeue",
+        stdout="broken-row\n" + good_binding + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "ok", result
+    assert result["records"][0]["scheduler_id"] == "55555"
+
+    # A malformed row that carries the managed name/token/id must fail closed
+    # even when a valid unrelated managed row is present.
+    bad_managed = (
+        "55555\x1fPENDING\x1fgpu-debug\x1fcomputemcp-job-1\x1f{user}\x1ftok-abc123\x1fEXTRA\n"
+    ).format(user=USER)
+    scheduler.set_behavior(
+        "squeue", stdout=good_binding + "\n" + bad_managed, exit_code=0
+    )
+    _proc, result = scheduler.call(_observe_binding_request())
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+
+def test_slm2_node_state_suffixes_gres_parentheses_and_projection_parity(
+    scheduler,
+):
+    module = _load_helper_module()
+    raw, gpus, total = module.parse_gres("gpu:a100:4(S:0,2),gpu:2")
+    assert raw == "gpu:a100:4(S:0,2),gpu:2"
+    assert gpus == [{"type": "a100", "count": 4}, {"type": None, "count": 2}]
+    assert total == 6
+    assert module.parse_gres("gpu:a100:4(S:0,2)") == (
+        "gpu:a100:4(S:0,2)",
+        [{"type": "a100", "count": 4}],
+        4,
+    )
+    assert module.parse_features("gpu,nvlink(foo,bar)") == [
+        "gpu",
+        "nvlink(foo,bar)",
+    ]
+    for raw_state, state, flag, expect_unavailable in (
+        ("idle*", "idle", "not_responding", True),
+        ("idle~", "idle", "powered_off", True),
+        ("idle#", "idle", "powering_up", True),
+        ("idle!", "idle", "pending_power_down", True),
+        ("idle%", "idle", "powering_down", True),
+        ("idle$", "idle", "maintenance", True),
+        ("idle@", "idle", "pending_reboot", True),
+        ("idle^", "idle", "reboot_issued", True),
+        ("mixed-", "mixed", "planned", False),
+        ("mixed?", "mixed", "degraded", False),
+        ("down?", "down", "degraded", True),
+        ("allocated+", "allocated", "completing", False),
+        ("ALLOC+", "allocated", "completing", False),
+        ("mixed+drain", "mixed", "drain", True),
+    ):
+        parsed_state, flags, unavailable = module.normalize_node_state(
+            raw_state
+        )
+        assert parsed_state == state
+        assert flag in flags
+        assert unavailable is expect_unavailable
+    for raw_state, state in (
+        ("PLANNED", "planned"),
+        ("PLND", "planned"),
+        ("DEGRADED", "degraded"),
+        ("DEG", "degraded"),
+    ):
+        parsed_state, flags, unavailable = module.normalize_node_state(
+            raw_state
+        )
+        assert parsed_state == state
+        assert flags == []
+        assert unavailable is False
+    for malformed in (
+        "ALLOCATED++",
+        "+",
+        "++",
+        "+allocated",
+        "",
+        "   ",
+    ):
+        with pytest.raises(module.ParserError):
+            module.normalize_node_state(malformed)
+
+    sinfo = (
+        "n1|gpu|up|01:00:00|1|idle%|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n2|gpu|up|01:00:00|1|mixed@|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n3|gpu|up|01:00:00|1|mixed-|96|256000|gpu:a100:4(S:0,2)|gpu\n"
+        "n4|gpu|up|01:00:00|1|down*|96|256000|(null)|gpu\n"
+        "n5|gpu|up|01:00:00|1|ALLOCATED+|96|256000|(null)|gpu\n"
+    )
+    scheduler.set_behavior("sinfo", stdout=sinfo, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu"})
+    )
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sinfo-delimited-v2"
+    by_node = {row["node"]: row for row in result["records"]}
+    assert by_node["n1"]["state_flags"] == ["powering_down"]
+    assert by_node["n1"]["unavailable"] is True
+    assert by_node["n2"]["state_flags"] == ["pending_reboot"]
+    assert by_node["n2"]["unavailable"] is True
+    assert by_node["n3"]["state_flags"] == ["planned"]
+    assert by_node["n3"]["unavailable"] is False
+    assert by_node["n4"]["state_flags"] == ["not_responding"]
+    assert by_node["n4"]["unavailable"] is True
+    assert by_node["n5"]["state"] == "allocated"
+    assert by_node["n5"]["state_flags"] == ["completing"]
+    assert by_node["n5"]["unavailable"] is False
+    assert by_node["n1"]["partition_node_count"] == 5
+    assert by_node["n1"]["gpus"] == [{"type": "a100", "count": 4}]
+    assert by_node["n1"]["gres"] == "gpu:a100:4(S:0,2)"
+
+    from compute_mcp.slurm_inspect import _validate_partition_records
+
+    projected = _validate_partition_records(result["records"])
+    assert [row.node for row in projected] == ["n1", "n2", "n3", "n4", "n5"]
+    assert projected[0].state_flags == ("powering_down",)
+    assert projected[2].unavailable is False
+    assert projected[3].state_flags == ("not_responding",)
+
+
+def test_sinfo_allocated_plus_row_isolation_and_partition_node_counts(
+    scheduler,
+):
+    module = _load_helper_module()
+    stdout = (
+        "n1|gpu|up|01:00:00|1|ALLOCATED+|96|256000||gpu\n"
+        "bad-row\n"
+        "n2|gpu|up|01:00:00|1|ALLOC+|96|256000||gpu\n"
+        "n3|cpu|up|01:00:00|1|idle|64|128000||\n"
+    )
+    rows = module.parse_sinfo_rows(stdout)
+    by_node = {row["node"]: row for row in rows}
+    assert by_node["n1"]["state"] == "allocated"
+    assert by_node["n1"]["state_flags"] == ["completing"]
+    assert by_node["n1"]["unavailable"] is False
+    assert by_node["n1"]["partition_node_count"] == 2
+    assert by_node["n2"]["state_flags"] == ["completing"]
+    assert by_node["n2"]["partition_node_count"] == 2
+    assert by_node["n3"]["partition_node_count"] == 1
+
+    scheduler.set_behavior("sinfo", stdout=stdout, exit_code=0)
+    _proc, result = scheduler.call(inspect_request("discover_partitions"))
+    assert result["status"] == "ok", result
+    assert result["warnings"] == ["skipped_malformed_sinfo_row_2"]
+    by_node = {row["node"]: row for row in result["records"]}
+    assert by_node["n1"]["state"] == "allocated"
+    assert by_node["n1"]["state_flags"] == ["completing"]
+    assert by_node["n1"]["partition_node_count"] == 2
+    assert by_node["n2"]["partition_node_count"] == 2
+    assert by_node["n3"]["partition_node_count"] == 1
+
+    warnings = []
+    with pytest.raises(module.ParserError):
+        module.parse_sinfo_rows("bad\nworse\n", warnings=warnings)
+    assert warnings == [
+        "skipped_malformed_sinfo_row_1",
+        "skipped_malformed_sinfo_row_2",
+    ]
+    valid = "n1|gpu|up|01:00:00|1|idle|96|256000||\n"
+    with pytest.raises(module.ParserError):
+        module.parse_sinfo_rows(
+            valid + "n1|gpu|up|01:00:00|1|mixed|96|256000||\n"
+        )
+
+
+def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
+    scheduler,
+):
+    stdout = (
+        "{user}|proj|gpu-long|normal,debug|normal|\n"
+        "{user}|proj2|gpu-long|normal|normal|(null)\n"
+        "{user}|proj3|gpu-long|normal|normal|unlimited\n"
+        "{user}|proj4|gpu-long|normal|normal|0\n"
+    ).format(user=USER)
+    scheduler.set_behavior("sacctmgr", stdout=stdout, exit_code=0)
+    _proc, result = scheduler.call(
+        inspect_request("own_associations", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "ok", result
+    by_account = {row["account"]: row for row in result["records"]}
+    assert set(by_account) == {"proj", "proj2", "proj3", "proj4"}
+    assert by_account["proj"]["qos"] == "normal,debug"
+    assert by_account["proj"]["max_nodes"] is None
+    assert by_account["proj"]["max_nodes_unlimited"] is True
+    for account in ("proj2", "proj3"):
+        assert by_account[account]["max_nodes"] is None
+        assert by_account[account]["max_nodes_unlimited"] is True
+    assert by_account["proj4"]["max_nodes"] == 0
+    assert by_account["proj4"]["max_nodes_unlimited"] is False
+
+
+# ---------------------------------------------------------------------------
+# Helper hardening regressions
+# ---------------------------------------------------------------------------
+
+
+def _allocation_args(argv):
+    return [
+        arg
+        for arg in argv
+        if arg.startswith("--")
+        and arg[2:].split("=", 1)[0]
+        not in ("job-name", "comment", "parsable")
+    ]
+
+
+def _submit_with_argv(scheduler, mutate, *, mutate_settings=None):
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["sbatch_argv"] = mutate(list(request["sbatch_argv"]))
+    request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        _allocation_args(request["sbatch_argv"])
+    )
+    if mutate_settings is not None:
+        mutate_settings(request["settings"])
+    return request
+
+
+def test_job15_submit_reserves_sbatch_budget_inside_timeout(scheduler):
+    (scheduler.root / "prepare_sleep").write_text("11", encoding="utf-8")
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        submit_request(timeout_s=12), timeout=30
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prepare_failed"
+    assert result["records"][0]["status"] == "timeout"
+    assert elapsed < 8.0, elapsed
+    assert scheduler.invocations("sbatch") == []
+    (scheduler.root / "prepare_sleep").unlink()
+
+    # A slow-but-successful prepare still leaves the reserved sbatch share;
+    # the overall helper wall clock stays within timeout_s plus kill grace.
+    (scheduler.root / "prepare_sleep").write_text("1.5", encoding="utf-8")
+    scheduler.set_behavior("sbatch", delay=10.5, exit_code=0)
+    started = time.monotonic()
+    _proc, result = scheduler.call(
+        submit_request(timeout_s=12), timeout=30
+    )
+    elapsed = time.monotonic() - started
+    assert result["status"] == "timeout", result
+    assert result["code"] == "timeout"
+    assert elapsed < 17.0, elapsed
+    assert len(scheduler.invocations("sbatch")) == 1
+
+
+def test_pol9_submit_constraints_bind_plan_allocation(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;testcluster\n", exit_code=0
+    )
+
+    def request_with(constraints=None, **overrides):
+        request = submit_request(**overrides)
+        request["partition"] = overrides.get("partition", "gpu-long")
+        request["constraints"] = dict(
+            TEST_CONSTRAINTS if constraints is None else constraints
+        )
+        return request
+
+    _proc, result = scheduler.call(request_with())
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    bad_constraints = (
+        {"account": "other"},
+        {"qos": "other"},
+        {"partition": "other-partition"},
+        {"time_minutes": 20},
+        {"nodes": 2},
+        {"cpus_per_node": 12},
+        {"gpus_per_node": 0},
+        {"mem_mib_per_node": 32000},
+    )
+    for mutation in bad_constraints:
+        scheduler.reset_log()
+        constraints = {**TEST_CONSTRAINTS, **mutation}
+        request = request_with(constraints=constraints)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (mutation, result)
+        assert result["code"] == "constraint_mismatch", (mutation, result)
+        assert scheduler.invocations("sbatch") == []
+
+    # Site-default constraints use the same binding and must match the flags.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="12346;testcluster\n", exit_code=0
+    )
+    site_argv = _replace_option(
+        _replace_option(submit_request()["sbatch_argv"], "account", None),
+        "qos",
+        None,
+    )
+    site_constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "qos": None,
+        "use_site_account": True,
+        "use_site_qos": True,
+    }
+    request = submit_request(
+        argv=site_argv,
+        use_site_account=True,
+        use_site_qos=True,
+        partition="gpu-long",
+        constraints=site_constraints,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    scheduler.reset_log()
+    mismatched_site = dict(site_constraints)
+    mismatched_site["use_site_account"] = False
+    mismatched_site["account"] = "proj"
+    request = submit_request(
+        argv=site_argv,
+        use_site_account=True,
+        use_site_qos=True,
+        partition="gpu-long",
+        constraints=mismatched_site,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_pol9_submit_compares_partition_and_frozen_render_args(scheduler):
+    partition_mismatch = submit_request(partition="other-partition")
+    _proc, result = scheduler.call(partition_mismatch)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    missing_render = submit_request()
+    scheduler._managed_defaults(missing_render)
+    missing_render["settings"]["COMPUTEMCP_SBATCH_ARGS"] = ""
+    _proc, result = scheduler.call(missing_render)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    for old, new in (
+        ("--account=proj", "--account=other"),
+        ("--partition=gpu-long", "--partition=other"),
+        ("--qos=normal", "--qos=other"),
+    ):
+        scheduler.reset_log()
+        request = submit_request()
+        scheduler._managed_defaults(request)
+        expected = request["settings"]["COMPUTEMCP_SBATCH_ARGS"]
+        assert old in expected
+        request["settings"]["COMPUTEMCP_SBATCH_ARGS"] = expected.replace(
+            old, new
+        )
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (old, result)
+        assert result["code"] == "constraint_mismatch", (old, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+def test_pol9_submit_binds_multiplying_options_and_resources(scheduler):
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+
+    # ntasks-per-node multiplies cpus-per-task: 32 * 24 != 24.
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "ntasks-per-node", "--ntasks-per-node=32"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    # Compensating cpus-per-task * ntasks-per-node equals the plan CPUs.
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            _replace_option(argv, "ntasks-per-node", "--ntasks-per-node=2"),
+            "cpus-per-task",
+            "--cpus-per-task=12",
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --exclusive must match COMPUTEMCP_EXCLUSIVE.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--exclusive"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: argv + ["--exclusive"],
+        mutate_settings=lambda settings: settings.__setitem__(
+            "COMPUTEMCP_EXCLUSIVE", "true"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --mincpus raises the effective CPU request above the plan.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--mincpus=64"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+    # --cpus-per-gpu is multiplied by GPUs per node, not treated as CPUs/node.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "cpus-per-task", "--cpus-per-gpu=12"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "cpus-per-task", "--cpus-per-gpu=24"
+        ),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+
+    # --mem-per-cpu multiplies by effective CPUs per node.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(argv, "mem", "--mem-per-cpu=2000M"),
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+    # threads-per-core is bound to frozen render args and validated as an int.
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--threads-per-core=2"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sbatch")
+    scheduler.reset_log()
+    request = _submit_with_argv(
+        scheduler, lambda argv: argv + ["--threads-per-core=abc"]
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+
+
+def test_nit7_submit_requires_canonical_job_name(scheduler):
+    missing = submit_request()
+    scheduler._managed_defaults(missing)
+    missing["sbatch_argv"] = _replace_option(
+        missing["sbatch_argv"], "job-name", None
+    )
+    missing["settings"]["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        _allocation_args(missing["sbatch_argv"])
+    )
+    _proc, result = scheduler.call(missing)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+    wrong = _submit_with_argv(
+        scheduler,
+        lambda argv: _replace_option(
+            argv, "job-name", "--job-name=computemcp-other"
+        ),
+    )
+    _proc, result = scheduler.call(wrong)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_pol14_attach_detach_verify_frozen_settings_and_reject_hooks(scheduler):
+    scheduler.set_behavior("sbatch", stdout="9001;site\n", exit_code=0)
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["settings"]["COMPUTEMCP_PROVISION_ENV"] = (
+        "source /etc/profile.d/modules.sh\nmodule load apptainer"
+    )
+    request["settings"]["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = (
+        "module load openmpi/4.1\nmodule load apptainer"
+    )
+    request["settings"]["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    setup_digest = "sha256:" + hashlib.sha256(
+        json.dumps(
+            {
+                "stage": "login",
+                "hooks": request["settings"][
+                    "COMPUTEMCP_PROVISION_ENV"
+                ].split("\n"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    request["settings"]["COMPUTEMCP_BUILD_SETUP_DIGEST"] = setup_digest
+    manifest_path = (
+        Path(request["settings"]["COMPUTEMCP_IMAGE_DIR"]) / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["build_setup_digest"] = setup_digest
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    settings = request["settings"]
+
+    def attach(settings_obj, request_id):
+        return scheduler.call(
+            {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "op": "ATTACH",
+                "plan_digest": PLAN_DIGEST,
+                "managed_job_id": "job-1",
+                "scheduler_id": "9001",
+                "correlation_token": "tok-abc123",
+                "rounded_walltime_minutes": None,
+                "settings": settings_obj,
+                "settings_path": request["settings_path"],
+                "timeout_s": 10,
+            }
+        )
+
+    def detach(settings_obj, request_id):
+        return scheduler.call(
+            {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "op": "DETACH",
+                "plan_digest": PLAN_DIGEST,
+                "managed_job_id": "job-1",
+                "scheduler_id": "9001",
+                "correlation_token": "tok-abc123",
+                "rounded_walltime_minutes": None,
+                "settings": settings_obj,
+                "settings_path": request["settings_path"],
+                "timeout_s": 10,
+            }
+        )
+
+    _proc, result = attach(copy.deepcopy(settings), "attach-ok")
+    assert result["status"] == "ok", result
+    assert result["code"] == "attached"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_PROVISION_ENV"] = "touch /tmp/forged-hook"
+    _proc, result = attach(forged, "attach-forged-login-hook")
+    assert result["status"] == "rejected", result
+    assert result["code"] == "invalid_settings"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = "touch /tmp/forged-hook"
+    _proc, result = attach(forged, "attach-forged-hook")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_CPUS_PER_NODE"] = "8"
+    _proc, result = attach(forged, "attach-forged-field")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+
+    _proc, result = detach(copy.deepcopy(settings), "detach-ok")
+    assert result["status"] == "ok", result
+    assert result["code"] == "detached"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+    forged = copy.deepcopy(settings)
+    forged["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = "touch /tmp/forged-compute"
+    _proc, result = detach(forged, "detach-forged-hook")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+    # Tampering with the on-disk frozen file is also rejected on DETACH.
+    settings_file = Path(request["settings_path"])
+    original = settings_file.read_text(encoding="utf-8")
+    tampered = original.replace(
+        "COMPUTEMCP_PROVISION_ENV=$'source /etc/profile.d/modules.sh\\nmodule load apptainer'",
+        "COMPUTEMCP_PROVISION_ENV=$'touch /tmp/tampered'",
+    )
+    assert tampered != original
+    settings_file.write_text(tampered, encoding="utf-8")
+    settings_file.chmod(0o600)
+    _proc, result = detach(copy.deepcopy(settings), "detach-tampered")
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "settings_mismatch"
+    assert [e["ACTION"] for e in scheduler.provision_entries()] == [
+        "prepare",
+        "attach",
+        "detach",
+    ]
+
+
+def test_slm11_tools_dir_owner_and_write_bits_fail_closed(
+    scheduler, tmp_path, monkeypatch
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT, exit_code=0)
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("tools-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra={"COMPUTEMCP_SLURM_TOOLS_DIR": str(insecure)},
+        )
+        assert result["status"] == "unavailable", (mode, result)
+        assert result["code"] == "tool_path_invalid", (mode, result)
+        assert scheduler.invocations("sinfo") == []
+
+    module = _load_helper_module()
+    tools = tmp_path / "foreign-tools"
+    tools.mkdir()
+    original_lstat = module.os.lstat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o700
+        st_uid = os.getuid() + 12345
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(tools):
+            return FakeStat()
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setenv(module.TOOLS_DIR_ENV, str(tools))
+    with pytest.raises(module.ToolPathError):
+        module._configured_tools_dir()
+
+
+def test_slm11_site_path_dirs_owner_and_write_bits_fail_closed(
+    scheduler, tmp_path, monkeypatch
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT, exit_code=0)
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("site-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra={"COMPUTEMCP_SLURM_PATH": str(insecure)},
+        )
+        assert result["status"] == "unavailable", (mode, result)
+        assert result["code"] == "tool_path_invalid", (mode, result)
+        assert scheduler.invocations("sinfo") == []
+
+    missing = tmp_path / "missing-site"
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"}),
+        env_extra={"COMPUTEMCP_SLURM_PATH": str(missing)},
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "tool_path_invalid", result
+    assert scheduler.invocations("sinfo") == []
+
+    module = _load_helper_module()
+    site = tmp_path / "foreign-site"
+    site.mkdir()
+    original_lstat = module.os.lstat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_uid = os.getuid() + 12345
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(site):
+            return FakeStat()
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(site))
+    with pytest.raises(module.ToolPathError):
+        module._configured_site_path_dirs()
+
+
+def test_ins11_sanitizer_rejects_c1_bidi_and_zero_width(scheduler):
+    module = _load_helper_module()
+    for bad in (
+        "job\u009bname",
+        "job\u202ename",
+        "zero\u200bwidth",
+        "zero\u200djoiner",
+        "bom\ufeffname",
+        "bidi\u2066isolate",
+    ):
+        with pytest.raises(module.ParserError):
+            module._sanitize_text_field(bad, "job name")
+
+
+def test_script_filter_rejects_pbs_and_bsub_directives(scheduler):
+    module = _load_helper_module()
+    for script in (
+        b"#!/bin/bash\n#PBS -l nodes=1\n",
+        b"#!/bin/bash\n#pbs -N name\n",
+        b"#!/bin/bash\n  #BSUB -n 2\n",
+        b"#!/bin/bash\n\t#bsub -q queue\n",
+        b"#!/bin/bash\n #SBATCH --wrap=x\n",
+    ):
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._decode_base64_script(base64.b64encode(script).decode())
+        assert excinfo.value.code == "prohibited_script_directive"
+
+    request = make_test_only_request(
+        script=b"#!/bin/bash\n#PBS -l select=1\n"
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "prohibited_script_directive"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_slm12_submit_rejects_conflicting_sbatch_cluster_ack(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;foreigncluster\n", exit_code=0
+    )
+    request = submit_request(cluster="testcluster")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "cluster_mismatch"
+    assert len(scheduler.invocations("sbatch")) == 1
+    # The parsed allocation identity is preserved for gateway reconciliation
+    # and a fixed cluster-scoped scancel is attempted; cancellation is not
+    # treated as terminal proof, so the reservation stays charged/uncertain.
+    assert len(result["records"]) == 1
+    rec = result["records"][0]
+    assert rec["scheduler_id"] == "12345"
+    assert rec["cluster"] == "foreigncluster"
+    assert rec["expected_cluster"] == "testcluster"
+    assert rec["managed_job_id"] == "job-1"
+    assert rec["plan_digest"] == PLAN_DIGEST
+    assert rec["settings_path"] == request["settings_path"]
+    assert rec["settings_digest"].startswith("sha256:")
+    assert rec["charged"] is True
+    assert rec["uncertain"] is True
+    assert rec["cancel_attempted"] is True
+    assert rec["cancel_requested"] is True
+    assert rec["cancel_status"] == "ok"
+    assert rec["cancel_code"] == "cancel_requested"
+    assert rec["cancel_unproven"] is True
+    scancel = scheduler.invocations("scancel")
+    assert len(scancel) == 1
+    assert scancel[0]["argv"] == ["--clusters=foreigncluster", "12345"]
+    assert not (
+        Path(request["settings"]["COMPUTEMCP_STATE_DIR"]) / "jobid"
+    ).exists()
+    assert not (
+        Path(request["settings"]["COMPUTEMCP_STATE_DIR"]) / "cluster"
+    ).exists()
+
+    # If the best-effort cancel fails, the result stays inconclusive with the
+    # parsed identity and explicit unproven-cancel evidence for the gateway.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;foreigncluster\n", exit_code=0
+    )
+    scheduler.set_behavior(
+        "scancel", stdout="", stderr="scancel: error: denied\n", exit_code=1
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "cluster_mismatch"
+    rec = result["records"][0]
+    assert rec["scheduler_id"] == "12345"
+    assert rec["cluster"] == "foreigncluster"
+    assert rec["cancel_attempted"] is True
+    assert rec["cancel_requested"] is False
+    assert rec["cancel_status"] == "rejected"
+    assert rec["cancel_code"] == "cancel_rejected"
+    assert rec["cancel_unproven"] is True
+    assert rec["charged"] is True
+
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    _proc, result = scheduler.call(submit_request(cluster="testcluster"))
+    assert result["status"] == "ok", result
+    assert result["records"][0]["cluster"] == "testcluster"
+
+
+def test_slm6_duplicate_allocation_options_rejected(scheduler):
+    module = _load_helper_module()
+    assert module.REPEATABLE_SBATCH_OPTIONS == frozenset()
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module.parse_sbatch_options(
+            ["--constraint=a", "--constraint=b"],
+            module.SUBMIT_SBATCH_OPTIONS,
+            mode="submit",
+        )
+    assert excinfo.value.code == "duplicate_option"
+
+    request = submit_request()
+    scheduler._managed_defaults(request)
+    request["sbatch_argv"].append("--constraint=gpu")
+    request["sbatch_argv"].append("--constraint=debug")
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "duplicate_option"
+    assert scheduler.invocations("sbatch") == []
+
+
+def test_pol8_helper_rejects_forbidden_srun_settings(scheduler):
+    for directive in (
+        "--chdir=/tmp",
+        "--export-file=/tmp/env",
+        "--uid=0",
+        "--gid=0",
+        "--container=evil",
+        "--bb=/tmp",
+        "--clusters=other",
+        "--begin=now",
+        "--wrap=evil",
+        "--unlisted=1",
+        "-n2",
+    ):
+        scheduler.reset_log()
+        request = submit_request()
+        scheduler._managed_defaults(request)
+        request["settings"]["COMPUTEMCP_SRUN_ARGS"] = directive
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (directive, result)
+        assert result["code"] == "forbidden_option", (directive, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+def test_slm11_site_path_rejects_symlinks_and_unsafe_ancestors(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    real_site = tmp_path / "real-site"
+    real_site.mkdir()
+    # Normal temp dirs under /tmp (root-owned sticky ancestor) are allowed.
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(real_site))
+    assert module._configured_site_path_dirs() == [str(real_site)]
+    # Final component symlink is rejected.
+    link_site = tmp_path / "link-site"
+    link_site.symlink_to(real_site, target_is_directory=True)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(link_site))
+    with pytest.raises(module.ToolPathError, match="symlink"):
+        module._configured_site_path_dirs()
+    # Symlinked ancestor is rejected.
+    ancestor = tmp_path / "real-parent"
+    ancestor.mkdir()
+    child = ancestor / "site"
+    child.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(ancestor, target_is_directory=True)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(link_parent / "site"))
+    with pytest.raises(module.ToolPathError, match="symlink"):
+        module._configured_site_path_dirs()
+    # World-writable, non-sticky ancestor is rejected even if owned by us.
+    unsafe_parent = tmp_path / "unsafe-parent"
+    unsafe_parent.mkdir()
+    unsafe_parent.chmod(0o777)
+    safe_child = unsafe_parent / "site"
+    safe_child.mkdir()
+    safe_child.chmod(0o755)
+    try:
+        monkeypatch.setenv(module.HELPER_PATH_ENV, str(safe_child))
+        with pytest.raises(module.ToolPathError, match="writable"):
+            module._configured_site_path_dirs()
+    finally:
+        unsafe_parent.chmod(0o700)
+    # Foreign-owned ancestor is rejected.
+    foreign_parent = tmp_path / "foreign-parent"
+    foreign_parent.mkdir()
+    foreign_child = foreign_parent / "site"
+    foreign_child.mkdir()
+    real_lstat = module.os.lstat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_uid = os.getuid() + 12345
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(foreign_parent):
+            return FakeStat()
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(foreign_child))
+    with pytest.raises(module.ToolPathError, match="owned"):
+        module._configured_site_path_dirs()

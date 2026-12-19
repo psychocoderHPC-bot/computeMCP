@@ -1,0 +1,2444 @@
+# Config v2: queue-local environments
+
+Config v2 adds queue-local environments and locked target presets to the
+policy-controlled native Slurm extension. An operator defines a target once,
+its physical queues, and the environments each queue may run. A client selects
+a queue and a queue-local environment; that choice fixes the container recipe
+and default requested resources. Changing only a job size uses a typed
+override, not a new environment. Locked target presets let an operator publish
+named aliases with fixed request values, inheritance and independent client
+grants.
+
+Config v2 is the clean-start schema for every gateway configuration:
+`config-version = 2` in the entry configuration file is required for routes,
+targets, clients, queues, queue-local environments, presets, queue limits,
+resource pools, inspection and accounting. There is no v1 or versionless
+schema; the legacy v1 policy schema is removed and there is no migration tool
+or conversion command: write a config v2 file fresh. The complete synthetic
+example is [examples/config-v2.example.toml](../examples/config-v2.example.toml);
+see [slurm-managed-queues.md](slurm-managed-queues.md) for the managed Slurm
+behavior and [configuration.md](configuration.md) for the key reference.
+
+All examples are synthetic. No test contacts a live cluster or scheduler:
+**site-dependent checks are fake-tested only**. The operator must complete the
+site checklist below before enabling v2 queues or grants.
+
+## 1. Version dispatch, includes and ownership
+
+| Question | Authoritative config v2 location |
+|---|---|
+| Gateway and credentials | Existing `[server]`, `[ssh]`, `[sessions]`, `[auth]`; `[clients.<id>]` keeps token references and `label`, plus optional `admin = true`. Credentials never appear in access trees. |
+| Cluster-wide physical limits | `[resource_pools.<pool>]` and `.partitions.<physical>`. Per-client cross-target budgets stay in `clients.<id>.resource_limits.<pool>`. |
+| Connection, keys, deployment roots | Target scalars, `T.bundle`, `T.container`, plus `home_base`, `container_user` and `root_mode` defaults. Queue environments cannot override route, storage root or host code. |
+| Scheduler defaults and inspection | `T.slurm` keeps `resource-pool`, `default-queue`, `shared-queue`, stage defaults and `inspect`. Discovery fields move to `T.slurm.inspect.fields`. |
+| Physical hardware and scheduling policy | `T.queues.<alias>` owns `partition`, account/QoS, durations, hard caps in `.limits`, `.node`, `.allocation`, `.stages`, `.provision-env`, `.test` and `.environments`. |
+| Optional reusable software recipe | `T.environments.<name>` provides recipe defaults. A queue-local `Q.environments.<name>` explicitly makes it runnable, applies local values and owns the deployment identity/pin. |
+| Target access and limits | `clients.<id>.access.<target>` owns `max-jobs` (default 1), `shared-create` (default `false`) and optional `environment-limits`. |
+| Client queue access | `.access.<target>.queues.<alias>` owns `environments`, `max-jobs`, `test`, `associations` and optional `shared-use` (default `false`). |
+| Locked target presets | `[presets.<alias>]` defines locked request values under one existing physical target; `[clients.<id>.presets.<alias>]` grants private preview/submit use with `max-jobs` only. Presets are v2-only. |
+
+Rules:
+
+- `config-version = 2` is allowed only in the entry file. A version key in an
+  included file or any value other than integer `2` is rejected atomically.
+  A missing version key or removed v1 field fails closed with a message naming
+  `config-version = 2`; there is no fallback parser. Empty v2 tables with
+  meaning (discovery queue stubs, empty client queue/access grants, queue-local
+  environment tables, empty resource-pool or preset definition/grant tables)
+  are preserved through includes and merge validation.
+- TOML types and numeric ranges are strict: booleans require exact
+  `true`/`false` (strings are not coerced), integer fields reject booleans and
+  strings, array and argv fields reject bare strings, non-finite TOML numbers
+  (`nan`, `inf`, `-inf`) and negative timeouts are rejected, and bounded
+  counts, timeouts and ports reject out-of-range values. Errors name the
+  offending config path.
+- Queues live under canonical `T.queues`; removed v1 policy tables and grant
+  keys are rejected.
+- Non-Slurm targets use the same v2 runtime schema; none of the Slurm recipe
+  or queue keys apply to them. An access entry for an exact target or quoted
+  dotted environment name grants no sibling environment.
+- `cluster_id` is optional and may be set either on `[targets.<name>]` or
+  `[targets.<name>.slurm]`, never both (loading both fails); physical coverage
+  is declared through resource pools and targets. Targets sharing a configured
+  `cluster_id` must resolve to the same `resource-pool` reference (a pool or
+  none; mixing pooled and unpooled targets under one cluster_id fails load).
+  It scopes accounting and `own_associations`, never `sinfo`/`squeue` discovery
+  or partition inventory.
+- A canonical Slurm target requires `T.slurm.resource-pool` referencing a
+  configured `[resource_pools]` entry. `default-queue` must name a full queue
+  when any full queue exists; a pure stub-only target may omit `default-queue`.
+  Stubs cannot be `default-queue` or `shared-queue`.
+- A canonical Slurm target also requires a `[targets.<name>.container]` table
+  with `runtime` and a non-empty `storage-root`; a target with any runnable
+  queue also requires `[targets.<name>.bundle]`, while a discovery-only stub
+  target may omit the bundle and advertises no preview or submit. Canonical
+  `container.storage-root` and `home_base` must be absolute safe paths validated
+  at config load: paths longer than 1024 characters, relative paths,
+  `$HOME`/`~`, control or disallowed characters, `.`/`..` components and
+  repeated slashes fail, and the loader normalizes one trailing slash away.
+  The setup wizard applies the same canonical policy and rejects any trailing
+  slash before writing; setup and add-target default `home_base` to
+  `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
+  container/bundle targets (Slurm or non-Slurm, including dotted environments)
+  derive the disjoint sibling
+  `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+  (direct provision/container fallback `<storage-root>-homes/<deployment_id>`);
+  the policy fallback rejects storage root `/` without an explicit `home_base`.
+  Resolved homes and `container.host_home` reject equal or bidirectional
+  ancestor/descendant overlap with storage-root, environment/image/writable,
+  state and bundle deploy paths; canonical layout separation applies to all v2
+  container/bundle targets, Slurm or non-Slurm.
+  `bundle.deploy-dir` accepts an absolute path or the
+  exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~` and `~/...`
+  under the same canonical policy: other prefixes, control/disallowed
+  characters, relative paths, `.`/`..` components, repeated slashes and root
+  `/` are rejected, one trailing slash is normalized, and deploy-dir must not
+  overlap the target state path at config load or runtime layout; a custom
+  deploy-dir is a protected path for homes, while the direct shell provision
+  helper checks only the default `<storage-root>/bundle` path and bundle
+  resolution rechecks the deploy layout fail-closed. Runtime
+  provision/container helpers validate explicit `COMPUTEMCP_STATE_DIR`/
+  effective state against homes, `home_base`, `host_home`, deploy,
+  environment, image and writable paths and reject a state directory containing
+  the storage root. On Docker targets
+  `container.memory` accepts `0`/`"0"` as unlimited and otherwise requires an
+  exact whole-MiB conversion; fractional, sub-MiB and overflowing values fail
+  at load. A missing container block or storage root fails closed even when
+  `home_base` is set. Non-Slurm and Docker v2 targets use the same runtime and
+  native-access rules. `container.gpus` deduplicates vendors first-seen and
+  `gpus = []` clears inherited vendors. `build-location = "compute"` warns and
+  falls back to building on the login/route node when Slurm is absent.
+- On a referenced `[resource_pools.<pool>]`, every
+  `.partitions.<physical>` cap must name a physical partition used by a
+  canonical queue or stub on that pool (stubs and test queues contribute their
+  declared partition); unused or mistyped caps fail load. Unreferenced pools
+  keep their caps.
+- `[presets.<alias>]` and `[clients.<id>.presets.<alias>]` require
+  `config-version = 2`. No alias, lock or grant is created automatically.
+  Preset tables never replace queue-local environments or target deployment
+  identity.
+
+Tiny opt-in shape (additive fragment, merge into an existing target):
+
+```toml
+config-version = 2
+
+[targets.rosi.slurm]
+resource-pool = "rosi-site"
+default-queue = "gpu-v100"
+
+[targets.rosi.environments.development]
+image = "docker://ubuntu:24.04"
+gpus = ["nvidia"]
+
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+gpus-per-node = 1
+walltime = "02:00:00"
+
+[clients.alpaka]
+label = "Synthetic example"
+
+[clients.alpaka.access.rosi]
+max-jobs = 2
+
+[clients.alpaka.access.rosi.queues.gpu-v100]
+environments = ["development"]
+max-jobs = 2
+```
+
+This fragment assumes the existing target already has its route,
+`[targets.rosi.bundle]` and `[targets.rosi.container]`; a canonical target
+with runnable queues requires them at load.
+
+## 2. Queue-local environments and recipes
+
+### 2.1 Queue policy and local environment keys
+
+A full runnable `[targets.<target>.queues.<alias>]` owns the physical partition,
+account/QoS (or explicit site-default booleans), `default-time`, the nested
+`.limits` table (`nodes` and `time` mandatory; optional independent per-node
+caps), optional complete replacement `.node`/`.allocation`/`.stages`, optional
+`.provision-env`, optional `.test`, `default-environment`, and local
+`environments.<name>`. Flat or sibling cap keys are rejected; see
+[2.6 Queue limits and node ceilings](#26-queue-limits-and-node-ceilings).
+
+A queue-local environment accepts exactly these keys:
+
+`image`, `gpus`, `sandbox`, `build-location`, `architecture`,
+`host_key_sha256`, `container_user`, `root_mode`, `clean-image`,
+`image-digest`, `build-revision`, `nodes`, `gpus-per-node`, `cpus-per-node`,
+`mem-per-node`, `walltime`.
+
+A local environment cannot own `partition`, `account`, `qos`, any duration or
+hard cap, `stages`, `provision-env`, `runtime`, route/credential fields,
+storage root, host-home, private keys, custom commands, trust policy or a more
+permissive root mode. Those fields are rejected with an ownership hint.
+
+Target recipes under `[targets.<target>.environments.<name>]` accept only
+`image`, `gpus`, `sandbox`, `build-location`, `architecture`, `container_user`,
+`root_mode`, `clean-image`, `image-digest` and `build-revision`. They are
+reusable defaults, not independent runnable endpoints: they carry no host pin,
+allocation defaults, host-home or credentials. A target recipe is never
+automatically runnable on a queue; the queue-local table is the grant of
+availability.
+
+`build-revision` is an optional literal operator token (default `"0"`,
+matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`) accepted on recipes and
+queue-local tables. Local values replace recipe values as a scalar, and the
+resolved value is exported as `COMPUTEMCP_BUILD_REVISION`. It is the explicit
+rebuild/rotation control for mutable OCI tags and never changes the SSH host
+pin or the route login. Invalid, empty, boolean or non-string values fail load
+with a hint to use the dashed key spelling. See
+[Build manifest v2 and image generations](#25-build-manifest-v2-and-image-generations).
+
+```toml
+[targets.rosi.environments.development]
+build-revision = "recipe-2026-01"
+
+[targets.rosi.queues.gpu-v100.environments.development]
+build-revision = "dev-rebuild-2026-01"
+```
+
+### 2.2 Recipe precedence
+
+Resolution order for one queue-local environment is:
+
+1. target `T.container` defaults;
+2. the same-named target recipe `T.environments.<name>`, when present;
+3. local `Q.environments.<name>` values.
+
+Scalars and arrays replace as a whole. There is no deep merge, no inheritance
+chain between recipe names, and no inheritance of host pins, private keys or
+host-home paths. `gpus = []` in a local table explicitly clears inherited GPU
+vendor integration; omitting `gpus` inherits. A queue-local name that matches a
+target recipe inherits that recipe, but access outside the queue's explicit
+grant is never implied. Two different queue environments with the same name on
+two queues have isolated deployment identities, pins and writable roots even
+when their source image is identical.
+
+The target container runtime must be `apptainer` for Apptainer-only local
+settings; Docker/incompatible local settings are rejected. A target
+`root_mode = "clean"` cannot be relaxed to `fakeroot` by a local table or
+request. A local `root_mode = "clean"` requires `clean-image` and `image-digest`
+and rejects explicit local/recipe `image` or `build-location` overrides.
+
+### 2.3 Environment selection and default
+
+Only explicitly declared queue-local environments are eligible. Selection rules:
+
+- A queue must have at least one local environment to be runnable; stubs cannot
+  select an environment.
+- With exactly one local environment, omitting `environment` selects it
+  implicitly.
+- With multiple local environments, `default-environment` must name a local
+  entry. Omitting `environment` uses that default.
+- A missing, unknown, ungranted or forbidden default fails deterministically
+  before any remote call. There is no fallback to another environment or queue.
+- An explicit authorized alternative still works even when the default is not
+  granted.
+
+### 2.4 Allocation defaults and typed overrides
+
+Queue `allocation.default-gpus` and `allocation.default-cpus` are active v2
+queue allocation defaults. Precedence is queue `allocation.default-gpus`/`default-cpus`, then local
+environment `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, then
+explicit typed private-job overrides. Walltime resolves request `walltime`, then
+local environment `walltime`, then queue `default-time`.
+
+Proportional CPU and memory are calculated only after merging requests; explicitly
+configured CPU/memory stay explicit. When a request selects multiple nodes with
+`full` or `exclusive` mode, queue/environment-origin partial per-node defaults
+are cleared for the full-node shape; request-origin partial overrides remain an
+error and are rejected rather than silently charged lower. A layer that itself
+sets `nodes > 1` with partial per-node defaults is rejected at load. Local
+environment defaults are conveniences, not caps or fresh quota pools; queue
+`.limits`, node shape, `allocation.max-nodes`, queue `limits.time` and pool
+limits always apply.
+
+Example E plan table for the complete example (synthetic):
+
+| Request | Nodes | GPUs/node | CPUs/node | Memory/node | Duration |
+|---|---:|---:|---:|---:|---|
+| No selectors, authorized default | 1 | 1 | 12 | 75000 MiB | 02:00:00 |
+| `development`, `gpus-per-node=2` override | 1 | 2 | 24 | 150000 MiB | 02:00:00 |
+| `benchmark` | 1 | 4 | 48 | 300000 MiB | 06:00:00 |
+| `development`, two full nodes, no partial overrides | 2 | 4 | 48 | 300000 MiB | 02:00:00 |
+
+Typed overrides accept only `nodes`, `gpus-per-node`, `cpus-per-node`,
+`mem-per-node` and `mode`; account, QoS, partition, limits, scripts and raw
+scheduler flags are never overrides. A local environment cannot set scheduler
+parameters or host commands.
+
+### 2.5 Build manifest v2 and image generations
+
+Image generations are derived from the versioned build manifest
+(`BUILD_MANIFEST_VERSION = 2`, manifest `format_version = 2` and
+`build_manifest_version = 2`), not only from the image reference. The canonical
+inputs include target/queue/environment, image, GPU vendors, sandbox flag,
+build location, architecture, clean image and digest, root mode, container
+account, runtime, canonical source identity and its verified flag, the selected
+build-stage setup digest, the build helper revision and `build-revision`.
+
+- **Selected build-stage setup digest:** a login build hashes only the queue
+  `login` hooks; a compute build hashes only the queue `compute` hooks (a
+  queue without `provision-env` uses the target bundle `provision-env` for
+  login). Editing runtime-only or non-selected hooks does not force a rebuild;
+  editing the selected stage's hooks does.
+- **Build helper revision:** digest of the bundle revision, the full shipped
+  bundle content digest and the individual SHA-256 of
+  `computemcp-container.sh`, `computemcp-provision.sh` and
+  `computemcp-job.sh`. A build helper change therefore rotates the generation.
+- **Source identity:** `clean` images produce `{"kind": "clean-sif", "ref",
+  "digest", "verified"}` (verified when the expected `sha256:` digest is
+  present and valid); OCI references pinned with `@sha256:<64 hex>` produce
+  `kind = "oci-digest"`, `verified = true`; any other mutable tag produces
+  `kind = "mutable-tag"`, `digest = null`, `verified = false`. The manifest
+  records `source_identity_verified` and rejects an attempt to mark a mutable
+  tag verified. The manifest never claims content verification for a mutable
+  tag; use `build-revision` to rotate or rebuild deliberately.
+- **Protected settings:** the resolved build identity is carried in
+  `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST` and
+  `COMPUTEMCP_BUILD_HELPER_REVISION` (plus the existing image fields). All
+  three must be present together for every build; mixed or partial sets fail
+  closed. Manifests require version 2. The helper and bundle advertise the
+  additive capability
+  `build_manifest_v2: true` while keeping helper protocol 1, renderer
+  `computemcp-slurm-renderer-v1` and `bundle_revision = 1`.
+- **Publication and retention:** fakeroot and clean artifacts stage under a
+  hidden same-filesystem directory
+  `<environment-dir>/images/.staging-<generation>.XXXXXX`, fsync key files,
+  manifest and directories, then atomically rename into
+  `<environment-dir>/images/<generation>` under
+  `<environment-dir>/images/.generation-<generation>.lock` so the final
+  directory is never incomplete. Interrupted staging is left for operator
+  inspection and is neither reused nor cleaned by another owner. An existing
+  generation verifies manifest version and digest and fails closed on partial
+  or incompatible artifacts. Old generations stay intact for running jobs;
+  each frozen job keeps its original `COMPUTEMCP_IMAGE_DIR`/generation after a
+  config change or rebuild. Rotating the queue-local host pin changes the
+  deployment digest, not the recipe revision or generation.
+
+### 2.6 Queue limits and node ceilings
+
+A v2 runnable queue separates physical node shape from the per-job queue
+ceiling. A four-GPU machine capped at two GPUs remains a four-GPU machine for
+CPU and memory proportionality. Write ceilings under
+`[targets.<target>.queues.<alias>.limits]`:
+
+```toml
+[targets.rosi.queues.gpu-v100]
+partition = "gpu-v100-int"
+account = "project123"
+qos = "normal"
+default-environment = "development"
+default-time = "01:00:00"
+
+[targets.rosi.queues.gpu-v100.node]
+cpus = 48
+gpus = 4
+memory = "300000M"
+
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 2
+time = "12:00:00"
+```
+
+Rules:
+
+- `limits.nodes` and `limits.time` are mandatory. Keep `default-time` on the
+  queue table, never inside `limits`; `default-time` must be less than or equal
+  to `limits.time`. Environment walltimes must also stay within the cap.
+- `limits.gpus-per-node`, `limits.cpus-per-node` and `limits.mem-per-node` are
+  optional and independent. An omitted per-node cap is derived from the
+  resolved queue or inherited `node` shape on every reload; an explicit value
+  stays an explicit absolute ceiling even when it equals today's hardware.
+- Omission tracks hardware: a 4 to 8 GPU upgrade permits 8 GPUs when the cap is
+  omitted, and keeps 4 GPUs when `gpus-per-node = 4` is pinned. A hardware
+  downgrade below a pinned cap fails load. Config editing preserves explicit
+  equal-valued pins.
+- Explicit `gpus-per-node = 0` is valid for CPU-only hardware and never falls
+  back to the node shape. Counts are bounded integers; booleans are rejected.
+- Target and queue-local `.node.memory` values must be non-empty Slurm memory
+  strings (`K`/`M`/`G`/`T`, optional `i` and trailing `B`); a bare integer in
+  TOML is rejected at load. Manual Slurm option values follow the shared
+  strict validation for both schemas: floats, tables, dates, `null` and arrays
+  containing bool or float are rejected at config load and again at render.
+- A cap may not exceed the resolved hardware shape or the target
+  `allocation.max-nodes` safety ceiling. The effective planning node ceiling is
+  `min(limits.nodes, allocation.max-nodes)`. A request above a cap fails
+  `plan_invalid`; configuration validation never clamps or silently lowers
+  defaults.
+- Queue limits constrain one job. They are not client concurrency quotas or
+  pool limits. Client queue `max-jobs`, target safety ceilings and pool limits
+  remain separate. Queue test-only policy remains independently configured and
+  is never filled from hardware or limits.
+- Error diagnostics name the full config path, the environment, the default or
+  two-node validation plan, and the conflicting dimension or cap.
+
+A restricted V100 example replaces the queue's single `limits` table and keeps
+a compatible benchmark environment:
+
+```toml
+[targets.rosi.queues.gpu-v100.limits]
+nodes = 1
+time = "12:00:00"
+gpus-per-node = 2
+
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+gpus-per-node = 2
+```
+
+Sibling queues resolve independently; do not inherit V100 limits or shape into
+an H100 queue:
+
+```toml
+[targets.rosi.queues.gpu-h100.node]
+cpus = 128
+gpus = 8
+memory = "1024000M"
+
+[targets.rosi.queues.gpu-h100.limits]
+nodes = 1
+time = "04:00:00"
+```
+
+Compatibility:
+
+- Only the nested `limits` table is accepted. Flat or sibling cap keys and
+  mixed spellings are rejected, including across merged include files, so a
+  lost restrictive line cannot widen privileges. Unknown nested keys,
+  non-table `limits`, wrong types and `limits` elsewhere (recipes,
+  environments, presets, client grants) fail with full paths.
+- Config writers (`setup` renderers, drafts and draft installer artifacts) write
+  nested `limits` only. Wizard per-node caps stay omitted to track hardware;
+  drafts and conservative computed caps remain explicit.
+- Authorized v2 managed previews add a top-level `queue_limits` summary from
+  the same frozen policy used for the plan: `max_nodes`, `effective_max_nodes`,
+  `max_gpus_per_node`, `max_cpus_per_node`, `max_mem_per_node_mib` and
+  `max_time_minutes`. It is additive to `planned`/`effective_plan` and exposed
+  consistently by HTTP, MCP and `gatewayctl` text output. Stubs and test
+  probes omit it. Raw omission/pin metadata is not exposed or signed.
+
+## 3. Client access trees, limits and shared use
+
+Client v2 keys are `token`, `token_hash`, `label`, `access`,
+`resource_limits`, `admin` and `presets`. Removed v1 client grant keys are
+rejected. Every client requires `access` (it may be empty). Tokens and credentials stay on
+the client or in the tokens file and never appear in access trees.
+
+`clients.<id>.access.<target>` accepts:
+
+| Key | Meaning |
+|---|---|
+| `max-jobs` | Non-negative integer (default 1, at most the policy count bound). `0` disables new private starts for this target. |
+| `shared-create` | Boolean (default `false`). At load, `true` requires a canonical Slurm target with a pinned runnable `shared-queue` that has a default environment, positive target and queue `max-jobs`, `shared-use = true`, and a named grant for that default environment. |
+| `queues.<alias>` | Explicit queue entry. Rights are additive only within listed aliases; an omitted alias is hidden. |
+| `environment-limits.<name>` | Optional target-wide private-job cap across all queues for one recipe/local environment name. It grants no access and must name a known target recipe or local environment. |
+
+`clients.<id>.access.<target>.queues.<alias>` accepts:
+
+| Key | Meaning |
+|---|---|
+| `environments` | Array of local environment names made runnable on this queue. Missing or empty means no runnable environment, even if `max-jobs` is positive. Unknown, duplicate or wildcard names are rejected. |
+| `max-jobs` | Optional non-negative integer. Omitted inherits the target cap; effective value is `min(queue, target)`. `0` disables new private starts on the queue. A positive explicit value on a stub, or without environments, is rejected. |
+| `test` | Boolean (default `false`). Requires a `Q.test` policy on the target queue. Never grants submission. |
+| `associations` | Boolean (default `false`). Requires `own-associations` in `T.slurm.inspect.fields`. Exposes only approved own-account associations. |
+| `shared-use` | Boolean (default `false`). Requires a runnable queue and a named environment grant; permits attach/use of the fixed shared plan. Creation needs `shared-create` as well. |
+
+Limits are private-job caps:
+
+- The displayed `max-jobs` counts private pending, running, cancelling and
+  uncertain allocations, not attaches, previews or tests.
+- A queue cap never raises its parent target cap. `0` at either scope blocks new
+  private starts.
+- Lowering a cap blocks new work; it never cancels or releases active work.
+- Shared jobs are charged once physically to the pool/partition and are
+  separate from displayed private caps; shared slots never consume private
+  target, queue, environment or alias slot counters.
+- Canonical reservations use `(client, target)`, `(client, target, queue)`,
+  `(client, target, environment)` and `(client, alias)` tuples; environment
+  limits are target-wide across queues for the same client. Concurrency
+  checks, reload, restart, reconciliation and release use the guarded durable
+  accounting from the managed Slurm layer. These private slot counters apply
+  only to `kind = "private"` jobs: a full private target/queue/environment
+  slot set never blocks shared creation, which remains gated by `shared-use`,
+  `shared-create`, positive allowances and the pool/partition/client resource
+  charge.
+- Rejections distinguish `job_limit_exceeded`, `queue_quota_exceeded` and
+  `environment_quota_exceeded`; sanitized status/usage distinguishes quota
+  exhaustion from missing hardware.
+- `resource_limits.<pool>` narrows pool maxima using the five resource
+  dimensions; omitted dimensions inherit and a client value may exceed a
+  partition cap as long as it does not exceed the pool maximum. Effective
+  per-dimension limits are `min(pool maximum, partition cap, client limit)`,
+  so a higher client value is clamped. `max-total-memory` accepts zero or a
+  whole-MiB integer/quoted K/M/G/T memory string such as `"512000M"` and is
+  stored as integer MiB. Partition memory accepts zero (`0` or `"0"`) or a
+  whole-MiB quantity and setup renders positive partition values quoted as
+  `"<MiB>M"`; positive client `resource_limits` memory renders as integer MiB
+  and zero client memory renders quoted `"0"`. Queue/test memory caps still
+  require at least 1 MiB. The same spelling works with
+  enrollment/live-approval input, `--resource-limit
+  POOL:max-total-memory=512000M`, setup limit rendering and client-append
+  writers. Those writers validate pool names as literal
+  identifiers, accept only the five dimensions and reject integer counts above
+  the pool maximum or the policy count bound.
+
+Shared jobs:
+
+- The fixed `T.slurm.shared-queue` and its queue default environment are pinned.
+  Preview/attach requires `shared-use` on that queue plus the named local
+  environment grant.
+- Creation additionally requires `shared-create = true` and positive target and
+  queue allowances, with `shared-create = true` validated at config load
+  (`shared-queue` must be runnable with a default environment, `shared-use =
+  true` and the named default-environment grant present). There is no implicit
+  creation through PTY, exec, file operations, connect or route refresh.
+- Overrides, root-mode/home changes and different requested environments are
+  rejected. Attachment checks the persisted environment/deployment identity:
+  preview compares the active shared job's frozen identity digest with the
+  requested plan, so rotating the host pin, `home_base` or
+  `container.storage-root` reports `shared_reuse = false` with
+  `settings_conflict = true`, and `/shared` returns `shared_profile_conflict`
+  (409) while the old job stays active. After it terminates, a new shared plan
+  and job are created with the new identity.
+- A shared queue must be a full queue with a default environment; stubs cannot
+  be `default-queue` or `shared-queue`.
+
+### 3.1 Admin identity
+
+`[clients.<id>] admin = true` is an explicit boolean (default `false`). It
+authorizes administrator-only gateway routes such as reload, enrollment
+listing/approval, draft export/installer and operator views. It is never
+implied by access entries or wildcard target access: `admin = true` never sets
+a wildcard ACL, never bypasses target/queue/environment checks, never grants
+alias rights and never exempts the client from its `max-jobs` or pool limits.
+The client still needs explicit access entries for target, queue and
+environment operations.
+
+- Administrators set `admin = true` explicitly; wildcard access never implies
+  administration.
+- Bootstrap emits an explicit `admin = true` for its operator client and
+  `admin = false` for other generated clients.
+- Enrollment, approval and `append_client` accept no administrator field and
+  never create or elevate an administrator. A wildcard enrollment target list
+  yields `admin = false`; only a reviewed local config edit sets
+  `admin = true`.
+- Admin cleanup of another client's job additionally requires physical target
+  permission and an explicit administrator principal. Wildcard target access
+  alone is not administration.
+
+### 3.2 Locked target preset definitions and inheritance
+
+Locked target presets are config v2 only. A preset selects a physical target
+and optionally a queue and environment, then fixes request values the caller
+cannot change. It is not another target deployment, environment or security
+policy. A limit is a ceiling; a preset lock is equality. A preset definition is
+a usable parent template and not an implicit grant.
+
+The closed registry has 9 leaf paths: `target`, `queue`, `environment`,
+`allocation.nodes`, `allocation.mode`, `allocation.gpus-per-node`,
+`allocation.cpus-per-node`, `allocation.mem-per-node` and
+`slurm.sbatch.time`. `target` selects the physical target and the other 8 are
+lock paths; `inherits` is a definition-level parent selector rather than a leaf
+path:
+
+| Path | Meaning |
+|---|---|
+| `target` | Required on a root definition. Must name a real physical target, never a preset alias. Immutable in descendants. |
+| `inherits` | Definition-level selector: exactly one existing parent alias instead of `target`; not a leaf path. Forward references are allowed. |
+| `queue` | Optional queue alias under that target, not a partition string. |
+| `environment` | Existing queue-local environment name. Requires an effective fixed queue. |
+| `allocation.nodes` | Positive integer node request. |
+| `allocation.mode` | Existing managed allocation mode. Must match the resolved configured mode and exclusivity. |
+| `allocation.gpus-per-node` | Non-negative native per-node GPU count; zero only where the planner proves a CPU-only plan. |
+| `allocation.cpus-per-node` | Positive native per-node CPU request. |
+| `allocation.mem-per-node` | Exact memory grammar and units, compared as canonical MiB. |
+| `slurm.sbatch.time` | Existing exact whole-minute walltime validator, mapped to the managed walltime parameter. |
+
+Example definitions:
+
+```toml
+[presets.rosi-base]
+target = "rosi"
+queue = "gpu-v100"
+environment = "development"
+slurm.sbatch.time = "02:00:00"
+
+[presets.rosi-short]
+inherits = "rosi-base"
+slurm.sbatch.time = "00:30:00"
+allocation.nodes = 1
+allocation.gpus-per-node = 1
+
+[presets.rosi-scaling]
+inherits = "rosi-base"
+slurm.sbatch.time = "01:00:00"
+
+[presets.rosi-benchmark]
+target = "rosi"
+queue = "gpu-v100"
+environment = "benchmark"
+allocation.nodes = 1
+allocation.gpus-per-node = 4
+slurm.sbatch.time = "06:00:00"
+
+[presets."rosi.quick"]
+target = "rosi"
+slurm.sbatch.time = "00:15:00"
+```
+
+Rules:
+
+- Definitions use strict TOML tables at every depth. Unknown or forbidden keys
+  are rejected, including `node.*`, hardware facts, `limits`, partition,
+  account, QoS, stages/mappings, routes, pools, SSH, host keys, paths,
+  usernames, image, provision-env, module commands, hooks, secrets, raw
+  `slurm.srun`/`sbatch` options and flat aliases such as `time`. A quoted literal
+  key `"slurm.sbatch.time"` is rejected in place of nested tables.
+- Types and names are strict. Booleans are not integers, counts and durations
+  are bounded, unsupported precision is rejected rather than rounded, empty or
+  invalid names fail, and aliases use the same safe identifier grammar as
+  targets. Durations are quoted TOML strings (`"00:30:00"`, `"MM:SS"` or a
+  quoted whole-minute string such as `"30"`); a bare TOML integer such as
+  `max-time = 30` is rejected. Literal dots require quoted TOML components such as
+  `[presets."rosi.quick"]`; identifiers are never split on dots. Alias names
+  must not collide with real target or selector names.
+- Inheritance is a single-parent graph. Resolution allows forward references,
+  rejects missing parents, cycles and depth above 16 definitions inclusive, and
+  merges only explicitly present typed leaves. There is no null/unlock, list
+  merging, multiple inheritance or implicit environment default in the lock
+  set. A parent edit changes child provenance and binding digests.
+- A child that changes `queue` must explicitly replace any inherited
+  `environment`. Every inherited resource is revalidated. A preset with
+  `environment` and no fixed queue is rejected.
+- Definitions and grants are validated against runnable state. Discovery-only
+  stubs, unknown workflows, impossible fixed shapes, out-of-policy times,
+  cap violations and invalid effective pairs fail config load. Per-grant
+  candidate evaluation uses the same pure policy checks as preview; a grant
+  with no authorized compatible candidate is rejected. Valid (queue,
+  environment) candidate pairs are persisted with the loaded policy; open and
+  fixed alias discovery and authorization intersect explicit grants with those
+  validated candidates, and a candidate that fails validation is excluded from
+  discovery and returns `not_found` rather than a planner or mode error. Config
+  validation never submits, connects, enrolls a pin or silently selects a
+  different pair.
+- Grants are never inherited. A parent definition without its own grant is
+  hidden from discovery and denied to callers.
+
+### 3.3 Preset grants, authorization and accounting
+
+`[clients.<id>.presets.<alias>]` is a closed grant table with the mandatory
+positive integer key `max-jobs` only, not exceeding the client's effective
+target ceiling. A missing grant denies. A grant table missing `max-jobs` or
+carrying unknown keys, an unknown alias, a missing anchor or a disabled scope
+is rejected. The physical budget anchor
+`[clients.<id>.access.<target>]` is required even for alias-only clients; it
+grants no runnable queue by itself and keeps the v2 rule that a target anchor
+alone has no default queue.
+
+```toml
+[clients.ci]
+label = "Restricted CI"
+
+[clients.ci.access.rosi]
+max-jobs = 2
+
+[clients.ci.presets.rosi-short]
+max-jobs = 1
+
+[clients.ci.presets.rosi-benchmark]
+max-jobs = 1
+```
+
+A direct client with access to `rosi` can still submit other direct requests;
+grants for mandatory restrictions must not include unrestricted direct queue
+access.
+
+| Request | Required access |
+|---|---|
+| Physical target | Unchanged direct v2 grant and normal queue/environment checks. |
+| Alias fixing both queue and environment | Explicit alias grant and physical budget anchor, with the pair present in the load-time validated candidates. This is an independent grant for exactly that pair. A missing direct queue entry does not veto it. If an explicit direct queue entry exists for that queue, its environment grant and positive effective budget must also be satisfied or config load is rejected. |
+| Alias leaving queue or environment open | Explicit alias grant, physical budget anchor and existing direct authorization for the entire selected pair, intersected with alias locks and the load-time validated candidate pairs. Never inherit all queues from a target anchor. |
+| Shared jobs, raw Slurm, inspection, drafts, provisioning, enrollment, login or administration | Denied for aliases. These require physical permissions and their own supported interface. |
+
+Authorization and execution rules:
+
+- Resolve the submitted selector once against one immutable snapshot. Keep the
+  requested selector separate from the physical target for the whole job.
+  Unknown or unauthorized selectors return the existing non-enumerating
+  `not_found`; an authorized alias on a denied surface returns
+  `operation_denied`. Private preview and private submit authorize the alias
+  selector before parsing the request body, so an ungranted alias with a
+  malformed body still returns the same 404 as an unknown target, while an
+  authorized alias with a malformed body returns 400. Never retry as direct
+  access after an alias failure.
+- Alias operations are private preview and private submit only. Shared preview
+  or start, raw inspection, scheduler tests, drafts, installer preview/apply,
+  enrollment, host-key enrollment/adoption, target open/connect/refresh/stop,
+  login and administration routes deny aliases. Job-scoped job status, list,
+  exec, transfer and stop use stored job identity; an alias selector with
+  exec/files/sessions requires an explicit matching stored `job_id`, otherwise
+  it is denied. A preset-only client can use and stop its own persisted job
+  without direct target access. A sibling job or client is denied even when it
+  shares the physical target. Removing a direct grant does not revoke a
+  separate fixed alias grant; operator output must reflect that distinction.
+- Admin or wildcard target access never grants alias rights. Alias grants
+  never imply admin, shared-use, test, draft or inspection rights. Enrollment
+  never creates aliases. Any client/server target allowlist, including
+  handshake `--system`, applies to the requested selector string; an alias
+  cannot evade an allowlist by resolving to its physical target.
+- Preserve omitted versus supplied values across HTTP, MCP and CLI. Collect
+  every spelling before map conversion and reject duplicate or conflicting
+  representations, including repeated `--set`, before planning. Explicit
+  incompatible `null`, `false`, zero or container values on a locked path fail
+  with `preset_locked`; booleans, floats and sub-minute or sub-MiB precision
+  are unsupported precision and are never rounded into equality.
+- A single explicitly supplied normalized value equal to a lock is accepted
+  once. A different value, including a smaller value, fails with
+  `preset_locked` (HTTP 422) naming the canonical path and a safe reason such
+  as `value_conflict`, `unsupported_precision`, `invalid_value` or
+  `planner_mismatch`. Error text never includes the caller value, hidden policy
+  or other clients' bindings. A structurally valid lock that exceeds a
+  tightened policy cap fails `plan_invalid` (422), not `preset_locked`.
+- Inject locks as explicit requests before environment defaults, resource
+  derivation and full-node expansion. Ordinary planner validation and rendering
+  remain authoritative. Verify the final plan and structured `sbatch`/`srun`
+  arguments against every lock: queue, environment, walltime, nodes, mode,
+  CPU, memory and per-node GPU equality with uniform-shape proof. Reject
+  alternate GRES spelling, implicit full/exclusive expansion, generated script
+  options or any rendering that changes a lock. A one-GPU-per-node lock alone
+  is not a one-GPU total job limit. Never dispatch when equality cannot be
+  proved.
+- Accounting keeps existing physical target, queue, environment and pool keys
+  and adds an active `(client, alias)` counter bounded by the grant
+  `max-jobs`, keyed to the alias's physical target. Aliases never create
+  separate target budgets. Direct jobs and all aliases compete for the same
+  physical target, queue, environment and pool capacity. Count each active,
+  submitting and uncertain job once per applicable scope, check idempotency
+  before charging, release terminal jobs exactly once, and return
+  `preset_quota_exceeded` (HTTP 409) when the alias grant is exhausted. When an
+  alias is retargeted, old-target jobs remain charged to the old physical
+  target and no longer consume the retargeted alias grant; unsent old-target
+  intents still fail the dispatch authorization recheck, while dispatched old
+  jobs stay isolated and cleanable. Existing quota codes remain for physical
+  scopes. For a strict aggregate queue ceiling across multiple alias-only
+  grants, use a physical budget cap if supported or constrain target ceilings
+  and grant totals conservatively; never add direct execution rights just to
+  set a cap.
+- Persist schema-4 managed job provenance with the requested selector, alias,
+  binding digest, lock digest and parent chain before side effects. Request-id
+  equivalence includes selector and binding: the same ID through another alias
+  or direct access is a conflict, and a matching retry returns the original job
+  without replanning. Recheck authorization, the current snapshot revision and
+  the frozen binding after all capability awaits with no await gap before
+  transport submit; revocation or changed parents abort an unsent intent and
+  release once, never redirect a queued intent and never resubmit an uncertain
+  job. Submitted jobs stay under their original bindings and visibility follows
+  the stored schema-4 identity, so owners keep list/refresh/status access after
+  retargeting or grant revocation and sibling-target masquerading is rejected.
+  Owner cleanup works regardless of the current alias target; administrator
+  cleanup uses the stored old physical target identity and still requires the
+  admin to have access to that stored target (or an internal operator
+  principal). Older records load as direct jobs only; malformed new records
+  are rejected.
+
+### 3.4 Preset discovery, preview and error surfaces
+
+- Target discovery and capability summaries add granted aliases only, as
+  `presets` entries under the physical target. Each entry carries the alias,
+  physical target, fixed or open pair, safe locks and lock paths, `max_jobs`,
+  binding/lock digests, load-time validated permitted choices, `runnable` and
+  `can_submit`. Ungranted parents, hidden queue inventory, credentials, hooks,
+  pins and parent chains stay hidden. The physical anchor remains listed as a
+  non-runnable target with no default queue. Capabilities reuse the existing
+  `preview`/`submit` operations plus the additive `presets` map rather than a
+  new native Slurm command. Inspection, draft and discovery capabilities
+  require at least one visible queue: anchor-only and alias-only clients
+  advertise no `inspect`, `drafts`, `discover_partitions` or
+  `own_associations`, while a granted alias still advertises `preview`/`submit`.
+- Preview keeps existing physical response fields and adds `selector`,
+  `physical_target`, `preset`, `preset_locks`, `preset_binding_digest`,
+  `preset_lock_digest` and `budgets`. `preset_locks` uses canonical typed
+  values: integer counts and MiB, integer minutes for time, and strings for
+  mode, queue and environment. `budgets` contains `target`, `queue`,
+  `environment`, `preset`, `preset_slots` and `pool` remaining counts;
+  `quota_remaining` adds `preset_slots`, and `quota_available` accounts for
+  alias slots. Budgets come from the same frozen snapshot as the plan, never a
+  fresh lookup after reload. Preset slot usage counts only schema-4 records
+  whose stored physical target matches the planned physical target, matching
+  the jobs usage report; retargeted aliases stay charged to their old target
+  and schema-3 direct records never consume preset slots. Direct-request fields
+  and byte-stable summaries remain unchanged.
+- Preview quota fails closed like admission: an active record that is not
+  charged reports `unavailable` with `code = "state_inconsistent"`, and a pool
+  member record whose `pool_id` differs from the member pool marks that pool
+  unavailable instead of treating the capacity as free.
+- The requested selector is passed in existing `target` fields for CLI, MCP
+  and HTTP managed private preview/submit. There is no separate `preset` MCP
+  argument, no new native Slurm command and no alias-specific job route.
+  Agent-facing examples use the alias as `target` with typed overrides:
+
+```bash
+computeMCP-gatewayctl target-sbatch rosi-short --dry-run
+computeMCP-gatewayctl target-sbatch rosi-scaling --set nodes=2 --dry-run
+computeMCP-gatewayctl target-sbatch rosi-short --set gpus-per-node=2 --dry-run
+```
+
+```json
+{"target": "rosi-short", "kind": "private", "overrides": {"nodes": 1}, "walltime": "00:30:00"}
+```
+
+The third command is denied before contacting Slurm because it conflicts with
+`allocation.gpus-per-node`. An open alias selects among directly authorized
+pairs only:
+
+```json
+{"target": "rosi.quick", "queue": "gpu-h100", "environment": "development"}
+```
+
+Changing the walltime to `00:10:00` fails on `slurm.sbatch.time`; selecting an
+ungranted pair fails authorization. Do not use a real submission to validate
+examples.
+
+- Deploy the new gateway before installing a config with presets. Older strict
+  parsers reject the new root and client preset tables instead of silently
+  ignoring locks. Older job readers reject schema 4 records; drain or finish
+  affected records before downgrade. Preset support requires no helper, mux or
+  bundle protocol change: helper protocol 1, mux version 3 with minimum
+  protocol 3, bundle revision 1 and renderer
+  `computemcp-slurm-renderer-v1` remain unchanged.
+
+## 4. Discovery stubs and scheduler test policy
+
+A queue table is a discovery-only stub when it is empty or contains only a
+subset of `partition` and `test`:
+
+```toml
+[targets.rosi.queues.cpu-new]
+
+[targets.rosi.queues.next]
+partition = "gpu-next"
+
+[targets.rosi.queues.next.test]
+pairs = [{account = "project123", qos = "normal"}]
+max-nodes = 1
+max-gpus-per-node = 1
+max-cpus-per-node = 16
+max-mem-per-node = "64000M"
+max-time = "00:10:00"
+max-attempts-per-draft = 5
+min-interval-seconds = 15
+```
+
+- An absent `partition` on a stub uses its validated literal alias. A misspelled
+  key, half-finished runnable queue, or extra field is rejected.
+- Stubs never inherit `T.node`, stages, allocation or an environment default.
+  They cannot be selected as `default-queue`, cannot select an environment, and
+  cannot run `shared` or private submissions. Canonical Slurm targets
+  (including stubs) reject `provision_command` and are route-open only.
+  Managed `slurm.sbatch` and `slurm.srun` stages share the expanded allocation
+  allowlist, reject submission-only options and array values, and reject
+  unlisted/prohibited options; `n` is canonicalized to `ntasks`; a target-level
+  `login` key is rejected; exclusive allocation requires a queue-local node
+  shape matching the base physical node; stage option order changes rendered
+  argv and the order-sensitive plan digest while the policy revision compares
+  semantic key-sorted canonical JSON. v2 SUBMIT requires non-null validated
+  `constraints` and `partition` bindings (`missing_constraints`/
+  `partition_required`, no legacy omission path), validates them with the
+  frozen settings (including exact provision-env hooks), and reserves up to
+  10 s for sbatch after prepare (leaving at least 1 s for prepare; sbatch capped
+  at 10 s with a 1 s floor).
+- Discovery fields live only in `T.slurm.inspect.fields` (`partition-limits`,
+  `node-shapes`, `gpu-types`, `own-associations`). Per-queue test policy lives
+  only in `Q.test`. `Q.test` assoc pairs/accounts/qos support only the literal
+  `@site-default` sentinel for a site-default dimension (full runnable queues
+  only, not stub test tables); concrete names never
+  widen to a site default, legacy `@site-account`/`@site-qos` authorize
+  nothing, and sentinels are skipped in draft candidate expansion. Omitted
+  `max-attempts-per-draft`/`min-interval-seconds` inherit global `[drafts]`
+  defaults dynamically when effective limits are evaluated; explicit queue
+  values override them. The draft matcher delegates to the same policy matcher.
+- Config load enforces inspection `timeout-seconds` 1..120 and
+  `max-output-bytes` 1..1048576, pagination `max <= 500`, exact
+  rational whole-MiB memory parsing, bounded duration text (huge input is a
+  validation/`invalid_request` 400 failure), and full-string identifier/key
+  validation (trailing newlines rejected).
+- Two empty tables have distinct jobs: the target stub registers the physical
+  partition; a client `access.<target>.queues.<alias>` entry grants scoped
+  discovery. Inspection also requires configured `T.slurm.inspect` and the
+  requested operation. Neither entry alone grants inspection.
+- Client queue entry rights: absent hides even the name; empty entry grants
+  filtered inventory and offline draft only; `associations = true` adds
+  approved own-account associations when the field is present; `test = true`
+  adds a bounded scheduler test when `Q.test` exists; environments plus
+  `max-jobs` add runnable rights.
+- A `test` grant requires `Q.test` and an approved pair/bound. It never implies
+  submission. A test-only user can validate a draft without any runnable
+  environment; configured environment tests require that environment grant and
+  never create a job.
+- Promoting a stub to a full queue does not change any client's rights. Grants
+  remain explicit.
+- Two logical aliases may map to the same physical partition with separate
+  grants. Physical partition selectors that match more than one visible alias
+  are rejected as ambiguous; callers must use a logical alias. Grants are never
+  unioned across aliases.
+- Offline drafts generated from discoverable but non-submittable targets/queues
+  contain a canonical local config fragment, a separate proposed grant patch,
+  pending trust status and validation digest. Drafts omit host pins, hooks,
+  secrets and protected paths, never install, and never grant access. Pending
+  trust does not by itself block applying a complete fragment, but a canonical
+  environment without a pin fails closed at connection/attach until the
+  operator enrolls/verifies the pin.
+- A client-proposed association is provisional/provenance
+  `association_source=client-proposed` with unresolved marker
+  `association_operator_confirmation_required`; the draft stays incomplete, has
+  no installer artifact, cannot be tested, and export/installer preview/apply
+  fail 409 `unresolved_artifact`. Only an administrator (`admin = true` with
+  target access) may confirm via `POST /v1/targets/{target}/drafts/{draft_id}/confirm`
+  (`{"revision": N?}`) or the admin-only `association_confirmed` create field;
+  non-admin attempts return 403 `operation_denied` (clients cannot
+  self-confirm). Confirmation is idempotent for the current revision and changes
+  provenance to `client-proposed-operator-confirmed`; non-current or legacy
+  drafts (missing server-side confirmation context) fail closed with
+  `stale_draft`. Draft export/validation checks the current source revision and
+  fails 409 `stale_policy` when the source target config changed; the revision
+  digests all render-affecting source inputs (credentials/host-key settings,
+  connect/provision/close commands and modes, transport/container/bundle/slurm
+  stages, recipes and queue-environment build revisions, limits, names and
+  scalars), so rotating a client key blocks stale export/install; installer
+  preview/apply rechecks the embedded `# draft source target/revision` binding
+  and fails 409 `stale_revision`. Native
+  `association` matching uses the test policy including `@site-default`;
+  `own_associations` pagination is read completely and fails closed on
+  unavailable/incomplete/repeated-cursor pages (policy candidates only, no
+  guessed billing; cursor-cap pages return `incomplete = true` with
+  `code = cursor_max_offset_exceeded` and fail draft enumeration closed).
+  Drafts use advisory per-principal index files (listing reconciles valid
+  untracked records and prunes expired orphans), 3600 s prune grace,
+  a cross-draft rolling attempt ledger keyed per principal/target/partition and
+  an explicit state root; corrupt attempt state fails `rate_state_unavailable`,
+  and `process-kill-grace-seconds = 0` is honored. Path-collision checks avoid
+  revealing foreign target names and treat root `/` as overlapping every
+  absolute path.
+
+## 5. Deployment identity, root modes and homes
+
+The deployment root is the existing `T.container.storage-root` (`S`). Let
+`D = S/<target>/queues/<queue>/environments/<environment>` using validated,
+traversal-free components. Paths are host paths on the cluster filesystem:
+
+```text
+D/images/<generation>/sandbox/                         protected build template
+D/images/<generation>/base.sif                         verified clean artifact
+D/images/<generation>/manifest.json                    immutable provenance (format v2)
+D/images/<generation>/identity/dropbear_ed25519_host_key  protected host identity (0700 dir, 0600 key)
+D/writable/<generation>/agents/<client>/sandbox/       persistent private root
+D/writable/<generation>/shared/sandbox/                shared job root
+```
+
+Homes live outside `D`. When `T.home_base` is unset, the environment home base
+is the disjoint sibling
+`<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+(the direct provision and container shell fallback uses
+`<storage-root>-homes/<deployment_id>`); when `T.home_base` is set, it
+resolves once to
+`<home_base>/<target>/queues/<queue>/environments/<environment>`. Below that
+base, shared jobs use `shared/` and private client X uses `agents/X/`. A
+storage root `/` cannot derive a default home base and requires an explicit
+`home_base` (the policy resolver rejects storage root `/` without one).
+Permissions are enforced at the host filesystem boundary. Homes are keyed by authenticated
+client identity, not container username, persist across jobs and image
+generations, and are not copied or deleted by rebuilds. `clean_home` selects a
+safe relative subdirectory under the private client home; it neither wipes the
+home nor implies clean root mode. Shared jobs reject `clean_home`.
+
+Per-job settings live under `S/<target>/state/jobs/<job_id>/` (for example
+`srun-<target>.settings`); mode 0600/0700 alone does not isolate a same-UID
+process inside the container. The `storage-root`/state/deploy tree must stay
+disjoint from every host home path mounted into the container (the resolved
+`home_base`/`clean_home` path, `host_home`, and environment paths): neither
+path may be equal, an ancestor or a descendant of the other, and root `/`
+overlaps every absolute path. Unset `home_base` derives the disjoint sibling
+`<storage-root>-homes` (shell fallback `<storage-root>-homes/<deployment_id>`);
+a storage root `/` requires an explicit home base. Canonical layout separation
+applies to all v2 container/bundle targets, including non-Slurm/direct targets
+and dotted environments, not only Slurm. Config load, bundle resolution
+(deploy-layout recheck), the bundle deployment-layout helper and the shell
+container/provision helpers reject this overlap in both directions, including
+deploy-dir overlap with homes and the target state path (and deploy-dir root
+`/`), and home overlap with storage/environment/image/writable paths. The
+runtime helpers validate an explicit `COMPUTEMCP_STATE_DIR`/effective state
+directory against homes, `home_base`, `host_home`, deploy, environment, image
+and writable paths and reject a state directory containing the storage root
+(state may live under the storage root). A custom `bundle.deploy-dir` is
+validated at config load/bundle layout and protected from homes, while the
+shell helpers enforce only the default `<storage-root>/bundle` deploy path.
+Same-UID isolation still relies on that path separation and 0600 modes. Draft installer ownership rules: the
+configuration must be an ordinary non-symlink file not group/world-writable
+and (for a non-root caller) owned by the current user; the configuration root
+directory and include directories must be owned by the config owner or root and
+must not be group/world-writable; an existing
+destination fragment must be owned by the config owner; new fragments, backups
+and replacement root files preserve the config owner UID/GID (fchown attempts
+fail closed when ownership cannot be matched); failed rollback retains the
+fragment and backup when the configuration still references the fragment or
+rollback fails. Configuration writers share the persistent sidecar
+`<config>.lock` (token files use `<token>.lock`): append client/include/token,
+enrollment approval/deny, pin updates, draft installer apply and setup/add-target
+writers serialize on it; setup/add-target waits are bounded (default 10 s,
+`COMPUTEMCP_LOCK_WAIT_SECONDS` override; invalid/negative/non-finite rejected)
+in canonical path order (reentrant), with the entry config lock held across the
+transaction (bootstrap then token/operator-token and target include locks;
+add-target the target include lock) and atomic rollback; failed writes restore
+bytes and keep the lock file so
+flock coordination survives process exits (see [slurm-managed-queues.md](slurm-managed-queues.md)).
+
+Container account (`container_user`) precedence is local environment, then
+same-named recipe, then target `container_user`, then trusted gateway
+`COMPUTEMCP_SSH_USER`, then `ubuntu`. Effective values must match the
+non-root username grammar (`^[a-z_][a-z0-9_-]*$`, never `root`). The route login
+(`T.user`) is separate and unchanged. The resolved account drives build,
+SSH dial, `AllowUsers`/authorized keys, home ownership checks, files, PTY, mux
+and reconnect. A mismatch fails closed; never fall back to root, the site user
+or `ubuntu`. Account changes require a new generation and a reviewed home
+ownership move; homes are never chowned automatically. `container_user` appears
+in plan, preview and draft outputs because it affects runtime behavior; true
+secrets such as private keys, tokens, host pins and protected paths remain
+sanitized/redacted. `container.host_home` and target `clean_home` are part of
+the frozen deployment identity and attach/dial rules: rotation forces a new
+shared plan and old identities lacking those fields fail closed.
+
+Each canonical managed job builds one job-specific dial target from its
+verified frozen deployment identity: the frozen `container_user` and
+`host_key_sha256` are used for both direct and mux container dials with
+`host_key_check = "on"`, protected settings are cross-checked against the
+frozen identity and record, and the route login user, route pin and all other
+route fields stay untouched. There is no fallback to the current target or
+global account/pin. A missing frozen pin fails closed with `pending_trust`; a
+mismatched frozen identity fails closed with `identity_mismatch`; an
+incomplete managed binding fails with `incomplete_binding`; a configured route
+policy `cluster_id` that differs from the record's non-None `cluster` fails
+closed with `cluster_mismatch` (HTTP 409 `job ... is not ready (state
+cluster_mismatch)`, and managed attach is refused without a transport call).
+An unset route cluster or a null record cluster remains allowed. Reload, cache
+eviction, reconnect and restart rebuild the dial target from the persisted
+identity, so old jobs keep their original account/pin and newly submitted jobs
+use the new configuration.
+
+Root mode resolves local environment, then recipe, then target default. An
+explicit local/recipe mode rejects conflicting request overrides.
+
+- **`fakeroot`** uses a persistent writable sandbox. The protected generation
+  template is built once under a generation lock and never modified. Each
+  private client (or the shared job) gets its own persistent writable copy from
+  the template; concurrent writers to the same copy are serialized or rejected
+  (a second job exits 75 before build/start). The selected home is mounted at
+  `/home/<container_user>`. The Dropbear host key is generated inside the
+  staging build sandbox, immediately moved to the protected operator-only
+  `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
+  `0600`, regular non-symlink) and deleted from the sandbox tree. Runtime binds
+  the identity directory read-only at `/computemcp-identity`; the sandbox
+  startscript and fingerprint read
+  `/computemcp-identity/dropbear_ed25519_host_key`. Build, start and configure
+  fail closed if a key is present in the template or any writable sandbox, the
+  protected key is missing/symlink/non-regular/wrong owner/mode not `0600`,
+  the identity directory is a symlink/non-`0700`/overlaps the sandbox or
+  writable root, or the protected path cannot be created. The agent account
+  cannot read or mutate the `0700`/`0600` identity directory. Sites unable to
+  guarantee protected storage and the read-only bind must disable fakeroot
+  container provisioning; never restore a shared key in a writable layer. The
+  The identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
+- **`clean`** requires an operator-approved prepared SIF (`clean-image`) and its
+  expected SHA-256 (`image-digest`, `sha256:<64 hex>`). The gateway verifies the
+  regular non-symlink source and digest, materializes an immutable 0444
+  `base.sif` only if absent, verifies the matching manifest/identity and uses
+  `--fakeroot --containall --writable-tmpfs` with disposable job writes.
+  `clean` is not a strictly read-only filesystem, does not disable fakeroot
+  and does not erase the home. It never builds a writable sandbox. A missing
+  file, digest mismatch, missing/incompatible account or conflicting explicit
+  image/build setting fails closed; an inherited generic default is not an
+  explicit conflict. Trusted provisioning must supply the scoped SSH identity;
+  a host key embedded in a shared SIF is never cloned. Clean mode keeps the
+  operator-prepared immutable SIF's own host identity within the SIF and does
+  not copy it to writable layers.
+- Docker handling keeps its runtime behavior; Apptainer-only local settings on
+  another runtime are rejected. Docker container memory accepts `0`/`"0"` as
+  unlimited or a positive exact whole-MiB quantity.
+
+Each deployment identity stores the actual frozen fields: target, queue,
+environment, selected physical partition, generation, runtime, image/GPU/build
+and architecture inputs, resolved container account/root mode, clean
+image/digest, storage/home roots and resolved paths, recipe build revision,
+container key and the queue-local host pin. It does not include the requested
+effective resource vector. `container.host_home` and target `clean_home` are
+normalized policy inputs included in the queue-local deployment fingerprint and
+prior identities lacking them fail closed. The
+canonical target base used for the policy revision includes `container.host_home`
+and target `clean_home`, so changing either rotates the deployment digest and
+shared identity. Existing deployment identities that lack these keys fail
+closed for shared reuse and identity reconstruction instead of silently reusing
+the old shared job. The gateway persists schema-3/schema-4 job records with a
+frozen `deployment_identity`, `environment`, `deployment_id`,
+`requested_selectors` and `recipe_build_revision` before dispatch; schema 1/2
+records are rejected. Running,
+pending and reattached jobs use the stored identity plus current authorization;
+they never re-resolve current defaults. Preview/status expose sanitized
+selected values including `container_user`, defaults origin and digests, never
+pins, protected paths, hooks or credentials.
+
+Shared-job reuse uses this frozen identity: preview and `/shared` compare the
+stored frozen deployment identity digest (and durable binding digest when
+present) with the requested plan's `deployment_digest`, and compare persisted
+`COMPUTEMCP_PROVISION_ENV` and `COMPUTEMCP_COMPUTE_PROVISION_ENV` hooks for
+both stages against values recomputed from current config. Pin, `home_base`,
+`container.storage-root`, `container.host_home`, target `clean_home` or either
+provision-env hook rotation
+therefore yields `settings_conflict` in preview and `shared_profile_conflict`
+(409) on `/shared` while the old shared job stays active; once it terminates,
+the next request creates a new plan and job.
+
+Queue `provision-env` login and compute lists are independently resolved per
+stage; `COMPUTEMCP_PROVISION_ENV` carries login hooks and the multi-line
+`COMPUTEMCP_COMPUTE_PROVISION_ENV` carries compute hooks. Environments cannot
+inject host code, and previews/inspection/drafts never run either hook. The
+login stage applies its hook once at helper startup before Slurm/prerequisite
+tool detection and explicitly for `attach`/`shell` actions (a guard prevents a
+second evaluation in the same process), so a hook can supply module-only tools
+on `PATH`; the compute stage applies its hook in the batch job. Hooks run in
+non-interactive Bash with a minimal environment. If a hook line starts with
+`module` and `type -t module` is undefined, the provision/job preflight fails
+closed with an actionable error naming the stage and the required explicit
+trusted site initialization line (for example
+`source /etc/profile.d/modules.sh`) before `module load`. Earlier hook lines
+can define the function; the full login environment is never inherited.
+
+Manifest JSON uses format version 2 and records target/queue/environment,
+deployment id/generation, recipe revision, root mode, container account,
+runtime, image/GPUs/build location, architecture, clean identity, canonical
+source identity with `source_identity_verified`, `build_manifest_version`,
+`build_setup_digest`, `build_helper_revision` and `build_revision` (see
+[2.5](#25-build-manifest-v2-and-image-generations)). It deliberately excludes
+the host pin; a rotated pin changes the deployment digest while image
+generation reuse remains possible. Submit/attach verify the manifest and clean
+artifact; mismatches fail closed with `manifest_missing`/`deployment_mismatch`.
+Cleanup/detach remains available.
+
+Multi-node admission is not multi-node container launch. A request for
+`nodes > 1` reserves and charges all requested nodes, and CLI output plus
+MCP/HTTP results carry an additive `multi_node_scope` notice: the allocation
+reserves N nodes; the computeMCP container and relay launch on the first
+allocated node only; per-node container steps and system MPI are deferred.
+This wording is printed/applied before several nodes are charged (preview,
+submission confirmation, job/status and test/draft rendering) and does not
+change the allocation charge.
+
+### 5.1 Scheduler binding, state transitions and readiness
+
+- **Exact managed identity:** scheduler query, cancel and reconciliation receive
+  the exact managed job record rather than a numeric job id. Resolution uses
+  the unique managed id, target, cluster and generation; a numeric adapter is
+  strictly target-scoped and rejects ambiguous matches instead of returning the
+  first row. Frozen target/cluster must agree with the route.
+- **One binding verifier:** known-ID observation, inspection, diagnosis,
+  accounting/terminal evidence and cancellation share one verifier requiring
+  cluster (when known), exact plain decimal `scheduler_id`, expected partition,
+  canonical job name `computemcp-<job_id>`, authenticated site user and the
+  durable comment/correlation token (kept internal; never in public results,
+  errors or logs). Accounting additionally requires submit identity and timing
+  evidence. Mismatches, duplicates, contradictory rows, array/step rows that
+  mention the managed binding, or recycled numbers fail closed with sanitized
+  codes such as `binding_mismatch`, `binding_not_found`, `ambiguous_binding`,
+  `accounting_unavailable`, `accounting_ambiguous`, `scheduler_unavailable` or
+  `permission_denied`; uncertain evidence retains quota and never transitions
+  to terminal or releases it. Cancellation verifies one unique matching row
+  immediately before the fixed `scancel <scheduler_id>`; mismatch, ambiguity
+  or error invokes zero cancels. Residual race: Slurm has no atomic
+  verify-and-cancel binding, so the numeric id could be recycled between the
+  verification query and `scancel`; the helper narrows but cannot eliminate
+  that window. Helpers without `managed_binding_v1` fail closed with
+  `unsupported_capability`; there is no numeric cancel fallback.
+- **Real rows and parser v4:** the helper runs scheduler children with a fixed
+  `TZ=UTC` clean environment. Squeue and squeue-binding projections use the
+  ASCII unit separator `0x1F` so a pipe in a job name, comment or other free
+  text cannot shift fields (`%i`, `%T`, `%P`, `%j`, `%u`, `%C`, `%D`, `%M`, `%r`, `%N`, `%S`, `%k`
+  and the six-field binding projection `%i`, `%T`, `%P`, `%j`, `%u`, `%k`). The parser accepts bounded
+  real Slurm host lists (comma groups and bracketed numeric ranges/items/strides;
+  at most 512 bytes, 64 groups, 64 range items and 18-digit range endpoints;
+  never expanded), bounded comma-separated partition lists (at most 16 entries),
+  array/step id syntax (`42_1`, `42_[1-9]`, `42_[1-9,12-14]`, `42.batch`,
+  `42_1.0`, `42+1`) and documented node-state suffixes mapped to
+  projection-safe flag words as listed below. GRES and feature entries split
+  only on top-level commas so commas inside parentheses such as
+  `gpu:a100:4(S:0,2)` stay intact. Malformed ordinary job and binding rows are
+  isolated and skipped with bounded warnings (at most 64 skips and 10 warnings,
+  and an all-invalid page fails); any malformed row, array/step row or
+  conflicting row that mentions a managed name/id/token or managed identity
+  remains fail-closed.
+- **Sinfo inventory and node states:** `sinfo -N` accepts one trailing empty
+  `+` segment (`ALLOCATED+`/`ALLOC+` completing flag); other empty or interior
+  `+` segments are malformed. Malformed ordinary sinfo rows are isolated with
+  bounded warnings (at most 64 skipped rows and 10 warnings); an all-malformed
+  page, more than 64 malformed rows or conflicting duplicate node rows fail
+  closed (identical duplicates deduplicate). `configured_node_count`
+  (`partition_node_count`) is computed per partition from distinct accepted
+  node rows; the per-row `%D` field is validated but ignored. Documented
+  node-state suffixes map to projection-safe flags: `*` not_responding, `~`
+  powered_off, `#` powering_up, `!` pending_power_down, `%` powering_down, `$`
+  maintenance, `@` pending_reboot, `^` reboot_issued, `-` planned and `?`
+  degraded. Planned and degraded nodes remain available capacity (counted with
+  idle), while the other suffix flags mark the node unavailable; compact base
+  aliases (`mix`, `alloc`, `comp`, `drng`, `drnd`, `maint`, `resv`, `plnd`,
+  `futr`, `deg`, `pow_dn`, `pow_up`, `pow_dl`, `failg`, `block` and similar)
+  normalize to their full state names.
+- **Association rows:** `own_associations` QoS values may be comma-separated
+  sets; draft/association selection validates each literal entry and
+  intersects each with the approved test policy, never the joined string.
+  Blank, `(null)`, `none`, `unlimited`, `infinite` and `-1` `MaxNodes` values
+  normalize to `max_nodes = null` with `max_nodes_unlimited = true`. Parser
+  version strings remain `sinfo-delimited-v2` and `sacctmgr-delimited-v1`.
+- **States:** state normalization takes the leading token, strips trailing
+  `+`, maps `CANCELED` to `CANCELLED`, ignores ` by <uid>` and parenthetical
+  suffixes; terminal states are `COMPLETED`, `CANCELLED`, `FAILED`, `TIMEOUT`,
+  `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and
+  `REVOKED`; pending are `PENDING`/`CONFIGURING`; running are
+  `RUNNING`/`COMPLETING`; requeue variants (`REQUEUED`, `REQUEUE_HOLD`,
+  `REQUEUE_FED`), `SUSPENDED`, `STOPPED`, `RESIZING`, `SIGNALING`, `STAGE_OUT`,
+  `SPECIAL_EXIT`, `POWER_UP_NODE`, `RESV_DEL_HOLD`, `CANCELLING` and unknown
+  states stay charged until definitive evidence. Known-ID `OBSERVE` accounting
+  uses exact `-j`, authenticated user and cluster with no lookback; only
+  no-ID binding recovery uses `targets.<name>.slurm.inspect.accounting-lookback-seconds`
+  (integer 1 to 2592000, default 86400 preserving `now-1days`). The gateway
+  forwards the additive OBSERVE field only when widened, and jobs outside the
+  no-ID recovery window fail closed as `binding_not_found` with the charge
+  retained. Outage, permission failure and ambiguous/missing accounting stay
+  distinct and never become terminal. Sites must enable
+  `AccountingStoreFlags=job_comment` so `sacct` exposes the `Comment` binding
+  column and confirm via canary that the helper's fixed `TZ=UTC` matches how
+  the site renders zone-less local timestamps.
+- **Accounting evidence:** federated accounting rows include `Cluster` and
+  `sacct` is scoped by `--clusters=<cluster>` or `--local`; shell recovery
+  persists the recovered cluster when the tracked job id was lost, and a
+  recovered cluster that conflicts with the tracked cluster fails closed. The
+  helper normalizes timestamps to canonical UTC
+  ISO-8601 with explicit `Z` and preserved fractional precision, or `null` for
+  `Unknown`/unparseable. The gateway accepts only explicit `Z`/offset ISO or
+  numeric epoch; missing/unparseable times are unknown/unavailable, never
+  affirmative. Evidence requires submit identity (`JobName`/`Comment`),
+  scheduler id/partition/user/cluster, order (`submit <= start <= end` with
+  tolerance) and bounds against record admission/terminal time. A
+  cancellation-before-start (`start = null`) is accepted only for a definitive
+  normalized `CANCELLED` or `REVOKED` row with submit/end and identity. Empty
+  accounting is available-empty; conflicting, duplicate or insufficient rows
+  are unavailable. Quota releases exactly once on definitive terminal state.
+- **Serialized transitions and readiness:** lifecycle mutations carry a durable
+  record `revision`. Poll and reconciliation capture revision and identity
+  before scheduler I/O, then compare-and-swap under the record guard after the
+  I/O; stale observations are discarded instead of overwriting newer state.
+  `STOPPING` is never reverted by a late `PENDING`/`RUNNING` reply and `stop`
+  re-reads durable state through the CAS/guard immediately before `scancel`,
+  then re-reads again after the cancel await: if the record became terminal or
+  its scheduler id, correlation token or generation changed it sends no
+  `scancel`, returns the latest durable terminal state and releases quota
+  idempotently. Stale `ready` generations are not published, and
+  `mark_ready`/`reattach_ready` reject `STOPPING`, terminal or stale-generation
+  publication. The gateway reloads the durable record before attach and never
+  holds pool/admission locks across scheduler RPCs. Durable dispatch rechecks
+  the current snapshot revision, plan/record identity and frozen preset
+  binding digests after capability awaits with no await gap before transport
+  submit; a reload that changes policy aborts the pending intent instead of
+  redirecting or resubmitting it. Store locks are published atomically
+  (temporary file, fsync, guarded atomic link; when hard links are unavailable,
+  a guard-held absence check plus atomic rename publishes the complete file
+  without exposing a torn or empty lock). A persistent exclusive flock guard
+  next to each lock serializes acquire, renew, release and stale cleanup; renew
+  and release verify the token and inode under the guard and refuse lost
+  ownership. Readers classify a lock as missing, valid or corrupt/unreadable,
+  treat only a genuinely missing lock as absent, and recover
+  corrupt/unreadable/non-dict or non-finite-lease locks as stale. Stale cleanup
+  compares the observed token and inode under the guard, and a same-host live
+  pid with matching start ticks remains authoritative after its wall-clock lease
+  expires; only a dead or recycled pid, a different boot, or an expired remote
+  lease is stale. The guard file persists next to the lock and requires
+  filesystem flock support. Public job
+  responses distinguish `scheduler_running` (non-terminal and
+  starting/ready/stopping or scheduler running class), `endpoint_published`
+  (`ready` with a verified relay/container endpoint) and
+  `authenticated_ready` (endpoint published and `auth_verified`, set only
+  after a verified job dial); they also expose the same three booleans under
+  `readiness` with `state`. Scheduler `RUNNING` alone does not prove the
+  container sshd answers.
+- **Submission outcomes, unsent intents and recovery:** managed intents persist
+  `status = "intent"` and `dispatch_state = "reserved"` before any scheduler
+  call; only `authorize_dispatch` advances the marker to `submitting` before
+  scheduler I/O. Dispatch authorization persists a durable `dispatch_lease`
+  (host, boot id, pid, start ticks, deadline and unique `dispatch_owner`) while
+  quota/shared locks are released before scheduler I/O; acknowledgement,
+  rejection, uncertainty, terminal state, abort and unwinding
+  exceptions/cancellation clear the lease, and an unwind clear is fenced to the
+  owning `dispatch_owner` so it cannot erase a successor dispatch. A live
+  in-flight submission refuses operator release with a conflict (HTTP 409) and
+  reconciliation skips no-id transitions while the live lease is active,
+  retaining the charge. A same-host live pid/start ticks blocks release even
+  after the lease deadline expires; a remote lease blocks until its deadline; a
+  dead or recycled process or expired remote lease permits the existing crash
+  recovery. Records written before dispatch leases existed (a `submitting`
+  submission with no `dispatch_lease` key) keep a bounded crash-recovery grace
+  of `DISPATCH_LEASE_SECONDS` (300 s) after a numeric `authorized_at`; when
+  `authorized_at` is missing or non-numeric they stay in flight until resolved
+  explicitly. A present `dispatch_lease` key with value `null` is an explicitly
+  cleared gate. If dispatch authorization fails after writing the submitting
+  marker but before the record save, the lease is cleared and the record is
+  quarantined as charged `submission_unknown` with
+  `uncertainty_code = authorization_failed`, so reconciliation or operator
+  release is not blocked until process death; a still-reserved intent aborts
+  once. Reconciliation reloads record and submission under the record guard
+  after `abort_unsent_intent` and rechecks in-flight markers inside the CAS
+  mutation, so a stale unsent snapshot cannot erase a concurrent
+  authorization's live lease. A reserved or aborted intent proves `sbatch` was
+  never called. Such an unsent intent is aborted and released once on dispatch
+  failure, restart reconciliation, cancel or operator release. A lone managed
+  record whose submission outcome is unknown keeps the background monitor
+  scheduled at the steady interval, and `SubmissionUncertain` wakes the monitor
+  without waiting for another job with a scheduler id. Pre-sbatch prepare
+  failures, including prepare timeout/truncation/exec error, are definitive
+  rejections (`prepare_failed`) that release the reservation because no
+  allocation can exist. A nonzero `sbatch` is a definitive `scheduler_rejected`
+  release only when its stderr proves a scheduler validation/admission
+  rejection and stdout has no possible acknowledgement. A signal,
+  timed-out/truncated/unavailable command, possible stdout acknowledgement or
+  unrecognized failure is inconclusive (`submit_outcome_uncertain` or
+  timeout/truncated/unavailable) and retains the charge for binding
+  reconciliation without resubmission. An unexpected-cluster acknowledgment is
+  cancelled with a bounded cluster-scoped CANCEL: only a transport status `ok`
+  with an explicit authoritative proof record (`cancel_unproven = false` plus
+  proof fields such as `cancel_status`/`cancel_code` in the allowed set or
+  `cancel_requested = true`, matching the scheduler id, with no failure
+  marker) yields 409 `cluster_mismatch` and uncharge. The real helper returns
+  `inconclusive` `cluster_mismatch` with the parsed scheduler id/cluster and
+  `cancel_unproven = true` (no cluster-side `jobid`/`cluster` state files);
+  generic `status = ok`/`code = cancel_requested`, `cancel_requested = true`
+  without explicit `cancel_unproven = false`, and retry responses without that
+  proof are unproven, so the gateway retries CANCEL and otherwise retains a
+  charged uncertain record with the scheduler id/cluster and
+  `uncertainty_code = cluster_mismatch` until reconcile/operator action. A late acknowledgement for a released or
+  absent terminal record never drops an accepted id: the record is
+  quarantined and reopened as `submission_unknown` with the scheduler id, the
+  charge retained, `uncertainty_code = accepted_after_terminal` and late
+  scheduler/submission/terminal evidence, and reconciliation owns it and
+  terminalizes/releases once. A duplicate acknowledgement for an already
+  persisted terminal id stays idempotent. A conflicting scheduler id that
+  arrives for a terminal record reopens it as charged `submission_unknown` with
+  `uncertainty_code = scheduler_id_conflict`, preserves the old terminal
+  evidence as superseded (`terminal.json` superseded marker and
+  `submission.superseded_terminal`), records the new and previous ids in
+  `scheduler.json`, and is owned by reconciliation for one-time terminalization
+  and release. Terminal absorption therefore has two constrained reopenings:
+  previously id-less accepted-after-terminal and conflicting-id
+  scheduler_id_conflict.
+- **Record load validation:** only schema 3 and schema 4 records load; schema
+  1/2 records are rejected. Durable records fail closed at load when schema 3/4
+  has a missing, empty or blank `correlation_token` or a missing/mismatched
+  `scheduler_binding` (binding must equal the token). Schema-4 records require `requested_selectors.target == {"named":
+  `<preset_alias>`}` and consistent `deployment_identity` target,
+  `deployment_id`, queue, environment and partition fields when present;
+  non-mapping selectors or identity are rejected. Capability gates
+  (`environment_support`, `build_manifest_v2`, `stdout_stderr_separated`) fail
+  closed with `stale_policy` when a reload removed the target instead of
+  returning early. `refresh_target` and `stop_target` re-read the target and
+  re-check the operator-only route gate under the per-target lock before
+  mutation, closing the reload race between the HTTP pre-check and the
+  operation.
+- **Operator release:** `POST /v1/jobs/{job_id}/release` and
+  `computeMCP-gatewayctl job-release JOB_ID --reason TEXT
+  [--scheduler-evidence TEXT] [--confirm-absent]` are explicit administrator
+  operations. They never release a record with a scheduler id and refuse a live
+  in-flight submission with a conflict (HTTP 409). Unsent reserved intents
+  release directly, while a `submission_unknown` record requires
+  `--confirm-absent`, non-empty scheduler evidence and a fresh binding check.
+  The administrator must hold access to the record's target ACL; a scoped
+  administrator without that target ACL receives `not_found` (404), and for a
+  removed or retargeted target cleanup uses the stored deployment identity,
+  never a sibling target. The operator, reason, evidence and confirmation are
+  stored in submission and terminal payloads and the audit log. Uncertain
+  records are never deleted or automatically released without proof.
+- **Mux timeouts and protocol:** mux protocol version 3 is required with
+  minimum protocol 3; the typed table includes `INSPECT`, `TEST_ONLY`, `SUBMIT`,
+  `OBSERVE`, `CANCEL`, `ATTACH` and `DETACH`, and protocol 2 peers plus
+  legacy aliases/actions are rejected. The mux honors a validated integer
+  `timeout_s` for every typed operation that carries it, not only INSPECT. Managed lifecycle
+  requests, including `OBSERVE` and `CANCEL` whose squeue+sacct verification
+  can exceed a single query budget, default to the 900 s provision budget when
+  no timeout is supplied; one-query operations keep the bounded 15 s transport
+  default. The gateway forwards a 905 s client deadline (900 s helper lifecycle
+  default plus 5 s mux grace) for `OBSERVE`, `CANCEL` and recovery, and its
+  transport fallback uses `timeout_s + 5` capped at 7205 s for a valid
+  `timeout_s`, or 905 s when none is supplied, instead of the old 15 s generic
+  default. An explicit timeout is honored and bounded to 7200 s plus 5 s grace
+  (maximum 7205 s). Timeout kills the process group and exposes no partial
+  parseable data.
+- **Data/diagnostic separation:** the helper drains stdout and stderr
+  concurrently under one byte and time budget, parses machine records only from
+  stdout and sanitizes stderr separately into bounded `diagnostics`. Submission
+  requires exactly one unambiguous stdout acknowledgement; empty, multiple or
+  conflicting ids yield `inconclusive`/`submit_ack_malformed` with no retry.
+  `TEST_ONLY` parses the documented estimate into integer epoch
+  `estimated_start` (or `null`); the public result exposes validated
+  `estimate_status` (`parsed`, `absent` or `unparseable`) with `parsed`
+  requiring a non-null epoch and `absent`/`unparseable` requiring null.
+  Malformed helper records missing or carrying an unrecognized status
+  normalize to `unknown` (valid epoch preserved) rather than pretending
+  `parsed`, and raw helper strings are never echoed; CLI test-only text renders
+  `estimate_status:`. An unavailable estimate is distinct from an ignored one.
+  Timeout/truncation kills the process group and exposes no
+  partial parseable data. The helper advertises parser version
+  `computemcp-slurm-ops-parser-v4` and `parser_versions` for
+  `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
+  `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3` and
+  `sbatch-delimited-v1`, plus the additive capabilities `managed_binding_v1`,
+  `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`.
+  The gateway reads and validates the deployed `bundle-manifest.json` over the
+  route connection with a fixed bounded remote `head -c 262145 -- <quoted path>`
+  read (one byte past the 256 KiB helper response bound, so missing, empty or
+  oversized manifests fail closed without unbounded buffering; the local shipped
+  manifest is used only for in-process adapters), rejects a deployed contract
+  that differs from its shipped `parser_version`/`parser_versions`,
+  `renderer_revision` or `inspect_kinds` set, and enforces the relevant
+  capability and response `parser_version` per typed operation instead of
+  probing helper `--capabilities` at runtime. An explicitly advertised
+  `inspect_kinds`/`inspect_operations` list is authoritative: a generic
+  `INSPECT` operation never widens it to unlisted kinds and an empty list fails
+  closed. The helper's sbatch/test-only outcome classifier treats a signaled or
+  otherwise negative/absent return code as inconclusive
+  `submit_outcome_uncertain` for both submit and test-only, never as a
+  scheduler rejection; a completed non-zero test-only exit remains rejected.
+  The helper time parser accepts Slurm `minutes`, `minutes:seconds`,
+  `hours:minutes:seconds` and day forms (`days-hours`, `days-hours:minutes`,
+  `days-hours:minutes:seconds`); a single minute field may exceed 59, post-dash
+  day fields are hours (for example `1-12` is 2160 minutes), and non-zero
+  seconds stay a lossy rejection. Managed-row matching for a protected scheduler
+  id is exact or array/step-prefix on the first delimited job-id field only, so
+  timestamps or longer unrelated ids never over-mark malformed rows. Accounting
+  projections include `Cluster`; federated `sacct` queries are scoped with
+  `--clusters=<cluster>` when the configured route cluster is known and `--local`
+  otherwise, and rows are filtered by `Cluster`. The shim's SACCT_FORMAT now
+  carries 13 columns including `Cluster` while the parser version strings
+  remain unchanged (`sacct-delimited-v3`).
+
+### 5.1.1 Writable locks, inspection scope and CLI bounds
+
+- Login `prepare` and `configure` acquire the writable-sandbox and generation
+  locks before any generation, build, configure or home mutation; a concurrent
+  writer exits 75 without changing writable/home/template files. A direct v2
+  container start acquires the writable lock and holds it through a detached
+  lock holder that inherits the open descriptor until the container exits or
+  `stop` runs. The holder is recorded in the job state directory and exits
+  when the instance disappears or the runtime pid file shows exit.
+- `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
+  stay visible; the old helper `--jobs --all --states=all` query is removed. A configured `cluster_id` scopes `sacct` accounting and
+  `sacctmgr` `own_associations` queries only; it never threads through
+  `sinfo`/`squeue` discovery, `partitions` or jobs inventory. `jobs` and
+  `diagnose` forward `--clusters=<cluster>` only for an unambiguous cluster
+  observed on a federated durable record; mixed or missing clusters stay
+  unscoped.
+- Known-ID `OBSERVE` accounting queries exact `-j`, user and cluster with no
+  lookback. The configured `accounting-lookback-seconds` window applies only to
+  no-ID binding recovery by the persisted name/comment. Managed array/step rows
+  fail closed while unrelated valid rows are ignored; the shared scheduler
+  state vocabulary treats unknown states as non-terminal.
+- `job-wait` accepts a finite timeout in 0..86400 seconds (default 30); a
+  subcommand `--timeout` overrides the global `--timeout`. `job-diagnose
+  --environment` matches schema-3 or schema-4 records; schema-4 alias diagnosis
+  requires current direct visibility or an active preset grant, and
+  revoked/no-grant callers receive the hidden 404.
+
+### 5.2 Native host access for non-Slurm targets
+
+Non-Slurm targets keep the v2 runtime schema plus strict `proxy_jump` (tunnel
+transport only; rejected on direct transport) and `native_access`.
+Containerless host access is explicit opt-in, never a default:
+
+- `native_access` is a strict boolean default `false`. A target with no
+  `[targets.<name>.container]`, no bundle and no `provision_command` is rejected
+  at config load unless `native_access = true` is set.
+- `native_access = true` rejects any container, bundle or provision_command
+  conflict and is rejected for every Slurm target (node, allocation, slurm or
+  Slurm policy present). Managed Slurm queues always require a container and
+  image.
+- Native access still dials the target endpoint as `container_user` (target or
+  queue value, then `COMPUTEMCP_SSH_USER`, then `ubuntu`; never `root`, which is
+  rejected by the username grammar) and retains route host-key verification,
+  client ACLs, key-only endpoint authentication, and optional interactive 2FA
+  on the SSH route login only (container hops stay key-only; there is no
+  listener-side or per-channel 2FA protocol). It provides
+  full unsandboxed exec/PTY/SFTP privileges on that host account; connecting
+  logs an explicit unsandboxed host-privilege warning.
+- The setup wizard keeps container and bundle enabled by default and renders
+  `native_access = true` explicitly when the operator declines the container
+  question. Do not use `native_access` on managed Slurm examples.
+
+A minimal v2 non-Slurm native target fragment:
+
+```toml
+[targets.barehost]
+transport = "direct"
+remote_host = "127.0.0.1"
+remote_port = 22
+user = "routeuser"
+container_user = "nativeuser"
+client_key = "/home/operator/.ssh/computemcp_host"
+host_key_sha256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+native_access = true
+
+[clients.alpaka]
+label = "Synthetic example"
+
+[clients.alpaka.access.barehost]
+max-jobs = 1
+```
+
+## 6. Host-key trust: accept-new and operator pins
+
+Route trust (`route_host_key_sha256`, `known_hosts`) and container/deployment
+trust are separate. A canonical queue-local environment owns its own
+`host_key_sha256`; target-level pins and target recipes are never inherited.
+
+- `host_key_check = "on"` requires an already verified local environment pin (or
+  applicable route/known-hosts configuration). Missing pins fail closed.
+- With `host_key_check = "accept-new"`, if the target has no pin and no
+  `known_hosts`, the gateway may accept the first container key for an explicit
+  valid runnable queue and local environment (and authorized client when one is
+  supplied). It writes the pin only to the single declaring
+  `[targets.<T>.queues.<Q>.environments.<E>]` table in the declaring file under a
+  lock, preserves comments and mode, atomically rewrites, validates through the
+  real loader and publishes the new config/policy snapshot atomically. It never
+  writes a target recipe, target table, sibling queue/environment or another
+  queue's same-named environment.
+- Missing, ambiguous, unknown, stub, recipe-only, unauthorized or non-accept-new
+  contexts fail closed and write nothing. An existing local pin is reused as
+  the effective dial target without rewriting.
+- Pin enrollment, `append_client` and installer root updates preserve existing
+  preset definition and client grant tables, comments and literal dotted alias
+  keys. Pins are never written into preset tables and alias definitions never
+  change where a pin is stored. Enrollment approval accepts no preset or
+  administrator field and never creates or elevates an alias grant.
+- The explicit operator trust path is
+  `Gateway.enroll_environment_host_key(name, queue, environment, fingerprint,
+  client=None)` (and the underlying
+  `config.pin_queue_environment_host_key`/`bundle.pin_environment_host_key`
+  helpers). No HTTP route or `gatewayctl` subcommand is exposed for it at this
+  revision; operators enroll through the gateway API or edit the reviewed local
+  environment table and reload.
+- A canonical environment/job with no pin (pending trust) fails closed at
+  connection/attach (`pending_trust`) until a pin is verified; automatic
+  first-key exchange over a live job stream is not implemented. Do not relax to
+  `"off"` as a workaround.
+- **Pending-trust bootstrap for an existing allocation:** config pin
+  enrollment alone does not make an already-submitted pinless job dialable,
+  because that job froze `host_key_sha256 = null` in its deployment identity at
+  admission. The complete flow for an existing job is the explicit
+  operator/admin-only, atomic, one-time API
+  `Gateway.adopt_pending_job_host_key(name, queue, environment, job_id,
+  fingerprint, *, client=None)`; no HTTP route, CLI subcommand or MCP tool
+  exposes it by design (`client=None` is the local operator path; otherwise
+  `client.is_admin` must be true, with no operator-id bypass: a configured
+  client using the reserved `operator` id qualifies only when
+  `admin = true`). It
+  requires a canonical v2 target with `host_key_check = "accept-new"` and no
+  target pin/known_hosts, a valid `SHA256:...` fingerprint, an environment pin
+  absent or equal to the fingerprint (mismatch is `binding_conflict`),
+  a record matching target/queue/environment, the record's non-None `cluster`
+  matching a configured route policy `cluster_id` (unset route cluster or null
+  record cluster is allowed), an active (not stopping/terminal) job with a
+  scheduler id, and a frozen deployment identity equal to the current resolved
+  environment identity excluding only the host pin. Stale, conflicting or
+  non-pending jobs and route-cluster mismatch fail closed with
+  `stale_generation`, `binding_conflict`, `not_pending`,
+  `scheduler_id_required`, `binding_incomplete`, `cluster_mismatch` or
+  `invalid_fingerprint` before configuration is touched. It commits the pin
+  through the existing atomic config write-back, CAS-binds that exact record (pin,
+  `deployment_binding_digest`, adoption marker/timestamp, auth reset), and
+  invalidates only that job's cached forward, connection, sessions and files
+  without `scancel` or touching another job or the route pin. A retry with the
+  same fingerprint is idempotent; a different fingerprint or generation
+  conflicts. After binding, the same job dials the verified pin without
+  resubmission, including after restart, and its readiness still exposes the
+  separate scheduler/endpoint/authenticated phases. Sites that cannot
+  guarantee operator pin handling must require verified pins before admission
+  (disable pending trust); never relax host-key verification.
+- Rotating/recreating a container changes its key: verify the new fingerprint
+  and replace only that local environment's pin, then reattach/refresh. Old
+  jobs reattach to their stored deployment identity and pin; stale generations
+  fail closed.
+
+## 7. CLI, MCP, HTTP and shim delta
+
+Canonical v2 targets and preset aliases reject raw preset fields and old
+preset markers before any HTTP request or dispatch, including mixed
+selectors. There is no `--preset` CLI flag and MCP has no `preset` parameter;
+its closed schema rejects it locally. Config v2 locked presets use a granted
+alias in the existing target selector on private preview/submit, and raw
+preset/binding input is rejected rather than converted or invented.
+
+### 7.1 `computeMCP-gatewayctl`
+
+New or extended selectors:
+
+| Command | Config v2 flags |
+|---|---|
+| `target-sbatch TARGET` | `--environment ENV`, `--queue Q`, `--set K=V` typed overrides, `--walltime`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`. `TARGET` may be a granted preset alias for private preview/submit; repeated or conflicting `--set` keys are rejected locally. `--dry-run` calls only `/preview`. |
+| `target-shared TARGET` | `--environment ENV`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`. Pins the fixed shared queue/environment; downgrades/changes rejected. |
+| `target-sbatch-test TARGET` | queue form `--queue Q`, `--environment ENV`, `--walltime`, `--set`; draft form `--draft-id`/`--revision`; mixed selectors rejected locally. |
+| `target-draft SOURCE` | `--environment ENV`, `--partition`, `--name`, `--set`, `--walltime`, association flags, `--previous`. |
+| `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
+| `job-diagnose JOB_ID` | `--environment ENV` matches a schema-3 or schema-4 record; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers get the hidden 404. |
+| `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`), `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
+| `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`) or confirmed-absent submission (`--reason`, `--scheduler-evidence`, `--confirm-absent`). Never releases a job with a scheduler id; writes reason, operator and evidence to the record and audit log. |
+
+`--set gpus-per-node=0` is structurally valid for CPU-only presets; the
+gateway decides preset lock equality and range bounds. On a managed target
+`target-shared --dry-run` sends `kind = "shared"` in its preview body. Route
+stop and refresh on a shared/operator-only route require an administrator
+(`admin = true`) and return the non-enumerating hidden-target 404 to non-admin
+callers rather than disclosing the target. `job-stop`, `job-diagnose` and
+`job-release` enforce the caller's target ACL. The `enrollments` command lists
+live PENDING and APPROVED requests with a STATUS column plus bounded terminal
+history; approval requires an explicit access tree (see the bootstrap note in
+[operations.md](operations.md)), and a concurrent claim/approve of the same
+request returns 409 `EnrollmentBusy`. Pending TTL expiry clears tokens and
+moves the request to EXPIRED.
+`--environment` uses the same literal name grammar as target names
+(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`), with wildcards rejected locally before
+any HTTP call. `status`/`clients`/`client` render sanitized `effective_rights`
+and `usage` blocks with actual fields: target `max-jobs`, `effective-max-jobs`,
+`shared-create`, `environment-limits`; queue `runnable`, `max-jobs`,
+`effective-max-jobs`, `environments`, `default-environment`, `submit`, `test`,
+`associations`, `shared-use`, `reasons`; preset `fixed-pair`, `runnable`,
+`can-submit`, `max-jobs`, `locks`; and usage `target`/`queues`/`environments`
+with `used`/`remaining`. `client <name>` renders name, label, fingerprint,
+`allow_all`, `admin`, targets, sessions and effective rights. Preview text adds `environment`, `deployment_id`,
+`defaults_origin`, `requested_selectors`, `usage`, `queue_limits` and, for
+alias requests, `selector`, `physical_target`, `preset`, `preset_locks`,
+digests, `budgets` and `preset_slots`; job output adds safe selection fields
+and never prints `deployment_identity`, parent chains or the correlation token.
+Non-JSON CLI/control/shim inspection text renders `incomplete:`, optional
+`code:` and `next_cursor:` (explicit `null` when incomplete without a cursor).
+Alias selectors are rejected locally on non-private preview/submit surfaces
+with `operation_denied` when granted and non-enumerating `not_found` when
+ungranted. For `nodes > 1`, preview,
+submission confirmation, status and test/draft rendering add the
+`multi_node_scope` notice (allocation reserves N nodes; container/relay launch
+on the first allocated node only; per-node container steps and system MPI are
+deferred). There is no legacy or versionless target mode; `--environment`,
+`--queue` and `--walltime` are valid only on managed v2 queue targets, and a
+non-Slurm/non-managed target rejects them with HTTP 400 `invalid_request`
+(`'queue'`/`'environment'`/`'walltime' requires a managed Slurm target) rather
+than ignoring them.
+
+Approval example:
+
+```sh
+computeMCP-gatewayctl approve REQ \
+  --access-target rosi=max-jobs=2,shared-create=true \
+  --access-environment rosi:gpu-v100:development \
+  --access-queue-max-jobs rosi:gpu-v100=2 \
+  --access-queue-test rosi:gpu-v100=true \
+  --access-queue-shared-use rosi:gpu-v100=true \
+  --access-environment-limit rosi:development=1
+```
+
+Bootstrap guidance prints the approval command with an explicit access tree,
+for example `computeMCP-gatewayctl approve <request-id> --access-json
+'{"rosi":{"max-jobs":2,"queues":{"gpu-v100":{"environments":["development"],"max-jobs":2}}}}'`.
+The interactive console lists requests and supports `deny`; it does not grant
+access itself and prints the same explicit `--access-json` approval command.
+Enrollment requests cannot ask for `admin`, and approval never sets it.
+
+### 7.2 MCP tools
+
+The 31 tool names are unchanged. Additive `environment: str | None = None` is
+accepted on six tools:
+
+- `computeMCP_job_start(target, ..., environment?)` (private and shared)
+- `computeMCP_job_preview(target, ..., environment?)`
+- `computeMCP_slurm(target, operation, ..., environment?)`
+- `computeMCP_target_draft(source_target, ..., environment?)`
+- `computeMCP_job_test(target, ..., environment?)` (queue form only; draft plus
+  environment is rejected locally)
+- `computeMCP_job_diagnose(job_id, environment?)`
+
+`computeMCP_job_preview` and `computeMCP_job_start` also accept a granted preset
+alias in their existing `target` argument for private preview/submit; shared
+preview with an alias is denied. The bridges preserve omitted versus explicitly
+supplied fields so explicit `null` values reach gateway lock validation instead
+of being dropped. Their closed input schemas (`additionalProperties: false`)
+still reject unknown fields, including `preset`, before any HTTP call. Additive
+preview fields (`selector`, `physical_target`, `preset`, `preset_locks`,
+binding/lock digests and `budgets`) and `queue_limits` pass through when
+provided. Handshake `--system` accepts physical target identifiers or `*` only;
+alias strings never enroll or widen the list. Public job responses
+(`computeMCP_job_start`, `computeMCP_job_status`, `computeMCP_job_list`) add the
+three readiness booleans (`scheduler_running`, `endpoint_published`,
+`authenticated_ready`) and `readiness`; multi-node preview/start/test/draft
+results carry additive `multi_node_scope` when nodes exceed one. There is no
+MCP tool for configuration writes, reload, ACL application, unredacted
+export, host-key enrollment/adoption (`adopt_pending_job_host_key` is operator
+API only) or raw scheduler argv. Hidden target/queue/environment
+names and absent names return the same not-found error.
+
+Capabilities (`slurm_capabilities` / `GET /targets/{target}/slurm-capabilities`)
+keep `version = 1` and add `capability_version = 2`, `queue_environments`,
+`config_versions = [2]` and `environment_support` (from the helper/manifest).
+Per visible queue, `environments` lists permitted names with resolved default
+resources/architecture, plus `default_environment`, `max_jobs`,
+`effective_max_jobs`, `can_submit`, `can_test`, `can_associate`, `runnable`,
+`discovery_only`, `stub` and sanitized `reasons`. No pins, protected paths,
+shell lines, credentials or hidden names appear. If the helper/manifest reports
+`environment_support = false`, a canonical environment plan fails closed with
+`unsupported` and zero dispatch; never silently downgrade. Inspection, draft
+and discovery capabilities (including `inspect` advertisement) require at least
+one visible queue; anchor-only and alias-only clients expose no inspection,
+while a granted alias still exposes `preview` and `submit`.
+
+### 7.3 HTTP contract
+
+`GET /v1/health` is unauthenticated and returns `{"status":"ok","version":...}`.
+The endpoint table also includes `GET /v1/targets/{target}/drafts/{draft_id}`,
+`POST /v1/targets/{target}/drafts/{draft_id}/revoke`,
+`POST /v1/targets/{target}/drafts/{draft_id}/confirm`,
+`POST /v1/targets/{target}/drafts/{draft_id}/export`,
+`POST /v1/targets/{target}/drafts/{draft_id}/installer-preview`,
+`POST /v1/targets/{target}/drafts/{draft_id}/installer-apply` and
+`POST /v1/jobs/{job_id}/detach`. `POST /v1/targets/{target}/shared` rejects
+`queue` and `walltime` fields with 400 `invalid_request` (MCP also rejects them
+locally for shared starts); it accepts open-route shared use with no
+queue/walltime. Admin/ACL denial returns structured JSON `operation_denied`
+with HTTP 403. The unauthenticated `POST /v1/enroll` route returns one uniform
+unknown-target error and never echoes a selector or enumerates configured
+targets. `POST /v1/targets/{target}/drafts` accepts admin-only
+`association_confirmed`; `installer-apply` requires `expected_revision` (400
+`expected_revision_required` when absent); unresolved artifacts (including
+unconfirmed client-proposed associations) are rejected. Closed status/input
+schemas use `additionalProperties: false`; MCP tools carry explicit
+readOnly/destructive annotations. CLI/MCP structured errors include
+`correlation_id` when available; gateway errors carry `X-Correlation-ID` and a
+caller-supplied id is accepted only when it matches
+`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`, otherwise one is generated. Malformed
+JSON/overflow/non-finite numbers (e.g. `1e400`, NaN/Infinity) and duplicate keys
+are 400 `invalid_request`; hidden and unknown targets return the same status,
+code and message. Closed direct/mux routes report `route_not_connected`;
+missing manifests/tools/deploy layout report `operator_action_required`.
+Reload closes old routes/jobs/SFTP/PTY/forwards for changed targets and redials
+with the new config; granting/removing access synchronously detaches and marks
+closed sessions/PTYs for revoked or access-changed clients before teardown,
+every session/PTY operation resolves the live client/config snapshot and
+revalidates current target existence and the client's current target and queue
+grants, and token-only rotation keeps sessions. Revocation increments a
+per-client revocation epoch captured at operation start, so revoking target
+access or the client invalidates in-flight session creation even if the grant
+or client is restored before completion. Job-bound session operations also
+re-check current job ownership and target/queue authorization; session creation
+runs the live recheck last with no await gap before synchronous publication, so
+a revoked or removed client publishes no PTY or channel and closes/terminates
+the created process and connection, and session listing filters sessions whose
+target or job is no longer visible. Denying an approved but uncollected
+enrollment removes the appended client block and token hash atomically.
+
+Closed request bodies gain optional `environment` on:
+
+- `POST /v1/targets/{T}/preview`, `/sbatch`, `/shared`
+- `POST /v1/targets/{T}/slurm`
+- `POST /v1/targets/{T}/sbatch-test` (queue form; draft form rejects environment)
+- `POST /v1/targets/{source}/drafts`
+- `POST /v1/jobs/{id}/diagnose`
+
+Example preview body:
+
+```json
+{"queue": "gpu-v100", "environment": "development", "overrides": {"gpus-per-node": 2}}
+```
+
+The same managed private preview/submit routes accept a granted preset alias in
+the `{target}` path. Preview responses keep existing physical fields and add
+`selector`, `physical_target`, `preset`, `preset_locks`,
+`preset_binding_digest`, `preset_lock_digest`, `budgets` and `queue_limits`
+when applicable. Denied alias surfaces return `operation_denied` for an
+authorized alias and `not_found` otherwise; private preview and private submit
+authorize the alias selector before request-body parsing, so an ungranted alias
+with a malformed body still returns the same 404 as an unknown target, while
+an authorized alias validates its body and returns 400 on a malformed payload.
+Alias job routes require a stored matching explicit `job_id`.
+`POST /v1/jobs/{job_id}/release` is an explicit
+administrator release operation with the same unsent/confirmed-absent rules as
+the CLI.
+
+Malformed JSON or non-object request bodies, missing path/target parameters
+and non-integer query/body integers map to `invalid_request` (400) across exec,
+session create/write/read/resize and file stat/list/read/write/upload/mkdir/
+remove/rename/chmod routes. Malformed or non-object bodies on job release are
+mapped to 400 only after the administrator's target ACL has been authorized,
+so a scoped administrator without access still receives `not_found` (404).
+A release of a live in-flight submission returns 409 conflict. A shared dry-run
+on a managed v2 target carries `kind = "shared"` in the preview body. On a
+route-only stop/refresh surface non-admin callers receive the hidden-target
+404. `job-diagnose` authorizes an owner or an operator/admin caller; with
+`environment`, it matches schema-3/schema-4 records, and schema-4 alias
+diagnosis requires current direct visibility or an active preset grant with
+revoked/no-grant callers receiving the hidden 404.
+
+V2 error mapping additions: `preset_locked` → 422 with additive safe `path` and
+`reason` (`value_conflict`, `unsupported_precision`, `invalid_value` or
+`planner_mismatch`), `preset_quota_exceeded` → 409,
+`environment_quota_exceeded` → 409, `unsupported_history` → 409,
+`acl_not_in_fragment` → 400; `test_attempts_exhausted` → 409 (not 429 and no
+`Retry-After`), `draft_limit_exceeded`/`draft_revision_limit` → 409,
+`unresolved_artifact`/`stale_draft`/`shared_profile_conflict` → 409,
+`expected_revision_required`/`confirmation_required`/`invalid_fragment`/
+`invalid_include_path`/`symlink_rejected` → 400, `unsafe_permissions` → 403,
+`lock_busy` → 409, `validation_failed` → 422, `apply_failed` → 500,
+`route_closed` → 409, `cluster_mismatch` → 409, `EnrollmentBusy` → 409;
+existing `shared_create_denied` (403),
+`pool_state_unpriced` (503), `not_found` (404, identical for hidden/absent
+objects), `invalid_request` (400), `plan_invalid` (422) and rate-limit
+`Retry-After` behavior remain. Admission and state error codes: 409
+`pool_quota_exceeded`/`partition_quota_exceeded`/`client_quota_exceeded`
+(pool/partition/client limit exceeded; no scheduler call),
+409 `already_dispatched` (dispatch authorization attempted for a record that is
+no longer a reserved intent), 422 `invalid_resources` (invalid/unpriced plan
+resource vector), 503 `state_write_failed` (durable intent/settings write
+failed; no charge), 503 `rate_state_unavailable` (submission rate state
+unavailable/corrupt), and 503 `rate_limit_unavailable` (inspection/draft rate
+state unavailable). A lost/ambiguous submit raises HTTP 503 with audit code
+`submission_uncertain` (`record.uncertainty_code = submit_uncertain`), retaining
+the charge for reconciliation. Duplicate JSON keys, repeated or conflicting
+override representations and explicit null or wrong-typed values on locked
+paths fail before planning; a valid lock over a tightened cap remains
+`plan_invalid`. Preview and status return HTTP 200 with
+`quota_available: false` and unavailable `state_corrupt` blocks; admission maps
+`state_corrupt` (and other unavailable store states) to HTTP 503 until state is
+reconciled. Job-scoped
+exec/session/file dials on a non-dialable managed job return 409 with
+`job ... is not ready (state ...)` for states such as `pending_trust`,
+`identity_mismatch`, `incomplete_binding` or `cluster_mismatch` (configured
+route-cluster drift also refuses managed attach without transport); a
+pending-trust prerequisite is resolved only by the operator-only API above,
+never by an agent route. Capability gates (`environment_support`,
+`build_manifest_v2`, `stdout_stderr_separated`) return `stale_policy` when a
+reload removed the target. `refresh_target` and `stop_target` re-read the
+target and re-check the operator-only route gate under the target lock before
+mutation, so a concurrent reload cannot bypass the route-only restriction.
+Scheduler observation failures persist sanitized
+`scheduler_status`/`scheduler_code` on the record (for example
+`binding_mismatch`, `binding_not_found`, `accounting_unavailable`,
+`scheduler_unavailable`, `permission_denied`, `unsupported_capability`) and
+never transition state or release quota; public projections omit
+`comment`/correlation token. Public job responses add
+`scheduler_running`/`endpoint_published`/`authenticated_ready` and `readiness`,
+and multi-node preview/start responses add additive `multi_node_scope`.
+Preview/status derive usage from one validated store snapshot; when the scan is
+incomplete they return HTTP 200 with `quota_available: false`,
+`quota_remaining: {"unavailable": true, "code": "state_corrupt"}` and
+`usage: {"unavailable": true, "code": "state_corrupt"}` with no numeric/zero
+capacity counters (never `[]` zero usage), while admission returns HTTP 503
+`state_corrupt`. Preview quota also fails closed on
+an active-but-uncharged record (`state_inconsistent`) and on a pool member
+record whose stored pool id differs from the member pool (pool unavailable),
+mirroring admission. Old preset/binding fields remain rejected 400 before
+dispatch on canonical targets and aliases. Shared v2 pins
+the queue default environment and rejects differing environment/overrides/root/home.
+A rotated deployment identity (`container.host_home`, target `clean_home`, pin,
+`home_base` or `storage-root`) or changed persisted login/compute provision-env
+hook returns 409 `shared_profile_conflict` while the
+prior shared job stays active and creates a new shared job after it terminates.
+Prior frozen identities that lack `host_home` or `clean_home` fail closed for
+shared reuse and reconstruction rather than being silently reused.
+
+Installers reject fragments containing `config-version` (`invalid_fragment`) or
+`clients` (`acl_not_in_fragment`); ACL patches stay separate and are never
+applied automatically. V2 fixture/installer artifacts omit hooks and the
+queue-local deployment pin; `trust_status` is `pending` unless a local pin is
+present.
+
+### 7.4 `computeMCP-slurm` shim
+
+`--environment ENV` filters `sinfo` (`partitions`), `squeue` (`jobs`) and
+`sacct` (`accounting`) and is forwarded as `"environment"` when supplied. The
+same validation, sanitization, read-only enforcement, argv[0] inference and
+native-command rejection (`sbatch`, `srun`, `salloc`, `scancel`, `scontrol`,
+`sacctmgr`) remain. Invalid environment names fail locally with structured
+`invalid_request` exit 2.
+
+## 8. Clean start and authoring config v2
+
+There is no migration command or tool; the legacy v1 policy schema is removed.
+Author a config v2 file fresh, starting from
+[examples/config-v2.example.toml](../examples/config-v2.example.toml) or the
+setup wizard with `computeMCP-gateway --bootstrap`. Config
+writers use unique temporary files with atomic publication, validation rollback
+and ownership-preserving cleanup where they write files; draft-export creates
+artifacts with no-replace `O_EXCL` semantics and refuses existing/symlink
+destinations. Setup and client-appending config writers render
+literal dotted identifiers as quoted TOML key components (for example
+`[clients."ci.bot"]`, `[targets."site.a".queues."gpu.a"]`,
+`[resource_pools."pool.a"]` and `[presets."pre.a"]`) so generated files parse
+and load as literal names; bare identifiers stay unquoted.
+
+There is no versionless or v1 configuration path: `config-version = 2` is
+required in the entry file, included fragments stay version-free, and removed
+v1 keys fail closed at load.
+
+Authoring checklist:
+
+1. Put `config-version = 2` in the entry file only; included fragments stay
+   version-free.
+2. Declare `[resource_pools.<pool>]` maxima and optional partition budgets;
+   every canonical Slurm target references one configured pool, and every
+   partition cap on a referenced pool names a partition used by a queue or stub
+   on that pool.
+3. Define `[targets.<T>]` route, bundle and container settings plus optional
+   reusable recipes under `T.environments.<name>`. A canonical target with any
+   runnable queue requires `[targets.<T>.bundle]` and
+   `container.storage-root`; stub-only targets may omit the bundle.
+   `storage-root` and `home_base` must be absolute safe paths (the loader
+   normalizes one trailing slash away, while the setup wizard rejects any
+   trailing slash); unset `home_base` derives the disjoint sibling
+   `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
+   (`<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
+   root `/` requires an explicit home base (the policy fallback rejects it
+   without one), resolved homes/`host_home` reject bidirectional overlap with
+   storage/environment/image/writable/state/deploy paths, and setup/add-target
+   default `home_base` to `/scratch/USER/computemcp-homes`. Canonical layout
+   separation applies to all v2 container/bundle targets including
+   non-Slurm/direct and dotted environments. Runtime provision/container
+   helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against
+   homes, `home_base`, `host_home`, deploy, environment, image and writable
+   paths and reject a state directory containing the storage root.
+   `bundle.deploy-dir` accepts an absolute
+   path or exact `$HOME`, `$HOME/...`, `~` or `~/...` prefix under the same
+   canonical policy, rejecting relative paths, `.`/`..`/`//`, root `/` and
+   state-path overlap; custom deploy-dir is validated at config load/bundle
+   layout and is a protected path for homes (the direct provision shell helper
+   checks the default `<storage-root>/bundle` path only).
+   `container.memory` is
+   `0`/`"0"` or an exact whole-MiB quantity. `node.memory` must be a non-empty
+   Slurm memory string; a bare TOML integer is rejected. Manual Slurm option
+   values reject floats, tables, dates, `null` and arrays containing bool or
+   float at load and render. Setup renders positive pool/partition/queue/test
+   memory as canonical quoted `"<MiB>M"` strings, positive client
+   `resource_limits` memory as integer MiB, and zero pool-partition/client
+   memory as the quoted string `"0"`,
+   and rolls back overwritten files on a failed bootstrap, including `--force`
+   and malformed token files. Client-append writers restore the original config
+   on any post-write validation failure, including a missing or malformed
+   explicit token file; `append_token_hash` and `append_include` rewrite TOML
+   in place with comment/quoting preservation, validate the reparsed table and
+   reject malformed files without mutation.
+4. Define `T.queues.<alias>` with partition, account/QoS or explicit site
+   defaults, nested `.limits` (`nodes`, `time`, optional per-node caps),
+   `.node`, and optional `.allocation`, `.stages`, `.provision-env`, `.test`
+   and queue-local `.environments`.
+5. Configure `T.slurm.inspect` and its `fields` for observation, discovery and
+   accounting; accounting lookback is
+   `slurm.inspect.accounting-lookback-seconds`.
+6. Write `clients.<id>.access.<target>` trees with explicit environments,
+   max-jobs, test, associations and shared-use, plus optional
+   `environment-limits`, `resource_limits` and `admin = true` only on explicit
+   operator clients.
+7. Add `[presets.<alias>]` definitions and `[clients.<id>.presets.<alias>]`
+   grants only when locked aliases are wanted.
+8. Validate with the real loader and preview plans, then complete the
+   [site checklist](#13-site-checklist-and-limitations). Keep the previous
+   config active until cutover and roll back per [section 12](#12-rollback).
+
+## 9. Legacy compatibility and deprecation
+
+The legacy v1 policy schema is removed and there is no migration tool. Config
+v2 is the only parser: `config-version = 2` is required in the entry file,
+versionless files fail load, and removed v1 config keys, job schema 1/2
+records, `remote_state = "gateway"`, the legacy bundle alias
+(`computemcp-slurm`), legacy shell provisioner/SlurmProvisioner stages, mux
+protocol 2 and legacy mux aliases/actions are rejected or removed.
+
+- There is no `--preset` CLI flag, MCP `preset` parameter or legacy preset
+  forwarding. Canonical v2 targets and preset aliases reject raw preset fields
+  before dispatch on every managed route, including mixed selectors.
+- `queue`, `environment` and `walltime` are valid only on managed v2 queue
+  targets. A non-Slurm/non-managed target rejects them (and other policy-only
+  body fields) with HTTP 400 `invalid_request`; they are never ignored, and
+  there is no silent downgrade to a versionless plan.
+- Old request IDs remain replay-safe: replay checks current authorization, then
+  compares the persisted original intent. Identical canonical intent returns the
+  original record; changed intent conflicts. Schema 1/2 records fail load; an
+  old pre-schema-3 history on a pool member returns `unsupported_history` for
+  canonical replay and `pool_state_unpriced` until reconciled/drained.
+- Managed known-ID observation/cancellation requires the deployed
+  bundle-manifest capability `managed_binding_v1`; a manifest reporting
+  `false`/missing fails closed (`unsupported_capability`, zero `scancel` calls)
+  with no numeric fallback. `INSPECT` uses `sinfo -a` and `squeue --all` for
+  hidden partitions/states; a configured `cluster_id` scopes accounting and
+  `own_associations` only; `jobs`/diagnose forward only an unambiguous observed
+  record cluster; known-ID accounting uses exact `-j` user/cluster with no
+  lookback. Build generation requires `build_manifest_v2`; mixed/partial build
+  settings fail closed, and helper protocol 1, renderer
+  `computemcp-slurm-renderer-v1` and bundle revision 1 are unchanged.
+- Target-level `idle_stop` is inherited by environment targets only; the
+  declaring target keeps its default container out of the idle watcher.
+- Managed-stage validation (prohibited stage options such as `export` or
+  `reservation`, unsupported `slurm.sbatch` option names outside the
+  provisioning helper allowlist, exact whole-minute stage time values) applies
+  to every queue stage at load, preview, render and bind. A total `ntasks`
+  value must divide evenly to one task per node; `ntasks-per-node` must be `1`
+  when `cpus-per-node` maps to `cpus-per-task`.
+- `proxy_jump` is accepted for tunnel transport and rejected for direct
+  transport. `native_access` is strict, defaults to `false`, and follows
+  [5.2](#52-native-host-access-for-non-slurm-targets).
+- Administrator identity requires explicit `admin = true`; wildcard access is
+  target access only and never implies administration.
+
+## 10. Security boundaries and threat model
+
+- Gateway TOML and operator control-plane actions are trusted input. Client
+  requests are never authority for account, QoS, partition, stages, host
+  modules, scripts, storage roots, host paths, credentials or pins. A local
+  environment cannot inject scheduler parameters, host shell code, extra quota
+  or looser limits; its hooks are only the operator-reviewed queue
+  `provision-env` login/compute lists resolved per stage.
+- Access is denied by default. Missing target/queue/environment/partition
+  entries are hidden; hidden and absent objects return identical `not_found`.
+  Access trees are additive only within explicitly listed queues; no cross-alias
+  union and no implicit default environment. Admin identity requires explicit
+  `admin = true`, authorizes admin routes only and never bypasses
+  target/queue/environment authorization or limits. Wildcard target access and
+  alias grants never imply administration, and administration never implies
+  alias rights.
+- Interactive second factors authenticate only the SSH route login (password,
+  keyboard-interactive OTP, or encrypted-key passphrase); there is no
+  listener-side or per-channel 2FA protocol. Provisioning, the loopback
+  listener/forward and mux/helper channels are created only after route
+  authentication succeeds; failed, missing, expired or replayed auth or a wrong
+  passphrase opens none, container hops stay key-only, and sibling environments
+  reuse an authenticated shared login without a second factor. Real in-process
+  SSH-server tests cover positive password/OTP, wrong/expired/multi-prompt and
+  bad-passphrase rejection, missing factor, replay/failover, mux/helper failure
+  and listener/channel non-opening.
+- Preset locks are frozen operator policy. Client requests cannot unlock,
+  widen, round or replace them, and a lock never raises a cap. Fixed alias
+  grants are independent of direct queue grants; removing a direct grant does
+  not revoke the fixed alias grant, and shared aliases never inherit all target
+  queues. Verification checks structured managed arguments and uniform per-node
+  shape before dispatch. Schema-4 records fail closed on old readers; operator
+  release is explicit, audited administrator action limited to proven-unsent
+  or confirmed-absent records and never applies to a scheduled job id.
+- Containerless native host access requires explicit `native_access = true`,
+  is rejected for Slurm targets and is logged as unsandboxed host privileges on
+  connect. It is not a container sandbox and must be used only for
+  non-Slurm targets the operator intentionally exposes to a host account.
+- Drafts and agent-facing outputs never contain tokens, credentials, host pins,
+  private keys, shell hooks, protected storage/home/clean paths or other clients'
+  inventory. Drafts never run provisioning hooks, builds, key generation or
+  scheduler probes; `TEST_ONLY`/inspection never build containers or acquire
+  pins.
+- Separate privilege boundaries remain: discovery, draft generation, scheduler
+  test, submission, configuration installation and host pin enrollment. A test
+  grant or discovery grant never grants submission; a passing test returns no
+  job id; an installer never edits ACLs or reloads; no MCP/agent tool mutates
+  configuration or policy.
+- `fakeroot` templates are protected from writable copies; private writable
+  roots and homes are per client; a shared writable root is distinct. Concurrent
+  writers are serialized or rejected, including login prepare and configure
+  steps that acquire the same writable-sandbox lock before generation, build,
+  configure or home writes. `clean` uses an operator-verified SIF and
+  digest and never downgrades to a writable build. Host-key pins live only in
+  the declaring queue-local environment table; never copy target pins into
+  recipes or new queues, and never expose or clone a host key embedded in a SIF.
+- Protected container host identity is outside writable layers: the fakeroot
+  Dropbear key lives in the `0700`/`0600` operator-only
+  `<image-dir>/identity/dropbear_ed25519_host_key`, is bound read-only at
+  `/computemcp-identity`, and fails closed if missing, unsafe or overlapping a
+  writable tree. Sites unable to guarantee that boundary must keep fakeroot
+  provisioning disabled. Clean mode uses the prepared SIF's own identity.
+- Managed job dials use the frozen container account and pin for both direct
+  and mux paths; an old job never falls back to a current target default, and
+  a missing pin fails closed. Pending-trust binding of an existing job is an
+  atomic, one-time operator/admin-only API action (`adopt_pending_job_host_key`)
+  with no HTTP/CLI/MCP exposure and requires a configured route cluster to
+  match the record's non-None `cluster` (`cluster_mismatch`, no writes); no
+  relaxed host-key mode or key copy is allowed. Scheduler binding checks retain
+  quota on uncertainty, attempt only the bounded cluster-scoped mismatch
+  `scancel` (no numeric fallback) and require explicit authoritative cancel
+  proof (`cancel_unproven = false` plus proof fields); generic status/code or
+  retry-only results stay unproven and charged uncertain with the scheduler
+  id/cluster. Comment/correlation tokens are dropped from public output, and
+  only explicit-timezone/epoch accounting evidence is accepted. The residual
+  scheduler verify-to-cancel race is documented, not assumed away.
+- Hook execution uses a minimal non-interactive Bash environment and never
+  inherits the login environment. The login hook applies once at helper startup
+  before Slurm/prerequisite detection and for `attach`/`shell`; a bare `module`
+  without explicit trusted initialization fails closed before prerequisite
+  checks/build/submit/start. Optional gateway Slurm helper settings
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`;
+  the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected) are process
+  environment only; they compose the helper `PATH` (tools dir, site dirs,
+  `/usr/local/bin:/usr/bin:/bin`), and tools/site directories must be existing
+  real directories whose final entry and every ancestor are owned by the
+  helper account or root with no symlinks and no group/world write bits (a
+  root-owned sticky ancestor such as `/tmp` is allowed; the final entry never
+  is), enforced with lstat plus an `O_NOFOLLOW|O_DIRECTORY` reopening walk and
+  fstat recheck. Fixed system PATH directories are trusted constants. The
+  helper derives `HOME` from the account database, maps
+  `COMPUTEMCP_SLURM_CONF` to child `SLURM_CONF`, and keeps inherited `SLURM_*`
+  stripped.
+- Preview/status and inspection derive capacity from one validated store
+  snapshot; unreadable state reports `unavailable` with `state_corrupt` and no
+  numeric remaining capacity rather than zero usage. Runner output separates
+  machine stdout from sanitized stderr diagnostics so a site warning cannot
+  manufacture submission uncertainty.
+- Site isolation gates remain mandatory: untrusted container code must not
+  authenticate directly to Slurm, reach scheduler sockets, modify trusted
+  helpers/state or read other clients' homes. PATH shims are not enforcement.
+  Sites unable to guarantee isolation keep v2 queues disabled.
+
+## 11. Limits and defaults
+
+| Item | Default / bound |
+|---|---|
+| Target `access.max-jobs` | 1 when omitted; `0` disables private starts; non-negative integer within policy count bound |
+| Queue `access.max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
+| `environment-limits.<name>` | Optional non-negative target-wide cap across queues; grants no access; names a known recipe/local environment |
+| Preset definitions and grants | v2 only. Closed leaf registry; single parent; forward references allowed; maximum chain depth 16 definitions inclusive; requires physical target anchor and explicit `max-jobs` grant within effective target ceiling |
+| Preset error codes | `preset_locked` 422 with safe canonical `path`/`reason`; `preset_quota_exceeded` 409; valid lock over tightened cap remains `plan_invalid` 422 |
+| `shared-create` / `shared-use` | `false` by default; creation also requires positive target/queue allowances, `shared-use = true`, named default-environment grant and is validated at load; shared reuse requires a matching frozen deployment identity digest that includes `container.host_home` and target `clean_home`, pin, `home_base` and `storage-root`, and compares persisted login/compute provision-env hooks with recomputed current values; prior identities lacking these fields fail closed |
+| `node.memory` and manual Slurm options | `node.memory` is a non-empty memory string at target and queue scope (bare integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail load and render |
+| Preset slot scope | Active preset slot counters count schema-4 records of the same client/alias on the planned physical target only; retargeted jobs remain on their old target and schema-3 records do not count |
+| Inspect timeout / output / cache | Defaults 10 s / 262144 bytes / 30 s (`cache-seconds = 0` disables). Config enforces `timeout-seconds` 1..120 and `max-output-bytes` 1..1048576 at load; out-of-range values fail load instead of clamping |
+| Accounting lookback | `targets.<name>.slurm.inspect.accounting-lookback-seconds` integer 1..2592000, default 86400 (`now-1days`); additive OBSERVE field forwarded only when widened |
+| Pagination | Configurable `pagination.default`/`pagination.max` (defaults 100/500; `max >= default` and `max <= 500` enforced at load), cursor 600 s (bound to observed_at/row digest), max offset 10000 requiring a positive integer (`<= 0` rejected at load); effective page size is `min(default, max)`; rows beyond the cap return `incomplete = true`/`code = cursor_max_offset_exceeded` and drafts fail closed |
+| Draft lifetime / live drafts / revisions | 30 min / 8 per principal per source, 16 total / 8 |
+| Test attempts / min interval | 5 per draft lifetime / 15 s; rate limits remain per pool/principal |
+| Process kill grace | Default 2 s; `process-kill-grace-seconds = 0` is honored exactly (no substitution) |
+| Queue nested limits | `[targets.<T>.queues.<Q>.limits]` requires `nodes` and `time`; optional independent `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted (hardware tracking) and pin when explicit; `default-time` stays on queue table and `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling and mixed forms rejected; `allocation.max-nodes` and request nodes are bounded to 100000 |
+| Queue `default-time` | Required quoted duration string resolving to exact whole minutes (`"00:30:00"`, `"MM:SS"` or minutes such as `"30"`; a bare TOML integer is rejected) on the queue table; `default-time <= limits.time` |
+| Queue allocation defaults | `allocation.default-gpus` and `allocation.default-cpus` are active queue allocation defaults and participate in planning, preview and rendering |
+| Client `resource_limits` | Values at or below the pool maximum are accepted even when above a partition cap; effective per-dimension limit is `min(pool maximum, partition cap, client limit)`; positive memory is stored as integer MiB |
+| Drafts and state | Advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, full render-affecting source-revision digest (credential/host-key rotation blocks stale export/install), cross-draft attempt ledger with dynamic global `[drafts]` defaults, `@site-default` sentinel matching, admin confirmation for client-proposed associations (no client self-confirm; legacy drafts `stale_draft`), explicit state root, corrupt attempts fail `rate_state_unavailable`, failed installer rollback retains fragments/backups, config owner UID/GID and root/include ownership/no group-world-write preserved/checked; state/deploy overlap with homes or each other rejected at config load/bundle resolution/layout/shell helpers, runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/environment/image/writable and reject state containing storage-root, and deploy-dir cannot be root `/` (custom deploy-dir validated at config load/bundle layout; shell helpers enforce the default path) |
+| Jobs and audit | Shared profile lease auto-renews/releases, detached ready jobs show `detached: true` and reattach via ATTACH on next use, shutdown/target-stop detach concurrently under 5 s, future rate events clamped, rate decisions bound to explicit locked policy snapshots (including both draft TEST_ONLY consume paths), dynamic fair per-principal share across active and waiting principals with aggregate cap (waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and served removal with simultaneous denials sharing the oldest tier; lone principal uses full limit when nobody else is active/waiting), inspection cache hits consume rate budget, parsed records bounded to 8 MiB separate from raw helper budget, corrupt-state scope uses surviving target/pool, stale `.tmp-*` pruned after 1 h, structured `slurm_audit` records with duration/resource vector and operator-controlled log retention |
+| Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
+| Native host access | `native_access` strict boolean default `false`; bare targets without container, bundle or provision_command reject load; requires no container/bundle/provision_command; rejected for all Slurm targets |
+| Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin, `container.host_home` and target `clean_home`; prior identities without those fields fail closed for shared reuse and reconstruction |
+| `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
+| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v4`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v3`, `sacct-binding-v3`, `sbatch-delimited-v1` (version strings unchanged); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
+| `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
+| Job record schema | Canonical records persist schema 3 with frozen environment/deployment identity; schema 4 adds locked-preset selector, alias, binding/lock digests and parent chain and is rejected by old readers; schema 1/2 records are rejected, never relabeled. Schema 3/4 records require non-empty `correlation_token` and matching `scheduler_binding` at load; schema-4 records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp |
+| State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
+
+## 12. Rollback
+
+Roll back v2 by stopping new work while keeping observation and cleanup:
+
+0. Deploy the gateway before installing configs with locked presets or nested
+   queue limits. Older strict parsers reject new root, target and client tables
+   instead of ignoring locks or ceilings. Drain or finish schema 4 preset jobs
+   before downgrading because older job readers reject schema 4 records. A
+   frozen deployment identity that lacks `container.host_home` or target
+   `clean_home` fails closed for shared reuse and reconstruction; there is no
+   migration, so drain the old shared job before rotating those settings.
+1. Freeze new admissions and scheduler probes (remove/zero affected grants or
+   restore the prior config on a validated reload); keep status, reconciliation
+   and operator cancellation/detach active. Keep the old format active until an
+   approved cutover.
+2. Drain or reconcile every schema-3/v2 intent and account for pending,
+   uncertain and running jobs before downgrading. Export active state. Never
+   restore a stale quota snapshot over live allocations and never roll back
+   quota state over live jobs.
+3. Stop new admissions, reconcile active jobs, then restore compatible
+   configuration and client versions. If downgrade cannot interpret surviving
+   schema-3 records or v2 queue-local deployment state, stay on the v2 gateway
+   in disabled mode until jobs drain.
+4. Never delete the state root, job records, deployment directories or
+   client homes during rollback. Restore configuration backups and separate ACL
+   patches under operator review; reload explicitly.
+5. For a rejected draft/installer change, use the installer's rollback output or
+   restore the backup config/include, remove the added fragment and reload. ACL
+   changes and host pin enrollment/adoption are manual operator actions. A
+   one-time `adopt_pending_job_host_key` call commits both the config pin and
+   the record binding/digest; to revert the pin, restore the reviewed config and
+   reload, but never mutate a non-pending/terminal record or delete the job
+   record. Old image generations remain intact for running jobs; do not remove
+   them while referencing jobs exist, and do not restore a shared host key into
+   a writable sandbox. If protected identity storage cannot be guaranteed,
+   disable fakeroot provisioning rather than weakening the check.
+
+Operator actions for stuck states: keep state; use stable managed identity,
+correlation token and sanitized scheduler evidence for reconciliation. Missing
+accounting stays unavailable, not zero. A lost route is reopened with
+`target-open` (and `--2fa` when required). Proven-unsent reserved intents are
+released automatically; a stuck `submission_unknown` record without a scheduler
+id can be released only by an explicit administrator `job-release` operation
+with `--confirm-absent`, scheduler evidence and a fresh binding check, which is
+recorded in the job and audit log. Never release a job with a scheduler id;
+escalate unclear records with target, managed job id, correlation token and
+evidence and never resubmit or relabel.
+
+## 13. Site checklist and limitations
+
+Operator-only site validation, separate from repository tests:
+
+- Verify scheduler authentication is unreachable from untrusted containers,
+  trusted state/launchers are not writable and scheduler sockets cannot be
+  reached directly.
+- Verify route/mux behavior under site `MaxSessions` limits, including PTY
+  traffic alongside inspect/test/submit/observe/attach/detach/cancel and slow
+  lifecycle operations under the propagated typed-operation timeouts.
+- Verify Apptainer 1.x, fakeroot path, UID/GID mapping, prepared clean SIF
+  content and its SHA-256, per-client home ownership/permissions and shared
+  home isolation. Confirm `container_user` exists with the expected home,
+  permissions and UID/GID policy in the prepared image and that the route login
+  `user` is unchanged.
+- Verify filesystem boundary permissions and no symlink/traversal escape in
+  `storage-root` and `home_base`; confirm login and compute nodes see the same
+  sandbox paths and shared storage.
+- Verify scheduler `sinfo`/`squeue`/`sacct`/`sacctmgr` output formats and site
+  wrappers, including parser v4 (`0x1F` squeue/squeue-binding delimiter), pending
+  reasons, multi-node hostlist ranges, bounded comma partition lists,
+  `ALLOCATED+`/`ALLOC+` and the node-state suffix vocabulary (`*` not
+  responding, `~` powered off, `#` powering up, `!` pending power down, `%`
+  powering down, `$` maintenance, `@` pending reboot, `^` reboot issued, `-`
+  planned, `?` degraded; planned and degraded remain available; compact base
+  aliases), `sinfo -N` malformed-row isolation (64 skips/10 warnings,
+  all-malformed/over-limit/conflicting duplicates fail closed) and distinct-row
+  `configured_node_count`, comma-separated `own_associations` QoS policy
+  intersection and blank/`unlimited` `MaxNodes`, GRES entries with commas
+  inside parentheses, pipe characters in job names/comments, malformed-row
+  isolation warnings, unrelated array/step rows, terminal suffixes
+  (`CANCELLED by <uid>`, `CANCELED`, `DEADLINE`, `BOOT_FAIL`, `REVOKED`),
+  purged-job missing-id stderr, `sacct` submit identity
+  (`JobName`/`Comment`/`Submit`) and missing/unknown accounting behavior. Enable `AccountingStoreFlags=job_comment` so `sacct`
+  exposes the `Comment` binding column, confirm the helper's fixed `TZ=UTC`
+  matches how the site renders zone-less local timestamps, and validate captured
+  sanitized scheduler output offline before enabling. Note that `sacct` and
+  `sacct`-binding rows remain pipe-delimited: the accounting projection now
+  carries a `Cluster` column (13 fields; binding rows 11), so a literal `|`
+  in a job name, comment or other field fails closed as `parser_error`
+  (inconclusive, no rows) for the whole page, while squeue/squeue-binding rows
+  use parser v4 `0x1F` isolation. Federated accounting is scoped with
+  `--clusters=<cluster>` when the route/record cluster is known and `--local`
+  otherwise, and rows are filtered by `Cluster`; shell recovery persists the
+  recovered cluster and rejects a conflicting tracked cluster. Tune
+  `slurm.inspect.accounting-lookback-seconds` (default 86400, maximum 2592000)
+  only as needed; jobs outside the window fail closed as `binding_not_found`.
+  Confirm the public TEST_ONLY result exposes validated `estimate_status`
+  (`parsed`/`absent`/`unparseable`; malformed missing status `unknown`).
+  Verify `sbatch --test-only` behavior, account/QoS pairs and site-default
+  syntax, pool coverage (every physical-capacity user enrolled), and that native
+  scheduler limits agree with gateway accounting.
+- Verify deployed `bundle-manifest.json` capability and contract negotiation
+  (and helper `--capabilities` as an operator diagnostic) for
+  `environment_support`, `managed_binding_v1`, `stdout_stderr_separated`,
+  `test_only_estimate` and `build_manifest_v2`, `parser_version`/
+  `parser_versions` (v4), `renderer_revision`/`inspect_kinds` equality,
+  protected settings and manifest v2 verification, clean SIF/account
+  verification, generation and writable locks, and that a second concurrent
+  writer is refused or serialized, including login prepare and configure
+  acquiring the writable-sandbox lock before generation, build, configure or
+  home writes. Confirm an old deployed manifest fails
+  closed for typed inspection/TEST_ONLY, managed known-ID observe/cancel and
+  new builds, and that a custom accounting lookback requires a helper that
+  accepts the additive OBSERVE field. Exercise federated accounting with and
+  without a configured cluster: `--clusters=<cluster>`, `--local`, `Cluster`
+  row filtering and cluster recovery from `sacct`. Confirm the helper scopes
+  `sacct`/`sacctmgr` with the configured route cluster and uses `--local`
+  without one. Confirm `sinfo -a`/`squeue --all` expose hidden
+  partitions/states, a configured `cluster_id` scopes accounting/`own_associations`
+  only, `jobs`/diagnose scope only by an unambiguous observed record cluster,
+  and discovery/partitions stay unscoped. Known-ID accounting uses exact `-j` user/cluster with no lookback;
+  only no-ID binding recovery uses the configured lookback. Verify array/step
+  managed rows fail closed while unrelated valid rows are ignored and the
+  shared unknown-state vocabulary remains non-terminal. Confirm `job-wait`
+  timeout bounds 0..86400 (default 30) and subcommand override, and
+  `job-diagnose --environment` behavior for schema-3/schema-4 alias jobs
+  including hidden 404 after revocation.
+- Verify module initialization in both trusted stages: hooks run in
+  non-interactive Bash with a minimal environment, so each stage that calls
+  `module` must first run its explicit site initialization line (for example
+  `source /etc/profile.d/modules.sh`). The login hook applies once at helper
+  startup before Slurm/prerequisite tool detection and explicitly for
+  `attach`/`shell`, so a module-only site can supply `sbatch`, `srun`, `python3`
+  and `flock`; the compute hook applies in the batch job. Test a fixture where
+  `module` is not pre-defined and confirm the fail-closed message before
+  prerequisite checks/build/submit; do not inherit the full login environment as
+  a workaround. Also verify gateway helper environment wiring
+  (`COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH`, `COMPUTEMCP_SLURM_CONF`;
+  the removed `COMPUTEMCP_SLURM_HELPER_PATH` alias must fail closed),
+  site-directory final/ancestor ownership/mode/symlink checks with
+  `O_NOFOLLOW` revalidation (root-owned sticky `/tmp` ancestor allowed),
+  `HOME` derivation from the account database, and stripped inherited
+  `SLURM_*`.
+- Verify the protected host identity boundary on a controlled deployment:
+  `<image-dir>/identity/dropbear_ed25519_host_key` is operator-owned regular
+  `0600` in a `0700` directory outside templates/writable sandboxes, bound
+  read-only at `/computemcp-identity`, and unreadable/unwritable by the agent
+  account. Confirm the fail-closed checks and the documented disable path for
+  sites that cannot guarantee it. Also verify the actual resolved
+  `container_user` (not only a numeric non-root UID) can use its home, and
+  exercise a cold-cache first compute-node build, a second client on the same
+  recipe, rebuild/rotation, missing source and interrupted publication. Confirm
+  existing homes/storage remain isolated and old generations still serve
+  running jobs.
+- Verify locked preset behavior with synthetic tokens: parent edits invalidate
+  child bindings; fixed alias preview/submit works without a direct queue grant
+  but an explicit contradictory direct queue entry is rejected; open aliases
+  intersect direct pairs and load-time validated candidate pairs, invalid
+  candidates are absent from discovery and return `not_found`, and anchor-only
+  or alias-only clients advertise no inspection; reserved controls and hardware
+  fields are rejected; equal normalized values are accepted once while
+  different values report `preset_locked` with the canonical path; alias-only
+  grants enforce `preset_quota_exceeded`; discovery and `--system` filters
+  expose only granted aliases and never parent chains;
+  shared/test/draft/inspect/admin alias paths deny; and schema-4 jobs survive
+  restart and reject old readers.
+- Verify queue limits and node ceilings with the real loader: nested `limits`
+  requires nodes/time, omitted per-node caps track hardware upgrades while
+  explicit pins hold, flat/sibling or mixed caps fail, effective max nodes
+  respects `min(limits.nodes, allocation.max-nodes)`, `max-nodes` is bounded to
+  100000 at load and request time, and preview responses carry `queue_limits`
+  from the frozen snapshot. Confirm `allocation.default-gpus`/`default-cpus`
+  affect v2 queue allocation, `container.gpus` deduplicates first-seen,
+  `container_user` appears in plan/preview/draft output while true secrets stay
+  sanitized, and client limits above a partition cap clamp to the effective
+  minimum.
+- Verify deployment identity rotation: changing `container.host_home` or target
+  `clean_home` changes the policy revision and deployment digest, reports
+  `settings_conflict` in preview and 409 `shared_profile_conflict` on `/shared`
+  while the old shared job stays active, and prior frozen identities lacking
+  those fields fail closed for shared reuse instead of being silently reused.
+  Verify preview preset slot accounting counts only schema-4 records on the
+  planned physical target, preview quota fails closed with `state_inconsistent`
+  on an active-but-uncharged record and pool unavailable on a mismatched
+  `pool_id`, and an ungranted alias with a malformed body returns the same 404
+  as an unknown target while an authorized alias returns 400.
+- Verify job lock and lifecycle hardening: the persistent flock guard serializes
+  acquire/renew/release/stale cleanup on the site filesystem, token and inode
+  fencing refuses lost ownership, a same-host live pid with matching start ticks
+  stays authoritative after lease expiry, and hard-link-less filesystems fall
+  back to guarded atomic rename. Confirm `dispatch_owner` fences lease clears,
+  `authorization_failed` clears the lease and quarantines a charged uncertain
+  record, reconciliation preserves a concurrent live lease under the CAS guard,
+  and a conflicting scheduler id for a terminal record reopens it as charged
+  `submission_unknown` with `scheduler_id_conflict` while preserving superseded
+  terminal evidence. Confirm refresh and stop re-read the target and re-check
+  the route-only gate under the target lock, capability gates return
+  `stale_policy` when a reload removed the target, and OBSERVE/CANCEL use the
+  905 s gateway client deadline.
+- Verify pending-trust operation: with no fixed pin or `accept-new` operation,
+  a pinless job refuses dial (`pending_trust`); the operator-only
+  `adopt_pending_job_host_key` flow binds exactly that pending
+  deployment/generation once, invalidates only its resources, survives restart
+  and rejects stale/conflicting evidence. Confirm pending-trust adoption and
+  per-job dial/attach enforce a configured route cluster against the record's
+  non-None `cluster`: adoption rejects `cluster_mismatch` with no writes, dial
+  returns 409 `job ... is not ready (state cluster_mismatch)` and attach is
+  refused, while an unset route cluster or null record cluster stays allowed.
+  Confirm no HTTP/CLI/MCP route exposes it and that sites unable to handle
+  operator pins disable pending trust and require pins before admission. Confirm
+  the residual verify-to-cancel race and binding/accounting failure handling
+  (quota retained, zero cancel calls on mismatch) match the site's scheduler
+  behavior.
+- Verify native host behavior only on intentionally exposed non-Slurm targets:
+  `native_access = true` is required, conflicts with container/bundle/
+  provision_command and Slurm fields are rejected, `container_user` is a
+  non-root host account, and connect logs the unsandboxed host-privilege
+  warning. Confirm the wizard keeps container defaults and emits explicit
+  `native_access = true` only when the container is declined.
+- Verify multi-node admission messaging before charging several nodes: CLI
+  preview/submit/status and MCP results state that the allocation reserves N
+  nodes while the container and relay launch on the first allocated node only,
+  with per-node container steps and system MPI deferred. Confirm `max-nodes` is
+  bounded to 100000 at load and request time and the helper enforces the
+  configured ceiling.
+- Pilot read-only inspection first, then authorized test-only on a small known
+  shape, then one bounded managed canary under separate explicit approval with
+  accounting, cleanup and cancellation checks. Sites unable to enforce
+  isolation remain disabled.
+
+Explicit limitation: **site-dependent checks are fake-tested only**. Tests use
+fake Slurm/Apptainer executables, synthetic keys, temporary roots and isolated
+routes. They do not contact a live cluster, validate a real Slurm/Apptainer
+version or plugin, prove accounting visibility, verify site-default syntax,
+check real host-key pins or prove production filesystem durability.
+
+Unsupported/deferred at this revision:
+
+- Config v2 locked presets use a closed first-release leaf registry with
+  single-parent inheritance and one physical target; there is no multiple
+  inheritance, null/unlock, list merging, alias-as-target or automatic alias
+  creation.
+- No per-queue SSH login/credentials, no fourth selector, no cross-product
+  targets, no plugin system, no new system MPI, no separate provisioning
+  allocation, no automatic deployment and no arbitrary host shell.
+- No config conversion, wildcard access, implicit base environments,
+  multi-preset identities, split/multi-queue environment identities, homes or
+  deployment directories; author v2 fresh. There is no automatic home
+  chown/copy/delete or key cloning.
+- No HTTP route or CLI subcommand for queue-local host pin enrollment at this
+  revision; use the gateway API/operator config edit. Pending-trust bootstrap
+  for an existing pinless job is also operator-only by design:
+  `Gateway.adopt_pending_job_host_key(...)` is not exposed on HTTP/CLI/MCP and
+  never relaxes host-key verification. Automatic first-key exchange during
+  managed job attach is not implemented; enroll the pin before admission, use
+  the operator-only one-time adoption API for an already-submitted pinless job,
+  or disable pending trust and require a verified pin before submission.
+- No automatic clean/fakeroot downgrade, no missing-SIF fallback, no retry as
+  root or ubuntu, no data deletion on rebuild.
+- No MCP/config-write/install/reload tool; no raw scheduler options or
+  scripts; no multi-node per-node container steps or system MPI (multi-node
+  admission charges all requested nodes, while the container/relay launch on
+  the first allocated node only and results carry `multi_node_scope`).
+- Fakeroot container provisioning stays disabled on sites that cannot provide
+  protected operator-only host-identity storage and the read-only
+  `/computemcp-identity` bind; a shared key in a writable sandbox is never
+  restored.
+- Native host access is unavailable for managed Slurm targets and cannot be
+  combined with container, bundle or provision_command blocks. Interactive
+  allocations, raw host commands and arbitrary batch payloads remain
+  prohibited.
+
+## 14. Behavior coverage guidance
+
+Repository tests exercise these behaviors offline with fake schedulers,
+temporary stores, synthetic tokens and deterministic barriers rather than a
+live cluster:
+
+- Config v2 loading, includes, recipe precedence, access trees and stubs.
+- Queue-local environment selection, defaults, proportional resources, full and
+  exclusive expansion, build manifest v2, generations and host trust.
+- Nested queue limits, omission versus pin reloads, effective node ceilings and
+  preview parity across HTTP, MCP and CLI.
+- Locked preset definitions, inheritance graphs, leaf validation, grants,
+  fixed/open pair authorization, lock injection and structured argument
+  verification, discovery, quotas, schema-4 persistence and lifecycle.
+- Scheduler binding verification, parser v4 row isolation and formats, terminal
+  states, accounting evidence, operator release, mux timeout propagation and
+  monitor recovery.
+- Admin separation, enrollment non-elevation, native access opt-in and
+  v2-only config rejection cases.
+
+Every negative planning case asserts no scheduler submission and no leaked
+reservation. Sites must still complete the operator checklist above before
+enabling queues, presets or grants.

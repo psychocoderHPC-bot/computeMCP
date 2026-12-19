@@ -59,6 +59,7 @@ import json
 import logging
 import struct
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -68,8 +69,27 @@ log = logging.getLogger("compute_mcp.mux")
 HEADER_STRUCT = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER_STRUCT.size
 
-PROTOCOL_VERSION = 2
-MIN_PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
+MIN_PROTOCOL_VERSION = 3
+
+#: Typed operations carried over v3 streams.  The names match the fixed
+#: helper operations; no generic EXEC operation exists.
+TYPED_OPERATIONS = frozenset(
+    {
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+    }
+)
+#: Stream kind for the current loopback job relay data plane.
+RELAY_STREAM_KIND = "relay"
+
+#: Default bound for one typed request/response JSON payload.
+DEFAULT_MAX_TYPED_RESPONSE = 256 * 1024
 
 #: Largest ``DATA`` payload this implementation accepts or emits.
 MAX_DATA_FRAME = 65536
@@ -126,6 +146,18 @@ class StreamClosed(MuxError):
 
 class OpenError(MuxError):
     """The remote side rejected ``OPEN``."""
+
+
+class UnsupportedOperation(MuxError):
+    """A typed operation is not available on the negotiated v3 channel."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class ResponseTooLarge(MuxError):
+    """A typed stream response exceeded the transport bound."""
 
 
 @dataclass
@@ -190,8 +222,8 @@ def encode_frame(
     return encode_header(version, frame_type, flags, stream_id, len(payload)) + payload
 
 
-def _json_bytes(kind: str, **fields: object) -> bytes:
-    body = {"type": kind}
+def _json_bytes(message_type: str, **fields: object) -> bytes:
+    body = {"type": message_type}
     body.update(fields)
     return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
@@ -241,6 +273,8 @@ class Stream:
         *,
         job_id: str | None = None,
         endpoint: str | None = None,
+        kind: str = RELAY_STREAM_KIND,
+        request_id: str | None = None,
         outbound: bool = False,
     ) -> None:
         self._mux = mux
@@ -248,6 +282,10 @@ class Stream:
         self.job_id = job_id
         # The relay ``host:port`` the OPEN named; the accepting side dials it.
         self.endpoint = endpoint
+        # Typed v3 streams carry an operation kind and request id; relay
+        # streams use the explicit ``relay`` kind and name a relay endpoint.
+        self.kind = kind
+        self.request_id = request_id
         self._outbound = outbound
         self._state = "opening" if outbound else "open"
 
@@ -427,6 +465,61 @@ class Stream:
         self._mux._maybe_finalize(self, force=True)
 
 
+async def exchange_typed_stream(
+    stream: Stream,
+    payload: bytes,
+    *,
+    timeout: float | None = None,
+    max_response_bytes: int = DEFAULT_MAX_TYPED_RESPONSE,
+) -> bytes:
+    """Write one request on *stream*, half-close, and read its bounded reply."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError("typed payload must be bytes")
+    payload_bytes = bytes(payload)
+    if max_response_bytes < 1:
+        raise ValueError("max_response_bytes must be positive")
+
+    async def _read_all() -> bytes:
+        received = bytearray()
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return bytes(received)
+            received.extend(chunk)
+            if len(received) > max_response_bytes:
+                raise ResponseTooLarge(
+                    f"typed response exceeded {max_response_bytes} bytes"
+                )
+
+    async def _exchange() -> bytes:
+        await stream.write(payload_bytes)
+        await stream.close()
+        return await _read_all()
+
+    try:
+        if timeout is not None:
+            return await asyncio.wait_for(_exchange(), timeout)
+        return await _exchange()
+    except asyncio.TimeoutError:
+        with contextlib.suppress(Exception):
+            await stream.reset("typed request timeout")
+        raise
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await stream.reset("typed request cancelled")
+        raise
+    except ResponseTooLarge:
+        with contextlib.suppress(Exception):
+            await stream.reset("typed response too large")
+        raise
+    except (StreamReset, ConnectionClosed):
+        raise
+    except Exception:
+        with contextlib.suppress(Exception):
+            await stream.reset("typed exchange failed")
+        raise
+
+
 class Multiplexer:
     """Frame codec, fair scheduler and stream registry for one transport.
 
@@ -451,12 +544,17 @@ class Multiplexer:
         handshake: bool = True,
         handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
         initiator: bool = True,
+        capabilities: Iterable[str] | None = None,
         on_frame_read=None,
         on_frame_written=None,
         on_protocol_error=None,
     ) -> None:
         if not 1 <= version <= 0xFF:
             raise ValueError("version must fit in one byte")
+        if version < MIN_PROTOCOL_VERSION or min_version < MIN_PROTOCOL_VERSION:
+            raise ValueError(
+                f"protocol version must be >= {MIN_PROTOCOL_VERSION}"
+            )
         if not 1 <= min_version <= version:
             raise ValueError("min_version must be in [1, version]")
         if not 1 <= max_data_frame <= ABSOLUTE_MAX_PAYLOAD:
@@ -482,6 +580,18 @@ class Multiplexer:
         self._handshake_enabled = handshake
         self._handshake_timeout = handshake_timeout
         self._initiator = initiator
+        if capabilities is None:
+            local_capabilities = frozenset(TYPED_OPERATIONS)
+        else:
+            local_capabilities = frozenset(str(item) for item in capabilities)
+            unknown_caps = local_capabilities - TYPED_OPERATIONS
+            if unknown_caps:
+                raise ValueError(
+                    f"unknown mux capabilities: {sorted(unknown_caps)}"
+                )
+        self._capabilities = local_capabilities
+        self._peer_capabilities: frozenset[str] = frozenset()
+        self._negotiated_capabilities: frozenset[str] = frozenset()
         self._on_frame_read = on_frame_read
         self._on_frame_written = on_frame_written
         self._on_protocol_error = on_protocol_error
@@ -516,6 +626,21 @@ class Multiplexer:
     def closed(self) -> bool:
         return self._closed_event.is_set()
 
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Typed operations this peer is willing to serve."""
+        return self._capabilities
+
+    @property
+    def peer_capabilities(self) -> frozenset[str]:
+        """Typed operations the remote peer advertised in ``VERSION``."""
+        return self._peer_capabilities
+
+    @property
+    def negotiated_capabilities(self) -> frozenset[str]:
+        """Typed operations enabled by the negotiated mux version and both peers."""
+        return self._negotiated_capabilities
+
     async def start(self) -> int:
         """Start the tasks and complete the version handshake."""
         if self._reader_task is not None:
@@ -525,11 +650,15 @@ class Multiplexer:
         self._reader_task = loop.create_task(self._reader_loop())
         self._writer_task = loop.create_task(self._writer_loop())
         if self._handshake_enabled:
+            version_fields: dict[str, object] = {
+                "version": self._version,
+                "min_version": self._min_version,
+            }
+            if self._version >= 3:
+                version_fields["capabilities"] = sorted(self._capabilities)
             self._enqueue_control(
                 FrameType.VERSION,
-                payload=_json_bytes(
-                    "VERSION", version=self._version, min_version=self._min_version
-                ),
+                payload=_json_bytes("VERSION", **version_fields),
             )
             try:
                 await asyncio.wait_for(
@@ -545,6 +674,8 @@ class Multiplexer:
         else:
             self._negotiated_version = self._version
             self._handshake_done = True
+            if self._version >= 3:
+                self._negotiated_capabilities = self._capabilities
             if not self._handshake_future.done():
                 self._handshake_future.set_result(self._version)
         return self._negotiated_version or self._version
@@ -589,6 +720,8 @@ class Multiplexer:
         job_id: str | None = None,
         *,
         endpoint: str | None = None,
+        kind: str = RELAY_STREAM_KIND,
+        request_id: str | None = None,
         stream_id: int | None = None,
         timeout: float | None = DEFAULT_OPEN_TIMEOUT,
     ) -> Stream:
@@ -596,11 +729,46 @@ class Multiplexer:
 
         ``endpoint`` is the loopback relay (``host:port``) the login-node helper
         dials for this stream; the helper keeps no registry of its own.
+
+        ``kind`` is either the explicit ``relay`` data-plane stream or a typed
+        operation (``INSPECT``/``TEST_ONLY``/``SUBMIT``/``OBSERVE``/``CANCEL``/
+        ``ATTACH``/``DETACH``).  Typed operations are only sent after both peers
+        negotiated protocol 3 and advertised the operation; otherwise
+        :class:`UnsupportedOperation` is raised locally without writing a frame.
         """
         if not self._handshake_done:
             raise MuxError("open_stream() before handshake")
         if self._closing:
             raise ConnectionClosed("multiplexer closing")
+        if not isinstance(kind, str) or kind not in (
+            {RELAY_STREAM_KIND} | TYPED_OPERATIONS
+        ):
+            raise UnsupportedOperation("unsupported_operation")
+        normalized_kind = kind
+        if normalized_kind != RELAY_STREAM_KIND:
+            negotiated = self._negotiated_version or 0
+            if negotiated < 3:
+                raise UnsupportedOperation("unsupported_protocol")
+            if normalized_kind not in self._negotiated_capabilities:
+                raise UnsupportedOperation("unsupported_capability")
+            if not isinstance(request_id, str) or not request_id:
+                raise UnsupportedOperation(
+                    "invalid_request", "typed stream requires a request_id"
+                )
+            if endpoint is not None:
+                raise UnsupportedOperation(
+                    "invalid_request",
+                    "typed streams do not name a relay endpoint",
+                )
+        else:
+            if endpoint is not None and not isinstance(endpoint, str):
+                raise UnsupportedOperation(
+                    "invalid_request", "endpoint must be a string"
+                )
+            if request_id is not None and not isinstance(request_id, str):
+                raise UnsupportedOperation(
+                    "invalid_request", "request_id must be a string"
+                )
         if stream_id is None:
             stream_id = self._allocate_stream_id()
         else:
@@ -610,7 +778,13 @@ class Multiplexer:
                 raise ValueError(f"stream id {stream_id} already in use")
 
         stream = Stream(
-            self, stream_id, job_id=job_id, endpoint=endpoint, outbound=True
+            self,
+            stream_id,
+            job_id=job_id,
+            endpoint=endpoint,
+            kind=str(normalized_kind),
+            request_id=request_id,
+            outbound=True,
         )
         self._streams[stream_id] = stream
         self.stats.open_streams = len(self._streams)
@@ -622,6 +796,9 @@ class Multiplexer:
             fields["job_id"] = job_id
         if endpoint is not None:
             fields["endpoint"] = endpoint
+        fields["kind"] = normalized_kind
+        if normalized_kind != RELAY_STREAM_KIND:
+            fields["request_id"] = request_id
         self._enqueue_control(FrameType.OPEN, payload=_json_bytes("OPEN", **fields))
         try:
             await asyncio.wait_for(future, timeout)
@@ -672,6 +849,65 @@ class Multiplexer:
                 self._incoming.put_nowait(_CLOSED)
                 raise ConnectionClosed("connection closed")
             return item
+
+    async def open_typed_stream(
+        self,
+        operation: str,
+        request_id: str,
+        *,
+        timeout: float | None = DEFAULT_OPEN_TIMEOUT,
+    ) -> Stream:
+        """Open a v3 typed operation stream for *operation*."""
+        if not isinstance(operation, str) or operation not in TYPED_OPERATIONS:
+            raise UnsupportedOperation("unsupported_operation")
+        return await self.open_stream(
+            kind=operation,
+            request_id=request_id,
+            timeout=timeout,
+        )
+
+    async def typed_request(
+        self,
+        operation: str,
+        request_id: str,
+        payload: bytes,
+        *,
+        timeout: float | None = None,
+        max_response_bytes: int = DEFAULT_MAX_TYPED_RESPONSE,
+        on_stream=None,
+    ) -> bytes:
+        """Run one bounded typed request/response exchange over a v3 stream.
+
+        The request is written, the write side half-closed, and the response
+        is read until the peer half-closes, bounded by *max_response_bytes* and
+        one wall-clock deadline.  Timeout, oversize, cancellation and protocol
+        failures reset only this stream before propagating.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - loop.time())
+
+        stream = await self.open_typed_stream(
+            operation, request_id, timeout=remaining()
+        )
+        if on_stream is not None:
+            with contextlib.suppress(Exception):
+                on_stream(stream)
+        try:
+            return await exchange_typed_stream(
+                stream,
+                payload,
+                timeout=remaining(),
+                max_response_bytes=max_response_bytes,
+            )
+        finally:
+            if on_stream is not None:
+                with contextlib.suppress(Exception):
+                    on_stream(None)
 
     async def ping(self, timeout: float = DEFAULT_HANDSHAKE_TIMEOUT) -> None:
         """Round-trip a ``PING`` and wait for ``PONG``."""
@@ -877,8 +1113,26 @@ class Multiplexer:
                 self._handshake_future.set_exception(ProtocolError(message))
             await self._fail_connection(message)
             return
+        raw_caps = body.get("capabilities")
+        if raw_caps is None:
+            peer_caps: frozenset[str] = frozenset()
+        elif isinstance(raw_caps, list) and all(
+            isinstance(item, str) for item in raw_caps
+        ) and len(raw_caps) <= 64:
+            # Unknown names are ignored: the intersection below can never grant
+            # an operation this peer does not implement.
+            peer_caps = frozenset(raw_caps)
+        else:
+            await self._fail_connection("invalid VERSION capabilities")
+            return
         negotiated = min(peer_version, self._version)
+        self._peer_capabilities = peer_caps
         self._negotiated_version = negotiated
+        self._negotiated_capabilities = (
+            frozenset(self._capabilities & peer_caps)
+            if negotiated >= 3
+            else frozenset()
+        )
         self._handshake_done = True
         if self._handshake_future is not None and not self._handshake_future.done():
             self._handshake_future.set_result(negotiated)
@@ -903,6 +1157,41 @@ class Multiplexer:
         endpoint = body.get("endpoint")
         if endpoint is not None and not isinstance(endpoint, str):
             raise ProtocolError("OPEN endpoint must be a string")
+        raw_kind = body.get("kind")
+        request_id = body.get("request_id")
+        kind = raw_kind
+        error: str | None = None
+        if not isinstance(kind, str) or kind not in (
+            {RELAY_STREAM_KIND} | TYPED_OPERATIONS
+        ):
+            error = "unsupported_operation"
+        elif kind != RELAY_STREAM_KIND:
+            if (self._negotiated_version or 0) < 3:
+                error = "unsupported_protocol"
+            elif (
+                kind not in self._negotiated_capabilities
+                or kind not in self._capabilities
+            ):
+                error = "unsupported_capability"
+            elif not isinstance(request_id, str) or not request_id or len(request_id) > 128:
+                error = "invalid_request"
+            elif endpoint is not None:
+                error = "invalid_request"
+        else:
+            if endpoint is not None and not isinstance(endpoint, str):
+                error = "invalid_request"
+            elif request_id is not None and not isinstance(request_id, str):
+                error = "invalid_request"
+        if error is not None:
+            # Isolatable rejection: the connection and unrelated streams
+            # stay usable.
+            self._enqueue_control(
+                FrameType.OPEN_ERR,
+                payload=_json_bytes(
+                    "OPEN_ERR", stream_id=stream_id, error=error
+                ),
+            )
+            return
         if stream_id in self._streams:
             self._enqueue_control(
                 FrameType.OPEN_ERR,
@@ -912,7 +1201,13 @@ class Multiplexer:
             )
             return
         stream = Stream(
-            self, stream_id, job_id=job_id, endpoint=endpoint, outbound=False
+            self,
+            stream_id,
+            job_id=job_id,
+            endpoint=endpoint,
+            kind=str(kind),
+            request_id=request_id,
+            outbound=False,
         )
         self._streams[stream_id] = stream
         self.stats.open_streams = len(self._streams)

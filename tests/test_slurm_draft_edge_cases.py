@@ -1,0 +1,480 @@
+# SPDX-FileCopyrightText: René Widera
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+#
+# SPDX-License-Identifier: ISC
+"""Draft regressions: pagination cap, path root, installer root mode,
+source-revision completeness and stale/orphan draft indexes."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from types import SimpleNamespace
+
+import pytest
+
+import test_slurm_draft_v2 as d
+import test_slurm_installer as inst
+from compute_mcp import slurm_draft as draft_module
+from compute_mcp.slurm_draft import (
+    InstallerError,
+    PolicyError,
+    _atomic_write_json_file,
+    installer_preview,
+)
+
+
+def _assoc_raw() -> dict:
+    raw = copy.deepcopy(d.raw_without_hooks())
+    raw["clients"]["alpaka"]["access"]["rosi"]["queues"]["q-v100"][
+        "associations"
+    ] = True
+    raw["targets"]["rosi"]["queues"]["q-v100"]["test"]["pairs"].append(
+        {"account": "project123", "qos": "debug"}
+    )
+    return raw
+
+
+def _assoc(account: str, qos: str) -> dict:
+    return {
+        "source": "sacctmgr",
+        "user": "alice",
+        "account": account,
+        "partition": "gpu-v100-int",
+        "qos": qos,
+        "default_qos": qos,
+        "max_nodes": None,
+        "max_nodes_unlimited": True,
+    }
+
+
+def _assoc_handler(target, request):
+    if request.kind == "discover_partitions":
+        return d.result(
+            [d.node_record("gpu-v100-int", **d.PARTITION_NODES["gpu-v100-int"])]
+        )
+    return d.result([])
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "code",
+        "truncated",
+        "incomplete",
+        "cap_exceeded",
+        "pagination_incomplete",
+        "complete_false",
+        "has_more",
+        "exception",
+    ],
+)
+async def test_association_pagination_fails_closed_on_incomplete_marker(
+    tmp_path, marker
+):
+    env = d.make_v2_env(
+        tmp_path / marker, raw=_assoc_raw(), handler=_assoc_handler
+    )
+    real_inspect = env.service._inspection.inspect
+
+    async def fake_inspect(*args, **kwargs):
+        operation = args[3] if len(args) > 3 else kwargs.get("operation")
+        if operation != "own_associations":
+            return await real_inspect(*args, **kwargs)
+        if marker == "exception":
+            raise PolicyError(
+                "cursor_cap_exceeded", "association result exceeds pagination cap"
+            )
+        page = SimpleNamespace(
+            operation="own_associations",
+            observed_at=d.OBSERVED,
+            stale=False,
+            policy_revision=env.snapshot.revision,
+            rows=(_assoc("project123", "normal"),),
+            next_cursor=None,
+            unavailable=False,
+            zero_capacity=False,
+            selection=None,
+            code=None,
+        )
+        if marker == "code":
+            page.code = "pagination_incomplete"
+        elif marker == "complete_false":
+            page.complete = False
+        elif marker == "pagination_incomplete":
+            page.pagination_incomplete = True
+        else:
+            setattr(page, marker, True)
+        return page
+
+    env.service._inspection.inspect = fake_inspect
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        f"rosi-paged-{marker.replace('_', '-')}",
+        association_confirmed=False,
+        now=env.clock.now(),
+    )
+    # The partial first page must never be treated as the complete
+    # own-associations view; fail closed leaves both policy candidates.
+    assert "ambiguous_association" in draft.unresolved
+    assert "own_associations=unavailable" in draft.artifacts.report
+    assert "candidate=project123/normal" in draft.artifacts.report
+    assert "candidate=project123/debug" in draft.artifacts.report
+
+
+async def test_inspector_cursor_cap_marker_fails_draft_closed(tmp_path):
+    raw = _assoc_raw()
+    raw["pagination"] = {
+        "default": 1,
+        "max": 1,
+        "cursor-max-offset": 1,
+    }
+
+    def handler(target, request):
+        if request.kind == "discover_partitions":
+            return d.result(
+                [
+                    d.node_record(
+                        "gpu-v100-int", **d.PARTITION_NODES["gpu-v100-int"]
+                    )
+                ]
+            )
+        if request.kind == "own_associations":
+            return d.result(
+                [
+                    _assoc("project123", "normal"),
+                    _assoc("project123", "debug"),
+                    _assoc("project456", "normal"),
+                ]
+            )
+        return d.result([])
+
+    env = d.make_v2_env(
+        tmp_path / "cursor-cap", raw=raw, handler=handler
+    )
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-cursor-cap",
+        association_confirmed=False,
+        now=env.clock.now(),
+    )
+    assert "ambiguous_association" in draft.unresolved
+    assert "own_associations=unavailable" in draft.artifacts.report
+    assert "candidate=project123/normal" in draft.artifacts.report
+    assert "candidate=project123/debug" in draft.artifacts.report
+
+
+async def test_root_home_base_collision_is_detected(tmp_path):
+    raw = copy.deepcopy(d.raw_without_hooks())
+    foreign = copy.deepcopy(raw["targets"]["rosi"])
+    foreign["home_base"] = "/"
+    raw["targets"]["foreign-root"] = foreign
+    env = d.make_v2_env(tmp_path / "root-collision", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-root-v100",
+        now=env.clock.now(),
+    )
+    assert "path_collision:home_base" in draft.unresolved
+    assert "home_base path collision with another target" in (
+        draft.artifacts.toml_fragment
+    )
+    assert "foreign-root" not in draft.artifacts.report
+
+
+def test_installer_rejects_group_or_world_writable_root_dir(tmp_path):
+    root = tmp_path / "rootdir"
+    root.mkdir(mode=0o700)
+    config = inst.write_config(root)
+    revision = inst.current_revision(config)
+    before = config.read_bytes()
+    for mode in (0o770, 0o707):
+        root.chmod(mode)
+        assert (root.stat().st_mode & 0o777) == mode
+        with pytest.raises(InstallerError) as unsafe:
+            installer_preview(
+                config,
+                inst.FRAGMENT,
+                target_name="rosi-long",
+                expected_revision=revision,
+            )
+        assert unsafe.value.code == "unsafe_permissions"
+        assert config.read_bytes() == before
+    root.chmod(0o700)
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("client_key", "/home/operator/.ssh/rotated-key"),
+        ("client_public_key", "/home/operator/.ssh/rotated-key.pub"),
+        ("agent_path", "/tmp/rotated-agent.sock"),
+        ("known_hosts", "/home/operator/.ssh/known_hosts_rotated"),
+        ("host_key_sha256", d.PIN_A),
+        ("route_host_key_sha256", d.PIN_B),
+        ("host_key_check", "off"),
+        ("host_key_algorithms", ("ssh-ed25519",)),
+        ("connect_mode", "dedicated"),
+        ("auto_connect", True),
+        ("interactive_auth", True),
+        ("node_info", ("GPU nvidia", "x86 CPU")),
+        ("provision_timeout", 300.0),
+        ("connect_command_mode", "always"),
+    ],
+)
+async def test_source_revision_digests_rendered_target_fields(
+    tmp_path, field, value
+):
+    env = d.make_v2_env(tmp_path / field, raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-source",
+        now=env.clock.now(),
+    )
+    changed_target = dataclasses.replace(
+        env.snapshot.config.targets["rosi"], **{field: value}
+    )
+    changed_revision = draft_module._source_revision_for(
+        changed_target, env.snapshot.targets["rosi"]
+    )
+    assert changed_revision != draft.source_revision
+    changed_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": changed_target},
+    )
+    changed_snapshot = dataclasses.replace(env.snapshot, config=changed_config)
+    with pytest.raises(PolicyError) as stale_export:
+        env.service.export_artifacts(
+            draft.draft_id,
+            source_target="rosi",
+            snapshot=changed_snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert stale_export.value.code == "stale_policy"
+    with pytest.raises(PolicyError) as stale_validation:
+        await env.service.validate_offline(
+            draft,
+            principal="alpaka",
+            snapshot=changed_snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert stale_validation.value.code == "stale_policy"
+
+
+async def test_rotated_client_key_blocks_unredacted_export_and_install(tmp_path):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-source",
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    assert d.CLIENT_KEY_PATH in full.toml_fragment
+    changed_target = dataclasses.replace(
+        env.snapshot.config.targets["rosi"], client_key="/home/operator/.ssh/new"
+    )
+    changed_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": changed_target},
+    )
+    changed_snapshot = dataclasses.replace(env.snapshot, config=changed_config)
+    with pytest.raises(PolicyError) as stale:
+        env.service.export_artifacts(
+            draft.draft_id,
+            source_target="rosi",
+            snapshot=changed_snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert stale.value.code == "stale_policy"
+
+    config_path = tmp_path / "install-source" / "config.toml"
+    config_path.parent.mkdir()
+    changed_raw = d.raw_without_hooks()
+    changed_raw["targets"]["rosi"]["client_key"] = "/home/operator/.ssh/new"
+    config_path.write_text(
+        d._render_generic_toml(changed_raw), encoding="utf-8"
+    )
+    config_path.chmod(0o600)
+    with pytest.raises(InstallerError) as stale_install:
+        installer_preview(
+            config_path,
+            full.toml_fragment,
+            target_name=draft.name,
+        )
+    assert stale_install.value.code == "stale_revision"
+
+
+async def test_source_revision_digests_recipe_and_environment_build_revision(
+    tmp_path,
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-source",
+        now=env.clock.now(),
+    )
+    target = env.snapshot.config.targets["rosi"]
+    policy = env.snapshot.targets["rosi"]
+
+    recipe = target.environment_recipes["development"]
+    changed_recipe = dataclasses.replace(recipe, build_revision="rev-2")
+    changed_target = dataclasses.replace(
+        target,
+        environment_recipes={
+            **target.environment_recipes,
+            "development": changed_recipe,
+        },
+    )
+    assert (
+        draft_module._source_revision_for(changed_target, policy)
+        != draft.source_revision
+    )
+    changed_config = dataclasses.replace(
+        env.snapshot.config,
+        targets={**env.snapshot.config.targets, "rosi": changed_target},
+    )
+    changed_snapshot = dataclasses.replace(env.snapshot, config=changed_config)
+    with pytest.raises(PolicyError) as stale_recipe:
+        env.service.export_artifacts(
+            draft.draft_id,
+            source_target="rosi",
+            snapshot=changed_snapshot,
+            now=env.clock.now() + 1,
+        )
+    assert stale_recipe.value.code == "stale_policy"
+
+    queue = policy.queues["q-v100"]
+    queue_env = queue.environments["development"]
+    changed_env = dataclasses.replace(queue_env, build_revision="env-2")
+    changed_queue = dataclasses.replace(
+        queue,
+        environments={**queue.environments, "development": changed_env},
+    )
+    changed_policy = dataclasses.replace(
+        policy, queues={**policy.queues, "q-v100": changed_queue}
+    )
+    assert (
+        draft_module._source_revision_for(target, changed_policy)
+        != draft.source_revision
+    )
+
+
+async def test_draft_store_reconciles_untracked_records_and_prunes_orphan(
+    tmp_path,
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft_a = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-index-a",
+        now=env.clock.now(),
+    )
+    draft_b = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-index-b",
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    entry_a = store._entry_for_record(store.load(draft_a.draft_id))
+    entry_b = store._entry_for_record(store.load(draft_b.draft_id))
+    # Simulate a crash after the record-file write but before the index write.
+    store._write_index("alpaka", [entry_a])
+    listed = env.service.list_drafts("alpaka", now=env.clock.now())
+    ids = {item.draft_id for item in listed}
+    assert ids == {draft_a.draft_id, draft_b.draft_id}
+    indexed = {entry["draft_id"] for entry in store._load_index("alpaka")}
+    assert indexed == {draft_a.draft_id, draft_b.draft_id}
+
+    # An untracked record past expiry+grace is recovered then pruned without
+    # touching the still-valid indexed drafts.
+    draft_c = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-index-c",
+        now=env.clock.now(),
+    )
+    record_c = store.load(draft_c.draft_id)
+    assert isinstance(record_c, dict)
+    record_c["expires_at"] = (
+        env.clock.now() - draft_module.DRAFT_PRUNE_GRACE_SECONDS - 10
+    )
+    _atomic_write_json_file(
+        store.draft_path(draft_c.draft_id), record_c, mode=0o600
+    )
+    store._write_index("alpaka", [entry_a, entry_b])
+    listed_valid = env.service.list_drafts("alpaka", now=env.clock.now())
+    valid_ids = {item.draft_id for item in listed_valid}
+    assert valid_ids == {draft_a.draft_id, draft_b.draft_id}
+    assert not store.draft_path(draft_c.draft_id).exists()
+
+
+async def test_failed_index_write_leaves_no_unrecovered_orphan(
+    tmp_path, monkeypatch
+):
+    env = d.make_v2_env(tmp_path / "env", raw=d.raw_without_hooks())
+    draft_a = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-crash-a",
+        now=env.clock.now(),
+    )
+    store = env.service._store
+    real_write_index = store._write_index
+    state = {"failed": False}
+
+    def failing_write_index(principal, entries):
+        if not state["failed"]:
+            state["failed"] = True
+            raise OSError("injected draft index write failure")
+        return real_write_index(principal, entries)
+
+    monkeypatch.setattr(store, "_write_index", failing_write_index)
+    with pytest.raises(OSError):
+        await env.service.create(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-crash-b",
+            now=env.clock.now(),
+        )
+    assert state["failed"] is True
+    draft_files = sorted(store.root.glob("draft-*.json"))
+    assert len(draft_files) == 2  # the valid record was already committed
+    listed = env.service.list_drafts("alpaka", now=env.clock.now())
+    listed_ids = {item.draft_id for item in listed}
+    assert draft_a.draft_id in listed_ids
+    assert len(listed_ids) == len(draft_files) == 2
+    assert len(store._load_index("alpaka")) == 2

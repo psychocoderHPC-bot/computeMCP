@@ -1,0 +1,1460 @@
+# SPDX-FileCopyrightText: René Widera
+#
+# SPDX-License-Identifier: ISC
+"""Queue-local environment deployment tests.
+
+Exercises the real shipped shell helpers and typed helper against fake
+container/scheduler harnesses and temporary roots.  Covers isolated
+deployments, pin/generation, frozen reattach, hooks/build separation, no side
+effects in validation/TEST_ONLY, two accounts, mismatched manifest/SIF
+fail-closed, home_base, clients, shared/clean_home, traversal,
+persistence/rebuild, clean vs fakeroot, digest/materialize, base unchanged,
+private writable isolation and concurrent writer lock.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parent.parent
+_TESTS = Path(__file__).resolve().parent
+if str(_TESTS) not in sys.path:
+    sys.path.insert(0, str(_TESTS))
+
+from test_bundle_v2 import (  # noqa: E402
+    _load,
+    _plan,
+    _validated_settings,
+    _write_config,
+)
+
+from compute_mcp.bundle import (  # noqa: E402
+    deployment_manifest_payload,
+    environment_deployment_layout,
+    environment_settings_for_plan,
+)
+from compute_mcp.config import load_config  # noqa: E402
+
+BUNDLE_DIR = _REPO / "src" / "compute_mcp" / "bundles" / "computemcp-slurm"
+PROVISION = BUNDLE_DIR / "computemcp-provision.sh"
+CONTAINER = BUNDLE_DIR / "computemcp-container.sh"
+JOB = BUNDLE_DIR / "computemcp-job.sh"
+HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
+
+TEST_ONLY_ARGV = [
+    "--account=proj",
+    "--partition=gpu-q1",
+    "--qos=normal",
+    "--time=00:10:00",
+    "--ntasks-per-node=1",
+    "--nodes=1",
+    "--gres=gpu:1",
+    "--cpus-per-task=24",
+    "--mem=64000M",
+    "--test-only",
+]
+TEST_CONSTRAINTS = {
+    "account": "proj",
+    "partition": "gpu-q1",
+    "qos": "normal",
+    "time_minutes": 10,
+    "nodes": 1,
+    "gpus_per_node": 1,
+    "cpus_per_node": 24,
+    "mem_mib_per_node": 64000,
+}
+PLAN_DIGEST = "sha256:" + "a" * 64
+
+
+def _banner_server(path: Path) -> None:
+    path.write_text(
+        textwrap.dedent(
+            """\
+            import socket, sys
+            port = int(sys.argv[1])
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", port))
+            listener.listen(16)
+            while True:
+                conn, _ = listener.accept()
+                try:
+                    conn.sendall(b"SSH-2.0-test\\r\\n")
+                    conn.settimeout(2)
+                    while conn.recv(4096):
+                        pass
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+
+
+def _write_tool(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _make_tools(tmp_path: Path, *, exec_fail: bool = False):
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    log = tmp_path / "apptainer.log"
+    module_log = tmp_path / "module.log"
+    banner = tmp_path / "banner_server.py"
+    _banner_server(banner)
+    _write_tool(
+        bindir / "apptainer",
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            printf 'apptainer %s\\n' "$*" >> {log}
+            case "$1" in
+              --version) echo "apptainer version 1.3.3"; exit 0 ;;
+              build)
+                SANDBOX_DIR=""
+                shift
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    --sandbox) SANDBOX_DIR="$2"; shift 2 ;;
+                    *) shift ;;
+                  esac
+                done
+                [ -n "$SANDBOX_DIR" ]
+                mkdir -p "$SANDBOX_DIR/usr/bin" "$SANDBOX_DIR/usr/sbin" \\
+                    "$SANDBOX_DIR/usr/lib/openssh" "$SANDBOX_DIR/etc/dropbear" \\
+                    "$SANDBOX_DIR/.singularity.d"
+                for rel in usr/bin/fakeroot usr/sbin/dropbear usr/lib/openssh/sftp-server; do
+                  printf '#!/bin/sh\\nexit 0\\n' > "$SANDBOX_DIR/$rel"
+                  chmod 755 "$SANDBOX_DIR/$rel"
+                done
+                printf 'not-a-real-key\\n' > "$SANDBOX_DIR/etc/dropbear/dropbear_ed25519_host_key"
+                printf 'root:x:0:0:root:/root:/bin/bash\\nubuntu:x:1000:1000:ubuntu:/home/ubuntu:/bin/bash\\n' > "$SANDBOX_DIR/etc/passwd"
+                printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
+                printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
+                printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                exit 0 ;;
+              exec)
+                if [ "{1 if exec_fail else 0}" = 1 ]; then exit 1; fi
+                echo 1000
+                exit 0 ;;
+              instance)
+                case "$2" in
+                  list) exit 0 ;;
+                  start)
+                    PORT="$(cat "$COMPUTEMCP_STATE_DIR/runtime/container.port")"
+                    nohup python3 "{banner}" "$PORT" >"$COMPUTEMCP_STATE_DIR/runtime/banner.out" 2>&1 </dev/null 9>&- &
+                    echo "$!" > "$COMPUTEMCP_STATE_DIR/runtime/banner.pid"
+                    exit 0 ;;
+                  stop)
+                    if [ -f "$COMPUTEMCP_STATE_DIR/runtime/banner.pid" ]; then
+                      kill "$(cat "$COMPUTEMCP_STATE_DIR/runtime/banner.pid")" 2>/dev/null || true
+                    fi
+                    exit 0 ;;
+                esac ;;
+              *) exit 0 ;;
+            esac
+            """
+        ),
+    )
+    _write_tool(
+        bindir / "module",
+        f"#!/usr/bin/env bash\nprintf 'module %s\\n' \"$*\" >> {module_log}\nexit 0\n",
+    )
+    for tool in ("sbatch", "srun", "squeue", "scancel", "sacct", "sinfo"):
+        _write_tool(bindir / tool, "#!/usr/bin/env bash\nexit 0\n")
+    return {
+        "bindir": bindir,
+        "log": log,
+        "module_log": module_log,
+        "banner": banner,
+    }
+
+
+def _env_for(
+    target,
+    plan,
+    tmp_path: Path,
+    tools,
+    *,
+    job_id: str = "job-1",
+    client: str = "alpaka",
+    kind: str = "private",
+    clean_home: str = "",
+    extra: dict | None = None,
+):
+    settings = environment_settings_for_plan(
+        target, plan, principal=client, kind=kind
+    )
+    storage = settings["COMPUTEMCP_STORAGE_ROOT"]
+    state = f"{storage}/{settings['COMPUTEMCP_SYSTEM']}/state/jobs/{job_id}"
+    env = dict(os.environ)
+    env.update(settings)
+    env.update(
+        {
+            "COMPUTEMCP_STATE_DIR": state,
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_JOB_KIND": kind,
+            "COMPUTEMCP_CLIENT_ID": client if kind == "private" else "",
+            "COMPUTEMCP_CLEAN_HOME": clean_home if kind == "private" else "",
+            "COMPUTEMCP_NODES": "1",
+            "COMPUTEMCP_CPUS_PER_NODE": "12",
+            "COMPUTEMCP_GPUS_PER_NODE": "1",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB": "75000",
+            "COMPUTEMCP_SBATCH_ARGS": "",
+            "COMPUTEMCP_SRUN_ARGS": "",
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAATEST fixture@test",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "10",
+            "COMPUTEMCP_CONTAINER_PORT": "0",
+            "COMPUTEMCP_WAIT_SECONDS": "30",
+            "PATH": str(tools["bindir"]) + os.pathsep + os.environ.get("PATH", ""),
+        }
+    )
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
+    return env, settings, Path(state)
+
+
+def _prepare(env, cwd, job_id):
+    return subprocess.run(
+        ["bash", str(PROVISION), "prepare", job_id],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _settings_path_from(result) -> Path:
+    for line in result.stdout.splitlines():
+        if line.startswith("SETTINGS_PATH "):
+            return Path(line.split(" ", 1)[1].strip())
+    raise AssertionError(result.stdout + result.stderr)
+
+
+def _start_container(settings_file: Path, env, cwd, *, overrides=None):
+    exports = "".join(
+        f"export {key}={value!r}; "
+        for key, value in (overrides or {}).items()
+    )
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; {exports}exec bash {CONTAINER} start",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _kill_banner(state_dir: Path) -> None:
+    pidfile = state_dir / "runtime" / "banner.pid"
+    if pidfile.exists():
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(pidfile.read_text().strip()), signal.SIGTERM)
+    holder = state_dir / "writable-lock.holder.pid"
+    if holder.exists():
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(holder.read_text().strip()), signal.SIGTERM)
+        for _ in range(100):
+            if not holder.exists():
+                break
+            time.sleep(0.02)
+        with contextlib.suppress(OSError):
+            holder.unlink()
+
+
+def _provision_log(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("ACTION ")
+    ]
+
+
+def _helper_run(bundle_dir: Path, tools_dir: Path, request: dict):
+    env = {
+        "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools_dir),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(bundle_dir / "computemcp-slurm-ops.py")],
+        input=json.dumps(request).encode("utf-8"),
+        capture_output=True,
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1, proc.stdout
+    return json.loads(lines[0].decode("utf-8"))
+
+
+# -- validation/TEST_ONLY side-effect freedom + hook separation -----------
+
+
+def test_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
+    tmp_path,
+):
+    bundle_dir = tmp_path / "bundle"
+    shutil.copytree(BUNDLE_DIR, bundle_dir)
+    marker = tmp_path / "provision-called"
+    (bundle_dir / "computemcp-provision.sh").write_text(
+        f"#!/usr/bin/env bash\ntouch {marker}\nexit 0\n", encoding="utf-8"
+    )
+    (bundle_dir / "computemcp-provision.sh").chmod(0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    sbatch_log = tmp_path / "sbatch.log"
+    for tool in ("sinfo", "sbatch", "srun", "squeue", "scancel", "sacct"):
+        if tool == "sbatch":
+            body = (
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {sbatch_log}\n"
+                "echo 'sbatch: Job validation passed (test-only)'\n"
+                "exit 0\n"
+            )
+        else:
+            body = "#!/bin/sh\nexit 0\n"
+        _write_tool(tools / tool, body)
+
+    inspect = _helper_run(
+        bundle_dir,
+        tools,
+        {
+            "protocol_version": 1,
+            "request_id": "req-inspect",
+            "op": "INSPECT",
+            "kind": "partitions",
+            "filters": {
+                "partition": None,
+                "queue": None,
+                "managed_job_id": None,
+                "scheduler_id": None,
+            },
+            "timeout_s": 5,
+            "max_output_bytes": 10000,
+        },
+    )
+    assert inspect["status"] == "ok", inspect
+    test_only = _helper_run(
+        bundle_dir,
+        tools,
+        {
+            "protocol_version": 1,
+            "request_id": "req-test",
+            "op": "TEST_ONLY",
+            "plan_digest": PLAN_DIGEST,
+            "renderer_revision": "computemcp-slurm-renderer-v1",
+            "sbatch_argv": list(TEST_ONLY_ARGV),
+            "sbatch_script": base64.b64encode(b"#!/bin/bash\ntrue\n").decode(
+                "ascii"
+            ),
+            "constraints": dict(TEST_CONSTRAINTS),
+        },
+    )
+    assert test_only["status"] == "ok", test_only
+    assert test_only["code"] == "test_passed"
+    assert not marker.exists(), "INSPECT/TEST_ONLY ran the provision bundle"
+    assert not (tmp_path / "storage").exists()
+    lines = sbatch_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and "--test-only" in lines[0], lines
+    assert "--parsable" not in lines[0]
+    caps = subprocess.run(
+        [sys.executable, str(HELPER), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0
+    payload = json.loads(caps.stdout)
+    assert payload["environment_support"] is True
+    assert payload["protocol_version"] == 1
+
+
+def test_distinct_login_compute_hooks_apply_only_in_their_stage(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(target, plan, tmp_path, tools)
+    login_marker = tmp_path / "login-hook"
+    compute_marker = tmp_path / "compute-hook"
+    assert not login_marker.exists() and not compute_marker.exists()
+    prepared = _prepare(env, tmp_path, "job-hook")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    # Login hook runs on the login prepare stage; compute hook must not.
+    assert login_marker.exists()
+    assert not compute_marker.exists()
+    text = settings_file.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_PROVISION_ENV" in text
+    assert "COMPUTEMCP_COMPUTE_PROVISION_ENV" in text
+    # The settings file round-trips both hooks separately.
+    roundtrip = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; printf '%s|%s' "
+            "\"$COMPUTEMCP_PROVISION_ENV\" \"$COMPUTEMCP_COMPUTE_PROVISION_ENV\"",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert roundtrip.returncode == 0, roundtrip.stderr
+    login_val, compute_val = roundtrip.stdout.split("|", 1)
+    assert "login-hook" in login_val and "compute-hook" not in login_val
+    assert "compute-hook" in compute_val and "login-hook" not in compute_val
+    # Distinct stage paths/build locations for the second queue.
+    plan_q2 = _plan(config, queue="q2")
+    env_q2, settings_q2, _ = _env_for(target, plan_q2, tmp_path, tools, job_id="job-q2")
+    assert settings_q2["COMPUTEMCP_IMAGE_DIR"] != settings["COMPUTEMCP_IMAGE_DIR"]
+    assert settings_q2["COMPUTEMCP_BUILD_LOCATION"] == "compute"
+    assert "q2-login" in settings_q2["COMPUTEMCP_PROVISION_ENV"]
+    assert "login-hook" not in settings_q2["COMPUTEMCP_PROVISION_ENV"]
+
+    # job.sh applies the compute hook (not the login hook) on the compute node.
+    # Point COMPUTEMCP_BUNDLE_DIR at a stub container script that fails fast so
+    # the script returns immediately after applying the hook lines.
+    job_bundle = tmp_path / "job-bundle"
+    job_bundle.mkdir()
+    _write_tool(job_bundle / "computemcp-container.sh", "#!/usr/bin/env bash\nexit 1\n")
+    login_marker.unlink()
+    job_settings = tmp_path / "job-settings"
+    job_settings.write_text(
+        text.rstrip("\n")
+        + f"\nexport COMPUTEMCP_BUNDLE_DIR={job_bundle}\n",
+        encoding="utf-8",
+    )
+    job_env = dict(env)
+    job_env["SLURM_JOB_ID"] = "12345"
+    ran = subprocess.run(
+        ["bash", str(JOB), str(job_settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=job_env,
+        cwd=tmp_path,
+    )
+    assert ran.returncode != 0  # stub container start fails after the hook
+    assert compute_marker.exists(), ran.stderr
+    assert not login_marker.exists(), "login hook re-ran on the compute node"
+
+
+# -- home_base, clean_home, shared, traversal, persistence/rebuild ---------
+
+
+def test_home_base_clean_home_shared_traversal_mount_and_rebuild(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="home-a", clean_home="benchmarks/run-42"
+    )
+    prepared = _prepare(env, tmp_path, "home-a")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    resolved = subprocess.run(
+        ["bash", "-c", f"source {settings_file}; printf '%s' \"$COMPUTEMCP_HOST_HOME\""],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    home_path = Path(resolved.stdout)
+    expected = (
+        tmp_path
+        / "homes"
+        / "site"
+        / "queues"
+        / "q1"
+        / "environments"
+        / "dev"
+        / "agents"
+        / "alpaka"
+        / "benchmarks"
+        / "run-42"
+    )
+    assert home_path == expected.resolve()
+    assert home_path.is_dir()
+    assert (home_path.stat().st_mode & 0o777) == 0o700
+    # Per-client root home keyed by client, not container username.
+    assert "developer" not in str(home_path)
+    (home_path / "data.txt").write_text("persistent\n", encoding="utf-8")
+    # Template/writable layout and manifest exist; home is outside them.
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    assert Path(layout.sandbox_template).is_dir()
+    assert Path(layout.private_sandbox).is_dir()
+    assert Path(layout.manifest_path).is_file()
+    assert layout.home_base not in str(layout.private_sandbox)
+
+    # Mount: the container binds the resolved home at /home/<container_user>
+    # and preserves the /root mapping.
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        log_text = tools["log"].read_text(encoding="utf-8")
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert f"{expected.resolve()}:/home/developer" in start_line
+        assert f"{expected.resolve()}:/root" in start_line
+    finally:
+        _kill_banner(settings_file.parent)
+
+    # Shared job uses home_base/shared and rejects clean_home.
+    shared_env, shared_settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="home-shared", kind="shared"
+    )
+    shared_prepared = _prepare(shared_env, tmp_path, "home-shared")
+    assert shared_prepared.returncode == 0, shared_prepared.stderr
+    shared_file = _settings_path_from(shared_prepared)
+    shared_resolved = subprocess.run(
+        ["bash", "-c", f"source {shared_file}; printf '%s' \"$COMPUTEMCP_HOST_HOME\""],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=shared_env,
+    )
+    assert Path(shared_resolved.stdout) == (
+        tmp_path
+        / "homes"
+        / "site"
+        / "queues"
+        / "q1"
+        / "environments"
+        / "dev"
+        / "shared"
+    ).resolve()
+    bad_shared = _prepare(
+        {**shared_env, "COMPUTEMCP_CLEAN_HOME": "x"},
+        tmp_path,
+        "home-shared-bad",
+    )
+    assert bad_shared.returncode != 0
+    assert "CLEAN_HOME" in bad_shared.stderr or "private" in bad_shared.stderr
+
+    # Traversal and symlink escapes are rejected before any hook/container use.
+    traversal_env, _, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="home-trav", clean_home="../escape"
+    )
+    traversal = _prepare(traversal_env, tmp_path, "home-trav")
+    assert traversal.returncode != 0
+    assert ".." in traversal.stderr or "invalid" in traversal.stderr
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_parent = (
+        tmp_path
+        / "homes"
+        / "site"
+        / "queues"
+        / "q1"
+        / "environments"
+        / "dev"
+        / "agents"
+        / "alpaka"
+    )
+    link_parent.mkdir(parents=True, exist_ok=True)
+    (link_parent / "link").symlink_to(outside, target_is_directory=True)
+    symlink_env, _, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="home-link", clean_home="link"
+    )
+    symlink = _prepare(symlink_env, tmp_path, "home-link")
+    assert symlink.returncode != 0
+    assert "symlink" in symlink.stderr.lower()
+
+    # Rebuild (new recipe generation) keeps the client's persistent home data.
+    _write_config(tmp_path, dev_image="docker://ubuntu:24.04-v2")
+    config2 = load_config(path, token_file=str(tmp_path / "tokens.toml"))
+    reload_target = config2.targets["site"]
+    plan2 = _plan(config2, queue="q1")
+    env2, settings2, _ = _env_for(
+        reload_target, plan2, tmp_path, tools, job_id="home-a2", clean_home="benchmarks/run-42"
+    )
+    assert settings2["COMPUTEMCP_IMAGE_DIR"] != settings["COMPUTEMCP_IMAGE_DIR"]
+    prepared2 = _prepare(env2, tmp_path, "home-a2")
+    assert prepared2.returncode == 0, prepared2.stderr
+    assert (home_path / "data.txt").read_text(encoding="utf-8") == "persistent\n"
+
+
+# -- fakeroot isolation/concurrency + clean SIF strictness ----------------
+
+
+def test_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env_a, settings_a, _ = _env_for(target, plan, tmp_path, tools, job_id="fake-a")
+    prep_a = _prepare(env_a, tmp_path, "fake-a")
+    assert prep_a.returncode == 0, prep_a.stderr
+    settings_file_a = _settings_path_from(prep_a)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    template = Path(layout.sandbox_template)
+    writable_a = Path(layout.private_sandbox)
+    manifest = Path(layout.manifest_path)
+    assert template.is_dir() and writable_a.is_dir()
+    assert manifest.is_file()
+    manifest_before = manifest.read_bytes()
+    template_before = (template / "etc/passwd").read_bytes()
+    # Modifications in client A's persistent sandbox never touch the template
+    # or another client's sandbox.
+    (writable_a / "etc/agent-marker").write_text("A\n", encoding="utf-8")
+    env_b, settings_b, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="fake-b",
+        client="restricted",
+    )
+    prep_b = _prepare(env_b, tmp_path, "fake-b")
+    assert prep_b.returncode == 0, prep_b.stderr
+    settings_file_b = _settings_path_from(prep_b)
+    layout_b = environment_deployment_layout(
+        target, "q1", "dev", principal="restricted"
+    )
+    writable_b = Path(layout_b.private_sandbox)
+    assert writable_a != writable_b
+    assert not (writable_b / "etc/agent-marker").exists()
+    assert not (template / "etc/agent-marker").exists()
+    assert (writable_a / "etc/agent-marker").exists()
+    assert manifest.read_bytes() == manifest_before
+    assert (template / "etc/passwd").read_bytes() == template_before
+    # Template was built once; the second prepare only configured a copy.
+    builds = [
+        line
+        for line in tools["log"].read_text().splitlines()
+        if line.startswith("apptainer build")
+    ]
+    assert len(builds) == 1, builds
+
+    # Concurrent writers: while one job holds the writable-sandbox lock a
+    # second start for the same client is refused; another client's distinct
+    # lock path can start safely.
+    lock_path = Path(str(writable_a) + ".lock")
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = _start_container(settings_file_a, env_a, tmp_path)
+        assert refused.returncode == 75, (refused.returncode, refused.stderr)
+        assert "already in use" in refused.stderr
+        started_b = _start_container(settings_file_b, env_b, tmp_path)
+        assert started_b.returncode == 0, started_b.stderr
+        _kill_banner(settings_file_b.parent)
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+    # Once released the same client's start succeeds on its private copy.
+    started_a = _start_container(settings_file_a, env_a, tmp_path)
+    assert started_a.returncode == 0, started_a.stderr
+    _kill_banner(settings_file_a.parent)
+    # Architecture mismatch is rejected before instance start.
+    arch = _start_container(
+        settings_file_a,
+        env_a,
+        tmp_path,
+        overrides={
+            "COMPUTEMCP_ARCHITECTURE": "aarch64",
+            "COMPUTEMCP_NODE_ARCH": "x86_64",
+        },
+    )
+    assert arch.returncode != 0
+    assert "architecture" in arch.stderr.lower()
+
+
+def test_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
+    """prepare/configure must take <writable>.lock before touching sandbox/home."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env_a, _settings_a, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="lock-a"
+    )
+    first = _prepare(env_a, tmp_path, "lock-a")
+    assert first.returncode == 0, first.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    template = Path(layout.sandbox_template)
+    host_home = Path(layout.private_home)
+    rootfs_files = (
+        writable / "etc/passwd",
+        writable / ".singularity.d/startscript",
+    )
+    home_files = (host_home / ".ssh/authorized_keys",)
+    protected = tuple(
+        item
+        for item in rootfs_files + home_files + (template / "etc/passwd",)
+        if item.exists()
+    )
+    assert set(rootfs_files + home_files).issubset(protected)
+    snapshot = {item: item.read_bytes() for item in protected}
+    lock_path = Path(str(writable) + ".lock")
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="lock-b",
+            extra={"COMPUTEMCP_LOCK_WAIT_SECONDS": "1"},
+        )
+        blocked = _prepare(blocked_env, tmp_path, "lock-b")
+        assert blocked.returncode == 75, (blocked.returncode, blocked.stderr)
+        assert "is busy" in blocked.stderr, blocked.stderr
+        for item, before in snapshot.items():
+            assert item.read_bytes() == before, item
+
+        # The exported held-lock contract used by job.sh skips re-locking.
+        held_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="lock-held",
+            extra={"COMPUTEMCP_WRITABLE_LOCK_HELD": "1"},
+        )
+        held = _prepare(held_env, tmp_path, "lock-held")
+        assert held.returncode == 0, held.stderr
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+    normal_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="lock-c"
+    )
+    normal = _prepare(normal_env, tmp_path, "lock-c")
+    assert normal.returncode == 0, normal.stderr
+
+
+def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
+    """A direct v2 apptainer start keeps <writable>.lock until the container ends."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="live-lock"
+    )
+    prepared = _prepare(env, tmp_path, "live-lock")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        with lock_path.open("a+") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="live-lock-other",
+            extra={"COMPUTEMCP_LOCK_WAIT_SECONDS": "1"},
+        )
+        blocked = _prepare(blocked_env, tmp_path, "live-lock-other")
+        assert blocked.returncode == 75, (blocked.returncode, blocked.stderr)
+        assert "is busy" in blocked.stderr, blocked.stderr
+        second_start = _start_container(settings_file, env, tmp_path)
+        assert second_start.returncode == 75, (
+            second_start.returncode,
+            second_start.stderr,
+        )
+        assert "already in use" in second_start.stderr, second_start.stderr
+    finally:
+        _kill_banner(settings_file.parent)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with lock_path.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.05)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                break
+    else:
+        raise AssertionError("writable lock was not released after container exit")
+
+
+def test_prepare_takes_writable_lock_before_home_mutations(tmp_path):
+    """A refused prepare must not create or chmod a fresh host-home/clean-home."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="prep-lock"
+    )
+    first = _prepare(env, tmp_path, "prep-lock")
+    assert first.returncode == 0, first.stderr
+    settings_file = _settings_path_from(first)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    fresh_root = tmp_path / "fresh-homes"
+    fresh_home = fresh_root / "agents" / "alpaka" / "fresh-clean-home"
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        configured = subprocess.run(
+            [
+                "bash",
+                "-c",
+                (
+                    f"source {shlex.quote(str(settings_file))}; "
+                    f"export COMPUTEMCP_HOST_HOME={shlex.quote(str(fresh_home))}; "
+                    "export COMPUTEMCP_LOCK_WAIT_SECONDS=1; "
+                    f"exec bash {shlex.quote(str(CONTAINER))} configure"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert configured.returncode == 75, (
+            configured.returncode,
+            configured.stderr,
+        )
+        assert "is busy" in configured.stderr, configured.stderr
+        assert not fresh_root.exists(), list(fresh_root.rglob("*"))
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+
+def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    clean_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    env, settings, _ = _env_for(
+        target, clean_plan, tmp_path, tools, job_id="clean-1"
+    )
+    builds_before = len(
+        [
+            line
+            for line in (tools["log"].read_text() if tools["log"].exists() else "").splitlines()
+            if line.startswith("apptainer build")
+        ]
+    )
+    prepared = _prepare(env, tmp_path, "clean-1")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    base = Path(layout.clean_image_target)
+    manifest = Path(layout.manifest_path)
+    writable = Path(layout.private_sandbox)
+    source = Path(settings["COMPUTEMCP_CLEAN_IMAGE"])
+    assert base.is_file()
+    assert base.read_bytes() == source.read_bytes()
+    assert (base.stat().st_mode & 0o777) == 0o444
+    assert manifest.is_file()
+    manifest_payload = json.loads(manifest.read_text(encoding="utf-8"))
+    assert manifest_payload["root_mode"] == "clean"
+    assert manifest_payload["container_user"] == "runner"
+    assert manifest_payload["image_digest"] == settings["COMPUTEMCP_IMAGE_DIGEST"]
+    assert manifest_payload["generation"] == layout.generation
+    assert not writable.exists(), "clean deployment created a writable sandbox"
+    builds_after = len(
+        [
+            line
+            for line in tools["log"].read_text().splitlines()
+            if line.startswith("apptainer build")
+        ]
+    )
+    assert builds_after == builds_before, "clean deployment ran a sandbox build"
+    base_bytes = base.read_bytes()
+    base_mtime = base.stat().st_mtime_ns
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        start_lines = [
+            line
+            for line in tools["log"].read_text().splitlines()
+            if "instance start" in line
+        ]
+        clean_line = start_lines[-1]
+        assert "--writable-tmpfs" in clean_line
+        assert "--fakeroot" in clean_line
+        assert " --writable " not in clean_line
+        assert f"{layout.clean_image_target}" in clean_line
+        assert f"{layout.private_home}:/home/runner" in clean_line
+        assert f"{layout.private_home}:/root" in clean_line
+    finally:
+        _kill_banner(settings_file.parent)
+    assert base.read_bytes() == base_bytes
+    assert base.stat().st_mtime_ns == base_mtime
+    assert not writable.exists()
+
+    # Wrong source digest fails closed before materializing anything.
+    source.write_bytes(b"tampered clean sif\n")
+    wrong_digest_env, _, _ = _env_for(
+        target, clean_plan, tmp_path, tools, job_id="clean-wrong", client="restricted"
+    )
+    wrong = _prepare(wrong_digest_env, tmp_path, "clean-wrong")
+    assert wrong.returncode != 0
+    assert "digest mismatch" in wrong.stderr.lower()
+    # Missing source artifact fails closed.
+    source.unlink()
+    missing = _prepare(wrong_digest_env, tmp_path, "clean-missing")
+    assert missing.returncode != 0
+    assert "missing/unreadable" in missing.stderr.lower() or "missing" in missing.stderr.lower()
+    # Restore matching source; tampering the materialized base fails closed and
+    # never silently overwrites the immutable base.
+    source.write_bytes(base_bytes)
+    os.chmod(base, 0o644)
+    base.write_bytes(base_bytes + b"tamper")
+    os.chmod(base, 0o444)
+    tampered_base = _prepare(wrong_digest_env, tmp_path, "clean-base")
+    assert tampered_base.returncode != 0
+    assert "base" in tampered_base.stderr.lower()
+    assert base.read_bytes() == base_bytes + b"tamper"
+    # Tampering the manifest fails closed at start/configure.
+    source.write_bytes(base_bytes)
+    os.chmod(base, 0o644)
+    base.write_bytes(base_bytes)
+    os.chmod(base, 0o444)
+    bad_manifest = dict(manifest_payload)
+    bad_manifest["container_user"] = "ubuntu"
+    os.chmod(manifest, 0o644)
+    manifest.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    os.chmod(manifest, 0o444)
+    tampered_manifest = _start_container(settings_file, env, tmp_path)
+    assert tampered_manifest.returncode != 0
+    assert "manifest" in tampered_manifest.stderr.lower()
+    # No downgrade: fakeroot settings carrying clean artifacts are rejected by
+    # validation; a forged fakeroot start against the existing clean manifest
+    # is rejected as a deployment mismatch; clean without a digest is rejected.
+    forged = dict(_validated_settings(settings, job_id="clean-1")[0])
+    forged["COMPUTEMCP_ROOT_MODE"] = "fakeroot"
+    forged["COMPUTEMCP_IMAGE"] = "docker://ubuntu:24.04"
+    import compute_mcp.bundle as bundle_module
+
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=forged,
+            settings_path=f"{forged['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="clean-1",
+        )
+    downgrade = dict(forged)
+    downgrade["COMPUTEMCP_CLEAN_IMAGE"] = ""
+    downgrade["COMPUTEMCP_IMAGE_DIGEST"] = ""
+    # Make the forged fakeroot start pass the template-presence check so the
+    # immutable clean manifest itself is what rejects the downgrade.
+    Path(layout.sandbox_template).mkdir(parents=True, exist_ok=True)
+    forged_settings_file = tmp_path / "forged.settings"
+    lines = [
+        f"export {key}={value!r}"
+        for key, value in downgrade.items()
+        if key.startswith("COMPUTEMCP_")
+    ]
+    forged_settings_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    downgraded = _start_container(forged_settings_file, env, tmp_path)
+    assert downgraded.returncode != 0
+    assert "manifest" in downgraded.stderr.lower()
+    no_digest = dict(_validated_settings(settings, job_id="clean-1")[0])
+    no_digest["COMPUTEMCP_IMAGE_DIGEST"] = ""
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=no_digest,
+            settings_path=f"{no_digest['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="clean-1",
+        )
+
+
+# -- helper SUBMIT/ATTACH manifest binding & account mismatch -------------
+
+
+def _helper_bundle(tmp_path: Path):
+    bundle_dir = tmp_path / "helper-bundle"
+    shutil.copytree(BUNDLE_DIR, bundle_dir)
+    log = tmp_path / "helper-provision.log"
+    stub = bundle_dir / "computemcp-provision.sh"
+    stub.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            ACTION="${{1:-}}"; JOB_ID="${{2:-}}"
+            printf 'ACTION %s\\n' "$ACTION" >> {log}
+            if [ "$ACTION" = prepare ]; then
+              STATE="${{COMPUTEMCP_STATE_DIR:?}}"
+              SYSTEM="${{COMPUTEMCP_SYSTEM:?}}"
+              mkdir -p "$STATE"; chmod 700 "$STATE"
+              SETTINGS="$STATE/srun-$SYSTEM.settings"
+              {{
+                printf '# computeMCP per-job settings for job %s (slurm none)\\n' "$JOB_ID"
+                printf 'export COMPUTEMCP_JOB_ID=%q\\n' "$JOB_ID"
+                printf 'export COMPUTEMCP_STATE_DIR=%q\\n' "$STATE"
+                printf 'export COMPUTEMCP_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_PROVISION_ENV:-}}"
+                printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\\n' "${{COMPUTEMCP_COMPUTE_PROVISION_ENV:-}}"
+              }} > "$SETTINGS.tmp"
+              chmod 600 "$SETTINGS.tmp"
+              mv -- "$SETTINGS.tmp" "$SETTINGS"
+            elif [ "$ACTION" = attach ]; then
+              STATE="${{COMPUTEMCP_STATE_DIR:?}}"
+              printf 'cn1\\n' > "$STATE/ready"
+              printf '2345\\n' > "$STATE/container.port"
+              printf 'ENDPOINT 127.0.0.1:43210\\n'
+            elif [ "$ACTION" = detach ]; then
+              :
+            else
+              exit 2
+            fi
+            """
+        ),
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    tools = tmp_path / "helper-tools"
+    tools.mkdir()
+    sbatch_log = tmp_path / "helper-sbatch.log"
+    for tool in ("sbatch", "squeue", "sacct", "scancel", "srun", "sinfo"):
+        if tool == "sbatch":
+            body = (
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {sbatch_log}\n"
+                "echo '9001;testcluster'\n"
+                "exit 0\n"
+            )
+        else:
+            body = "#!/bin/sh\nexit 0\n"
+        _write_tool(tools / tool, body)
+    return bundle_dir, tools, log, sbatch_log
+
+
+def _write_manifest_for_settings(tmp_path: Path, target, plan, settings, *, client, kind):
+    layout = environment_deployment_layout(
+        target,
+        settings["COMPUTEMCP_QUEUE"],
+        settings["COMPUTEMCP_ENVIRONMENT"],
+        principal=client,
+        kind=kind,
+    )
+    Path(layout.image_dir).mkdir(parents=True, exist_ok=True)
+    if settings["COMPUTEMCP_ROOT_MODE"] == "fakeroot":
+        Path(layout.sandbox_template).mkdir(parents=True, exist_ok=True)
+    payload = deployment_manifest_payload(
+        layout,
+        recipe_build_revision=settings["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        root_mode=settings["COMPUTEMCP_ROOT_MODE"],
+        container_user=settings["COMPUTEMCP_SSH_USER"],
+        runtime=settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=settings["COMPUTEMCP_IMAGE"],
+        gpus=settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=settings["COMPUTEMCP_ARCHITECTURE"],
+        clean_image=settings["COMPUTEMCP_CLEAN_IMAGE"],
+        image_digest=settings["COMPUTEMCP_IMAGE_DIGEST"],
+        build_manifest_version=2,
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=settings["COMPUTEMCP_BUILD_REVISION"],
+    )
+    Path(layout.manifest_path).write_text(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    if settings["COMPUTEMCP_ROOT_MODE"] == "clean":
+        Path(layout.clean_image_target).write_bytes(b"clean base")
+    return layout, payload
+
+
+def _bound_script(bundle_dir: Path, settings_path: str) -> bytes:
+    job = (bundle_dir / "computemcp-job.sh").read_bytes()
+    marker = b'SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"' + b"\n"
+    bound = job.replace(
+        marker,
+        f"export COMPUTEMCP_SRUN_SETTINGS_FILE='{settings_path}'\n".encode(
+            "utf-8"
+        )
+        + marker,
+        1,
+    )
+    assert bound != job
+    return bound
+
+
+def _submit_request(
+    bundle_dir: Path,
+    settings,
+    job_id: str,
+    *,
+    correlation_token: str = "tok-abc123",
+):
+    settings_path = f"{settings['COMPUTEMCP_STATE_DIR']}/srun-{settings['COMPUTEMCP_SYSTEM']}.settings"
+    argv = [
+        "--account=proj",
+        "--partition=gpu-q1",
+        "--qos=normal",
+        "--time=00:10:00",
+        "--ntasks-per-node=1",
+        "--nodes=1",
+        "--gres=gpu:1",
+        "--cpus-per-task=24",
+        "--mem=64000M",
+        f"--job-name=computemcp-{job_id}",
+        "--parsable",
+        f"--comment={correlation_token}",
+    ]
+    request_settings = dict(settings)
+    request_settings["COMPUTEMCP_SBATCH_ARGS"] = "\n".join(
+        arg
+        for arg in argv
+        if arg.split("=", 1)[0]
+        not in ("--job-name", "--comment", "--parsable")
+    )
+    return {
+        "protocol_version": 1,
+        "request_id": "req-submit",
+        "op": "SUBMIT",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": job_id,
+        "scheduler_id": None,
+        "correlation_token": correlation_token,
+        "rounded_walltime_minutes": 10,
+        "renderer_revision": "computemcp-slurm-renderer-v1",
+        "sbatch_argv": argv,
+        "sbatch_script": base64.b64encode(
+            _bound_script(bundle_dir, settings_path)
+        ).decode("ascii"),
+        "settings": request_settings,
+        "settings_path": settings_path,
+        "timeout_s": 30,
+        "partition": "gpu-q1",
+        "constraints": {
+            "account": "proj",
+            "partition": "gpu-q1",
+            "qos": "normal",
+            "time_minutes": 10,
+            "nodes": 1,
+            "gpus_per_node": 1,
+            "cpus_per_node": 24,
+            "mem_mib_per_node": 64000,
+        },
+    }
+
+
+def test_helper_reattach_manifest_binding_account_mismatch_and_cleanup(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    settings = environment_settings_for_plan(target, plan)
+    wire_settings, _ = _validated_settings(settings, job_id="job-1")
+    wire_settings["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    wire_settings["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
+    wire_settings["COMPUTEMCP_CORRELATION_TOKEN"] = "tok-abc123"
+    layout, manifest_payload = _write_manifest_for_settings(
+        tmp_path, target, plan, wire_settings, client="alpaka", kind="private"
+    )
+    bundle_dir, tools, provision_log, sbatch_log = _helper_bundle(tmp_path)
+    submitted = _helper_run(
+        bundle_dir,
+        tools,
+        _submit_request(bundle_dir, wire_settings, "job-1"),
+    )
+    assert submitted["status"] == "ok", submitted
+    assert submitted["code"] == "submitted"
+    assert _provision_log(provision_log) == ["ACTION prepare"]
+    assert len(sbatch_log.read_text().splitlines()) == 1
+
+    def attach(request_id: str, settings_obj: dict):
+        return _helper_run(
+            bundle_dir,
+            tools,
+            {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "op": "ATTACH",
+                "plan_digest": PLAN_DIGEST,
+                "managed_job_id": "job-1",
+                "scheduler_id": "9001",
+                "correlation_token": "tok-abc123",
+                "rounded_walltime_minutes": 10,
+                "settings": settings_obj,
+                "settings_path": f"{settings_obj['COMPUTEMCP_STATE_DIR']}/srun-{settings_obj['COMPUTEMCP_SYSTEM']}.settings",
+                "timeout_s": 30,
+            },
+        )
+
+    attached = attach("req-attach-old", wire_settings)
+    assert attached["status"] == "ok", attached
+    assert attached["code"] == "attached"
+    assert _provision_log(provision_log) == ["ACTION prepare", "ACTION attach"]
+    # Reattach after config reload still uses the frozen original deployment;
+    # the old manifest is untouched.  A new generation is a different path and
+    # lacks its own manifest, so it fails closed instead of falling back.
+    reload_path, reload_config, reload_target = _load(
+        tmp_path / "reload",
+        dev_image="docker://ubuntu:24.04-v2",
+    )
+    new_plan = _plan(reload_config, queue="q1")
+    new_settings = environment_settings_for_plan(reload_target, new_plan)
+    new_settings.update(
+        {
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "reload" / "storage"),
+            "COMPUTEMCP_STATE_DIR": str(
+                tmp_path / "reload" / "storage" / "site" / "state" / "jobs" / "job-1"
+            ),
+            "COMPUTEMCP_JOB_ID": "job-1",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CLIENT_ID": "alpaka",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+            "COMPUTEMCP_NODES": "1",
+            "COMPUTEMCP_CPUS_PER_NODE": "24",
+            "COMPUTEMCP_GPUS_PER_NODE": "1",
+            "COMPUTEMCP_MEMORY_PER_NODE_MIB": "64000",
+            "COMPUTEMCP_SBATCH_ARGS": "",
+            "COMPUTEMCP_SRUN_ARGS": "",
+            "COMPUTEMCP_CORRELATION_TOKEN": "tok-abc123",
+        }
+    )
+    failed_new = attach("req-attach-new", new_settings)
+    assert failed_new["status"] == "unavailable"
+    assert failed_new["code"] == "manifest_missing"
+    assert _provision_log(provision_log) == ["ACTION prepare", "ACTION attach"]
+
+    # Manifest/account mismatch fails closed before running the attach stage.
+    tampered_manifest = dict(manifest_payload)
+    tampered_manifest["container_user"] = "runner"
+    Path(layout.manifest_path).write_text(
+        json.dumps(tampered_manifest, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    mismatched = attach("req-attach-tampered", wire_settings)
+    assert mismatched["status"] == "unavailable"
+    assert mismatched["code"] == "deployment_mismatch"
+    assert _provision_log(provision_log) == ["ACTION prepare", "ACTION attach"]
+    # Restore manifest; a settings object claiming the other account still
+    # fails closed without fallback to the route user or ubuntu.
+    Path(layout.manifest_path).write_text(
+        json.dumps(manifest_payload, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    other_account = dict(wire_settings)
+    other_account["COMPUTEMCP_SSH_USER"] = "runner"
+    account_mismatch = attach("req-attach-account", other_account)
+    assert account_mismatch["status"] == "unavailable"
+    assert account_mismatch["code"] == "deployment_mismatch"
+    # Cleanup/detach still works even with the manifest missing/tampered.
+    Path(layout.manifest_path).unlink()
+    detached = _helper_run(
+        bundle_dir,
+        tools,
+        {
+            "protocol_version": 1,
+            "request_id": "req-detach",
+            "op": "DETACH",
+            "plan_digest": PLAN_DIGEST,
+            "managed_job_id": "job-1",
+            "scheduler_id": "9001",
+            "correlation_token": "tok-abc123",
+            "settings": wire_settings,
+            "settings_path": f"{wire_settings['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            "timeout_s": 30,
+        },
+    )
+    assert detached["status"] == "ok", detached
+    assert _provision_log(provision_log)[-1] == "ACTION detach"
+
+
+def test_no_home_base_fallback_starts_and_runtime_rejects_overlap(tmp_path):
+    path, _config, _target = _load(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    home_line = f'home_base = "{tmp_path / "homes"}"\n'
+    assert home_line in text
+    path.write_text(text.replace(home_line, ""), encoding="utf-8")
+    config = load_config(path, token_file=str(tmp_path / "tokens.toml"))
+    target = config.targets["site"]
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="fallback"
+    )
+    expected_base = (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}-homes"
+        "/site/queues/q1/environments/dev"
+    )
+    assert settings["COMPUTEMCP_HOME_BASE"] == expected_base
+    assert settings["COMPUTEMCP_HOME_BASE"] != (
+        f"{settings['COMPUTEMCP_ENVIRONMENT_DIR']}/home"
+    )
+    prepared = _prepare(env, tmp_path, "fallback")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    resolved = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; printf '%s' \"$COMPUTEMCP_HOST_HOME\"",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    expected_home = (
+        tmp_path
+        / "storage-homes"
+        / "site"
+        / "queues"
+        / "q1"
+        / "environments"
+        / "dev"
+        / "agents"
+        / "alpaka"
+    )
+    assert Path(resolved.stdout) == expected_home.resolve()
+    assert expected_home.resolve().is_dir()
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        log_text = tools["log"].read_text(encoding="utf-8")
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert f"{expected_home.resolve()}:/home/developer" in start_line
+    finally:
+        _kill_banner(settings_file.parent)
+
+    # The runtime container helper still rejects a dangerous home override
+    # under storage-root or the environment tree (config/bundle now reject
+    # these earlier, and direct/manual overrides fail closed here).
+    for bad_home in (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}/home",
+        f"{settings['COMPUTEMCP_ENVIRONMENT_DIR']}/home",
+    ):
+        rejected = _start_container(
+            settings_file,
+            env,
+            tmp_path,
+            overrides={"COMPUTEMCP_HOST_HOME": bad_home},
+        )
+        assert rejected.returncode != 0
+        assert "home overlaps storage, environment, image or writable paths" in (
+            rejected.stderr
+        )
+
+
+def test_direct_v2_provision_safe_fallback_and_overlap_rejection(tmp_path):
+    """Direct v2 provision derives a sibling home base and rejects overlaps."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="direct-fb"
+    )
+    direct_env = dict(env)
+    direct_env.pop("COMPUTEMCP_HOME_BASE", None)
+    expected_base = (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}-homes"
+        "/site/queues/q1/environments/dev"
+    )
+    prepared = _prepare(direct_env, tmp_path, "direct-fb")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    resolved = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; printf '%s|%s' "
+            '"$COMPUTEMCP_HOME_BASE" "$COMPUTEMCP_HOST_HOME"',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=direct_env,
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    base_value, home_value = resolved.stdout.split("|", 1)
+    assert base_value == expected_base
+    expected_home = Path(expected_base + "/agents/alpaka").resolve()
+    assert Path(home_value) == expected_home
+    assert expected_home.is_dir()
+    assert (expected_home.stat().st_mode & 0o777) == 0o700
+
+    log_path = tools["log"]
+    before_log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    storage_root = env["COMPUTEMCP_STORAGE_ROOT"]
+    environment_dir = env["COMPUTEMCP_ENVIRONMENT_DIR"]
+    generation = Path(env["COMPUTEMCP_IMAGE_DIR"]).name
+    forbidden = {
+        "storage-root": storage_root,
+        "environment": environment_dir,
+        "image": env["COMPUTEMCP_IMAGE_DIR"],
+        "writable": f"{environment_dir}/writable/{generation}",
+        "state-root": f"{storage_root}/site/state",
+        "state-job": env["COMPUTEMCP_STATE_DIR"],
+        "deploy": f"{storage_root}/bundle",
+        "ancestor": str(Path(storage_root).parent),
+    }
+    for label, bad_home in forbidden.items():
+        bad_env = dict(env)
+        bad_env["COMPUTEMCP_HOME_BASE"] = bad_home
+        rejected = _prepare(bad_env, tmp_path, f"bad-{label}")
+        assert rejected.returncode == 2, (
+            label,
+            rejected.returncode,
+            rejected.stderr,
+        )
+        assert "overlap" in rejected.stderr, (label, rejected.stderr)
+    after_log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    assert after_log == before_log
+
+    root_env = dict(direct_env)
+    root_env["COMPUTEMCP_STORAGE_ROOT"] = "/"
+    rejected_root = _prepare(root_env, tmp_path, "bad-root")
+    assert rejected_root.returncode == 2
+    assert "cannot derive a default home_base" in rejected_root.stderr

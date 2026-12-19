@@ -9,10 +9,8 @@
 #   attach   - wait/poll until the allocation publishes readiness, then start
 #              (or reuse) this job's login-node relay and print ENDPOINT.
 #   cancel   - explicit, authorized scancel of this job plus relay shutdown.
-#   detach   - stop the relay only; never scancel.  Used by shutdown/teardown.
-#   teardown - alias of detach that also leaves durable job state in place.
-#   provision- legacy synchronous submit+attach (kept for the current gateway).
-#   stop/close - direct targets stop their container; Slurm targets detach.
+#   detach   - stop the relay only; never scancel.  Used by shutdown.
+#   stop     - direct targets stop their container; Slurm targets detach.
 #   status   - print the tracked job state/endpoint.
 #   shell    - interactive shell in the tracked allocation.
 #
@@ -47,12 +45,12 @@ RELAY="$SCRIPT_DIR/computemcp-relay.py"
 # settings file (see write_settings) so the job finds computemcp-container.sh.
 export COMPUTEMCP_BUNDLE_DIR="$SCRIPT_DIR"
 
-ACTION="${1:-provision}"
+ACTION="${1:-}"
 shift || true
 case "$ACTION" in
-    submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status) ;;
+    prepare|submit|observe|attach|cancel|detach|stop|shell|status) ;;
     *)
-        echo "Usage: bash $0 [submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status] [job_id]" >&2
+        echo "Usage: bash $0 [prepare|submit|observe|attach|cancel|detach|stop|shell|status] [job_id]" >&2
         exit 2
         ;;
 esac
@@ -78,6 +76,37 @@ if ! { [[ "$JOB_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
     exit 2
 fi
 export COMPUTEMCP_JOB_ID="$JOB_ID"
+
+# --- Pre-provision environment hook -----------------------------------------
+# The gateway exports COMPUTEMCP_PROVISION_ENV as the configured ``module load``
+# / ``source`` lines joined by newlines (no trailing newline).  Each line runs
+# in THIS shell so the hook takes effect here; set -euo pipefail aborts on
+# failure.  The hook runs once before tool/prerequisite detection and is
+# reused by prepare/submit/attach/shell without re-evaluating operator lines.
+# The same helper is applied inside computemcp-job.sh, because a login-node
+# module load does not propagate to the compute node.
+PROVISION_ENV_APPLIED=0
+apply_provision_env() {
+    if [ "$PROVISION_ENV_APPLIED" = 1 ]; then
+        return 0
+    fi
+    if [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ]; then
+        local LINE TRIMMED
+        while IFS= read -r LINE; do
+            [ -n "$LINE" ] || continue
+            TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+            if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
+                ! type -t module >/dev/null 2>&1; then
+                echo "Provision hook (login) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue login provision-env; the full login environment is not inherited." >&2
+                return 1
+            fi
+            eval "$LINE"
+        done <<< "$COMPUTEMCP_PROVISION_ENV"
+    fi
+    PROVISION_ENV_APPLIED=1
+    return 0
+}
+apply_provision_env
 
 # --- Gateway environment and fallbacks -------------------------------------
 SYSTEM="${COMPUTEMCP_SYSTEM:-}"
@@ -174,12 +203,18 @@ job_name_suffix() {
         printf -- '-%s' "$JOB_ID"
     fi
 }
+deployment_key_suffix() {
+    if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+        python3 -c 'import hashlib, sys
+print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COMPUTEMCP_DEPLOYMENT_ID"
+    fi
+}
 if [ -n "${COMPUTEMCP_CONTAINER_NAME:-}" ]; then
     NAME="$COMPUTEMCP_CONTAINER_NAME"
 elif [ -n "$REMOTE_UID" ]; then
-    NAME="computemcp-$REMOTE_UID-$SYSTEM$(job_name_suffix)"
+    NAME="computemcp-$REMOTE_UID-$SYSTEM$(deployment_key_suffix)$(job_name_suffix)"
 else
-    NAME="computemcp-$SYSTEM$(job_name_suffix)"
+    NAME="computemcp-$SYSTEM$(deployment_key_suffix)$(job_name_suffix)"
 fi
 if ! { [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] && [ "$NAME" != . ] && [ "$NAME" != .. ]; }; then
     echo "Invalid container name: $NAME" >&2
@@ -194,7 +229,6 @@ GPU_VENDORS="${COMPUTEMCP_GPU_VENDORS:-}"
 BUILD_LOCATION="${COMPUTEMCP_BUILD_LOCATION:-login}"
 case "$BUILD_LOCATION" in
     login|compute) ;;
-    compute-node) BUILD_LOCATION=compute ;;
     *)
         echo "Invalid COMPUTEMCP_BUILD_LOCATION: $BUILD_LOCATION (expected login or compute)." >&2
         exit 2
@@ -236,21 +270,6 @@ WAIT_SECONDS="${COMPUTEMCP_WAIT_SECONDS:-900}"
 LOCK_WAIT_SECONDS=10
 NODES="${COMPUTEMCP_NODES:-1}"
 
-# --- Pre-provision environment hook -----------------------------------------
-# The gateway exports COMPUTEMCP_PROVISION_ENV as the configured ``module load``
-# / ``source`` lines joined by newlines (no trailing newline).  Each line runs
-# in THIS shell so the hook takes effect here; set -euo pipefail aborts on
-# failure.  The same helper is applied inside computemcp-job.sh, because a
-# login-node module load does not propagate to the compute node.
-apply_provision_env() {
-    [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ] || return 0
-    local LINE
-    while IFS= read -r LINE; do
-        [ -n "$LINE" ] || continue
-        eval "$LINE"
-    done <<< "$COMPUTEMCP_PROVISION_ENV"
-}
-
 # --- Home selection ---------------------------------------------------------
 # Shared jobs use <home-base>/shared/; private jobs use
 # <home-base>/agents/<client_id>/ with an optional clean_home resolved beneath
@@ -268,6 +287,281 @@ case "$JOB_KIND" in
 esac
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 CLEAN_HOME="${COMPUTEMCP_CLEAN_HOME:-}"
+
+# --- Queue-local environment deployment identity (config v2) ----------------
+# A complete v2 identity is present when any core key is set; partial,
+# malformed, mismatched or traversal-bearing identities fail closed before any
+# hook, build or scheduler action.  Legacy targets (no v2 key) keep the old
+# behavior unchanged.
+V2_ENV=0
+if [ -n "${COMPUTEMCP_ENVIRONMENT:-}${COMPUTEMCP_QUEUE:-}${COMPUTEMCP_DEPLOYMENT_ID:-}${COMPUTEMCP_RECIPE_BUILD_REVISION:-}${COMPUTEMCP_ENVIRONMENT_DIR:-}${COMPUTEMCP_IMAGE_DIR:-}" ]; then
+    V2_ENV=1
+fi
+ENVIRONMENT="${COMPUTEMCP_ENVIRONMENT:-}"
+QUEUE="${COMPUTEMCP_QUEUE:-}"
+DEPLOYMENT_ID="${COMPUTEMCP_DEPLOYMENT_ID:-}"
+RECIPE_BUILD_REVISION="${COMPUTEMCP_RECIPE_BUILD_REVISION:-}"
+ENVIRONMENT_DIR="${COMPUTEMCP_ENVIRONMENT_DIR:-}"
+IMAGE_DIR="${COMPUTEMCP_IMAGE_DIR:-}"
+WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}"
+IMAGE_DIGEST="${COMPUTEMCP_IMAGE_DIGEST:-}"
+ARCHITECTURE="${COMPUTEMCP_ARCHITECTURE:-}"
+BUILD_REVISION="${COMPUTEMCP_BUILD_REVISION:-}"
+BUILD_SETUP_DIGEST="${COMPUTEMCP_BUILD_SETUP_DIGEST:-}"
+BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
+COMPUTE_PROVISION_ENV="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
+if [ "$V2_ENV" = 1 ]; then
+    if [ -z "${COMPUTEMCP_HOME_BASE:-}" ]; then
+        # Mirror the Python layout resolver and computemcp-container.sh: a
+        # derived queue-local home base is a sibling of the storage root, never
+        # a path nested inside the environment tree the container mounts
+        # read-write.
+        if [ "$STORAGE_ROOT" = / ]; then
+            echo "invalid queue environment layout: cannot derive a default home_base from container.storage-root '/'; set COMPUTEMCP_HOME_BASE or a non-root storage root" >&2
+            exit 2
+        fi
+        COMPUTEMCP_HOME_BASE="${STORAGE_ROOT}-homes/$DEPLOYMENT_ID"
+    fi
+    python3 - "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
+        "$RECIPE_BUILD_REVISION" "$STORAGE_ROOT" "$ENVIRONMENT_DIR" \
+        "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
+        "${COMPUTEMCP_SSH_USER:-ubuntu}" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
+        "$ARCHITECTURE" "$JOB_KIND" "$CLIENT_ID" "$COMPUTEMCP_HOME_BASE" \
+        "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" \
+        "$BUILD_REVISION" "$BUILD_SETUP_DIGEST" "$BUILD_HELPER_REVISION" \
+        "$STATE_ROOT" "${COMPUTEMCP_HOST_HOME:-}" <<'PYLAYOUT'
+import re
+import sys
+
+
+def fail(message):
+    sys.stderr.write("invalid queue environment layout: %s\n" % message)
+    raise SystemExit(2)
+
+
+(
+    system,
+    queue,
+    environment,
+    deployment_id,
+    revision,
+    storage_root,
+    environment_dir,
+    image_dir,
+    sandbox_dir,
+    writable,
+    root_mode,
+    container_user,
+    clean_image,
+    image_digest,
+    architecture,
+    job_kind,
+    client_id,
+    home_base,
+    image,
+    build_location,
+    runtime,
+    build_revision,
+    build_setup_digest,
+    build_helper_revision,
+    state_root,
+    host_home_explicit,
+) = sys.argv[1:27]
+
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+ARCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+REV_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def component(value, what):
+    if value in (".", "..") or not COMPONENT.match(value):
+        fail("invalid %s" % what)
+    return value
+
+
+def safe_path(value, what):
+    if (
+        not value
+        or len(value) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        or not value.startswith("/")
+        or not PATH_RE.match(value)
+    ):
+        fail("invalid %s" % what)
+    if value == "/":
+        return value
+    if value.endswith("/") or "//" in value:
+        fail("invalid %s" % what)
+    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
+        fail("invalid %s" % what)
+    return value
+
+
+component(system, "target")
+component(queue, "queue")
+component(environment, "environment")
+if deployment_id != "%s/queues/%s/environments/%s" % (
+    system,
+    queue,
+    environment,
+):
+    fail("deployment id does not match target/queue/environment")
+safe_path(storage_root, "storage root")
+safe_path(environment_dir, "environment dir")
+if environment_dir != "%s/%s" % (storage_root, deployment_id):
+    fail("environment dir does not match the deployment id")
+safe_path(image_dir, "image dir")
+prefix = "%s/images/" % environment_dir
+if not image_dir.startswith(prefix):
+    fail("image dir is outside the environment")
+generation = image_dir[len(prefix):]
+if "/" in generation or generation in (".", "..") or not COMPONENT.match(generation):
+    fail("invalid generation")
+safe_path(sandbox_dir, "sandbox dir")
+if sandbox_dir != "%s/sandbox" % image_dir:
+    fail("sandbox template path mismatch")
+safe_path(writable, "writable sandbox dir")
+if job_kind == "private":
+    component(client_id, "client id")
+    expected_writable = "%s/writable/%s/agents/%s/sandbox" % (
+        environment_dir,
+        generation,
+        client_id,
+    )
+elif job_kind == "shared":
+    expected_writable = "%s/writable/%s/shared/sandbox" % (
+        environment_dir,
+        generation,
+    )
+else:
+    fail("invalid job kind")
+if writable != expected_writable:
+    fail("writable sandbox path mismatch")
+if not REV_RE.match(revision):
+    fail("invalid recipe build revision")
+if root_mode not in ("fakeroot", "clean"):
+    fail("invalid root mode")
+if container_user == "root" or not USER_RE.match(container_user):
+    fail("invalid container_user")
+if architecture and not ARCH_RE.match(architecture):
+    fail("invalid architecture")
+if root_mode == "clean":
+    if not clean_image:
+        fail("clean root mode requires clean-image")
+    safe_path(clean_image, "clean image")
+    if not DIGEST_RE.match(image_digest):
+        fail("clean root mode requires a valid image-digest")
+elif clean_image or image_digest:
+    fail("clean-image/image-digest require root mode clean")
+elif not image:
+    fail("fakeroot root mode requires an image")
+safe_path(home_base, "home base")
+
+
+def contains(base, path):
+    if base == "/":
+        return path.startswith("/")
+    return path == base or path.startswith(base + "/")
+
+
+def overlaps(first, second):
+    return contains(first, second) or contains(second, first)
+
+
+# The container mounts the resolved per-job home read-write.  Reject any
+# ancestor/descendant overlap with the storage root, the environment tree, its
+# image or writable sandbox, the target state tree (including an explicit
+# COMPUTEMCP_STATE_DIR) and the default bundle deploy directory; container.sh
+# enforces the same runtime rule.
+writable_path = "%s/writable/%s" % (environment_dir, generation)
+default_state_dir = "%s/%s/state" % (storage_root, system)
+safe_path(state_root, "state root")
+state_dir = state_root
+safe_path(state_dir, "state dir")
+deploy_dir = "%s/bundle" % storage_root
+home_forbidden = [
+    ("storage-root", storage_root),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", writable_path),
+    ("state", default_state_dir),
+    ("deploy", deploy_dir),
+]
+if state_dir != default_state_dir:
+    home_forbidden.append(("state", state_dir))
+for label, forbidden in home_forbidden:
+    if overlaps(home_base, forbidden):
+        fail("home base overlaps the %s path" % label)
+if host_home_explicit:
+    safe_path(host_home_explicit, "host home")
+    for label, forbidden in (
+        ("storage-root", storage_root),
+        ("environment", environment_dir),
+        ("image", image_dir),
+        ("writable", writable_path),
+        ("deploy", deploy_dir),
+        ("state", default_state_dir),
+    ):
+        if overlaps(host_home_explicit, forbidden):
+            fail("host home overlaps the %s path" % label)
+# An explicit/custom state directory must stay disjoint from mounted homes,
+# deploy and environment trees.  It may live under storage-root (the canonical
+# state tree), but must not contain storage-root itself.
+for label, forbidden in (
+    ("deploy", deploy_dir),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", writable_path),
+):
+    if overlaps(state_dir, forbidden):
+        fail("state dir overlaps the %s path" % label)
+if overlaps(state_dir, home_base):
+    fail("state dir overlaps the home base path")
+if host_home_explicit and overlaps(state_dir, host_home_explicit):
+    fail("state dir overlaps the host home path")
+if contains(state_dir, storage_root):
+    fail("state dir overlaps the storage-root path")
+if build_location not in ("login", "compute"):
+    fail("invalid build location")
+if runtime not in ("apptainer", "docker"):
+    fail("invalid container runtime")
+if root_mode == "clean" and runtime == "docker":
+    fail("clean root mode requires Apptainer")
+BUILD_REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+build_fields = (build_revision, build_setup_digest, build_helper_revision)
+if any(build_fields) and not all(build_fields):
+    fail("incomplete build manifest identity")
+if all(build_fields):
+    if not BUILD_REV_RE.match(build_revision):
+        fail("invalid build revision")
+    if not REV_RE.match(build_setup_digest):
+        fail("invalid build setup digest")
+    if not REV_RE.match(build_helper_revision):
+        fail("invalid build helper revision")
+PYLAYOUT
+    if [ "$ROOT_MODE" = clean ]; then
+        BUILD_LOCATION=login
+    fi
+    export COMPUTEMCP_QUEUE="$QUEUE"
+    export COMPUTEMCP_ENVIRONMENT="$ENVIRONMENT"
+    export COMPUTEMCP_DEPLOYMENT_ID="$DEPLOYMENT_ID"
+    export COMPUTEMCP_RECIPE_BUILD_REVISION="$RECIPE_BUILD_REVISION"
+    export COMPUTEMCP_ENVIRONMENT_DIR="$ENVIRONMENT_DIR"
+    export COMPUTEMCP_IMAGE_DIR="$IMAGE_DIR"
+    export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
+    export COMPUTEMCP_WRITABLE_SANDBOX_DIR="$WRITABLE_SANDBOX"
+    export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
+    export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
+    export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
+    export COMPUTEMCP_HOME_BASE="$COMPUTEMCP_HOME_BASE"
+    export COMPUTEMCP_BUILD_LOCATION="$BUILD_LOCATION"
+    export COMPUTEMCP_BUILD_REVISION="$BUILD_REVISION"
+    export COMPUTEMCP_BUILD_SETUP_DIGEST="$BUILD_SETUP_DIGEST"
+    export COMPUTEMCP_BUILD_HELPER_REVISION="$BUILD_HELPER_REVISION"
+fi
 
 resolve_home() {
     local BASE="$1" KIND="$2" CLIENT="$3" CLEAN="$4"
@@ -290,6 +584,8 @@ if kind == "shared" and clean:
 base = os.path.abspath(base)
 os.makedirs(base, exist_ok=True)
 base = os.path.realpath(base)
+if base != "/":
+    os.chmod(base, 0o700)
 if kind == "private":
     rel = ["agents", client]
 else:
@@ -315,15 +611,31 @@ for part in rel:
     except FileExistsError:
         if os.path.islink(current) or not os.path.isdir(current):
             raise SystemExit("home path component is not a directory: " + current)
+    os.chmod(current, 0o700)
 resolved = os.path.realpath(current)
 if os.path.commonpath([base, resolved]) != base:
     raise SystemExit("resolved home escapes the home base")
+os.chmod(resolved, 0o700)
 print(resolved)
 PY
 }
 
 select_home() {
     local EXPLICIT_BASE="${COMPUTEMCP_HOME_BASE:-}"
+    if [ "$V2_ENV" = 1 ]; then
+        local V2_BASE
+        # The v2 layout block above always resolves COMPUTEMCP_HOME_BASE to a
+        # validated safe base (explicit or the <storage-root>-homes sibling
+        # fallback), so never fall back to a path inside the environment tree.
+        V2_BASE="${EXPLICIT_BASE:-${COMPUTEMCP_HOME_BASE:-}}"
+        if [ -z "$V2_BASE" ]; then
+            echo "invalid queue environment layout: missing home base" >&2
+            exit 2
+        fi
+        V2_BASE="$(expand_home_prefix "$V2_BASE")"
+        HOST_HOME="$(resolve_home "$V2_BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
+        return 0
+    fi
     # Preserve the previous host-home behavior when neither the new home base
     # nor a private/clean-home selection was requested.  A direct target always
     # keeps its old default; a Slurm target honors an explicit host-home from an
@@ -365,6 +677,23 @@ export COMPUTEMCP_CLEAN_IMAGE="$CLEAN_IMAGE"
 export COMPUTEMCP_JOB_KIND="$JOB_KIND"
 export COMPUTEMCP_CLIENT_ID="$CLIENT_ID"
 export COMPUTEMCP_CLEAN_HOME="$CLEAN_HOME"
+export COMPUTEMCP_HOME_BASE="${COMPUTEMCP_HOME_BASE:-}"
+if [ "$V2_ENV" = 1 ]; then
+    export COMPUTEMCP_QUEUE="$QUEUE"
+    export COMPUTEMCP_ENVIRONMENT="$ENVIRONMENT"
+    export COMPUTEMCP_DEPLOYMENT_ID="$DEPLOYMENT_ID"
+    export COMPUTEMCP_RECIPE_BUILD_REVISION="$RECIPE_BUILD_REVISION"
+    export COMPUTEMCP_ENVIRONMENT_DIR="$ENVIRONMENT_DIR"
+    export COMPUTEMCP_IMAGE_DIR="$IMAGE_DIR"
+    export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
+    export COMPUTEMCP_WRITABLE_SANDBOX_DIR="$WRITABLE_SANDBOX"
+    export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
+    export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
+    export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
+    export COMPUTEMCP_BUILD_REVISION="$BUILD_REVISION"
+    export COMPUTEMCP_BUILD_SETUP_DIGEST="$BUILD_SETUP_DIGEST"
+    export COMPUTEMCP_BUILD_HELPER_REVISION="$BUILD_HELPER_REVISION"
+fi
 
 # Resolve the SSH public key to install in the container.
 resolve_ssh_key() {
@@ -409,25 +738,26 @@ for (( IDX = 0; IDX < ${#SRUN_ARGS[@]}; IDX++ )); do
 done
 export COMPUTEMCP_CPU_BIND="$CPU_BIND"
 
-# Manual/legacy resource fallback.  It fills SBATCH_ARGS ONLY when the gateway
-# provided no COMPUTEMCP_SBATCH_ARGS, so it cannot double-request resources.
-if [ "${#SBATCH_ARGS[@]}" -eq 0 ]; then
-    LEGACY_CPUS="${COMPUTEMCP_CPUS:-}"
-    LEGACY_MEMORY="${COMPUTEMCP_MEMORY:-}"
-    LEGACY_GPUS="${COMPUTEMCP_GPUS:-}"
-    LEGACY_TIME="${COMPUTEMCP_TIME_LIMIT:-}"
-    [ -z "${COMPUTEMCP_PARTITION:-}" ] || SBATCH_ARGS+=(--partition="$COMPUTEMCP_PARTITION")
-    [ -z "${COMPUTEMCP_ACCOUNT:-}" ] || SBATCH_ARGS+=(--account="$COMPUTEMCP_ACCOUNT")
-    [ -z "$LEGACY_CPUS" ] || SBATCH_ARGS+=(--cpus-per-task="$LEGACY_CPUS")
-    [ -z "$LEGACY_GPUS" ] || SBATCH_ARGS+=(--gres="gpu:$LEGACY_GPUS")
-    [ -z "$LEGACY_MEMORY" ] || SBATCH_ARGS+=(--mem="$LEGACY_MEMORY")
-    [ -z "$LEGACY_TIME" ] || SBATCH_ARGS+=(--time="$LEGACY_TIME")
-fi
 
 # --- Validation -------------------------------------------------------------
-[[ "$NODES" =~ ^[0-9]+$ ]] || { echo "Invalid node count: $NODES" >&2; exit 2; }
-if (( NODES > 1 )); then
-    echo 'multi-node not yet supported: requested COMPUTEMCP_NODES='"$NODES" >&2
+# The gateway validates policy node caps; repeat a strict positive bound here
+# before any scheduler call so a malformed environment fails closed.  Legacy
+# targets without an explicit node ceiling stay at one node; only an explicit
+# allocation.max-nodes (or a queue profile's effective bound) is passed as
+# COMPUTEMCP_MAX_NODES.  Multi-node allocation keeps the existing provisioning
+# lifecycle: the container and relay run on the first allocated node;
+# per-node container steps and system MPI remain deferred.
+MAX_NODES="${COMPUTEMCP_MAX_NODES:-1}"
+if ! [[ "$NODES" =~ ^[1-9][0-9]{0,5}$ ]] || (( NODES > 100000 )); then
+    echo "Invalid node count: $NODES (expected 1..100000)" >&2
+    exit 2
+fi
+if ! [[ "$MAX_NODES" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "Invalid maximum node count: $MAX_NODES (expected a positive integer)" >&2
+    exit 2
+fi
+if (( NODES > MAX_NODES )); then
+    echo "Invalid node count: $NODES (exceeds configured maximum $MAX_NODES)" >&2
     exit 2
 fi
 for VALUE in "$CONTAINER_PORT" "$SSH_WAIT_SECONDS" "$PORT" "$WAIT_SECONDS"; do
@@ -447,15 +777,15 @@ if [ "$CONTAINER_PORT" != 0 ] && [ "$PORT" != 0 ] && [ "$PORT" = "$CONTAINER_POR
     echo 'Forward and container ports must differ.' >&2
     exit 2
 fi
-# Only the stages that build/start a container need the clean base; teardown
+# Only the stages that build/start a container need the clean base; stop
 # and status must keep working without re-supplying it.
-if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = submit ] || [ "$ACTION" = provision ]; }; then
+if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ]; }; then
     if [ "$RUNTIME" = docker ]; then
         echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
         exit 2
     fi
     [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
-    if [ "$BUILD_LOCATION" = compute ]; then
+    if [ "$BUILD_LOCATION" = compute ] && [ "$V2_ENV" != 1 ]; then
         echo 'clean root mode uses a prepared image; build-location = compute is not supported.' >&2
         exit 2
     fi
@@ -513,9 +843,9 @@ export COMPUTEMCP_SYSTEM="$SYSTEM"
 export COMPUTEMCP_STORAGE_ROOT="$STORAGE_ROOT"
 export COMPUTEMCP_STATE_DIR="$STATE"
 
-# --- Runtime derivation for stop/close/status -------------------------------
-if [ "$ACTION" = stop ] || [ "$ACTION" = close ] || [ "$ACTION" = status ] ||
-    [ "$ACTION" = detach ] || [ "$ACTION" = teardown ] || [ "$ACTION" = cancel ]; then
+# --- Runtime derivation for stop/status -------------------------------------
+if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
+    [ "$ACTION" = detach ] || [ "$ACTION" = cancel ]; then
     if [ -z "$RUNTIME" ] && [ -s "$STATE/container.runtime" ]; then
         RECORDED_RUNTIME="$(head -n 1 "$STATE/container.runtime" || true)"
         case "$RECORDED_RUNTIME" in
@@ -589,11 +919,68 @@ resolve_container_endpoint() {
 }
 
 # --- Job-state helpers ------------------------------------------------------
-SQUEUE_ARGS=(--noheader --user "$(id -un)" --format '%i|%T')
-[ -z "$CLUSTER" ] || SQUEUE_ARGS+=(--clusters="$CLUSTER")
+# Query return convention shared by raw_job_state/sacct_job_state:
+#   0 -> state printed on stdout (job found)
+#   1 -> command succeeded and the tracked id was absent from this view
+#   2 -> command failed (nonzero exit/RPC outage) -- never proof of absence
+#   3 -> optional command not installed (sacct only)
+# Canonicalize a native Slurm state the same way the typed helper does:
+# strip leading/trailing whitespace, keep the leading state token before
+# whitespace or a parenthetical suffix, uppercase it, drop trailing '+'
+# flags, and map the US spelling CANCELED to CANCELLED.
+normalize_job_state() {
+    local RAW="${1:-}" STATE=""
+    if [[ "$RAW" =~ ^[[:space:]]*([A-Za-z0-9_+]+) ]]; then
+        STATE="${BASH_REMATCH[1]}"
+    fi
+    STATE="${STATE^^}"
+    while [[ "$STATE" == *+ ]]; do
+        STATE="${STATE%+}"
+    done
+    if [ "$STATE" = CANCELED ]; then
+        STATE=CANCELLED
+    fi
+    printf '%s\n' "$STATE"
+}
+state_is_terminal() {
+    case "$(normalize_job_state "$1")" in
+        COMPLETED|CANCELLED|CANCELED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
 raw_job_state() {
-    squeue "${SQUEUE_ARGS[@]}" 2>/dev/null |
-        awk -F '|' -v job="$JOBID" '$1 == job {print $2}'
+    [ -n "$JOBID" ] || return 1
+    local USER_NAME QARGS ERR_FILE ERR OUTPUT RC=0 FOUND
+    USER_NAME="$(id -un)"
+    # Build the argv on every call so a cluster recovered after startup is
+    # honored.  Asking for the tracked id across all partitions and states
+    # exposes a job hidden from the default per-user queue view.
+    QARGS=(--noheader --user "$USER_NAME" --format '%i|%T|%u' --jobs "$JOBID" --all --states=all)
+    [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
+    ERR_FILE="$STATE/.squeue.err.$$"
+    OUTPUT="$(squeue "${QARGS[@]}" 2>"$ERR_FILE")" || RC=$?
+    if [ "$RC" -ne 0 ]; then
+        ERR="$(cat "$ERR_FILE" 2>/dev/null || true)"
+        rm -f -- "$ERR_FILE"
+        # squeue -j reports an unknown/purged id as a bounded nonzero error;
+        # that is absence from the active view, not a controller outage.
+        if printf '%s\n' "$ERR" | grep -Eqi '^(slurm_load_jobs error|squeue: error):[[:space:]]*invalid job id([[:space:]]+[0-9]{1,20})?([[:space:]]+specified)?\.?$'; then
+            return 1
+        fi
+        return 2
+    fi
+    rm -f -- "$ERR_FILE"
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v user="$USER_NAME" '$1 == job && ($3 == "" || $3 == user) && !found {print $2; found=1}')" || return 2
+    FOUND="$(normalize_job_state "$FOUND")"
+    if [ -n "$FOUND" ] && state_is_terminal "$FOUND"; then
+        # Terminal rows belong to accounting; keep the active-view contract.
+        return 1
+    fi
+    [ -n "$FOUND" ] || return 1
+    printf '%s\n' "$FOUND"
+    return 0
 }
 # A terminal job leaves the default squeue view.  `sacct` keeps a record after
 # that (and after an active query was purged), so use it as the fallback when
@@ -601,28 +988,115 @@ raw_job_state() {
 # job steps are ignored.
 sacct_job_state() {
     [ -n "$JOBID" ] || return 1
-    command -v sacct >/dev/null 2>&1 || return 1
-    local SARGS=(-X -n -P -j "$JOBID" --format=JobID,State)
-    [ -z "$CLUSTER" ] || SARGS+=(--clusters="$CLUSTER")
-    sacct "${SARGS[@]}" 2>/dev/null |
-        awk -F '|' -v job="$JOBID" '
-            $1 == job {
-                # sacct may append a reason ("CANCELLED by 1234").
-                state = $2
-                sub(/[[:space:]].*$/, "", state)
-                print state
-                exit
-            }'
+    command -v sacct >/dev/null 2>&1 || return 3
+    local USER_NAME TOKEN
+    USER_NAME="$(id -un)"
+    TOKEN="$(correlation_token 2>/dev/null || true)"
+    local SARGS=(-X -n -P -j "$JOBID" -u "$USER_NAME"
+        --format=JobID,State,Cluster,User,Comment)
+    if [ -n "$CLUSTER" ]; then
+        SARGS+=(--clusters="$CLUSTER")
+    else
+        # Federated accounting without a route cluster must stay local instead
+        # of taking the first matching row from another cluster.
+        SARGS+=(--local)
+    fi
+    local OUTPUT RC=0 FOUND
+    OUTPUT="$(sacct "${SARGS[@]}" 2>/dev/null)" || RC=$?
+    [ "$RC" -eq 0 ] || return 2
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' \
+        -v job="$JOBID" -v cluster="$CLUSTER" -v user="$USER_NAME" -v token="$TOKEN" '
+        function canon(value,    state) {
+            state = value
+            sub(/^[[:space:]]+/, "", state)
+            sub(/[[:space:](].*$/, "", state)
+            state = toupper(state)
+            while (state ~ /\+$/) {
+                sub(/\+$/, "", state)
+            }
+            if (state == "CANCELED") state = "CANCELLED"
+            return state
+        }
+        {
+            if ($1 != job) next
+            if (cluster != "" && $3 != cluster) next
+            if ($4 != "" && $4 != user) next
+            if (token != "" && $5 != "" && $5 != token) next
+            state = canon($2)
+            if (state == "") next
+            count++
+            states[count] = state
+            comments[count] = $5
+            if (token != "" && $5 == token) {
+                exact_count++
+                exact_state = state
+            }
+        }
+        END {
+            if (token != "" && exact_count > 0) {
+                if (exact_count > 1) {
+                    print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
+                    exit 2
+                }
+                print exact_state
+                exit 0
+            }
+            selected = 0
+            for (i = 1; i <= count; i++) {
+                if (token != "" && comments[i] != "") continue
+                selected++
+                selected_state = states[i]
+            }
+            if (selected == 0) exit 1
+            if (selected > 1) {
+                print "sacct returned multiple matching rows for job " job " (ambiguous)" > "/dev/stderr"
+                exit 2
+            }
+            print selected_state
+            exit 0
+        }')" || RC=$?
+    case "$RC" in
+        0) printf '%s\n' "$FOUND"; return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+# Consult the active queue first, then accounting before declaring a tracked
+# id absent.  An active job missing from the default squeue view (hidden
+# partition or state) must never look terminal or purged.
+tracked_job_state() {
+    [ -n "$JOBID" ] || return 1
+    local RAW RC=0
+    RAW="$(raw_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        printf '%s\n' "$RAW"
+        return 0
+    fi
+    if [ "$RC" -ne 1 ]; then
+        return "$RC"
+    fi
+    RC=0
+    RAW="$(sacct_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        printf '%s\n' "$RAW"
+        return 0
+    fi
+    if [ "$RC" -eq 1 ] || [ "$RC" -eq 3 ]; then
+        return 1
+    fi
+    return "$RC"
 }
 # Translate a native Slurm state plus the per-job readiness publication to the
 # small computeMCP vocabulary the gateway understands.  PENDING, CONFIGURING
-# and RUNNING stay distinct; every real terminal state (and any unknown future
-# one) maps to terminal so a quota slot never sticks.
+# and RUNNING stay distinct; only documented terminal states map to terminal.
+# Requeue/suspend/unknown states stay non-terminal so a transient state or a
+# future Slurm token can never release the quota slot.
 state_vocab() {
-    local RAW="$1" NODE="$2"
+    local RAW NODE="$2"
+    RAW="$(normalize_job_state "$1")"
     case "$RAW" in
         PENDING) printf 'pending\n' ;;
-        CONFIGURING|REQUEUED|RESIZING|COMPLETING|SUSPENDED|STOPPED)
+        CONFIGURING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|COMPLETING|SUSPENDED|STOPPED|SIGNALING|STAGE_OUT|RESV_DEL_HOLD|CANCELLING|POWER_UP_NODE|SPECIAL_EXIT)
             printf 'starting\n'
             ;;
         RUNNING)
@@ -632,25 +1106,50 @@ state_vocab() {
                 printf 'starting\n'
             fi
             ;;
-        COMPLETED|CANCELLED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED|SPECIAL_EXIT)
+        COMPLETED|CANCELLED|CANCELED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED)
             printf 'terminal\n'
             ;;
         "") printf '\n' ;;
-        *) printf 'terminal\n' ;;
+        *) printf 'starting\n' ;;
     esac
 }
 mapped_state() {
-    local RAW NODE=""
+    local RAW NODE="" RC=0
     [ -s "$STATE/ready" ] && { read -r NODE < "$STATE/ready" || true; }
-    RAW="$(raw_job_state || true)"
-    [ -n "$RAW" ] || RAW="$(sacct_job_state || true)"
-    if [ -n "$RAW" ]; then
+    RC=0
+    RAW="$(raw_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
         state_vocab "$RAW" "$NODE"
         return 0
     fi
-    # The default squeue view hides terminal jobs and sacct had nothing.  A
-    # tracked id that neither tool knows is purged/unknown and must be
-    # terminal so a quota slot does not stick; no id at all is absent.
+    if [ "$RC" -eq 2 ]; then
+        echo "Slurm state query failed; reporting unavailable (not terminal)." >&2
+        printf 'unavailable\n'
+        return 0
+    fi
+    RC=0
+    RAW="$(sacct_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        state_vocab "$RAW" "$NODE"
+        return 0
+    fi
+    if [ "$RC" -eq 2 ]; then
+        echo "Slurm accounting query failed; reporting unavailable (not terminal)." >&2
+        printf 'unavailable\n'
+        return 0
+    fi
+    if [ "$RC" -eq 3 ]; then
+        # squeue succeeded without the id and sacct is not installed; keep the
+        # legacy purged/terminal mapping for a tracked id.
+        if [ -n "$JOBID" ]; then
+            printf 'terminal\n'
+        else
+            printf 'absent\n'
+        fi
+        return 0
+    fi
+    # Both commands succeeded without a row for the tracked id: proven absence
+    # from the active view and from accounting is purged/terminal.
     if [ -n "$JOBID" ]; then
         printf 'terminal\n'
     else
@@ -681,37 +1180,81 @@ resolve_correlation_token() {
 }
 # Find a tracked job by its comment token: squeue for active jobs, then sacct
 # for jobs that already left the default view (or were purged from it).
+# Return convention: 0 -> "id|cluster" printed; 1 -> proven absent (both
+# successful views had no matching row); 2 -> query failed or malformed row.
 recover_jobid_by_token() {
-    local TOKEN="$1" ID=""
+    local TOKEN="$1" ID="" CLUSTER_HINT=""
     [ -n "$TOKEN" ] || return 1
     if command -v squeue >/dev/null 2>&1; then
         local QARGS=(--noheader --user "$(id -un)" --format '%i|%T|%k')
         [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
-        ID="$(squeue "${QARGS[@]}" 2>/dev/null |
-            awk -F '|' -v token="$TOKEN" '$3 == token {print $1; exit}')"
+        local QOUT QRC=0
+        QOUT="$(squeue "${QARGS[@]}" 2>/dev/null)" || QRC=$?
+        [ "$QRC" -eq 0 ] || return 2
+        ID="$(printf '%s\n' "$QOUT" |
+            awk -F '|' -v token="$TOKEN" '$3 == token {print $1; exit}')" || return 2
     fi
     if [ -z "$ID" ] && command -v sacct >/dev/null 2>&1; then
         local SARGS=(--noheader --parsable2 --allocations
-            --format=JobID,State,Comment)
-        [ -z "$CLUSTER" ] || SARGS+=(--clusters="$CLUSTER")
-        ID="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null |
-            awk -F '|' -v token="$TOKEN" '
-                $3 == token {sub(/\..*$/, "", $1); print $1; exit}')"
+            --format=JobID,State,Comment,Cluster)
+        if [ -n "$CLUSTER" ]; then
+            SARGS+=(--clusters="$CLUSTER")
+        else
+            SARGS+=(--local)
+        fi
+        local SOUT SRC=0
+        SOUT="$(sacct "${SARGS[@]}" -u "$(id -un)" -S now-30days 2>/dev/null)" || SRC=$?
+        [ "$SRC" -eq 0 ] || return 2
+        local MATCH
+        MATCH="$(printf '%s\n' "$SOUT" | awk -F '|' -v token="$TOKEN" -v cluster="$CLUSTER" '
+            $3 == token && (cluster == "" || $4 == cluster) {
+                id = $1
+                sub(/\..*$/, "", id)
+                print id "|" $4
+                exit
+            }')" || return 2
+        ID="${MATCH%%|*}"
+        if [[ "$MATCH" == *'|'* ]]; then
+            CLUSTER_HINT="${MATCH#*|}"
+        fi
     fi
-    [[ "$ID" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$ID"
+    [ -n "$ID" ] || return 1
+    [[ "$ID" =~ ^[0-9]+$ ]] || return 2
+    if [ -n "$CLUSTER_HINT" ] && ! [[ "$CLUSTER_HINT" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        return 2
+    fi
+    printf '%s|%s\n' "$ID" "$CLUSTER_HINT"
+    return 0
 }
-# Recover and persist the numeric id when it was lost after sbatch accepted
-# the allocation.  A no-op when the id is already tracked.
+# Recover and persist the numeric id (and, from accounting, the cluster) when
+# it was lost after sbatch accepted the allocation.  A no-op when the id is
+# already tracked.  0 success, 1 proven absent, 2 query error/malformed.
 ensure_jobid() {
-    [ -n "$JOBID" ] && return 0
-    local TOKEN RECOVERED
+    if [ -n "$JOBID" ]; then
+        [[ "$JOBID" =~ ^[0-9]+$ ]] || return 2
+        return 0
+    fi
+    local TOKEN RECOVERED RC=0
     TOKEN="$(correlation_token || true)"
     [ -n "$TOKEN" ] || return 1
-    RECOVERED="$(recover_jobid_by_token "$TOKEN" || true)"
-    [ -n "$RECOVERED" ] || return 1
-    JOBID="$RECOVERED"
+    RECOVERED="$(recover_jobid_by_token "$TOKEN")" || RC=$?
+    [ "$RC" -eq 0 ] || return "$RC"
+    local RECOVERED_ID="${RECOVERED%%|*}" RECOVERED_CLUSTER=""
+    if [[ "$RECOVERED" == *'|'* ]]; then
+        RECOVERED_CLUSTER="${RECOVERED#*|}"
+    fi
+    [[ "$RECOVERED_ID" =~ ^[0-9]+$ ]] || return 2
+    if [ -n "$RECOVERED_CLUSTER" ] && [ -n "$CLUSTER" ] &&
+        [ "$CLUSTER" != "$RECOVERED_CLUSTER" ]; then
+        echo "Recovered cluster $RECOVERED_CLUSTER does not match tracked cluster $CLUSTER." >&2
+        return 2
+    fi
+    JOBID="$RECOVERED_ID"
     printf '%s\n' "$JOBID" > "$STATE/jobid"
+    if [ -n "$RECOVERED_CLUSTER" ]; then
+        CLUSTER="$RECOVERED_CLUSTER"
+        printf '%s\n' "$CLUSTER" > "$STATE/cluster"
+    fi
     echo "Recovered Slurm job $JOBID from correlation token." >&2
     return 0
 }
@@ -912,9 +1455,49 @@ write_settings() {
         printf 'export COMPUTEMCP_CPU_BIND=%q\n' "$CPU_BIND"
         printf 'export COMPUTEMCP_SRUN_ARGS=%q\n' "${COMPUTEMCP_SRUN_ARGS:-}"
         printf 'export COMPUTEMCP_PROVISION_ENV=%q\n' "${COMPUTEMCP_PROVISION_ENV:-}"
+        printf 'export COMPUTEMCP_HOME_BASE=%q\n' "${COMPUTEMCP_HOME_BASE:-}"
+        if [ "$V2_ENV" = 1 ]; then
+            printf 'export COMPUTEMCP_QUEUE=%q\n' "$QUEUE"
+            printf 'export COMPUTEMCP_ENVIRONMENT=%q\n' "$ENVIRONMENT"
+            printf 'export COMPUTEMCP_DEPLOYMENT_ID=%q\n' "$DEPLOYMENT_ID"
+            printf 'export COMPUTEMCP_RECIPE_BUILD_REVISION=%q\n' "$RECIPE_BUILD_REVISION"
+            printf 'export COMPUTEMCP_ENVIRONMENT_DIR=%q\n' "$ENVIRONMENT_DIR"
+            printf 'export COMPUTEMCP_IMAGE_DIR=%q\n' "$IMAGE_DIR"
+            printf 'export COMPUTEMCP_WRITABLE_SANDBOX_DIR=%q\n' "$WRITABLE_SANDBOX"
+            printf 'export COMPUTEMCP_IMAGE_DIGEST=%q\n' "$IMAGE_DIGEST"
+            printf 'export COMPUTEMCP_ARCHITECTURE=%q\n' "$ARCHITECTURE"
+            printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "$COMPUTE_PROVISION_ENV"
+            printf 'export COMPUTEMCP_BUILD_REVISION=%q\n' "$BUILD_REVISION"
+            printf 'export COMPUTEMCP_BUILD_SETUP_DIGEST=%q\n' "$BUILD_SETUP_DIGEST"
+            printf 'export COMPUTEMCP_BUILD_HELPER_REVISION=%q\n' "$BUILD_HELPER_REVISION"
+        fi
     } > "$FILE.tmp"
     mv -- "$FILE.tmp" "$FILE"
     chmod 600 "$FILE"
+}
+
+# --- Prepare stage (managed typed helper) ----------------------------------
+# Runs the trusted login-side preparation (hooks + container ensure/configure +
+# durable state + protected per-job settings file) WITHOUT running sbatch.  The
+# typed helper calls this immediately before its own validated sbatch so an
+# allocation can never be created before its settings exist.
+prepare_allocation() {
+    apply_provision_env
+    select_home
+    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
+    ensure_container
+    printf '%s\n' slurm > "$STATE/mode"
+    printf '%s\n' "$ROOT_MODE" > "$STATE/root_mode"
+    printf '%s\n' "$JOB_KIND" > "$STATE/job_kind"
+    [ -z "$CLEAN_HOME" ] || printf '%s\n' "$CLEAN_HOME" > "$STATE/clean_home"
+    printf '%s\n' "$HOST_HOME" > "$STATE/home"
+    printf '%s\n' "$NAME" > "$STATE/instance"
+    printf '%s\n' "$RUNTIME" > "$STATE/container.runtime"
+    clear_stale_runtime_state
+    local SETTINGS="$STATE/srun-$SYSTEM.settings"
+    write_settings "$SETTINGS"
+    printf 'STATE_DIR %s\n' "$STATE"
+    printf 'SETTINGS_PATH %s\n' "$SETTINGS"
 }
 
 # --- Submit stage -----------------------------------------------------------
@@ -969,7 +1552,13 @@ submit_allocation() {
 
 # --- Observe stage ----------------------------------------------------------
 observe_job() {
-    ensure_jobid || true
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; reporting unavailable (not terminal)." >&2
+        printf 'STATE unavailable\n'
+        return 0
+    fi
     local STATE_NAME
     STATE_NAME="$(mapped_state)"
     printf 'STATE %s\n' "$STATE_NAME"
@@ -990,7 +1579,13 @@ observe_job() {
 
 # --- Attach stage -----------------------------------------------------------
 attach_job() {
-    ensure_jobid || true
+    apply_provision_env
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; refusing to attach." >&2
+        exit 1
+    fi
     [ -n "$JOBID" ] || { echo 'No tracked job; submit first.' >&2; exit 1; }
     local END=$((SECONDS + WAIT_SECONDS))
     local NODE="" RAW="" VOCAB=""
@@ -1015,9 +1610,13 @@ attach_job() {
                 echo "Job $JOBID is terminal ($RAW)." >&2
                 exit 1
                 ;;
+            unavailable)
+                echo "Job $JOBID scheduler state is unavailable ($RAW); refusing to guess." >&2
+                exit 1
+                ;;
             *)
                 tail -n 60 "$STATE/slurm-$JOBID.log" >&2 2>/dev/null || true
-                echo "Job $JOBID is terminal or unknown ($RAW)." >&2
+                echo "Job $JOBID is in an unknown state ($RAW)." >&2
                 exit 1
                 ;;
         esac
@@ -1051,11 +1650,13 @@ attach_job() {
         fi
     fi
 
-    local WANTED="$JOBID $NODE $PORT $CPORT"
+    local WANTED="${CLUSTER:-default} $JOBID $NODE $PORT $CPORT"
     if ! relay_running || [ "$(cat "$STATE/tunnel-job" 2>/dev/null || true)" != "$WANTED" ]; then
         stop_relay
-        nohup python3 "$RELAY" --job-id "$JOB_ID" \
-            "$PORT" "$JOBID" "$NODE" "$STATE/relay.ready" \
+        local RELAY_ARGS=(--job-id "$JOB_ID")
+        [ -z "$CLUSTER" ] || RELAY_ARGS+=(--cluster "$CLUSTER")
+        nohup python3 "$RELAY" "${RELAY_ARGS[@]}" --ready-file "$STATE/relay.ready" \
+            "$PORT" "$JOBID" "$NODE" \
             </dev/null >>"$STATE/relay.log" 2>&1 9>&- &
         printf '%s\n' "$!" > "$STATE/relay.pid"
         for (( I = 0; I < 50; I++ )); do
@@ -1089,7 +1690,7 @@ attach_job() {
     mv -f "$PORT_TMP" "$STATE/relay.port"
     # Rebuild WANTED with the concrete bound port so a reconnect sees a match
     # and reuses the relay instead of restarting it.
-    WANTED="$JOBID $NODE $PORT $CPORT"
+    WANTED="${CLUSTER:-default} $JOBID $NODE $PORT $CPORT"
     printf '%s\n' "$WANTED" > "$STATE/tunnel-job"
 
     local READY=0
@@ -1111,11 +1712,49 @@ cancel_job() {
         echo "Stopped direct container ${SYSTEM}; files remain." >&2
         return 0
     fi
-    ensure_jobid || true
-    if [ -n "$JOBID" ] && [ -n "$(raw_job_state || true)" ]; then
-        local SCANCEL_ARGS=("$JOBID")
-        [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
-        scancel "${SCANCEL_ARGS[@]}" || true
+    local RECOVER_RC=0
+    ensure_jobid || RECOVER_RC=$?
+    if [ "$RECOVER_RC" -eq 2 ]; then
+        echo "Slurm job recovery query failed; refusing to report cancellation." >&2
+        return 1
+    fi
+    if [ -n "$JOBID" ]; then
+        [[ "$JOBID" =~ ^[0-9]+$ ]] || {
+            echo "Invalid tracked scalar job ID: $JOBID" >&2
+            return 1
+        }
+        local RAW_STATE STATE_RC=0
+        RAW_STATE="$(tracked_job_state)" || STATE_RC=$?
+        case "$STATE_RC" in
+            0)
+                if state_is_terminal "$RAW_STATE"; then
+                    # Accounting shows a terminal allocation: repeated cancel
+                    # is an idempotent no-op and never calls scancel.
+                    :
+                else
+                    local SCANCEL_ARGS=("$JOBID")
+                    [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
+                    local SCANCEL_RC=0
+                    scancel "${SCANCEL_ARGS[@]}" || SCANCEL_RC=$?
+                    if [ "$SCANCEL_RC" -ne 0 ]; then
+                        echo "scancel failed for Slurm job $JOBID (exit $SCANCEL_RC); cancellation not confirmed." >&2
+                        return "$SCANCEL_RC"
+                    fi
+                fi
+                ;;
+            1)
+                # Proven absent from both the active view and accounting:
+                # repeated cancel is an idempotent no-op.
+                ;;
+            2)
+                echo "Slurm state query failed; refusing to report cancellation of $JOBID." >&2
+                return 1
+                ;;
+            *)
+                echo "Unexpected Slurm state query status ($STATE_RC); refusing to report cancellation." >&2
+                return 1
+                ;;
+        esac
     fi
     stop_relay
     printf '%s\n' cancelled > "$STATE/cancelled.tmp.$$"
@@ -1134,24 +1773,24 @@ detach_job() {
 
 # --- Action dispatch --------------------------------------------------------
 case "$ACTION" in
-    stop|close)
+    stop)
         if [ "$MODE" = direct ]; then
             bash "$CONTAINER_SCRIPT" stop
             echo "Stopped direct container ${SYSTEM}; files remain." >&2
         else
-            # Slurm teardown detaches, it never scancels.  Cancellation is a
+            # Slurm stop detaches, it never scancels.  Cancellation is a
             # separate explicit operation.
             detach_job
         fi
         exit 0
         ;;
-    detach|teardown)
+    detach)
         detach_job
         exit 0
         ;;
     cancel)
         cancel_job
-        exit 0
+        exit $?
         ;;
     status)
         if [ "$MODE" = direct ]; then
@@ -1162,9 +1801,15 @@ case "$ACTION" in
                 "$ENDPOINT"
             exit 0
         fi
-        ensure_jobid || true
+        RECOVER_RC=0
+        ensure_jobid || RECOVER_RC=$?
+        if [ "$RECOVER_RC" -eq 2 ]; then
+            STATUS_STATE=unavailable
+        else
+            STATUS_STATE="$(mapped_state)"
+        fi
         printf 'job_id: %s\njobid: %s\ncluster: %s\nstate: %s\n' \
-            "$JOB_ID" "${JOBID:-none}" "${CLUSTER:-none}" "$(mapped_state)"
+            "$JOB_ID" "${JOBID:-none}" "${CLUSTER:-none}" "$STATUS_STATE"
         if [ -s "$STATE/ready" ]; then
             printf 'node: %s\n' "$(head -n 1 "$STATE/ready")"
         fi
@@ -1177,6 +1822,10 @@ case "$ACTION" in
         fi
         [ -n "$STATUS_PORT" ] || STATUS_PORT=none
         printf 'endpoint: 127.0.0.1:%s\n' "$STATUS_PORT"
+        exit 0
+        ;;
+    prepare)
+        prepare_allocation
         exit 0
         ;;
     observe)
@@ -1201,82 +1850,16 @@ case "$ACTION" in
         ;;
 esac
 
-# --- Legacy provision = submit + attach ------------------------------------
-if [ "$ACTION" = provision ]; then
-    apply_provision_env
-    select_home
-    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
-    ensure_container
-
-    if [ "$HAVE_SLURM" != 1 ]; then
-        printf '%s\n' direct > "$STATE/mode"
-        direct_provision
-        exit 0
-    fi
-    printf '%s\n' slurm > "$STATE/mode"
-
-    # A prior submit may have died before persisting the id; recover it by the
-    # correlation token instead of submitting a second allocation.
-    ensure_jobid || true
-    case "$(raw_job_state || true)" in
-        PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($(raw_job_state))." >&2 ;;
-        COMPLETING|SUSPENDED|STOPPED) echo "Job $JOBID cannot be reused; stop it first." >&2; exit 1 ;;
-        *) JOBID=""; CLUSTER="" ;;
-    esac
-
-    report_job() {
-        echo "Allocation state: job $JOB_ID slurm ${JOBID:-none} cluster ${CLUSTER:-none}; settings ${STATE}/srun-$SYSTEM.settings" >&2
-    }
-    trap 'STATUS=$?; if (( STATUS != 0 )); then report_job; fi' EXIT
-
-    if [ -z "$JOBID" ]; then
-        stop_relay
-        # Fresh allocation: forget the previous run's readiness/publication.
-        clear_stale_runtime_state
-        # Re-use the submit stage without re-running ensure_container.
-        SETTINGS="$STATE/srun-$SYSTEM.settings"
-        HELPER_ARGS=(--parsable --job-name="$NAME")
-        sbatch_has() {
-            local WANTED="$1" ARG
-            for ARG in ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"}; do
-                case "$ARG" in "$WANTED"|"$WANTED"=*) return 0 ;; esac
-            done
-            return 1
-        }
-        sbatch_has --output || sbatch_has -o || HELPER_ARGS+=(--output="$STATE/slurm-%j.log")
-        sbatch_has --error  || sbatch_has -e || HELPER_ARGS+=(--error="$STATE/slurm-%j.log")
-        CORRELATION_TOKEN="$(resolve_correlation_token)"
-        HELPER_ARGS+=(--comment="$CORRELATION_TOKEN")
-        write_settings "$SETTINGS"
-        RESULT="$(sbatch ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"} "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS")"
-        JOBID="${RESULT%%;*}"
-        [[ "$JOBID" =~ ^[0-9]+$ ]] || { echo "Invalid sbatch result: $RESULT" >&2; exit 1; }
-        CLUSTER=""
-        if [[ "$RESULT" == *';'* ]]; then CLUSTER="${RESULT#*;}"; fi
-        printf '%s\n' "$JOBID" > "$STATE/jobid"
-        printf '%s\n' "$CLUSTER" > "$STATE/cluster"
-        printf '%s\n' "$ROOT_MODE" > "$STATE/root_mode"
-        printf '%s\n' "$JOB_KIND" > "$STATE/job_kind"
-        [ -z "$CLEAN_HOME" ] || printf '%s\n' "$CLEAN_HOME" > "$STATE/clean_home"
-        printf '%s\n' "$HOST_HOME" > "$STATE/home"
-        printf '%s\n' "$NAME" > "$STATE/instance"
-        printf '%s\n' "$RUNTIME" > "$STATE/container.runtime"
-        echo "Submitted job $JOBID (cluster ${CLUSTER:-default}). Settings: $SETTINGS" >&2
-    fi
-
-    # Attach inline (submit+attach for the legacy synchronous interface).
-    attach_job
-    trap - EXIT
-    exit 0
-fi
-
 # --- Interactive shell into the tracked allocation -------------------------
 if [ "$ACTION" = shell ]; then
-    [ -n "$JOBID" ] || { echo 'No tracked job; run provision first.' >&2; exit 1; }
+    apply_provision_env
+    [ -n "$JOBID" ] || { echo 'No tracked job; run submit first.' >&2; exit 1; }
     NODE=""
     [ -s "$STATE/ready" ] && read -r NODE < "$STATE/ready"
     [ -n "$NODE" ] || { echo 'Tracked job has no ready node.' >&2; exit 1; }
-    exec srun --jobid="$JOBID" --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 \
+    SHELL_SRUN_ARGS=()
+    [ -z "$CLUSTER" ] || SHELL_SRUN_ARGS+=(--clusters="$CLUSTER")
+    exec srun "${SHELL_SRUN_ARGS[@]}" --jobid="$JOBID" --overlap --nodes=1 --ntasks=1 --cpus-per-task=1 \
         --cpu-bind="$CPU_BIND" --nodelist="$NODE" --pty \
         bash "$CONTAINER_SCRIPT" shell
 fi

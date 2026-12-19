@@ -12,6 +12,17 @@
 set -euo pipefail
 umask 077
 
+# Keep a usable non-interactive search path even if the submission exported a
+# minimal environment: trusted site/tools directories stay first and the
+# fixed system directories are appended only when missing.
+for _SYSTEM_DIR in /usr/local/bin /usr/bin /bin; do
+    case ":${PATH:-}:" in
+        *":$_SYSTEM_DIR:"*) ;;
+        *) PATH="${PATH:+$PATH:}$_SYSTEM_DIR" ;;
+    esac
+done
+export PATH
+
 : "${SLURM_JOB_ID:?Must run inside a Slurm allocation}"
 
 # The provisioning helper passes the per-job settings file path as the first
@@ -46,21 +57,109 @@ CONTAINER_SCRIPT="$SCRIPT_DIR/computemcp-container.sh"
     exit 1
 }
 
+# A restrictive export policy can strip HOME/USER/LOGNAME.  Recover the
+# account identity BEFORE the compute hook: module/Lmod initialization and
+# hook lines commonly read $HOME/$USER under ``set -u``, and the container
+# helpers must not run without a home either.
+if [ -z "${HOME:-}" ] || [ -z "${USER:-}" ] || [ -z "${LOGNAME:-}" ]; then
+    _PASSWD_ENTRY="$(getent passwd "$(id -u)" 2>/dev/null || true)"
+    if [ -z "${HOME:-}" ]; then
+        HOME="$(printf '%s\n' "$_PASSWD_ENTRY" | cut -d: -f6 || true)"
+        if [ -z "$HOME" ]; then
+            HOME="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+        fi
+        [ -n "$HOME" ] && export HOME
+    fi
+    if [ -z "${USER:-}" ]; then
+        USER="$(id -un 2>/dev/null || true)"
+        if [ -z "$USER" ]; then
+            USER="$(printf '%s\n' "$_PASSWD_ENTRY" | cut -d: -f1 || true)"
+        fi
+        if [ -z "$USER" ]; then
+            USER="$(python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_name)' 2>/dev/null || true)"
+        fi
+        [ -n "$USER" ] && export USER
+    fi
+    if [ -z "${LOGNAME:-}" ] && [ -n "${USER:-}" ]; then
+        LOGNAME="$USER"
+        export LOGNAME
+    fi
+    unset _PASSWD_ENTRY
+fi
+
 # Apply the provision hook again on the compute node: a login-node ``module
-# load`` / ``source`` does not propagate into the allocation.  The settings file
-# carries COMPUTEMCP_PROVISION_ENV (newline-joined, no trailing newline), and we
-# run each line in THIS shell before the job step starts.  Absent/empty is a
-# strict no-op; set -euo pipefail aborts on any failing line.
-if [ -n "${COMPUTEMCP_PROVISION_ENV:-}" ]; then
+# load`` / ``source`` does not propagate into the allocation.  For canonical
+# queue-local environments the compute hook is the separate, independently
+# resolved COMPUTEMCP_COMPUTE_PROVISION_ENV; legacy targets keep the original
+# COMPUTEMCP_PROVISION_ENV behavior.  Absent/empty is a strict no-op;
+# set -euo pipefail aborts on any failing line.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
+    COMPUTE_HOOK="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
+else
+    COMPUTE_HOOK="${COMPUTEMCP_PROVISION_ENV:-}"
+fi
+if [ -n "$COMPUTE_HOOK" ]; then
     while IFS= read -r LINE; do
         [ -n "$LINE" ] || continue
+        TRIMMED="${LINE#"${LINE%%[![:space:]]*}"}"
+        if [[ "$TRIMMED" =~ ^module([[:space:]]|$) ]] &&
+            ! type -t module >/dev/null 2>&1; then
+            echo "Provision hook (compute) runs 'module' but the module system is not initialized in this non-interactive shell. Add an explicit trusted site initialization line before it (for example 'source /etc/profile.d/modules.sh') to the queue compute provision-env; the full login environment is not inherited." >&2
+            exit 1
+        fi
         eval "$LINE"
-    done <<< "$COMPUTEMCP_PROVISION_ENV"
+    done <<< "$COMPUTE_HOOK"
 fi
 
 mkdir -p "$STATE"
 exec 8>"$STATE/job-run.lock"
 flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
+
+# Canonical fakeroot deployments serialize writers with an exclusive lifetime
+# lock on the job's selected private/shared writable sandbox.  A second job for
+# the same client/environment (or shared copy) is refused before any build or
+# container write; different clients have distinct lock paths and run safely in
+# parallel.  Clean deployments use disposable tmpfs writes and need no lock.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+    WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
+    WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
+    python3 - "$WRITABLE_LOCK" <<'PYLOCK'
+import os
+import re
+import sys
+
+lock = sys.argv[1]
+parent = lock.rsplit("/", 1)[0]
+if (
+    not lock.startswith("/")
+    or lock.endswith("/")
+    or "//" in lock
+    or any(ch in lock for ch in "\x00\r\n")
+    or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", lock)
+):
+    raise SystemExit("invalid writable sandbox lock path")
+parts = lock.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    raise SystemExit("invalid writable sandbox lock path")
+current = "/"
+for part in parts[:-1]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit("refusing symlink in writable sandbox path: %s" % current)
+    try:
+        os.mkdir(current, 0o700)
+    except FileExistsError:
+        if os.path.islink(current) or not os.path.isdir(current):
+            raise SystemExit("invalid writable sandbox path component: %s" % current)
+os.chmod(parent, 0o700)
+PYLOCK
+    exec 7>"$WRITABLE_LOCK"
+    if ! flock -n 7; then
+        echo "Writable sandbox $WRITABLE_SANDBOX is already in use; refusing a concurrent writer." >&2
+        exit 75
+    fi
+    export COMPUTEMCP_WRITABLE_LOCK_HELD=1
+fi
 
 # Per-job readiness marker.  The batch job owns one state directory, so the
 # name need not carry the Slurm id (and must not collide across co-located jobs).
@@ -85,7 +184,7 @@ rm -f "$READY"
 # settings file already exported COMPUTEMCP_SSH_PUBLIC_KEY (or the provision
 # helper's resolve_ssh_key fallback ran on the login node), so configure installs
 # the key.  The sandbox path falls back the same way as the other scripts.
-if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ]; then
+if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
     BUILD_SANDBOX="${COMPUTEMCP_SANDBOX_DIR:-}"
     if [ -z "$BUILD_SANDBOX" ]; then
         BUILD_SANDBOX="${COMPUTEMCP_STORAGE_ROOT:?COMPUTEMCP_SANDBOX_DIR or COMPUTEMCP_STORAGE_ROOT is required}/${COMPUTEMCP_SYSTEM:?COMPUTEMCP_SYSTEM is required}/sandbox"
@@ -96,6 +195,9 @@ if [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ]; then
         # container script's build action ends in configure for both runtimes),
         # so the SSH key from the settings file is installed here too.
         bash "$CONTAINER_SCRIPT" build
+    elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
+        echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
+        bash "$CONTAINER_SCRIPT" configure
     fi
 fi
 
@@ -109,8 +211,12 @@ fi
 # COMPUTEMCP_* environment regardless of the user's --export policy.  SRUN_ARGS
 # apply only to the relay's internal ``--connect`` steps, not to starting the
 # instance, so they are not passed here.
-bash "$CONTAINER_SCRIPT" start
+# Mark the start as attempted BEFORE invoking container.sh: a post-start
+# failure (banner/endpoint publication) can leave a running Docker container
+# or Apptainer instance behind even though the script exits non-zero.  Cleanup
+# must stop that runtime object instead of leaking it with the allocation.
 STARTED=1
+bash "$CONTAINER_SCRIPT" start
 
 # The container script picks the actual reachable port at start time and
 # publishes it in the per-job state directory.  Apptainer publishes the node

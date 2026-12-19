@@ -5,7 +5,7 @@
 
 This is the counterpart to the gateway's enrollment endpoint.  It runs where the
 *agent* runs (inside a Terok task), asks the gateway for access, waits for an
-operator to approve the request on the gateway console, and, on approval,
+operator to approve the request with an access tree, and, on approval,
 receives this project's token.  It then records the token either in an env file
 sourced by ``~/.bashrc`` or directly in ``~/.bashrc``, and prints the MCP
 ``environment`` snippet.
@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import aiohttp
@@ -49,6 +51,30 @@ def _parse_system(value: str | None) -> list[str]:
     if not value:
         return []
     return [item.strip() for item in value.replace(" ", "").split(",") if item.strip()]
+
+
+def _validate_system_targets(targets: list[str]) -> list[str]:
+    """Validate the physical-target enrollment allow-list.
+
+    ``--system`` accepts physical target identifiers (or the documented ``*``
+    wildcard); preset aliases are never resolved to physical targets here and
+    cannot be used to widen enrollment.  Alias-shaped names are sent verbatim
+    and the gateway rejects them as unknown physical targets.
+    """
+    from .config import ConfigError, validate_target_name
+
+    validated: list[str] = []
+    for item in targets:
+        if item == "*":
+            validated.append(item)
+            continue
+        try:
+            validated.append(validate_target_name(item))
+        except ConfigError as exc:
+            raise HandshakeError(
+                f"invalid --system target {item!r}: {exc}"
+            ) from None
+    return validated
 
 
 async def _request_enrollment(
@@ -116,6 +142,41 @@ def _render_env_file(url: str, token: str) -> str:
     )
 
 
+def _write_env_file(path: Path, content: str) -> None:
+    """Atomically write the token env file with mode 0600, failing closed.
+
+    A fresh temporary file is created in the destination directory, its
+    descriptor mode is forced to 0600 (failing closed if that is not possible),
+    then it replaces the target.  An existing broad-mode file is never
+    truncated or reused and no secret is written before the mode is secure.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+    except OSError as exc:
+        raise HandshakeError(
+            f"cannot write 0600 env file {path}: {exc}"
+        ) from exc
+
+
 def _update_bashrc(bashrc: Path, *, source_file: Path | None, url: str, token: str) -> None:
     """Idempotently write the exports (or a source line) between markers."""
     if source_file is not None:
@@ -164,8 +225,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"gateway port (default: {DEFAULT_PORT})")
     parser.add_argument(
         "--system",
-        help="comma-separated target allow-list, e.g. 'hal,fwk394'; "
-        "omit for an empty ACL (* = all targets)",
+        help="comma-separated physical target allow-list, e.g. "
+        "'hal,fwk394'; omit for an empty ACL (* = all targets). Preset "
+        "aliases are not accepted for enrollment and cannot widen this list.",
     )
     parser.add_argument("--label", help="human-readable label for this client")
     parser.add_argument(
@@ -190,18 +252,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _run(args: argparse.Namespace) -> int:
     base = _build_gateway_url(args)
-    targets = _parse_system(args.system)
+    targets = _validate_system_targets(_parse_system(args.system))
 
     print(f"Requesting access to {base} as client {args.client_id!r}")
     print(f"targets: {', '.join(targets) or '(empty - no systems)'}")
     created = await _request_enrollment(base, args.client_id, targets, args.label, 30.0)
     request_id = created["request_id"]
     secret = created["poll_secret"]
+    example_target = (
+        targets[0] if targets and targets[0] != "*" else "<target>"
+    )
+    access_example = json.dumps({example_target: {}})
     print(
         f"\nRequest queued: {request_id}\n"
-        "Approve it on the gateway operator console:\n"
-        f"    gateway> enrollments\n"
-        f"    gateway> approve {request_id}\n"
+        "Approve it with the operator CLI (an access tree is required):\n"
+        f"    computeMCP-gatewayctl enrollments\n"
+        f"    computeMCP-gatewayctl approve {request_id} "
+        f"--access-json '{access_example}'\n"
         "\nWaiting for approval ",
         end="",
         flush=True,
@@ -227,12 +294,7 @@ async def _run(args: argparse.Namespace) -> int:
     if not args.no_write:
         if args.env_file is not None:
             source_file = args.env_file
-            source_file.parent.mkdir(parents=True, exist_ok=True)
-            source_file.write_text(_render_env_file(base, token))
-            try:
-                source_file.chmod(0o600)
-            except OSError:
-                pass
+            _write_env_file(source_file, _render_env_file(base, token))
         _update_bashrc(args.bashrc, source_file=source_file, url=base, token=token)
         print(f"Updated {args.bashrc}" + (f" (sourcing {source_file})" if source_file else ""))
 

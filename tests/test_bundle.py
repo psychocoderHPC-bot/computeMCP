@@ -11,8 +11,10 @@ the argv construction.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
+import json
 import posixpath
 import shutil
 import stat as stat_module
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +60,7 @@ class _FakeSFTP:
         self.fail = fail
         self.mkdirs = []
         self.written: list[str] = []
+        self.modes: dict[str, int] = {}
 
     async def makedirs(self, path, exist_ok=False):
         if self.fail:
@@ -96,6 +100,7 @@ class _FakeSFTP:
     async def chmod(self, path, mode):
         if self.fail:
             raise OSError("sftp refused")
+        self.modes[path] = mode
 
     async def readdir(self, path):
         return [
@@ -138,6 +143,37 @@ class _FakeConn:
         return _Result(0)
 
 
+class _LocalShellConn:
+    """Run fallback commands with a real local shell and stdin semantics."""
+
+    def __init__(self):
+        self.commands: list[str] = []
+        self.inputs: list[bytes | None] = []
+        self.max_command_bytes = 0
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        self.max_command_bytes = max(
+            self.max_command_bytes, len(command.encode("utf-8"))
+        )
+        stdin = kwargs.get("input")
+        if isinstance(stdin, str):
+            stdin = stdin.encode()
+        self.inputs.append(stdin)
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdin=(
+                asyncio.subprocess.PIPE
+                if stdin is not None
+                else asyncio.subprocess.DEVNULL
+            ),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate(stdin)
+        return _Result(process.returncode, stdout, stderr)
+
+
 def _bundle_target(tmp_path, **bundle_kwargs):
     return TargetConfig(
         name="rosi",
@@ -150,12 +186,12 @@ def _bundle_target(tmp_path, **bundle_kwargs):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm", **bundle_kwargs),
+        bundle=BundleConfig(source="computemcp-container", **bundle_kwargs),
     )
 
 
 def test_load_bundle_has_provision_script_and_digest():
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     names = {name for name, _ in contents.files}
     assert "computemcp-provision.sh" in names
     assert "computemcp-job.sh" in names
@@ -167,15 +203,9 @@ def test_load_bundle_unknown_source_rejected():
         load_bundle("does-not-exist")
 
 
-def test_load_bundle_container_name_and_legacy_alias_agree():
-    # The canonical generic name and the legacy Slurm alias resolve to the same
-    # shipped directory, so they must produce identical contents and digest.
-    canonical = load_bundle("computemcp-container")
-    legacy = load_bundle("computemcp-slurm")
-    assert {name for name, _ in canonical.files} == {
-        name for name, _ in legacy.files
-    }
-    assert canonical.digest == legacy.digest
+def test_load_bundle_rejects_legacy_slurm_alias():
+    with pytest.raises(BundleError):
+        load_bundle("computemcp-slurm")
 
 
 def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
@@ -185,12 +215,31 @@ def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
     assert resolve_deploy_dir(derived) == "/scratch/agent/computemcp/bundle"
 
 
+def test_resolve_deploy_dir_rejects_deploy_and_host_home_overlap(tmp_path):
+    from dataclasses import replace
+
+    state_path = "/scratch/agent/computemcp/rosi/state"
+    for bad_deploy in (state_path, state_path + "/bundle"):
+        target = _bundle_target(tmp_path, deploy_dir=bad_deploy)
+        with pytest.raises(BundleError, match="overlaps the state path"):
+            resolve_deploy_dir(target)
+    target = _bundle_target(tmp_path)
+    bad_host = replace(
+        target,
+        container=replace(
+            target.container, host_home=state_path + "/agent"
+        ),
+    )
+    with pytest.raises(BundleError, match="overlaps the state path"):
+        resolve_deploy_dir(bad_host)
+
+
 def test_provision_argv_prefers_explicit_command(tmp_path):
     target = _bundle_target(tmp_path)
     assert provision_argv(target, "provision") == (
         "bash",
         "/scratch/agent/computemcp/bundle/computemcp-provision.sh",
-        "provision",
+        "submit",
     )
     assert provision_argv(target, "stop") == (
         "bash",
@@ -217,7 +266,7 @@ async def test_ensure_deployed_uploads_when_marker_absent(tmp_path):
 
     await ensure_deployed(conn, target, sftp_factory=sftp)
 
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     assert posixpath.join(deploy_dir, marker_name(digest)) in store
     assert posixpath.join(deploy_dir, "computemcp-provision.sh") in store
     assert store[posixpath.join(deploy_dir, "computemcp-provision.sh")].startswith(
@@ -228,7 +277,7 @@ async def test_ensure_deployed_uploads_when_marker_absent(tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_deployed_skips_when_marker_matches(tmp_path):
     target = _bundle_target(tmp_path)
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     store = {posixpath.join(resolve_deploy_dir(target), marker_name(digest)): b""}
     conn = _FakeConn(store)
 
@@ -263,7 +312,7 @@ async def test_ensure_deployed_falls_back_to_base64(tmp_path):
 
     # The shell path decoded base64 payloads; the connection saw base64 commands.
     assert any("base64 -d" in command for command in conn.commands)
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     marker_path = posixpath.join(resolve_deploy_dir(target), marker_name(digest))
     assert any(digest in command for command in conn.commands)
 
@@ -280,10 +329,10 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
             commands.append(command)
             return _Result(0)
 
-    async def fake_run(conn, command, timeout=120.0):
+    async def fake_run(conn, command, timeout=120.0, stdin=None):
         return await conn.run(command)
 
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     # The generated write command must contain a symlink guard.
     await bundle_module._deploy_shell(
         _Conn(), "/scratch/agent/computemcp/bundle", contents,
@@ -293,6 +342,91 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
     assert writes and all("[ -L " in command for command in writes)
     # No write command may bypass the guard.
     assert all("refusing symlink" in command for command in writes)
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_streams_large_bundle_without_giant_argv(
+    tmp_path,
+):
+    """A >150KB base64 payload deploys via stdin with a short argv and atomically."""
+    deploy_dir = tmp_path / "remote-bundle"
+    target = _bundle_target(tmp_path, deploy_dir=str(deploy_dir))
+    contents = load_bundle("computemcp-container")
+    ops = dict(contents.files)["computemcp-slurm-ops.py"]
+    assert len(base64.b64encode(ops)) > 150_000
+
+    conn = _LocalShellConn()
+    await ensure_deployed(conn, target, sftp_factory=_sftp_factory({}, fail=True))
+
+    # The payload travels over stdin; no single command argument approaches
+    # Linux MAX_ARG_STRLEN (131072 bytes).
+    assert conn.max_command_bytes < 65_536
+    assert max(len(data or b"") for data in conn.inputs) > 150_000
+    for name, data in contents.files:
+        path = deploy_dir / name
+        assert path.read_bytes() == data
+        expected = 0o700 if name in bundle_module._EXECUTABLE else 0o600
+        assert stat_module.S_IMODE(path.stat().st_mode) == expected
+    marker = deploy_dir / marker_name(contents.digest)
+    assert marker.read_text() == contents.digest
+    assert stat_module.S_IMODE(marker.stat().st_mode) == 0o600
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_failure_preserves_target_and_cleans_temp(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    target_path = deploy_dir / "computemcp-job.sh"
+    target_path.write_bytes(b"old bundle")
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    class _CorruptingConn(_LocalShellConn):
+        async def run(self, command, **kwargs):
+            if "base64 -d" in command:
+                kwargs = dict(kwargs, input=b"not base64!\n")
+            return await super().run(command, **kwargs)
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _CorruptingConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "could not write computemcp-job.sh" in str(excinfo.value)
+    assert "invalid input" in str(excinfo.value)
+    assert target_path.read_bytes() == b"old bundle"
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_shell_fallback_real_shell_refuses_symlink(tmp_path):
+    deploy_dir = tmp_path / "remote-bundle"
+    deploy_dir.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    target_path = deploy_dir / "computemcp-job.sh"
+    target_path.symlink_to(victim)
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    with pytest.raises(BundleError) as excinfo:
+        await bundle_module._deploy_shell(
+            _LocalShellConn(),
+            str(deploy_dir),
+            contents,
+            "marker",
+            bundle_module._run,
+        )
+    assert "refusing symlink" in str(excinfo.value)
+    assert victim.read_bytes() == b"untouched"
+    assert target_path.is_symlink()
+    assert not list(deploy_dir.glob(".computemcp-tmp.*"))
 
 
 def test_public_key_for_reads_pub_file(tmp_path):
@@ -354,7 +488,7 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
     conn = _HomeConn("/home/remote")
     resolved = await ensure_deployed(conn, target, sftp_factory=sftp)
     assert resolved == "/home/remote/computemcp/bundle"
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
 
 
@@ -514,13 +648,13 @@ def test_bundle_ships_stage_helpers_and_relay_job_options():
     deployed.  The relay must accept an explicit job id and endpoint file so
     several relays can run on one login node.
     """
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     assert "computemcp-relay.py" in files
     assert "computemcp-container.sh" in files
 
     provision = files["computemcp-provision.sh"].decode("utf-8")
-    for action in ("submit", "observe", "attach", "cancel", "detach", "teardown"):
+    for action in ("prepare", "submit", "observe", "attach", "cancel", "detach", "stop"):
         assert action in provision, action
     relay = files["computemcp-relay.py"].decode("utf-8")
     assert "--job-id" in relay
@@ -537,6 +671,7 @@ _BUNDLE_FILES = (
     "computemcp-job.sh",
     "computemcp-relay.py",
     "computemcp-mux.py",
+    "computemcp-slurm-ops.py",
 )
 
 
@@ -597,7 +732,279 @@ def test_package_data_ships_mux_helper_in_built_wheel(built_wheel):
 
 def test_load_bundle_exposes_mux_helper():
     """The runtime bundle loader returns the mux alongside the other helpers."""
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     for helper in _BUNDLE_FILES:
         assert helper in files, sorted(files)
+
+
+@pytest.mark.asyncio
+async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_path):
+    """The shipped bundle carries the typed helper and matching manifest."""
+    from compute_mcp.bundle import (
+        load_bundle_manifest,
+        slurm_ops_helper_argv,
+    )
+
+    manifest = load_bundle_manifest("computemcp-container")
+    contents = load_bundle("computemcp-container")
+    files = dict(contents.files)
+    assert contents.manifest == manifest
+    assert manifest.helper == "computemcp-slurm-ops.py"
+    assert manifest.helper_protocol == 1
+    assert manifest.min_helper_protocol == 1
+    assert manifest.renderer_revision == "computemcp-slurm-renderer-v1"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v4"
+    assert manifest.managed_binding_v1 is True
+    assert manifest.stdout_stderr_separated is True
+    assert manifest.test_only_estimate is True
+    assert manifest.build_manifest_v2 is True
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
+    assert manifest.parser_versions["sacct"] == "sacct-delimited-v3"
+    assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v3"
+    assert manifest.parser_versions["sacct_binding"] == "sacct-binding-v3"
+    assert frozenset(manifest.operations) == frozenset(
+        {
+            "INSPECT",
+            "TEST_ONLY",
+            "SUBMIT",
+            "OBSERVE",
+            "CANCEL",
+            "ATTACH",
+            "DETACH",
+        }
+    )
+    assert set(manifest.files) == set(files)
+    for legacy in _BUNDLE_FILES:
+        assert legacy in files
+    assert "computemcp-slurm-ops.py" in files
+    assert "bundle-manifest.json" in files
+    # The manifest is part of the content digest (a stale marker re-deploys).
+    expected = bundle_module._digest(
+        [(name, files[name]) for name in sorted(files)]
+    )
+    assert contents.digest == expected
+    assert slurm_ops_helper_argv("/scratch/agent/bundle") == (
+        "python3",
+        "/scratch/agent/bundle/computemcp-slurm-ops.py",
+    )
+
+    target = _bundle_target(tmp_path)
+    store: dict[str, bytes] = {}
+    conn = _FakeConn(store)
+    deploy_dir = resolve_deploy_dir(target)
+
+    # Wrap the shared fake factory so the chmod modes can be inspected.
+    modes: dict[str, int] = {}
+    original_chmod = _FakeSFTP.chmod
+
+    async def recording_chmod(self, path, mode):
+        modes[path] = mode
+        await original_chmod(self, path, mode)
+
+    _FakeSFTP.chmod = recording_chmod
+    try:
+        await ensure_deployed(conn, target, sftp_factory=_sftp_factory(store))
+    finally:
+        _FakeSFTP.chmod = original_chmod
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-slurm-ops.py")
+    ] == 0o700
+    assert modes[
+        posixpath.join(deploy_dir, "bundle-manifest.json")
+    ] == 0o600
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-provision.sh")
+    ] == 0o700
+    assert modes[
+        posixpath.join(deploy_dir, "computemcp-relay.py")
+    ] == 0o600
+    assert store[posixpath.join(deploy_dir, "bundle-manifest.json")] == (
+        files["bundle-manifest.json"]
+    )
+    assert store[posixpath.join(deploy_dir, "computemcp-slurm-ops.py")] == (
+        files["computemcp-slurm-ops.py"]
+    )
+    assert posixpath.join(
+        deploy_dir, marker_name(contents.digest)
+    ) in store
+
+
+def test_wire_manifest_requires_current_capabilities_and_rejects_legacy_fields():
+    from compute_mcp.bundle import CapabilitySet, load_bundle_manifest
+
+    manifest = load_bundle_manifest("computemcp-container")
+    assert manifest.managed_binding_v1 is True
+    assert manifest.stdout_stderr_separated is True
+    assert manifest.test_only_estimate is True
+    assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
+    raw = json.loads(
+        (
+            Path(bundle_module.__file__).resolve().parent
+            / "bundles"
+            / "computemcp-slurm"
+            / "bundle-manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    names, data = bundle_module._read_bundle_files("computemcp-container")
+    for key in (
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "parser_versions",
+    ):
+        old_raw = dict(raw)
+        old_raw.pop(key)
+        old_data = dict(data)
+        old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
+        with pytest.raises(BundleError):
+            bundle_module._parse_manifest("computemcp-container", names, old_data)
+
+    bad = dict(raw)
+    bad["managed_binding_v1"] = "yes"
+    bad_data = dict(data)
+    bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
+    legacy = dict(raw)
+    legacy["legacy_actions"] = ["provision"]
+    legacy_data = dict(data)
+    legacy_data["bundle-manifest.json"] = json.dumps(legacy).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-container", names, legacy_data)
+
+    caps = CapabilitySet(
+        target="site",
+        operations=frozenset({"INSPECT"}),
+        managed_binding_v1=manifest.managed_binding_v1,
+        stdout_stderr_separated=manifest.stdout_stderr_separated,
+        test_only_estimate=manifest.test_only_estimate,
+        parser_versions=manifest.parser_versions,
+    )
+    payload = caps.to_dict()
+    assert payload["managed_binding_v1"] is True
+    assert payload["stdout_stderr_separated"] is True
+    assert payload["test_only_estimate"] is True
+    assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v3"
+    defaults = CapabilitySet(target="site").to_dict()
+    assert defaults["managed_binding_v1"] is False
+    assert defaults["stdout_stderr_separated"] is False
+    assert defaults["test_only_estimate"] is False
+    assert defaults["parser_versions"] == {}
+
+
+def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
+    from compute_mcp import bundle as bundle_module
+
+    real_read = bundle_module._read_bundle_files
+
+    def without_manifest(source):
+        names, data = real_read(source)
+        names = [name for name in names if name != "bundle-manifest.json"]
+        data = {
+            key: value
+            for key, value in data.items()
+            if key != "bundle-manifest.json"
+        }
+        return names, data
+
+    monkeypatch.setattr(bundle_module, "_read_bundle_files", without_manifest)
+    with pytest.raises(BundleError, match="bundle-manifest.json"):
+        load_bundle("computemcp-container")
+
+
+async def test_remote_response_tolerates_leading_shell_startup_output():
+    from compute_mcp.bundle import _parse_remote_response
+
+    response = json.dumps(
+        {
+            "status": "ok",
+            "code": "ok",
+            "records": [{"partition": "gpu"}],
+            "observed_at": None,
+            "parser_version": "p",
+            "remote_cost": 1,
+        }
+    ).encode("utf-8")
+    parsed = _parse_remote_response(
+        b"site banner from .bashrc\n" + response,
+        expected_request_id=None,
+    )
+    assert parsed.status == "ok"
+    assert parsed.code == "ok"
+    assert parsed.records[0]["partition"] == "gpu"
+
+    # Leading JSON-looking startup output must not spoof the helper response;
+    # the last complete object reaching the end wins.
+    spoof = b'{"status":"ok","code":"spoof","records":[],"observed_at":null,"parser_version":"p","remote_cost":0}\n'
+    parsed2 = _parse_remote_response(spoof + response)
+    assert parsed2.status == "ok"
+    assert parsed2.records[0]["partition"] == "gpu"
+
+    # Trailing content / malformed output still fails closed.
+    trailing = _parse_remote_response(response + b"\ntrailing")
+    assert trailing.status == "inconclusive"
+    assert trailing.code == "malformed_response"
+    malformed = _parse_remote_response(b"\x01\x02not-json")
+    assert malformed.status == "inconclusive"
+    assert malformed.code == "malformed_response"
+
+
+async def test_lifecycle_helper_concurrency_is_bounded():
+    from compute_mcp.bundle import LifecycleRequest, SlurmOpsTransport
+
+    active = 0
+    max_active = 0
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            active -= 1
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(
+                {
+                    "status": "ok",
+                    "code": "ok",
+                    "records": [],
+                    "observed_at": None,
+                    "parser_version": "p",
+                    "remote_cost": 0,
+                }
+            ).encode("utf-8"),
+            stderr=b"",
+        )
+
+    client = SlurmOpsTransport(
+        "site",
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    results = await asyncio.gather(
+        *[
+            client.lifecycle(
+                "site",
+                LifecycleRequest(
+                    request_id=f"obs-{i}",
+                    op="OBSERVE",
+                    scheduler_id="123",
+                ),
+                timeout=5.0,
+            )
+            for i in range(12)
+        ]
+    )
+    assert all(result.status == "ok" for result in results)
+    assert 1 < max_active <= 4, max_active

@@ -77,6 +77,13 @@ def test_apptainer_stop(script, action, scenario, tmp_path, stubs):
         )
 
     result = stop()
+    if action == "close":
+        # The legacy ``close`` alias was removed; only explicit ``stop`` is
+        # accepted by the current bundle scripts.
+        assert result.returncode == 2
+        assert "Usage:" in result.stderr
+        assert not log.exists()
+        return
     if scenario.endswith("failure"):
         assert result.returncode == FAILURE, result.stderr
         assert ("cannot list" if scenario == "list-failure" else "cannot stop") in result.stderr

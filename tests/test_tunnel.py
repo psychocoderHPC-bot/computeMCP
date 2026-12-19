@@ -9,7 +9,14 @@ import socket
 
 import pytest
 
-from compute_mcp.config import BundleConfig, SSHConfig, TargetConfig, TransportConfig
+from compute_mcp.config import (
+    BundleConfig,
+    ConfigError,
+    SSHConfig,
+    TargetConfig,
+    TransportConfig,
+    parse_config,
+)
 from compute_mcp.ssh_backend import SSHError, make_factor_prompter
 from compute_mcp.tunnel import (
     JobRouteTunnel,
@@ -18,6 +25,7 @@ from compute_mcp.tunnel import (
     allocate_loopback_port,
     mux_helper_argv,
     probe,
+    slurm_ops_helper_argv,
 )
 
 
@@ -63,11 +71,36 @@ def make_target(name, ssh_targets, host_key="SHA256:abcdefghijklmnopqrstuvwxyz01
     )
 
 
+def _free_port_block(width):
+    """Return the base of ``width`` currently free consecutive loopback ports."""
+    for _ in range(200):
+        with socket.socket() as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            base = probe_sock.getsockname()[1]
+        if base + width - 1 > 65535:
+            continue
+        held = []
+        try:
+            for port in range(base, base + width):
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", port))
+                held.append(sock)
+        except OSError:
+            continue
+        finally:
+            for sock in held:
+                sock.close()
+        return base
+    raise RuntimeError("no free loopback port block available")
+
+
 def test_allocate_loopback_port_avoids_reserved():
-    ssh = SSHConfig(internal_port_min=31000, internal_port_max=31005)
+    base = _free_port_block(6)
+    ssh = SSHConfig(internal_port_min=base, internal_port_max=base + 5)
     reserved = set()
     ports = [allocate_loopback_port(ssh, reserved) for _ in range(6)]
     assert len(set(ports)) == 6
+    assert set(ports) <= set(range(base, base + 6))
     with pytest.raises(TunnelError):
         allocate_loopback_port(ssh, reserved)
 
@@ -488,6 +521,73 @@ async def test_open_for_route_without_proxy_jump_is_single_hop(monkeypatch):
         await tunnel.stop()
 
 
+@pytest.mark.parametrize("schema", ["legacy-v1", "v2"])
+async def test_connect_uses_proxy_jump_from_legacy_and_v2_configs(
+    schema, monkeypatch
+):
+    host_pin = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"
+    if schema == "legacy-v1":
+        raw = {
+            "clients": {"alpaca": {"token": "secret", "targets": ["hal"]}},
+            "targets": {
+                "hal": {
+                    "ssh_targets": ["hal"],
+                    "user": "agent",
+                    "host_key_sha256": host_pin,
+                    "proxy_jump": "jump_alias",
+                    "native_access": True,
+                }
+            },
+        }
+        with pytest.raises(ConfigError, match="config-version = 2"):
+            parse_config(raw)
+        return
+    else:
+        raw = {
+            "config-version": 2,
+            "clients": {
+                "alpaca": {"token": "secret", "access": {"hal": {}}}
+            },
+            "targets": {
+                "hal": {
+                    "ssh_targets": ["hal"],
+                    "user": "agent",
+                    "host_key_sha256": host_pin,
+                    "proxy_jump": "jump_alias",
+                    "native_access": True,
+                }
+            },
+        }
+    target = parse_config(raw).targets["hal"]
+    routes = {"hal": _hop("hal"), "jump_alias": _hop("jump_alias")}
+    resolved = []
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        resolved.append(alias)
+        return routes[alias]
+
+    dialed = []
+
+    async def fake_dial_hop(info, **kwargs):
+        dialed.append(info["alias"])
+        return _FakeConn((info["hostname"], info["port"]))
+
+    async def fake_probe(host, port, timeout=8.0):
+        return True
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel._dial_hop", fake_dial_hop)
+    monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+
+    mgr = TunnelManager(SSHConfig(internal_port_min=31760, internal_port_max=31770))
+    tunnel = await mgr.open_for_route(target, "hal", 31760)
+    try:
+        assert dialed == ["jump_alias", "hal"]
+        assert set(resolved) == {"hal", "jump_alias"}
+    finally:
+        await tunnel.stop()
+
+
 async def test_direct_transport_uses_endpoint(tmp_path):
     # Bind a real loopback listener and point direct transport at it.
     sock = socket.socket()
@@ -709,6 +809,71 @@ async def test_open_for_route_forwards_static_when_no_provisioning(monkeypatch):
         mgr.release(tunnel)
 
 
+async def test_native_access_opt_in_config_opens_static_forward(monkeypatch):
+    raw = {
+        "config-version": 2,
+        "clients": {"c": {"token": "secret", "access": {"native": {}}}},
+        "targets": {
+            "native": {
+                "ssh_targets": ["native"],
+                "user": "routeuser",
+                "container_user": "nativeuser",
+                "remote_host": "10.9.8.7",
+                "remote_port": 22,
+                "client_key": "/tmp/key",
+                "host_key_sha256": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789",
+                "native_access": True,
+            }
+        },
+    }
+    target = parse_config(raw).targets["native"]
+    assert target.native_access is True
+    assert target.container is None and target.bundle is None
+    assert target.provision_command == ()
+    assert target.container_user == "nativeuser"
+
+    conn = _FakeConn(("127.0.0.1", 22))
+    run_calls = []
+    original_run = conn.run
+
+    async def recording_run(command, **kwargs):
+        run_calls.append(command)
+        return await original_run(command, **kwargs)
+
+    conn.run = recording_run
+
+    async def fake_resolve(alias, ssh, _seen=None):
+        return {
+            "alias": alias,
+            "hostname": "127.0.0.1",
+            "user": "routeuser",
+            "port": 22,
+            "identityfiles": (),
+            "jumps": (),
+        }
+
+    async def fake_dial_hop(info, **kwargs):
+        return conn
+
+    async def fake_probe(host, port, timeout=8.0):
+        return True
+
+    monkeypatch.setattr("compute_mcp.tunnel._resolve_route", fake_resolve)
+    monkeypatch.setattr("compute_mcp.tunnel._dial_hop", fake_dial_hop)
+    monkeypatch.setattr("compute_mcp.tunnel.probe", fake_probe)
+    mgr = TunnelManager(SSHConfig(internal_port_min=31800, internal_port_max=31810))
+    tunnel = await mgr.open_for_route(target, "native", 31800)
+    try:
+        assert tunnel.provisioned_endpoint is None
+        assert conn.forwarded == [
+            ("127.0.0.1", tunnel.local_port, "10.9.8.7", 22)
+        ]
+        assert run_calls == []
+    finally:
+        await tunnel.stop()
+        mgr.release(tunnel)
+
+
 async def test_bundle_target_deploys_and_runs_derived_argv(monkeypatch):
     """A bundle target deploys over the route, then runs the deployed helper."""
     import dataclasses
@@ -726,7 +891,7 @@ async def test_bundle_target_deploys_and_runs_derived_argv(monkeypatch):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     commands: list[str] = []
@@ -770,7 +935,7 @@ async def test_bundle_target_deploys_and_runs_derived_argv(monkeypatch):
         assert deployed == ["/scratch/agent/computemcp/bundle"]
         provision = next(c for c in commands if "computemcp-provision.sh" in c)
         assert shlex.split(provision)[-1].endswith(
-            "/scratch/agent/computemcp/bundle/computemcp-provision.sh provision"
+            "/scratch/agent/computemcp/bundle/computemcp-provision.sh submit"
         )
         assert tunnel.provisioned_endpoint == ("cn9", 4321)
     finally:
@@ -794,7 +959,7 @@ async def test_close_command_derives_bundle_stop_when_unset(monkeypatch):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     seen: list[str] = []
@@ -832,7 +997,7 @@ async def test_close_command_bundle_prefixes_provision_env():
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm"),
+        bundle=BundleConfig(source="computemcp-container"),
     )
 
     seen: list[str] = []
@@ -1575,7 +1740,7 @@ async def test_open_job_route_runs_the_helper_from_the_resolved_bundle_dir(
     target = dataclasses.replace(
         make_target("t", ("route",)),
         job_transport="mux",
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     conn = _FakeConn(("login", 22))
     started = []
@@ -1615,7 +1780,7 @@ async def test_open_job_route_direct_deploys_bundle_without_helper(monkeypatch):
     """Direct job transport deploys stage files but starts no mux helper."""
     target = dataclasses.replace(
         make_target("t", ("route",)),
-        bundle=BundleConfig(source="computemcp-slurm", deploy_dir="$HOME/cmcp"),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
     )
     assert target.job_transport == "direct"
     conn = _FakeConn(("login", 22))
@@ -1721,3 +1886,88 @@ async def test_job_route_stop_closes_transport_and_keeps_by_default_route():
     await tunnel.stop()
     assert closed == ["mux", "mux"]
     assert conn.is_closed() is True
+
+
+def test_slurm_ops_helper_argv_points_at_the_fixed_typed_helper():
+    target = make_target("t", ("route",))
+    argv = slurm_ops_helper_argv(target, "/home/agent/cfg")
+    assert argv == (
+        "python3",
+        "/home/agent/cfg/computemcp-slurm-ops.py",
+    )
+    assert "--registry" not in argv
+
+
+async def test_open_job_route_records_resolved_deploy_dir_for_typed_transport(
+    monkeypatch,
+):
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        job_transport="mux",
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
+    )
+    conn = _FakeConn(("login", 22))
+    started = []
+
+    class FakeMux:
+        def __init__(self, connection, helper_argv, **kwargs):
+            started.append(tuple(helper_argv))
+            self.connection = connection
+
+        async def start(self):
+            return 3
+
+        def is_alive(self):
+            return True
+
+        async def close(self):
+            pass
+
+    async def fake_deploy(connection, target_):
+        return "/data/home2/agent/cmcp"
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", FakeMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.deploy_dir == "/data/home2/agent/cmcp"
+    assert started == [("python3", "/data/home2/agent/cmcp/computemcp-mux.py")]
+    assert slurm_ops_helper_argv(target, tunnel.deploy_dir) == (
+        "python3",
+        "/data/home2/agent/cmcp/computemcp-slurm-ops.py",
+    )
+
+
+async def test_open_job_route_direct_records_resolved_deploy_dir(monkeypatch):
+    target = dataclasses.replace(
+        make_target("t", ("route",)),
+        bundle=BundleConfig(source="computemcp-container", deploy_dir="$HOME/cmcp"),
+    )
+    assert target.job_transport == "direct"
+    conn = _FakeConn(("login", 22))
+
+    async def fake_deploy(connection, target_):
+        return "/data/home2/agent/cmcp"
+
+    class NoMux:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("direct job transport must not start mux")
+
+    monkeypatch.setattr("compute_mcp.tunnel.RouteMuxTransport", NoMux)
+    monkeypatch.setattr(
+        "compute_mcp.tunnel.bundle_module.ensure_deployed", fake_deploy
+    )
+    mgr = TunnelManager(SSHConfig())
+    tunnel = await mgr.open_job_route(
+        target, "route", connection=conn, provision=False
+    )
+    assert tunnel.deploy_dir == "/data/home2/agent/cmcp"
+    assert tunnel.is_direct
+    assert slurm_ops_helper_argv(target, tunnel.deploy_dir) == (
+        "python3",
+        "/data/home2/agent/cmcp/computemcp-slurm-ops.py",
+    )
