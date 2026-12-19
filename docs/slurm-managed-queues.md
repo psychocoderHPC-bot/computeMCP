@@ -2150,8 +2150,7 @@ a denied managed request.
   with bounded warnings, accept bounded comma partition lists, node-state
   suffixes and depth-aware GRES/feature lists, and keep managed rows
   fail-closed. Fixed `INSPECT` uses `sinfo -a` and `squeue --all` so hidden
-  partitions/states stay visible; the old helper `--jobs --all --states=all`
-  query is removed. A configured route `cluster_id` scopes
+  partitions/states stay visible. A configured route `cluster_id` scopes
   `sacct`/`sacctmgr` and `own_associations` only; `jobs`/diagnose forward a
   cluster only from an unambiguous observed durable record, and
   `sinfo`/`squeue` discovery and partitions stay unscoped. Known-ID accounting
