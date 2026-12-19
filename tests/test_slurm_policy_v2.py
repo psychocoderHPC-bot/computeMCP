@@ -81,6 +81,7 @@ from compute_mcp.slurm_policy import (
     shared_create_granted,
     shared_use_granted,
     target_access,
+    association_matches_test_policy,
     validate_target_policy,
     verify_rendered_plan,
 )
@@ -2404,3 +2405,221 @@ def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest()
     assert clean_digest != base_digest
     assert clean_digest != host_digest
     assert clean_identity["clean_home"] == "work/clean"
+
+
+# ---------------------------------------------------------------------------
+# R23 policy regressions
+# ---------------------------------------------------------------------------
+
+def test_site_default_test_policies_require_explicit_sentinel_authorization():
+    base = _next_test_policy()
+    site_account = Association(
+        account=None, use_site_account=True, qos="normal", use_site_qos=False
+    )
+    site_qos = Association(
+        account="project123", use_site_account=False, qos=None, use_site_qos=True
+    )
+    both_site = Association(
+        account=None, use_site_account=True, qos=None, use_site_qos=True
+    )
+    # A concrete pair never widens to an inferred scheduler site default.
+    concrete_pairs = dataclasses.replace(base, pairs=(("project123", "normal"),))
+    for association in (site_account, site_qos, both_site):
+        assert association_matches_test_policy(concrete_pairs, association) is False
+    explicit = dataclasses.replace(
+        base,
+        pairs=(
+            ("@site-default", "normal"),
+            ("project123", "@site-default"),
+            ("@site-default", "@site-default"),
+        ),
+    )
+    for association in (site_account, site_qos, both_site):
+        assert association_matches_test_policy(explicit, association) is True
+    # accounts/qos lists require the sentinel for a site-default dimension too.
+    concrete_lists = dataclasses.replace(
+        base, pairs=None, accounts=("project123",), qos=("normal",)
+    )
+    assert association_matches_test_policy(concrete_lists, site_account) is False
+    sentinel_lists = dataclasses.replace(
+        base,
+        pairs=None,
+        accounts=("@site-default",),
+        qos=("normal",),
+    )
+    assert association_matches_test_policy(sentinel_lists, site_account) is True
+    assert association_matches_test_policy(sentinel_lists, site_qos) is False
+
+    # End-to-end runnable queue test mode: concrete pair denies a site-default
+    # queue association; the explicit sentinel pair authorizes it.
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    concrete_test = QueueTestPolicy(
+        partition=v100.partition,
+        accounts=None,
+        qos=None,
+        pairs=(("project123", "normal"),),
+        max_nodes=1,
+        max_gpus_per_node=1,
+        max_cpus_per_node=24,
+        max_mem_mib_per_node=150000,
+        max_time_minutes=120,
+        max_attempts_per_draft=5,
+        min_interval_seconds=15,
+    )
+    site_queue = dataclasses.replace(
+        v100, association=both_site, test=concrete_test
+    )
+    clients = _make_clients()
+    client_policy = _alpaka_policy()
+    target_access_v = client_policy.access["rosi"]
+    queues_v = dict(target_access_v.queues)
+    old_access = queues_v["gpu-v100"]
+    queues_v["gpu-v100"] = dataclasses.replace(old_access, test=True)
+    updated = dataclasses.replace(
+        client_policy,
+        access=MappingProxyType(
+            {
+                "rosi": dataclasses.replace(
+                    target_access_v, queues=MappingProxyType(queues_v)
+                )
+            }
+        ),
+    )
+    clients["alpaka"] = dataclasses.replace(
+        clients["alpaka"], slurm_policy=updated
+    )
+    _c, snap, _ = _fixture(
+        policy=_replace_queue(policy, "gpu-v100", site_queue),
+        clients=clients,
+    )
+    with pytest.raises(PolicyDenied):
+        _plan(
+            snap,
+            principal="alpaka",
+            queue="gpu-v100",
+            environment="development",
+            mode="test",
+        )
+    sentinel_queue = dataclasses.replace(
+        site_queue,
+        test=dataclasses.replace(
+            concrete_test, pairs=(("@site-default", "@site-default"),)
+        ),
+    )
+    _c2, snap2, _ = _fixture(
+        policy=_replace_queue(policy, "gpu-v100", sentinel_queue),
+        clients=clients,
+    )
+    plan = _plan(
+        snap2,
+        principal="alpaka",
+        queue="gpu-v100",
+        environment="development",
+        mode="test",
+    )
+    assert plan.rendered.mode == "test_only"
+
+
+def test_default_and_shared_queue_denials_do_not_reveal_existence():
+    hidden_default = _complete_policy(default_queue="gpu-h100")
+    _c1, snap_hidden_default, _ = _fixture(policy=hidden_default)
+    absent_default = _complete_policy(default_queue=None)
+    _c2, snap_absent_default, _ = _fixture(policy=absent_default)
+    with pytest.raises(PolicyDenied) as hidden:
+        _plan(snap_hidden_default, principal="restricted")
+    with pytest.raises(PolicyDenied) as absent:
+        _plan(snap_absent_default, principal="restricted")
+    assert hidden.value.code == absent.value.code
+    assert hidden.value.safe_message == absent.value.safe_message
+
+    hidden_shared = _complete_policy(shared_queue="gpu-h100")
+    _c3, snap_hidden_shared, _ = _fixture(policy=hidden_shared)
+    absent_shared = _complete_policy(shared_queue=None)
+    _c4, snap_absent_shared, _ = _fixture(policy=absent_shared)
+    with pytest.raises(PolicyDenied) as hidden_sh:
+        _plan(
+            snap_hidden_shared,
+            principal="restricted",
+            kind="shared",
+            mode="preview",
+        )
+    with pytest.raises(PolicyDenied) as absent_sh:
+        _plan(
+            snap_absent_shared,
+            principal="restricted",
+            kind="shared",
+            mode="preview",
+        )
+    assert hidden_sh.value.code == absent_sh.value.code
+    assert hidden_sh.value.safe_message == absent_sh.value.safe_message
+
+
+def test_stage_option_order_changes_policy_revision_and_plan_digest_with_argv():
+    def ordered_policy(options):
+        policy = _complete_policy()
+        v100 = policy.queues["gpu-v100"]
+        stages = dict(v100.stages)
+        old = stages["sbatch"]
+        stages["sbatch"] = dataclasses.replace(
+            old, options=dict(options), mapping=dict(old.mapping)
+        )
+        queue = dataclasses.replace(
+            v100, stages=MappingProxyType(stages)
+        )
+        return _replace_queue(policy, "gpu-v100", queue)
+
+    _c1, snap_a, _ = _fixture(
+        policy=ordered_policy(
+            {"ntasks-per-node": 1, "constraint": "gpu"}
+        )
+    )
+    _c2, snap_b, _ = _fixture(
+        policy=ordered_policy(
+            {"constraint": "gpu", "ntasks-per-node": 1}
+        )
+    )
+    plan_a = _plan(snap_a, queue="gpu-v100", environment="development")
+    plan_b = _plan(snap_b, queue="gpu-v100", environment="development")
+    assert plan_a.rendered.sbatch_argv != plan_b.rendered.sbatch_argv
+    assert plan_a.plan_digest != plan_b.plan_digest
+    verify_rendered_plan(plan_a, plan_a.rendered)
+    verify_rendered_plan(plan_b, plan_b.rendered)
+
+
+def test_huge_walltime_is_invalid_request_not_value_error():
+    _c, snapshot, _ = _fixture()
+    with pytest.raises(PolicyError) as excinfo:
+        _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="development",
+            walltime="1" * 5000,
+        )
+    assert excinfo.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        b"#!/bin/sh\n#PBS -l nodes=1\n",
+        b"#!/bin/sh\n#BSUB -n 4\n",
+        b"#!/bin/sh\n   #pbs -q evil\n",
+        b"#!/bin/sh\n#BSUB -J x\n",
+    ],
+)
+def test_script_filter_rejects_pbs_and_bsub_directives(directive):
+    _c, snapshot, _ = _fixture()
+    plan = _plan(snapshot, queue="gpu-v100", environment="development")
+    tampered = dataclasses.replace(
+        plan.rendered, sbatch_script=directive
+    )
+    with pytest.raises(PlanInvalid, match="scheduler directives"):
+        verify_rendered_plan(plan, tampered)
+
+
+def test_short_option_n_maps_to_ntasks():
+    from compute_mcp import slurm_policy as policy_module
+
+    assert policy_module._canonical_opt_name("n") == "ntasks"
+    assert policy_module._canonical_opt_name("N") == "nodes"

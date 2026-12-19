@@ -17,7 +17,7 @@ import re
 import tempfile
 import tomllib
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Mapping
@@ -61,6 +61,11 @@ DEFAULT_ACCOUNTING_LOOKBACK_SECONDS = 24 * 60 * 60
 MAX_ACCOUNTING_LOOKBACK_SECONDS = 30 * 24 * 60 * 60
 
 ALL_VISIBLE_DISCOVERY = "@all-visible"
+#: Explicit test-policy token authorizing the matching site-default dimension.
+SITE_DEFAULT_SENTINEL = "@site-default"
+MAX_INSPECTION_TIMEOUT_SECONDS = 120
+MAX_INSPECTION_OUTPUT_BYTES = 1048576
+MAX_PAGINATION_PAGE_SIZE = 500
 INSPECT_OPERATIONS = frozenset({"partitions", "jobs", "accounting", "diagnose"})
 DISCOVERY_FIELDS = frozenset(
     {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
@@ -70,15 +75,32 @@ POLICY_PROHIBITED_OPTION_NAMES = frozenset(
     {
         "wrap",
         "export",
+        "export-file",
         "get-user-env",
         "array",
         "dependency",
+        "dependencies",
+        "dependency-after",
+        "kill-on-invalid-dep",
         "reservation",
         "license",
         "licenses",
         "plugin",
         "plugins",
+        "spank",
         "hetjob",
+        "het-group",
+        "requeue",
+        "no-requeue",
+        "mail-type",
+        "mail-user",
+        "clusters",
+        "chdir",
+        "begin",
+        "uid",
+        "gid",
+        "container",
+        "bb",
         "test-only",
         "parsable",
         "quiet",
@@ -86,7 +108,8 @@ POLICY_PROHIBITED_OPTION_NAMES = frozenset(
 )
 # Option family aliases that must not be specified twice in one stage/argv.
 _OPTION_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
-    frozenset({"nodes", "n"}),
+    frozenset({"nodes", "N"}),
+    frozenset({"ntasks", "n"}),
     frozenset({"partition", "p"}),
     frozenset({"account", "A"}),
     frozenset({"qos", "q"}),
@@ -150,7 +173,7 @@ def default_operator_token_path() -> Path:
 
 
 def validate_target_name(name: str) -> str:
-    if not isinstance(name, str) or not TARGET_NAME_RE.match(name):
+    if not isinstance(name, str) or not TARGET_NAME_RE.fullmatch(name):
         raise ConfigError(f"invalid target name {name!r}")
     return name
 
@@ -172,7 +195,7 @@ def validate_literal_name(name: object, *, what: str = "name") -> str:
     sentinel ``@all-visible`` is deliberately rejected here because it is only
     meaningful in the explicit discovery list field.
     """
-    if not isinstance(name, str) or not LITERAL_NAME_RE.match(name):
+    if not isinstance(name, str) or not LITERAL_NAME_RE.fullmatch(name):
         raise ConfigError(f"invalid {what} {name!r}")
     return name
 
@@ -191,12 +214,13 @@ def _validate_positive_int(value: object, where: str, *, allow_zero: bool = Fals
 _MEMORY_EXACT_RE = re.compile(
     r"^([0-9]+(?:\.[0-9]+)?)([KkMmGgTt])([iI])?([Bb])?$"
 )
-# Multipliers relative to MiB.  K/KB is 1/1024 MiB, M/MB is 1 MiB, etc.
+# Exact rational multipliers relative to MiB.  K/KB is 1/1024 MiB, M/MB is
+# 1 MiB, etc.
 _MEMORY_UNIT_FACTORS = {
-    "k": Decimal(1) / Decimal(1024),
-    "m": Decimal(1),
-    "g": Decimal(1024),
-    "t": Decimal(1024) * Decimal(1024),
+    "k": (1, 1024),
+    "m": (1, 1),
+    "g": (1024, 1),
+    "t": (1024 * 1024, 1),
 }
 
 
@@ -221,7 +245,9 @@ def parse_memory_mib_exact(value: object, *, where: str = "memory") -> int:
             f"{where} must be a memory quantity string (e.g. '378000M')"
         )
     text = value.strip()
-    match = _MEMORY_EXACT_RE.match(text)
+    if len(text) > 128:
+        raise ConfigError(f"{where} is out of range")
+    match = _MEMORY_EXACT_RE.fullmatch(text)
     if match is None:
         raise ConfigError(
             f"{where} must look like '<number><unit>' with unit K/M/G/T and "
@@ -229,17 +255,16 @@ def parse_memory_mib_exact(value: object, *, where: str = "memory") -> int:
         )
     number_text, unit, _binary, _bytes = match.groups()
     try:
-        number = Decimal(number_text)
-    except InvalidOperation as exc:  # pragma: no cover - regex guards syntax
+        number = Fraction(number_text)
+    except (ValueError, ZeroDivisionError) as exc:
         raise ConfigError(f"{where} is not a valid memory quantity") from exc
-    factor = _MEMORY_UNIT_FACTORS[unit.lower()]
-    scaled = number * factor
-    integral = scaled.to_integral_value()
-    if scaled != integral:
+    factor_num, factor_den = _MEMORY_UNIT_FACTORS[unit.lower()]
+    scaled = number * factor_num / factor_den
+    if scaled.denominator != 1:
         raise ConfigError(
             f"{where} must resolve to whole MiB without rounding (got {value!r})"
         )
-    result = int(integral)
+    result = scaled.numerator
     if result <= 0:
         raise ConfigError(
             f"{where} must resolve to at least 1 MiB (got {value!r})"
@@ -283,12 +308,14 @@ def parse_duration_minutes_exact(value: object, *, where: str = "time") -> int:
     text = value.strip()
     if not text:
         raise ConfigError(f"{where} must be a bounded duration")
+    if len(text) > 64:
+        raise ConfigError(f"{where} is out of range")
     if text.upper() in {"UNLIMITED", "INFINITE", "INF"}:
         raise ConfigError(f"{where} must be a bounded duration")
     kind = None
     match = None
     for candidate_kind, candidate in _TIME_PATTERNS:
-        match = candidate.match(text)
+        match = candidate.fullmatch(text)
         if match is not None:
             kind = candidate_kind
             break
@@ -296,7 +323,10 @@ def parse_duration_minutes_exact(value: object, *, where: str = "time") -> int:
         raise ConfigError(
             f"{where} must be a duration such as '00:30:00', 'MM:SS' or minutes"
         )
-    groups = [int(g) for g in match.groups()]
+    try:
+        groups = [int(g) for g in match.groups()]
+    except ValueError as exc:
+        raise ConfigError(f"{where} is out of range") from exc
     if kind == "minutes":
         minutes = groups[0]
     elif kind == "m_s":
@@ -369,7 +399,7 @@ def container_login_user(
         candidate = "ubuntu"
     if (
         not isinstance(candidate, str)
-        or not CONTAINER_USER_RE.match(candidate)
+        or not CONTAINER_USER_RE.fullmatch(candidate)
         or candidate == "root"
     ):
         raise ConfigError(
@@ -747,7 +777,7 @@ def _validate_safe_absolute_path_text(value: object, *, what: str) -> str:
         raise ConfigError(f"{what} contains a control character")
     if value == "/":
         return value
-    if not value.startswith("/") or not _V2_SAFE_PATH_RE.match(value):
+    if not value.startswith("/") or not _V2_SAFE_PATH_RE.fullmatch(value):
         raise ConfigError(f"{what} must be an absolute safe path")
     if value.endswith("/") or "//" in value:
         raise ConfigError(f"{what} is not a canonical path")
@@ -758,7 +788,7 @@ def _validate_safe_absolute_path_text(value: object, *, what: str) -> str:
 
 
 def _validate_v2_image(value: object, *, what: str) -> str:
-    if not isinstance(value, str) or not _V2_IMAGE_RE.match(value):
+    if not isinstance(value, str) or not _V2_IMAGE_RE.fullmatch(value):
         raise ConfigError(
             f"{what} must be a safe single-token image reference"
         )
@@ -801,7 +831,7 @@ def _validate_v2_build_revision(value: object, *, what: str) -> str:
 def _validate_v2_container_user(value: object, *, what: str) -> str:
     if (
         not isinstance(value, str)
-        or not CONTAINER_USER_RE.match(value)
+        or not CONTAINER_USER_RE.fullmatch(value)
         or value == "root"
     ):
         raise ConfigError(
@@ -852,7 +882,7 @@ class EnvironmentRecipe:
                 ),
             )
         if self.architecture is not None:
-            if not isinstance(self.architecture, str) or not _V2_ARCHITECTURE_RE.match(
+            if not isinstance(self.architecture, str) or not _V2_ARCHITECTURE_RE.fullmatch(
                 self.architecture
             ):
                 raise ConfigError(
@@ -872,7 +902,7 @@ class EnvironmentRecipe:
                 self.clean_image, what="environment recipe clean-image"
             )
         if self.image_digest is not None:
-            if not isinstance(self.image_digest, str) or not _V2_IMAGE_DIGEST_RE.match(
+            if not isinstance(self.image_digest, str) or not _V2_IMAGE_DIGEST_RE.fullmatch(
                 self.image_digest
             ):
                 raise ConfigError(
@@ -1107,17 +1137,24 @@ def _parse_account(
 
 
 def validate_slurm_option_value(
-    value: object, *, key: str, where: str
+    value: object, *, key: str, where: str, allow_array: bool = True
 ) -> None:
     """Validate one manual Slurm option value.
 
     Accepted shapes match the allocator's renderer: a boolean flag, a plain
     string or integer (not bool), or an array of strings/integers.  TOML
     floats, tables, dates and other types are rejected at load and render time.
+    Managed helper stages reject arrays because the helper refuses repeated
+    scheduler options.
     """
     if isinstance(value, bool):
         return
     if isinstance(value, (list, tuple)):
+        if not allow_array:
+            raise ConfigError(
+                f"{where}: option {key!r} must be a scalar; list values are "
+                "not repeatable in managed stages"
+            )
         for item in value:
             if isinstance(item, bool) or not isinstance(item, (str, int)):
                 raise ConfigError(
@@ -1132,10 +1169,12 @@ def validate_slurm_option_value(
 
 
 def validate_slurm_option_values(
-    options: Mapping[str, Any], *, where: str
+    options: Mapping[str, Any], *, where: str, allow_array: bool = True
 ) -> None:
     for key, value in options.items():
-        validate_slurm_option_value(value, key=str(key), where=where)
+        validate_slurm_option_value(
+            value, key=str(key), where=where, allow_array=allow_array
+        )
 
 
 def _load_slurm_stage(
@@ -1145,7 +1184,7 @@ def _load_slurm_stage(
     *,
     where_prefix: str | None = None,
     queue_local: bool = False,
-    managed_sbatch: bool = False,
+    managed: bool = False,
     max_nodes: int | None = None,
 ) -> SlurmStageConfig | None:
     """Load and validate one stage's manual options plus its mapping.
@@ -1181,7 +1220,7 @@ def _load_slurm_stage(
     account = _parse_account(
         manual.pop("account", None), name, stage, where_prefix=base
     )
-    if managed_sbatch and stage == "sbatch":
+    if managed:
         # Managed submission/test-only argv is validated by the provisioning
         # helper against the same allocation allowlist.  Reject any name the
         # helper would refuse here, at config load, rather than letting preview
@@ -1191,7 +1230,7 @@ def _load_slurm_stage(
             key_text = str(key)
             if key_text.lower() in POLICY_PROHIBITED_OPTION_NAMES:
                 continue
-            if key_text in SBATCH_SUBMISSION_OPTIONS:
+            if stage == "sbatch" and key_text in SBATCH_SUBMISSION_OPTIONS:
                 raise ConfigError(
                     f"[{base}.{stage}]: option {key_text!r} is not permitted: "
                     "submission-only sbatch options are owned by the managed "
@@ -1200,7 +1239,7 @@ def _load_slurm_stage(
             if key_text not in MANAGED_SBATCH_OPTIONS:
                 raise ConfigError(
                     f"[{base}.{stage}]: option {key_text!r} is not permitted: "
-                    "unsupported sbatch option (not supported by the "
+                    f"unsupported {stage} option (not supported by the "
                     "provisioning helper); supported options: "
                     f"{', '.join(sorted(MANAGED_SBATCH_OPTIONS))}"
                 )
@@ -1212,7 +1251,9 @@ def _load_slurm_stage(
         where_prefix=base,
         max_nodes=max_nodes,
     )
-    validate_slurm_option_values(manual, where=f"[{base}.{stage}]")
+    validate_slurm_option_values(
+        manual, where=f"[{base}.{stage}]", allow_array=not managed
+    )
     return SlurmStageConfig(
         options=manual,
         mapping=mapping,
@@ -1296,8 +1337,32 @@ def _validate_accounting_lookback(value: object, where: str) -> int:
 
 
 
+def _validate_test_policy_name(
+    entry: object, where: str, *, what: str, allow_site_default: bool
+) -> str:
+    if (
+        allow_site_default
+        and isinstance(entry, str)
+        and entry == SITE_DEFAULT_SENTINEL
+    ):
+        return entry
+    try:
+        return validate_literal_name(entry, what=what)
+    except ConfigError:
+        if isinstance(entry, str) and entry == SITE_DEFAULT_SENTINEL:
+            raise ConfigError(
+                f"{where}: the site-default sentinel {SITE_DEFAULT_SENTINEL!r} "
+                "is not valid for this test policy"
+            ) from None
+        raise
+
+
 def _parse_literal_list(
-    value: object, where: str, *, what: str
+    value: object,
+    where: str,
+    *,
+    what: str,
+    allow_site_default: bool = False,
 ) -> tuple[str, ...]:
     if not isinstance(value, (list, tuple)) or isinstance(value, str):
         raise ConfigError(f"{where} must be an array of {what}s")
@@ -1305,7 +1370,12 @@ def _parse_literal_list(
         raise ConfigError(f"{where} must not be empty")
     seen: list[str] = []
     for entry in value:
-        name = validate_literal_name(entry, what=what)
+        name = _validate_test_policy_name(
+            entry,
+            where,
+            what=what,
+            allow_site_default=allow_site_default,
+        )
         if name in seen:
             raise ConfigError(f"{where} contains duplicate {name!r}")
         seen.append(name)
@@ -1329,7 +1399,13 @@ _TEST_POLICY_KEYS = frozenset(
 
 
 def _parse_test_policy_table(
-    table: object, partition: str, sub_where: str
+    table: object,
+    partition: str,
+    sub_where: str,
+    *,
+    default_max_attempts: int = 5,
+    default_min_interval: int = 15,
+    allow_site_default: bool = True,
 ) -> "TestPolicy":
     from .slurm_policy import TestPolicy
 
@@ -1366,8 +1442,18 @@ def _parse_test_policy_table(
                 raise ConfigError(
                     f"{sub_where}.pairs[{index}] requires 'account' and 'qos'"
                 )
-            account = validate_literal_name(item["account"], what="account name")
-            qos_name = validate_literal_name(item["qos"], what="qos name")
+            account = _validate_test_policy_name(
+                item["account"],
+                f"{sub_where}.pairs[{index}].account",
+                what="account name",
+                allow_site_default=allow_site_default,
+            )
+            qos_name = _validate_test_policy_name(
+                item["qos"],
+                f"{sub_where}.pairs[{index}].qos",
+                what="qos name",
+                allow_site_default=allow_site_default,
+            )
             if (account, qos_name) in parsed_pairs:
                 raise ConfigError(
                     f"{sub_where}.pairs contains duplicate ({account!r}, {qos_name!r})"
@@ -1382,10 +1468,16 @@ def _parse_test_policy_table(
                 f"[{sub_where}] requires either 'pairs' or both 'accounts' and 'qos'"
             )
         accounts = _parse_literal_list(
-            table["accounts"], f"{sub_where}.accounts", what="account name"
+            table["accounts"],
+            f"{sub_where}.accounts",
+            what="account name",
+            allow_site_default=allow_site_default,
         )
         qos_values = _parse_literal_list(
-            table["qos"], f"{sub_where}.qos", what="qos name"
+            table["qos"],
+            f"{sub_where}.qos",
+            what="qos name",
+            allow_site_default=allow_site_default,
         )
     for required in (
         "max-nodes",
@@ -1414,11 +1506,11 @@ def _parse_test_policy_table(
         table["max-time"], where=f"{sub_where}.max-time"
     )
     attempts = _validate_positive_int(
-        table.get("max-attempts-per-draft", 5),
+        table.get("max-attempts-per-draft", default_max_attempts),
         f"{sub_where}.max-attempts-per-draft",
     )
     interval = _validate_positive_int(
-        table.get("min-interval-seconds", 15),
+        table.get("min-interval-seconds", default_min_interval),
         f"{sub_where}.min-interval-seconds",
         allow_zero=True,
     )
@@ -1839,7 +1931,7 @@ class TargetConfig:
         if self.container_user is not None:
             if (
                 not isinstance(self.container_user, str)
-                or not CONTAINER_USER_RE.match(self.container_user)
+                or not CONTAINER_USER_RE.fullmatch(self.container_user)
                 or self.container_user == "root"
             ):
                 raise ConfigError(
@@ -2295,7 +2387,6 @@ _STRICT_TARGET_KEYS = frozenset(
         "clean_home",
         "home_base",
         "environments",
-        "login",
         "idle_stop",
         "cluster_id",
         "proxy_jump",
@@ -2505,7 +2596,7 @@ def _validate_canonical_deployment_path(value: object, where: str) -> str:
             raise ConfigError(f"{where} is not a canonical path")
         if normalized.endswith("/"):
             normalized = normalized[:-1]
-    if not normalized.startswith("/") or not _V2_SAFE_PATH_RE.match(normalized):
+    if not normalized.startswith("/") or not _V2_SAFE_PATH_RE.fullmatch(normalized):
         raise ConfigError(f"{where} must be an absolute safe path")
     if normalized == "/":
         return normalized
@@ -2546,7 +2637,7 @@ def _validate_canonical_host_home(value: object, where: str) -> str:
                         return root
                 if (
                     not suffix.startswith("/")
-                    or not _V2_SAFE_PATH_RE.match(suffix)
+                    or not _V2_SAFE_PATH_RE.fullmatch(suffix)
                 ):
                     raise ConfigError(f"{where} must be an absolute safe path")
                 parts = suffix.split("/")[1:]
@@ -3420,7 +3511,12 @@ def _load_pagination(raw: object) -> "PaginationPolicy":
     if "default" in raw:
         kwargs["default"] = _validate_positive_int(raw["default"], "pagination.default")
     if "max" in raw:
-        kwargs["max"] = _validate_positive_int(raw["max"], "pagination.max")
+        parsed_max = _validate_positive_int(raw["max"], "pagination.max")
+        if parsed_max > MAX_PAGINATION_PAGE_SIZE:
+            raise ConfigError(
+                f"pagination.max must be <= {MAX_PAGINATION_PAGE_SIZE}"
+            )
+        kwargs["max"] = parsed_max
     if "cursor-ttl-seconds" in raw:
         kwargs["cursor_ttl_seconds"] = _validate_positive_int(
             raw["cursor-ttl-seconds"], "pagination.cursor-ttl-seconds"
@@ -3549,9 +3645,17 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
     timeout = _validate_positive_int(
         raw.get("timeout-seconds", 10), f"{where}.timeout-seconds"
     )
+    if timeout > MAX_INSPECTION_TIMEOUT_SECONDS:
+        raise ConfigError(
+            f"{where}.timeout-seconds must be <= {MAX_INSPECTION_TIMEOUT_SECONDS}"
+        )
     max_output = _validate_positive_int(
         raw.get("max-output-bytes", 262144), f"{where}.max-output-bytes"
     )
+    if max_output > MAX_INSPECTION_OUTPUT_BYTES:
+        raise ConfigError(
+            f"{where}.max-output-bytes must be <= {MAX_INSPECTION_OUTPUT_BYTES}"
+        )
     cache = _validate_positive_int(
         raw.get("cache-seconds", 30), f"{where}.cache-seconds", allow_zero=True
     )
@@ -3599,10 +3703,16 @@ def _load_slurm_config_v2(
         name,
         "sbatch",
         value.get("sbatch"),
-        managed_sbatch=True,
+        managed=True,
         max_nodes=max_nodes,
     )
-    srun_stage = _load_slurm_stage(name, "srun", value.get("srun"))
+    srun_stage = _load_slurm_stage(
+        name,
+        "srun",
+        value.get("srun"),
+        managed=True,
+        max_nodes=max_nodes,
+    )
     for stage_label, stage_obj in (
         ("sbatch", sbatch_stage),
         ("srun", srun_stage),
@@ -3977,6 +4087,7 @@ def _load_queues_v2(
     container: ContainerConfig | None,
     recipes: Mapping[str, EnvironmentRecipe],
     target_root_mode: str = "fakeroot",
+    draft_defaults: "DraftDefaults | None" = None,
 ) -> Mapping[str, "QueueProfile | StubQueue"]:
     from .slurm_policy import (
         Association,
@@ -3994,6 +4105,12 @@ def _load_queues_v2(
         raise ConfigError(f"[{where}] must define at least one named queue")
     base_allocation = allocation if allocation is not None else AllocationConfig()
     base_safety_nodes = allocation.max_nodes if allocation is not None else None
+    default_test_attempts = (
+        draft_defaults.attempt_budget if draft_defaults is not None else 5
+    )
+    default_test_interval = (
+        draft_defaults.min_interval_seconds if draft_defaults is not None else 15
+    )
     result: dict[str, QueueProfile | StubQueue] = {}
     for alias_key, table in raw.items():
         alias = validate_target_name(alias_key)
@@ -4011,7 +4128,12 @@ def _load_queues_v2(
                 explicit_partition = True
             test_policy = (
                 _parse_test_policy_table(
-                    table["test"], partition, f"{sub_where}.test"
+                    table["test"],
+                    partition,
+                    f"{sub_where}.test",
+                    default_max_attempts=default_test_attempts,
+                    default_min_interval=default_test_interval,
+                    allow_site_default=False,
                 )
                 if "test" in table
                 else None
@@ -4132,6 +4254,31 @@ def _load_queues_v2(
                 )
         else:
             profile_allocation = base_allocation
+        if node is not None and (
+            profile_allocation.single_node == "exclusive"
+            or profile_allocation.multi_node == "exclusive"
+        ):
+            base_gpus = node.gpus if node.gpus is not None else 0
+            base_mem = (
+                _parse_node_memory(
+                    node.memory, where=f"targets.{name}.node.memory"
+                )
+                if node.memory is not None
+                else None
+            )
+            if (
+                (node.cpus is not None and node_shape.cpus != node.cpus)
+                or (node.gpus is not None and node_shape.gpus != base_gpus)
+                or (base_mem is not None and node_shape.memory_mib != base_mem)
+            ):
+                raise ConfigError(
+                    f"[{sub_where}] exclusive allocation requires the queue node "
+                    "shape to match the base physical node shape; a queue-local "
+                    "node must describe the physical nodes of its partition "
+                    f"(queue {node_shape.cpus}/{node_shape.gpus}/"
+                    f"{node_shape.memory_mib} vs base {node.cpus}/"
+                    f"{node.gpus}/{node.memory})"
+                )
         (
             max_nodes,
             max_gpus,
@@ -4170,7 +4317,7 @@ def _load_queues_v2(
                 stages_raw.get("sbatch"),
                 where_prefix=stages_where,
                 queue_local=True,
-                managed_sbatch=True,
+                managed=True,
                 max_nodes=queue_max_nodes,
             )
             q_srun = _load_slurm_stage(
@@ -4179,6 +4326,7 @@ def _load_queues_v2(
                 stages_raw.get("srun"),
                 where_prefix=stages_where,
                 queue_local=True,
+                managed=True,
                 max_nodes=queue_max_nodes,
             )
             if q_sbatch is None or q_srun is None:
@@ -4293,7 +4441,11 @@ def _load_queues_v2(
         )
         test_policy = (
             _parse_test_policy_table(
-                table["test"], partition, f"{sub_where}.test"
+                table["test"],
+                partition,
+                f"{sub_where}.test",
+                default_max_attempts=default_test_attempts,
+                default_min_interval=default_test_interval,
             )
             if "test" in table
             else None
@@ -4320,6 +4472,87 @@ def _load_queues_v2(
     return MappingProxyType(result)
 
 
+def _normalize_layout_compare_path(path: str) -> str:
+    value = path.strip()
+    if value == "~":
+        value = "$HOME"
+    elif value.startswith("~/"):
+        value = "$HOME/" + value[2:]
+    if value != "/":
+        value = value.rstrip("/")
+    return value
+
+
+def _layout_paths_overlap(first: str, second: str) -> bool:
+    a = _normalize_layout_compare_path(first)
+    b = _normalize_layout_compare_path(second)
+    if a == b:
+        return True
+    if a == "/":
+        return b.startswith("/")
+    if b == "/":
+        return a.startswith("/")
+    return a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _validate_canonical_layout_separation(
+    name: str,
+    container: ContainerConfig | None,
+    home_base: str | None,
+    bundle: BundleConfig | None,
+    queues: Mapping[str, object],
+) -> None:
+    """Reject a configured layout where mounted homes overlap job state.
+
+    The per-job settings file is sourced from ``<storage-root>/<target>/state``
+    and the bundle lives in the deploy directory; both must stay outside every
+    bind-mounted home path (and must not contain one).
+    """
+    if container is None or not container.storage_root:
+        return
+    storage_root = container.storage_root
+    root_prefix = "" if storage_root == "/" else storage_root
+    state_root = f"{root_prefix}/{name}/state"
+    protected: list[tuple[str, str]] = [("state", state_root)]
+    if bundle is not None:
+        deploy_dir = bundle.deploy_dir or f"{root_prefix}/bundle"
+        protected.append(("deploy", deploy_dir))
+    host_home = container.host_home
+    if host_home is not None:
+        for label, protected_path in protected:
+            if _layout_paths_overlap(host_home, protected_path):
+                raise ConfigError(
+                    f"target {name!r}: container.host_home {host_home!r} overlaps "
+                    f"the {label} path {protected_path!r}; keep job state and "
+                    "the deploy directory outside mounted homes"
+                )
+    from .slurm_policy import QueueProfile
+
+    for queue_name, queue in sorted(queues.items()):
+        if not isinstance(queue, QueueProfile):
+            continue
+        for environment_name in sorted(queue.environments):
+            if home_base is not None:
+                base = "" if home_base == "/" else home_base
+                env_home = (
+                    f"{base}/{name}/queues/{queue_name}/environments/"
+                    f"{environment_name}"
+                )
+            else:
+                env_home = (
+                    f"{root_prefix}/{name}/queues/{queue_name}/environments/"
+                    f"{environment_name}/home"
+                )
+            for label, protected_path in protected:
+                if _layout_paths_overlap(env_home, protected_path):
+                    raise ConfigError(
+                        f"target {name!r}: queue {queue_name!r} environment "
+                        f"{environment_name!r} resolved home_base {env_home!r} "
+                        f"overlaps the {label} path {protected_path!r}; keep job "
+                        "state and the deploy directory outside mounted homes"
+                    )
+
+
 _STRICT_V2_TARGET_KEYS = frozenset(set(_STRICT_TARGET_KEYS) | {"queues"})
 _TARGET_V2_HINTS: dict[str, str] = {}
 
@@ -4330,6 +4563,7 @@ def _load_target_v2_canonical(
     ssh: SSHConfig,
     *,
     pools: Mapping[str, "ResourcePoolPolicy"] | None,
+    draft_defaults: "DraftDefaults | None" = None,
 ) -> TargetConfig:
     validate_target_name(name)
     if not isinstance(value, dict):
@@ -4343,6 +4577,11 @@ def _load_target_v2_canonical(
             value["cluster_id"], what="cluster id"
         )
     common = _load_target_common_fields(name, value)
+    if common["provision_command"]:
+        raise ConfigError(
+            f"[targets.{name}] provision_command is not permitted on a canonical "
+            "Slurm target; provisioning uses the shipped bundle instead"
+        )
     native_access = common["native_access"]
     container = common["container"]
     home_base = common["home_base"]
@@ -4404,6 +4643,10 @@ def _load_target_v2_canonical(
         container=container,
         recipes=recipes,
         target_root_mode=common["root_mode"],
+        draft_defaults=draft_defaults,
+    )
+    _validate_canonical_layout_separation(
+        name, container, home_base, bundle, queues
     )
     from .slurm_policy import QueueProfile
 
@@ -4497,6 +4740,7 @@ def _load_targets_v2(
     ssh: SSHConfig,
     *,
     pools: Mapping[str, "ResourcePoolPolicy"],
+    draft_defaults: "DraftDefaults | None" = None,
 ) -> dict[str, TargetConfig]:
     targets: dict[str, TargetConfig] = {}
     names = _v2_configured_names(raw)
@@ -4512,7 +4756,11 @@ def _load_targets_v2(
             raise ConfigError(f"[targets.{name}] must be a table")
         if "queues" in value:
             targets[name] = _load_target_v2_canonical(
-                name, value, ssh, pools=pools
+                name,
+                value,
+                ssh,
+                pools=pools,
+                draft_defaults=draft_defaults,
             )
             continue
         if _v2_has_unprofiled_slurm(value):
@@ -5029,7 +5277,11 @@ def _parse_config_v2(
     ssh = _load_ssh_config(raw)
     sessions = _load_sessions_config(raw)
     pools = _load_resource_pools(raw.get("resource_pools"))
-    targets = _load_targets_v2(raw, ssh, pools=pools)
+    draft_defaults = _load_draft_defaults(raw.get("drafts"))
+    pagination = _load_pagination(raw.get("pagination"))
+    targets = _load_targets_v2(
+        raw, ssh, pools=pools, draft_defaults=draft_defaults
+    )
     real_target_names = (
         frozenset(_v2_configured_names(raw)) | frozenset(targets)
         if "presets" in raw
@@ -5067,8 +5319,6 @@ def _parse_config_v2(
     )
     if not clients:
         raise ConfigError("no clients configured; at least one is required")
-    draft_defaults = _load_draft_defaults(raw.get("drafts"))
-    pagination = _load_pagination(raw.get("pagination"))
     config = GatewayConfig(
         server=server,
         ssh=ssh,
@@ -5756,7 +6006,7 @@ _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 def _toml_key_path(parts: tuple[str, ...]) -> str:
     return ".".join(
-        part if _TOML_BARE_KEY_RE.match(part) else _toml_quote(part)
+        part if _TOML_BARE_KEY_RE.fullmatch(part) else _toml_quote(part)
         for part in parts
     )
 

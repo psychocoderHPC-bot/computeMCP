@@ -42,15 +42,20 @@ from .presets import (
 )
 from .config import (
     ALLOCATION_MODES,
+    ALLOCATION_SBATCH_OPTIONS,
     CONTAINER_USER_RE,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
     DISCOVERY_FIELDS,
     MAPPING_VOCABULARY,
     MAX_ACCOUNTING_LOOKBACK_SECONDS,
     MAX_CHARGED_RESOURCE,
+    MAX_INSPECTION_OUTPUT_BYTES,
+    MAX_INSPECTION_TIMEOUT_SECONDS,
     MAX_POLICY_COUNT,
     MAX_POLICY_MEMORY_MIB,
     MAX_POLICY_MINUTES,
+    POLICY_PROHIBITED_OPTION_NAMES,
+    SITE_DEFAULT_SENTINEL,
     NodeConfig,
     AllocationConfig,
     ConfigError,
@@ -90,20 +95,8 @@ SUBMISSION_ONLY_PROTOCOL_OPTIONS = frozenset(
     {"parsable", "comment", "job-name", "output", "error"}
 )
 #: Scheduler directives a managed plan must never render.
-PROHIBITED_RENDER_OPTIONS = frozenset(
-    {
-        "wrap",
-        "export",
-        "get-user-env",
-        "array",
-        "dependency",
-        "reservation",
-        "license",
-        "licenses",
-        "plugin",
-        "plugins",
-        "hetjob",
-    }
+PROHIBITED_RENDER_OPTIONS = (
+    POLICY_PROHIBITED_OPTION_NAMES - {"test-only", "parsable", "quiet"}
 )
 _ALLOWED_OVERRIDE_KEYS = (
     "nodes",
@@ -344,7 +337,7 @@ class QueueEnvironment:
             if (
                 not isinstance(self.image, str)
                 or not self.image.strip()
-                or not _IMAGE_RE.match(self.image)
+                or not _IMAGE_RE.fullmatch(self.image)
             ):
                 raise ConfigError(
                     f"environment {self.name!r}: image must be a safe single-token image reference"
@@ -377,7 +370,7 @@ class QueueEnvironment:
             )
         object.__setattr__(self, "build_location", build_location)
         if self.architecture is not None:
-            if not isinstance(self.architecture, str) or not _ARCHITECTURE_RE.match(
+            if not isinstance(self.architecture, str) or not _ARCHITECTURE_RE.fullmatch(
                 self.architecture
             ):
                 raise ConfigError(
@@ -397,7 +390,7 @@ class QueueEnvironment:
         if self.container_user is not None:
             if (
                 not isinstance(self.container_user, str)
-                or not CONTAINER_USER_RE.match(self.container_user)
+                or not CONTAINER_USER_RE.fullmatch(self.container_user)
                 or self.container_user == "root"
             ):
                 raise ConfigError(
@@ -420,7 +413,7 @@ class QueueEnvironment:
                 error_cls=ConfigError,
             )
         if self.image_digest is not None:
-            if not isinstance(self.image_digest, str) or not _IMAGE_DIGEST_RE.match(
+            if not isinstance(self.image_digest, str) or not _IMAGE_DIGEST_RE.fullmatch(
                 self.image_digest
             ):
                 raise ConfigError(
@@ -428,7 +421,7 @@ class QueueEnvironment:
                 )
         if (
             not isinstance(self.build_revision, str)
-            or not _BUILD_REVISION_RE.match(self.build_revision)
+            or not _BUILD_REVISION_RE.fullmatch(self.build_revision)
         ):
             raise ConfigError(
                 f"environment {self.name!r}: build-revision must be a safe "
@@ -536,6 +529,26 @@ class InspectionPolicy:
     accounting_lookback_seconds: int = DEFAULT_ACCOUNTING_LOOKBACK_SECONDS
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, int)
+            or not 1 <= self.timeout_seconds <= MAX_INSPECTION_TIMEOUT_SECONDS
+        ):
+            raise ConfigError(
+                "inspection timeout_seconds must be an integer in "
+                f"1..{MAX_INSPECTION_TIMEOUT_SECONDS} seconds"
+            )
+        if (
+            isinstance(self.max_output_bytes, bool)
+            or not isinstance(self.max_output_bytes, int)
+            or not 1
+            <= self.max_output_bytes
+            <= MAX_INSPECTION_OUTPUT_BYTES
+        ):
+            raise ConfigError(
+                "inspection max_output_bytes must be an integer in "
+                f"1..{MAX_INSPECTION_OUTPUT_BYTES} bytes"
+            )
         if (
             isinstance(self.accounting_lookback_seconds, bool)
             or not isinstance(self.accounting_lookback_seconds, int)
@@ -998,6 +1011,23 @@ def _canonical_stage(stage: SlurmStageConfig) -> dict[str, Any]:
         "mapping": dict(stage.mapping),
         "options": dict(stage.options),
     }
+
+
+def _ordered_stage(stage: SlurmStageConfig) -> dict[str, Any]:
+    """Order-sensitive stage form for the plan digest (matches rendered argv)."""
+    return {
+        "account": stage.account,
+        "mapping": [
+            [str(key), _jsonable(stage.mapping[key])] for key in stage.mapping
+        ],
+        "options": [
+            [str(key), _jsonable(stage.options[key])] for key in stage.options
+        ],
+    }
+
+
+def _ordered_stages(stages: Mapping[str, SlurmStageConfig]) -> dict[str, Any]:
+    return {name: _ordered_stage(stage) for name, stage in sorted(stages.items())}
 
 
 def _canonical_stages(stages: Mapping[str, SlurmStageConfig]) -> dict[str, Any]:
@@ -1689,7 +1719,7 @@ def _validate_managed_path(value: object, *, what: str) -> str:
         raise PlanInvalid(f"{what} must be an absolute safe path")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         raise PlanInvalid(f"{what} contains a control character")
-    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+    if not value.startswith("/") or not _MANAGED_PATH_RE.fullmatch(value):
         raise PlanInvalid(f"{what} must be an absolute safe path")
     if value.endswith("/") or "//" in value:
         raise PlanInvalid(f"{what} is not a canonical path")
@@ -1722,7 +1752,7 @@ def managed_settings_path(settings: Mapping[str, object]) -> str:
     for value, what in ((system, "COMPUTEMCP_SYSTEM"), (job_id, "COMPUTEMCP_JOB_ID")):
         if (
             not isinstance(value, str)
-            or not ident.match(value)
+            or not ident.fullmatch(value)
             or value in (".", "..")
         ):
             raise PlanInvalid(f"{what} is invalid")
@@ -1747,13 +1777,13 @@ def _validated_binding(binding: SubmitBinding) -> tuple[str, SubmitBinding]:
     job_id = binding.managed_job_id
     if (
         not isinstance(job_id, str)
-        or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", job_id)
+        or not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", job_id)
         or job_id in (".", "..")
     ):
         raise PlanInvalid("managed job id is invalid")
     if (
         not isinstance(binding.correlation_token, str)
-        or not _CORRELATION_TOKEN_RE.match(binding.correlation_token)
+        or not _CORRELATION_TOKEN_RE.fullmatch(binding.correlation_token)
     ):
         raise PlanInvalid("correlation token is invalid")
     settings_path = validate_managed_settings_path(binding.settings_path)
@@ -1765,7 +1795,7 @@ def _validated_binding(binding: SubmitBinding) -> tuple[str, SubmitBinding]:
     )
     if (
         not isinstance(job_name, str)
-        or not _JOB_NAME_RE.match(job_name)
+        or not _JOB_NAME_RE.fullmatch(job_name)
         or job_name != canonical_job_name
     ):
         raise PlanInvalid("job name is not the canonical managed job name")
@@ -2883,7 +2913,7 @@ def _plan_digest_for(
             "memory_mib": resources.memory_mib,
         },
         "allocation_mode": allocation_mode,
-        "stages": _canonical_stages(stages),
+        "stages": _ordered_stages(stages),
         "walltime_minutes": walltime_minutes,
         "runtime": runtime,
         "bundle_revision": bundle_revision,
@@ -3087,7 +3117,7 @@ def _validate_safe_absolute_path(
         raise error_cls(f"{what} contains a control character")
     if value == "/":
         return "/"
-    if not value.startswith("/") or not _MANAGED_PATH_RE.match(value):
+    if not value.startswith("/") or not _MANAGED_PATH_RE.fullmatch(value):
         raise error_cls(f"{what} must be an absolute safe path")
     if value.endswith("/") or "//" in value:
         raise error_cls(f"{what} is not a canonical path")
@@ -3287,7 +3317,7 @@ def _validate_container_user_value(
 ) -> str:
     if (
         not isinstance(value, str)
-        or not CONTAINER_USER_RE.match(value)
+        or not CONTAINER_USER_RE.fullmatch(value)
         or value == "root"
     ):
         raise error_cls(
@@ -3393,7 +3423,7 @@ def _validate_environment_effective(
             what="clean-image",
             error_cls=error_cls,
         )
-        if not _IMAGE_DIGEST_RE.match(environment.image_digest):
+        if not _IMAGE_DIGEST_RE.fullmatch(environment.image_digest):
             raise error_cls("image-digest is not a valid sha256 digest")
     else:
         if (
@@ -3583,7 +3613,7 @@ def source_identity_for(
     if root_mode == "clean":
         ref = clean_image if isinstance(clean_image, str) else ""
         digest = image_digest if isinstance(image_digest, str) else None
-        verified = bool(digest and _IMAGE_DIGEST_RE.match(digest))
+        verified = bool(digest and _IMAGE_DIGEST_RE.fullmatch(digest))
         return {
             "kind": "clean-sif",
             "ref": ref,
@@ -4862,6 +4892,31 @@ def _capabilities(
         environment_support=environment_support,
     )
 
+def association_matches_test_policy(
+    test_policy: TestPolicy, association: Association
+) -> bool:
+    """Return whether *association* explicitly matches the test policy.
+
+    A site-default dimension must be named with ``SITE_DEFAULT_SENTINEL`` in
+    ``pairs``/``accounts``/``qos``; a concrete name never authorizes an
+    inferred scheduler default.
+    """
+    account, qos = _validate_association(association)
+    required_account = (
+        SITE_DEFAULT_SENTINEL if association.use_site_account else account
+    )
+    required_qos = (
+        SITE_DEFAULT_SENTINEL if association.use_site_qos else qos
+    )
+    if test_policy.pairs is not None:
+        return (required_account, required_qos) in set(test_policy.pairs)
+    allowed_accounts = test_policy.accounts or ()
+    allowed_qos = test_policy.qos or ()
+    if not allowed_accounts or not allowed_qos:
+        return False
+    return required_account in allowed_accounts and required_qos in allowed_qos
+
+
 def _check_test_policy_common(
     test_policy: TestPolicy,
     *,
@@ -4870,50 +4925,15 @@ def _check_test_policy_common(
     walltime_minutes: int,
     site_default_authorized: bool,
 ) -> None:
-    account, qos = _validate_association(association)
+    _validate_association(association)
     if (
         association.use_site_account or association.use_site_qos
     ) and not site_default_authorized:
         # Only an explicit queue-profile site-default selection authorizes the
         # scheduler default for tests; inferred omissions stay denied.
         raise PolicyDenied("scheduler testing is not permitted for this association")
-    if test_policy.pairs is not None:
-        allowed_pairs = set(test_policy.pairs)
-        if not allowed_pairs:
-            raise PolicyDenied("scheduler testing is not permitted for this association")
-        if association.use_site_account and association.use_site_qos:
-            # Both dimensions are explicitly authorized site defaults by the
-            # queue profile; the test policy still bounds the request below.
-            pass
-        elif association.use_site_account:
-            # Only the concrete QoS is comparable to approved pairs; the
-            # explicit profile site-default account is never fabricated.
-            if not any(
-                pair_qos == qos for _pair_account, pair_qos in allowed_pairs
-            ):
-                raise PolicyDenied(
-                    "scheduler testing is not permitted for this association"
-                )
-        elif association.use_site_qos:
-            # Only the concrete account is comparable to approved pairs.
-            if not any(
-                pair_account == account
-                for pair_account, _pair_qos in allowed_pairs
-            ):
-                raise PolicyDenied(
-                    "scheduler testing is not permitted for this association"
-                )
-        elif (account, qos) not in allowed_pairs:
-            raise PolicyDenied("scheduler testing is not permitted for this association")
-    else:
-        allowed_accounts = test_policy.accounts or ()
-        allowed_qos = test_policy.qos or ()
-        if not allowed_accounts or not allowed_qos:
-            raise PolicyDenied("scheduler testing is not permitted for this association")
-        if (
-            not association.use_site_account and account not in allowed_accounts
-        ) or (not association.use_site_qos and qos not in allowed_qos):
-            raise PolicyDenied("scheduler testing is not permitted for this association")
+    if not association_matches_test_policy(test_policy, association):
+        raise PolicyDenied("scheduler testing is not permitted for this association")
     if (
         resources.nodes > test_policy.max_nodes
         or resources.gpus > test_policy.max_nodes * test_policy.max_gpus_per_node
@@ -4955,19 +4975,28 @@ def _target_node_shape(target_config: TargetConfig, *, strict: bool) -> NodeShap
 
 def _canonical_test_association(test_policy: TestPolicy) -> Association:
     if test_policy.pairs is not None:
-        if not test_policy.pairs:
-            raise PolicyDenied(
-                "scheduler testing is not permitted for this association"
+        for account, qos in test_policy.pairs:
+            if account == SITE_DEFAULT_SENTINEL or qos == SITE_DEFAULT_SENTINEL:
+                continue
+            return Association(
+                account=account,
+                use_site_account=False,
+                qos=qos,
+                use_site_qos=False,
             )
-        account, qos = test_policy.pairs[0]
-        return Association(
-            account=account,
-            use_site_account=False,
-            qos=qos,
-            use_site_qos=False,
+        raise PolicyDenied(
+            "scheduler testing is not permitted for this association"
         )
-    accounts = test_policy.accounts or ()
-    qos_values = test_policy.qos or ()
+    accounts = [
+        entry
+        for entry in (test_policy.accounts or ())
+        if entry != SITE_DEFAULT_SENTINEL
+    ]
+    qos_values = [
+        entry
+        for entry in (test_policy.qos or ())
+        if entry != SITE_DEFAULT_SENTINEL
+    ]
     if not accounts or not qos_values:
         raise PolicyDenied(
             "scheduler testing is not permitted for this association"
@@ -5307,7 +5336,7 @@ def _resolve_canonical_plan(
             raise _invalid_request("shared plans cannot be scheduler-tested")
         shared_queue = target_policy.shared_queue
         if shared_queue is None:
-            raise PolicyDenied("shared access is not enabled")
+            raise PolicyDenied("shared queue is not permitted")
         if request.queue is not None:
             if (
                 request.queue not in target_policy.queues
@@ -5329,7 +5358,7 @@ def _resolve_canonical_plan(
         queue_name = shared_queue
         profile = target_policy.queues.get(queue_name)
         if not isinstance(profile, QueueProfile):
-            raise PolicyDenied("shared queue is not runnable")
+            raise PolicyDenied("shared queue is not permitted")
         entry = queue_access(client_policy, target_name, queue_name)
         if entry is None:
             raise PolicyDenied("shared queue is not permitted")
@@ -5400,10 +5429,9 @@ def _resolve_canonical_plan(
         if (
             default_queue is None
             or default_queue not in target_policy.queues
-        ):
-            raise PolicyDenied("default queue is not available")
-        if not queue_visible(
-            snapshot, principal, target_name, default_queue
+            or not queue_visible(
+                snapshot, principal, target_name, default_queue
+            )
         ):
             raise PolicyDenied("default queue is not permitted")
         queue_name = default_queue
@@ -5411,7 +5439,7 @@ def _resolve_canonical_plan(
     queue = target_policy.queues[queue_name]
     if isinstance(queue, StubQueue):
         if queue_omitted:
-            raise PolicyDenied("default queue is not available")
+            raise PolicyDenied("default queue is not permitted")
         if mode != "test":
             raise PolicyDenied("queue is not runnable")
         if request.environment is not None:
@@ -5883,7 +5911,7 @@ _CANONICAL_OPTION_NAMES = {
     "q": "qos",
     "t": "time",
     "N": "nodes",
-    "n": "nodes",
+    "n": "ntasks",
     "J": "job-name",
     "o": "output",
     "e": "error",
@@ -5922,11 +5950,11 @@ def _validate_argv(
             raise PlanInvalid(f"{stage} argv contains an unexpected positional argument")
         canonical = _canonical_opt_name(name)
         if canonical in PROHIBITED_RENDER_OPTIONS:
-            raise PlanInvalid(f"{stage} argv contains a prohibited scheduler option")
-        if (
-            managed
-            and stage == "sbatch"
-            and canonical not in SUPPORTED_SBATCH_OPTIONS
+            raise PlanInvalid(
+                f"{stage} argv contains a prohibited scheduler option {canonical!r}"
+            )
+        if managed and stage == "sbatch" and (
+            canonical not in SUPPORTED_SBATCH_OPTIONS
             and canonical not in ("parsable", "test-only")
         ):
             raise PlanInvalid(
@@ -5934,6 +5962,12 @@ def _validate_argv(
                 "permitted: unsupported sbatch option (not supported by the "
                 "provisioning helper); the helper accepts only the supported "
                 "allocation option allowlist"
+            )
+        if managed and stage == "srun" and canonical not in ALLOCATION_SBATCH_OPTIONS:
+            raise PlanInvalid(
+                f"srun argv contains an option {canonical!r} that is not "
+                "permitted: unsupported srun option; managed srun accepts only "
+                "the supported allocation option allowlist"
             )
         if name == "test-only" or canonical == "test-only":
             test_only_count += 1
@@ -6050,8 +6084,12 @@ def _validate_script(script: bytes | None) -> None:
         raise PlanInvalid("sbatch script must be UTF-8") from exc
     for line in text.splitlines():
         stripped = line.lstrip()
-        if stripped.startswith("#SBATCH"):
-            raise PlanInvalid("sbatch script must not contain #SBATCH directives")
+        upper = stripped[:8].upper()
+        if upper.startswith(("#SBATCH", "#PBS", "#BSUB")):
+            raise PlanInvalid(
+                "sbatch script must not contain scheduler directives "
+                "(#SBATCH/#PBS/#BSUB)"
+            )
 
 
 def _target_is_managed(target: TargetConfig) -> bool:
@@ -6296,22 +6334,33 @@ def _validated_plan_render_inputs(
     managed = managed or _target_is_managed(target)
     _check_plan_consistency(plan, target, resolved, managed)
     if managed:
-        sbatch_stage = plan.stages.get("sbatch")
-        if isinstance(sbatch_stage, SlurmStageConfig):
-            for key in sbatch_stage.options:
+        for stage_label, allowed_options in (
+            ("sbatch", SUPPORTED_SBATCH_OPTIONS),
+            ("srun", ALLOCATION_SBATCH_OPTIONS),
+        ):
+            stage_obj = plan.stages.get(stage_label)
+            if not isinstance(stage_obj, SlurmStageConfig):
+                continue
+            for key, value in stage_obj.options.items():
                 key_text = str(key)
-                if key_text in SUBMISSION_ONLY_PROTOCOL_OPTIONS:
+                if isinstance(value, (list, tuple)):
+                    raise PlanInvalid(
+                        f"{stage_label} stage option {key_text!r} is not "
+                        "permitted: managed stages accept scalar values only"
+                    )
+                if stage_label == "sbatch" and key_text in SUBMISSION_ONLY_PROTOCOL_OPTIONS:
                     raise PlanInvalid(
                         f"sbatch stage option {key_text!r} is not permitted: "
                         "submission-only sbatch options are owned by the "
                         "managed renderer"
                     )
-                if key_text not in SUPPORTED_SBATCH_OPTIONS:
+                if key_text not in allowed_options:
                     raise PlanInvalid(
-                        f"sbatch stage contains an option {key_text!r} that is "
-                        "not permitted: unsupported sbatch option (not "
-                        "supported by the provisioning helper); the helper "
-                        "accepts only the supported allocation option allowlist"
+                        f"{stage_label} stage contains an option {key_text!r} "
+                        f"that is not permitted: unsupported {stage_label} "
+                        "option (not supported by the provisioning helper); "
+                        "managed stages accept only the supported allocation "
+                        "option allowlist"
                     )
     try:
         if managed:

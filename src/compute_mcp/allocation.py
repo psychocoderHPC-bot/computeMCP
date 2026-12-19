@@ -40,6 +40,7 @@ from typing import Any, Mapping
 
 from .config import (
     ALLOCATION_MODES,
+    ALLOCATION_SBATCH_OPTIONS,
     MAPPING_VOCABULARY,
     MAX_ALLOCATION_NODES,
     MAX_POLICY_COUNT,
@@ -429,20 +430,29 @@ def _check_stage_conflicts(
 ) -> None:
     options = stage.options
     prefix = f"target {target.name!r}, stage {stage_name!r}"
+    managed_target = _target_is_managed_target(target)
 
-    if (
-        stage_name == "sbatch"
-        and _target_is_managed_target(target)
-    ):
-        for key in options:
+    if managed_target:
+        allowed_options = (
+            SUPPORTED_SBATCH_OPTIONS
+            if stage_name == "sbatch"
+            else ALLOCATION_SBATCH_OPTIONS
+        )
+        for key, value in options.items():
             key_text = str(key)
-            if key_text not in SUPPORTED_SBATCH_OPTIONS:
+            if key_text not in allowed_options:
                 raise ConfigError(
                     f"{prefix}: option {key_text!r} is not permitted: "
-                    "unsupported sbatch option (not supported by the "
+                    f"unsupported {stage_name} option (not supported by the "
                     "provisioning helper); supported options: "
-                    f"{', '.join(sorted(SUPPORTED_SBATCH_OPTIONS))}"
+                    f"{', '.join(sorted(allowed_options))}"
                 )
+            validate_slurm_option_value(
+                value,
+                key=key_text,
+                where=prefix,
+                allow_array=False,
+            )
 
     families = (
         ("nodes", _NODES_CONFLICT_KEYS),
@@ -1327,6 +1337,12 @@ def _render_manual(
     target: TargetConfig, stage_name: str, options: Mapping[str, Any]
 ) -> list[str]:
     args: list[str] = []
+    managed_target = _target_is_managed_target(target)
+    allowed_options = (
+        SUPPORTED_SBATCH_OPTIONS
+        if stage_name == "sbatch"
+        else ALLOCATION_SBATCH_OPTIONS
+    )
     for key, value in options.items():
         _validate_option_name(key, stage_name, target)
         if key.lower() in PROTOCOL_OPTIONS:
@@ -1335,16 +1351,12 @@ def _render_manual(
                 f"protocol option owned by the provisioning helper; do not "
                 f"set it under slurm.{stage_name}"
             )
-        if (
-            stage_name == "sbatch"
-            and _target_is_managed_target(target)
-            and key not in SUPPORTED_SBATCH_OPTIONS
-        ):
+        if managed_target and key not in allowed_options:
             raise ConfigError(
                 f"{_ctx(target, stage_name)}: option {key!r} is not permitted: "
-                "unsupported sbatch option (not supported by the provisioning "
-                "helper); supported options: "
-                f"{', '.join(sorted(SUPPORTED_SBATCH_OPTIONS))}"
+                f"unsupported {stage_name} option (not supported by the "
+                "provisioning helper); supported options: "
+                f"{', '.join(sorted(allowed_options))}"
             )
         if isinstance(value, bool):
             if value:
@@ -1352,7 +1364,10 @@ def _render_manual(
             # bool False: omit
             continue
         validate_slurm_option_value(
-            value, key=key, where=_ctx(target, stage_name)
+            value,
+            key=key,
+            where=_ctx(target, stage_name),
+            allow_array=not managed_target,
         )
         if isinstance(value, (list, tuple)):
             if value:  # repeated options (arrays); empty arrays are dropped

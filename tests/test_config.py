@@ -17,6 +17,10 @@ from compute_mcp.config import (
     load_config,
     load_tokens,
     parse_config,
+    parse_duration_minutes_exact,
+    parse_memory_mib_exact,
+    validate_literal_name,
+    validate_target_name,
 )
 
 
@@ -2626,3 +2630,308 @@ def test_append_client_and_token_hash_dotted_ids_round_trip(tmp_path):
     assert set(loaded.targets) == {"site.a"}
     assert loaded.clients["ci.bot"].may_access("site.a")
     assert tomllib.loads(tok.read_text())["tokens"]["ci.bot"] == hash_token("plain")
+
+
+# ---------------------------------------------------------------------------
+# R23 policy/config regressions
+# ---------------------------------------------------------------------------
+
+_CANONICAL_PIN = "SHA256:" + "A" * 43
+_CANONICAL_ROUTE_PIN = "SHA256:" + "B" * 43
+
+
+def _canonical_v2_raw() -> dict:
+    return {
+        "config-version": 2,
+        "resource_pools": {
+            "pool": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 4,
+                "max-total-gpus": 16,
+                "max-total-cpus": 192,
+                "max-total-memory": "1200000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "targets": {
+            "site": {
+                "ssh_targets": ["site"],
+                "user": "site-login",
+                "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "route_host_key_sha256": _CANONICAL_ROUTE_PIN,
+                "host_key_check": "on",
+                "job_transport": "mux",
+                "home_base": "/scratch/operator/homes",
+                "root_mode": "fakeroot",
+                "bundle": {"source": "computemcp-container"},
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": "/scratch/operator/computemcp",
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "build-location": "login",
+                },
+                "allocation": {
+                    "single-node": "gpu-proportional",
+                    "multi-node": "full",
+                    "max-nodes": 2,
+                },
+                "slurm": {
+                    "resource-pool": "pool",
+                    "default-queue": "q1",
+                    "inspect": {
+                        "operations": ["partitions"],
+                        "fields": [],
+                    },
+                    "sbatch": {
+                        "ntasks-per-node": 1,
+                        "mapping": {
+                            "nodes": "nodes",
+                            "gpus-per-node": "gres",
+                            "cpus-per-node": "cpus-per-task",
+                            "memory-per-node": "mem",
+                        },
+                    },
+                    "srun": {
+                        "ntasks-per-node": 1,
+                        "cpu-bind": "none",
+                        "mapping": {
+                            "nodes": "nodes",
+                            "cpus-per-node": "cpus-per-task",
+                        },
+                    },
+                },
+                "queues": {
+                    "q1": {
+                        "partition": "p1",
+                        "account": "acct",
+                        "qos": "normal",
+                        "default-environment": "dev",
+                        "default-time": "01:00:00",
+                        "limits": {"nodes": 1, "time": "02:00:00"},
+                        "node": {
+                            "cpus": 48,
+                            "gpus": 4,
+                            "memory": "300000M",
+                        },
+                        "environments": {
+                            "dev": {
+                                "architecture": "x86_64",
+                                "root_mode": "fakeroot",
+                                "host_key_sha256": _CANONICAL_PIN,
+                                "gpus-per-node": 1,
+                                "walltime": "01:00:00",
+                            }
+                        },
+                    }
+                },
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {"site": {"max-jobs": 1, "queues": {"q1": {}}}},
+            }
+        },
+    }
+
+
+def test_canonical_v2_fixture_loads():
+    cfg = parse_config(_canonical_v2_raw())
+    assert cfg.targets["site"].slurm_policy.queues["q1"].partition == "p1"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1.0000000000000000000000000001G",
+        "1.00000000000000000000000000001K",
+    ],
+)
+def test_parse_memory_mib_exact_rejects_long_fraction_precision_loss(value):
+    with pytest.raises(ConfigError, match="without rounding"):
+        parse_memory_mib_exact(value)
+
+
+def test_parse_memory_mib_exact_keeps_exact_fraction():
+    assert parse_memory_mib_exact("1.5G") == 1536
+    assert parse_memory_mib_exact("0.5G") == 512
+
+
+def test_parse_duration_rejects_huge_digit_input_without_valueerror():
+    with pytest.raises(ConfigError):
+        parse_duration_minutes_exact("1" * 5000)
+
+
+def test_literal_and_target_names_reject_trailing_newline():
+    with pytest.raises(ConfigError):
+        validate_literal_name("gpu\n")
+    with pytest.raises(ConfigError):
+        validate_target_name("site\n")
+
+
+def test_canonical_target_rejects_provision_command_and_stub_also():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["provision_command"] = ["/bin/prov"]
+    with pytest.raises(ConfigError, match="provision_command"):
+        parse_config(raw)
+
+    stub = _canonical_v2_raw()
+    target = stub["targets"]["site"]
+    target.pop("bundle")
+    target["provision_command"] = ["/bin/prov"]
+    target["queues"] = {"q1": {}}
+    target["slurm"].pop("default-queue")
+    stub["clients"]["ci"]["access"]["site"] = {"queues": {"q1": {}}}
+    with pytest.raises(ConfigError, match="provision_command"):
+        parse_config(stub)
+
+
+def test_canonical_layout_rejects_state_and_deploy_overlap_with_configured_homes():
+    raw = _canonical_v2_raw()
+    env_home = "/scratch/operator/homes/site/queues/q1/environments/dev"
+    raw["targets"]["site"]["container"]["storage-root"] = env_home + "/state"
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["container"]["host-home"] = (
+        "/scratch/operator/computemcp/site/state/agents/ci"
+    )
+    with pytest.raises(ConfigError, match="overlaps the state path"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = env_home + "/deploy"
+    with pytest.raises(ConfigError, match="overlaps the deploy"):
+        parse_config(raw)
+
+
+def test_exclusive_queue_rejects_smaller_local_node_than_base_node():
+    raw = _canonical_v2_raw()
+    target = raw["targets"]["site"]
+    target["node"] = {"cpus": 96, "gpus": 4, "memory": "256000M"}
+    target["allocation"]["single-node"] = "exclusive"
+    queue = target["queues"]["q1"]
+    queue["node"] = {"cpus": 24, "gpus": 1, "memory": "64000M"}
+    with pytest.raises(ConfigError, match="exclusive allocation"):
+        parse_config(raw)
+
+    # A non-exclusive queue may still describe a smaller partition slice.
+    raw["targets"]["site"]["allocation"]["single-node"] = "gpu-proportional"
+    cfg = parse_config(raw)
+    assert cfg.targets["site"].slurm_policy.queues["q1"].node.cpus == 24
+
+
+def test_managed_stages_reject_array_values_and_unlisted_srun_options():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = ["a", "b"]
+    with pytest.raises(ConfigError, match="must be a scalar"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["slurm"]["srun"]["cpu-bind"] = ["none", "cores"]
+    with pytest.raises(ConfigError, match="must be a scalar"):
+        parse_config(raw)
+
+    for option, value, needle in (
+        ("chdir", "/tmp", "not permitted"),
+        ("uid", 0, "not permitted"),
+        ("bind", "cores", "unsupported srun option"),
+        ("export-file", "/tmp/x", "not permitted"),
+    ):
+        raw = _canonical_v2_raw()
+        raw["targets"]["site"]["slurm"]["srun"][option] = value
+        with pytest.raises(ConfigError, match=needle):
+            parse_config(raw)
+
+
+def test_inspection_and_pagination_bounds_rejected_at_config_load():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["timeout-seconds"] = 121
+    with pytest.raises(ConfigError, match="timeout-seconds"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["max-output-bytes"] = 1048577
+    with pytest.raises(ConfigError, match="max-output-bytes"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["timeout-seconds"] = 120
+    raw["targets"]["site"]["slurm"]["inspect"]["max-output-bytes"] = 1048576
+    parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["pagination"] = {"default": 500, "max": 501}
+    with pytest.raises(ConfigError, match="pagination.max"):
+        parse_config(raw)
+
+    raw = _canonical_v2_raw()
+    raw["pagination"] = {"default": 500, "max": 500}
+    assert parse_config(raw).policy_snapshot.pagination.max == 500
+
+
+def test_target_login_key_rejected():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["login"] = "elsewhere"
+    with pytest.raises(ConfigError, match="unknown key.*login"):
+        parse_config(raw)
+
+
+def test_queue_test_policy_inherits_global_draft_defaults_and_explicit_overrides():
+    raw = _canonical_v2_raw()
+    raw["drafts"] = {"attempt-budget": 7, "min-interval-seconds": 9}
+    raw["targets"]["site"]["queues"]["q1"]["test"] = {
+        "pairs": [{"account": "acct", "qos": "normal"}],
+        "max-nodes": 1,
+        "max-gpus-per-node": 1,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "max-time": "00:10:00",
+    }
+    test_policy = parse_config(raw).targets["site"].slurm_policy.queues["q1"].test
+    assert (test_policy.max_attempts_per_draft, test_policy.min_interval_seconds) == (7, 9)
+
+    raw["targets"]["site"]["queues"]["q1"]["test"].update(
+        {"max-attempts-per-draft": 3, "min-interval-seconds": 4}
+    )
+    test_policy = parse_config(raw).targets["site"].slurm_policy.queues["q1"].test
+    assert (test_policy.max_attempts_per_draft, test_policy.min_interval_seconds) == (3, 4)
+
+
+def test_test_policy_site_default_sentinel_requires_explicit_token():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["test"] = {
+        "pairs": [{"account": "@site-default", "qos": "normal"}],
+        "max-nodes": 1,
+        "max-gpus-per-node": 1,
+        "max-cpus-per-node": 16,
+        "max-mem-per-node": "64000M",
+        "max-time": "00:10:00",
+    }
+    test_policy = parse_config(raw).targets["site"].slurm_policy.queues["q1"].test
+    assert test_policy.pairs == (("@site-default", "normal"),)
+
+    stub = _canonical_v2_raw()
+    target = stub["targets"]["site"]
+    target.pop("bundle")
+    target["queues"] = {
+        "stub": {
+            "test": {
+                "pairs": [{"account": "@site-default", "qos": "normal"}],
+                "max-nodes": 1,
+                "max-gpus-per-node": 1,
+                "max-cpus-per-node": 16,
+                "max-mem-per-node": "64000M",
+                "max-time": "00:10:00",
+            }
+        }
+    }
+    target["slurm"].pop("default-queue")
+    stub["clients"]["ci"]["access"]["site"] = {"queues": {"stub": {}}}
+    with pytest.raises(ConfigError, match="@site-default"):
+        parse_config(stub)
