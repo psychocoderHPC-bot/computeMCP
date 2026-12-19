@@ -643,19 +643,47 @@ def environment_deployment_layout(
         else None
     )
     home_base = resolved_home_base(target, queue, environment)
-    from .config import _layout_paths_overlap
+    from .config import (
+        ConfigError,
+        _layout_paths_overlap,
+        _validate_canonical_host_home,
+    )
 
     state_path = _join_safe(storage_root, target.name, "state")
     protected_paths: list[tuple[str, str]] = [("state", state_path)]
     bundle_cfg = getattr(target, "bundle", None)
     if bundle_cfg is not None:
-        deploy_dir = bundle_cfg.deploy_dir or _join_safe(storage_root, "bundle")
+        raw_deploy_dir = bundle_cfg.deploy_dir or _join_safe(
+            storage_root, "bundle"
+        )
+        try:
+            deploy_dir = _validate_canonical_host_home(
+                raw_deploy_dir, "bundle.deploy_dir"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+        if deploy_dir == "/":
+            raise DeploymentLayoutError(
+                "bundle.deploy_dir must not be the filesystem root"
+            )
+        if _layout_paths_overlap(state_path, deploy_dir):
+            raise DeploymentLayoutError(
+                f"deploy path {deploy_dir!r} overlaps the state path "
+                f"{state_path!r}"
+            )
         protected_paths.append(("deploy", deploy_dir))
     host_home = (
         target.container.host_home
         if target.container is not None
         else None
     )
+    if host_home is not None:
+        try:
+            host_home = _validate_canonical_host_home(
+                host_home, "container.host_home"
+            )
+        except ConfigError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
     for label, protected_path in protected_paths:
         if _layout_paths_overlap(home_base, protected_path):
             raise DeploymentLayoutError(
@@ -2782,10 +2810,18 @@ def _build_lifecycle_payload(
         use_site_account = False
         use_site_qos = False
         constraints_given = request.constraints is not None
+        constraints_payload: dict[str, object] | None = None
         if constraints_given:
             constraints = _constraints_dict(request.constraints)
+            constraints_payload = dict(constraints)
             use_site_account = bool(constraints["use_site_account"])
             use_site_qos = bool(constraints["use_site_qos"])
+            # A plan always carries a resolved physical partition.  Derive
+            # the binding field from the plan constraints when a direct
+            # caller omits the additive partition field so the helper always
+            # verifies the rendered --partition value.
+            if partition_extra is None:
+                partition_extra = constraints["partition"]
         argv = _argv_list(request.sbatch_argv)
         if any(arg.split("=", 1)[0] == "--test-only" for arg in argv):
             raise _RequestRejected("test_only_not_allowed")
@@ -2823,6 +2859,7 @@ def _build_lifecycle_payload(
         payload["site_user"] = site_user_extra
         payload["accounting_lookback_seconds"] = accounting_lookback_seconds
         if constraints_given:
+            payload["constraints"] = constraints_payload
             payload["use_site_account"] = use_site_account
             payload["use_site_qos"] = use_site_qos
         return payload
@@ -4488,6 +4525,7 @@ class SlurmOpsTransport(TransportClient):
                 settings=settings,
                 settings_path=settings_path,
                 timeout_s=timeout_s,
+                partition=constraints.partition,
                 cluster=cluster,
             )
         except _RequestRejected as exc:

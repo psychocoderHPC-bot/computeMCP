@@ -702,9 +702,11 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
     finally:
         await stop_helper(proc, mux)
 
+    site = tmp_path / "site-bin"
+    site.mkdir()
     env = dict(os.environ)
     env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools)
-    env["COMPUTEMCP_SLURM_PATH"] = "/opt/site/bin"
+    env["COMPUTEMCP_SLURM_PATH"] = str(site)
     env["COMPUTEMCP_SLURM_CONF"] = "/etc/slurm/site-slurm.conf"
     env["SLURM_CONF"] = "/tmp/evil"
     proc, mux = await spawn_helper(helper, env=env)
@@ -723,7 +725,7 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
             "LANG": "C",
             "LC_ALL": "C",
             "COMPUTEMCP_SLURM_TOOLS_DIR": str(tools),
-            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+            "COMPUTEMCP_SLURM_PATH": str(site),
             "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
         }
     finally:
@@ -777,6 +779,50 @@ async def test_typed_helper_forwards_only_validated_tools_dir(tmp_path):
             "INSPECT",
             "req-missing-tools",
             stub_payload("INSPECT", "req-missing-tools"),
+            timeout=TIMEOUT,
+        )
+        result = json.loads(raw)
+        assert result["status"] == "unavailable"
+        assert result["code"] == "operator_action_required"
+        assert len(read_stub_calls(root)) == 2
+        await mux.ping(TIMEOUT)
+    finally:
+        await stop_helper(proc, mux)
+
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("insecure-site-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        bad_env = dict(os.environ)
+        bad_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools)
+        bad_env["COMPUTEMCP_SLURM_PATH"] = str(insecure)
+        proc, mux = await spawn_helper(helper, env=bad_env)
+        try:
+            raw = await mux.typed_request(
+                "INSPECT",
+                "req-insecure-site-%o" % mode,
+                stub_payload("INSPECT", "req-insecure-site-%o" % mode),
+                timeout=TIMEOUT,
+            )
+            result = json.loads(raw)
+            assert result["status"] == "unavailable"
+            assert result["code"] == "operator_action_required"
+            assert len(read_stub_calls(root)) == 2
+            await mux.ping(TIMEOUT)
+        finally:
+            await stop_helper(proc, mux)
+
+    missing_site_env = dict(os.environ)
+    missing_site_env["COMPUTEMCP_SLURM_TOOLS_DIR"] = str(tools)
+    missing_site_env["COMPUTEMCP_SLURM_PATH"] = str(
+        tmp_path / "missing-site"
+    )
+    proc, mux = await spawn_helper(helper, env=missing_site_env)
+    try:
+        raw = await mux.typed_request(
+            "INSPECT",
+            "req-missing-site",
+            stub_payload("INSPECT", "req-missing-site"),
             timeout=TIMEOUT,
         )
         result = json.loads(raw)

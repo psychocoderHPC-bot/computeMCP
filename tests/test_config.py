@@ -1613,6 +1613,35 @@ def test_bundle_deploy_dir_accepts_runtime_resolvable_prefixes(deploy_dir):
     assert cfg.targets["hal"].bundle.deploy_dir == deploy_dir
 
 
+def test_pagination_cursor_max_offset_rejects_zero_or_invalid_at_load():
+    raw = base_raw()
+    raw["pagination"] = {"cursor-max-offset": 1}
+    assert parse_config(raw).policy_snapshot.pagination.cursor_max_offset == 1
+    for bad in (0, -1, True, "10", 2**31):
+        raw = base_raw()
+        raw["pagination"] = {"cursor-max-offset": bad}
+        with pytest.raises(ConfigError, match="pagination.cursor-max-offset"):
+            parse_config(raw)
+
+
+def test_bundle_deploy_dir_normalizes_canonical_trailing_slash():
+    for spelling, expected in (
+        ("/scratch/x/bundle/", "/scratch/x/bundle"),
+        ("$HOME/bundle/", "$HOME/bundle"),
+        ("~/bundle/", "~/bundle"),
+    ):
+        cfg = parse_config(
+            base_raw(
+                client_key="/k",
+                bundle={
+                    "source": "computemcp-container",
+                    "deploy-dir": spelling,
+                },
+            )
+        )
+        assert cfg.targets["hal"].bundle.deploy_dir == expected
+
+
 @pytest.mark.parametrize(
     "deploy_dir",
     [
@@ -1622,6 +1651,14 @@ def test_bundle_deploy_dir_accepts_runtime_resolvable_prefixes(deploy_dir):
         "~/bundle\n",
         "/scratch/x\x00y",
         "/scratch/x\x7fy",
+        "/scratch//x",
+        "/scratch/./x",
+        "/scratch/../x",
+        "/scratch/x/../y",
+        "$HOME//bundle",
+        "~/../bundle",
+        "/scratch/x//",
+        "/",
     ],
 )
 def test_bundle_deploy_dir_rejects_runtime_unsupported_prefixes_and_controls(
@@ -2388,11 +2425,12 @@ def test_c03_drafts_and_pagination_tables_strict_and_bounded():
         "default": 100,
         "max": 500,
         "cursor-ttl-seconds": 600,
-        "cursor-max-offset": 0,
+        "cursor-max-offset": 100,
     }
     cfg = parse_config(raw)
     assert cfg.policy_snapshot.draft_defaults.attempt_budget == 5
     assert cfg.policy_snapshot.pagination.max == 500
+    assert cfg.policy_snapshot.pagination.cursor_max_offset == 100
     raw = base_raw()
     raw["drafts"] = {"unknown": 1}
     with pytest.raises(ConfigError, match="unknown key"):
@@ -2808,6 +2846,56 @@ def test_canonical_layout_rejects_state_and_deploy_overlap_with_configured_homes
     raw["targets"]["site"]["bundle"]["deploy-dir"] = env_home + "/deploy"
     with pytest.raises(ConfigError, match="overlaps the deploy"):
         parse_config(raw)
+
+    # Deploy-dir and the target state tree must not overlap each other.
+    state_path = "/scratch/operator/computemcp/site/state"
+    for deploy_dir in (
+        state_path,
+        state_path + "/bundle",
+        "/scratch/operator/computemcp/site",
+    ):
+        raw = _canonical_v2_raw()
+        raw["targets"]["site"]["bundle"]["deploy-dir"] = deploy_dir
+        with pytest.raises(ConfigError, match="overlaps the state path"):
+            parse_config(raw)
+
+    # Traversal in deploy-dir must be rejected instead of hiding an overlap.
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = (
+        "/scratch/operator/computemcp/../homes/site/queues/q1/"
+        "environments/dev/deploy"
+    )
+    with pytest.raises(ConfigError, match="deploy_dir"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    "deploy_dir",
+    [
+        "relative/deploy",
+        "/scratch/../deploy",
+        "/scratch//deploy",
+        "/scratch/./deploy",
+        "/scratch/deploy//",
+        "$HOME/../deploy",
+        "~/../deploy",
+        "/",
+    ],
+)
+def test_v2_canonical_deploy_dir_validated_at_config_load(deploy_dir):
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = deploy_dir
+    with pytest.raises(ConfigError, match="deploy_dir"):
+        parse_config(raw)
+
+
+def test_v2_canonical_deploy_dir_normalizes_trailing_slash():
+    raw = _canonical_v2_raw()
+    raw["targets"]["site"]["bundle"]["deploy-dir"] = (
+        "/scratch/operator/deploy/"
+    )
+    target = parse_config(raw).targets["site"]
+    assert target.bundle.deploy_dir == "/scratch/operator/deploy"
 
 
 def test_exclusive_queue_rejects_smaller_local_node_than_base_node():

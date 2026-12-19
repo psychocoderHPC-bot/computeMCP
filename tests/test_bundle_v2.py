@@ -766,6 +766,16 @@ def test_login_compute_hooks_settings_paths_preview_and_side_effects(tmp_path):
     # Bundle transport validation accepts the v2 settings and rejects unknown
     # keys, partial identities, cross-client writable roots and bad modes.
     base, _ = _validated_settings(settings)
+    # Persisted managed settings keep both hook keys unchanged so the gateway
+    # shareable-profile fingerprint can compare login and compute hooks.
+    assert base["COMPUTEMCP_PROVISION_ENV"] == (
+        settings["COMPUTEMCP_PROVISION_ENV"]
+    )
+    assert base["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == (
+        settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"]
+    )
+    assert "login-hook" in base["COMPUTEMCP_PROVISION_ENV"]
+    assert "compute-hook" in base["COMPUTEMCP_COMPUTE_PROVISION_ENV"]
     with pytest.raises(bundle_module._RequestRejected):
         bundle_module._validate_managed_binding_fields(
             settings={**base, "COMPUTEMCP_UNKNOWN": "x"},
@@ -1101,6 +1111,43 @@ def test_bundle_layout_rejects_state_and_deploy_overlap_with_homes(tmp_path):
     ):
         environment_deployment_layout(
             dataclasses.replace(target, bundle=bundle_cfg),
+            "q1",
+            "dev",
+            principal="alpaka",
+        )
+
+    # deploy-dir must not equal, contain or sit inside the state tree.
+    state_path = f"{layout.storage_root}/site/state"
+    for bad_deploy in (
+        state_path,
+        state_path + "/bundle",
+        f"{layout.storage_root}/site",
+    ):
+        bundle_cfg = dataclasses.replace(
+            target.bundle, deploy_dir=bad_deploy
+        )
+        with pytest.raises(
+            bundle_module.DeploymentLayoutError,
+            match="overlaps the state path",
+        ):
+            environment_deployment_layout(
+                dataclasses.replace(target, bundle=bundle_cfg),
+                "q1",
+                "dev",
+                principal="alpaka",
+            )
+
+    # Runtime layout validation also rejects a programmatically injected
+    # non-canonical deploy-dir traversal instead of comparing it as text.
+    bad_bundle = dataclasses.replace(target.bundle)
+    object.__setattr__(
+        bad_bundle, "deploy_dir", state_path + "/../deploy"
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="deploy_dir"
+    ):
+        environment_deployment_layout(
+            dataclasses.replace(target, bundle=bad_bundle),
             "q1",
             "dev",
             principal="alpaka",

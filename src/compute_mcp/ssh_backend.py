@@ -384,6 +384,32 @@ def _validate_helper_site_path(value) -> list[str]:
             raise HelperUnavailable(
                 "COMPUTEMCP_SLURM_PATH must be a colon-separated absolute path"
             )
+        # Same gateway-side best-effort check as the tools directory: a site
+        # PATH directory that exists on this host must be owned by us/root and
+        # must not be group/world writable; a path that exists only on the
+        # remote login host is validated there by the helper/mux.  Site dirs
+        # precede the fixed system PATH and could otherwise inject wrappers.
+        try:
+            info = os.stat(part)
+        except FileNotFoundError:
+            result.append(part)
+            continue
+        except OSError as exc:
+            raise HelperUnavailable(
+                f"COMPUTEMCP_SLURM_PATH cannot be inspected: {exc}"
+            ) from None
+        if not stat_module.S_ISDIR(info.st_mode):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_PATH entries must be directories"
+            )
+        if info.st_uid not in (0, os.geteuid()):
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_PATH entries must be owned by the current user or root"
+            )
+        if info.st_mode & 0o022:
+            raise HelperUnavailable(
+                "COMPUTEMCP_SLURM_PATH entries must not be group- or world-writable"
+            )
         result.append(part)
     return result
 

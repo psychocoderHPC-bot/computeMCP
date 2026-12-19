@@ -1171,6 +1171,17 @@ def _submit_request(
         "settings": request_settings,
         "settings_path": settings_path,
         "timeout_s": 30,
+        "partition": "gpu-q1",
+        "constraints": {
+            "account": "proj",
+            "partition": "gpu-q1",
+            "qos": "normal",
+            "time_minutes": 10,
+            "nodes": 1,
+            "gpus_per_node": 1,
+            "cpus_per_node": 24,
+            "mem_mib_per_node": 64000,
+        },
     }
 
 

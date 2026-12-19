@@ -754,18 +754,19 @@ class BundleConfig:
                 )
             # ``$HOME``/``~`` are expanded by the remote helper exactly as
             # ``resolve_remote_dir`` accepts them; anything else must be
-            # absolute so a typo cannot resolve relative to the CWD.
-            deploy_dir = self.deploy_dir
-            if not (
-                deploy_dir.startswith("/")
-                or deploy_dir == "$HOME"
-                or deploy_dir.startswith("$HOME/")
-                or deploy_dir == "~"
-                or deploy_dir.startswith("~/")
-            ):
+            # absolute so a typo cannot resolve relative to the CWD.  Apply
+            # the same canonical path rules as storage-root/home_base so
+            # traversal, repeated slashes, dot components and non-canonical
+            # trailing slashes are rejected at the config boundary and cannot
+            # hide an overlap with the state directory.
+            deploy_dir = _validate_canonical_host_home(
+                self.deploy_dir, "bundle.deploy_dir"
+            )
+            if deploy_dir == "/":
                 raise ConfigError(
-                    "bundle.deploy_dir must be absolute or start with $HOME/~"
+                    "bundle.deploy_dir must not be the filesystem root"
                 )
+            object.__setattr__(self, "deploy_dir", deploy_dir)
         if type(self.auto_deploy) is not bool:
             raise ConfigError("bundle.auto_deploy must be true or false")
 
@@ -3525,7 +3526,6 @@ def _load_pagination(raw: object) -> "PaginationPolicy":
         kwargs["cursor_max_offset"] = _validate_positive_int(
             raw["cursor-max-offset"],
             "pagination.cursor-max-offset",
-            allow_zero=True,
         )
     policy = replace(defaults, **kwargs)
     if policy.max < policy.default:
@@ -4473,14 +4473,21 @@ def _load_queues_v2(
 
 
 def _normalize_layout_compare_path(path: str) -> str:
-    value = path.strip()
-    if value == "~":
-        value = "$HOME"
-    elif value.startswith("~/"):
-        value = "$HOME/" + value[2:]
-    if value != "/":
-        value = value.rstrip("/")
-    return value
+    """Return one canonical comparison spelling for a layout path.
+
+    Both deployment roots and configured home paths share the same path
+    policy: absolute or ``$HOME``/``~`` rooted, no control characters, no
+    traversal/dot components, no repeated slashes and at most one normalized
+    trailing slash.  Rejecting non-canonical input here (in addition to the
+    dataclass validation) makes overlap checks fail closed even for targets
+    assembled programmatically.
+    """
+    normalized = _validate_canonical_host_home(path, "layout path")
+    if normalized == "~":
+        return "$HOME"
+    if normalized.startswith("~/"):
+        return "$HOME/" + normalized[2:]
+    return normalized
 
 
 def _layout_paths_overlap(first: str, second: str) -> bool:
@@ -4516,8 +4523,27 @@ def _validate_canonical_layout_separation(
     protected: list[tuple[str, str]] = [("state", state_root)]
     if bundle is not None:
         deploy_dir = bundle.deploy_dir or f"{root_prefix}/bundle"
+        try:
+            canonical_deploy = _normalize_layout_compare_path(deploy_dir)
+        except ConfigError as exc:
+            raise ConfigError(f"target {name!r}: {exc}") from exc
+        if canonical_deploy == "/":
+            raise ConfigError(
+                f"target {name!r}: bundle deploy-dir must not be the filesystem root"
+            )
+        if _layout_paths_overlap(state_root, deploy_dir):
+            raise ConfigError(
+                f"target {name!r}: deploy path {deploy_dir!r} overlaps the "
+                f"state path {state_root!r}; keep job state and the deploy "
+                "directory separate"
+            )
         protected.append(("deploy", deploy_dir))
     host_home = container.host_home
+    if host_home is not None:
+        try:
+            _normalize_layout_compare_path(host_home)
+        except ConfigError as exc:
+            raise ConfigError(f"target {name!r}: {exc}") from exc
     if host_home is not None:
         for label, protected_path in protected:
             if _layout_paths_overlap(host_home, protected_path):

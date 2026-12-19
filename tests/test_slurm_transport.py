@@ -642,23 +642,28 @@ def test_t01_helper_environment_rejects_hostile_overrides():
     assert "python3" in command and "computemcp-slurm-ops.py" in command
 
 
-def test_t01_helper_environment_accepts_site_path_and_slurm_conf():
+def test_t01_helper_environment_accepts_site_path_and_slurm_conf(tmp_path):
+    site = tmp_path / "site-bin"
+    wrappers = tmp_path / "wrappers"
+    site.mkdir()
+    wrappers.mkdir()
+    site_path = f"{site}:{wrappers}"
     env = helper_environment(
         tools_dir="/opt/slurm-tools",
         extra={
-            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin:/opt/slurm/wrappers",
+            "COMPUTEMCP_SLURM_PATH": site_path,
             "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
         },
     )
     assert env == {
         "PATH": (
-            "/opt/slurm-tools:/opt/site/bin:/opt/slurm/wrappers:"
+            f"/opt/slurm-tools:{site}:{wrappers}:"
             "/usr/local/bin:/usr/bin:/bin"
         ),
         "LANG": "C",
         "LC_ALL": "C",
         "COMPUTEMCP_SLURM_TOOLS_DIR": "/opt/slurm-tools",
-        "COMPUTEMCP_SLURM_PATH": "/opt/site/bin:/opt/slurm/wrappers",
+        "COMPUTEMCP_SLURM_PATH": site_path,
         "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
     }
     for bad in (
@@ -685,11 +690,15 @@ class _EnvironmentCapturingConnection:
         raise OSError("stop after command capture")
 
 
-async def test_route_mux_transport_launches_helper_with_clean_configured_env():
+async def test_route_mux_transport_launches_helper_with_clean_configured_env(
+    tmp_path,
+):
+    site = tmp_path / "site-bin"
+    site.mkdir()
     env = helper_environment(
         tools_dir="/opt/slurm-tools",
         extra={
-            "COMPUTEMCP_SLURM_PATH": "/opt/site/bin",
+            "COMPUTEMCP_SLURM_PATH": str(site),
             "COMPUTEMCP_SLURM_CONF": "/etc/slurm/site-slurm.conf",
         },
     )
@@ -709,10 +718,10 @@ async def test_route_mux_transport_launches_helper_with_clean_configured_env():
         if "=" in token and token.split("=", 1)[0].isupper()
     )
     assert assignments["PATH"] == (
-        "/opt/slurm-tools:/opt/site/bin:/usr/local/bin:/usr/bin:/bin"
+        f"/opt/slurm-tools:{site}:/usr/local/bin:/usr/bin:/bin"
     )
     assert assignments["COMPUTEMCP_SLURM_TOOLS_DIR"] == "/opt/slurm-tools"
-    assert assignments["COMPUTEMCP_SLURM_PATH"] == "/opt/site/bin"
+    assert assignments["COMPUTEMCP_SLURM_PATH"] == str(site)
     assert assignments["COMPUTEMCP_SLURM_CONF"] == "/etc/slurm/site-slurm.conf"
     assert "SLURM_CONF" not in assignments
     assert "python3" in tokens
@@ -825,6 +834,7 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
         "renderer_revision",
         "sbatch_argv",
         "sbatch_script",
+        "constraints",
         "settings",
         "settings_path",
         "timeout_s",
@@ -837,6 +847,19 @@ async def test_t02_mux_max_sessions_one_full_lifecycle_with_live_pty(mux_harness
     }
     assert submit_request["use_site_account"] is False
     assert submit_request["use_site_qos"] is False
+    assert submit_request["partition"] == "gpu-long"
+    assert submit_request["constraints"] == {
+        "account": "proj",
+        "partition": "gpu-long",
+        "qos": "normal",
+        "time_minutes": 10,
+        "nodes": 1,
+        "gpus_per_node": 1,
+        "cpus_per_node": 24,
+        "mem_mib_per_node": 64000,
+        "use_site_account": False,
+        "use_site_qos": False,
+    }
     assert submit_request["protocol_version"] == 1
     assert submit_request["sbatch_argv"] == list(SUBMIT_ARGV)
     assert base64.b64decode(submit_request["sbatch_script"]) == TRUSTED_SCRIPT
@@ -2019,8 +2042,105 @@ async def test_site_default_plan_transport_transmits_authorization_bits():
     assert payload["op"] == "SUBMIT"
     assert payload["use_site_account"] is True
     assert payload["use_site_qos"] is True
-    assert "constraints" not in payload
+    assert payload["partition"] == "gpu-long"
+    assert payload["constraints"] == {
+        "account": None,
+        "partition": "gpu-long",
+        "qos": None,
+        "use_site_account": True,
+        "use_site_qos": True,
+        "time_minutes": 10,
+        "nodes": 1,
+        "gpus_per_node": 1,
+        "cpus_per_node": 24,
+        "mem_mib_per_node": 64000,
+    }
     assert payload["sbatch_argv"] == list(SUBMIT_ARGV_NO_ACCOUNT_QOS)
+
+
+async def test_pol9_submit_plan_payload_binds_plan_partition_constraints_and_hooks():
+    captured: list[dict] = []
+
+    async def fake_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        captured.append(json.loads(bytes(stdin).decode("utf-8")))
+        body = _ok_response(
+            code="submitted",
+            records=[
+                {
+                    "scheduler_id": "12345",
+                    "cluster": "testcluster",
+                    "managed_job_id": "job-1",
+                    "plan_digest": PLAN_DIGEST,
+                }
+            ],
+            parser_version="sbatch-delimited-v1",
+        )
+        return SimpleNamespace(exit_status=0, stdout=body, stderr=b"")
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    plan = _managed_plan(mode="submit", argv=SUBMIT_ARGV)
+    plan.partition = "gpu-plan"
+    settings = dict(MANAGED_SETTINGS)
+    settings["COMPUTEMCP_PROVISION_ENV"] = (
+        "source /etc/profile.d/modules.sh\nmodule load apptainer"
+    )
+    settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"] = "module load openmpi"
+    from compute_mcp.slurm_policy import build_setup_digest_from_hooks
+
+    settings["COMPUTEMCP_BUILD_SETUP_DIGEST"] = build_setup_digest_from_hooks(
+        "login",
+        [
+            "source /etc/profile.d/modules.sh",
+            "module load apptainer",
+        ],
+    )
+    result = await client.submit_plan(
+        target,
+        plan,
+        managed_job_id="job-1",
+        correlation_token="tok-abc123",
+        request_id="pol9-submit-plan",
+        settings=settings,
+        settings_path=SETTINGS_PATH,
+        cluster="testcluster",
+    )
+    assert result.status == "ok", result
+    payload = captured[-1]
+    assert payload["op"] == "SUBMIT"
+    assert payload["partition"] == "gpu-plan"
+    assert payload["constraints"] == {
+        "account": "proj",
+        "partition": "gpu-plan",
+        "qos": "normal",
+        "time_minutes": 10,
+        "nodes": 1,
+        "gpus_per_node": 1,
+        "cpus_per_node": 24,
+        "mem_mib_per_node": 64000,
+        "use_site_account": False,
+        "use_site_qos": False,
+    }
+    assert payload["settings"] == settings
+    assert payload["settings"]["COMPUTEMCP_PROVISION_ENV"] == (
+        settings["COMPUTEMCP_PROVISION_ENV"]
+    )
+    assert payload["settings"]["COMPUTEMCP_COMPUTE_PROVISION_ENV"] == (
+        settings["COMPUTEMCP_COMPUTE_PROVISION_ENV"]
+    )
+    assert payload["cluster"] == "testcluster"
 
 
 # ---------------------------------------------------------------------------

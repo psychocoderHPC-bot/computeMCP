@@ -2317,6 +2317,20 @@ def _configured_site_path_dirs():
             raise ToolPathError("invalid %s" % HELPER_PATH_ENV)
         if not os.path.isdir(part):
             raise ToolPathError("%s is not a directory" % HELPER_PATH_ENV)
+        try:
+            st = os.stat(part)
+        except OSError:
+            raise ToolPathError("%s cannot be inspected" % HELPER_PATH_ENV)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ToolPathError("%s is not a directory" % HELPER_PATH_ENV)
+        if st.st_uid not in (0, os.getuid()):
+            raise ToolPathError(
+                "%s must be owned by the current user or root" % HELPER_PATH_ENV
+            )
+        if st.st_mode & 0o022:
+            raise ToolPathError(
+                "%s must not be group or world writable" % HELPER_PATH_ENV
+            )
         result.append(part)
     return result
 
@@ -3320,6 +3334,40 @@ def _validate_submit_argv(options, request):
         options.get("partition") != expected_partition
     ):
         raise RequestRejected("constraint_mismatch")
+
+
+def _verify_submit_constraints(options, constraints, fields):
+    """Bind a SUBMIT argv directly to the plan constraints, not only settings.
+
+    The frozen settings file and COMPUTEMCP_SBATCH_ARGS already bind the
+    renderer output, but real gateway traffic now carries the resolved plan
+    constraints explicitly.  Validate account, QoS, partition, walltime and
+    effective per-node resources against that plan so a renderer/settings
+    defect or tampered request cannot silently submit a different allocation.
+    """
+    if constraints["use_site_account"]:
+        if "account" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif options.get("account") != constraints["account"]:
+        raise RequestRejected("constraint_mismatch")
+    if constraints["use_site_qos"]:
+        if "qos" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif constraints["qos"] is None:
+        if "qos" in options:
+            raise RequestRejected("constraint_mismatch")
+    elif options.get("qos") != constraints["qos"]:
+        raise RequestRejected("constraint_mismatch")
+    if options.get("partition") != constraints["partition"]:
+        raise RequestRejected("constraint_mismatch")
+    _require_time_minutes(options, "time", constraints["time_minutes"])
+    resource_settings = {
+        "COMPUTEMCP_NODES": str(constraints["nodes"]),
+        "COMPUTEMCP_CPUS_PER_NODE": str(constraints["cpus_per_node"]),
+        "COMPUTEMCP_GPUS_PER_NODE": str(constraints["gpus_per_node"]),
+        "COMPUTEMCP_MEMORY_PER_NODE_MIB": str(constraints["mem_mib_per_node"]),
+    }
+    _validate_submit_settings_match(options, resource_settings, fields)
 
 
 def _validate_submit_render_args(argv, settings):
@@ -4669,6 +4717,76 @@ def _lifecycle_common(obj):
     }
 
 
+def _cancel_mismatched_submission(scheduler_id, cluster, submit_deadline):
+    """Best-effort safe scancel for a mismatched sbatch acknowledgment.
+
+    Returns bounded fields describing whether the cancel was attempted and
+    accepted.  Any failure stays inconclusive/cancel_unproven so the caller
+    keeps uncertainty and charge until authoritative reconciliation.
+    """
+    info = {
+        "cancel_attempted": False,
+        "cancel_requested": False,
+        "cancel_status": "skipped",
+        "cancel_code": "cancel_unproven",
+        "cancel_unproven": True,
+    }
+    if not isinstance(scheduler_id, str) or not _SCHEDULER_ID_RE.match(
+        scheduler_id
+    ):
+        info["cancel_status"] = "invalid_scheduler_id"
+        info["cancel_code"] = "invalid_scheduler_id"
+        return info
+    if not isinstance(cluster, str) or not _IDENT_RE.match(cluster):
+        info["cancel_status"] = "invalid_cluster"
+        info["cancel_code"] = "invalid_cluster"
+        return info
+    info["cancel_attempted"] = True
+    remaining = submit_deadline - time.monotonic()
+    timeout_s = min(
+        DEFAULT_TIMEOUT_SECONDS,
+        max(1.0, remaining),
+    )
+    try:
+        outcome = run_fixed_command(
+            "scancel",
+            _scancel_argv(scheduler_id, cluster),
+            timeout_s=timeout_s,
+            max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+        )
+    except ToolPathError:
+        info["cancel_status"] = "exec_error"
+        info["cancel_code"] = "tool_path_invalid"
+        return info
+    if outcome.status == "timeout":
+        info["cancel_status"] = "timeout"
+        info["cancel_code"] = "timeout"
+        return info
+    if outcome.status == "truncated":
+        info["cancel_status"] = "truncated"
+        info["cancel_code"] = "output_truncated"
+        return info
+    if outcome.status == "exec_error":
+        info["cancel_status"] = "exec_error"
+        info["cancel_code"] = (
+            "tool_path_invalid"
+            if outcome.code == "tool_path_invalid"
+            else "scancel_unavailable"
+        )
+        return info
+    if outcome.returncode != 0:
+        info["cancel_status"] = "rejected"
+        info["cancel_code"] = "cancel_rejected"
+        return info
+    info["cancel_status"] = "ok"
+    info["cancel_code"] = "cancel_requested"
+    info["cancel_requested"] = True
+    # scancel acceptance is not terminal proof; the caller must keep the
+    # reservation uncertain and charged until authoritative reconciliation.
+    info["cancel_unproven"] = True
+    return info
+
+
 def _handle_submit(obj, fields):
     allowed = {
         "protocol_version",
@@ -4681,6 +4799,7 @@ def _handle_submit(obj, fields):
         "rounded_walltime_minutes",
         "sbatch_argv",
         "sbatch_script",
+        "constraints",
         "use_site_account",
         "use_site_qos",
         "renderer_revision",
@@ -4722,17 +4841,34 @@ def _handle_submit(obj, fields):
         raise RequestRejected("invalid_scheduler_id")
     timeout_s = _validate_lifecycle_timeout(obj)
     submit_deadline = time.monotonic() + timeout_s
+    constraints = None
+    if "constraints" in obj:
+        constraints = _validate_test_constraints(obj.get("constraints"))
     use_site_account = obj.get("use_site_account", False)
     use_site_qos = obj.get("use_site_qos", False)
     if type(use_site_account) is not bool or type(use_site_qos) is not bool:
         raise RequestRejected("invalid_constraints")
+    if constraints is not None:
+        if (
+            "use_site_account" in obj
+            and use_site_account != constraints["use_site_account"]
+        ) or (
+            "use_site_qos" in obj
+            and use_site_qos != constraints["use_site_qos"]
+        ):
+            raise RequestRejected("constraint_mismatch")
+        use_site_account = constraints["use_site_account"]
+        use_site_qos = constraints["use_site_qos"]
     script = _decode_base64_script(obj.get("sbatch_script"))
     argv = obj.get("sbatch_argv")
     options = parse_sbatch_options(argv, SUBMIT_SBATCH_OPTIONS, mode="submit")
+    effective_fields = dict(fields)
+    if constraints is not None and effective_fields["partition"] is None:
+        effective_fields["partition"] = constraints["partition"]
     _validate_submit_argv(
         options,
         {
-            **fields,
+            **effective_fields,
             "use_site_account": use_site_account,
             "use_site_qos": use_site_qos,
         },
@@ -4750,7 +4886,11 @@ def _handle_submit(obj, fields):
         ),
     )
     _validate_submit_render_args(argv, settings)
-    _validate_submit_settings_match(options, settings, fields)
+    _validate_submit_settings_match(options, settings, effective_fields)
+    if constraints is not None:
+        _verify_submit_constraints(
+            options, constraints, effective_fields
+        )
     try:
         expected = _expected_bound_script(settings_path)
     except Unsupported as exc:
@@ -4851,6 +4991,8 @@ def _handle_submit(obj, fields):
         stdin_data=script,
     )
 
+    mismatch_info = {}
+
     def _success_records(_outcome, text):
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if len(lines) != 1:
@@ -4867,6 +5009,15 @@ def _handle_submit(obj, fields):
             and ack_cluster is not None
             and ack_cluster != expected_cluster
         ):
+            # Preserve the parsed scheduler binding before raising so the
+            # outer handler can report it and attempt a safe cancellation.
+            mismatch_info.update(
+                {
+                    "scheduler_id": match.group(1),
+                    "cluster": ack_cluster,
+                    "diagnostics": _outcome_diagnostics(_outcome, limit=10),
+                }
+            )
             raise SubmitAckMismatch("cluster_mismatch")
         record = {
             "scheduler_id": match.group(1),
@@ -4889,11 +5040,34 @@ def _handle_submit(obj, fields):
         )
     except SubmitAckMismatch as exc:
         # sbatch exited 0 but returned a different scheduler cluster: the job
-        # may exist outside the expected cluster, so keep the reservation
-        # uncertain instead of reporting a definitive rejection.
+        # may exist outside the expected cluster.  Preserve the parsed id and
+        # cluster, attempt a fixed safe scancel scoped to that returned
+        # cluster, and keep the reservation uncertain/charged (never ok, never
+        # a definitive rejection) because cancellation is not proof of
+        # termination.
+        mismatch_sid = mismatch_info.get("scheduler_id")
+        mismatch_cluster = mismatch_info.get("cluster")
+        cancel_info = _cancel_mismatched_submission(
+            mismatch_sid, mismatch_cluster, submit_deadline
+        )
+        record = {
+            "scheduler_id": mismatch_sid,
+            "cluster": mismatch_cluster,
+            "expected_cluster": fields["cluster"],
+            "managed_job_id": fields["managed_job_id"],
+            "plan_digest": fields["plan_digest"],
+            "settings_path": settings_path,
+            "settings_digest": settings_digest,
+            "diagnostics": mismatch_info.get("diagnostics", []),
+            "uncertain": True,
+            "charged": True,
+            **cancel_info,
+        }
         return make_result(
             "inconclusive",
             exc.code,
+            records=[record],
+            observed_at=utc_now(),
             parser_version=SBATCH_PARSER,
             remote_cost=1,
         )
@@ -5817,6 +5991,7 @@ def handle_lifecycle(obj):
     submit_extra = {
         "sbatch_argv",
         "sbatch_script",
+        "constraints",
         "use_site_account",
         "use_site_qos",
         "renderer_revision",

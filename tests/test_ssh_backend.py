@@ -1557,3 +1557,43 @@ def test_tools_dir_owner_and_write_bits_validated(tmp_path, monkeypatch):
     )
     with pytest.raises(ssh_backend.HelperUnavailable):
         ssh_backend.helper_environment(tools_dir=str(tools))
+
+
+def test_site_path_owner_and_write_bits_validated(tmp_path, monkeypatch):
+    import os
+    import stat as stat_module
+
+    import compute_mcp.ssh_backend as ssh_backend
+
+    site = tmp_path / "site-bin"
+    site.mkdir()
+    env = ssh_backend.helper_environment(
+        extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+    )
+    assert env["COMPUTEMCP_SLURM_PATH"] == str(site)
+    assert env["PATH"].startswith(f"{site}:/usr/local/bin:/usr/bin:/bin")
+
+    for mode in (0o775, 0o777):
+        os.chmod(site, mode)
+        with pytest.raises(ssh_backend.HelperUnavailable):
+            ssh_backend.helper_environment(
+                extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+            )
+    os.chmod(site, 0o755)
+
+    real_stat = os.stat
+    fake = SimpleNamespace(
+        st_mode=stat_module.S_IFDIR | 0o755,
+        st_uid=12345,
+    )
+    monkeypatch.setattr(
+        ssh_backend.os,
+        "stat",
+        lambda path, *args, **kwargs: fake
+        if str(path) == str(site)
+        else real_stat(path, *args, **kwargs),
+    )
+    with pytest.raises(ssh_backend.HelperUnavailable):
+        ssh_backend.helper_environment(
+            extra={"COMPUTEMCP_SLURM_PATH": str(site)}
+        )

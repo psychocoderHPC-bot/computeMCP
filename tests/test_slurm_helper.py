@@ -4415,6 +4415,85 @@ def test_job15_submit_reserves_sbatch_budget_inside_timeout(scheduler):
     assert len(scheduler.invocations("sbatch")) == 1
 
 
+def test_pol9_submit_constraints_bind_plan_allocation(scheduler):
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;testcluster\n", exit_code=0
+    )
+
+    def request_with(constraints=None, **overrides):
+        request = submit_request(**overrides)
+        request["partition"] = overrides.get("partition", "gpu-long")
+        request["constraints"] = dict(
+            TEST_CONSTRAINTS if constraints is None else constraints
+        )
+        return request
+
+    _proc, result = scheduler.call(request_with())
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    bad_constraints = (
+        {"account": "other"},
+        {"qos": "other"},
+        {"partition": "other-partition"},
+        {"time_minutes": 20},
+        {"nodes": 2},
+        {"cpus_per_node": 12},
+        {"gpus_per_node": 0},
+        {"mem_mib_per_node": 32000},
+    )
+    for mutation in bad_constraints:
+        scheduler.reset_log()
+        constraints = {**TEST_CONSTRAINTS, **mutation}
+        request = request_with(constraints=constraints)
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (mutation, result)
+        assert result["code"] == "constraint_mismatch", (mutation, result)
+        assert scheduler.invocations("sbatch") == []
+
+    # Site-default constraints use the same binding and must match the flags.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="12346;testcluster\n", exit_code=0
+    )
+    site_argv = _replace_option(
+        _replace_option(submit_request()["sbatch_argv"], "account", None),
+        "qos",
+        None,
+    )
+    site_constraints = {
+        **TEST_CONSTRAINTS,
+        "account": None,
+        "qos": None,
+        "use_site_account": True,
+        "use_site_qos": True,
+    }
+    request = submit_request(
+        argv=site_argv,
+        use_site_account=True,
+        use_site_qos=True,
+        partition="gpu-long",
+        constraints=site_constraints,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    scheduler.reset_log()
+    mismatched_site = dict(site_constraints)
+    mismatched_site["use_site_account"] = False
+    mismatched_site["account"] = "proj"
+    request = submit_request(
+        argv=site_argv,
+        use_site_account=True,
+        use_site_qos=True,
+        partition="gpu-long",
+        constraints=mismatched_site,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "rejected", result
+    assert result["code"] == "constraint_mismatch"
+    assert scheduler.invocations("sbatch") == []
+
+
 def test_pol9_submit_compares_partition_and_frozen_render_args(scheduler):
     partition_mismatch = submit_request(partition="other-partition")
     _proc, result = scheduler.call(partition_mismatch)
@@ -4762,6 +4841,51 @@ def test_slm11_tools_dir_owner_and_write_bits_fail_closed(
         module._configured_tools_dir()
 
 
+def test_slm11_site_path_dirs_owner_and_write_bits_fail_closed(
+    scheduler, tmp_path, monkeypatch
+):
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT, exit_code=0)
+    for mode in (0o775, 0o777):
+        insecure = tmp_path / ("site-%o" % mode)
+        insecure.mkdir()
+        insecure.chmod(mode)
+        _proc, result = scheduler.call(
+            inspect_request("partitions", {"partition": "gpu-long"}),
+            env_extra={"COMPUTEMCP_SLURM_PATH": str(insecure)},
+        )
+        assert result["status"] == "unavailable", (mode, result)
+        assert result["code"] == "tool_path_invalid", (mode, result)
+        assert scheduler.invocations("sinfo") == []
+
+    missing = tmp_path / "missing-site"
+    _proc, result = scheduler.call(
+        inspect_request("partitions", {"partition": "gpu-long"}),
+        env_extra={"COMPUTEMCP_SLURM_PATH": str(missing)},
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "tool_path_invalid", result
+    assert scheduler.invocations("sinfo") == []
+
+    module = _load_helper_module()
+    site = tmp_path / "foreign-site"
+    site.mkdir()
+    original_stat = module.os.stat
+
+    class FakeStat:
+        st_mode = stat.S_IFDIR | 0o755
+        st_uid = os.getuid() + 12345
+
+    def fake_stat(path, *args, **kwargs):
+        if str(path) == str(site):
+            return FakeStat()
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "stat", fake_stat)
+    monkeypatch.setenv(module.HELPER_PATH_ENV, str(site))
+    with pytest.raises(module.ToolPathError):
+        module._configured_site_path_dirs()
+
+
 def test_ins11_sanitizer_rejects_c1_bidi_and_zero_width(scheduler):
     module = _load_helper_module()
     for bad in (
@@ -4807,9 +4931,56 @@ def test_slm12_submit_rejects_conflicting_sbatch_cluster_ack(scheduler):
     assert result["status"] == "inconclusive", result
     assert result["code"] == "cluster_mismatch"
     assert len(scheduler.invocations("sbatch")) == 1
+    # The parsed allocation identity is preserved for gateway reconciliation
+    # and a fixed cluster-scoped scancel is attempted; cancellation is not
+    # treated as terminal proof, so the reservation stays charged/uncertain.
+    assert len(result["records"]) == 1
+    rec = result["records"][0]
+    assert rec["scheduler_id"] == "12345"
+    assert rec["cluster"] == "foreigncluster"
+    assert rec["expected_cluster"] == "testcluster"
+    assert rec["managed_job_id"] == "job-1"
+    assert rec["plan_digest"] == PLAN_DIGEST
+    assert rec["settings_path"] == request["settings_path"]
+    assert rec["settings_digest"].startswith("sha256:")
+    assert rec["charged"] is True
+    assert rec["uncertain"] is True
+    assert rec["cancel_attempted"] is True
+    assert rec["cancel_requested"] is True
+    assert rec["cancel_status"] == "ok"
+    assert rec["cancel_code"] == "cancel_requested"
+    assert rec["cancel_unproven"] is True
+    scancel = scheduler.invocations("scancel")
+    assert len(scancel) == 1
+    assert scancel[0]["argv"] == ["--clusters=foreigncluster", "12345"]
     assert not (
         Path(request["settings"]["COMPUTEMCP_STATE_DIR"]) / "jobid"
     ).exists()
+    assert not (
+        Path(request["settings"]["COMPUTEMCP_STATE_DIR"]) / "cluster"
+    ).exists()
+
+    # If the best-effort cancel fails, the result stays inconclusive with the
+    # parsed identity and explicit unproven-cancel evidence for the gateway.
+    scheduler.reset_log()
+    scheduler.set_behavior(
+        "sbatch", stdout="12345;foreigncluster\n", exit_code=0
+    )
+    scheduler.set_behavior(
+        "scancel", stdout="", stderr="scancel: error: denied\n", exit_code=1
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "cluster_mismatch"
+    rec = result["records"][0]
+    assert rec["scheduler_id"] == "12345"
+    assert rec["cluster"] == "foreigncluster"
+    assert rec["cancel_attempted"] is True
+    assert rec["cancel_requested"] is False
+    assert rec["cancel_status"] == "rejected"
+    assert rec["cancel_code"] == "cancel_rejected"
+    assert rec["cancel_unproven"] is True
+    assert rec["charged"] is True
 
     scheduler.reset_log()
     scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)

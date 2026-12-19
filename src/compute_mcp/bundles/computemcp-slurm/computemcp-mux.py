@@ -334,6 +334,26 @@ def build_helper_environment():
                     "%s must be a colon-separated absolute path"
                     % HELPER_PATH_ENV
                 )
+            try:
+                st = os.stat(part)
+            except OSError:
+                raise ValueError(
+                    "%s must reference existing directories" % HELPER_PATH_ENV
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(
+                    "%s must reference existing directories" % HELPER_PATH_ENV
+                )
+            if st.st_uid not in (0, os.getuid()):
+                raise ValueError(
+                    "%s directories must be owned by the current user or root"
+                    % HELPER_PATH_ENV
+                )
+            if st.st_mode & 0o022:
+                raise ValueError(
+                    "%s directories must not be group or world writable"
+                    % HELPER_PATH_ENV
+                )
         env[HELPER_PATH_ENV] = site_path
     slurm_conf = os.environ.get(HELPER_SLURM_CONF_ENV)
     if slurm_conf is not None:
