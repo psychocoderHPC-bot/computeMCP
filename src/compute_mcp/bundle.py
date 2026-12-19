@@ -3716,13 +3716,23 @@ class TransportClient:
             return _reject("operator_action_required", status="unavailable")
         except _RequestRejected as exc:
             return _reject(exc.code, status=exc.status)
-        deadline = (
-            timeout
-            if timeout is not None
-            else self._timeout
-            if self._timeout is not None
-            else 15.0
-        )
+        if timeout is not None:
+            deadline = timeout
+        elif self._timeout is not None:
+            deadline = self._timeout
+        else:
+            # Match the mux/helper lifecycle contract instead of the old 15 s
+            # generic transport default: a valid timeout_s gets its 5 s grace,
+            # and an absent timeout falls back to the 900 s lifecycle budget
+            # plus grace (905 s).
+            request_timeout_s = request.timeout_s
+            if (
+                type(request_timeout_s) is int
+                and 1 <= request_timeout_s <= 7200
+            ):
+                deadline = min(7205.0, float(request_timeout_s) + 5.0)
+            else:
+                deadline = 905.0
         return await self._dispatch(
             target,
             request.op,

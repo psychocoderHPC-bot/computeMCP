@@ -971,3 +971,119 @@ async def test_old_helper_capability_fails_closed_without_numeric_cancel(
             await client.close()
     finally:
         await gw.stop()
+
+
+async def test_managed_observe_cancel_forward_lifecycle_timeout(tmp_path):
+    raw = _two_target_raw()
+    transport = ScriptedManagedTransport()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    try:
+        client = await _client(gw)
+        try:
+            resp = await _submit(client, "rosi", "observe-cancel-deadline")
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            record = gw.job_store.load_record(job_id)
+            transport.observe_result = lambda target, kwargs: _result(
+                "ok",
+                "ok",
+                [
+                    _binding_row(
+                        target,
+                        kwargs,
+                        state="PENDING",
+                        scheduler_id=record.slurm_job_id,
+                        job_name=f"computemcp-{record.job_id}",
+                        comment=record.correlation_token,
+                    )
+                ],
+            )
+            await gw.poll_jobs_once()
+            observe_calls = [
+                kwargs
+                for kwargs in transport.ops("OBSERVE", "rosi")
+                if kwargs.get("scheduler_id") is not None
+            ]
+            assert observe_calls
+            for kwargs in observe_calls:
+                assert 25.0 <= kwargs["timeout"] <= 905.0
+            assert observe_calls[-1]["timeout"] == 905.0
+
+            cancelled = await client.post(
+                f"/v1/jobs/{job_id}/cancel", headers=_auth()
+            )
+            assert cancelled.status == 200, await cancelled.text()
+            cancel_calls = transport.ops("CANCEL", "rosi")
+            assert cancel_calls
+            assert cancel_calls[-1]["timeout"] == 905.0
+        finally:
+            await client.close()
+    finally:
+        await gw.stop()
+
+
+async def test_managed_observe_cancel_lifecycle_fallback_timeout(tmp_path):
+    class _LifecycleOnlyManagedTransport(ScriptedManagedTransport):
+        observe_job = None
+        cancel_job = None
+
+        def __init__(self):
+            super().__init__()
+            self.lifecycle_calls: list[tuple[str, object, object]] = []
+
+        async def lifecycle(self, target, request, *, timeout=None):
+            self.lifecycle_calls.append(
+                (request.op, request.timeout_s, timeout)
+            )
+            if request.op == "OBSERVE":
+                row = _binding_row(
+                    target,
+                    {
+                        "scheduler_id": request.scheduler_id,
+                        "managed_job_id": request.managed_job_id,
+                        "correlation_token": request.correlation_token,
+                        "partition": request.partition,
+                        "cluster": request.cluster,
+                        "site_user": request.site_user,
+                    },
+                    state="PENDING",
+                    source="squeue",
+                )
+                return _result("ok", "ok", [row])
+            if request.op == "CANCEL":
+                return _result(
+                    "ok",
+                    "cancel_requested",
+                    [{"scheduler_id": request.scheduler_id}],
+                )
+            return _result("ok", "ok", ())
+
+    raw = _two_target_raw()
+    transport = _LifecycleOnlyManagedTransport()
+    gw = await _new_gateway(tmp_path, raw, transport)
+    try:
+        client = await _client(gw)
+        try:
+            resp = await _submit(client, "rosi", "lifecycle-fallback-deadline")
+            assert resp.status == 200, await resp.text()
+            job_id = (await resp.json())["job_id"]
+            await gw.poll_jobs_once()
+            observes = [
+                call for call in transport.lifecycle_calls if call[0] == "OBSERVE"
+            ]
+            assert observes
+            assert observes[-1] == ("OBSERVE", None, 905.0)
+
+            cancelled = await client.post(
+                f"/v1/jobs/{job_id}/cancel", headers=_auth()
+            )
+            assert cancelled.status == 200, await cancelled.text()
+            cancels = [
+                call for call in transport.lifecycle_calls if call[0] == "CANCEL"
+            ]
+            assert cancels
+            assert cancels[-1] == ("CANCEL", None, 905.0)
+        finally:
+            await client.close()
+    finally:
+        await gw.stop()

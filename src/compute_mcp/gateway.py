@@ -2954,11 +2954,15 @@ class Gateway:
         else:
             records_list = list(records)
         records = records_list
-        active = [
-            record
-            for record in records
-            if record.state != jobcore.TERMINAL and getattr(record, "charged", True)
-        ]
+        active: list[Any] = []
+        for record in records:
+            if record.state == jobcore.TERMINAL:
+                continue
+            if not getattr(record, "charged", True):
+                # Mirror admission: an active-but-uncharged record is state
+                # corruption and must fail closed instead of looking free.
+                return {"unavailable": True, "code": "state_inconsistent"}
+            active.append(record)
         result: dict[str, Any] = {}
         from .slurm_policy import queue_access
 
@@ -2987,6 +2991,8 @@ class Gateway:
                     for record in active
                     if record.kind == "private"
                     and record.owner_client_id == principal
+                    and record.target == plan.target
+                    and getattr(record, "schema_version", 0) == 4
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -3054,6 +3060,14 @@ class Gateway:
                 for record in active:
                     if record.target in members or getattr(record, "pool_id", None) == pool_id:
                         if getattr(record, "legacy", False) or getattr(record, "resources", None) is None:
+                            unpriced = True
+                            break
+                        if (
+                            record.target in members
+                            and getattr(record, "pool_id", None) != pool_id
+                        ):
+                            # A pool member whose record points at another
+                            # pool is inconsistent state; admission blocks it.
                             unpriced = True
                             break
                         if (
@@ -3343,6 +3357,24 @@ class Gateway:
         if value != value or value <= 0:
             value = 900.0
         return max(1, min(7200, int(value)))
+
+    LIFECYCLE_DEFAULT_TIMEOUT_S = 900
+    LIFECYCLE_TIMEOUT_GRACE_S = 5.0
+
+    @classmethod
+    def _managed_lifecycle_timeouts(
+        cls, target: TargetConfig | None = None
+    ) -> tuple[int, float]:
+        """Return (helper budget, client deadline) for OBSERVE/CANCEL.
+
+        The OBSERVE/CANCEL protocol does not carry an explicit ``timeout_s``
+        field, so the helper always applies its 900 s lifecycle default and
+        the mux grants a 5 s grace.  Gateway callers must use the resulting
+        905 s deadline instead of the old 15 s transport default.
+        """
+        timeout_s = int(cls.LIFECYCLE_DEFAULT_TIMEOUT_S)
+        deadline = float(timeout_s) + float(cls.LIFECYCLE_TIMEOUT_GRACE_S)
+        return timeout_s, deadline
 
     def _managed_settings_factory(self, record, plan):
         target = self.config.targets.get(record.target)
@@ -4291,6 +4323,9 @@ class Gateway:
         request_id = "observe-binding-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
         fields.update(self._accounting_lookback_fields(target_cfg))
+        _observe_timeout_s, observe_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):
@@ -4300,7 +4335,7 @@ class Gateway:
                         request_id=request_id,
                         scheduler_id=None,
                         plan_digest=record.plan_digest,
-                        timeout=25.0,
+                        timeout=observe_deadline,
                         **fields,
                     )
                 except TypeError:
@@ -4320,7 +4355,7 @@ class Gateway:
                         scheduler_id=None,
                         **fields,
                     ),
-                    timeout=25.0,
+                    timeout=observe_deadline,
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
@@ -4376,6 +4411,9 @@ class Gateway:
         transport = self._slurm_transport()
         request_id = "observe-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
+        _observe_timeout_s, observe_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
         try:
             observe = getattr(transport, "observe_job", None)
             if callable(observe):
@@ -4385,6 +4423,7 @@ class Gateway:
                         request_id=request_id,
                         scheduler_id=record.slurm_job_id,
                         plan_digest=record.plan_digest,
+                        timeout=observe_deadline,
                         **fields,
                     )
                 except TypeError:
@@ -4408,6 +4447,7 @@ class Gateway:
                         scheduler_id=record.slurm_job_id,
                         **fields,
                     ),
+                    timeout=observe_deadline,
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
@@ -4480,6 +4520,9 @@ class Gateway:
             )
         request_id = "cancel-" + uuid.uuid4().hex
         fields = self._lifecycle_binding_fields(expectation)
+        _cancel_timeout_s, cancel_deadline = self._managed_lifecycle_timeouts(
+            target_cfg
+        )
         try:
             cancel = getattr(transport, "cancel_job", None)
             if callable(cancel):
@@ -4489,6 +4532,7 @@ class Gateway:
                         request_id=request_id,
                         scheduler_id=record.slurm_job_id,
                         plan_digest=record.plan_digest,
+                        timeout=cancel_deadline,
                         **fields,
                     )
                 except TypeError:
@@ -4510,6 +4554,7 @@ class Gateway:
                         scheduler_id=record.slurm_job_id,
                         **fields,
                     ),
+                    timeout=cancel_deadline,
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
@@ -6227,48 +6272,57 @@ class Gateway:
         ``target-connect`` (legacy target) to establish a fresh one.
         """
         self._deny_alias_operation(name, client, "refresh")
-        target = self._target(name)
-        if self._route_only_slurm_target(target):
-            if overrides and self._policy_enabled_target(name):
-                raise PolicyError(
-                    "invalid_request",
-                    "overrides are not permitted on refresh for a managed target",
-                )
-            # Route-only refresh: keep the existing authenticated route and
-            # reattach ready jobs.  It never scancels, so private and shared
-            # jobs survive.  Replacing a shared job is a separate explicit
-            # operator action.
-            if self._is_multijob(target):
-                self._ensure_jobs()
-            try:
-                self._require_live_route(name, "refresh")
-            except TunnelError as exc:
-                if self._policy_enabled_target(name):
-                    raise PolicyError("route_closed", str(exc)) from exc
-                raise
-            if self._is_multijob(target):
-                await self._reattach_ready_jobs(name)
-            result = self.public_status(name, client=client)
-            if self._is_multijob(target):
-                shared = self._active_shared_record(name)
-                if shared is not None:
-                    visible = (
-                        client is None
-                        or not self._policy_enabled_target(name)
-                        or self._job_record_visible(client, shared)
-                    )
-                    result["shared_job_id"] = shared.job_id if visible else None
-                else:
-                    result["shared_job_id"] = None
-            return result
-        if self._policy_enabled_target(name) and overrides:
-            self._managed_plan(
-                name,
-                client,
-                overrides=overrides,
-                mode="preview",
-            )
         async with self._lock(name):
+            # Re-read the target and re-check the operator-only route gate
+            # under the target lock so a concurrent apply_config that turns it
+            # into a route-only target cannot slip past the HTTP pre-check.
+            target = self._target(name)
+            if (
+                self._operator_only_route_target(target)
+                and client is not None
+                and not getattr(client, "is_admin", False)
+            ):
+                raise web.HTTPForbidden(text="forbidden")
+            if self._route_only_slurm_target(target):
+                if overrides and self._policy_enabled_target(name):
+                    raise PolicyError(
+                        "invalid_request",
+                        "overrides are not permitted on refresh for a managed target",
+                    )
+                # Route-only refresh: keep the existing authenticated route and
+                # reattach ready jobs.  It never scancels, so private and shared
+                # jobs survive.  Replacing a shared job is a separate explicit
+                # operator action.
+                if self._is_multijob(target):
+                    self._ensure_jobs()
+                try:
+                    self._require_live_route(name, "refresh")
+                except TunnelError as exc:
+                    if self._policy_enabled_target(name):
+                        raise PolicyError("route_closed", str(exc)) from exc
+                    raise
+                if self._is_multijob(target):
+                    await self._reattach_ready_jobs(name)
+                result = self.public_status(name, client=client)
+                if self._is_multijob(target):
+                    shared = self._active_shared_record(name)
+                    if shared is not None:
+                        visible = (
+                            client is None
+                            or not self._policy_enabled_target(name)
+                            or self._job_record_visible(client, shared)
+                        )
+                        result["shared_job_id"] = shared.job_id if visible else None
+                    else:
+                        result["shared_job_id"] = None
+                return result
+            if self._policy_enabled_target(name) and overrides:
+                self._managed_plan(
+                    name,
+                    client,
+                    overrides=overrides,
+                    mode="preview",
+                )
             runtime = self.runtimes[name]
             # Validate/resolve first.  A bad override must raise for a healthy
             # target without touching the tunnel, state or allocation.
@@ -6848,27 +6902,40 @@ class Gateway:
         result["warning"] = message
         return result
 
-    async def stop_target(self, name: str) -> dict:
-        self._deny_alias_operation(name, None, "stop")
-        target = self._target(name)
-        if self._is_multijob(target):
-            # Slurm teardown detaches the route; cancellation is a job operation.
-            await self._detach_managed_jobs_for_target(name)
-            async with self._lock(name):
+    async def stop_target(
+        self, name: str, *, client: Client | None = None
+    ) -> dict:
+        self._deny_alias_operation(name, client, "stop")
+        async with self._lock(name):
+            # Re-read config and re-check the operator-only route gate before
+            # any teardown mutation; a concurrent apply_config reload cannot
+            # promote the target to route-only after the HTTP pre-check.
+            target = self._target(name)
+            if (
+                self._operator_only_route_target(target)
+                and client is not None
+                and not getattr(client, "is_admin", False)
+            ):
+                raise web.HTTPForbidden(text="forbidden")
+            multijob = self._is_multijob(target)
+            if multijob:
+                # Slurm teardown detaches the route; cancellation is a job
+                # operation.
+                await self._detach_managed_jobs_for_target(name)
                 await self._stop_locked(name)
-            await self.backend.disconnect(name)
+            else:
+                # Explicit stop and shutdown must still tear down local state
+                # if the remote allocation cannot be released.
+                try:
+                    await self._run_close_command(name)
+                except Exception as exc:  # noqa: BLE001 - best-effort stop boundary
+                    log.warning("target %s: close_command failed: %s", name, exc)
+                await self._stop_locked(name)
+        await self.backend.disconnect(name)
+        if multijob:
             await self._disconnect_jobs_for_target(name)
             await self.sessions.close_for_target(name, reason="target stopped")
             return self.public_status(name)
-        async with self._lock(name):
-            # Explicit stop and shutdown must still tear down local state if
-            # the remote allocation cannot be released.
-            try:
-                await self._run_close_command(name)
-            except Exception as exc:  # noqa: BLE001 - best-effort stop boundary
-                log.warning("target %s: close_command failed: %s", name, exc)
-            await self._stop_locked(name)
-        await self.backend.disconnect(name)
         await self.sessions.close_for_target(name, reason="target stopped")
         return self.runtimes[name].public(self.sessions.count_for_target(name))
 
@@ -9135,7 +9202,10 @@ class Gateway:
         """Reject a canonical queue-local environment flow on an old helper."""
         target = self.config.targets.get(name)
         if target is None:
-            return
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
         helper = await self._transport_capability_dict(target)
         if not self._helper_supports(helper, "environment_support"):
             raise PolicyError(
@@ -9150,7 +9220,10 @@ class Gateway:
         """Reject a new canonical build when the helper lacks manifest v2."""
         target = self.config.targets.get(name)
         if target is None:
-            return
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
         helper = await self._transport_capability_dict(target)
         if not self._helper_supports(helper, "build_manifest_v2"):
             raise PolicyError(
@@ -9163,7 +9236,10 @@ class Gateway:
         """Require explicit stdout/stderr separation for typed outcomes."""
         target = self.config.targets.get(name)
         if target is None:
-            return
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
         helper = await self._transport_capability_dict(target)
         if not self._helper_supports(helper, "stdout_stderr_separated"):
             raise PolicyError(
@@ -9454,6 +9530,18 @@ class Gateway:
                 self._require_http_target_access(client, name)
             else:
                 client.require_target(name)
+        else:
+            # Authorize the alias selector before parsing the body so an
+            # ungranted alias returns the same non-enumerating 404 as an
+            # unknown target, even when the body itself is malformed.
+            self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind="private",
+                mode="preview",
+                operation="preview",
+            )
         if is_alias or (
             name in self.config.targets and self._policy_enabled_target(name)
         ):
@@ -9545,7 +9633,7 @@ class Gateway:
         target_cfg = self.config.targets.get(name)
         if self._operator_only_route_target(target_cfg) and not client.is_admin:
             raise web.HTTPForbidden(text="forbidden")
-        return web.json_response(await self.stop_target(name))
+        return web.json_response(await self.stop_target(name, client=client))
 
     # -- route/job HTTP endpoints -----------------------------------------
     async def h_target_open(self, request: web.Request) -> web.Response:
@@ -9679,6 +9767,17 @@ class Gateway:
                 client.require_target(name)
                 if name not in self.config.targets:
                     raise web.HTTPNotFound(text="unknown target")
+        else:
+            # Authorize the alias selector before body validation so an
+            # ungranted alias is not distinguishable from an unknown target.
+            self._resolve_alias_selector(
+                snapshot,
+                client,
+                name,
+                kind="private",
+                mode="submit",
+                operation="submit",
+            )
         if is_alias or (
             name in self.config.targets and self._policy_enabled_target(name)
         ):

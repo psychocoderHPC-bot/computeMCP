@@ -2385,3 +2385,39 @@ def test_managed_submission_only_sbatch_option_rejected_at_preview(option):
         )
     assert option in excinfo.value.safe_message
     assert "managed renderer" in excinfo.value.safe_message
+
+
+def test_host_home_and_clean_home_rotate_policy_revision_and_deployment_digest():
+    _cfg, snapshot, target = _fixture()
+    profile = snapshot.targets["rosi"].queues["gpu-v100"]
+    base_identity = deployment_identity_for(target, profile, "development")
+    base_digest = deployment_digest_for(target, profile, "development")
+    assert base_identity["host_home"] is None
+    assert base_identity["clean_home"] is None
+
+    rotated_container = dataclasses.replace(
+        CONTAINER, host_home="/scratch/operator/rotated-host-home"
+    )
+    host_target = _make_target(container=rotated_container)
+    _cfg_host, snap_host, _ = _fixture(target=host_target)
+    host_identity = deployment_identity_for(
+        host_target, profile, "development"
+    )
+    host_digest = deployment_digest_for(host_target, profile, "development")
+    assert snap_host.revision != snapshot.revision
+    assert host_digest != base_digest
+    assert host_identity["host_home"] == "/scratch/operator/rotated-host-home"
+
+    clean_target = _with_target_field(
+        _make_target(), clean_home="work/clean"
+    )
+    _cfg_clean, snap_clean, _ = _fixture(target=clean_target)
+    clean_identity = deployment_identity_for(
+        clean_target, profile, "development"
+    )
+    clean_digest = deployment_digest_for(clean_target, profile, "development")
+    assert snap_clean.revision != snapshot.revision
+    assert snap_clean.revision != snap_host.revision
+    assert clean_digest != base_digest
+    assert clean_digest != host_digest
+    assert clean_identity["clean_home"] == "work/clean"

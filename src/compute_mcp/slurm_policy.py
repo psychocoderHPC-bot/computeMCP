@@ -1116,6 +1116,7 @@ def _canonical_target_base(target: TargetConfig) -> dict[str, Any]:
                 "storage_root": container.storage_root,
                 "image": container.image,
                 "gpus": list(container.gpus),
+                "host_home": container.host_home,
                 "sandbox": container.sandbox,
                 "build_location": container.build_location,
             }
@@ -1124,6 +1125,7 @@ def _canonical_target_base(target: TargetConfig) -> dict[str, Any]:
         ),
         "container_user": target.container_user,
         "home_base": target.home_base,
+        "clean_home": target.clean_home,
         "root_mode": target.root_mode,
         "environment_recipes": {
             name: _canonical_recipe(recipe)
@@ -3793,16 +3795,10 @@ def deployment_identity_for(
         root_mode=eff_root,
         container_user=eff_user,
     )
-    runtime = (
-        target_config.container.runtime
-        if target_config.container is not None
-        else None
-    )
-    storage_root = (
-        target_config.container.storage_root
-        if target_config.container is not None
-        else None
-    )
+    container = target_config.container
+    runtime = container.runtime if container is not None else None
+    storage_root = container.storage_root if container is not None else None
+    host_home = container.host_home if container is not None else None
     identity = {
         "target": target_config.name,
         "queue": profile.name,
@@ -3825,6 +3821,8 @@ def deployment_identity_for(
         "host_key_sha256": env.host_key_sha256,
         "runtime": runtime,
         "storage_root": storage_root,
+        "host_home": host_home,
+        "clean_home": target_config.clean_home,
         "home_base": resolved_home,
         "recipe_build_revision": revision,
     }

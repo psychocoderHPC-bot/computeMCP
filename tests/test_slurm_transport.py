@@ -3638,3 +3638,56 @@ async def test_transport_estimate_diagnostics_and_stdout_only_ack(
     submit = await client.lifecycle(target, _submit("rem12-submit"))
     assert submit.status == "inconclusive"
     assert submit.code == "submit_ack_malformed"
+
+
+async def test_lifecycle_default_deadline_matches_mux_900_905(tmp_path):
+    seen: list[tuple[str, object, object]] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        payload = json.loads(stdin.decode("utf-8"))
+        seen.append((payload["op"], payload.get("timeout_s"), timeout))
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(
+                code="ok",
+                records=[BINDING_RECORD],
+                parser_version="squeue-binding-v3",
+                remote_cost=1,
+            ),
+            stderr=b"",
+        )
+
+    target = _target(Path("/tmp"), deploy_dir="/scratch/agent/bundle")
+    client = SlurmOpsTransport(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    observed = await client.observe_job(
+        target,
+        request_id="observe-default-deadline",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        plan_digest=PLAN_DIGEST,
+        correlation_token="tok-abc123",
+    )
+    assert observed.status == "ok", observed
+    assert seen[-1] == ("OBSERVE", None, 905.0)
+
+    cancelled = await client.cancel_job(
+        target,
+        request_id="cancel-default-deadline",
+        managed_job_id="job-1",
+        scheduler_id="55555",
+        plan_digest=PLAN_DIGEST,
+        correlation_token="tok-abc123",
+    )
+    assert cancelled.status == "ok", cancelled
+    assert seen[-1] == ("CANCEL", None, 905.0)
+
+    explicit = _submit(request_id="submit-explicit-deadline", timeout_s=17)
+    explicit_result = await client.lifecycle(target, explicit)
+    assert explicit_result.status == "ok", explicit_result
+    assert seen[-1] == ("SUBMIT", 17, 22.0)

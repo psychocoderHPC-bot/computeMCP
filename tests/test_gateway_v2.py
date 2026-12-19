@@ -2629,9 +2629,19 @@ async def test_gateway_v2_shared_reuse_checks_deployment_identity_rotation(
             "/scratch/operator/computemcp-rotated"
         )
 
+    def rotate_host_home(raw):
+        raw["targets"]["rosi"]["container"]["host-home"] = (
+            "/scratch/operator/rotated-host-home"
+        )
+
+    def rotate_clean_home(raw):
+        raw["targets"]["rosi"]["clean_home"] = "work/clean-rotated"
+
     await run_case("pin", rotate_pin)
     await run_case("home", rotate_home)
     await run_case("storage", rotate_storage)
+    await run_case("host_home", rotate_host_home)
+    await run_case("clean_home", rotate_clean_home)
 
 
 async def test_gateway_v2_managed_preview_clean_home_symlink_escape(tmp_path):
@@ -3170,7 +3180,7 @@ async def test_route_only_managed_stop_refresh_operator_only_and_hidden(tmp_path
     assert gw._route_only_slurm_target(target) is True
     called = []
 
-    async def fake_stop(name):
+    async def fake_stop(name, **kwargs):
         called.append(("stop", name))
         return {"name": name, "state": "disconnected"}
 
@@ -3266,3 +3276,267 @@ async def test_operator_job_diagnose_uses_caller_principal_and_admin(tmp_path):
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_gateway_v2_stale_dispatch_rejected_after_host_home_and_clean_home_rotation(
+    tmp_path,
+):
+    async def run_case(name, mutate):
+        transport = FakeTransport()
+        env = await open_gateway(
+            tmp_path,
+            raw=gateway_raw(),
+            transport=transport,
+            admin=True,
+            state_name=f"state-stale-rot-{name}",
+        )
+        client = await http_client(env.gw, env.gw.create_app())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        original_caps = transport.capabilities
+
+        async def slow_caps(target=None):
+            started.set()
+            await release.wait()
+            return original_caps(target)
+
+        transport.capabilities = slow_caps
+        try:
+            task = asyncio.create_task(
+                client.post(
+                    "/v1/targets/rosi/sbatch",
+                    headers=auth("tok-alpaka"),
+                    json={
+                        "queue": "q-v100",
+                        "environment": "development",
+                        "request_id": f"rot-stale-{name}",
+                    },
+                )
+            )
+            await asyncio.wait_for(started.wait(), 5.0)
+            rotated = copy.deepcopy(gateway_raw())
+            mutate(rotated)
+            await env.gw.apply_config(parse_config(rotated))
+            release.set()
+            response = await task
+            assert response.status == 409, await response.text()
+            assert (await response.json())["code"] == "stale_policy"
+            assert transport.submits == []
+        finally:
+            release.set()
+            await client.close()
+            await env.gw.stop()
+
+    def rotate_host_home(raw):
+        raw["targets"]["rosi"]["container"]["host-home"] = (
+            "/scratch/operator/rotated-host-home"
+        )
+
+    def rotate_clean_home(raw):
+        raw["targets"]["rosi"]["clean_home"] = "work/clean-rotated"
+
+    await run_case("host_home", rotate_host_home)
+    await run_case("clean_home", rotate_clean_home)
+
+
+async def test_gateway_v2_preview_pool_fails_closed_on_uncharged_and_mismatched_pool(
+    tmp_path,
+):
+    raw = gateway_raw()
+    env = await open_gateway(
+        tmp_path, raw=raw, admin=True, state_name="state-pool-uncharged"
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        uncharged = jobcore.JobRecord(
+            job_id="job-" + "d" * 32,
+            request_id="uncharged-active",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            state=jobcore.PENDING,
+            charged=False,
+            pool_id="rosi-site",
+            partition="gpu-v100-int",
+            queue="q-v100",
+            environment="development",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=12, memory_mib=75000
+            ),
+            walltime_minutes=120,
+        )
+        env.gw.job_store.save_record(uncharged)
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert preview.status == 200, await preview.text()
+        body = await preview.json()
+        assert body["quota_available"] is False
+        assert body["quota_remaining"] == {
+            "unavailable": True,
+            "code": "state_inconsistent",
+        }
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    env2 = await open_gateway(
+        tmp_path, raw=raw, admin=True, state_name="state-pool-mismatch"
+    )
+    client2 = await http_client(env2.gw, env2.gw.create_app())
+    try:
+        mismatch = jobcore.JobRecord(
+            job_id="job-" + "e" * 32,
+            request_id="mismatched-pool",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            state=jobcore.PENDING,
+            charged=True,
+            pool_id="other-pool",
+            partition="gpu-v100-int",
+            queue="q-v100",
+            environment="development",
+            resources=ResourceVector(
+                nodes=1, gpus=1, cpus=12, memory_mib=75000
+            ),
+            walltime_minutes=120,
+        )
+        env2.gw.job_store.save_record(mismatch)
+        preview = await client2.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert preview.status == 200, await preview.text()
+        body = await preview.json()
+        assert body["quota_available"] is False
+        assert body["quota_remaining"]["pool"]["unavailable"] is True
+    finally:
+        await client2.close()
+        await env2.gw.stop()
+
+
+async def test_gateway_v2_refresh_stop_revalidate_operator_gate_after_reload(
+    tmp_path,
+):
+    raw_a = {
+        "config-version": 2,
+        "targets": {
+            "site": {
+                "ssh_targets": ["site"],
+                "user": "site-login",
+                "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "host_key_check": "off",
+                "transport": "direct",
+                "container": {
+                    "runtime": "docker",
+                    "storage-root": "/tmp/site",
+                    "image": "docker://ubuntu:24.04",
+                },
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {"site": {"max-jobs": 1}},
+            },
+            "admin": {"token": "admin-token", "admin": True, "access": {}},
+        },
+    }
+    raw_b = {
+        "config-version": 2,
+        "resource_pools": {
+            "pool": {
+                "max-active-jobs": 4,
+                "max-total-nodes": 4,
+                "max-total-gpus": 4,
+                "max-total-cpus": 16,
+                "max-total-memory": "64000M",
+                "max-submissions-per-minute": 10,
+                "max-inspections-per-minute": 30,
+                "max-tests-per-minute": 4,
+            }
+        },
+        "targets": {
+            "site": {
+                "ssh_targets": ["site"],
+                "user": "site-login",
+                "container_user": "ubuntu",
+                "client_key": "/home/operator/.ssh/computemcp",
+                "route_host_key_sha256": PIN_A,
+                "host_key_check": "on",
+                "job_transport": "mux",
+                "home_base": HOME_BASE,
+                "root_mode": "fakeroot",
+                "container": {
+                    "runtime": "apptainer",
+                    "storage-root": STORAGE_ROOT,
+                    "image": "docker://ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                    "build-location": "login",
+                },
+                "slurm": {
+                    "resource-pool": "pool",
+                    "sbatch": {"ntasks-per-node": 1},
+                    "srun": {"ntasks-per-node": 1},
+                },
+                "queues": {"q-stub": {}},
+            }
+        },
+        "clients": {
+            "ci": {
+                "token": "ci-token",
+                "access": {
+                    "site": {
+                        "max-jobs": 1,
+                        "queues": {"q-stub": {}},
+                    }
+                },
+            },
+            "admin": {"token": "admin-token", "admin": True, "access": {}},
+        },
+    }
+
+    for action in ("refresh", "stop"):
+        gw = Gateway(
+            parse_config(copy.deepcopy(raw_a)),
+            state_root=tmp_path / f"state-race-{action}",
+        )
+        original_stop_locked = gw._stop_locked
+        touched = []
+
+        async def record_stop_locked(name, *, _orig=original_stop_locked):
+            touched.append(("stop_locked", name))
+            await _orig(name)
+
+        gw._stop_locked = record_stop_locked  # type: ignore[assignment]
+        client = await http_client(gw, gw.create_app())
+        lock = gw._lock("site")
+        await lock.acquire()
+        try:
+            task = asyncio.create_task(
+                client.post(
+                    f"/v1/targets/site/{action}",
+                    headers=auth("ci-token"),
+                    json={},
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            await gw.apply_config(parse_config(copy.deepcopy(raw_b)))
+            lock.release()
+            response = await task
+            assert response.status == 403, (action, await response.text())
+            assert touched == []
+        finally:
+            if lock.locked():
+                lock.release()
+            gw._stop_locked = original_stop_locked  # type: ignore[assignment]
+            await client.close()
+            await gw.stop()

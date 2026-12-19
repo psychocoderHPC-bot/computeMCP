@@ -936,3 +936,155 @@ async def test_retargeted_alias_jobs_use_stored_schema4_identity_gateway(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_alias_preview_preset_slots_filter_physical_target_and_schema4(
+    tmp_path,
+):
+    import dataclasses
+
+    raw = gateway_raw()
+    raw["clients"]["restricted"]["access"]["rosi"]["max-jobs"] = 10
+    raw["clients"]["restricted"]["access"]["rosi"]["queues"]["q-v100"][
+        "max-jobs"
+    ] = 10
+    env, _ = await open_alias_gateway(tmp_path, raw=raw)
+    policy = install_presets(
+        env.gw,
+        grants={
+            ("restricted", "rosi-short"): 3,
+            ("restricted", "rosi-open-short"): 1,
+            ("restricted", "rosi-bare"): 1,
+        },
+    )
+    assert policy.get_grant("restricted", "rosi-short").max_jobs == 3
+    gw = env.gw
+    valid = dataclasses.replace(
+        _synthetic_preset_record(job_id="job-" + "a" * 32),
+        pool_id="rosi-site",
+    )
+    phantom_schema3 = SimpleNamespace(
+        job_id="job-" + "b" * 32,
+        request_id="req-b",
+        owner_client_id="restricted",
+        owner_bucket="restricted",
+        target="rosi",
+        kind="private",
+        state=jobcore.PENDING,
+        charged=True,
+        schema_version=3,
+        preset_alias="rosi-short",
+        selector="rosi-short",
+        queue="q-v100",
+        environment="development",
+        partition="gpu-v100-int",
+        pool_id="rosi-site",
+        resources=ResourceVector(
+            nodes=1, gpus=1, cpus=12, memory_mib=75000
+        ),
+        legacy=False,
+        slurm_job_id=None,
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    phantom_other_target = SimpleNamespace(
+        job_id="job-" + "c" * 32,
+        request_id="req-c",
+        owner_client_id="restricted",
+        owner_bucket="restricted",
+        target="other",
+        kind="private",
+        state=jobcore.PENDING,
+        charged=True,
+        schema_version=4,
+        preset_alias="rosi-short",
+        selector="rosi-short",
+        queue="q-v100",
+        environment="development",
+        partition="gpu-v100-int",
+        pool_id=None,
+        resources=None,
+        legacy=False,
+        slurm_job_id=None,
+        created_at=2.0,
+        updated_at=2.0,
+    )
+    store = FakeStore([valid, phantom_schema3, phantom_other_target])
+    gw.job_store = store
+    gw.jobs = SimpleNamespace()
+    client = await http_client(gw, gw.create_app())
+    try:
+        preview = await client.post(
+            "/v1/targets/rosi-short/preview",
+            headers=auth("tok-restricted"),
+            json={},
+        )
+        assert preview.status == 200, await preview.text()
+        body = await preview.json()
+        expected = {
+            "alias": "rosi-short",
+            "max_jobs": 3,
+            "used": 1,
+            "remaining": 2,
+        }
+        assert body["quota_remaining"]["preset_slots"] == expected
+        assert body["budgets"]["preset_slots"] == expected
+        assert body["quota_available"] is True
+
+        # The gateway preview matches the durable jobs usage report filters.
+        report = jobcore.usage_report(
+            gw._policy_snapshot(),
+            store.scan(),
+            "restricted",
+            "rosi",
+        )
+        assert report["preset_slots"]["rosi-short"] == expected
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_ungranted_alias_malformed_body_is_non_enumerating_404(tmp_path):
+    env, _ = await open_alias_gateway(tmp_path)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        for endpoint, raw_body in (
+            ("preview", b"{not-json"),
+            ("sbatch", b"{not-json"),
+            ("preview", b'{"queue": 123}'),
+            ("sbatch", b'{"set": "not-an-object"}'),
+        ):
+            responses = {}
+            for selector in ("rosi-ungranted", "ghost-short"):
+                resp = await client.post(
+                    f"/v1/targets/{selector}/{endpoint}",
+                    headers={
+                        **auth("tok-restricted"),
+                        "Content-Type": "application/json",
+                    },
+                    data=raw_body,
+                )
+                payload = await resp.json()
+                responses[selector] = (
+                    resp.status,
+                    payload.get("code"),
+                    payload.get("message"),
+                )
+            assert responses["rosi-ungranted"] == (404, "not_found",
+                "the requested object is not available"), responses
+            assert responses["ghost-short"] == responses["rosi-ungranted"], (
+                endpoint,
+                raw_body,
+                responses,
+            )
+
+        # An authorized alias still validates its body normally (400).
+        malformed = await client.post(
+            "/v1/targets/rosi-short/preview",
+            headers=auth("tok-restricted"),
+            json={"queue": 123},
+        )
+        assert malformed.status == 400, await malformed.text()
+    finally:
+        await client.close()
+        await env.gw.stop()

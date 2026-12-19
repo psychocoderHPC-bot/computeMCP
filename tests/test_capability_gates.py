@@ -505,3 +505,35 @@ def test_test_only_result_parser_version_mismatch_is_unsupported():
     )
     assert rejected.status == "unsupported"
     assert rejected.diagnostics[0]["code"] == "unsupported_capability"
+
+
+async def test_capability_helpers_fail_closed_after_target_removed_reload(tmp_path):
+    import dataclasses
+
+    deploy_dir = _deploy_dir(tmp_path)
+    cfg = _target_config(tmp_path, deploy_dir)
+    transport = SlurmOpsTransport(
+        cfg.targets["rosi"],
+        helper_runner=_noop_runner,
+        deploy_dir=str(deploy_dir),
+    )
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        await gw.apply_config(dataclasses.replace(cfg, targets={}))
+        plan = SimpleNamespace(environment="development")
+        for call in (
+            gw._require_environment_support("rosi", plan),
+            gw._require_build_manifest_support("rosi", plan),
+            gw._require_stdout_stderr_capability("rosi"),
+        ):
+            with pytest.raises(PolicyError) as excinfo:
+                await call
+            assert excinfo.value.code in {
+                "stale_policy",
+                "unsupported",
+                "unsupported_capability",
+            }
+    finally:
+        await gw.stop()
