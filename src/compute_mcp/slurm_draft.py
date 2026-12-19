@@ -1167,6 +1167,7 @@ def _v2_queue_environment_digest(env: object) -> dict[str, object]:
         "root_mode": getattr(env, "root_mode", None),
         "clean_image": getattr(env, "clean_image", None),
         "image_digest": getattr(env, "image_digest", None),
+        "build_revision": getattr(env, "build_revision", None),
         "nodes": getattr(env, "nodes", None),
         "gpus_per_node": getattr(env, "gpus_per_node", None),
         "cpus_per_node": getattr(env, "cpus_per_node", None),
@@ -1198,6 +1199,7 @@ def _v2_source_policy_payload(
         if isinstance(queue, QueueProfile):
             queues[name] = {
                 "stub": False,
+                "name": getattr(queue, "name", name),
                 "partition": queue.partition,
                 "association": {
                     "account": queue.association.account,
@@ -1244,6 +1246,9 @@ def _v2_source_policy_payload(
                     if queue.test is not None
                     else None
                 ),
+                "limits_explicit": sorted(
+                    getattr(queue, "limits_explicit", ()) or ()
+                ),
             }
     inspect_payload = None
     if target_policy.inspect is not None:
@@ -1277,6 +1282,7 @@ def _v2_source_policy_payload(
                 "root_mode",
                 "clean_image",
                 "image_digest",
+                "build_revision",
             )
             if getattr(recipe, attr, None) is not None
         }
@@ -1284,6 +1290,8 @@ def _v2_source_policy_payload(
         "queues": queues,
         "inspect": inspect_payload,
         "recipes": recipes,
+        "cluster_id": target_policy.cluster_id,
+        "resource_pool": target_policy.resource_pool,
         "default_queue": target_policy.default_queue,
         "shared_queue": target_policy.shared_queue,
     }
@@ -1296,6 +1304,42 @@ def _source_revision_for(
     transport = target_config.transport
     container = target_config.container
     bundle = target_config.bundle
+    slurm = getattr(target_config, "slurm", None)
+
+    def _stage_payload(stage: object | None) -> dict[str, object] | None:
+        if stage is None:
+            return None
+        return {
+            "account": getattr(stage, "account", None),
+            "options": dict(getattr(stage, "options", {}) or {}),
+            "mapping": dict(getattr(stage, "mapping", {}) or {}),
+        }
+
+    recipes_payload: dict[str, object] = {}
+    for recipe_name, recipe in sorted(
+        (getattr(target_config, "environment_recipes", {}) or {}).items()
+    ):
+        recipes_payload[recipe_name] = {
+            attr: (
+                list(getattr(recipe, attr))
+                if isinstance(getattr(recipe, attr), tuple)
+                else getattr(recipe, attr)
+            )
+            for attr in (
+                "image",
+                "gpus",
+                "sandbox",
+                "build_location",
+                "architecture",
+                "container_user",
+                "root_mode",
+                "clean_image",
+                "image_digest",
+                "build_revision",
+            )
+            if getattr(recipe, attr, None) is not None
+        }
+
     payload = {
         "name": target_config.name,
         "transport": {
@@ -1307,11 +1351,40 @@ def _source_revision_for(
         },
         "user": target_config.user,
         "container_user": target_config.container_user,
+        "client_key": target_config.client_key,
+        "client_public_key": target_config.client_public_key,
+        "agent_path": target_config.agent_path,
+        "known_hosts": target_config.known_hosts,
+        "host_key_sha256": target_config.host_key_sha256,
+        "route_host_key_sha256": target_config.route_host_key_sha256,
+        "host_key_algorithms": list(target_config.host_key_algorithms),
+        "host_key_check": target_config.host_key_check,
+        "connect_mode": target_config.connect_mode,
         "job_transport": target_config.job_transport,
         "sharing": target_config.sharing,
+        "node_info": list(target_config.node_info),
+        "agent": [
+            [str(pair[0]), str(pair[1])]
+            for pair in target_config.agent
+            if isinstance(pair, (tuple, list)) and len(pair) == 2
+        ],
+        "interactive_auth": bool(target_config.interactive_auth),
+        "provision_command": list(target_config.provision_command),
+        "provision_timeout": target_config.provision_timeout,
+        "close_command": list(target_config.close_command),
+        "close_command_timeout": target_config.close_command_timeout,
+        "connect_command": list(target_config.connect_command),
+        "connect_command_timeout": target_config.connect_command_timeout,
+        "connect_command_mode": target_config.connect_command_mode,
+        "auto_connect": bool(target_config.auto_connect),
+        "connect_backoff_initial": target_config.connect_backoff_initial,
+        "connect_backoff_max": target_config.connect_backoff_max,
         "root_mode": target_config.root_mode,
         "home_base": target_config.home_base,
         "clean_home": target_config.clean_home,
+        "login": target_config.login,
+        "idle_stop": target_config.idle_stop,
+        "native_access": bool(target_config.native_access),
         "node": (
             {
                 "cpus": target_config.node.cpus,
@@ -1332,10 +1405,23 @@ def _source_revision_for(
             if target_config.allocation is not None
             else None
         ),
+        "slurm": (
+            {
+                "sbatch": _stage_payload(getattr(slurm, "sbatch", None)),
+                "srun": _stage_payload(getattr(slurm, "srun", None)),
+                "resource_pool": getattr(slurm, "resource_pool", None),
+                "default_queue": getattr(slurm, "default_queue", None),
+                "shared_queue": getattr(slurm, "shared_queue", None),
+                "cluster_id": getattr(slurm, "cluster_id", None),
+            }
+            if slurm is not None
+            else None
+        ),
         "slurm_policy": {
             "cluster_id": target_policy.cluster_id,
             "resource_pool": target_policy.resource_pool,
             "default_queue": target_policy.default_queue,
+            "shared_queue": target_policy.shared_queue,
         },
         "container": (
             {
@@ -1362,6 +1448,7 @@ def _source_revision_for(
             if bundle is not None
             else None
         ),
+        "environment_recipes": recipes_payload,
     }
     v2_payload = _v2_source_policy_payload(target_config, target_policy)
     if v2_payload is not None:
@@ -2607,11 +2694,14 @@ def _v2_candidate_render_context(
     def _path_overlaps(candidate: str, existing: str) -> bool:
         candidate_n = candidate.rstrip("/") or "/"
         existing_n = existing.rstrip("/") or "/"
-        if candidate_n == "/" or existing_n == "/":
-            return candidate_n == existing_n
+        if candidate_n == existing_n:
+            return True
+        if candidate_n == "/":
+            return existing_n.startswith("/")
+        if existing_n == "/":
+            return candidate_n.startswith("/")
         return (
-            candidate_n == existing_n
-            or candidate_n.startswith(existing_n + "/")
+            candidate_n.startswith(existing_n + "/")
             or existing_n.startswith(candidate_n + "/")
         )
 
@@ -3703,6 +3793,56 @@ def _draft_attempt_key(principal: str, target: str, partition: str) -> str:
     ).hexdigest()
 
 
+_INCOMPLETE_PAGE_FLAGS = (
+    "incomplete",
+    "truncated",
+    "cap_exceeded",
+    "cursor_cap_exceeded",
+    "pagination_incomplete",
+    "pagination_truncated",
+    "has_more",
+    "more",
+)
+
+
+def _inspection_page_incomplete(page: object) -> bool:
+    """Return True when an inspection page explicitly signals truncation.
+
+    The inspector must not report a max-offset truncation as a complete page
+    with ``next_cursor=None``.  It may mark the page with any of the positive
+    boolean flags above, set ``complete=False``/``exhausted=False``, attach a
+    non-success ``code``, or raise a ``PolicyError``; all such cases fail
+    closed here instead of trusting partial association rows.
+    """
+    for attr in _INCOMPLETE_PAGE_FLAGS:
+        if getattr(page, attr, False) is True:
+            return True
+    if getattr(page, "complete", None) is False:
+        return True
+    if (
+        getattr(page, "exhausted", None) is False
+        and getattr(page, "next_cursor", None) is None
+    ):
+        return True
+    code = getattr(page, "code", None)
+    if isinstance(code, str) and code.strip():
+        if code.strip().lower() not in ("ok", "available", "complete"):
+            return True
+    selection = getattr(page, "selection", None)
+    if isinstance(selection, Mapping):
+        for attr in _INCOMPLETE_PAGE_FLAGS:
+            if selection.get(attr) is True:
+                return True
+        selected_code = selection.get("code")
+        if isinstance(selected_code, str) and selected_code.strip().lower() not in (
+            "ok",
+            "available",
+            "complete",
+        ):
+            return True
+    return False
+
+
 class _DraftStore:
     """Filesystem-backed draft records under ``<state_root>/drafts``."""
 
@@ -3858,6 +3998,86 @@ class _DraftStore:
             self._write_index(principal, entries)
         return entries
 
+    def _tracked_draft_ids(self) -> set[str]:
+        tracked: set[str] = set()
+        if not self.root.exists():
+            return tracked
+        for path in sorted(self.root.glob(".index-*.json")):
+            raw = _read_json(path)
+            if not isinstance(raw, Mapping):
+                continue
+            principal = raw.get("principal")
+            if not isinstance(principal, str) or not principal:
+                continue
+            entries = self._valid_entries(raw, principal)
+            if entries is None:
+                continue
+            for entry in entries:
+                tracked.add(str(entry.get("draft_id")))
+        return tracked
+
+    def _reconcile_untracked(self) -> dict[str, list[dict[str, object]]]:
+        """Merge valid draft files missing from every index into their index.
+
+        Record files are authoritative and written before the advisory index.
+        A crash or index-write failure between the two must not hide or leak a
+        valid draft; expired untracked records are still exposed here so the
+        normal per-principal prune pass removes them.
+        """
+        if not self.root.exists():
+            return {}
+        tracked = self._tracked_draft_ids()
+        additions: dict[str, list[dict[str, object]]] = {}
+        for path in sorted(self.root.glob("draft-*.json")):
+            if path.stem in tracked:
+                continue
+            payload = _read_json(path)
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("revisions"), dict)
+            ):
+                continue
+            draft_id = payload.get("draft_id")
+            principal = payload.get("principal")
+            if not isinstance(draft_id, str) or draft_id != path.stem:
+                continue
+            if not isinstance(principal, str) or not principal:
+                continue
+            try:
+                self.draft_path(draft_id)
+            except PolicyError:
+                continue
+            additions.setdefault(principal, []).append(
+                self._entry_for_record(payload)
+            )
+            tracked.add(draft_id)
+        reconciled: dict[str, list[dict[str, object]]] = {}
+        for principal, extra in additions.items():
+            entries = self._load_index(principal)
+            if entries is None:
+                entries = self._rebuild_index(principal)
+            else:
+                positions = {
+                    str(entry.get("draft_id")): index
+                    for index, entry in enumerate(entries)
+                }
+                changed = False
+                for item in extra:
+                    did = str(item.get("draft_id"))
+                    if did in positions:
+                        if entries[positions[did]] != item:
+                            entries[positions[did]] = item
+                            changed = True
+                    else:
+                        positions[did] = len(entries)
+                        entries.append(item)
+                        changed = True
+                if changed:
+                    with contextlib.suppress(OSError):
+                        self._write_index(principal, entries)
+            reconciled[principal] = entries
+        return reconciled
+
     def load(self, draft_id: str) -> dict[str, Any] | None:
         try:
             path = self.draft_path(draft_id)
@@ -3965,8 +4185,11 @@ class _DraftStore:
     def list_records_for_principal(
         self, principal: str, *, when: float
     ) -> list[dict[str, Any]]:
+        reconciled = self._reconcile_untracked()
         self.prune_all(when)
-        entries = self._load_index(principal)
+        entries = reconciled.get(principal)
+        if entries is None:
+            entries = self._load_index(principal)
         if entries is None:
             entries = self._rebuild_index(principal)
         kept, changed = self._prune_entries(
@@ -4793,17 +5016,21 @@ class SlurmDraftService:
                             cursor=cursor,
                             now=when,
                         )
-                        if page.unavailable:
+                        if page.unavailable or _inspection_page_incomplete(page):
                             own_unavailable = True
                             rows_acc = None
                             break
                         if rows_acc is not None:
                             rows_acc.extend(page.rows)
                         next_cursor = getattr(page, "next_cursor", None)
-                        if not next_cursor:
+                        if next_cursor is None:
                             complete = True
                             break
-                        if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+                        if (
+                            not isinstance(next_cursor, str)
+                            or not next_cursor
+                            or next_cursor in seen_cursors
+                        ):
                             own_unavailable = True
                             rows_acc = None
                             break
@@ -4812,7 +5039,9 @@ class SlurmDraftService:
                     else:
                         own_unavailable = True
                         rows_acc = None
-                except PolicyError:
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     own_unavailable = True
                     rows_acc = None
                 rows: Sequence[Mapping[str, object]] | None = (
@@ -6239,6 +6468,11 @@ def _validate_install_paths(
                 "symlink_rejected", "configuration directory must not be a symlink"
             )
         dir_stat = root_dir.stat()
+        if dir_stat.st_mode & 0o022:
+            raise InstallerError(
+                "unsafe_permissions",
+                "configuration directory must not be group- or world-writable",
+            )
         if dir_stat.st_uid not in (config_owner_uid, 0):
             raise InstallerError(
                 "unsafe_permissions",
