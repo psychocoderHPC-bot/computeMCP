@@ -3561,13 +3561,6 @@ def _binding_starttime(seconds):
     return "now-%dseconds" % seconds
 
 
-def _is_v2_settings(settings):
-    for key in _V2_IDENTITY_KEYS:
-        if key in settings:
-            return True
-    return False
-
-
 def _build_setup_digest_from_settings(settings):
     root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
@@ -3775,11 +3768,10 @@ def _file_sha256(path):
 def _verify_environment_manifest(settings, *, require_exists):
     """Bind frozen settings to the on-disk immutable deployment manifest.
 
-    Returns ``None`` when valid (or when a legacy manifest is absent and not
-    required) or a stable failure code.  Never builds, hooks or mutates.
+    Returns ``None`` when valid (or when a compute-node build defers the
+    manifest and ``require_exists`` is false) or a stable failure code.  Never
+    builds, hooks or mutates.
     """
-    if not _is_v2_settings(settings):
-        return None
     image_dir = settings.get("COMPUTEMCP_IMAGE_DIR", "")
     manifest_path = "%s/manifest.json" % image_dir
     try:
@@ -3817,12 +3809,10 @@ def _verify_environment_manifest(settings, *, require_exists):
         "COMPUTEMCP_BUILD_SETUP_DIGEST",
         "COMPUTEMCP_BUILD_HELPER_REVISION",
     )
-    build_present = [key for key in build_keys if key in settings]
-    if build_present and len(build_present) != len(build_keys):
+    if not all(settings.get(key) for key in build_keys):
         return "deployment_mismatch"
-    manifest_version = 2 if build_present else 1
     expected = {
-        "format_version": manifest_version,
+        "format_version": 2,
         "target": settings.get("COMPUTEMCP_SYSTEM"),
         "queue": settings.get("COMPUTEMCP_QUEUE"),
         "environment": settings.get("COMPUTEMCP_ENVIRONMENT"),
@@ -3850,27 +3840,26 @@ def _verify_environment_manifest(settings, *, require_exists):
         expected["build_location"] = settings.get(
             "COMPUTEMCP_BUILD_LOCATION", "login"
         )
-    if manifest_version == 2:
-        identity = _source_identity(
-            root_mode,
-            settings.get("COMPUTEMCP_IMAGE", ""),
-            settings.get("COMPUTEMCP_CLEAN_IMAGE", ""),
-            settings.get("COMPUTEMCP_IMAGE_DIGEST", ""),
-        )
-        expected.update(
-            {
-                "build_manifest_version": _BUILD_MANIFEST_VERSION,
-                "source_identity": identity,
-                "source_identity_verified": bool(identity["verified"]),
-                "build_setup_digest": settings.get(
-                    "COMPUTEMCP_BUILD_SETUP_DIGEST"
-                ),
-                "build_helper_revision": settings.get(
-                    "COMPUTEMCP_BUILD_HELPER_REVISION"
-                ),
-                "build_revision": settings.get("COMPUTEMCP_BUILD_REVISION"),
-            }
-        )
+    identity = _source_identity(
+        root_mode,
+        settings.get("COMPUTEMCP_IMAGE", ""),
+        settings.get("COMPUTEMCP_CLEAN_IMAGE", ""),
+        settings.get("COMPUTEMCP_IMAGE_DIGEST", ""),
+    )
+    expected.update(
+        {
+            "build_manifest_version": _BUILD_MANIFEST_VERSION,
+            "source_identity": identity,
+            "source_identity_verified": bool(identity["verified"]),
+            "build_setup_digest": settings.get(
+                "COMPUTEMCP_BUILD_SETUP_DIGEST"
+            ),
+            "build_helper_revision": settings.get(
+                "COMPUTEMCP_BUILD_HELPER_REVISION"
+            ),
+            "build_revision": settings.get("COMPUTEMCP_BUILD_REVISION"),
+        }
+    )
     for key, value in expected.items():
         if manifest.get(key) != value:
             return "deployment_mismatch"
@@ -3968,8 +3957,7 @@ def _validate_managed_settings(raw, *, managed_job_id, settings_path, round_tupl
         _rounded, correlation_token = round_tuple
         if correlation_token is not None and token and token != correlation_token:
             raise RequestRejected("correlation_mismatch")
-    if _is_v2_settings(result):
-        _validate_v2_settings(result)
+    _validate_v2_settings(result)
     return result
 
 
@@ -4302,7 +4290,7 @@ def _lifecycle_common(obj):
         if not _is_int(rounded) or not 1 <= rounded <= 525600:
             raise RequestRejected("invalid_rounded_walltime")
     accounting_lookback_seconds = None
-    if "accounting_lookback_seconds" in obj:
+    if obj.get("accounting_lookback_seconds") is not None:
         accounting_lookback_seconds = _validate_accounting_lookback(
             obj.get("accounting_lookback_seconds")
         )
@@ -4337,6 +4325,10 @@ def _handle_submit(obj, fields):
         "settings",
         "settings_path",
         "timeout_s",
+        "partition",
+        "cluster",
+        "site_user",
+        "accounting_lookback_seconds",
     }
     _require_keys(
         obj,
@@ -4449,22 +4441,21 @@ def _handle_submit(obj, fields):
             parser_version="computemcp-provision-prepare-v1",
             remote_cost=1,
         )
-    if _is_v2_settings(settings):
-        build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
-        root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
-        require_manifest = not (
-            root_mode != "clean" and build_location == "compute"
+    build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
+    root_mode = settings.get("COMPUTEMCP_ROOT_MODE")
+    require_manifest = not (
+        root_mode != "clean" and build_location == "compute"
+    )
+    manifest_error = _verify_environment_manifest(
+        settings, require_exists=require_manifest
+    )
+    if manifest_error is not None:
+        return make_result(
+            "rejected",
+            manifest_error,
+            parser_version="computemcp-provision-prepare-v1",
+            remote_cost=1,
         )
-        manifest_error = _verify_environment_manifest(
-            settings, require_exists=require_manifest
-        )
-        if manifest_error is not None:
-            return make_result(
-                "rejected",
-                manifest_error,
-                parser_version="computemcp-provision-prepare-v1",
-                remote_cost=1,
-            )
     try:
         settings_digest = _verify_settings_file(
             settings_path, fields["managed_job_id"]
@@ -4555,6 +4546,10 @@ def _handle_attach(obj, fields):
         "settings",
         "settings_path",
         "timeout_s",
+        "partition",
+        "cluster",
+        "site_user",
+        "accounting_lookback_seconds",
     }
     _require_keys(
         obj,
@@ -4578,17 +4573,16 @@ def _handle_attach(obj, fields):
         settings_path=settings_path,
         round_tuple=(None, fields["correlation_token"]),
     )
-    if _is_v2_settings(settings):
-        manifest_error = _verify_environment_manifest(
-            settings, require_exists=True
+    manifest_error = _verify_environment_manifest(
+        settings, require_exists=True
+    )
+    if manifest_error is not None:
+        return make_result(
+            "unavailable",
+            manifest_error,
+            parser_version=PROVISION_ATTACH_PARSER,
+            remote_cost=1,
         )
-        if manifest_error is not None:
-            return make_result(
-                "unavailable",
-                manifest_error,
-                parser_version=PROVISION_ATTACH_PARSER,
-                remote_cost=1,
-            )
     try:
         _verify_settings_file(settings_path, fields["managed_job_id"])
     except RequestRejected as exc:
@@ -4700,6 +4694,10 @@ def _handle_detach(obj, fields):
         "settings",
         "settings_path",
         "timeout_s",
+        "partition",
+        "cluster",
+        "site_user",
+        "accounting_lookback_seconds",
     }
     _require_keys(
         obj,
@@ -5320,6 +5318,8 @@ def _handle_cancel(obj, fields):
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
     scheduler_id = fields["scheduler_id"]
+    if fields["accounting_lookback_seconds"] is not None:
+        raise RequestRejected("unknown_field")
     if scheduler_id is None:
         raise RequestRejected("missing_required_filter")
     if (
@@ -5414,13 +5414,13 @@ def handle_lifecycle(obj):
     managed_extra = {"settings", "settings_path", "timeout_s"}
     op = obj.get("op")
     if op == "SUBMIT":
-        allowed = common | submit_extra | managed_extra
+        allowed = common | submit_extra | managed_extra | binding_extra | observe_extra
     elif op in ("ATTACH", "DETACH"):
-        allowed = common | managed_extra
+        allowed = common | managed_extra | binding_extra | observe_extra
     elif op == "OBSERVE":
         allowed = common | binding_extra | observe_extra
     elif op == "CANCEL":
-        allowed = common | binding_extra
+        allowed = common | binding_extra | observe_extra
     else:
         allowed = common
     unknown = sorted(set(obj) - allowed)

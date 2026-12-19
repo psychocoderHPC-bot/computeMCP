@@ -65,7 +65,7 @@ def write_ready(path, pid, port):
 
 
 def parse_server_argv(argv):
-    """Parse the legacy positional form plus optional explicit flags."""
+    """Parse explicit flags plus the positional PORT SLURM_JOB_ID NODE."""
     job_id = None
     ready = None
     cluster = None
@@ -80,23 +80,19 @@ def parse_server_argv(argv):
             job_id = argv[index]
         elif arg.startswith('--job-id='):
             job_id = arg.split('=', 1)[1]
-        elif arg in ('--cluster', '--clusters'):
+        elif arg == '--cluster':
             index += 1
             if index >= len(argv):
-                raise SystemExit(arg + ' requires a value')
+                raise SystemExit('--cluster requires a value')
             cluster = argv[index]
         elif arg.startswith('--cluster='):
             cluster = arg.split('=', 1)[1]
-        elif arg.startswith('--clusters='):
-            cluster = arg.split('=', 1)[1]
-        elif arg in ('--ready-file', '--endpoint-file'):
+        elif arg == '--ready-file':
             index += 1
             if index >= len(argv):
-                raise SystemExit(arg + ' requires a value')
+                raise SystemExit('--ready-file requires a value')
             ready = argv[index]
         elif arg.startswith('--ready-file='):
-            ready = arg.split('=', 1)[1]
-        elif arg.startswith('--endpoint-file='):
             ready = arg.split('=', 1)[1]
         elif arg in ('-h', '--help'):
             raise SystemExit(__doc__)
@@ -105,18 +101,11 @@ def parse_server_argv(argv):
         else:
             positional.append(arg)
         index += 1
-    if len(positional) == 4:
-        port, jobid, node, positional_ready = positional
-        ready = ready or positional_ready
-    elif len(positional) == 3:
-        port, jobid, node = positional
-    else:
-        raise SystemExit(
-            'usage: computemcp-relay.py [--job-id ID] [--ready-file FILE] '
-            'PORT SLURM_JOB_ID NODE [READY]'
-        )
+    if len(positional) != 3:
+        raise SystemExit(USAGE)
+    port, jobid, node = positional
     if not ready:
-        raise SystemExit('a ready/endpoint file is required')
+        raise SystemExit('--ready-file is required')
     if cluster is not None:
         import re as _re
         if not _re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', cluster):
@@ -125,7 +114,7 @@ def parse_server_argv(argv):
 
 
 USAGE = ('usage: computemcp-relay.py [--job-id ID] [--cluster CLUSTER] '
-         '[--ready-file FILE] PORT SLURM_JOB_ID NODE [READY]')
+         '--ready-file FILE PORT SLURM_JOB_ID NODE')
 
 # Guard the mode dispatch so an empty/partial argv prints usage instead of
 # raising IndexError and dumping a traceback.

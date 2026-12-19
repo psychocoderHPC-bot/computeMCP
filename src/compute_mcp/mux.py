@@ -70,7 +70,7 @@ HEADER_STRUCT = struct.Struct("!BBHII")
 HEADER_SIZE = HEADER_STRUCT.size
 
 PROTOCOL_VERSION = 3
-MIN_PROTOCOL_VERSION = 2
+MIN_PROTOCOL_VERSION = 3
 
 #: Typed operations carried over v3 streams.  The names match the fixed
 #: helper operations; no generic EXEC operation exists.
@@ -85,8 +85,8 @@ TYPED_OPERATIONS = frozenset(
         "DETACH",
     }
 )
-#: Stream ``kind`` values that keep their historical relay semantics.
-LEGACY_STREAM_KINDS = frozenset({None, "", "legacy", "relay"})
+#: Stream kind for the current loopback job relay data plane.
+RELAY_STREAM_KIND = "relay"
 
 #: Default bound for one typed request/response JSON payload.
 DEFAULT_MAX_TYPED_RESPONSE = 256 * 1024
@@ -273,7 +273,7 @@ class Stream:
         *,
         job_id: str | None = None,
         endpoint: str | None = None,
-        kind: str = "legacy",
+        kind: str = RELAY_STREAM_KIND,
         request_id: str | None = None,
         outbound: bool = False,
     ) -> None:
@@ -282,8 +282,8 @@ class Stream:
         self.job_id = job_id
         # The relay ``host:port`` the OPEN named; the accepting side dials it.
         self.endpoint = endpoint
-        # Typed v3 streams carry an operation kind and request id; legacy relay
-        # streams keep ``kind == "legacy"`` and no request id.
+        # Typed v3 streams carry an operation kind and request id; relay
+        # streams use the explicit ``relay`` kind and name a relay endpoint.
         self.kind = kind
         self.request_id = request_id
         self._outbound = outbound
@@ -551,6 +551,10 @@ class Multiplexer:
     ) -> None:
         if not 1 <= version <= 0xFF:
             raise ValueError("version must fit in one byte")
+        if version < MIN_PROTOCOL_VERSION or min_version < MIN_PROTOCOL_VERSION:
+            raise ValueError(
+                f"protocol version must be >= {MIN_PROTOCOL_VERSION}"
+            )
         if not 1 <= min_version <= version:
             raise ValueError("min_version must be in [1, version]")
         if not 1 <= max_data_frame <= ABSOLUTE_MAX_PAYLOAD:
@@ -716,7 +720,7 @@ class Multiplexer:
         job_id: str | None = None,
         *,
         endpoint: str | None = None,
-        kind: str | None = None,
+        kind: str = RELAY_STREAM_KIND,
         request_id: str | None = None,
         stream_id: int | None = None,
         timeout: float | None = DEFAULT_OPEN_TIMEOUT,
@@ -726,22 +730,22 @@ class Multiplexer:
         ``endpoint`` is the loopback relay (``host:port``) the login-node helper
         dials for this stream; the helper keeps no registry of its own.
 
-        ``kind`` defaults to the historical legacy relay stream.  A typed
-        operation (``INSPECT``/``TEST_ONLY``/``SUBMIT``/``OBSERVE``/``CANCEL``)
-        is only sent after both peers negotiated protocol 3 and advertised the
-        operation; otherwise :class:`UnsupportedOperation` is raised locally
-        without writing any v3 frame.
+        ``kind`` is either the explicit ``relay`` data-plane stream or a typed
+        operation (``INSPECT``/``TEST_ONLY``/``SUBMIT``/``OBSERVE``/``CANCEL``/
+        ``ATTACH``/``DETACH``).  Typed operations are only sent after both peers
+        negotiated protocol 3 and advertised the operation; otherwise
+        :class:`UnsupportedOperation` is raised locally without writing a frame.
         """
         if not self._handshake_done:
             raise MuxError("open_stream() before handshake")
         if self._closing:
             raise ConnectionClosed("multiplexer closing")
-        normalized_kind = "legacy" if kind in LEGACY_STREAM_KINDS else kind
-        if normalized_kind != "legacy":
-            if not isinstance(normalized_kind, str):
-                raise UnsupportedOperation("unsupported_operation")
-            if normalized_kind not in TYPED_OPERATIONS:
-                raise UnsupportedOperation("unsupported_operation")
+        if not isinstance(kind, str) or kind not in (
+            {RELAY_STREAM_KIND} | TYPED_OPERATIONS
+        ):
+            raise UnsupportedOperation("unsupported_operation")
+        normalized_kind = kind
+        if normalized_kind != RELAY_STREAM_KIND:
             negotiated = self._negotiated_version or 0
             if negotiated < 3:
                 raise UnsupportedOperation("unsupported_protocol")
@@ -757,6 +761,10 @@ class Multiplexer:
                     "typed streams do not name a relay endpoint",
                 )
         else:
+            if endpoint is not None and not isinstance(endpoint, str):
+                raise UnsupportedOperation(
+                    "invalid_request", "endpoint must be a string"
+                )
             if request_id is not None and not isinstance(request_id, str):
                 raise UnsupportedOperation(
                     "invalid_request", "request_id must be a string"
@@ -788,9 +796,8 @@ class Multiplexer:
             fields["job_id"] = job_id
         if endpoint is not None:
             fields["endpoint"] = endpoint
-        if normalized_kind != "legacy":
-            # Only reached after v3 negotiation; v2 peers never see these.
-            fields["kind"] = normalized_kind
+        fields["kind"] = normalized_kind
+        if normalized_kind != RELAY_STREAM_KIND:
             fields["request_id"] = request_id
         self._enqueue_control(FrameType.OPEN, payload=_json_bytes("OPEN", **fields))
         try:
@@ -1152,12 +1159,14 @@ class Multiplexer:
             raise ProtocolError("OPEN endpoint must be a string")
         raw_kind = body.get("kind")
         request_id = body.get("request_id")
-        kind = "legacy" if raw_kind in LEGACY_STREAM_KINDS else raw_kind
-        if kind != "legacy":
-            error: str | None = None
-            if not isinstance(kind, str) or kind not in TYPED_OPERATIONS:
-                error = "unsupported_operation"
-            elif (self._negotiated_version or 0) < 3:
+        kind = raw_kind
+        error: str | None = None
+        if not isinstance(kind, str) or kind not in (
+            {RELAY_STREAM_KIND} | TYPED_OPERATIONS
+        ):
+            error = "unsupported_operation"
+        elif kind != RELAY_STREAM_KIND:
+            if (self._negotiated_version or 0) < 3:
                 error = "unsupported_protocol"
             elif (
                 kind not in self._negotiated_capabilities
@@ -1168,18 +1177,21 @@ class Multiplexer:
                 error = "invalid_request"
             elif endpoint is not None:
                 error = "invalid_request"
-            if error is not None:
-                # Isolatable rejection: the connection and unrelated streams
-                # stay usable.
-                self._enqueue_control(
-                    FrameType.OPEN_ERR,
-                    payload=_json_bytes(
-                        "OPEN_ERR", stream_id=stream_id, error=error
-                    ),
-                )
-                return
-        elif request_id is not None and not isinstance(request_id, str):
-            raise ProtocolError("OPEN request_id must be a string")
+        else:
+            if endpoint is not None and not isinstance(endpoint, str):
+                error = "invalid_request"
+            elif request_id is not None and not isinstance(request_id, str):
+                error = "invalid_request"
+        if error is not None:
+            # Isolatable rejection: the connection and unrelated streams
+            # stay usable.
+            self._enqueue_control(
+                FrameType.OPEN_ERR,
+                payload=_json_bytes(
+                    "OPEN_ERR", stream_id=stream_id, error=error
+                ),
+            )
+            return
         if stream_id in self._streams:
             self._enqueue_control(
                 FrameType.OPEN_ERR,

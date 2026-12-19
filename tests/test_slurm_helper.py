@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -40,7 +41,7 @@ BUNDLE_DIR = REPO / "src" / "compute_mcp" / "bundles" / "computemcp-slurm"
 HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
 MANIFEST = BUNDLE_DIR / "bundle-manifest.json"
 
-LEGACY_FILES = (
+REQUIRED_BUNDLE_FILES = (
     "computemcp-provision.sh",
     "computemcp-container.sh",
     "computemcp-job.sh",
@@ -250,8 +251,58 @@ exit 0
             return request
         job_id = request.get("managed_job_id") or "job-1"
         if request.get("settings") is None:
-            state_dir = (
-                self.storage_root / "rosi" / "state" / "jobs" / job_id
+            deployment_id = "rosi/queues/q1/environments/dev"
+            environment_dir = self.storage_root / deployment_id
+            generation = "a" * 16
+            image_dir = environment_dir / "images" / generation
+            sandbox_dir = image_dir / "sandbox"
+            writable = (
+                environment_dir
+                / "writable"
+                / generation
+                / "agents"
+                / "agent"
+                / "sandbox"
+            )
+            state_dir = self.storage_root / "rosi" / "state" / "jobs" / job_id
+            setup_digest = "sha256:" + hashlib.sha256(
+                b'{"hooks":[],"stage":"login"}'
+            ).hexdigest()
+            helper_revision = "sha256:" + "b" * 64
+            build_revision = "build-1"
+            recipe_revision = "sha256:" + generation
+            manifest = {
+                "format_version": 2,
+                "target": "rosi",
+                "queue": "q1",
+                "environment": "dev",
+                "deployment_id": deployment_id,
+                "generation": generation,
+                "recipe_build_revision": recipe_revision,
+                "root_mode": "fakeroot",
+                "container_user": "agent",
+                "runtime": "docker",
+                "image": "docker://ubuntu:22.04",
+                "gpus": [],
+                "build_location": "login",
+                "architecture": "",
+                "clean_image": "",
+                "image_digest": "",
+                "build_manifest_version": 2,
+                "source_identity": {
+                    "kind": "mutable-tag",
+                    "ref": "docker://ubuntu:22.04",
+                    "digest": None,
+                    "verified": False,
+                },
+                "source_identity_verified": False,
+                "build_setup_digest": setup_digest,
+                "build_helper_revision": helper_revision,
+                "build_revision": build_revision,
+            }
+            image_dir.mkdir(parents=True, exist_ok=True)
+            (image_dir / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
             )
             request["settings"] = {
                 "COMPUTEMCP_SYSTEM": "rosi",
@@ -260,10 +311,25 @@ exit 0
                 "COMPUTEMCP_JOB_ID": job_id,
                 "COMPUTEMCP_JOB_KIND": "private",
                 "COMPUTEMCP_CLIENT_ID": "agent",
+                "COMPUTEMCP_QUEUE": "q1",
+                "COMPUTEMCP_ENVIRONMENT": "dev",
+                "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+                "COMPUTEMCP_RECIPE_BUILD_REVISION": recipe_revision,
+                "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+                "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox_dir),
+                "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+                "COMPUTEMCP_HOME_BASE": str(environment_dir / "home"),
                 "COMPUTEMCP_ROOT_MODE": "fakeroot",
                 "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
                 "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+                "COMPUTEMCP_SSH_USER": "agent",
                 "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+                "COMPUTEMCP_GPU_VENDORS": "",
+                "COMPUTEMCP_BUILD_LOCATION": "login",
+                "COMPUTEMCP_BUILD_REVISION": build_revision,
+                "COMPUTEMCP_BUILD_SETUP_DIGEST": setup_digest,
+                "COMPUTEMCP_BUILD_HELPER_REVISION": helper_revision,
                 "COMPUTEMCP_NODES": "1",
                 "COMPUTEMCP_CPUS_PER_NODE": "24",
                 "COMPUTEMCP_GPUS_PER_NODE": "1",
@@ -2391,7 +2457,7 @@ def test_observe_binding_accounting_lookback_window_rendered_and_bounded(
 
 
 @pytest.mark.parametrize(
-    "bad", [0, -1, True, "3600", 1.5, None, 30 * 24 * 60 * 60 + 1]
+    "bad", [0, -1, True, "3600", 1.5, 30 * 24 * 60 * 60 + 1]
 )
 def test_observe_binding_accounting_lookback_rejects_invalid_values(
     scheduler, bad
@@ -3923,8 +3989,8 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
         path.name for path in BUNDLE_DIR.iterdir() if path.is_file()
     }
     assert set(manifest["files"]) == actual_files
-    for legacy in LEGACY_FILES:
-        assert legacy in actual_files
+    for helper_file in REQUIRED_BUNDLE_FILES:
+        assert helper_file in actual_files
     caps = subprocess.run(
         [sys.executable, str(HELPER), "--capabilities"],
         capture_output=True,
@@ -3944,19 +4010,19 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["test_only_estimate"] == manifest["test_only_estimate"]
 
 
-def test_bundle_loader_includes_helper_and_manifest_with_legacy_files():
+def test_bundle_loader_includes_helper_and_manifest_with_required_files():
     from compute_mcp.bundle import load_bundle
 
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     names = {name for name, _ in contents.files}
     assert "computemcp-slurm-ops.py" in names
     assert "bundle-manifest.json" in names
-    for legacy in LEGACY_FILES:
-        assert legacy in names
+    for helper_file in REQUIRED_BUNDLE_FILES:
+        assert helper_file in names
     assert len(contents.digest) == 64
-    legacy_data = dict(contents.files)
-    if len(legacy_data["computemcp-slurm-ops.py"]) > 0:
-        assert b"PROTOCOL_VERSION = 1" in legacy_data[
+    helper_data = dict(contents.files)
+    if len(helper_data["computemcp-slurm-ops.py"]) > 0:
+        assert b"PROTOCOL_VERSION = 1" in helper_data[
             "computemcp-slurm-ops.py"
         ]
 
@@ -3995,7 +4061,7 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
     with zipfile.ZipFile(wheels[0]) as archive:
         names = set(archive.namelist())
     base = "compute_mcp/bundles/computemcp-slurm/"
-    for helper in LEGACY_FILES + ("computemcp-slurm-ops.py",):
+    for helper in REQUIRED_BUNDLE_FILES + ("computemcp-slurm-ops.py",):
         assert base + helper in names, (helper, sorted(names))
     assert base + "bundle-manifest.json" in names
 

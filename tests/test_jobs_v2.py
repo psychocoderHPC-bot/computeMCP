@@ -598,57 +598,34 @@ def _crash_accept_worker(
 # ---------------------------------------------------------------------------
 
 
-def test_schema3_roundtrip_v1_v2_backfill_and_managed_completeness(tmp_path):
-    # Legacy v1 record backfills all v3 fields to empty defaults and is never
-    # relabeled; re-saving keeps version=2/schema_version=1.
-    v1_payload = {
-        "version": 1,
-        "job_id": jobs.new_job_id(),
-        "request_id": "legacy-v1",
-        "owner_client_id": "agent",
-        "target": "hal",
-        "kind": "private",
-        "state": jobs.PENDING,
-    }
-    v1 = JobRecord.from_dict(v1_payload)
-    assert v1.schema_version == 1
-    assert v1.legacy is True
-    assert v1.environment is None
-    assert v1.deployment_id is None
-    assert v1.deployment_identity == {}
-    assert v1.recipe_build_revision is None
-    assert v1.requested_selectors == {}
-    v1_dict = v1.to_dict()
-    assert v1_dict["version"] == 2
-    assert v1_dict["schema_version"] == 1
-    assert v1_dict["environment"] is None
-    assert v1_dict["deployment_identity"] == {}
-    assert v1_dict["requested_selectors"] == {}
-
-    # A pre-upgrade schema-2 payload without the new keys backfills them.
-    v2_payload = JobRecord(
-        job_id=jobs.new_job_id(),
-        request_id="legacy-v2",
-        owner_client_id="agent",
-        target="hal",
-        kind="private",
-        schema_version=2,
-    ).to_dict()
-    for key in (
-        "environment",
-        "deployment_id",
-        "deployment_identity",
-        "recipe_build_revision",
-        "requested_selectors",
+def test_schema3_roundtrip_and_managed_completeness(tmp_path):
+    # Legacy schema-1/2 records are rejected rather than backfilled.
+    for payload in (
+        {
+            "version": 1,
+            "job_id": jobs.new_job_id(),
+            "request_id": "legacy-v1",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+            "state": jobs.PENDING,
+        },
+        {
+            "version": 2,
+            "schema_version": 2,
+            "job_id": jobs.new_job_id(),
+            "request_id": "legacy-v2",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+            "state": jobs.PENDING,
+            "correlation_token": "cmcp-token",
+            "scheduler_binding": "cmcp-token",
+            "remote_state": "target",
+        },
     ):
-        v2_payload.pop(key)
-    v2 = JobRecord.from_dict(v2_payload)
-    assert v2.schema_version == 2
-    assert v2.legacy is False
-    assert v2.environment is None
-    assert v2.deployment_identity == {}
-    assert v2.requested_selectors == {}
-    assert v2.to_dict()["schema_version"] == 2
+        with pytest.raises(jobs.JobError):
+            JobRecord.from_dict(payload)
 
     # Full schema-3 canonical record round-trips and requires environment/
     # deployment completeness for the managed binding check.
@@ -1520,9 +1497,8 @@ def test_revoked_pending_rollback_migration_and_cleanup(tmp_path):
     admitted = store.reserve_intent(snap_old, new_req, new_plan, now=1303.0)
     assert admitted.status == "reserved"
 
-    # Migration: an active legacy schema-2 record on the canonical target is
-    # readable/charged, never relabeled, blocks unmapped new admissions, and
-    # canonical replay fails closed without a duplicate.
+    # Migration: legacy schema-2 records are rejected; legacy job request
+    # shapes are rejected by reserve_intent before any remote or quota effect.
     migration_store = JobStore(tmp_path / "migration-state")
     legacy_id = jobs.new_job_id()
     legacy_payload = {
@@ -1565,29 +1541,19 @@ def test_revoked_pending_rollback_migration_and_cleanup(tmp_path):
     (legacy_dir / "job.json").write_text(
         json.dumps(legacy_payload), encoding="utf-8"
     )
-    legacy = migration_store.load_record(legacy_id)
-    assert legacy.schema_version == 2
-    assert legacy.environment is None
-    assert legacy.deployment_identity == {}
-    assert legacy.requested_selectors == {}
-    assert legacy.charged is True
-
+    with pytest.raises(jobs.JobError):
+        migration_store.load_record(legacy_id)
+    assert [err.job_id for err in migration_store.snapshot().errors] == [
+        legacy_id
+    ]
+    (legacy_dir / "job.json").unlink()
+    legacy_dir.rmdir()
     canonical_req = request(
         "A", queue="q1", environment="dev", request_id="legacy-req"
     )
     canonical_plan = resolve_effective_plan(
         snap_old, canonical_req, mode="submit"
     )
-    unsupported = migration_store.reserve_intent(
-        snap_old, canonical_req, canonical_plan, now=1400.0
-    )
-    assert unsupported.status == "denied"
-    assert unsupported.code == "unsupported_history"
-    assert migration_store.load_record(legacy_id).schema_version == 2
-    assert migration_store.load_record(legacy_id).environment is None
-    assert len(migration_store.scan()) == 1
-    # Canonical targets reject legacy job request shapes (with or without
-    # preset-era markers) before any remote or quota effect.
     for parameters in ({}, {"preset": "old"}, {"set": {"nodes": 1}}):
         legacy_request = JobRequest(
             client_id="A",
@@ -1599,27 +1565,9 @@ def test_revoked_pending_rollback_migration_and_cleanup(tmp_path):
             snap_old, legacy_request, canonical_plan, now=1401.0
         )
         assert rejected.status == "denied"
-        assert rejected.code in ("invalid_request", "raw_parameters_denied")
-    # Unmapped historical charge blocks new admissions until drained.
-    migration_req = request(
-        "A", queue="q1", environment="dev", request_id="mig-new"
-    )
-    migration_plan = resolve_effective_plan(
-        snap_old, migration_req, mode="submit"
-    )
-    blocked_new = migration_store.reserve_intent(
-        snap_old, migration_req, migration_plan, now=1402.0
-    )
-    assert blocked_new.status == "denied"
-    assert blocked_new.code == "pool_state_unpriced"
-    drained = migration_store.record_terminal(
-        legacy_id, "operator_cleanup", now=1403.0
-    )
-    assert drained.state == jobs.TERMINAL
-    assert drained.charged is False
-    assert drained.schema_version == 2
+        assert rejected.code == "invalid_request"
     admitted_new = migration_store.reserve_intent(
-        snap_old, migration_req, migration_plan, now=1404.0
+        snap_old, canonical_req, canonical_plan, now=1404.0
     )
     assert admitted_new.status == "reserved"
 
@@ -2238,7 +2186,7 @@ def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
     )
     assert admitted_alias.status == "reserved"
 
-    # Unpriced/unmapped historical records block new admissions on the pool.
+    # Legacy schema-1 records are rejected on load instead of being counted.
     raw_unpriced = v2_raw()
     _, snap_unpriced = snapshot_for(raw_unpriced)
     unpriced_store = JobStore(tmp_path / "unpriced-state")
@@ -2275,12 +2223,7 @@ def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
         snap_unpriced, unpriced_req, unpriced_plan, now=20.0
     )
     assert blocked.status == "denied"
-    assert blocked.code == "pool_state_unpriced"
-    unpriced_store.record_terminal(legacy_id, "operator_cleanup", now=21.0)
-    allowed = unpriced_store.reserve_intent(
-        snap_unpriced, unpriced_req, unpriced_plan, now=22.0
-    )
-    assert allowed.status == "reserved"
+    assert blocked.code == "state_corrupt"
 
 
 def test_multiline_compute_provision_env_allowed_and_non_allowlisted_newline_rejected(
@@ -2726,12 +2669,8 @@ def test_store_snapshot_missing_malformed_unreadable_and_concurrent_terminal_tra
     )
     assert admitted.status == "reserved"
 
-@pytest.mark.parametrize(
-    "schema_version,environment",
-    [(2, None), (3, None)],
-)
-def test_pool_admission_fails_closed_on_canonical_nonmember_legacy_pool_record(
-    tmp_path, schema_version, environment
+def test_pool_admission_fails_closed_on_canonical_nonmember_unpriced_record(
+    tmp_path
 ):
     raw = v2_raw()
     raw["resource_pools"]["other-pool"] = copy.deepcopy(
@@ -2751,13 +2690,13 @@ def test_pool_admission_fails_closed_on_canonical_nonmember_legacy_pool_record(
         owner_client_id="A",
         target="other",
         kind="private",
-        schema_version=schema_version,
+        schema_version=3,
         state=jobs.PENDING,
         charged=True,
         pool_id="pool",
         partition="p1",
         queue="q1",
-        environment=environment,
+        environment=None,
         resources=ResourceVector(
             nodes=1, gpus=1, cpus=12, memory_mib=75000
         ),

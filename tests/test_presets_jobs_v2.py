@@ -1298,9 +1298,8 @@ def test_schema4_from_dict_rejects_missing_token_binding_and_target_metadata(
     payload = admitted.record.to_dict()
     assert JobRecord.from_dict(payload).to_dict() == payload
 
-    # Legacy schema 1/2 records without correlation token still backfill one
-    # binding token and remain loadable; schema >= 3 never gets a random
-    # replacement binding.
+    # Legacy schema 1/2 records are rejected instead of backfilled, and
+    # schema >= 3 never gets a random replacement binding.
     for schema_version in (1, 2):
         legacy = {
             "schema_version": schema_version,
@@ -1313,9 +1312,8 @@ def test_schema4_from_dict_rejects_missing_token_binding_and_target_metadata(
         if schema_version == 1:
             legacy["version"] = 1
             legacy.pop("schema_version")
-        loaded = JobRecord.from_dict(legacy)
-        assert loaded.correlation_token
-        assert loaded.scheduler_binding == loaded.correlation_token
+        with pytest.raises(jobs.JobError):
+            JobRecord.from_dict(legacy)
 
     def bad_variants():
         for field in ("correlation_token", "scheduler_binding"):

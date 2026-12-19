@@ -78,7 +78,7 @@ MARKER_PREFIX = ".computemcp-bundle-"
 PROVISION_SCRIPT = "computemcp-provision.sh"
 MANIFEST_NAME = "bundle-manifest.json"
 SLURM_OPS_HELPER = "computemcp-slurm-ops.py"
-LEGACY_BUNDLE_FILES = (
+REQUIRED_BUNDLE_FILES = (
     "computemcp-provision.sh",
     "computemcp-container.sh",
     "computemcp-job.sh",
@@ -106,14 +106,11 @@ DEFAULT_INSPECT_TIMEOUT_S = 10
 DEFAULT_MAX_OUTPUT_BYTES = 262144
 # The shipped bundle is the generic container provisioner: it builds and starts
 # the container on the login node and, when the target has a scheduler, also
-# submits the Slurm allocation.  ``computemcp-container`` is the canonical name;
-# ``computemcp-slurm`` is the legacy alias kept for existing configurations.
-# Both resolve to the same directory in the ``compute_mcp.bundles`` package, so
-# they yield the same content digest.
+# submits the Slurm allocation.  Only the canonical name is accepted; the
+# historical ``computemcp-slurm`` alias is rejected.
 CANONICAL_BUNDLE = "computemcp-container"
-# The shipped directory keeps its historical name, so both source names resolve
-# to it and yield the same content digest.
-_BUNDLE_DIRS: dict[str, str] = {CANONICAL_BUNDLE: "computemcp-slurm"}
+# The package directory keeps its historical layout name.
+_BUNDLE_DIR = "computemcp-slurm"
 _EXECUTABLE = {
     "computemcp-container.sh",
     "computemcp-job.sh",
@@ -154,8 +151,8 @@ ENVIRONMENT_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_BUILD_HELPER_REVISION",
     }
 )
-#: Legacy helper settings allowlist, kept byte-compatible with the helper.
-_LEGACY_SETTINGS_KEYS = frozenset(
+#: Base helper settings allowlist, kept byte-compatible with the helper.
+BASE_SETTINGS_KEYS = frozenset(
     {
         "COMPUTEMCP_SYSTEM",
         "COMPUTEMCP_STORAGE_ROOT",
@@ -197,7 +194,7 @@ _LEGACY_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_WAIT_SECONDS",
     }
 )
-MANAGED_SETTINGS_ALLOWED_KEYS = _LEGACY_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS
+MANAGED_SETTINGS_ALLOWED_KEYS = BASE_SETTINGS_KEYS | ENVIRONMENT_SETTINGS_KEYS
 _V2_IDENTITY_KEYS = (
     "COMPUTEMCP_QUEUE",
     "COMPUTEMCP_ENVIRONMENT",
@@ -960,15 +957,17 @@ def environment_settings_for_plan(
 ) -> dict[str, str]:
     """Build the v2 environment portion of provision env / managed settings.
 
-    Pure: performs no filesystem, hook, build or pin operation.  Returns an
-    empty dict for legacy plans without a queue-local environment.  Raises
-    :class:`DeploymentLayoutError` when the resolved plan conflicts with the
-    configured environment (never downgrades clean mode or switches account).
+    Pure: performs no filesystem, hook, build or pin operation.  Requires the
+    canonical queue-local environment.  Raises :class:`DeploymentLayoutError`
+    when the resolved plan conflicts with the configured environment (never
+    downgrades clean mode or switches account).
     """
     environment = getattr(plan, "environment", None)
     queue = getattr(plan, "queue", None)
     if not environment or not queue:
-        return {}
+        raise DeploymentLayoutError(
+            "queue-local environment is required for managed settings"
+        )
     validate_path_component(queue, "queue")
     validate_path_component(environment, "environment")
     if principal is None:
@@ -1120,10 +1119,6 @@ def environment_settings_for_plan(
     return settings
 
 
-def _is_v2_settings(settings: Mapping[str, str]) -> bool:
-    return any(key in settings for key in _V2_IDENTITY_KEYS)
-
-
 def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
     """Validate the complete v2 deployment identity carried by settings."""
     for key in _V2_IDENTITY_KEYS:
@@ -1270,8 +1265,13 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
 
 
 def _bundle_dir(source: str) -> str:
-    """Map a source name (canonical or legacy alias) to its shipped directory."""
-    return _BUNDLE_DIRS.get(source, source)
+    """Validate the canonical bundle source and return its package directory."""
+    if source != CANONICAL_BUNDLE:
+        raise BundleError(
+            f"bundle {source!r} is not available; only {CANONICAL_BUNDLE!r} "
+            "is supported"
+        )
+    return _BUNDLE_DIR
 
 
 @dataclass(frozen=True)
@@ -1288,7 +1288,6 @@ class BundleManifest:
     operations: tuple[str, ...]
     inspect_kinds: tuple[str, ...]
     files: tuple[str, ...]
-    legacy_actions: tuple[str, ...] = ()
     fixed_tools: tuple[str, ...] = ()
     remote_costs: Mapping[str, int] = field(default_factory=dict)
     environment_support: bool = False
@@ -1420,15 +1419,21 @@ def _parse_manifest_mapping(
         raise BundleError(
             f"bundle {source!r} declares helper {helper!r} but does not ship it"
         )
+    if bundle != CANONICAL_BUNDLE:
+        raise BundleError(
+            f"bundle {source!r} manifest bundle {bundle!r} is not the current "
+            f"typed bundle {CANONICAL_BUNDLE!r}"
+        )
     helper_protocol = _positive_int("helper_protocol")
     min_protocol = _positive_int("min_helper_protocol")
-    if min_protocol > helper_protocol:
-        raise BundleError(
-            f"bundle {source!r} manifest min_helper_protocol exceeds helper_protocol"
-        )
     if helper_protocol != HELPER_PROTOCOL_VERSION:
         raise BundleError(
             f"bundle {source!r} helper protocol {helper_protocol} is unsupported"
+        )
+    if min_protocol != HELPER_PROTOCOL_VERSION:
+        raise BundleError(
+            f"bundle {source!r} manifest requires an outdated minimum helper "
+            f"protocol {min_protocol}"
         )
     renderer_revision = _string("renderer_revision")
     parser_version = _string("parser_version")
@@ -1457,16 +1462,14 @@ def _parse_manifest_mapping(
                 f"bundle {source!r} manifest files do not match the shipped bundle: "
                 f"declared={sorted(declared_files)!r} actual={sorted(names)!r}"
             )
-        for legacy in LEGACY_BUNDLE_FILES:
-            if legacy not in names:
+        for helper_file in REQUIRED_BUNDLE_FILES:
+            if helper_file not in names:
                 raise BundleError(
-                    f"bundle {source!r} is missing legacy helper {legacy!r}"
+                    f"bundle {source!r} is missing required helper "
+                    f"{helper_file!r}"
                 )
         if MANIFEST_NAME not in names:
             raise BundleError(f"bundle {source!r} is missing {MANIFEST_NAME}")
-    legacy_actions = (
-        _string_tuple("legacy_actions") if "legacy_actions" in raw else ()
-    )
     fixed_tools = (
         _string_tuple("fixed_tools") if "fixed_tools" in raw else ()
     )
@@ -1488,26 +1491,27 @@ def _parse_manifest_mapping(
                 f"bundle {source!r} manifest remote_costs is invalid"
             )
         remote_costs[key] = value
-    environment_support = raw.get(ENVIRONMENT_SUPPORT_KEY, False)
-    if type(environment_support) is not bool:
-        raise BundleError(
-            f"bundle {source!r} manifest field {ENVIRONMENT_SUPPORT_KEY!r} "
-            "must be a boolean"
-        )
-
-    def _optional_bool(key: str) -> bool:
-        value = raw.get(key, False)
-        if type(value) is not bool:
+    def _required_current_bool(key: str) -> bool:
+        value = raw.get(key)
+        if type(value) is not bool or value is not True:
             raise BundleError(
-                f"bundle {source!r} manifest field {key!r} must be a boolean"
+                f"bundle {source!r} manifest requires current capability "
+                f"{key!r}=true"
             )
         return value
 
-    managed_binding_v1 = _optional_bool("managed_binding_v1")
-    stdout_stderr_separated = _optional_bool("stdout_stderr_separated")
-    test_only_estimate = _optional_bool("test_only_estimate")
-    build_manifest_v2 = _optional_bool("build_manifest_v2")
-    parser_versions_raw = raw.get("parser_versions", {})
+    environment_support = _required_current_bool(ENVIRONMENT_SUPPORT_KEY)
+    managed_binding_v1 = _required_current_bool("managed_binding_v1")
+    stdout_stderr_separated = _required_current_bool(
+        "stdout_stderr_separated"
+    )
+    test_only_estimate = _required_current_bool("test_only_estimate")
+    build_manifest_v2 = _required_current_bool("build_manifest_v2")
+    if "parser_versions" not in raw:
+        raise BundleError(
+            f"bundle {source!r} manifest is missing 'parser_versions'"
+        )
+    parser_versions_raw = raw.get("parser_versions")
     if not isinstance(parser_versions_raw, dict):
         raise BundleError(
             f"bundle {source!r} manifest field 'parser_versions' must be an object"
@@ -1524,6 +1528,32 @@ def _parse_manifest_mapping(
                 f"bundle {source!r} manifest parser_versions is invalid"
             )
         parser_versions[key] = value
+    known_manifest_keys = {
+        "bundle",
+        "bundle_revision",
+        "helper",
+        "helper_protocol",
+        "min_helper_protocol",
+        "renderer_revision",
+        "parser_version",
+        "operations",
+        "inspect_kinds",
+        "files",
+        "fixed_tools",
+        "remote_costs",
+        ENVIRONMENT_SUPPORT_KEY,
+        "managed_binding_v1",
+        "stdout_stderr_separated",
+        "test_only_estimate",
+        "build_manifest_v2",
+        "parser_versions",
+    }
+    unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
+    if unknown_manifest_keys:
+        raise BundleError(
+            f"bundle {source!r} manifest has unsupported fields: "
+            f"{unknown_manifest_keys}"
+        )
     return BundleManifest(
         bundle=bundle,
         bundle_revision=revision,
@@ -1535,7 +1565,6 @@ def _parse_manifest_mapping(
         operations=operations,
         inspect_kinds=inspect_kinds,
         files=declared_files,
-        legacy_actions=legacy_actions,
         fixed_tools=fixed_tools,
         remote_costs=remote_costs,
         environment_support=environment_support,
@@ -1626,7 +1655,7 @@ def load_bundle(source: str) -> "BundleContents":
     return BundleContents(tuple(files_), _digest(files_), manifest)
 
 
-def load_bundle_manifest(source: str = "computemcp-slurm") -> BundleManifest:
+def load_bundle_manifest(source: str = CANONICAL_BUNDLE) -> BundleManifest:
     """Return the validated manifest for a shipped bundle."""
     return load_bundle(source).manifest
 
@@ -1762,9 +1791,11 @@ def provision_argv(
     """Provisioning argv for ``action`` ('provision'/'stop').
 
     An explicit ``provision_command``/``close_command`` always wins; a bundle
-    target without one uses the deployed helper.  ``deploy_dir`` is the already
-    resolved remote directory (``$HOME`` expanded); without it the configured
-    value is used verbatim, which the caller must not shell-quote-escape.
+    target without one uses the deployed helper's current stages.  ``provision``
+    maps to the direct ``submit`` stage; the legacy synchronous provision action
+    no longer exists.  ``deploy_dir`` is the already resolved remote directory
+    (``$HOME`` expanded); without it the configured value is used verbatim,
+    which the caller must not shell-quote-escape.
     """
     if action == "provision" and target.provision_command:
         return target.provision_command
@@ -1774,7 +1805,11 @@ def provision_argv(
         return ()
     directory = deploy_dir or resolve_deploy_dir(target)
     script = posixpath.join(directory, PROVISION_SCRIPT)
-    return ("bash", script, "provision" if action == "provision" else "stop")
+    if action == "provision":
+        return ("bash", script, "submit")
+    if action == "stop":
+        return ("bash", script, "stop")
+    raise BundleError(f"unsupported provision action: {action!r}")
 
 
 async def resolve_remote_dir(conn, path: str, run=None) -> str:
@@ -2427,11 +2462,8 @@ def _build_inspect_payload(
         "queue": queue,
         "managed_job_id": managed_job_id,
         "scheduler_id": scheduler_id,
+        "cluster": cluster,
     }
-    # Keep the legacy four-filter payload when no cluster scope is requested so
-    # deployed helpers predating cluster federation stay wire-compatible.
-    if cluster is not None:
-        wire_filters["cluster"] = cluster
     return {
         "protocol_version": HELPER_PROTOCOL_VERSION,
         "request_id": request.request_id,
@@ -2564,8 +2596,7 @@ def _validate_managed_binding_fields(
         _validate_managed_path_bundle(storage_root, "invalid_settings")
         if state_dir != f"{storage_root}/{system}/state/jobs/{managed_job_id}":
             raise _RequestRejected("settings_path_mismatch")
-    if _is_v2_settings(parsed):
-        _validate_v2_settings_dict(parsed)
+    _validate_v2_settings_dict(parsed)
     return parsed, path
 
 
@@ -2673,7 +2704,7 @@ def _build_lifecycle_payload(
                 raise _RequestRejected("missing_required_filter")
         elif scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
-        payload = {
+        return {
             "protocol_version": HELPER_PROTOCOL_VERSION,
             "request_id": request.request_id,
             "op": op,
@@ -2682,29 +2713,11 @@ def _build_lifecycle_payload(
             "scheduler_id": scheduler_id,
             "correlation_token": correlation_token,
             "rounded_walltime_minutes": rounded,
+            "partition": partition_extra,
+            "cluster": cluster_extra,
+            "site_user": site_user_extra,
+            "accounting_lookback_seconds": accounting_lookback_seconds,
         }
-        # New fields are transmitted only when supplied so legacy helper
-        # calls that do not request managed binding keep the exact protocol-1
-        # payload; an old helper rejects the additive fields on capability-
-        # gated managed known-ID observe/cancel instead of guessing.
-        if partition_extra is not None:
-            payload["partition"] = partition_extra
-        if cluster_extra is not None:
-            payload["cluster"] = cluster_extra
-        if site_user_extra is not None:
-            payload["site_user"] = site_user_extra
-        if accounting_lookback_seconds is not None:
-            payload["accounting_lookback_seconds"] = (
-                accounting_lookback_seconds
-            )
-        return payload
-    if (
-        partition_extra is not None
-        or cluster_extra is not None
-        or site_user_extra is not None
-        or accounting_lookback_seconds is not None
-    ):
-        raise _RequestRejected("unknown_field")
     if request.sbatch_argv is not None or request.sbatch_script is not None:
         if op != "SUBMIT":
             raise _RequestRejected("unknown_field")
@@ -2766,8 +2779,11 @@ def _build_lifecycle_payload(
             "settings": settings,
             "settings_path": settings_path,
         }
-        if timeout_s is not None:
-            payload["timeout_s"] = timeout_s
+        payload["timeout_s"] = timeout_s
+        payload["partition"] = partition_extra
+        payload["cluster"] = cluster_extra
+        payload["site_user"] = site_user_extra
+        payload["accounting_lookback_seconds"] = accounting_lookback_seconds
         if constraints_given:
             payload["use_site_account"] = use_site_account
             payload["use_site_qos"] = use_site_qos
@@ -2784,7 +2800,7 @@ def _build_lifecycle_payload(
     )
     if op == "ATTACH" and scheduler_id is None:
         raise _RequestRejected("missing_required_filter")
-    payload = {
+    return {
         "protocol_version": HELPER_PROTOCOL_VERSION,
         "request_id": request.request_id,
         "op": op,
@@ -2793,12 +2809,14 @@ def _build_lifecycle_payload(
         "scheduler_id": scheduler_id,
         "correlation_token": correlation_token,
         "rounded_walltime_minutes": rounded,
+        "partition": partition_extra,
+        "cluster": cluster_extra,
+        "site_user": site_user_extra,
+        "accounting_lookback_seconds": accounting_lookback_seconds,
         "settings": settings,
         "settings_path": settings_path,
+        "timeout_s": timeout_s,
     }
-    if timeout_s is not None:
-        payload["timeout_s"] = timeout_s
-    return payload
 
 
 def _reject_json_constant(text: str):
@@ -3122,7 +3140,7 @@ class TransportClient:
     def _bundle_source(self, target) -> str:
         bundle_cfg = getattr(target, "bundle", None)
         source = getattr(bundle_cfg, "source", None)
-        return source or "computemcp-slurm"
+        return source or CANONICAL_BUNDLE
 
     def _get_manifest(self, target) -> BundleManifest:
         if self._manifest is not None:

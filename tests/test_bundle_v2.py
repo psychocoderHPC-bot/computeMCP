@@ -324,11 +324,10 @@ def _validated_settings(settings, *, job_id="job-1", client="alpaka", kind="priv
 # -- manifest / capability --------------------------------------------------
 
 
-def test_manifest_environment_support_additive_and_legacy_defaults(monkeypatch):
-    manifest = load_bundle_manifest("computemcp-slurm")
+def test_manifest_environment_support_required(monkeypatch):
+    manifest = load_bundle_manifest("computemcp-container")
     assert manifest.environment_support is True
     assert manifest.build_manifest_v2 is True
-    # Legacy protocol/renderer compatibility stays byte-compatible.
     assert manifest.bundle_revision == 1
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
@@ -342,19 +341,19 @@ def test_manifest_environment_support_additive_and_legacy_defaults(monkeypatch):
             / "bundle-manifest.json"
         ).read_text(encoding="utf-8")
     )
-    names, data = bundle_module._read_bundle_files("computemcp-slurm")
+    names, data = bundle_module._read_bundle_files("computemcp-container")
     old_raw = dict(raw)
     old_raw.pop("environment_support")
     old_data = dict(data)
     old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
-    old = bundle_module._parse_manifest("computemcp-slurm", names, old_data)
-    assert old.environment_support is False
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-container", names, old_data)
     bad = dict(raw)
     bad["environment_support"] = "yes"
     bad_data = dict(data)
     bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
     with pytest.raises(BundleError):
-        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
 
     caps = CapabilitySet(
         target="site",

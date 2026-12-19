@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # computeMCP container runtime dispatcher.
 #
-# Actions: build | configure | update | start | stop | close | shell | fingerprint | endpoint
+# Actions: build | configure | update | start | stop | shell | fingerprint | endpoint
 #
 # The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
@@ -36,9 +36,9 @@ export PATH
 ACTION="${1:-start}"
 
 case "$ACTION" in
-    build|configure|update|start|stop|close|shell|fingerprint|endpoint) ;;
+    build|configure|update|start|stop|shell|fingerprint|endpoint) ;;
     *)
-        echo "Usage: bash $0 [build|configure|update|start|stop|close|shell|fingerprint|endpoint]" >&2
+        echo "Usage: bash $0 [build|configure|update|start|stop|shell|fingerprint|endpoint]" >&2
         exit 2
         ;;
 esac
@@ -179,7 +179,6 @@ DOCKER_RESTART="unless-stopped"
 BUILD_LOCATION="${COMPUTEMCP_BUILD_LOCATION:-login}"
 case "$BUILD_LOCATION" in
     login|compute) ;;
-    compute-node) BUILD_LOCATION=compute ;;
     *)
         echo "Invalid COMPUTEMCP_BUILD_LOCATION: $BUILD_LOCATION (expected login or compute)." >&2
         exit 2
@@ -207,10 +206,6 @@ JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
-# Legacy/manual fallbacks used only when the gateway DID NOT provide the
-# corresponding COMPUTEMCP_* variable.  They never override gateway values.
-LEGACY_CPUS="${COMPUTEMCP_CPUS:-1}"
-LEGACY_MEMORY="${COMPUTEMCP_MEMORY:-20G}"
 # Configured limits of a Docker container: empty is not configured, 0 no limit.
 CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
 CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
@@ -1482,7 +1477,7 @@ docker_create_container() {
     }
     install_authorized_key
     local ARGS AGENT_UID AGENT_GID CPUS
-    CPUS="${COMPUTEMCP_CPUS_PER_NODE:-$LEGACY_CPUS}"
+    CPUS="${COMPUTEMCP_CPUS_PER_NODE:-1}"
     if ! { [[ "$CPUS" =~ ^[0-9]+$ ]] && (( CPUS > 0 )); }; then
         echo "Invalid CPU count: $CPUS" >&2
         exit 2
@@ -1500,8 +1495,8 @@ docker_create_container() {
         [ "$CONTAINER_MEMORY_MIB" = 0 ] || ARGS+=(--memory "${CONTAINER_MEMORY_MIB}m")
     elif [ -n "${COMPUTEMCP_MEMORY_PER_NODE_MIB:-}" ]; then
         ARGS+=(--memory "${COMPUTEMCP_MEMORY_PER_NODE_MIB}m")
-    elif [ -n "$LEGACY_MEMORY" ]; then
-        ARGS+=(--memory "$LEGACY_MEMORY")
+    elif [ -z "${COMPUTEMCP_MEMORY_PER_NODE_MIB+x}" ]; then
+        ARGS+=(--memory 20G)
     fi
     if [ -n "$CONTAINER_CPUS" ]; then
         [ "$CONTAINER_CPUS" = 0 ] || ARGS+=(--cpus "$CONTAINER_CPUS")
@@ -1925,23 +1920,19 @@ build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
 build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
 build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
 new_fields = (build_revision, build_setup_digest, build_helper_revision)
-if any(new_fields) and not all(new_fields):
+if not all(new_fields):
     raise SystemExit(
-        "incomplete build manifest identity: set COMPUTEMCP_BUILD_REVISION, "
-        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION together"
+        "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
+        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
-if all(new_fields):
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", build_revision):
-        raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
-    for label, value in (
-        ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
-        ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
-    ):
-        if not re.match(r"^sha256:[0-9a-f]{8,128}$", value):
-            raise SystemExit("invalid %s" % label)
-    manifest_version = 2
-else:
-    manifest_version = 1
+if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", build_revision):
+    raise SystemExit("invalid COMPUTEMCP_BUILD_REVISION")
+for label, value in (
+    ("COMPUTEMCP_BUILD_SETUP_DIGEST", build_setup_digest),
+    ("COMPUTEMCP_BUILD_HELPER_REVISION", build_helper_revision),
+):
+    if not re.match(r"^sha256:[0-9a-f]{8,128}$", value):
+        raise SystemExit("invalid %s" % label)
 
 
 def source_identity():
@@ -1973,7 +1964,7 @@ def source_identity():
 
 
 payload = {
-    "format_version": manifest_version,
+    "format_version": 2,
     "target": target,
     "queue": queue,
     "environment": environment,
@@ -1992,18 +1983,17 @@ payload = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
-if manifest_version == 2:
-    identity = source_identity()
-    payload.update(
-        {
-            "build_manifest_version": 2,
-            "source_identity": identity,
-            "source_identity_verified": bool(identity["verified"]),
-            "build_setup_digest": build_setup_digest,
-            "build_helper_revision": build_helper_revision,
-            "build_revision": build_revision,
-        }
-    )
+identity = source_identity()
+payload.update(
+    {
+        "build_manifest_version": 2,
+        "source_identity": identity,
+        "source_identity_verified": bool(identity["verified"]),
+        "build_setup_digest": build_setup_digest,
+        "build_helper_revision": build_helper_revision,
+        "build_revision": build_revision,
+    }
+)
 if os.path.lexists(dest):
     raise SystemExit("refusing to overwrite existing deployment manifest: %s" % dest)
 tmp = "%s.tmp.%d" % (dest, os.getpid())
@@ -2067,12 +2057,11 @@ build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
 build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
 build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
 new_fields = (build_revision, build_setup_digest, build_helper_revision)
-if any(new_fields) and not all(new_fields):
+if not all(new_fields):
     raise SystemExit(
-        "incomplete build manifest identity: set COMPUTEMCP_BUILD_REVISION, "
-        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION together"
+        "build manifest v2 requires COMPUTEMCP_BUILD_REVISION, "
+        "COMPUTEMCP_BUILD_SETUP_DIGEST and COMPUTEMCP_BUILD_HELPER_REVISION"
     )
-manifest_version = 2 if all(new_fields) else 1
 if os.path.islink(path):
     raise SystemExit("deployment manifest is a symlink: %s" % path)
 try:
@@ -2093,7 +2082,7 @@ generation = image_dir.rsplit("/", 1)[-1]
 if revision.split(":", 1)[-1] != generation:
     raise SystemExit("deployment manifest generation does not match recipe revision")
 expected = {
-    "format_version": manifest_version,
+    "format_version": 2,
     "target": target,
     "queue": queue,
     "environment": environment,
@@ -2112,47 +2101,46 @@ expected = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
-if manifest_version == 2:
-    def source_identity():
-        if root_mode == "clean":
-            ref = clean_image or ""
-            digest = image_digest or None
-            verified = bool(
-                digest and re.match(r"^sha256:[0-9a-f]{64}$", digest)
-            )
-            return {
-                "kind": "clean-sif",
-                "ref": ref,
-                "digest": digest if verified else None,
-                "verified": verified,
-            }
-        ref = image or ""
-        match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
-        if match:
-            return {
-                "kind": "oci-digest",
-                "ref": ref,
-                "digest": "sha256:" + match.group(1),
-                "verified": True,
-            }
+def source_identity():
+    if root_mode == "clean":
+        ref = clean_image or ""
+        digest = image_digest or None
+        verified = bool(
+            digest and re.match(r"^sha256:[0-9a-f]{64}$", digest)
+        )
         return {
-            "kind": "mutable-tag",
+            "kind": "clean-sif",
             "ref": ref,
-            "digest": None,
-            "verified": False,
+            "digest": digest if verified else None,
+            "verified": verified,
         }
+    ref = image or ""
+    match = re.search(r"@sha256:([0-9a-f]{64})$", ref)
+    if match:
+        return {
+            "kind": "oci-digest",
+            "ref": ref,
+            "digest": "sha256:" + match.group(1),
+            "verified": True,
+        }
+    return {
+        "kind": "mutable-tag",
+        "ref": ref,
+        "digest": None,
+        "verified": False,
+    }
 
-    identity = source_identity()
-    expected.update(
-        {
-            "build_manifest_version": 2,
-            "source_identity": identity,
-            "source_identity_verified": bool(identity["verified"]),
-            "build_setup_digest": build_setup_digest,
-            "build_helper_revision": build_helper_revision,
-            "build_revision": build_revision,
-        }
-    )
+identity = source_identity()
+expected.update(
+    {
+        "build_manifest_version": 2,
+        "source_identity": identity,
+        "source_identity_verified": bool(identity["verified"]),
+        "build_setup_digest": build_setup_digest,
+        "build_helper_revision": build_helper_revision,
+        "build_revision": build_revision,
+    }
+)
 for key, value in expected.items():
     if manifest.get(key) != value:
         raise SystemExit("deployment manifest mismatch for %s" % key)
@@ -2828,7 +2816,7 @@ case "$RUNTIME" in
                 fi
                 ;;
             start)      apptainer_start ;;
-            stop|close) apptainer_stop ;;
+            stop)       apptainer_stop ;;
             shell)      apptainer_shell ;;
             fingerprint) apptainer_fingerprint ;;
             endpoint)
@@ -2868,7 +2856,7 @@ case "$RUNTIME" in
                 fi
                 ;;
             start)      docker_ensure_started ;;
-            stop|close) docker_exists && { docker_check_owner; "${DOCKER_CMD[@]}" stop "$NAME" >&2; }; rm -f "$STATE/container.endpoint" "$STATE/container.port" ;;
+            stop)       docker_exists && { docker_check_owner; "${DOCKER_CMD[@]}" stop "$NAME" >&2; }; rm -f "$STATE/container.endpoint" "$STATE/container.port" ;;
             shell)      docker_ensure_started; exec "${DOCKER_CMD[@]}" exec -it --user "$SSH_USER" --workdir "/home/$SSH_USER" "$NAME" /usr/local/bin/computemcp-shell -l ;;
             fingerprint) docker_ensure_started; exec "${DOCKER_CMD[@]}" exec "$NAME" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub ;;
             endpoint)

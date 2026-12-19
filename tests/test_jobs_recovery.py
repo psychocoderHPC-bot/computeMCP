@@ -1308,21 +1308,10 @@ def test_q05_disk_full_and_write_failure_fail_closed_without_charge(
     assert store.load_record(admitted.record.job_id).charged is False
 
 
-def test_q05_legacy_active_record_on_pool_target_fails_closed_until_drained(
-    tmp_path,
-):
+def test_q05_legacy_active_record_on_pool_target_is_rejected(tmp_path):
     raw = _single_limit_raw()
-    cfg, snapshot = snapshot_for(raw)
+    _cfg, snapshot = snapshot_for(raw)
     store = JobStore(tmp_path / "state")
-    scheduler = ManagedScheduler()
-    manager = JobManager(store, scheduler, QuotaManager({}, default_limit=100))
-    request = PlanInput(
-        principal="A", target="rosi", queue="short", request_id="q05-priced"
-    )
-    plan = resolve_effective_plan(snapshot, request, mode="submit")
-    priced = asyncio.run(manager.submit_managed(plan, request, snapshot))
-    assert len(_active_records(store)) == 1
-
     legacy_id = jobs.new_job_id()
     legacy_payload = {
         "version": 1,
@@ -1347,35 +1336,16 @@ def test_q05_legacy_active_record_on_pool_target_fails_closed_until_drained(
     (legacy_dir / "job.json").write_text(
         json.dumps(legacy_payload), encoding="utf-8"
     )
-
-    other = PlanInput(
+    request = PlanInput(
         principal="A", target="rosi", queue="short", request_id="q05-blocked"
     )
-    other_plan = resolve_effective_plan(snapshot, other, mode="submit")
-    denied = store.reserve_intent(snapshot, other, other_plan, now=1600.0)
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    denied = store.reserve_intent(snapshot, request, plan, now=1600.0)
     assert denied.status == "denied"
-    assert denied.code == "pool_state_unpriced"
-
-    # Drain the legacy allocation through normal reconciliation.
-    scheduler.states["8888"] = "COMPLETED"
-    asyncio.run(manager.reconcile_all())
-    drained = store.load_record(legacy_id)
-    assert drained.state == jobs.TERMINAL
-    assert drained.charged is False
-    assert drained.schema_version == 1
-
-    # The priced job's charge was preserved (no reset): the lowered single-slot
-    # pool still refuses new work until it also finishes.
-    still_blocked = store.reserve_intent(
-        snapshot, other, other_plan, now=1601.0
-    )
-    assert still_blocked.status == "denied"
-    assert still_blocked.code == "pool_quota_exceeded"
-    scheduler.states[priced.slurm_job_id] = "COMPLETED"
-    asyncio.run(manager.poll(priced.job_id))
-    admitted = store.reserve_intent(snapshot, other, other_plan, now=1602.0)
-    assert admitted.status == "reserved"
-    assert len(_active_records(store)) == 1
+    assert denied.code == "state_corrupt"
+    assert store.load_record.__name__ == "load_record"
+    with pytest.raises(jobs.JobError):
+        store.load_record(legacy_id)
 
 
 def test_q05_reload_lowering_caps_fails_closed_for_new_work_without_reset(
@@ -1474,76 +1444,17 @@ def test_reconcile_job_retries_binding_lookup_without_resubmit(tmp_path):
     assert scheduler.submit_calls == 1
 
 
-def _legacy_nonpolicy_raw() -> dict:
-    """Versionless non-policy Slurm target (base legacy schema)."""
-    return {
-        "clients": {
-            "A": {
-                "token": "token-a",
-                "targets": ["rosi"],
-                "job_limits": {"rosi": 2},
-            }
-        },
-        "targets": {
-            "rosi": {
-                "transport": "direct",
-                "user": "agent",
-                "container": {
-                    "runtime": "apptainer",
-                    "storage-root": "/scratch/agent/computemcp",
-                    "image": "docker://ubuntu:24.04",
-                },
-                "node": {"cpus": 96, "gpus": 4, "memory": "256000M"},
-                "allocation": {
-                    "single-node": "gpu-proportional",
-                    "multi-node": "full",
-                    "max-nodes": 2,
-                },
-                "slurm": {
-                    "sbatch": {
-                        "partition": "gpu",
-                        "account": "proj",
-                        "qos": "normal",
-                        "time": "01:00:00",
-                        "ntasks-per-node": 1,
-                    },
-                    "sbatch-map": {
-                        "nodes": "nodes",
-                        "gpus-per-node": "gres",
-                        "cpus-per-node": "cpus-per-task",
-                        "memory-per-node": "mem",
-                    },
-                    "srun": {"ntasks-per-node": 1, "cpu-bind": "none"},
-                    "srun-map": {
-                        "nodes": "nodes",
-                        "cpus-per-node": "cpus-per-task",
-                    },
-                },
-            }
-        },
-    }
-
-
-def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
-    tmp_path,
-):
-    """Pre-upgrade schema-2 records load with empty v3 backfills and still
-    replay identically without being relabeled or resubmitted."""
-    cfg, snapshot = snapshot_for(_legacy_nonpolicy_raw())
-    assert snapshot.config_version == 1
-    store = JobStore(tmp_path / "state")
-    request = PlanInput(
-        principal="A", target="rosi", request_id="legacy-replay"
-    )
-    plan = resolve_effective_plan(snapshot, request, mode="submit")
-    first = store.reserve_intent(snapshot, request, plan, now=100.0)
-    assert first.status == "reserved"
-    assert first.record.schema_version == 2
-    assert first.record.environment is None
-
-    # Simulate a record written before the schema-3 fields existed.
-    path = store.job_dir(first.record.job_id) / "job.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
+def test_legacy_schema2_record_without_v3_fields_is_rejected(tmp_path):
+    """Pre-upgrade schema-2 records are rejected instead of backfilled."""
+    first = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="legacy-replay",
+        owner_client_id="A",
+        target="rosi",
+        kind="private",
+        schema_version=3,
+    ).to_dict()
+    first["schema_version"] = 2
     for key in (
         "environment",
         "deployment_id",
@@ -1551,22 +1462,13 @@ def test_legacy_schema2_record_without_v3_fields_replays_by_intent_digest(
         "recipe_build_revision",
         "requested_selectors",
     ):
-        payload.pop(key)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    reloaded = store.load_record(first.record.job_id)
-    assert reloaded.schema_version == 2
-    assert reloaded.environment is None
-    assert reloaded.deployment_identity == {}
-    assert reloaded.requested_selectors == {}
-    assert reloaded.intent_digest == first.record.intent_digest
-
-    restarted = JobStore(tmp_path / "state")
-    replay = restarted.reserve_intent(snapshot, request, plan, now=101.0)
-    assert replay.status == "replay"
-    assert replay.record.job_id == first.record.job_id
-    assert replay.record.schema_version == 2
-    assert replay.record.environment is None
-    assert len(restarted.scan()) == 1
+        first.pop(key)
+    store = JobStore(tmp_path / "state")
+    job_dir = store.jobs_dir / first["job_id"]
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.json").write_text(json.dumps(first), encoding="utf-8")
+    with pytest.raises(jobs.JobError):
+        store.load_record(first["job_id"])
 
 
 # ---------------------------------------------------------------------------

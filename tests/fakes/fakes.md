@@ -580,7 +580,7 @@ Mux session extras:
   raise.
 * `await session.recv_frame(timeout=None)` – pop the next frame; an explicit
   timeout records starvation and raises `HarnessTimeoutError`.
-* `session.open_stream(kind="legacy", request_id=None) -> MuxStream` with
+* `session.open_stream(kind="relay", request_id=None) -> MuxStream` with
   `.send(data)`, `.recv()`, `.close()`, `.reset()`. Streams not closed before
   session/route close increment `harness.leaked_streams` and record
   `leaked_stream`.

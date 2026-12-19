@@ -147,7 +147,7 @@ class RawMuxPeer:
         self.writer.write(header + payload)
         await self.writer.drain()
 
-    async def send_version(self, *, version=3, min_version=2, capabilities=None):
+    async def send_version(self, *, version=3, min_version=3, capabilities=None):
         body = {
             "type": "VERSION",
             "version": version,
@@ -491,7 +491,7 @@ async def test_open_without_endpoint_returns_open_error():
     try:
         with pytest.raises(OpenError) as excinfo:
             await mux.open_stream("missing-job", timeout=TIMEOUT)
-        assert "names no relay endpoint" in str(excinfo.value)
+        assert str(excinfo.value) == "invalid_request"
         # The helper and connection survive a rejected OPEN.
         live = await RelayServer(b"L:").start()
         stream = await mux.open_stream(
@@ -558,7 +558,7 @@ def test_version_and_help_paths():
     )
     assert version.returncode == 0
     assert "protocol 3" in version.stdout
-    assert "min 2" in version.stdout
+    assert "min 3" in version.stdout
 
     helped = subprocess.run(
         [sys.executable, str(HELPER), "--help"],
@@ -595,87 +595,20 @@ def test_old_python_check_errors_cleanly(monkeypatch, capsys):
     assert "99.0" in err
 
 
-async def test_v3_gateway_with_v2_helper_negotiates_legacy_only(tmp_path):
-    """An old protocol-2 mux helper negotiates down to 2 on a v3 gateway.
-
-    Legacy relay streams keep working; typed v3 operations are refused locally
-    with no frame written to the old helper, so the connection cannot wedge on
-    an unknown OPEN kind.
-    """
-    v2_helper = make_v2_helper_copy(tmp_path)
-    relay = await RelayServer(b"V2:").start()
-    proc, mux = await spawn_helper(v2_helper)
+async def test_v2_peer_handshake_is_rejected_by_current_helper():
+    """The current helper advertises minimum 3 and rejects a protocol-2 peer."""
+    proc, peer, version_body = await spawn_raw_helper(HELPER)
     try:
-        assert mux.negotiated_version == 2
-        assert mux.negotiated_capabilities == frozenset()
-        with pytest.raises(UnsupportedOperation) as excinfo:
-            await mux.open_typed_stream("INSPECT", "req-typed")
-        assert excinfo.value.code == "unsupported_protocol"
-        # The refusal happened before any OPEN frame; legacy relay still works.
-        stream = await mux.open_stream(
-            "legacy-v2", endpoint=endpoint(relay), timeout=TIMEOUT
-        )
-        assert await read_exactly(stream, 3) == b"V2:"
-        await stream.write(b"still-works")
-        assert await read_exactly(stream, 11) == b"still-works"
+        assert version_body["version"] == 3
+        assert version_body["min_version"] == 3
+        await peer.send_version(version=2, min_version=2)
+        await asyncio.wait_for(proc.wait(), TIMEOUT)
+        assert proc.returncode != 0
     finally:
-        await stop_helper(proc, mux)
-        await relay.stop()
-
-
-async def test_v2_gateway_with_v3_helper_negotiates_legacy_only():
-    """An old v2 gateway negotiates 2 with the v3 helper and keeps relay.
-
-    The helper must emit frames with the negotiated header version (2) after
-    the handshake; it never sends v3-only fields on this link.
-    """
-    relay = await RelayServer(b"OLD:").start()
-    parent, child = socket.socketpair()
-    child_fd = child.fileno()
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        str(HELPER),
-        "--fd",
-        str(child_fd),
-        pass_fds=(child_fd,),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    child.close()
-    parent.setblocking(False)
-    reader, writer = await asyncio.open_connection(sock=parent)
-    written = []
-    mux = Multiplexer(
-        reader,
-        writer,
-        initiator=True,
-        version=2,
-        min_version=2,
-        on_frame_written=lambda frame: written.append(frame),
-    )
-    try:
-        assert await mux.start() == 2
-        assert mux.negotiated_version == 2
-        assert mux.negotiated_capabilities == frozenset()
-        assert mux.peer_capabilities == TYPED_OPERATIONS
-        stream = await mux.open_stream(
-            "legacy-v2-old", endpoint=endpoint(relay), timeout=TIMEOUT
-        )
-        assert await read_exactly(stream, 4) == b"OLD:"
-        await stream.close()
-        assert await asyncio.wait_for(stream.read(16), TIMEOUT) == b""
-        open_frames = [
-            frame for frame in written if frame.type is FrameType.OPEN
-        ]
-        assert len(open_frames) == 1
-        assert open_frames[0].version == 2
-        body = json.loads(open_frames[0].payload.decode("utf-8"))
-        assert "kind" not in body and "request_id" not in body
-        await mux.ping(TIMEOUT)
-    finally:
-        await stop_helper(proc, mux)
-        await relay.stop()
+        peer.close()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -820,10 +753,10 @@ async def test_v3_raw_open_errors_are_isolated_and_keep_link(tmp_path):
     proc, peer, version_body = await spawn_raw_helper(helper)
     try:
         assert version_body["version"] == 3
-        assert version_body["min_version"] == 2
+        assert version_body["min_version"] == 3
         assert version_body["capabilities"] == sorted(TYPED_OPERATIONS)
         await peer.send_version(
-            version=3, min_version=2, capabilities=["INSPECT"]
+            version=3, min_version=3, capabilities=["INSPECT"]
         )
         await peer.send_ping()
         await peer.recv_until(FrameType.PONG)
@@ -888,49 +821,62 @@ async def test_v3_raw_open_errors_are_isolated_and_keep_link(tmp_path):
             await proc.wait()
 
 
-async def test_v2_raw_peer_typed_open_rejected_and_legacy_relay_works():
-    relay = await RelayServer(b"V2L:").start()
+async def test_raw_peer_requires_explicit_kind_and_handles_relay_and_typed():
+    relay = await RelayServer(b"V3L:").start()
     proc, peer, _version_body = await spawn_raw_helper(HELPER)
     try:
-        await peer.send_version(version=2, min_version=2)
-        body = json.dumps(
+        await peer.send_version(version=3, min_version=3)
+        await peer.send_ping()
+        await peer.recv_until(FrameType.PONG)
+
+        missing_kind = json.dumps(
             {
                 "type": "OPEN",
                 "stream_id": 5,
-                "kind": "INSPECT",
-                "request_id": "downgrade",
+                "job_id": "no-kind",
+                "endpoint": endpoint(relay),
             },
             separators=(",", ":"),
         ).encode()
-        await peer.send_frame(FrameType.OPEN, 0, body, version=2)
+        await peer.send_frame(FrameType.OPEN, 0, missing_kind)
         err = await peer.recv_until(FrameType.OPEN_ERR)
-        assert err[0] == 2
-        assert json.loads(err[4])["error"] == "unsupported_protocol"
-        await peer.send_ping(version=2)
-        pong = await peer.recv_until(FrameType.PONG)
-        assert pong[0] == 2
+        assert json.loads(err[4])["error"] == "unsupported_operation"
+
+        legacy_kind = json.dumps(
+            {
+                "type": "OPEN",
+                "stream_id": 6,
+                "kind": "legacy",
+                "job_id": "legacy-kind",
+                "endpoint": endpoint(relay),
+            },
+            separators=(",", ":"),
+        ).encode()
+        await peer.send_frame(FrameType.OPEN, 0, legacy_kind)
+        err = await peer.recv_until(FrameType.OPEN_ERR)
+        assert json.loads(err[4])["error"] == "unsupported_operation"
 
         open_body = json.dumps(
             {
                 "type": "OPEN",
                 "stream_id": 7,
-                "job_id": "legacy-v2",
+                "kind": "relay",
+                "job_id": "relay-v3",
                 "endpoint": endpoint(relay),
             },
             separators=(",", ":"),
         ).encode()
-        await peer.send_frame(FrameType.OPEN, 0, open_body, version=2)
+        await peer.send_frame(FrameType.OPEN, 0, open_body)
         ok = await peer.recv_until(FrameType.OPEN_OK)
-        assert ok[0] == 2
+        assert ok[0] == 3
         await peer.recv_until(FrameType.CREDIT, 0)
-        await peer.send_credit(7, version=2)
+        await peer.send_credit(7)
         banner = await peer.recv_until(FrameType.DATA, 7)
-        assert banner[0] == 2
-        assert banner[4].startswith(b"V2L:")
-        await peer.send_frame(FrameType.DATA, 7, b"echo", version=2)
+        assert banner[4].startswith(b"V3L:")
+        await peer.send_frame(FrameType.DATA, 7, b"echo")
         echoed = await peer.recv_until(FrameType.DATA, 7)
         assert echoed[4] == b"echo"
-        await peer.send_frame(FrameType.RESET, 7, b"{}", version=2)
+        await peer.send_frame(FrameType.RESET, 7, b"{}")
     finally:
         peer.close()
         try:
@@ -977,7 +923,7 @@ async def test_helper_bad_version_unknown_frame_and_bad_caps_fail_closed(tmp_pat
     proc, peer, _body = await spawn_raw_helper(helper)
     try:
         await peer.send_version(
-            version=3, min_version=2, capabilities=sorted(TYPED_OPERATIONS)
+            version=3, min_version=3, capabilities=sorted(TYPED_OPERATIONS)
         )
         await peer.send_ping()
         await peer.recv_until(FrameType.PONG)
@@ -1301,15 +1247,15 @@ def test_bundled_mux_helper_is_python38_v3_and_in_bundle():
     )
     module = load_helper_module()
     assert module.PROTOCOL_VERSION == 3
-    assert module.MIN_PROTOCOL_VERSION == 2
+    assert module.MIN_PROTOCOL_VERSION == 3
     assert module.TYPED_OPERATIONS == TYPED_OPERATIONS
     from compute_mcp.bundle import load_bundle, load_bundle_manifest
 
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     assert files["computemcp-mux.py"].decode("utf-8") == HELPER.read_text(
         encoding="utf-8"
     )
     assert "computemcp-mux.py" in load_bundle_manifest(
-        "computemcp-slurm"
+        "computemcp-container"
     ).files

@@ -1,5 +1,5 @@
 {
-  "bundle": "computemcp-slurm",
+  "bundle": "computemcp-container",
   "bundle_revision": 1,
   "helper": "computemcp-slurm-ops.py",
   "helper_protocol": 1,
@@ -44,19 +44,6 @@
     "sacct",
     "sacctmgr",
     "scancel"
-  ],
-  "legacy_actions": [
-    "provision",
-    "submit",
-    "observe",
-    "attach",
-    "cancel",
-    "detach",
-    "teardown",
-    "stop",
-    "close",
-    "shell",
-    "status"
   ],
   "environment_support": true,
   "files": [

@@ -126,9 +126,8 @@ def test_remote_state_defaults_to_the_target_and_survives_a_round_trip():
     assert JobRecord.from_dict(payload).remote_state == jobs.REMOTE_STATE_TARGET
 
 
-def test_a_record_without_remote_state_keeps_the_gateway_layout():
-    """Records written before the field kept cluster state in the gateway's
-    (then shared) state root; reading one back must not move its job."""
+def test_a_record_without_remote_state_is_rejected():
+    """The legacy gateway-side state layout is no longer accepted."""
     payload = JobRecord(
         job_id=jobs.new_job_id(),
         request_id="r",
@@ -137,7 +136,11 @@ def test_a_record_without_remote_state_keeps_the_gateway_layout():
         kind="private",
     ).to_dict()
     del payload["remote_state"]
-    assert JobRecord.from_dict(payload).remote_state == jobs.REMOTE_STATE_GATEWAY
+    with pytest.raises(jobs.JobError):
+        JobRecord.from_dict(payload)
+    payload["remote_state"] = "gateway"
+    with pytest.raises(jobs.JobError):
+        JobRecord.from_dict(payload)
 
 
 def test_remote_state_rejects_unknown_values():
@@ -605,16 +608,17 @@ async def test_shutdown_detaches_and_never_cancels(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_schema_v2_roundtrip_preserves_managed_fields(tmp_path):
+def test_schema_v3_roundtrip_preserves_managed_fields(tmp_path):
     from compute_mcp.slurm_policy import ResourceVector
 
+    token = "cmcp-binding"
     record = JobRecord(
         job_id=jobs.new_job_id(),
         request_id="managed",
         owner_client_id="agent",
         target="rosi",
         kind="private",
-        schema_version=2,
+        schema_version=3,
         pool_id="site",
         partition="gpu",
         queue="long",
@@ -623,14 +627,15 @@ def test_schema_v2_roundtrip_preserves_managed_fields(tmp_path):
         intent_digest="sha256:intent",
         plan_digest="sha256:plan",
         policy_revision="sha256:rev",
-        scheduler_binding="cmcp-binding",
+        scheduler_binding=token,
+        correlation_token=token,
         charged=True,
         uncertainty_code="submit_uncertain",
         owner_bucket="agent",
     )
     payload = record.to_dict()
     assert payload["version"] == 2
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["resources"] == {
         "nodes": 2,
         "gpus": 8,
@@ -639,7 +644,6 @@ def test_schema_v2_roundtrip_preserves_managed_fields(tmp_path):
     }
     loaded = JobRecord.from_dict(payload)
     assert loaded.to_dict() == payload
-    assert loaded.legacy is False
     assert loaded.queue == "long"
     assert loaded.scheduler_binding == "cmcp-binding"
     store = JobStore(tmp_path / "state")
@@ -647,10 +651,9 @@ def test_schema_v2_roundtrip_preserves_managed_fields(tmp_path):
     assert store.load_record(record.job_id).to_dict() == payload
 
 
-def test_c01_legacy_v1_record_backfills_charged_and_is_never_relabeled(tmp_path):
+def test_c01_legacy_v1_and_v2_records_are_rejected(tmp_path):
     store = JobStore(tmp_path / "state")
     job_id = jobs.new_job_id()
-    correlation = "cmcp-legacy-token"
     v1_payload = {
         "version": 1,
         "job_id": job_id,
@@ -658,78 +661,27 @@ def test_c01_legacy_v1_record_backfills_charged_and_is_never_relabeled(tmp_path)
         "owner_client_id": "agent",
         "target": "hal",
         "kind": "private",
-        "parameters": {"nodes": 1},
         "state": jobs.PENDING,
-        "slurm_job_id": "42",
-        "cluster": "legacy-cluster",
-        "scheduler_state": "PENDING",
-        "root_mode": "clean",
-        "base_digest": "sha256:old",
-        "home": "/scratch/old",
-        "node": None,
-        "container_endpoint": None,
-        "relay_endpoint": None,
-        "relay_host": None,
-        "relay_port": None,
-        "relay_pid": None,
-        "generation": 0,
-        "terminal_reason": None,
-        "correlation_token": correlation,
+        "correlation_token": "cmcp-legacy-token",
         "remote_state": "target",
-        "created_at": 100.0,
-        "updated_at": 101.0,
-        "submitted_at": 101.0,
-        "ready_at": None,
-        "terminal_at": None,
     }
     job_dir = store.jobs_dir / job_id
     job_dir.mkdir(parents=True)
     (job_dir / "job.json").write_text(json.dumps(v1_payload), encoding="utf-8")
+    with pytest.raises(jobs.JobError):
+        store.load_record(job_id)
 
-    loaded = store.load_record(job_id)
-    assert loaded.schema_version == 1
-    assert loaded.legacy is True
-    assert loaded.charged is True
-    assert loaded.pool_id is None
-    assert loaded.resources is None
-    assert loaded.partition is None
-    assert loaded.queue is None
-    assert loaded.walltime_minutes == 0
-    assert loaded.intent_digest is None
-    assert loaded.plan_digest is None
-    assert loaded.policy_revision is None
-    assert loaded.owner_bucket == "agent"
-    assert loaded.shared is False
-    assert loaded.scheduler_binding == correlation
-
-    # Re-saving keeps schema_version=1 (no relabeling to today's schema).
-    store.save_record(loaded)
-    resaved = store.load_record(job_id)
-    assert resaved.schema_version == 1
-    assert resaved.legacy is True
-    assert resaved.charged is True
-    assert resaved.queue is None
-    payload = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-    assert payload["version"] == 2
-    assert payload["schema_version"] == 1
-
-    # Legacy records still count against the legacy target quota.
-    quota = QuotaManager({"agent": {"hal": 1}})
-    asyncio.run(quota.restore([resaved]))
-    assert quota.counted("agent", "hal") == 1
-    with pytest.raises(QuotaExceeded):
-        asyncio.run(quota.reserve("agent", "hal", "private", jobs.new_job_id()))
-
-    # Authoritative terminal release persists charged=False once without
-    # changing the legacy schema version.
-    released = store.record_terminal(job_id, "scheduler_completed")
-    assert released.state == jobs.TERMINAL
-    assert released.charged is False
-    assert released.schema_version == 1
-    again = store.record_terminal(job_id, "scheduler_completed")
-    assert again.charged is False
-    assert store.load_record(job_id).schema_version == 1
-    assert store.load_record(job_id).charged is False
+    v2_payload = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="legacy-schema-2",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=3,
+    ).to_dict()
+    v2_payload["schema_version"] = 2
+    with pytest.raises(jobs.JobError):
+        JobRecord.from_dict(v2_payload)
 
 
 def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
@@ -744,7 +696,7 @@ def test_managed_record_methods_are_idempotent_and_hold_charge(tmp_path):
         owner_client_id="agent",
         target="rosi",
         kind="private",
-        schema_version=2,
+        schema_version=3,
         pool_id="site",
         partition="gpu",
         queue="short",
@@ -925,7 +877,7 @@ def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):
         owner_client_id="agent",
         target="rosi",
         kind="private",
-        schema_version=2,
+        schema_version=3,
         charged=True,
     )
     store.save_record(record)
@@ -1071,84 +1023,45 @@ def test_cr2_invalid_settings_factory_fails_closed_without_dispatch(tmp_path):
     assert store.scan() == []
 
 
-def test_cr2_v1_record_has_no_managed_binding_after_roundtrip():
-    record = JobRecord.from_dict(
+def test_cr2_legacy_record_without_v3_fields_is_rejected():
+    with pytest.raises(jobs.JobError):
+        JobRecord.from_dict(
+            {
+                "version": 1,
+                "job_id": jobs.new_job_id(),
+                "request_id": "legacy",
+                "owner_client_id": "agent",
+                "target": "hal",
+                "kind": "private",
+            }
+        )
+
+
+def test_c01_legacy_records_without_schema3_fields_are_rejected():
+    """Legacy schema-1/2 payloads are rejected instead of backfilled."""
+    for payload in (
         {
             "version": 1,
             "job_id": jobs.new_job_id(),
-            "request_id": "legacy",
+            "request_id": "legacy-new-fields",
             "owner_client_id": "agent",
             "target": "hal",
             "kind": "private",
-        }
-    )
-    assert record.schema_version == 1
-    assert record.settings == {}
-    assert record.settings_path is None
-    assert record.rendered_sbatch_argv == ()
-    assert record.rendered_srun_argv == ()
-    assert record.rendered_sbatch_script_digest is None
-    assert record.rendered_renderer_revision is None
-    assert record.has_managed_binding is False
-    payload = record.to_dict()
-    assert payload["version"] == 2
-    assert payload["schema_version"] == 1
-    assert payload["settings"] == {}
-    assert payload["settings_path"] is None
-    assert payload["rendered_sbatch_argv"] == []
-    reloaded = JobRecord.from_dict(payload)
-    assert reloaded.schema_version == 1
-    assert reloaded.has_managed_binding is False
-
-
-def test_c01_legacy_records_gain_empty_schema3_fields_without_relabel(tmp_path):
-    """v1/v2 payloads without schema-3 keys load with empty backfills and keep
-    their original schema version (never relabeled to v3)."""
-    store = JobStore(tmp_path / "state")
-    v1_payload = {
-        "version": 1,
-        "job_id": jobs.new_job_id(),
-        "request_id": "legacy-new-fields",
-        "owner_client_id": "agent",
-        "target": "hal",
-        "kind": "private",
-        "state": jobs.PENDING,
-    }
-    v1 = JobRecord.from_dict(v1_payload)
-    assert v1.schema_version == 1
-    assert v1.environment is None
-    assert v1.deployment_id is None
-    assert v1.deployment_identity == {}
-    assert v1.recipe_build_revision is None
-    assert v1.requested_selectors == {}
-    store.save_record(v1)
-    resaved = store.load_record(v1.job_id)
-    assert resaved.schema_version == 1
-    assert resaved.to_dict()["version"] == 2
-    assert resaved.to_dict()["schema_version"] == 1
-
-    v2_payload = JobRecord(
-        job_id=jobs.new_job_id(),
-        request_id="legacy-schema2-fields",
-        owner_client_id="agent",
-        target="hal",
-        kind="private",
-        schema_version=2,
-    ).to_dict()
-    for key in (
-        "environment",
-        "deployment_id",
-        "deployment_identity",
-        "recipe_build_revision",
-        "requested_selectors",
+            "state": jobs.PENDING,
+        },
+        {
+            "version": 2,
+            "schema_version": 2,
+            "job_id": jobs.new_job_id(),
+            "request_id": "legacy-schema2-fields",
+            "owner_client_id": "agent",
+            "target": "hal",
+            "kind": "private",
+            "state": jobs.PENDING,
+        },
     ):
-        v2_payload.pop(key)
-    v2 = JobRecord.from_dict(v2_payload)
-    assert v2.schema_version == 2
-    assert v2.environment is None
-    assert v2.deployment_identity == {}
-    assert v2.requested_selectors == {}
-    assert v2.to_dict()["schema_version"] == 2
+        with pytest.raises(jobs.JobError):
+            JobRecord.from_dict(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,37 +1101,17 @@ def test_normalize_scheduler_state_cancelled_suffixes_deadline_bootfail_requeue(
     assert jobs.scheduler_state_is_terminal(raw) is terminal
 
 
-def test_revision_field_is_additive_legacy_zero_and_roundtrips(tmp_path):
-    for payload in (
-        {
-            "version": 1,
-            "job_id": jobs.new_job_id(),
-            "request_id": "v1",
-            "owner_client_id": "agent",
-            "target": "hal",
-            "kind": "private",
-        },
-        {
-            "schema_version": 2,
-            "job_id": jobs.new_job_id(),
-            "request_id": "v2",
-            "owner_client_id": "agent",
-            "target": "hal",
-            "kind": "private",
-        },
-        {
-            "schema_version": 3,
-            "job_id": jobs.new_job_id(),
-            "request_id": "v3",
-            "owner_client_id": "agent",
-            "target": "hal",
-            "kind": "private",
-            "correlation_token": "cmcp-schema3-token",
-            "scheduler_binding": "cmcp-schema3-token",
-        },
-    ):
-        loaded = JobRecord.from_dict(payload)
-        assert loaded.revision == 0
+def test_revision_field_roundtrips(tmp_path):
+    base = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="v3",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=3,
+    ).to_dict()
+    loaded = JobRecord.from_dict(base)
+    assert loaded.revision == 0
 
     record = JobRecord(
         job_id=jobs.new_job_id(),
@@ -1421,8 +1314,8 @@ async def test_scheduler_query_cancel_take_exact_record_and_reject_ambiguous_num
 
 
 @pytest.mark.asyncio
-async def test_legacy_scheduler_string_adapter_still_receives_scoped_id(tmp_path):
-    class LegacyStringScheduler:
+async def test_scheduler_query_and_cancel_receive_exact_record(tmp_path):
+    class RecordScheduler:
         def __init__(self):
             self.calls = []
             self.states = {}
@@ -1430,25 +1323,27 @@ async def test_legacy_scheduler_string_adapter_still_receives_scoped_id(tmp_path
         def submit(self, record):
             return "100"
 
-        def query(self, slurm_job_id: str):
-            self.calls.append(("query", slurm_job_id))
-            return self.states.get(slurm_job_id)
+        def query(self, record):
+            assert isinstance(record, JobRecord)
+            self.calls.append(("query", record.job_id))
+            return self.states.get(record.slurm_job_id)
 
-        def cancel(self, slurm_job_id: str):
-            self.calls.append(("cancel", slurm_job_id))
-            self.states[slurm_job_id] = "CANCELLED"
+        def cancel(self, record):
+            assert isinstance(record, JobRecord)
+            self.calls.append(("cancel", record.job_id))
+            self.states[record.slurm_job_id] = "CANCELLED"
 
     manager, scheduler, store, _ = make_manager(
-        tmp_path, LegacyStringScheduler()
+        tmp_path, RecordScheduler()
     )
-    record = await manager.submit(request("legacy-str"))
+    record = await manager.submit(request("record-str"))
     scheduler.calls.clear()
     scheduler.states[record.slurm_job_id] = "RUNNING"
     await manager.poll(record.job_id)
     await manager.stop(record.job_id)
     assert scheduler.calls == [
-        ("query", record.slurm_job_id),
-        ("cancel", record.slurm_job_id),
+        ("query", record.job_id),
+        ("cancel", record.job_id),
     ]
 
 

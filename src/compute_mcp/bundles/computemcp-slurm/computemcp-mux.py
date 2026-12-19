@@ -7,13 +7,13 @@ implemented by ``compute_mcp.mux`` on the gateway side.  Legacy ``OPEN``
 messages dial the local job relay endpoint named by the gateway and pump opaque
 bytes in both directions with credit flow control, directional EOF and reset.
 
-Protocol version 3 (minimum compatible version 2) adds negotiated capabilities
+Protocol version 3 (minimum 3) adds negotiated capabilities
 and typed ``OPEN`` messages carrying ``kind`` and ``request_id`` for the fixed
 managed operations ``INSPECT``, ``TEST_ONLY``, ``SUBMIT``, ``OBSERVE`` and
 ``CANCEL``.  A typed stream is dispatched to the fixed sibling helper
 ``computemcp-slurm-ops.py`` over stdin/stdout with a clean environment; there is
 no generic exec path, no shell, no extra login session and no fallback to a
-live submission.  Version 2 peers keep the legacy relay behavior only.
+live submission.  Older protocol peers are rejected during handshake.
 
 This helper must run on a login node, so it is deliberately standard-library
 only and compatible with Python 3.8.  Usage::
@@ -21,7 +21,7 @@ only and compatible with Python 3.8.  Usage::
     computemcp-mux.py
     computemcp-mux.py --fd 3
 
-Each legacy ``OPEN`` names the job's relay endpoint itself: the gateway knows
+Each relay ``OPEN`` names the job's relay endpoint itself: the gateway knows
 every job's endpoint and sends it in the frame, so the helper needs no file
 shared with the gateway host.  An endpoint may be ``"127.0.0.1:PORT"`` or
 ``{"host": "127.0.0.1", "port": PORT}``.  Hosts must be loopback; the helper
@@ -42,7 +42,7 @@ import sys
 
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 3
-MIN_PROTOCOL_VERSION = 2
+MIN_PROTOCOL_VERSION = 3
 
 TYPED_OPERATIONS = frozenset(
     (
@@ -55,7 +55,7 @@ TYPED_OPERATIONS = frozenset(
         "DETACH",
     )
 )
-LEGACY_STREAM_KINDS = (None, "", "legacy", "relay")
+RELAY_STREAM_KIND = "relay"
 
 HELPER_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 HELPER_TOOLS_DIR_ENV = "COMPUTEMCP_SLURM_TOOLS_DIR"
@@ -1052,12 +1052,14 @@ class Helper:
         endpoint = body.get("endpoint")
         raw_kind = body.get("kind")
         request_id = body.get("request_id")
-        kind = "legacy" if raw_kind in LEGACY_STREAM_KINDS else raw_kind
-        if kind != "legacy":
-            error = None
-            if not isinstance(kind, str) or kind not in TYPED_OPERATIONS:
-                error = "unsupported_operation"
-            elif (self._negotiated or 0) < 3:
+        kind = raw_kind
+        error = None
+        if not isinstance(kind, str) or kind not in (
+            frozenset((RELAY_STREAM_KIND,)) | TYPED_OPERATIONS
+        ):
+            error = "unsupported_operation"
+        elif kind != RELAY_STREAM_KIND:
+            if (self._negotiated or 0) < 3:
                 error = "unsupported_protocol"
             elif (
                 kind not in self._negotiated_capabilities
@@ -1072,16 +1074,19 @@ class Helper:
                 error = "invalid_request"
             elif endpoint is not None:
                 error = "invalid_request"
-            if error is not None:
-                await self.send_control(
-                    OPEN_ERR,
-                    "OPEN_ERR",
-                    stream_id=stream_id,
-                    error=error,
-                )
-                return
-        elif request_id is not None and not isinstance(request_id, str):
-            raise ProtocolError("OPEN request_id must be a string")
+        else:
+            if not isinstance(endpoint, str) or not endpoint:
+                error = "invalid_request"
+            elif request_id is not None and not isinstance(request_id, str):
+                error = "invalid_request"
+        if error is not None:
+            await self.send_control(
+                OPEN_ERR,
+                "OPEN_ERR",
+                stream_id=stream_id,
+                error=error,
+            )
+            return
         if stream_id in self._streams or stream_id in self._pending:
             await self.send_control(
                 OPEN_ERR,
@@ -1090,7 +1095,7 @@ class Helper:
                 error="stream already open",
             )
             return
-        if kind != "legacy":
+        if kind != RELAY_STREAM_KIND:
             active_typed = sum(
                 1
                 for stream in self._streams.values()
@@ -1253,7 +1258,7 @@ def build_parser():
         description=(
             "computeMCP login-node multiplexer helper (protocol %d, minimum "
             "%d). It reads framed control messages on stdin (or --fd), dials "
-            "the loopback job relay for legacy OPEN requests and dispatches "
+            "the loopback job relay for relay OPEN requests and dispatches "
             "v3 typed operations to the fixed sibling slurm-ops helper."
             % (PROTOCOL_VERSION, MIN_PROTOCOL_VERSION)
         )

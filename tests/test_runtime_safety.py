@@ -55,7 +55,7 @@ def _run(script, action, env):
 
 def test_provision_releases_lock_with_container_running(runtime_env, tmp_path):
     """A persistent runtime monitor must not keep the provisioner's lock alive."""
-    _run(PROVISION, "provision", runtime_env)
+    _run(PROVISION, "submit", runtime_env)
     lock_path = tmp_path / "storage" / TARGET / "state" / "provision.lock"
     with lock_path.open("r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -102,7 +102,7 @@ def test_busy_provisioner_fails_without_starting_runtime(runtime_env, tmp_path):
     with lock_path.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         result = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
+            ["bash", str(PROVISION), "submit"],
             env=runtime_env,
             capture_output=True,
             text=True,
@@ -117,7 +117,7 @@ def test_busy_provisioner_fails_without_starting_runtime(runtime_env, tmp_path):
 
 def test_runtime_stop_failure_reaches_provisioner(runtime_env, tmp_path, stubs):
     """Refresh can only fail closed if the bundle reports runtime failures."""
-    _run(PROVISION, "provision", runtime_env)
+    _run(PROVISION, "submit", runtime_env)
     runtime = stubs.direct.bin / runtime_env["COMPUTEMCP_CONTAINER_RUNTIME"]
     source = runtime.read_text()
     assert "    stop)\n" in source

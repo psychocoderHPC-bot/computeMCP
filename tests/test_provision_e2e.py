@@ -82,14 +82,7 @@ def test_slurm_mode_submits_sbatch_and_reports_relay_endpoint(tmp_path, stubs):
     env["SLURM_JOBID_FILE"] = str(state_dir / "jobid")
     env["PATH"] = stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
 
     def teardown():
@@ -141,14 +134,7 @@ def test_direct_mode_build_start_published_endpoint_idempotent(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        first = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        first = _run_provision(env, workdir, "provision")
         assert first.returncode == 0, (
             f"first provision exited {first.returncode}\n"
             f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}"
@@ -170,14 +156,7 @@ def test_direct_mode_build_start_published_endpoint_idempotent(tmp_path, stubs):
         assert _wait_port(published_port, timeout=15)
 
         # Idempotent: second run must NOT rebuild or restart.
-        second = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        second = _run_provision(env, workdir, "provision")
         assert second.returncode == 0, second.stderr
         assert (
             second.stdout.splitlines()[-1].strip()
@@ -215,14 +194,7 @@ def test_direct_mode_stop_without_full_env(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        provision = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        provision = _run_provision(env, workdir, "provision")
         assert provision.returncode == 0, provision.stderr
         assert (state_dir / "container.runtime").read_text().strip() == "docker"
         assert _wait_port(published_port, timeout=10)
@@ -273,14 +245,7 @@ def test_direct_mode_stop_with_full_env(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        provision = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        provision = _run_provision(env, workdir, "provision")
         assert provision.returncode == 0, provision.stderr
         stop = subprocess.run(
             ["bash", str(PROVISION), "stop"],

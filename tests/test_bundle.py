@@ -185,12 +185,12 @@ def _bundle_target(tmp_path, **bundle_kwargs):
         container=ContainerConfig(
             runtime="apptainer", storage_root="/scratch/agent/computemcp"
         ),
-        bundle=BundleConfig(source="computemcp-slurm", **bundle_kwargs),
+        bundle=BundleConfig(source="computemcp-container", **bundle_kwargs),
     )
 
 
 def test_load_bundle_has_provision_script_and_digest():
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     names = {name for name, _ in contents.files}
     assert "computemcp-provision.sh" in names
     assert "computemcp-job.sh" in names
@@ -202,15 +202,9 @@ def test_load_bundle_unknown_source_rejected():
         load_bundle("does-not-exist")
 
 
-def test_load_bundle_container_name_and_legacy_alias_agree():
-    # The canonical generic name and the legacy Slurm alias resolve to the same
-    # shipped directory, so they must produce identical contents and digest.
-    canonical = load_bundle("computemcp-container")
-    legacy = load_bundle("computemcp-slurm")
-    assert {name for name, _ in canonical.files} == {
-        name for name, _ in legacy.files
-    }
-    assert canonical.digest == legacy.digest
+def test_load_bundle_rejects_legacy_slurm_alias():
+    with pytest.raises(BundleError):
+        load_bundle("computemcp-slurm")
 
 
 def test_resolve_deploy_dir_prefers_explicit_then_storage_root(tmp_path):
@@ -225,7 +219,7 @@ def test_provision_argv_prefers_explicit_command(tmp_path):
     assert provision_argv(target, "provision") == (
         "bash",
         "/scratch/agent/computemcp/bundle/computemcp-provision.sh",
-        "provision",
+        "submit",
     )
     assert provision_argv(target, "stop") == (
         "bash",
@@ -252,7 +246,7 @@ async def test_ensure_deployed_uploads_when_marker_absent(tmp_path):
 
     await ensure_deployed(conn, target, sftp_factory=sftp)
 
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     assert posixpath.join(deploy_dir, marker_name(digest)) in store
     assert posixpath.join(deploy_dir, "computemcp-provision.sh") in store
     assert store[posixpath.join(deploy_dir, "computemcp-provision.sh")].startswith(
@@ -263,7 +257,7 @@ async def test_ensure_deployed_uploads_when_marker_absent(tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_deployed_skips_when_marker_matches(tmp_path):
     target = _bundle_target(tmp_path)
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     store = {posixpath.join(resolve_deploy_dir(target), marker_name(digest)): b""}
     conn = _FakeConn(store)
 
@@ -298,7 +292,7 @@ async def test_ensure_deployed_falls_back_to_base64(tmp_path):
 
     # The shell path decoded base64 payloads; the connection saw base64 commands.
     assert any("base64 -d" in command for command in conn.commands)
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     marker_path = posixpath.join(resolve_deploy_dir(target), marker_name(digest))
     assert any(digest in command for command in conn.commands)
 
@@ -318,7 +312,7 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
     async def fake_run(conn, command, timeout=120.0, stdin=None):
         return await conn.run(command)
 
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     # The generated write command must contain a symlink guard.
     await bundle_module._deploy_shell(
         _Conn(), "/scratch/agent/computemcp/bundle", contents,
@@ -331,17 +325,13 @@ async def test_shell_fallback_refuses_symlink(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "bundle_name", ["computemcp-slurm", "computemcp-container"]
-)
 async def test_shell_fallback_streams_large_bundle_without_giant_argv(
-    tmp_path, bundle_name
+    tmp_path,
 ):
     """A >150KB base64 payload deploys via stdin with a short argv and atomically."""
     deploy_dir = tmp_path / "remote-bundle"
     target = _bundle_target(tmp_path, deploy_dir=str(deploy_dir))
-    object.__setattr__(target.bundle, "source", bundle_name)
-    contents = load_bundle(bundle_name)
+    contents = load_bundle("computemcp-container")
     ops = dict(contents.files)["computemcp-slurm-ops.py"]
     assert len(base64.b64encode(ops)) > 150_000
 
@@ -478,7 +468,7 @@ async def test_ensure_deployed_expands_home_for_sftp(tmp_path):
     conn = _HomeConn("/home/remote")
     resolved = await ensure_deployed(conn, target, sftp_factory=sftp)
     assert resolved == "/home/remote/computemcp/bundle"
-    digest = load_bundle("computemcp-slurm").digest
+    digest = load_bundle("computemcp-container").digest
     assert f"/home/remote/computemcp/bundle/{marker_name(digest)}" in store
 
 
@@ -638,13 +628,13 @@ def test_bundle_ships_stage_helpers_and_relay_job_options():
     deployed.  The relay must accept an explicit job id and endpoint file so
     several relays can run on one login node.
     """
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     assert "computemcp-relay.py" in files
     assert "computemcp-container.sh" in files
 
     provision = files["computemcp-provision.sh"].decode("utf-8")
-    for action in ("submit", "observe", "attach", "cancel", "detach", "teardown"):
+    for action in ("prepare", "submit", "observe", "attach", "cancel", "detach", "stop"):
         assert action in provision, action
     relay = files["computemcp-relay.py"].decode("utf-8")
     assert "--job-id" in relay
@@ -722,7 +712,7 @@ def test_package_data_ships_mux_helper_in_built_wheel(built_wheel):
 
 def test_load_bundle_exposes_mux_helper():
     """The runtime bundle loader returns the mux alongside the other helpers."""
-    contents = load_bundle("computemcp-slurm")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     for helper in _BUNDLE_FILES:
         assert helper in files, sorted(files)
@@ -736,8 +726,8 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
         slurm_ops_helper_argv,
     )
 
-    manifest = load_bundle_manifest("computemcp-slurm")
-    contents = load_bundle("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
+    contents = load_bundle("computemcp-container")
     files = dict(contents.files)
     assert contents.manifest == manifest
     assert manifest.helper == "computemcp-slurm-ops.py"
@@ -820,10 +810,10 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     ) in store
 
 
-def test_wire_manifest_capabilities_and_parser_versions_defaults():
+def test_wire_manifest_requires_current_capabilities_and_rejects_legacy_fields():
     from compute_mcp.bundle import CapabilitySet, load_bundle_manifest
 
-    manifest = load_bundle_manifest("computemcp-slurm")
+    manifest = load_bundle_manifest("computemcp-container")
     assert manifest.managed_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
@@ -836,29 +826,32 @@ def test_wire_manifest_capabilities_and_parser_versions_defaults():
             / "bundle-manifest.json"
         ).read_text(encoding="utf-8")
     )
-    names, data = bundle_module._read_bundle_files("computemcp-slurm")
-    old_raw = dict(raw)
+    names, data = bundle_module._read_bundle_files("computemcp-container")
     for key in (
         "managed_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
         "parser_versions",
     ):
+        old_raw = dict(raw)
         old_raw.pop(key)
-    old_data = dict(data)
-    old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
-    old = bundle_module._parse_manifest("computemcp-slurm", names, old_data)
-    assert old.managed_binding_v1 is False
-    assert old.stdout_stderr_separated is False
-    assert old.test_only_estimate is False
-    assert dict(old.parser_versions) == {}
+        old_data = dict(data)
+        old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
+        with pytest.raises(BundleError):
+            bundle_module._parse_manifest("computemcp-container", names, old_data)
 
     bad = dict(raw)
     bad["managed_binding_v1"] = "yes"
     bad_data = dict(data)
     bad_data["bundle-manifest.json"] = json.dumps(bad).encode("utf-8")
     with pytest.raises(BundleError):
-        bundle_module._parse_manifest("computemcp-slurm", names, bad_data)
+        bundle_module._parse_manifest("computemcp-container", names, bad_data)
+    legacy = dict(raw)
+    legacy["legacy_actions"] = ["provision"]
+    legacy_data = dict(data)
+    legacy_data["bundle-manifest.json"] = json.dumps(legacy).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest("computemcp-container", names, legacy_data)
 
     caps = CapabilitySet(
         target="site",
@@ -897,4 +890,4 @@ def test_t04_load_bundle_rejects_missing_or_mismatched_manifest(monkeypatch):
 
     monkeypatch.setattr(bundle_module, "_read_bundle_files", without_manifest)
     with pytest.raises(BundleError, match="bundle-manifest.json"):
-        load_bundle("computemcp-slurm")
+        load_bundle("computemcp-container")

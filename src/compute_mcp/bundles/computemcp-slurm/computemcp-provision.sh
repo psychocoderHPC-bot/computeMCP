@@ -9,10 +9,8 @@
 #   attach   - wait/poll until the allocation publishes readiness, then start
 #              (or reuse) this job's login-node relay and print ENDPOINT.
 #   cancel   - explicit, authorized scancel of this job plus relay shutdown.
-#   detach   - stop the relay only; never scancel.  Used by shutdown/teardown.
-#   teardown - alias of detach that also leaves durable job state in place.
-#   provision- legacy synchronous submit+attach (kept for the current gateway).
-#   stop/close - direct targets stop their container; Slurm targets detach.
+#   detach   - stop the relay only; never scancel.  Used by shutdown.
+#   stop     - direct targets stop their container; Slurm targets detach.
 #   status   - print the tracked job state/endpoint.
 #   shell    - interactive shell in the tracked allocation.
 #
@@ -47,12 +45,12 @@ RELAY="$SCRIPT_DIR/computemcp-relay.py"
 # settings file (see write_settings) so the job finds computemcp-container.sh.
 export COMPUTEMCP_BUNDLE_DIR="$SCRIPT_DIR"
 
-ACTION="${1:-provision}"
+ACTION="${1:-}"
 shift || true
 case "$ACTION" in
-    prepare|submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status) ;;
+    prepare|submit|observe|attach|cancel|detach|stop|shell|status) ;;
     *)
-        echo "Usage: bash $0 [prepare|submit|observe|attach|cancel|detach|teardown|provision|stop|close|shell|status] [job_id]" >&2
+        echo "Usage: bash $0 [prepare|submit|observe|attach|cancel|detach|stop|shell|status] [job_id]" >&2
         exit 2
         ;;
 esac
@@ -231,7 +229,6 @@ GPU_VENDORS="${COMPUTEMCP_GPU_VENDORS:-}"
 BUILD_LOCATION="${COMPUTEMCP_BUILD_LOCATION:-login}"
 case "$BUILD_LOCATION" in
     login|compute) ;;
-    compute-node) BUILD_LOCATION=compute ;;
     *)
         echo "Invalid COMPUTEMCP_BUILD_LOCATION: $BUILD_LOCATION (expected login or compute)." >&2
         exit 2
@@ -661,20 +658,6 @@ for (( IDX = 0; IDX < ${#SRUN_ARGS[@]}; IDX++ )); do
 done
 export COMPUTEMCP_CPU_BIND="$CPU_BIND"
 
-# Manual/legacy resource fallback.  It fills SBATCH_ARGS ONLY when the gateway
-# provided no COMPUTEMCP_SBATCH_ARGS, so it cannot double-request resources.
-if [ "${#SBATCH_ARGS[@]}" -eq 0 ]; then
-    LEGACY_CPUS="${COMPUTEMCP_CPUS:-}"
-    LEGACY_MEMORY="${COMPUTEMCP_MEMORY:-}"
-    LEGACY_GPUS="${COMPUTEMCP_GPUS:-}"
-    LEGACY_TIME="${COMPUTEMCP_TIME_LIMIT:-}"
-    [ -z "${COMPUTEMCP_PARTITION:-}" ] || SBATCH_ARGS+=(--partition="$COMPUTEMCP_PARTITION")
-    [ -z "${COMPUTEMCP_ACCOUNT:-}" ] || SBATCH_ARGS+=(--account="$COMPUTEMCP_ACCOUNT")
-    [ -z "$LEGACY_CPUS" ] || SBATCH_ARGS+=(--cpus-per-task="$LEGACY_CPUS")
-    [ -z "$LEGACY_GPUS" ] || SBATCH_ARGS+=(--gres="gpu:$LEGACY_GPUS")
-    [ -z "$LEGACY_MEMORY" ] || SBATCH_ARGS+=(--mem="$LEGACY_MEMORY")
-    [ -z "$LEGACY_TIME" ] || SBATCH_ARGS+=(--time="$LEGACY_TIME")
-fi
 
 # --- Validation -------------------------------------------------------------
 # The gateway validates policy node caps; repeat a strict positive bound here
@@ -714,9 +697,9 @@ if [ "$CONTAINER_PORT" != 0 ] && [ "$PORT" != 0 ] && [ "$PORT" = "$CONTAINER_POR
     echo 'Forward and container ports must differ.' >&2
     exit 2
 fi
-# Only the stages that build/start a container need the clean base; teardown
+# Only the stages that build/start a container need the clean base; stop
 # and status must keep working without re-supplying it.
-if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ] || [ "$ACTION" = provision ]; }; then
+if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit ]; }; then
     if [ "$RUNTIME" = docker ]; then
         echo 'clean root mode requires Apptainer (an immutable SIF), not Docker.' >&2
         exit 2
@@ -780,9 +763,9 @@ export COMPUTEMCP_SYSTEM="$SYSTEM"
 export COMPUTEMCP_STORAGE_ROOT="$STORAGE_ROOT"
 export COMPUTEMCP_STATE_DIR="$STATE"
 
-# --- Runtime derivation for stop/close/status -------------------------------
-if [ "$ACTION" = stop ] || [ "$ACTION" = close ] || [ "$ACTION" = status ] ||
-    [ "$ACTION" = detach ] || [ "$ACTION" = teardown ] || [ "$ACTION" = cancel ]; then
+# --- Runtime derivation for stop/status -------------------------------------
+if [ "$ACTION" = stop ] || [ "$ACTION" = status ] ||
+    [ "$ACTION" = detach ] || [ "$ACTION" = cancel ]; then
     if [ -z "$RUNTIME" ] && [ -s "$STATE/container.runtime" ]; then
         RECORDED_RUNTIME="$(head -n 1 "$STATE/container.runtime" || true)"
         case "$RECORDED_RUNTIME" in
@@ -1592,8 +1575,8 @@ attach_job() {
         stop_relay
         local RELAY_ARGS=(--job-id "$JOB_ID")
         [ -z "$CLUSTER" ] || RELAY_ARGS+=(--cluster "$CLUSTER")
-        nohup python3 "$RELAY" "${RELAY_ARGS[@]}" \
-            "$PORT" "$JOBID" "$NODE" "$STATE/relay.ready" \
+        nohup python3 "$RELAY" "${RELAY_ARGS[@]}" --ready-file "$STATE/relay.ready" \
+            "$PORT" "$JOBID" "$NODE" \
             </dev/null >>"$STATE/relay.log" 2>&1 9>&- &
         printf '%s\n' "$!" > "$STATE/relay.pid"
         for (( I = 0; I < 50; I++ )); do
@@ -1710,18 +1693,18 @@ detach_job() {
 
 # --- Action dispatch --------------------------------------------------------
 case "$ACTION" in
-    stop|close)
+    stop)
         if [ "$MODE" = direct ]; then
             bash "$CONTAINER_SCRIPT" stop
             echo "Stopped direct container ${SYSTEM}; files remain." >&2
         else
-            # Slurm teardown detaches, it never scancels.  Cancellation is a
+            # Slurm stop detaches, it never scancels.  Cancellation is a
             # separate explicit operation.
             detach_job
         fi
         exit 0
         ;;
-    detach|teardown)
+    detach)
         detach_job
         exit 0
         ;;
@@ -1787,101 +1770,10 @@ case "$ACTION" in
         ;;
 esac
 
-# --- Legacy provision = submit + attach ------------------------------------
-if [ "$ACTION" = provision ]; then
-    apply_provision_env
-    select_home
-    export COMPUTEMCP_HOST_HOME="$HOST_HOME"
-    ensure_container
-
-    if [ "$HAVE_SLURM" != 1 ]; then
-        printf '%s\n' direct > "$STATE/mode"
-        direct_provision
-        exit 0
-    fi
-    printf '%s\n' slurm > "$STATE/mode"
-
-    # A prior submit may have died before persisting the id; recover it by the
-    # correlation token instead of submitting a second allocation.
-    RECOVER_RC=0
-    ensure_jobid || RECOVER_RC=$?
-    if [ "$RECOVER_RC" -eq 2 ]; then
-        echo "Slurm job recovery query failed; refusing to reuse or resubmit." >&2
-        exit 1
-    fi
-    if [ -n "$JOBID" ]; then
-        REUSE_RAW=""
-        REUSE_RC=0
-        REUSE_RAW="$(tracked_job_state)" || REUSE_RC=$?
-        if [ "$REUSE_RC" -eq 2 ]; then
-            echo "Slurm state query failed; refusing to reuse or resubmit $JOBID." >&2
-            exit 1
-        elif [ "$REUSE_RC" -eq 0 ]; then
-            if state_is_terminal "$REUSE_RAW"; then
-                # Accounting confirms the tracked allocation ended; allocate a
-                # fresh job instead of refusing or treating it as active.
-                JOBID=""; CLUSTER=""
-            else
-                case "$REUSE_RAW" in
-                    PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($REUSE_RAW)." >&2 ;;
-                    *) echo "Job $JOBID cannot be reused in state $REUSE_RAW; stop it first." >&2; exit 1 ;;
-                esac
-            fi
-        else
-            JOBID=""; CLUSTER=""
-        fi
-    fi
-
-    report_job() {
-        echo "Allocation state: job $JOB_ID slurm ${JOBID:-none} cluster ${CLUSTER:-none}; settings ${STATE}/srun-$SYSTEM.settings" >&2
-    }
-    trap 'STATUS=$?; if (( STATUS != 0 )); then report_job; fi' EXIT
-
-    if [ -z "$JOBID" ]; then
-        stop_relay
-        # Fresh allocation: forget the previous run's readiness/publication.
-        clear_stale_runtime_state
-        # Re-use the submit stage without re-running ensure_container.
-        SETTINGS="$STATE/srun-$SYSTEM.settings"
-        HELPER_ARGS=(--parsable --job-name="$NAME")
-        sbatch_has() {
-            local WANTED="$1" ARG
-            for ARG in ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"}; do
-                case "$ARG" in "$WANTED"|"$WANTED"=*) return 0 ;; esac
-            done
-            return 1
-        }
-        sbatch_has --output || sbatch_has -o || HELPER_ARGS+=(--output="$STATE/slurm-%j.log")
-        sbatch_has --error  || sbatch_has -e || HELPER_ARGS+=(--error="$STATE/slurm-%j.log")
-        CORRELATION_TOKEN="$(resolve_correlation_token)"
-        HELPER_ARGS+=(--comment="$CORRELATION_TOKEN")
-        write_settings "$SETTINGS"
-        RESULT="$(sbatch ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"} "${HELPER_ARGS[@]}" "$JOB_SCRIPT" "$SETTINGS")"
-        JOBID="${RESULT%%;*}"
-        [[ "$JOBID" =~ ^[0-9]+$ ]] || { echo "Invalid sbatch result: $RESULT" >&2; exit 1; }
-        CLUSTER=""
-        if [[ "$RESULT" == *';'* ]]; then CLUSTER="${RESULT#*;}"; fi
-        printf '%s\n' "$JOBID" > "$STATE/jobid"
-        printf '%s\n' "$CLUSTER" > "$STATE/cluster"
-        printf '%s\n' "$ROOT_MODE" > "$STATE/root_mode"
-        printf '%s\n' "$JOB_KIND" > "$STATE/job_kind"
-        [ -z "$CLEAN_HOME" ] || printf '%s\n' "$CLEAN_HOME" > "$STATE/clean_home"
-        printf '%s\n' "$HOST_HOME" > "$STATE/home"
-        printf '%s\n' "$NAME" > "$STATE/instance"
-        printf '%s\n' "$RUNTIME" > "$STATE/container.runtime"
-        echo "Submitted job $JOBID (cluster ${CLUSTER:-default}). Settings: $SETTINGS" >&2
-    fi
-
-    # Attach inline (submit+attach for the legacy synchronous interface).
-    attach_job
-    trap - EXIT
-    exit 0
-fi
-
 # --- Interactive shell into the tracked allocation -------------------------
 if [ "$ACTION" = shell ]; then
     apply_provision_env
-    [ -n "$JOBID" ] || { echo 'No tracked job; run provision first.' >&2; exit 1; }
+    [ -n "$JOBID" ] || { echo 'No tracked job; run submit first.' >&2; exit 1; }
     NODE=""
     [ -s "$STATE/ready" ] && read -r NODE < "$STATE/ready"
     [ -n "$NODE" ] || { echo 'Tracked job has no ready node.' >&2; exit 1; }

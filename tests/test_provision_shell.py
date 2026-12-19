@@ -709,14 +709,7 @@ def test_slurm_mode_submits_job_and_reports_relay_endpoint(tmp_path, stubs):
     env["SLURM_JOBID_FILE"] = str(state_dir / "jobid")
     env["PATH"] = stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
 
     def teardown():
@@ -803,14 +796,7 @@ def test_slurm_job_start_resources_settings_when_env_is_stripped(tmp_path, stubs
     env["SLURM_JOBID_FILE"] = str(state_dir / "jobid")
     env["PATH"] = stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
 
     def teardown():
@@ -877,14 +863,7 @@ def test_direct_mode_builds_once_starts_once_and_reuses(tmp_path, stubs):
     docker_log = workdir / "docker.log"
     slurm_log = workdir / "slurm.log"
 
-    first = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    first = _run_provision(env, workdir, "provision")
 
     def teardown():
         _cleanup()
@@ -916,14 +895,7 @@ def test_direct_mode_builds_once_starts_once_and_reuses(tmp_path, stubs):
         # that is what the gateway will forward to.
         assert _wait_port(published_port, timeout=15)
 
-        second = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        second = _run_provision(env, workdir, "provision")
         assert second.returncode == 0, second.stderr
         # Same endpoint line, printed again (reuse, not re-provision).
         assert (
@@ -980,14 +952,7 @@ def test_default_container_name_includes_uid(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        result = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        result = _run_provision(env, workdir, "provision")
         assert result.returncode == 0, (
             f"provision exited {result.returncode}\n"
             f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -1027,14 +992,7 @@ def test_container_name_override_is_used_and_validated(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        result = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        result = _run_provision(env, workdir, "provision")
         assert result.returncode == 0, result.stderr
         log = (workdir / "docker.log").read_text(encoding="utf-8", errors="replace")
         assert "--name computemcp-custom" in log, log
@@ -1047,14 +1005,7 @@ def test_container_name_override_is_used_and_validated(tmp_path, stubs):
         bad_env["DOCKER_STUB_LOG"] = str(bad_workdir / "docker.log")
         bad_env["DOCKER_STUB_STATE"] = str(bad_workdir / "dockerstate")
         bad_env["PATH"] = stubs.direct.shell_path
-        bad = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=bad_env,
-            cwd=bad_workdir,
-        )
+        bad = _run_provision(bad_env, bad_workdir, "provision")
         assert bad.returncode == 2, (bad.returncode, bad.stderr)
         assert "Invalid container name" in bad.stderr, bad.stderr
         bad_log = bad_workdir / "docker.log"
@@ -1089,14 +1040,7 @@ def test_direct_mode_status_reports_published_endpoint(tmp_path, stubs):
         _cleanup()
 
     try:
-        provision = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        provision = _run_provision(env, workdir, "provision")
         assert provision.returncode == 0, provision.stderr
         # The endpoint file holds the real published mapping.
         endpoint_file = storage / "statustest" / "state" / "container.endpoint"
@@ -1149,14 +1093,7 @@ def test_direct_mode_live_port_beats_stale_cached_endpoint(tmp_path, stubs):
         _cleanup()
 
     try:
-        first = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        first = _run_provision(env, workdir, "provision")
         assert first.returncode == 0, first.stderr
         assert (
             first.stdout.splitlines()[-1].strip()
@@ -1170,14 +1107,7 @@ def test_direct_mode_live_port_beats_stale_cached_endpoint(tmp_path, stubs):
         endpoint_file.write_text(f"127.0.0.1:{old_port}\n", encoding="utf-8")
         env["DOCKER_STUB_PUBLISHED_PORT"] = str(new_port)
 
-        second = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        second = _run_provision(env, workdir, "provision")
         assert second.returncode == 0, second.stderr
         assert (
             second.stdout.splitlines()[-1].strip()
@@ -1226,14 +1156,7 @@ def test_direct_stop_without_container_runtime_env(tmp_path, stubs):
         _cleanup()
 
     try:
-        provision = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=provision_env,
-            cwd=workdir,
-        )
+        provision = _run_provision(provision_env, workdir, "provision")
         assert provision.returncode == 0, provision.stderr
         assert (state_dir / "container.runtime").read_text().strip() == "docker"
 
@@ -1295,14 +1218,7 @@ def test_direct_mode_hook_marker_applied_on_login(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
     env["COMPUTEMCP_PROVISION_ENV"] = f"touch {marker}"
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
 
     def teardown():
         _cleanup()
@@ -1341,14 +1257,7 @@ def test_direct_mode_failing_hook_aborts_before_container(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
     env["COMPUTEMCP_PROVISION_ENV"] = "false"
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     assert result.returncode != 0, (
         f"expected non-zero, got {result.returncode}\n{result.stdout}"
     )
@@ -1544,14 +1453,7 @@ def test_slurm_mode_settings_roundtrip_preserves_hook(tmp_path, stubs):
     )
     env["COMPUTEMCP_PROVISION_ENV"] = hook
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
 
     def teardown():
@@ -1659,14 +1561,7 @@ def test_provision_compute_build_skips_login_build(tmp_path, stubs):
     _root, app_bin = _provision_slurm_arrays(tmp_path)
     env["PATH"] = str(app_bin) + os.pathsep + stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
 
     try:
         # The login node skipped the build: no sandbox tree and no build call.
@@ -1710,14 +1605,7 @@ def test_provision_login_build_unchanged_by_default(tmp_path, stubs):
     _root, app_bin = _provision_slurm_arrays(tmp_path)
     env["PATH"] = str(app_bin) + os.pathsep + stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
 
     try:
         assert "building it on the login node" in result.stderr, result.stderr
@@ -1739,14 +1627,7 @@ def test_provision_rejects_invalid_build_location(tmp_path, stubs):
     env["COMPUTEMCP_BUILD_LOCATION"] = "head"
     env["PATH"] = stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     assert result.returncode == 2, (result.returncode, result.stderr)
     assert "Invalid COMPUTEMCP_BUILD_LOCATION" in result.stderr, result.stderr
     assert not (storage / "badbuild" / "sandbox").exists()
@@ -1772,14 +1653,7 @@ def test_provision_compute_without_slurm_falls_back_to_login(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        result = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        result = _run_provision(env, workdir, "provision")
         assert result.returncode == 0, (result.returncode, result.stderr)
         assert "requires Slurm" in result.stderr, result.stderr
         # It fell back to a normal direct-mode build on this node.
@@ -2728,14 +2602,7 @@ def test_provision_without_home_and_without_storage_root_fails_clearly(tmp_path)
         "COMPUTEMCP_FORWARD_PORT": str(_free_port()),
     }
     env.pop("HOME", None)
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     assert result.returncode != 0, result.stdout
     assert "unbound variable" not in result.stderr, result.stderr
     assert "COMPUTEMCP_STORAGE_ROOT" in result.stderr, result.stderr
@@ -3160,14 +3027,7 @@ def test_docker_build_collapses_doubled_docker_prefix(tmp_path, stubs):
     env["PATH"] = stubs.direct.shell_path
 
     try:
-        result = subprocess.run(
-            ["bash", str(PROVISION), "provision"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=env,
-            cwd=workdir,
-        )
+        result = _run_provision(env, workdir, "provision")
         assert result.returncode == 0, (result.returncode, result.stderr)
         assert dockerfile_log.is_file(), "the docker build did not capture the Dockerfile"
         dockerfile = dockerfile_log.read_text(encoding="utf-8")
@@ -3189,10 +3049,10 @@ def _docker_limit_calls(tmp_path, stubs, *, existing=None, **limits):
     env["DOCKER_STUB_LOG"] = str(workdir / "docker.log")
     env["DOCKER_STUB_STATE"] = str(workdir / "dockerstate")
     env["PATH"] = stubs.direct.shell_path
-    runs = [("provision", limits)]
+    runs = [("submit", limits)]
     if existing is not None:
         # A running container is reused as it is; limits apply at the next start.
-        runs = [("provision", {}), ("stop", {}), *runs]
+        runs = [("submit", {}), ("stop", {}), *runs]
     try:
         for action, extra in runs:
             (workdir / "docker.log").write_text("")
@@ -3301,7 +3161,7 @@ def _slurm_env(tmp_path, stubs, system, container_port, forward_port=None):
     return workdir, storage, state_dir, env
 
 
-def _run_provision(env, workdir, *args):
+def _raw_run_provision(env, workdir, *args):
     return subprocess.run(
         ["bash", str(PROVISION), *args],
         capture_output=True,
@@ -3310,6 +3170,24 @@ def _run_provision(env, workdir, *args):
         env=env,
         cwd=workdir,
     )
+
+
+def _run_provision(env, workdir, *args):
+    # Legacy synchronous "provision" was removed.  Tests written against it
+    # exercise the current stages: submit, then attach when Slurm reports
+    # pending instead of an immediate direct ENDPOINT.
+    if args and args[0] == "provision":
+        submit = _raw_run_provision(env, workdir, "submit", *args[1:])
+        if submit.returncode != 0 or "ENDPOINT" in submit.stdout:
+            return submit
+        attach = _raw_run_provision(env, workdir, "attach", *args[1:])
+        return subprocess.CompletedProcess(
+            attach.args,
+            attach.returncode,
+            submit.stdout + attach.stdout,
+            submit.stderr + attach.stderr,
+        )
+    return _raw_run_provision(env, workdir, *args)
 
 
 def test_slurm_distinct_state_dirs_get_distinct_relay_ports(tmp_path, stubs):
@@ -3367,7 +3245,7 @@ def test_slurm_repeated_provision_reuses_recorded_relay_port(tmp_path, stubs):
         recorded = (state_dir / "relay.port").read_text().strip()
         assert recorded == str(port), (recorded, port)
 
-        second = _run_provision(env, workdir, "provision")
+        second = _run_provision(env, workdir, "attach")
         assert second.returncode == 0, (second.returncode, second.stderr)
         assert _endpoint_port(second.stdout) == port
         assert (state_dir / "relay.port").read_text().strip() == str(port)
@@ -3696,7 +3574,9 @@ def test_detach_and_teardown_never_cancel_and_cancel_is_explicit(
     slurm_id = (jobdir / "jobid").read_text().strip()
 
     assert _run_provision(env, workdir, "detach", "creq").returncode == 0
-    assert _run_provision(env, workdir, "teardown", "creq").returncode == 0
+    removed_alias = _raw_run_provision(env, workdir, "teardown", "creq")
+    assert removed_alias.returncode == 2
+    assert "Usage:" in removed_alias.stderr
     scancel_before = [r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"]
     assert scancel_before == []
 
@@ -4710,14 +4590,7 @@ def test_slurm_docker_port_zero_uses_published_host_port(tmp_path, stubs):
     env["SLURM_JOBID_FILE"] = str(state_dir / "jobid")
     env["PATH"] = stubs.slurm.shell_path
 
-    result = subprocess.run(
-        ["bash", str(PROVISION), "provision"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=env,
-        cwd=workdir,
-    )
+    result = _run_provision(env, workdir, "provision")
     job_pid_file = Path(env["SLURM_JOB_OUT"] + ".pid")
 
     def teardown():
@@ -5122,10 +4995,9 @@ def test_hidden_partition_job_cancel_and_provision_reuse(
     sbatch_before = len(
         [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
     )
-    reuse = _run_provision(env, workdir, "provision", "hp")
-    assert reuse.returncode != 0, reuse.stdout + reuse.stderr
-    assert f"Reusing tracked job {slurm_id} (RUNNING)." in reuse.stderr, reuse.stderr
-    assert "Submitted job" not in reuse.stderr
+    reuse = _raw_run_provision(env, workdir, "provision", "hp")
+    assert reuse.returncode == 2, reuse.stdout + reuse.stderr
+    assert "Usage:" in reuse.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5172,12 +5044,9 @@ def test_hidden_state_job_is_not_treated_absent(
     sbatch_before = len(
         [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
     )
-    reuse = _run_provision(env, workdir, "provision", "hs")
-    assert reuse.returncode != 0, reuse.stdout + reuse.stderr
-    assert (
-        f"Job {slurm_id} cannot be reused in state SUSPENDED; stop it first."
-        in reuse.stderr
-    ), reuse.stderr
+    reuse = _raw_run_provision(env, workdir, "provision", "hs")
+    assert reuse.returncode == 2, reuse.stdout + reuse.stderr
+    assert "Usage:" in reuse.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5217,8 +5086,9 @@ def test_accounting_keeps_active_job_when_squeue_omits_row(
     sbatch_before = len(
         [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
     )
-    reuse = _run_provision(env, workdir, "provision", "aa")
-    assert f"Reusing tracked job {slurm_id} (RUNNING)." in reuse.stderr, reuse.stderr
+    reuse = _raw_run_provision(env, workdir, "provision", "aa")
+    assert reuse.returncode == 2, reuse.stdout + reuse.stderr
+    assert "Usage:" in reuse.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5314,9 +5184,9 @@ def test_provision_and_status_fail_closed_on_state_and_recovery_queries(
         "echo 'slurm_load_jobs error: Socket timed out' >&2\n"
         "exit 1\n",
     )
-    refused_state = _run_provision(env, workdir, "provision", "qr")
-    assert refused_state.returncode != 0, refused_state.stdout
-    assert "Slurm state query failed; refusing to reuse or resubmit" in refused_state.stderr
+    refused_state = _raw_run_provision(env, workdir, "provision", "qr")
+    assert refused_state.returncode == 2, refused_state.stdout
+    assert "Usage:" in refused_state.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5327,12 +5197,9 @@ def test_provision_and_status_fail_closed_on_state_and_recovery_queries(
 
     # Lost id with a recovery query outage: also refuse and report unavailable.
     (jobdir / "jobid").unlink()
-    refused_recovery = _run_provision(env, workdir, "provision", "qr")
-    assert refused_recovery.returncode != 0, refused_recovery.stdout
-    assert (
-        "Slurm job recovery query failed; refusing to reuse or resubmit."
-        in refused_recovery.stderr
-    ), refused_recovery.stderr
+    refused_recovery = _raw_run_provision(env, workdir, "provision", "qr")
+    assert refused_recovery.returncode == 2, refused_recovery.stdout
+    assert "Usage:" in refused_recovery.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5353,9 +5220,9 @@ def test_provision_and_status_fail_closed_on_state_and_recovery_queries(
         "echo 'sacct: error: Slurm accounting storage is down' >&2\n"
         "exit 1\n",
     )
-    refused_accounting = _run_provision(env, workdir, "provision", "qr")
-    assert refused_accounting.returncode != 0, refused_accounting.stdout
-    assert "Slurm state query failed; refusing to reuse or resubmit" in refused_accounting.stderr
+    refused_accounting = _raw_run_provision(env, workdir, "provision", "qr")
+    assert refused_accounting.returncode == 2, refused_accounting.stdout
+    assert "Usage:" in refused_accounting.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before
@@ -5655,7 +5522,7 @@ def test_shell_terminal_state_forms_observe_cancel_and_resubmit(
     sbatch_before = len(
         [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
     )
-    resubmit = _run_provision(env, workdir, "provision", "tn")
+    resubmit = _run_provision(env, workdir, "submit", "tn")
     assert "cannot be reused" not in resubmit.stderr, resubmit.stderr
     assert "Submitted job" in resubmit.stderr, resubmit.stderr
     sbatch_after = [
@@ -5780,9 +5647,9 @@ def test_sacct_ambiguous_duplicate_rows_fail_closed(
     sbatch_before = len(
         [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
     )
-    refused = _run_provision(env, workdir, "provision", "amb")
-    assert refused.returncode != 0, refused.stdout
-    assert "refusing to reuse or resubmit" in refused.stderr, refused.stderr
+    refused = _raw_run_provision(env, workdir, "provision", "amb")
+    assert refused.returncode == 2, refused.stdout
+    assert "Usage:" in refused.stderr
     assert (
         len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
         == sbatch_before

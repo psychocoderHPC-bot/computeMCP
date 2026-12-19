@@ -1910,7 +1910,7 @@ class _HarnessSession:
         return self._recv_queue.popleft()
 
     def open_stream(
-        self, *, kind: str = "legacy", request_id: str | None = None
+        self, *, kind: str = "relay", request_id: str | None = None
     ) -> "MuxStream":
         if self.transport != "mux":
             raise NotImplementedError("streams/frames require mux transport")
@@ -1947,7 +1947,7 @@ class _HarnessSession:
 
 
 class MuxStream:
-    """Typed/legacy mux stream attached to a :class:`MuxSession`."""
+    """Typed/relay mux stream attached to a :class:`MuxSession`."""
 
     def __init__(
         self,

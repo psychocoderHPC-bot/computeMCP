@@ -218,7 +218,7 @@ async def test_fragmented_header_and_coalesced_frames():
     mux, peer = await make_raw_pair()
     try:
         open_body = json.dumps(
-            {"type": "OPEN", "stream_id": 7, "job_id": "job-a"},
+            {"type": "OPEN", "stream_id": 7, "kind": "relay", "job_id": "job-a"},
             separators=(",", ":"),
         ).encode()
         # One byte per write forces the reader to reassemble a fragmented frame.
@@ -270,7 +270,7 @@ async def test_oversize_data_frame_resets_only_its_stream():
     mux, peer = await make_raw_pair(max_data_frame=64)
     try:
         open_body = json.dumps(
-            {"type": "OPEN", "stream_id": 9, "job_id": "job-oversize"},
+            {"type": "OPEN", "stream_id": 9, "kind": "relay", "job_id": "job-oversize"},
             separators=(",", ":"),
         ).encode()
         await peer.send_frame(FrameType.OPEN, 0, open_body)
@@ -573,9 +573,9 @@ async def test_write_after_close_raises():
 # ---------------------------------------------------------------------------
 
 
-def test_mux_constants_negotiate_v3_with_v2_minimum():
+def test_mux_constants_require_current_v3_protocol():
     assert PROTOCOL_VERSION == 3
-    assert MIN_PROTOCOL_VERSION == 2
+    assert MIN_PROTOCOL_VERSION == 3
     assert TYPED_OPERATIONS == frozenset(
         {
             "INSPECT",
@@ -627,60 +627,30 @@ async def test_v3_negotiation_and_typed_stream_exchange():
         await close_all(mux_a, mux_b)
 
 
-async def test_v2_peer_negotiates_legacy_relay_only_and_sends_no_v3_fields():
+async def test_legacy_v2_peer_is_rejected_at_handshake():
     left, right = socket.socketpair()
     left_reader, left_writer = await _socket_reader_writer(left)
     right_reader, right_writer = await _socket_reader_writer(right)
-    written = []
-    mux_a = Multiplexer(
-        left_reader,
-        left_writer,
-        initiator=True,
-        version=3,
-        min_version=2,
-        on_frame_written=lambda frame: written.append(frame),
-    )
-    mux_b = Multiplexer(
-        right_reader,
-        right_writer,
-        initiator=False,
-        version=2,
-        min_version=2,
-    )
+    mux = Multiplexer(left_reader, left_writer, initiator=True)
+    peer = RawPeer(right_reader, right_writer)
     try:
-        await asyncio.gather(mux_a.start(), mux_b.start())
-        assert mux_a.negotiated_version == 2
-        assert mux_b.negotiated_version == 2
-        assert mux_a.negotiated_capabilities == frozenset()
-        assert mux_b.negotiated_capabilities == frozenset()
-        with pytest.raises(UnsupportedOperation) as excinfo:
-            await mux_a.open_typed_stream("INSPECT", "req-v2")
-        assert excinfo.value.code == "unsupported_protocol"
-        assert not [f for f in written if f.type is FrameType.OPEN]
-
-        async def server():
-            stream = await mux_b.accept()
-            data = await stream.read(64)
-            await stream.write(b"echo:" + data)
-            await stream.close()
-
-        task = asyncio.ensure_future(server())
-        stream = await mux_a.open_stream(
-            "legacy-job", endpoint="127.0.0.1:2222"
-        )
-        await stream.write(b"hello")
-        assert await asyncio.wait_for(stream.read(64), HANDSHAKE_TIMEOUT) == (
-            b"echo:hello"
-        )
-        await asyncio.wait_for(task, HANDSHAKE_TIMEOUT)
-        open_frames = [f for f in written if f.type is FrameType.OPEN]
-        assert len(open_frames) == 1
-        body = json.loads(open_frames[0].payload.decode("utf-8"))
-        assert "kind" not in body
-        assert "request_id" not in body
-        assert open_frames[0].version == 2  # negotiated header version
+        start = asyncio.ensure_future(mux.start())
+        await peer.send_version(version=2, min_version=2)
+        frame = await peer.recv_frame()
+        assert frame.type in (FrameType.VERSION, FrameType.RESET)
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
+        with pytest.raises(ValueError):
+            Multiplexer(
+                left_reader,
+                left_writer,
+                initiator=True,
+                version=2,
+                min_version=2,
+            )
     finally:
-        await close_all(mux_a, mux_b)
+        peer.close()
+        await mux.close()
 
 
 async def test_v3_unknown_kind_and_missing_capability_return_open_err_and_keep_link():
@@ -697,7 +667,7 @@ async def test_v3_unknown_kind_and_missing_capability_return_open_err_and_keep_l
     try:
         start = asyncio.ensure_future(mux.start())
         await peer.send_version(
-            version=3, min_version=2, capabilities=["INSPECT"]
+            version=3, min_version=3, capabilities=["INSPECT"]
         )
         version_frame = await peer.recv_frame()
         assert version_frame.type is FrameType.VERSION
@@ -749,35 +719,56 @@ async def test_v3_unknown_kind_and_missing_capability_return_open_err_and_keep_l
         await close_all(mux)
 
 
-async def test_v2_peer_open_with_v3_kind_is_rejected_as_unsupported_protocol():
+async def test_legacy_relay_kind_aliases_are_rejected_on_open():
     left, right = socket.socketpair()
     mux_reader, mux_writer = await _socket_reader_writer(left)
     peer_reader, peer_writer = await _socket_reader_writer(right)
-    mux = Multiplexer(mux_reader, mux_writer, initiator=True, version=3, min_version=2)
+    mux = Multiplexer(mux_reader, mux_writer, initiator=True)
     peer = RawPeer(peer_reader, peer_writer)
     try:
         start = asyncio.ensure_future(mux.start())
-        await peer.send_version(version=2, min_version=2)
+        await peer.send_version(
+            version=3, min_version=3, capabilities=["INSPECT"]
+        )
         version_frame = await peer.recv_frame()
         assert version_frame.type is FrameType.VERSION
         await asyncio.wait_for(start, HANDSHAKE_TIMEOUT)
-        assert mux.negotiated_version == 2
-        body = json.dumps(
+
+        async def rejected(stream_id, body):
+            await peer.send_frame(
+                FrameType.OPEN, 0, json.dumps(body).encode()
+            )
+            frame = await peer.recv_until(FrameType.OPEN_ERR, 0)
+            return json.loads(frame.payload.decode("utf-8"))
+
+        missing = await rejected(
+            5, {"type": "OPEN", "stream_id": 5, "endpoint": "127.0.0.1:1"}
+        )
+        assert missing["error"] == "unsupported_operation"
+        legacy = await rejected(
+            7,
             {
                 "type": "OPEN",
-                "stream_id": 5,
-                "kind": "INSPECT",
-                "request_id": "downgrade",
+                "stream_id": 7,
+                "kind": "legacy",
+                "endpoint": "127.0.0.1:1",
             },
-            separators=(",", ":"),
-        ).encode()
-        await peer.send_frame(FrameType.OPEN, 0, body, version=2)
-        err = await peer.recv_until(FrameType.OPEN_ERR, 0)
-        assert json.loads(err.payload.decode())["error"] == "unsupported_protocol"
-        await peer.send_frame(
-            FrameType.PING, 0, json.dumps({"type": "PING"}).encode(), version=2
         )
-        await peer.recv_until(FrameType.PONG, 0)
+        assert legacy["error"] == "unsupported_operation"
+        await peer.send_frame(
+            FrameType.OPEN,
+            0,
+            json.dumps(
+                {
+                    "type": "OPEN",
+                    "stream_id": 9,
+                    "kind": "relay",
+                    "endpoint": "127.0.0.1:1",
+                }
+            ).encode(),
+        )
+        ok = await peer.recv_until(FrameType.OPEN_OK, 0)
+        assert json.loads(ok.payload.decode())["stream_id"] == 9
     finally:
         peer.close()
         await close_all(mux)

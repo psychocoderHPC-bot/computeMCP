@@ -861,7 +861,7 @@ def test_usage_report_private_counts_and_hidden_queues(tmp_path):
                 target="rosi",
                 kind=kind,
                 state=state,
-                schema_version=2,
+                schema_version=3,
                 queue=queue,
             )
         )
