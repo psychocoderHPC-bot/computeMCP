@@ -2224,6 +2224,11 @@ v2_fakeroot_prepare() {
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
     ensure_safe_dir "$ENVIRONMENT_DIR" 700 || exit 2
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    # Serialize every writable-sandbox and persistent-home mutation (prepare,
+    # configure/update and build) against a live job using the same private or
+    # shared sandbox.  A job that already owns the lock exports
+    # COMPUTEMCP_WRITABLE_LOCK_HELD=1 and keeps the inherited descriptor open.
+    v2_lock_writable
     v2_lock_generation
     local TEMPLATE="$SANDBOX"
     local GENERATION="${IMAGE_DIR##*/}"

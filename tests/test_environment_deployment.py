@@ -686,6 +686,74 @@ def test_qe18_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     assert "architecture" in arch.stderr.lower()
 
 
+def test_qe18_writable_sandbox_lock_blocks_prepare_and_preserves_files(tmp_path):
+    """prepare/configure must take <writable>.lock before touching sandbox/home."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env_a, _settings_a, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="lock-a"
+    )
+    first = _prepare(env_a, tmp_path, "lock-a")
+    assert first.returncode == 0, first.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    template = Path(layout.sandbox_template)
+    host_home = Path(layout.private_home)
+    rootfs_files = (
+        writable / "etc/passwd",
+        writable / ".singularity.d/startscript",
+    )
+    home_files = (host_home / ".ssh/authorized_keys",)
+    protected = tuple(
+        item
+        for item in rootfs_files + home_files + (template / "etc/passwd",)
+        if item.exists()
+    )
+    assert set(rootfs_files + home_files).issubset(protected)
+    snapshot = {item: item.read_bytes() for item in protected}
+    lock_path = Path(str(writable) + ".lock")
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="lock-b",
+            extra={"COMPUTEMCP_LOCK_WAIT_SECONDS": "1"},
+        )
+        blocked = _prepare(blocked_env, tmp_path, "lock-b")
+        assert blocked.returncode == 75, (blocked.returncode, blocked.stderr)
+        assert "is busy" in blocked.stderr, blocked.stderr
+        for item, before in snapshot.items():
+            assert item.read_bytes() == before, item
+
+        # The exported held-lock contract used by job.sh skips re-locking.
+        held_env, _settings, _ = _env_for(
+            target,
+            plan,
+            tmp_path,
+            tools,
+            job_id="lock-held",
+            extra={"COMPUTEMCP_WRITABLE_LOCK_HELD": "1"},
+        )
+        held = _prepare(held_env, tmp_path, "lock-held")
+        assert held.returncode == 0, held.stderr
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+    normal_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="lock-c"
+    )
+    normal = _prepare(normal_env, tmp_path, "lock-c")
+    assert normal.returncode == 0, normal.stderr
+
+
 def test_qe18_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrade(
     tmp_path,
 ):

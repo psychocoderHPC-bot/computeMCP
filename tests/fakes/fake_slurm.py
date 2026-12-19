@@ -1342,10 +1342,15 @@ def _cmd_squeue(state_dir, argv):
         missing_mode = "error"
 
     selected_states = None
+    states_requested_all = False
     if states_arg:
-        selected_states = {
+        requested_states = {
             part.strip().upper() for part in str(states_arg).split(",") if part.strip()
         }
+        if "ALL" in requested_states:
+            states_requested_all = True
+        else:
+            selected_states = requested_states
     selected_clusters = None
     if clusters:
         selected_clusters = {
@@ -1356,6 +1361,26 @@ def _cmd_squeue(state_dir, argv):
         selected_jobs = {
             part.strip() for part in str(jobs_arg).split(",") if part.strip()
         }
+    hidden_states = {
+        str(item).strip().upper()
+        for item in (config.get("squeue_hidden_states") or [])
+        if str(item).strip()
+    }
+    partitions = config.get("partitions")
+    if not isinstance(partitions, dict):
+        partitions = {}
+
+    def _partition_hidden(part_name):
+        part_cfg = partitions.get(str(part_name))
+        if not isinstance(part_cfg, dict):
+            return False
+        value = part_cfg.get("hidden", False)
+        return value is True or str(value).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
 
     with _snapshot(state_dir) as state:
         jobs = sorted(state["jobs"].values(), key=lambda job: job.get("id", 0))
@@ -1382,11 +1407,21 @@ def _cmd_squeue(state_dir, argv):
 
     rows = []
     for job in jobs:
-        job_state = job.get("state", "PENDING")
+        job_state = str(job.get("state", "PENDING"))
+        job_state_upper = job_state.upper()
         if selected_states is not None:
-            if job_state not in selected_states:
+            if job_state_upper not in selected_states:
                 continue
-        elif not show_all and job_state in TERMINAL_STATES:
+        elif job_state_upper in TERMINAL_STATES and not states_requested_all:
+            continue
+        if (
+            job_state_upper in hidden_states
+            and not (
+                show_all
+                or states_requested_all
+                or selected_jobs is not None
+            )
+        ):
             continue
         if user is not None and job.get("user") != str(user):
             continue
@@ -1396,10 +1431,22 @@ def _cmd_squeue(state_dir, argv):
             continue
         if name is not None and job.get("name") != str(name):
             continue
+        job_partitions = str(job.get("partition", "")).split(",")
         if partition is not None:
-            job_partitions = str(job.get("partition", "")).split(",")
             if str(partition) not in job_partitions:
                 continue
+        if (
+            any(_partition_hidden(item) for item in job_partitions)
+            and not (
+                show_all
+                or selected_jobs is not None
+                or (
+                    partition is not None
+                    and str(partition) in job_partitions
+                )
+            )
+        ):
+            continue
         rows.append(job)
 
     lines = []
@@ -1592,10 +1639,54 @@ def _cmd_sinfo(state_dir, argv):
     )
     partition = _last(options, "partition")
     fmt = _last(options, "format")
+    clusters_arg = _last(options, "clusters") or _last(options, "cluster")
+    selected_clusters = None
+    if clusters_arg:
+        selected_clusters = {
+            part.strip()
+            for part in str(clusters_arg).split(",")
+            if part.strip()
+        }
+
+    def _default_cluster():
+        try:
+            with _snapshot(state_dir) as state:
+                return str(state.get("cluster", _cluster()))
+        except (OSError, ValueError):
+            return _cluster()
+
     configured = _configured_sinfo_rows(state_dir)
     lines = []
     if configured:
         rows = configured
+        if selected_clusters is not None:
+            partitions = _partition_info(state_dir)
+            default_cluster = _default_cluster()
+            filtered = []
+            for part, row in rows:
+                part_cfg = (
+                    partitions.get(str(part))
+                    if isinstance(partitions, dict)
+                    else None
+                )
+                row_cluster = None
+                if isinstance(part_cfg, dict) and part_cfg.get("cluster") is not None:
+                    row_cluster = str(part_cfg.get("cluster"))
+                elif isinstance(row, dict):
+                    if row.get("Cluster") is not None:
+                        row_cluster = str(row.get("Cluster"))
+                    elif row.get("cluster") is not None:
+                        row_cluster = str(row.get("cluster"))
+                    else:
+                        for key, value in row.items():
+                            if str(key).lower() in ("%{cluster}", "cluster"):
+                                row_cluster = str(value)
+                                break
+                if row_cluster is None:
+                    row_cluster = default_cluster
+                if row_cluster in selected_clusters:
+                    filtered.append((part, row))
+            rows = filtered
         if partition:
             rows = [
                 (part, row)
@@ -1624,14 +1715,11 @@ def _cmd_sinfo(state_dir, argv):
                 )
         partition_name = str(partition) if partition else "all"
     else:
+        default_cluster = _default_cluster()
         if partition:
             partition_name = str(partition)
         else:
-            try:
-                with _snapshot(state_dir) as state:
-                    partition_name = str(state.get("cluster", _cluster()))
-            except (OSError, ValueError):
-                partition_name = _cluster()
+            partition_name = default_cluster
         values = {
             "%P": partition_name,
             "%a": "up",
@@ -1658,11 +1746,15 @@ def _cmd_sinfo(state_dir, argv):
             "FEATURES": "",
             "CPUS(A/I/O/T)": "0/64/0/64",
         }
-        if fmt:
+        emit = (
+            selected_clusters is None
+            or default_cluster in selected_clusters
+        )
+        if emit and fmt:
             if not noheader:
                 lines.append(_render_format(str(fmt), SINFO_LABELS))
             lines.append(_render_format(str(fmt), values))
-        else:
+        elif emit:
             if not noheader:
                 lines.append("PARTITION AVAIL TIMELIMIT NODES STATE NODELIST")
             lines.append(

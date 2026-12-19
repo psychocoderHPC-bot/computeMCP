@@ -469,3 +469,143 @@ def test_sacct_zoneless_timestamp_mode_optional_fixture(fake_slurm_env):
     as_json = env.run("sacct", "--json")
     payload = json.loads(as_json.stdout)
     assert payload["jobs"][0]["submit"] == "2026-12-17T11:59:00"
+
+
+def test_squeue_jobs_option_reveals_hidden_partition_and_state(
+    fake_slurm_env, tmp_path
+):
+    """Default squeue hides hidden partitions/states; explicit -j sees them."""
+    env = fake_slurm_env
+    env.add_partition("secret", nodes=[{"name": "n1"}], hidden=True)
+    proc = env.submit(
+        _script(tmp_path), "--partition", "secret", "--job-name", "hidden"
+    )
+    assert proc.returncode == 0, proc.stderr
+    job_id, _ = _split_parsable(proc.stdout)
+
+    default = env.run("squeue", "--noheader", "--format", "%i|%T")
+    assert default.returncode == 0, default.stderr
+    assert str(job_id) not in default.stdout
+    explicit = env.run(
+        "squeue",
+        "--noheader",
+        "--jobs",
+        str(job_id),
+        "--all",
+        "--states",
+        "all",
+        "--format",
+        "%i|%T",
+    )
+    assert explicit.returncode == 0, explicit.stderr
+    assert f"{job_id}|PENDING" in explicit.stdout
+
+    env.configure(squeue_hidden_states=["SUSPENDED"])
+    state = env.read_state()
+    state["jobs"][str(job_id)]["state"] = "SUSPENDED"
+    env.queue_path.write_text(json.dumps(state), encoding="utf-8")
+    hidden_state = env.run("squeue", "--noheader", "--format", "%i|%T")
+    assert hidden_state.returncode == 0, hidden_state.stderr
+    assert str(job_id) not in hidden_state.stdout
+    explicit_state = env.run(
+        "squeue",
+        "--noheader",
+        "--jobs",
+        str(job_id),
+        "--all",
+        "--states",
+        "all",
+        "--format",
+        "%i|%T",
+    )
+    assert explicit_state.returncode == 0, explicit_state.stderr
+    assert f"{job_id}|SUSPENDED" in explicit_state.stdout
+
+
+def test_sacct_local_flag_scopes_to_local_cluster(fake_slurm_env):
+    """--local filters accounting rows to the fake's local cluster."""
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "500",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": env.cluster,
+            },
+            {
+                "JobID": "501",
+                "State": "RUNNING",
+                "User": "agent",
+                "Cluster": "othercluster",
+            },
+        ]
+    )
+    local = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--local",
+        "-j",
+        "500",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert local.returncode == 0, local.stderr
+    assert local.stdout == "500|RUNNING|%s\n" % env.cluster
+
+    foreign_local = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--local",
+        "-j",
+        "501",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert foreign_local.returncode == 0, foreign_local.stderr
+    assert foreign_local.stdout == ""
+
+    explicit = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "--clusters=othercluster",
+        "-j",
+        "501",
+        "-u",
+        "agent",
+        "--format=JobID,State,Cluster",
+    )
+    assert explicit.returncode == 0, explicit.stderr
+    assert explicit.stdout == "501|RUNNING|othercluster\n"
+
+def test_sinfo_cluster_filter_scopes_configured_partitions(fake_slurm_env):
+    env = fake_slurm_env
+    env.add_partition(
+        "local", nodes=[{"name": "n1"}], cluster=env.cluster
+    )
+    env.add_partition(
+        "remote", nodes=[{"name": "n2"}], cluster="othercluster"
+    )
+    both = env.run("sinfo", "-h", "-N", "-o", "%N|%P")
+    assert both.returncode == 0, both.stderr
+    assert "n1|local" in both.stdout
+    assert "n2|remote" in both.stdout
+
+    remote = env.run(
+        "sinfo", "-h", "-N", "-o", "%N|%P", "--clusters=othercluster"
+    )
+    assert remote.returncode == 0, remote.stderr
+    assert remote.stdout.strip() == "n2|remote"
+    missing = env.run(
+        "sinfo", "-h", "-N", "-o", "%N|%P", "--clusters=missing"
+    )
+    assert missing.returncode == 0, missing.stderr
+    assert missing.stdout == ""

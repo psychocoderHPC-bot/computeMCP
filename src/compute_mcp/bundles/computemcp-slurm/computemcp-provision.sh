@@ -856,20 +856,46 @@ resolve_container_endpoint() {
 }
 
 # --- Job-state helpers ------------------------------------------------------
-SQUEUE_ARGS=(--noheader --user "$(id -un)" --format '%i|%T')
-[ -z "$CLUSTER" ] || SQUEUE_ARGS+=(--clusters="$CLUSTER")
 # Query return convention shared by raw_job_state/sacct_job_state:
 #   0 -> state printed on stdout (job found)
 #   1 -> command succeeded and the tracked id was absent from this view
 #   2 -> command failed (nonzero exit/RPC outage) -- never proof of absence
 #   3 -> optional command not installed (sacct only)
+state_is_terminal() {
+    case "$1" in
+        COMPLETED|CANCELLED|CANCELED|FAILED|TIMEOUT|NODE_FAIL|PREEMPTED|OUT_OF_MEMORY|BOOT_FAIL|DEADLINE|REVOKED)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
 raw_job_state() {
     [ -n "$JOBID" ] || return 1
-    local OUTPUT FOUND
-    if ! OUTPUT="$(squeue "${SQUEUE_ARGS[@]}" 2>/dev/null)"; then
+    local USER_NAME QARGS ERR_FILE ERR OUTPUT RC=0 FOUND
+    USER_NAME="$(id -un)"
+    # Build the argv on every call so a cluster recovered after startup is
+    # honored.  Asking for the tracked id across all partitions and states
+    # exposes a job hidden from the default per-user queue view.
+    QARGS=(--noheader --user "$USER_NAME" --format '%i|%T|%u' --jobs "$JOBID" --all --states=all)
+    [ -z "$CLUSTER" ] || QARGS+=(--clusters="$CLUSTER")
+    ERR_FILE="$STATE/.squeue.err.$$"
+    OUTPUT="$(squeue "${QARGS[@]}" 2>"$ERR_FILE")" || RC=$?
+    if [ "$RC" -ne 0 ]; then
+        ERR="$(cat "$ERR_FILE" 2>/dev/null || true)"
+        rm -f -- "$ERR_FILE"
+        # squeue -j reports an unknown/purged id as a bounded nonzero error;
+        # that is absence from the active view, not a controller outage.
+        if printf '%s\n' "$ERR" | grep -Eqi '^(slurm_load_jobs error|squeue: error):[[:space:]]*invalid job id([[:space:]]+[0-9]{1,20})?([[:space:]]+specified)?\.?$'; then
+            return 1
+        fi
         return 2
     fi
-    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" '$1 == job && !found {print $2; found=1}')" || return 2
+    rm -f -- "$ERR_FILE"
+    FOUND="$(printf '%s\n' "$OUTPUT" | awk -F '|' -v job="$JOBID" -v user="$USER_NAME" '$1 == job && ($3 == "" || $3 == user) && !found {print $2; found=1}')" || return 2
+    if [ -n "$FOUND" ] && state_is_terminal "$FOUND"; then
+        # Terminal rows belong to accounting; keep the active-view contract.
+        return 1
+    fi
     [ -n "$FOUND" ] || return 1
     printf '%s\n' "$FOUND"
     return 0
@@ -904,6 +930,31 @@ sacct_job_state() {
     [ -n "$FOUND" ] || return 1
     printf '%s\n' "$FOUND"
     return 0
+}
+# Consult the active queue first, then accounting before declaring a tracked
+# id absent.  An active job missing from the default squeue view (hidden
+# partition or state) must never look terminal or purged.
+tracked_job_state() {
+    [ -n "$JOBID" ] || return 1
+    local RAW RC=0
+    RAW="$(raw_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        printf '%s\n' "$RAW"
+        return 0
+    fi
+    if [ "$RC" -ne 1 ]; then
+        return "$RC"
+    fi
+    RC=0
+    RAW="$(sacct_job_state)" || RC=$?
+    if [ "$RC" -eq 0 ]; then
+        printf '%s\n' "$RAW"
+        return 0
+    fi
+    if [ "$RC" -eq 1 ] || [ "$RC" -eq 3 ]; then
+        return 1
+    fi
+    return "$RC"
 }
 # Translate a native Slurm state plus the per-job readiness publication to the
 # small computeMCP vocabulary the gateway understands.  PENDING, CONFIGURING
@@ -1542,21 +1593,27 @@ cancel_job() {
             return 1
         }
         local RAW_STATE STATE_RC=0
-        RAW_STATE="$(raw_job_state)" || STATE_RC=$?
+        RAW_STATE="$(tracked_job_state)" || STATE_RC=$?
         case "$STATE_RC" in
             0)
-                local SCANCEL_ARGS=("$JOBID")
-                [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
-                local SCANCEL_RC=0
-                scancel "${SCANCEL_ARGS[@]}" || SCANCEL_RC=$?
-                if [ "$SCANCEL_RC" -ne 0 ]; then
-                    echo "scancel failed for Slurm job $JOBID (exit $SCANCEL_RC); cancellation not confirmed." >&2
-                    return "$SCANCEL_RC"
+                if state_is_terminal "$RAW_STATE"; then
+                    # Accounting shows a terminal allocation: repeated cancel
+                    # is an idempotent no-op and never calls scancel.
+                    :
+                else
+                    local SCANCEL_ARGS=("$JOBID")
+                    [ -z "$CLUSTER" ] || SCANCEL_ARGS=(--clusters="$CLUSTER" "$JOBID")
+                    local SCANCEL_RC=0
+                    scancel "${SCANCEL_ARGS[@]}" || SCANCEL_RC=$?
+                    if [ "$SCANCEL_RC" -ne 0 ]; then
+                        echo "scancel failed for Slurm job $JOBID (exit $SCANCEL_RC); cancellation not confirmed." >&2
+                        return "$SCANCEL_RC"
+                    fi
                 fi
                 ;;
             1)
-                # Successful active-view query without the id: already
-                # terminal/purged, so repeated cancel is an idempotent no-op.
+                # Proven absent from both the active view and accounting:
+                # repeated cancel is an idempotent no-op.
                 ;;
             2)
                 echo "Slurm state query failed; refusing to report cancellation of $JOBID." >&2
@@ -1687,15 +1744,21 @@ if [ "$ACTION" = provision ]; then
     if [ -n "$JOBID" ]; then
         REUSE_RAW=""
         REUSE_RC=0
-        REUSE_RAW="$(raw_job_state)" || REUSE_RC=$?
+        REUSE_RAW="$(tracked_job_state)" || REUSE_RC=$?
         if [ "$REUSE_RC" -eq 2 ]; then
             echo "Slurm state query failed; refusing to reuse or resubmit $JOBID." >&2
             exit 1
         elif [ "$REUSE_RC" -eq 0 ]; then
-            case "$REUSE_RAW" in
-                PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($REUSE_RAW)." >&2 ;;
-                *) echo "Job $JOBID cannot be reused in state $REUSE_RAW; stop it first." >&2; exit 1 ;;
-            esac
+            if state_is_terminal "$REUSE_RAW"; then
+                # Accounting confirms the tracked allocation ended; allocate a
+                # fresh job instead of refusing or treating it as active.
+                JOBID=""; CLUSTER=""
+            else
+                case "$REUSE_RAW" in
+                    PENDING|RUNNING|CONFIGURING) echo "Reusing tracked job $JOBID ($REUSE_RAW)." >&2 ;;
+                    *) echo "Job $JOBID cannot be reused in state $REUSE_RAW; stop it first." >&2; exit 1 ;;
+                esac
+            fi
         else
             JOBID=""; CLUSTER=""
         fi

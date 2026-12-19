@@ -281,6 +281,19 @@ Log records include `env`, `stdin`, `cwd`, `started_at`, `test_only`,
 * `forbid_real_submissions()` flips the fake into validation-only mode.
 * `--parsable` behavior and existing tests are unchanged.
 
+### `squeue` semantics
+
+Default `squeue` reports only non-terminal jobs (unless `-t/--states` names a
+terminal state) and hides jobs in partitions configured with
+`add_partition(..., hidden=True)` and states listed in the optional
+`squeue_hidden_states` config key (for example `["SUSPENDED"]`). Explicit
+`-j/--jobs`, `-a/--all`, or `-p/--partition` for the job's partition reveal a
+hidden-partition row; `-j` also reveals a configured hidden state. `-t all`
+keeps terminal rows rather than skipping them. `--user`, `--clusters`
+(`-M`), `--partition`, `--name`, and `--jobs` filter rows as documented.
+Unknown `-j` ids still fail by default; `set_squeue_missing_job_mode("empty")`
+selects the legacy empty-success variant.
+
 ### `sinfo` semantics
 
 When no partitions/rows are configured, `sinfo` keeps the legacy one-line
@@ -308,7 +321,10 @@ format tokens (use `--format`/`-o`, with or without `--noheader`/`-h`):
 | `%r`, `%e` | reason, free memory |
 | `%{Name}` | custom token from node/partition `extra` or known row keys |
 
-Partition filters (`-p`/`--partition`) select matching rows. Missing memory is
+Partition filters (`-p`/`--partition`) select matching rows. With configured
+partitions, `--clusters`/`-M` scopes rows to partitions whose config `cluster`
+matches (defaulting to the fake's local cluster); an unconfigured partition
+row is emitted only when the local cluster is selected. Missing memory is
 empty, never `0` or `infinite`.
 
 ### `scontrol` semantics (read-only)
@@ -357,9 +373,13 @@ empty (missing estimate).
 Supported fixed flags/options: `-X/--allocations`, `-n/--noheader`,
 `-P/--parsable2` (no trailing delimiter), `-p/--parsable` (trailing `|`),
 `-j/--jobs`, `-u/--user`, `--uid`, `-S/--starttime`, `-E/--endtime`,
-`-M/--clusters`, `-r/--partition`, `-A/--account`, `-q/--qos`, `-s/--state`,
-`-N/--nodelist`, `-o/--format`/`--output`, `--delimiter`, `--name`, `--json`.
-Default format is `JobID,State,Comment`.
+`-M/--clusters`, `--local`, `-r/--partition`, `-A/--account`, `-q/--qos`,
+`-s/--state`, `-N/--nodelist`, `-o/--format`/`--output`, `--delimiter`,
+`--name`, `--json`. `--clusters` scopes rows to the listed clusters;
+`--local` scopes to the fake's local cluster (`env.cluster`), matching the
+helper/provision rule that an unset federated route must not return a foreign
+cluster's row for the same numeric job id. Default format is
+`JobID,State,Comment`.
 
 Delimited output uses `|` for parsable modes (or `--delimiter=...`) and spaces
 otherwise; header is emitted unless `--noheader`. `--json` returns

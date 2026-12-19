@@ -1226,6 +1226,72 @@ def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
     assert "Cluster" in " ".join(invocation["argv"])
 
 
+def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter(
+    scheduler,
+):
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("jobs", {"cluster": "site-a"})
+    )
+    assert result["status"] == "ok", result
+    jobs_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert jobs_argv[-1] == "--clusters=site-a"
+    assert "--local" not in jobs_argv
+
+    _proc, result = scheduler.call(
+        inspect_request(
+            "diagnose",
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "cluster": "site-b",
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    diagnose_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert diagnose_argv[-1] == "--clusters=site-b"
+    assert "-j" in diagnose_argv and "12345" in diagnose_argv
+
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "partitions", {"partition": "gpu-long", "cluster": "site-c"}
+        )
+    )
+    assert result["status"] == "ok", result
+    sinfo_argv = scheduler.invocations("sinfo")[-1]["argv"]
+    assert sinfo_argv[-1] == "--clusters=site-c"
+    assert "-p" in sinfo_argv and "gpu-long" in sinfo_argv
+
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"cluster": "site-d"})
+    )
+    assert result["status"] == "ok", result
+    assert scheduler.invocations("sinfo")[-1]["argv"][-1] == "--clusters=site-d"
+
+    scheduler.set_behavior(
+        "sacctmgr", stdout=SACCTMGR_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(
+        inspect_request("own_associations", {"cluster": "site-e"})
+    )
+    assert result["status"] == "ok", result
+    mgr_argv = scheduler.invocations("sacctmgr")[-1]["argv"]
+    assert "cluster=site-e" in mgr_argv
+
+    # Local behavior is unchanged when no cluster filter is supplied.
+    scheduler.set_behavior(
+        "squeue", stdout=SQUEUE_OUTPUT.format(user=USER)
+    )
+    _proc, result = scheduler.call(inspect_request("jobs"))
+    assert result["status"] == "ok", result
+    local_argv = scheduler.invocations("squeue")[-1]["argv"]
+    assert not any(arg.startswith("--clusters=") for arg in local_argv)
+
+
 def test_inspect_own_associations_uses_read_only_scoped_sacctmgr(
     scheduler,
 ):
@@ -3783,11 +3849,6 @@ def test_built_wheel_ships_typed_helper_and_manifest(tmp_path):
     base = "compute_mcp/bundles/computemcp-slurm/"
     for helper in LEGACY_FILES + ("computemcp-slurm-ops.py",):
         assert base + helper in names, (helper, sorted(names))
-    if base + "bundle-manifest.json" not in names:
-        # The package-data globs must ship the helper scripts and JSON manifest.
-        pytest.xfail(
-            "pyproject.toml package-data needs computemcp-slurm/*.json"
-        )
     assert base + "bundle-manifest.json" in names
 
 

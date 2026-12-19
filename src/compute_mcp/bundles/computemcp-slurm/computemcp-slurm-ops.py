@@ -2639,6 +2639,11 @@ def _inspect_sinfo(filters, timeout_s, max_output_bytes):
     args = ["-h", "-N", "-o", UNIFIED_SINFO_FORMAT]
     if filters["partition"] is not None:
         args.extend(["-p", filters["partition"]])
+    if filters.get("cluster") is not None:
+        # sinfo rows carry no cluster column; scope the federated query to the
+        # requested cluster instead of ignoring the filter and returning rows
+        # from every configured cluster.
+        args.append("--clusters=" + filters["cluster"])
     return run_fixed_command(
         "sinfo",
         args,
@@ -2653,6 +2658,10 @@ def _squeue_argv(user, filters):
         args.extend(["-j", filters["scheduler_id"]])
     if filters["partition"] is not None:
         args.extend(["-p", filters["partition"]])
+    if filters.get("cluster") is not None:
+        # squeue rows carry no cluster column; scope the federated query to the
+        # requested cluster instead of returning rows from every cluster.
+        args.append("--clusters=" + filters["cluster"])
     return args
 
 
@@ -2694,22 +2703,25 @@ def _inspect_sacct(filters, timeout_s, max_output_bytes, user):
     )
 
 
-def _sacctmgr_argv(user):
-    return [
+def _sacctmgr_argv(user, cluster=None):
+    args = [
         "-n",
         "-P",
         "show",
         "assoc",
         "where",
         "user=" + user,
-        "format=" + SACCTMGR_FORMAT,
     ]
+    if cluster is not None:
+        args.append("cluster=" + cluster)
+    args.append("format=" + SACCTMGR_FORMAT)
+    return args
 
 
 def _inspect_sacctmgr(filters, timeout_s, max_output_bytes, user):
     return run_fixed_command(
         "sacctmgr",
-        _sacctmgr_argv(user),
+        _sacctmgr_argv(user, filters.get("cluster")),
         timeout_s=timeout_s,
         max_output_bytes=max_output_bytes,
     )

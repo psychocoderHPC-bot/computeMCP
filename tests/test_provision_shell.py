@@ -5080,6 +5080,291 @@ def test_requeue_and_unknown_states_stay_nonterminal(
     assert "STATE terminal" not in observed.stdout, (native, observed.stdout)
 
 
+def test_hidden_partition_job_cancel_and_provision_reuse(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A job hidden from default squeue --user is still active and tracked."""
+    import getpass
+
+    fake_slurm_env.add_partition(
+        "hidden", nodes=[{"name": "n1"}], hidden=True
+    )
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "hiddenpart",
+        job_id="hp",
+        extra={
+            "FAKE_SLURM_PARTITION": "hidden",
+            "COMPUTEMCP_WAIT_SECONDS": "1",
+        },
+    )
+    jobdir = _job_dir(storage, "hiddenpart", "hp")
+    submit = _run_provision(env, workdir, "submit", "hp")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    assert fake_slurm_env.run(
+        "slurmctl", "start-job", slurm_id
+    ).returncode == 0
+
+    default_view = fake_slurm_env.run(
+        "squeue",
+        "--noheader",
+        "--user",
+        getpass.getuser(),
+        "--format",
+        "%i|%T",
+    )
+    assert default_view.returncode == 0, default_view.stderr
+    assert slurm_id not in default_view.stdout
+
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+    reuse = _run_provision(env, workdir, "provision", "hp")
+    assert reuse.returncode != 0, reuse.stdout + reuse.stderr
+    assert f"Reusing tracked job {slurm_id} (RUNNING)." in reuse.stderr, reuse.stderr
+    assert "Submitted job" not in reuse.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+
+    cancel = _run_provision(env, workdir, "cancel", "hp")
+    assert cancel.returncode == 0, cancel.stderr
+    scancel = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
+    ]
+    assert len(scancel) == 1, scancel
+    assert scancel[0].get("cancelled") == [int(slurm_id)]
+
+
+def test_hidden_state_job_is_not_treated_absent(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A configured hidden active state remains visible by tracked job id."""
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "hiddenstate",
+        job_id="hs",
+        extra={"COMPUTEMCP_WAIT_SECONDS": "1"},
+    )
+    jobdir = _job_dir(storage, "hiddenstate", "hs")
+    submit = _run_provision(env, workdir, "submit", "hs")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    fake_slurm_env.configure(squeue_hidden_states=["SUSPENDED"])
+    queue = json.loads(fake_slurm_env.queue_path.read_text(encoding="utf-8"))
+    queue["jobs"][slurm_id]["state"] = "SUSPENDED"
+    fake_slurm_env.queue_path.write_text(json.dumps(queue), encoding="utf-8")
+    default_view = fake_slurm_env.run(
+        "squeue", "--noheader", "--format", "%i|%T"
+    )
+    assert slurm_id not in default_view.stdout
+
+    observed = _run_provision(env, workdir, "observe", "hs")
+    assert observed.returncode == 0, observed.stderr
+    assert "STATE starting" in observed.stdout, observed.stdout
+
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+    reuse = _run_provision(env, workdir, "provision", "hs")
+    assert reuse.returncode != 0, reuse.stdout + reuse.stderr
+    assert (
+        f"Job {slurm_id} cannot be reused in state SUSPENDED; stop it first."
+        in reuse.stderr
+    ), reuse.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+
+    cancel = _run_provision(env, workdir, "cancel", "hs")
+    assert cancel.returncode == 0, cancel.stderr
+    scancel = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
+    ]
+    assert len(scancel) == 1, scancel
+    assert scancel[0].get("cancelled") == [int(slurm_id)]
+
+
+def test_accounting_keeps_active_job_when_squeue_omits_row(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Before treating a tracked id as absent, consult sacct for active work."""
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "acctactive",
+        job_id="aa",
+        extra={"COMPUTEMCP_WAIT_SECONDS": "1"},
+    )
+    jobdir = _job_dir(storage, "acctactive", "aa")
+    submit = _run_provision(env, workdir, "submit", "aa")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    assert fake_slurm_env.run(
+        "slurmctl", "start-job", slurm_id
+    ).returncode == 0
+    fake_slurm_env.set_command_behavior(
+        "squeue", mode="raw", stdout="", stderr="", exit_code=0
+    )
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+    reuse = _run_provision(env, workdir, "provision", "aa")
+    assert f"Reusing tracked job {slurm_id} (RUNNING)." in reuse.stderr, reuse.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+    cancel = _run_provision(env, workdir, "cancel", "aa")
+    assert cancel.returncode == 0, cancel.stderr
+    scancel = [
+        r for r in _fake_records(fake_slurm_env) if r["command"] == "scancel"
+    ]
+    assert len(scancel) == 1, scancel
+    assert scancel[0].get("cancelled") == [int(slurm_id)]
+
+
+def test_cluster_recovered_after_startup_scopes_later_state_queries(
+    tmp_path, stubs, fake_slurm_env
+):
+    """A cluster recovered by ensure_jobid is used by the next squeue query."""
+    import getpass
+
+    fake_slurm_env.add_partition(
+        "hidden", nodes=[{"name": "n1"}], hidden=True
+    )
+    workdir, storage, env = _fake_env(
+        tmp_path,
+        stubs,
+        fake_slurm_env,
+        "clusterchg",
+        job_id="cc",
+        extra={
+            "FAKE_SLURM_CLUSTER": "sitecluster",
+            "FAKE_SLURM_PARTITION": "hidden",
+        },
+    )
+    jobdir = _job_dir(storage, "clusterchg", "cc")
+    submit = _run_provision(env, workdir, "submit", "cc")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    token = (jobdir / "correlation_token").read_text().strip()
+    assert (jobdir / "cluster").read_text().strip() == "sitecluster"
+    # Simulate losing both id and cluster: recovery gets the cluster from
+    # sacct because the hidden job is absent from recovery's default squeue.
+    (jobdir / "jobid").unlink()
+    (jobdir / "cluster").unlink()
+    fake_slurm_env.configure(
+        accounting_rows=[
+            {
+                "JobID": slurm_id,
+                "State": "RUNNING",
+                "Comment": token,
+                "Cluster": "sitecluster",
+                "User": getpass.getuser(),
+            }
+        ]
+    )
+    before = len(_fake_records(fake_slurm_env))
+    cancel = _run_provision(env, workdir, "cancel", "cc")
+    assert cancel.returncode == 0, cancel.stderr
+    assert "Recovered Slurm job" in cancel.stderr, cancel.stderr
+    assert (jobdir / "cluster").read_text().strip() == "sitecluster"
+    new_records = _fake_records(fake_slurm_env)[before:]
+    state_queries = [
+        r for r in new_records
+        if r["command"] == "squeue"
+        and "--jobs" in r["argv"]
+    ]
+    assert any(
+        "--clusters=sitecluster" in r["argv"] for r in state_queries
+    ), state_queries
+    scancel = [r for r in new_records if r["command"] == "scancel"]
+    assert len(scancel) == 1, scancel
+    assert "--clusters=sitecluster" in scancel[0]["argv"]
+
+
+def test_provision_and_status_fail_closed_on_state_and_recovery_queries(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Provision refuses duplicates and status reports unavailable on RC2."""
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, "queryrefusal", job_id="qr"
+    )
+    jobdir = _job_dir(storage, "queryrefusal", "qr")
+    submit = _run_provision(env, workdir, "submit", "qr")
+    assert submit.returncode == 0, submit.stderr
+    slurm_id = (jobdir / "jobid").read_text().strip()
+    sbatch_before = len(
+        [r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"]
+    )
+
+    # Known tracked id with an active-state query outage: refuse, never submit.
+    _write_stub(
+        fake_slurm_env.bin_dir / "squeue",
+        "#!/usr/bin/env bash\n"
+        "echo 'slurm_load_jobs error: Socket timed out' >&2\n"
+        "exit 1\n",
+    )
+    refused_state = _run_provision(env, workdir, "provision", "qr")
+    assert refused_state.returncode != 0, refused_state.stdout
+    assert "Slurm state query failed; refusing to reuse or resubmit" in refused_state.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+    status = _run_provision(env, workdir, "status", "qr")
+    assert status.returncode == 0, status.stderr
+    assert "state: unavailable" in status.stdout, status.stdout
+
+    # Lost id with a recovery query outage: also refuse and report unavailable.
+    (jobdir / "jobid").unlink()
+    refused_recovery = _run_provision(env, workdir, "provision", "qr")
+    assert refused_recovery.returncode != 0, refused_recovery.stdout
+    assert (
+        "Slurm job recovery query failed; refusing to reuse or resubmit."
+        in refused_recovery.stderr
+    ), refused_recovery.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+    status = _run_provision(env, workdir, "status", "qr")
+    assert status.returncode == 0, status.stderr
+    assert "state: unavailable" in status.stdout, status.stdout
+
+    # squeue succeeds empty but accounting is down: still fail closed (RC2).
+    (jobdir / "jobid").write_text(slurm_id + "\n", encoding="utf-8")
+    _write_stub(
+        fake_slurm_env.bin_dir / "squeue",
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+    _write_stub(
+        fake_slurm_env.bin_dir / "sacct",
+        "#!/usr/bin/env bash\n"
+        "echo 'sacct: error: Slurm accounting storage is down' >&2\n"
+        "exit 1\n",
+    )
+    refused_accounting = _run_provision(env, workdir, "provision", "qr")
+    assert refused_accounting.returncode != 0, refused_accounting.stdout
+    assert "Slurm state query failed; refusing to reuse or resubmit" in refused_accounting.stderr
+    assert (
+        len([r for r in _fake_records(fake_slurm_env) if r["command"] == "sbatch"])
+        == sbatch_before
+    )
+    status = _run_provision(env, workdir, "status", "qr")
+    assert status.returncode == 0, status.stderr
+    assert "state: unavailable" in status.stdout, status.stdout
+
+
 def test_batch_job_keeps_sane_path_and_recovers_home_under_minimal_export(
     tmp_path, stubs, housekeeping
 ):
