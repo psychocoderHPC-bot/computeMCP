@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from compute_mcp.config import load_config
+from compute_mcp.config import ConfigError, load_config
 from compute_mcp.control import build_parser as build_control_parser
 from compute_mcp.slurm_cli import build_shim_parser
 from compute_mcp.slurm_policy import PlanInput, render_plan, resolve_effective_plan
@@ -148,8 +148,10 @@ def _fenced_blocks(text: str) -> list[tuple[str, str]]:
 def _markdown_files() -> list[Path]:
     return [
         REPO / "README.md",
+        REPO / "CHANGELOG.md",
         *sorted((REPO / "docs").glob("*.md")),
         REPO / "skills" / "computeMCP" / "SKILL.md",
+        REPO / "examples" / "README.md",
         BUNDLE / "README.md",
         REPO / "tests" / "fakes" / "fakes.md",
     ]
@@ -172,7 +174,9 @@ def test_documented_toml_and_json_snippets_parse():
     # real gateway loader.
     example_raw = tomllib.loads((REPO / "config.example.toml").read_text())
     assert "server" in example_raw and "targets" in example_raw
+    assert example_raw["config-version"] == 2
     loaded = load_config(REPO / "config.example.toml")
+    assert loaded.config_version == 2
     assert loaded.clients
     assert loaded.targets
     assert loaded.policy_snapshot is not None
@@ -180,7 +184,9 @@ def test_documented_toml_and_json_snippets_parse():
     example_text = (REPO / "config.example.toml").read_text()
     for key in (
         "config-version = 2",
-        "base legacy non-policy",
+        "Config v2 is the only supported schema",
+        "config version 1 are rejected",
+        "no migration tool",
         "resource-pool",
         "default-queue",
         "shared-queue",
@@ -406,10 +412,19 @@ def test_worked_example_include_resolves_and_renders_1_2_4_gpus(tmp_path):
     root.write_text(include_root)
 
     config = load_config(root)
+    assert config.config_version == 2
     assert config.include_paths == (str(systems / "rosi-long.toml"),)
-    assert config.targets["rosi-long"].slurm_policy is None
+    policy = config.targets["rosi-long"].slurm_policy
+    assert policy is not None
+    assert policy.resource_pool == "rosi-long-pool"
+    assert policy.default_queue == "gpu-long"
+    assert set(policy.queues) == {"gpu-long"}
+    assert policy.queues["gpu-long"].partition == "gpu-long"
     snapshot = config.policy_snapshot
     assert snapshot is not None
+    assert snapshot.config_version == 2
+    assert snapshot.targets["rosi-long"].resource_pool == "rosi-long-pool"
+    assert snapshot.targets["rosi-long"].default_queue == "gpu-long"
 
     expected_steps = {
         1: (24, 64000),
@@ -685,11 +700,48 @@ def test_config_v2_example_loads_with_real_loader(tmp_path):
     assert restricted.queues["gpu-v100"].max_jobs == 1
 
 
-def test_legacy_config_example_still_loads_v1():
+def test_sparse_legacy_configs_rejected_and_example_loads_v2(tmp_path):
     config = load_config(REPO / "config.example.toml")
-    assert config.config_version == 1
+    assert config.config_version == 2
     assert config.clients and config.targets
     assert config.policy_snapshot is not None
+    assert config.policy_snapshot.config_version == 2
+
+    sparse_target = (
+        "[server]\n"
+        'listen = "127.0.0.1"\n'
+        "\n"
+        "[targets.example]\n"
+        'ssh_targets = ["example"]\n'
+        'user = "agent"\n'
+        'container_user = "ubuntu"\n'
+        'client_key = "/home/operator/.ssh/computemcp"\n'
+        "\n"
+        "[targets.example.slurm]\n"
+        'allowed_queues = ["gpu"]\n'
+        "\n"
+        "[clients.ci]\n"
+        'token = "synthetic-ci-token"\n'
+        'targets = ["example"]\n'
+    )
+    legacy_cases = (
+        ("versionless-legacy", sparse_target, "config-version = 2"),
+        (
+            "config-version-1",
+            "config-version = 1\n" + sparse_target,
+            "unsupported config-version 1",
+        ),
+        (
+            "v2-with-legacy-fields",
+            "config-version = 2\n" + sparse_target,
+            "unprofiled Slurm target",
+        ),
+    )
+    for name, body, match in legacy_cases:
+        path = tmp_path / f"{name}.toml"
+        path.write_text(body)
+        with pytest.raises(ConfigError, match=match):
+            load_config(path)
 
 
 def test_config_v2_docs_snippets_parse():
@@ -934,13 +986,13 @@ def test_config_v2_docs_and_skill_cover_required_topics():
     ):
         assert legacy.lower() in skill_lower, f"skill lost legacy term {legacy}"
 
-    # Config example comments document base legacy and config v2 clean start
-    # without becoming an active v2 file.
+    # The config example documents the complete config v2 clean start.
     example = (REPO / "config.example.toml").read_text()
     example_lower = example.lower()
     for phrase in (
         "config-version = 2",
-        "base legacy non-policy",
+        "config v2 is the only supported schema",
+        "config version 1 are rejected",
         "no migration tool",
         "queues.gpu-v100",
         "environments.development",
@@ -998,6 +1050,264 @@ def test_config_v2_docs_and_skill_cover_required_topics():
     ):
         assert term.lower() in changelog_lower, f"CHANGELOG omits {term}"
     assert "config-migrate-environments" not in changelog_lower
+
+
+def _normalized_lower(path: Path) -> str:
+    return " ".join(path.read_text(encoding="utf-8").lower().split())
+
+
+def test_docs_cover_required_v2_security_and_operational_topics():
+    coverage = {
+        REPO / "docs" / "slurm-managed-queues.md": (
+            "human enrollment approval requires an explicit access tree",
+            "--access-json",
+            "approval never grants `admin`",
+            "cluster scoping is operation-specific",
+            "scopes `sacct` accounting and `sacctmgr` own-association queries",
+            "configured `cluster_id` scopes accounting/`own_associations` only",
+            "preview/status call still returns http 200",
+            "quota_available: false",
+            "schema-3/schema-4",
+            "schema 1/2 records are rejected",
+            "protocol 3 with minimum protocol version 3",
+            "`attach`",
+            "`detach`",
+        ),
+        REPO / "docs" / "config-v2.md": (
+            "approval requires a human operator and never sets `admin`",
+            "explicit access tree",
+            "--access-json",
+            "scopes accounting and `own_associations`",
+            "never threads through `sinfo`/`squeue` discovery",
+            "route-only stop/refresh",
+            "hidden-target 404",
+            "preview and status return http 200",
+            "quota_available: false",
+            "job-wait` accepts a finite timeout in 0..86400 seconds",
+            "schema 3 and schema 4 records load",
+            "mux protocol version 3 is required with minimum protocol 3",
+            "`attach`",
+            "`detach`",
+            "there is no versionless or v1 configuration path",
+        ),
+        REPO / "docs" / "operations.md": (
+            "approval requires a human operator and never sets `admin`",
+            "explicit access tree",
+            "--access-json",
+            "`cluster_id` scopes `sacct` accounting and `sacctmgr` `own_associations`",
+            "stay unscoped",
+            "non-admin callers receive the non-enumerating hidden-target 404",
+            "non-admin route-only callers receive the hidden-target 404",
+            "preview/status return http 200",
+            "quota_available: false",
+            "job-wait <job_id>",
+            "0..86400 seconds",
+            "schema-3 or schema-4",
+            "schema-3 and schema-4",
+        ),
+        REPO / "docs" / "configuration.md": (
+            "human operator approval requires an explicit `access` tree",
+            "--access-json",
+            "preview/status return http 200",
+            "0..86400 seconds",
+            "schema-3/schema-4",
+            "cluster_id",
+            "own_associations",
+        ),
+        REPO / "docs" / "architecture.md": (
+            "route-only gate",
+            "preview/status return http 200",
+            "state_corrupt",
+            "schema-4",
+            "protocol v3",
+            "protocol 3",
+            "`attach`",
+            "`detach`",
+            "cluster_id` scopes `sacct` accounting",
+        ),
+        REPO / "docs" / "provisioning.md": (
+            "`cluster_id` scopes `sacct` accounting and `sacctmgr` `own_associations`",
+            "protocol 3",
+            "`attach` and `detach`",
+            "config-version = 2` and explicit access trees",
+        ),
+        REPO / "docs" / "troubleshooting.md": (
+            "route-only stop/refresh is administrator-only",
+            "hidden-target 404",
+            "preview/status reports http 200",
+            "quota_available: false",
+            "schema 3/4 requires",
+            "protocol 3 with minimum protocol 3 required",
+            "attach`/`detach",
+            "--access-json",
+        ),
+        REPO / "README.md": (
+            "explicit access tree",
+            "--access-json",
+            "own_associations` use the route/policy cluster",
+            "stay unscoped",
+            "route-only gate",
+            "0` and `86400` seconds",
+            "schema versions 3 and 4",
+            "protocol 3 (minimum 3)",
+            "attach`/`detach",
+            "state_corrupt",
+        ),
+        REPO / "CHANGELOG.md": (
+            "schema versions 3 and 4",
+            "protocol version 3",
+            "`attach`/`detach",
+            "0 and 86400 seconds",
+            "explicit access tree",
+            "--access-json",
+            "state_corrupt",
+            "config v2",
+            "no migration tool",
+        ),
+        REPO / "skills" / "computeMCP" / "SKILL.md": (
+            "explicit config v2 access tree",
+            "a human must approve it",
+            "approval never grants admin",
+            "--access-json",
+            "config-version = 2",
+            "versionless configs and config version 1 fail load",
+            "no migration tool",
+            "config v2 is the only schema",
+            "cluster_id",
+            "own_associations",
+            "schema 3/4 only",
+            "state_corrupt",
+            "quota_available: false",
+        ),
+        REPO / "examples" / "README.md": (
+            "config-version = 2",
+            "config v2 is required for every",
+            "config version 1 are rejected",
+            "no migration tool",
+        ),
+        REPO / "src" / "compute_mcp" / "bundles" / "computemcp-slurm" / "README.md": (
+            "config v2 is required",
+            "config-version = 2",
+            "there is no legacy config or action path",
+            "cluster scoping follows the code",
+            "accounting` and `own_associations` use the route/policy cluster",
+            "protocol 3, minimum 3",
+            "`attach`/`detach",
+            "no legacy layout fallback",
+        ),
+        REPO / "config.example.toml": (
+            "config v2 is the only supported schema",
+            "config version 1 are rejected",
+            "no migration tool",
+            "config-version = 2",
+            "schema-3/schema-4",
+        ),
+    }
+    for path, phrases in coverage.items():
+        text = _normalized_lower(path)
+        for phrase in phrases:
+            assert phrase in text, f"{path.relative_to(REPO)} omits {phrase!r}"
+
+
+_REMOVED_V1_SUPPORT_PATTERNS = {
+    "config-version 1": re.compile(
+        r"\bconfig[- ]version\s*=?\s*1\b|\b--config-version\s+1\b", re.IGNORECASE
+    ),
+    "--job-limit": re.compile(r"(?<![\w-])--job-limit\b", re.IGNORECASE),
+    "migration tool": re.compile(
+        r"\bmigration\s+(?:tool|tooling|command)\b", re.IGNORECASE
+    ),
+    "SlurmProvisioner": re.compile(r"\bSlurmProvisioner\b", re.IGNORECASE),
+    "legacy *-map": re.compile(
+        r"\*[–-]map\b|\b(?:sbatch|srun|job|queue|stage)-map\b", re.IGNORECASE
+    ),
+    "flat/sibling caps": re.compile(
+        r"\bflat\s+cap(?:s|abilit\w*)?\b|\bsibling\s+cap(?:s)?\b|\bflat\s*/\s*sibling\b",
+        re.IGNORECASE,
+    ),
+    "remote_state=gateway": re.compile(
+        r"\bremote_state\s*=\s*[\"']?gateway\b", re.IGNORECASE
+    ),
+    "mux protocol 2": re.compile(r"\bprotocol[ -]?2\b", re.IGNORECASE),
+    "legacy actions/aliases": re.compile(
+        r"\blegacy\s+(?:mux\s+)?action(?:s)?\b|\blegacy\s+(?:mux\s+)?alias(?:es)?\b|"
+        r"\baliases/actions\b",
+        re.IGNORECASE,
+    ),
+}
+_NEGATIVE_DOC_CONTEXT = re.compile(
+    r"\b(?:no|not|never|without|none|removed?|removes?|removing|reject(?:ed|s|ing)?|"
+    r"unsupported|forbid(?:den)?|disallowed|retired|dropped|fail(?:s|ed|ing)?\s+closed|"
+    r"must\s+not|cannot|fail(?:s)?\s+load|not\s+accepted|not\s+supported|"
+    r"no\s+longer|only\s+integer\s+2|legacy\s+only|replaced|deleted)\b",
+    re.IGNORECASE,
+)
+
+
+def _removed_v1_support_hits(text: str) -> list[str]:
+    lines = text.splitlines()
+    hits = []
+    for label, pattern in _REMOVED_V1_SUPPORT_PATTERNS.items():
+        for match in pattern.finditer(text):
+            line_no = text.count("\n", 0, match.start()) + 1
+            lo = max(0, line_no - 4)
+            hi = min(len(lines), line_no + 3)
+            context = "\n".join(lines[lo:hi])
+            if _NEGATIVE_DOC_CONTEXT.search(context):
+                continue
+            hits.append(f"line {line_no}: {label}: {lines[line_no - 1].strip()}")
+    return hits
+
+
+def test_docs_do_not_advertise_removed_v1_legacy_support():
+    # The scan must catch positive advertising, not reject negative or
+    # warning statements that say the removed form is rejected.
+    advertised = (
+        "Use config-version = 1 for older gateways.",
+        "Approve requests with approve --job-limit 4.",
+        "Run the migration tool to convert your config.",
+        "The SlurmProvisioner stage is still supported.",
+        "Legacy sbatch-map tables are accepted.",
+        "Flat caps are accepted at queue scope.",
+        "Set remote_state = gateway in the target.",
+        "Mux protocol 2 fallback remains supported.",
+        "Legacy actions and legacy aliases remain supported.",
+    )
+    for sentence in advertised:
+        assert _removed_v1_support_hits(sentence), sentence
+    rejected = (
+        "There is no migration tool; author config v2 fresh.",
+        "The removed `--job-limit` flag is not accepted.",
+        "Protocol 2 peers and legacy mux aliases/actions are rejected.",
+        "Mux protocol 2 is unsupported and fails closed.",
+        'The old `remote_state = "gateway"` layout is rejected.',
+        "SlurmProvisioner stages are removed or rejected.",
+        "sbatch-map tables are rejected.",
+        "Flat caps are rejected; only nested limits are accepted.",
+        "Versionless configs and config version 1 are rejected.",
+    )
+    for sentence in rejected:
+        assert not _removed_v1_support_hits(sentence), sentence
+
+    paths = [
+        REPO / "README.md",
+        REPO / "CHANGELOG.md",
+        *sorted((REPO / "docs").glob("*.md")),
+        REPO / "skills" / "computeMCP" / "SKILL.md",
+        REPO / "config.example.toml",
+        REPO / "examples" / "README.md",
+        *sorted((REPO / "examples").glob("*.toml")),
+        BUNDLE / "README.md",
+        REPO / "tests" / "fakes" / "fakes.md",
+    ]
+    for path in paths:
+        if not path.is_file():
+            continue
+        hits = _removed_v1_support_hits(path.read_text(encoding="utf-8"))
+        assert not hits, (
+            f"{path.relative_to(REPO)} advertises removed v1/legacy support: "
+            + "; ".join(hits[:3])
+        )
 
 
 # ---------------------------------------------------------------------------
