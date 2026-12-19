@@ -78,7 +78,7 @@ client_key = "/home/operator/.ssh/computemcp"
 route_host_key_sha256 = "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA"
 host_key_check = "on"
 job_transport = "mux"
-home_base = "/scratch/operator/homes"  # unset derives sibling <storage-root>-homes; setup default /scratch/USER/computemcp-homes
+home_base = "/scratch/operator/homes"  # unset derives sibling <storage-root>-homes (all v2 container/bundle targets; policy fallback rejects storage root /); setup default /scratch/USER/computemcp-homes
 root_mode = "fakeroot"
 auto_connect = false
 # Optional target-root settings (comments only; uncomment to opt in):
@@ -91,7 +91,7 @@ auto_connect = false
 # sharing = "unknown"  # exclusive, shared or unknown for benchmark trust
 # node_info = []  # free-form operator hints for agents
 # agent = []  # ordered remote agent entries with agent and model
-# interactive_auth = false  # login/route 2FA; forces auto_connect off
+# interactive_auth = false  # login/route 2FA gate (password/OTP or key passphrase; no listener/per-channel 2FA); forces auto_connect off
 # provision_command = []  # trusted argv run on the login node to print host:port
 # provision_timeout = 900.0  # provision_command timeout seconds
 # close_command = []  # trusted argv run remotely to release an allocation
@@ -113,7 +113,7 @@ auto_connect = false
 source = "computemcp-container"
 # Site-specific module initialization first; never inherit the login env.
 provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"]
-# deploy-dir = "$HOME/computemcp/bundle"  # canonical path, no root/state overlap, shared by login/compute
+# deploy-dir = "$HOME/computemcp/bundle"  # canonical path, no root/state overlap; validated at config load/bundle layout, shared by login/compute
 # auto-deploy = true  # upload the bundle when its content marker differs
 
 [targets.rosi.container]
@@ -532,12 +532,17 @@ max-jobs = 1
 # confirmed; legacy drafts fail stale_draft). Managed sbatch/srun stages share
 # the allowlist, accept scalars only, reject submission-only/unlisted options
 # and #SBATCH/#PBS/#BSUB directives; inspection timeout/max-output and
-# pagination.max are enforced at load; state/deploy paths must not overlap
-# configured homes/environments; resolved homes/host_home reject bidirectional
-# overlap with storage/environment/image/writable/state/deploy paths; unset
-# home_base derives sibling <storage-root>-homes (root storage root requires an
-# explicit home_base); custom bundle.deploy-dir is validated at config/layout;
-# canonical Slurm targets reject provision_command.
+# pagination.max are enforced at load; canonical layout separation applies to
+# all v2 container/bundle targets including non-Slurm/direct and dotted
+# environments; state/deploy paths must not overlap configured
+# homes/environments; resolved homes/host_home reject bidirectional overlap
+# with storage/environment/image/writable/state/deploy paths; unset home_base
+# derives sibling <storage-root>-homes (policy fallback rejects storage root /
+# without an explicit home_base); runtime helpers validate explicit
+# COMPUTEMCP_STATE_DIR/effective state against homes/deploy/environment/image/
+# writable and reject state containing storage-root; bundle resolution rechecks
+# deploy layout; custom bundle.deploy-dir is validated at config load/bundle
+# layout; canonical Slurm targets reject provision_command.
 # max-stale-display-seconds = 300  # stale display window
 # response-max-bytes = 1048576  # draft response size cap
 # inspect-concurrency-per-route = 4  # concurrent inspections per route

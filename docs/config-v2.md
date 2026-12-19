@@ -78,14 +78,16 @@ Rules:
   repeated slashes fail, and the loader normalizes one trailing slash away.
   The setup wizard applies the same canonical policy and rejects any trailing
   slash before writing; setup and add-target default `home_base` to
-  `/scratch/USER/computemcp-homes`. When `home_base` is unset, canonical v2
-  Slurm environments derive the disjoint sibling
+  `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
+  container/bundle targets (Slurm or non-Slurm, including dotted environments)
+  derive the disjoint sibling
   `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
   (direct provision/container fallback `<storage-root>-homes/<deployment_id>`);
-  a storage root `/` cannot derive a default home and requires an explicit
-  `home_base`. Resolved homes and `container.host_home` reject equal or
-  bidirectional ancestor/descendant overlap with storage-root,
-  environment/image/writable, state and bundle deploy paths.
+  the policy fallback rejects storage root `/` without an explicit `home_base`.
+  Resolved homes and `container.host_home` reject equal or bidirectional
+  ancestor/descendant overlap with storage-root, environment/image/writable,
+  state and bundle deploy paths; canonical layout separation applies to all v2
+  container/bundle targets, Slurm or non-Slurm.
   `bundle.deploy-dir` accepts an absolute path or the
   exact runtime-resolvable prefixes `$HOME`, `$HOME/...`, `~` and `~/...`
   under the same canonical policy: other prefixes, control/disallowed
@@ -93,7 +95,12 @@ Rules:
   `/` are rejected, one trailing slash is normalized, and deploy-dir must not
   overlap the target state path at config load or runtime layout; a custom
   deploy-dir is a protected path for homes, while the direct shell provision
-  helper checks only the default `<storage-root>/bundle` path. On Docker targets
+  helper checks only the default `<storage-root>/bundle` path and bundle
+  resolution rechecks the deploy layout fail-closed. Runtime
+  provision/container helpers validate explicit `COMPUTEMCP_STATE_DIR`/
+  effective state against homes, `home_base`, `host_home`, deploy,
+  environment, image and writable paths and reject a state directory containing
+  the storage root. On Docker targets
   `container.memory` accepts `0`/`"0"` as unlimited and otherwise requires an
   exact whole-MiB conversion; fractional, sub-MiB and overflowing values fail
   at load. A missing container block or storage root fails closed even when
@@ -956,7 +963,8 @@ resolves once to
 `<home_base>/<target>/queues/<queue>/environments/<environment>`. Below that
 base, shared jobs use `shared/` and private client X uses `agents/X/`. A
 storage root `/` cannot derive a default home base and requires an explicit
-`home_base`. Permissions are enforced at the host filesystem boundary. Homes are keyed by authenticated
+`home_base` (the policy resolver rejects storage root `/` without one).
+Permissions are enforced at the host filesystem boundary. Homes are keyed by authenticated
 client identity, not container username, persist across jobs and image
 generations, and are not copied or deleted by rebuilds. `clean_home` selects a
 safe relative subdirectory under the private client home; it neither wipes the
@@ -970,13 +978,19 @@ disjoint from every host home path mounted into the container (the resolved
 path may be equal, an ancestor or a descendant of the other, and root `/`
 overlaps every absolute path. Unset `home_base` derives the disjoint sibling
 `<storage-root>-homes` (shell fallback `<storage-root>-homes/<deployment_id>`);
-a storage root `/` requires an explicit home base. Config load, the
-bundle deployment-layout helper and the shell container/provision helpers reject
-this overlap in both directions, including deploy-dir overlap with homes and
-the target state path (and deploy-dir root `/`), and
-home overlap with storage/environment/image/writable paths; a custom
-`bundle.deploy-dir` is validated at config load and layout, while the direct
-provision shell helper checks only the default `<storage-root>/bundle` path.
+a storage root `/` requires an explicit home base. Canonical layout separation
+applies to all v2 container/bundle targets, including non-Slurm/direct targets
+and dotted environments, not only Slurm. Config load, bundle resolution
+(deploy-layout recheck), the bundle deployment-layout helper and the shell
+container/provision helpers reject this overlap in both directions, including
+deploy-dir overlap with homes and the target state path (and deploy-dir root
+`/`), and home overlap with storage/environment/image/writable paths. The
+runtime helpers validate an explicit `COMPUTEMCP_STATE_DIR`/effective state
+directory against homes, `home_base`, `host_home`, deploy, environment, image
+and writable paths and reject a state directory containing the storage root
+(state may live under the storage root). A custom `bundle.deploy-dir` is
+validated at config load/bundle layout and protected from homes, while the
+shell helpers enforce only the default `<storage-root>/bundle` deploy path.
 Same-UID isolation still relies on that path separation and 0600 modes. Draft installer ownership rules: the
 configuration must be an ordinary non-symlink file not group/world-writable
 and (for a non-root caller) owned by the current user; the configuration root
@@ -1471,7 +1485,9 @@ Containerless host access is explicit opt-in, never a default:
 - Native access still dials the target endpoint as `container_user` (target or
   queue value, then `COMPUTEMCP_SSH_USER`, then `ubuntu`; never `root`, which is
   rejected by the username grammar) and retains route host-key verification,
-  client ACLs, key-only endpoint authentication and optional 2FA. It provides
+  client ACLs, key-only endpoint authentication, and optional interactive 2FA
+  on the SSH route login only (container hops stay key-only; there is no
+  listener-side or per-channel 2FA protocol). It provides
   full unsandboxed exec/PTY/SFTP privileges on that host account; connecting
   logs an explicit unsandboxed host-privilege warning.
 - The setup wizard keeps container and bundle enabled by default and renders
@@ -1732,15 +1748,18 @@ missing manifests/tools/deploy layout report `operator_action_required`.
 Reload closes old routes/jobs/SFTP/PTY/forwards for changed targets and redials
 with the new config; granting/removing access synchronously detaches and marks
 closed sessions/PTYs for revoked or access-changed clients before teardown,
-every session/PTY operation revalidates current target existence and the
-client's current target and queue grants, and token-only rotation keeps
-sessions. Job-bound session operations also re-check current job ownership and
-target/queue authorization; session creation revalidates after the dial and
-PTY creation awaits before publishing and closes/terminates the created
-process and connection if access was revoked in flight, and session listing
-filters sessions whose target or job is no longer visible. Denying an
-approved but uncollected enrollment removes the appended
-client block and token hash atomically.
+every session/PTY operation resolves the live client/config snapshot and
+revalidates current target existence and the client's current target and queue
+grants, and token-only rotation keeps sessions. Revocation increments a
+per-client revocation epoch captured at operation start, so revoking target
+access or the client invalidates in-flight session creation even if the grant
+or client is restored before completion. Job-bound session operations also
+re-check current job ownership and target/queue authorization; session creation
+runs the live recheck last with no await gap before synchronous publication, so
+a revoked or removed client publishes no PTY or channel and closes/terminates
+the created process and connection, and session listing filters sessions whose
+target or job is no longer visible. Denying an approved but uncollected
+enrollment removes the appended client block and token hash atomically.
 
 Closed request bodies gain optional `environment` on:
 
@@ -1902,15 +1921,21 @@ Authoring checklist:
    trailing slash); unset `home_base` derives the disjoint sibling
    `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
    (`<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
-   root `/` requires an explicit home base, resolved homes/`host_home` reject
-   bidirectional overlap with storage/environment/image/writable/state/deploy
-   paths, and setup/add-target default `home_base` to
-   `/scratch/USER/computemcp-homes`. `bundle.deploy-dir` accepts an absolute
+   root `/` requires an explicit home base (the policy fallback rejects it
+   without one), resolved homes/`host_home` reject bidirectional overlap with
+   storage/environment/image/writable/state/deploy paths, and setup/add-target
+   default `home_base` to `/scratch/USER/computemcp-homes`. Canonical layout
+   separation applies to all v2 container/bundle targets including
+   non-Slurm/direct and dotted environments. Runtime provision/container
+   helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against
+   homes, `home_base`, `host_home`, deploy, environment, image and writable
+   paths and reject a state directory containing the storage root.
+   `bundle.deploy-dir` accepts an absolute
    path or exact `$HOME`, `$HOME/...`, `~` or `~/...` prefix under the same
    canonical policy, rejecting relative paths, `.`/`..`/`//`, root `/` and
-   state-path overlap; custom deploy-dir is validated at config load/layout and
-   is a protected path for homes (the direct provision shell helper checks the
-   default `<storage-root>/bundle` path only).
+   state-path overlap; custom deploy-dir is validated at config load/bundle
+   layout and is a protected path for homes (the direct provision shell helper
+   checks the default `<storage-root>/bundle` path only).
    `container.memory` is
    `0`/`"0"` or an exact whole-MiB quantity. `node.memory` must be a non-empty
    Slurm memory string; a bare TOML integer is rejected. Manual Slurm option
@@ -2003,6 +2028,16 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   target/queue/environment authorization or limits. Wildcard target access and
   alias grants never imply administration, and administration never implies
   alias rights.
+- Interactive second factors authenticate only the SSH route login (password,
+  keyboard-interactive OTP, or encrypted-key passphrase); there is no
+  listener-side or per-channel 2FA protocol. Provisioning, the loopback
+  listener/forward and mux/helper channels are created only after route
+  authentication succeeds; failed, missing, expired or replayed auth or a wrong
+  passphrase opens none, container hops stay key-only, and sibling environments
+  reuse an authenticated shared login without a second factor. Real in-process
+  SSH-server tests cover positive password/OTP, wrong/expired/multi-prompt and
+  bad-passphrase rejection, missing factor, replay/failover, mux/helper failure
+  and listener/channel non-opening.
 - Preset locks are frozen operator policy. Client requests cannot unlock,
   widen, round or replace them, and a lock never raises a cap. Fixed alias
   grants are independent of direct queue grants; removing a direct grant does
@@ -2102,8 +2137,8 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 | Queue `default-time` | Required quoted duration string resolving to exact whole minutes (`"00:30:00"`, `"MM:SS"` or minutes such as `"30"`; a bare TOML integer is rejected) on the queue table; `default-time <= limits.time` |
 | Queue allocation defaults | `allocation.default-gpus` and `allocation.default-cpus` are active queue allocation defaults and participate in planning, preview and rendering |
 | Client `resource_limits` | Values at or below the pool maximum are accepted even when above a partition cap; effective per-dimension limit is `min(pool maximum, partition cap, client limit)`; positive memory is stored as integer MiB |
-| Drafts and state | Advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, full render-affecting source-revision digest (credential/host-key rotation blocks stale export/install), cross-draft attempt ledger with dynamic global `[drafts]` defaults, `@site-default` sentinel matching, admin confirmation for client-proposed associations (no client self-confirm; legacy drafts `stale_draft`), explicit state root, corrupt attempts fail `rate_state_unavailable`, failed installer rollback retains fragments/backups, config owner UID/GID and root/include ownership/no group-world-write preserved/checked; state/deploy overlap with homes or each other rejected at load/layout/helper and deploy-dir cannot be root `/` |
-| Jobs and audit | Shared profile lease auto-renews/releases, detached ready jobs show `detached: true` and reattach via ATTACH on next use, shutdown/target-stop detach concurrently under 5 s, future rate events clamped, rate decisions bound to explicit locked policy snapshots (including both draft TEST_ONLY consume paths), dynamic fair per-principal share across active and waiting principals with aggregate cap (durable waiting entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket, oldest-waiter protection, served removal; lone principal uses full limit when nobody else is active/waiting), inspection cache hits consume rate budget, parsed records bounded to 8 MiB separate from raw helper budget, corrupt-state scope uses surviving target/pool, stale `.tmp-*` pruned after 1 h, structured `slurm_audit` records with duration/resource vector and operator-controlled log retention |
+| Drafts and state | Advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, full render-affecting source-revision digest (credential/host-key rotation blocks stale export/install), cross-draft attempt ledger with dynamic global `[drafts]` defaults, `@site-default` sentinel matching, admin confirmation for client-proposed associations (no client self-confirm; legacy drafts `stale_draft`), explicit state root, corrupt attempts fail `rate_state_unavailable`, failed installer rollback retains fragments/backups, config owner UID/GID and root/include ownership/no group-world-write preserved/checked; state/deploy overlap with homes or each other rejected at config load/bundle resolution/layout/shell helpers, runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/environment/image/writable and reject state containing storage-root, and deploy-dir cannot be root `/` (custom deploy-dir validated at config load/bundle layout; shell helpers enforce the default path) |
+| Jobs and audit | Shared profile lease auto-renews/releases, detached ready jobs show `detached: true` and reattach via ATTACH on next use, shutdown/target-stop detach concurrently under 5 s, future rate events clamped, rate decisions bound to explicit locked policy snapshots (including both draft TEST_ONLY consume paths), dynamic fair per-principal share across active and waiting principals with aggregate cap (waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and served removal with simultaneous denials sharing the oldest tier; lone principal uses full limit when nobody else is active/waiting), inspection cache hits consume rate budget, parsed records bounded to 8 MiB separate from raw helper budget, corrupt-state scope uses surviving target/pool, stale `.tmp-*` pruned after 1 h, structured `slurm_audit` records with duration/resource vector and operator-controlled log retention |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Native host access | `native_access` strict boolean default `false`; bare targets without container, bundle or provision_command reject load; requires no container/bundle/provision_command; rejected for all Slurm targets |
 | Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin, `container.host_home` and target `clean_home`; prior identities without those fields fail closed for shared reuse and reconstruction |

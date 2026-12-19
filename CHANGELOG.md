@@ -247,7 +247,11 @@ semantic versioning.
   `detached: true` and reattach via ATTACH on next use; shutdown/target-stop
   detach concurrently under 5 s; future rate events clamp after clock step-back
   and active plus durable waiting principals get a dynamic fair share with the
-  aggregate cap retained; corrupt state is scoped by surviving target/pool; stale `.tmp-*`
+  aggregate cap retained (waiting entries store request cost and are
+  recorded/refreshed only when it fits effective pool and fair-share principal
+  limits; oversized requests denied without waiting/reserving capacity and
+  dynamic lower limits prune unservable waiters); corrupt state is scoped by
+  surviving target/pool; stale `.tmp-*`
   staging dirs older than 1 h are pruned; parsed inspection records are bounded
   to 8 MiB/50000 rows separate from raw helper output; inspection single-flight
   coalescing, per-principal cache bounds and cache-hit rate charging; rate
@@ -382,6 +386,38 @@ semantic versioning.
 
 ### Fixed
 
+- Session revocation epochs, unservable rate waiters and all-v2 layout
+  separation: session operations resolve the live client/config snapshot and
+  revocation increments a per-client epoch captured at operation start, so
+  revoking target access or the client invalidates in-flight session creation
+  even if regranted before completion; the live recheck runs last with no await
+  gap before synchronous publication and publishes no PTY/channel. Waiting
+  entries persist their request cost and are recorded/refreshed only when the
+  cost fits effective pool and fair-share principal limits; oversized requests
+  are denied without waiting or reserving capacity, dynamic lower limits prune
+  unservable waiters, and oldest-tier fairness is preserved (simultaneous
+  denials share the oldest tier). Canonical layout separation applies to every
+  v2 container/bundle target, Slurm or non-Slurm, including dotted
+  environments; bundle resolution rechecks the deploy layout fail-closed;
+  runtime provision/container helpers validate explicit `COMPUTEMCP_STATE_DIR`/
+  effective state against homes, `home_base`, `host_home`, deploy,
+  environment, image and writable paths and reject a state directory containing
+  the storage root (state may live under the storage root); the policy home
+  fallback derives the sibling `<storage-root>-homes/...` and rejects storage
+  root `/` without an explicit `home_base`. Custom `bundle.deploy-dir` remains
+  validated at config load/bundle layout; shell helpers enforce the default
+  `<storage-root>/bundle` deploy path.
+- Route-login 2FA gate: `--2fa` is SSH route-login interactive authentication
+  (password, keyboard-interactive OTP, or encrypted-key passphrase) submitted
+  only to the route connector, with no listener-side or per-channel 2FA
+  protocol. Provisioning, loopback listener/forward and mux/helper channels run
+  only after route authentication succeeds; failed, missing, expired or
+  replayed auth or a wrong passphrase opens no listener, forward or channel and
+  runs no provisioning, container hops stay key-only, and shared-login reuse
+  avoids a second factor for sibling environments. Real in-process SSH-server
+  tests cover positive password/OTP, wrong password/OTP/expired/multi-prompt,
+  bad key passphrase, missing factor, replay/failover, mux/helper failure and
+  listener/channel non-opening.
 - Home-base layout and overlap hardening: unset `home_base` derives the safe
   sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
   (direct provision/container fallback `<storage-root>-homes/<deployment_id>`)
@@ -389,11 +425,14 @@ semantic versioning.
   default and requires an explicit home base; resolved homes and
   `container.host_home` reject equal or bidirectional ancestor/descendant
   overlap with storage-root, environment/image/writable, state and deploy paths
-  at config load, layout and helper validation. Setup/add-target default
+  at config load, bundle resolution deploy recheck, layout and helper
+  validation, including non-Slurm/direct and dotted v2 environments. Runtime
+  helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state and reject
+  state containing the storage root. Setup/add-target default
   `home_base` to `/scratch/USER/computemcp-homes`; the direct provision helper
   mirrors the container fallback and checks only the default
   `<storage-root>/bundle` deploy path while custom `bundle.deploy-dir` is
-  validated at config load and layout.
+  validated at config load and bundle layout.
 - Cluster-mismatch cancellation proof: only transport status `ok` with an
   explicit authoritative proof record (`cancel_unproven = false` plus proof
   fields such as `cancel_status`/`cancel_code` in the allowed set or
@@ -405,13 +444,18 @@ semantic versioning.
   (`uncertainty_code = cluster_mismatch`); the helper writes no cluster-side
   `jobid`/`cluster` state files.
 - Session revocation and rate-limit fairness: every PTY/session operation
-  revalidates current target and queue grants (plus current job
-  ownership/target for job-bound sessions), creation revalidates after the
-  dial/PTY awaits before publishing and cleans up the created process and
-  connection if revoked in flight, and listing filters no-longer-visible
-  target/job sessions. Denied principals persist as durable waiting entries
-  across rolling window boundaries with 3-window/180 s TTL, bounded 128 per
-  pool per bucket with oldest-waiter protection and served removal; fair share
+  resolves the live client/config snapshot and revalidates current target and
+  queue grants (plus current job ownership/target for job-bound sessions);
+  revocation epochs invalidate in-flight creation even when regranted before
+  completion, the live recheck runs last with no await gap before synchronous
+  publication (no PTY/channel published; created process and connection cleaned
+  up), and listing filters no-longer-visible target/job sessions. Waiting
+  entries store their request cost and are recorded/refreshed only when it fits
+  effective pool and fair-share principal limits; oversized requests are denied
+  without waiting or reserving capacity, dynamic lower limits prune unservable
+  waiters, and servable entries persist across rolling window boundaries with
+  3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection
+  and served removal (simultaneous denials share the oldest tier); fair share
   counts active and waiting principals while a lone principal keeps the full
   limit when nobody else is active or waiting. Draft TEST_ONLY consumes bind
   the explicit policy snapshot; trusted PATH/tools validation checks the final
@@ -631,11 +675,14 @@ semantic versioning.
   preserving atomic rollback of existing files.
 - Revocation hardening: reload synchronously detaches and marks closed all
   sessions/PTYs of revoked or access-changed clients before any teardown await,
-  and every PTY/session operation revalidates current target existence and the
-  client's current target and queue grants (job-bound operations re-check
-  current job ownership/target, creation revalidates after dial/PTY awaits and
-  cleans up if revoked in flight, and listing filters no-longer-visible
-  target/job sessions).
+  and every PTY/session operation resolves the live client/config snapshot and
+  revalidates current target existence and the client's current target and
+  queue grants (job-bound operations re-check current job ownership/target;
+  revocation epochs invalidate in-flight session creation even if regranted
+  before completion, live recheck runs last with no await gap before
+  synchronous publication and publishes no PTY/channel, created process and
+  connection are cleaned up, and listing filters no-longer-visible target/job
+  sessions).
 
 ### Security
 

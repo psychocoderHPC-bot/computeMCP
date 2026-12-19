@@ -217,12 +217,17 @@ cannot cache the old config. Removing a client grant or client closes open PTY
 sessions for the affected principal at reload; token-only rotation keeps
 existing sessions. Sessions/PTYs of revoked or access-changed clients are
 detached and marked closed synchronously before any teardown await, and every
-PTY/session operation revalidates current target existence and the client's
-current target and queue grants; job-bound operations also re-check current job
-ownership and target/queue authorization. Session creation revalidates after
-the dial/PTY creation awaits before publishing and terminates/closes the
-created process and connection if access was revoked in flight; session
-listing filters sessions whose target or job is no longer visible. A pending
+PTY/session operation resolves the live client and config snapshot and
+revalidates current target existence and the client's current target and queue
+grants; job-bound operations also re-check current job ownership and
+target/queue authorization. Revocation increments a per-client revocation epoch
+captured when an operation starts: revoking target access or the client
+invalidates an in-flight session creation even if the same grant or client is
+restored before the backend await resumes. Creation runs the job check first
+and the live recheck last, with no await gap before synchronous publication, so
+a revoked or removed client publishes no PTY or channel and the created process
+and connection are terminated/closed; session listing filters sessions whose
+target or job is no longer visible. A pending
 dispatch rechecks the current snapshot revision, plan/record identity and
 frozen preset binding digests after capability awaits and with no await gap
 immediately before transport submit; a reload that changes policy aborts the
@@ -461,8 +466,12 @@ The login-node job transport (a direct-tcpip forward per job, or the mux
 helper's explicit `kind: "relay"` `OPEN` frame carrying the job id and loopback
 endpoint in mux mode) gets each job's relay endpoint from the job record, and
 the bundle keeps each job's cluster-side files under
-`<storage-root>/<target>/state/jobs/<job_id>/`. A gateway on a workstation
-therefore reaches a cluster it shares no file system with.
+`<storage-root>/<target>/state/jobs/<job_id>/`. The runtime shell helpers
+validate an explicit `COMPUTEMCP_STATE_DIR` and the effective state directory
+against homes, `home_base`, `host_home`, deploy, environment, image and
+writable paths and reject a state directory containing the storage root. A
+gateway on a workstation therefore reaches a cluster it shares no file system
+with.
 
 Jobs submitted by a gateway before this layout keep their cluster-side files
 under the gateway's state root until they end, so upgrade such a gateway with
@@ -524,6 +533,22 @@ without a factor and never open a new login.
 Opening the connection and running a job command are separate operations. Run
 `target-open <t>` (with `--2fa` when required) first; `target-connect` keeps its
 `--2fa` for the composed multi-job connect and direct target connect.
+
+`--2fa` is interactive authentication of the SSH route login itself: the
+factor is a password or keyboard-interactive OTP, or the passphrase of an
+encrypted route key when that is the route's interactive credential. The route
+connector submits it only to the route login; there is no separate
+listener-side or per-channel 2FA protocol. Provisioning and the local loopback
+listener/direct-tcpip forward are created only after route authentication
+succeeds. Failed, missing, expired or replayed authentication, an extra prompt,
+or a wrong key passphrase opens no listener, forward or channel and runs no
+provisioning. Mux and helper channels likewise start only after route
+authentication; container hops stay key-only, and sibling environments reuse an
+already authenticated shared login without a second factor. Real in-process
+SSH-server tests cover positive password and keyboard-interactive OTP, wrong
+password/OTP, expired OTP, multi-prompt rejection, bad key passphrase, missing
+factor, single-use replay/failover, mux/helper failure, and no listener/channel
+opening.
 
 ### Submission uncertainty and reconciliation
 
@@ -1127,11 +1152,16 @@ blocked until reconciled. Shared
 work on managed targets is counted once in the pool and charged to the creator
 or operator bucket. Rate limits apply per rolling 60-second window per pool and
 principal for submissions, inspections and tests; fair share counts active and
-durable waiting principals, denied principals persist across window boundaries
-with 3-window/180 s TTL, at most 128 per pool per bucket with oldest-waiter
-protection and removal when served, and a lone principal uses the full limit
-when nobody else is active or waiting; the operator bucket is reserved
-separately. Rate decisions (including both draft TEST_ONLY consume paths) bind
+durable waiting principals, and a lone principal uses the full limit when
+nobody else is active or waiting. Waiting entries store their request cost and
+are recorded or refreshed only when that cost fits both the effective pool
+limit and the fair-share principal limit; a request whose cost exceeds either
+limit is denied immediately without waiting or reserving capacity. Dynamic
+lower limits prune waiters that can no longer be served. Servable waiting
+entries persist across window boundaries with 3-window/180 s TTL, at most 128
+per pool per bucket with oldest-tier protection and removal when served; older
+waiters retain priority and simultaneous denials share the oldest tier. The
+operator bucket is reserved separately. Rate decisions (including both draft TEST_ONLY consume paths) bind
 the explicit locked policy snapshot. Operator cancellation, reconciliation and audited
 `job-release` of a proven-unsent or confirmed-absent record remain available
 after grant revocation; never use release on a record with a scheduler id.
@@ -1313,7 +1343,10 @@ If the login key is passphrase-protected, load it into an SSH agent and set
 factor; the agent supplies the key signature and computeMCP does not ask for the
 key passphrase. Do not enter the key passphrase at the `--2fa` prompt. A key that
 is neither in the agent nor usable without its passphrase cannot be combined
-with a separate second factor in one request.
+with a separate second factor in one request. When the route key is encrypted
+and no separate interactive factor is configured, its passphrase can serve as
+the route-login interactive credential; a wrong passphrase fails authentication
+and leaves no listener, forward, channel or provisioning.
 
 ### Allocation overrides (`--set`) and previews (`--dry-run`)
 
@@ -1606,7 +1639,13 @@ shield:
   internal.
 - Tokens are compared in constant time and stored as `sha256:` hashes.
 - A second factor entered at the `--2fa` prompt (or the JSON `factor` field) is
-  used once per request and is never persisted or logged.
+  used once per request and is never persisted or logged. It authenticates only
+  the SSH route login (password, keyboard-interactive OTP, or encrypted-key
+  passphrase); listener, forward, provisioning and mux/helper channels are
+  installed only after route authentication succeeds, failed/missing/expired/
+  replayed authentication or a bad passphrase opens none, container hops stay
+  key-only, and shared-login reuse needs no second factor for sibling
+  environments.
 - The gateway runs provisioning and recovery commands on the remote machine
   over the authenticated route connection; they are trusted operator TOML and
   are never taken from a client. Canonical Slurm targets are route-open only
@@ -1688,17 +1727,24 @@ shield:
   descendant overlap) from every home mounted into the container
   (`home_base`/`clean_home`, `host_home` and environment paths); 0600 settings
   do not protect against same-UID container access through a mounted home.
-  Unset `home_base` derives the disjoint sibling `<storage-root>-homes` (or
-  `<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
-  root `/` requires an explicit home base, and setup/add-target default
-  `home_base` to `/scratch/USER/computemcp-homes`.
-  Config load, the deployment layout helper and the shell container/provision
-  helpers reject this state/deploy overlap with configured homes/environments
-  in either direction, and reject a deploy directory that overlaps the target
-  state path or equals root `/` (root `/` overlaps every absolute path). A
-  custom `bundle.deploy-dir` is validated at config load/layout and is a
-  protected path for homes; the direct provision shell helper checks only the
-  default `<storage-root>/bundle` path. `COMPUTEMCP_SLURM_TOOLS_DIR` and every
+  Canonical layout separation applies to all v2 container/bundle targets,
+  including non-Slurm/direct targets and dotted environments, not only Slurm.
+  Unset `home_base` derives the disjoint sibling `<storage-root>-homes` (policy
+  fallback `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
+  direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
+  `/` requires an explicit home base, and setup/add-target default `home_base`
+  to `/scratch/USER/computemcp-homes`.
+  Config load, bundle resolution (deploy-layout recheck), the deployment layout
+  helper and the shell container/provision helpers reject this state/deploy
+  overlap with configured homes/environments in either direction, and reject a
+  deploy directory that overlaps the target state path or equals root `/` (root
+  `/` overlaps every absolute path). The runtime helpers validate the explicit
+  `COMPUTEMCP_STATE_DIR`/effective state directory against homes, `home_base`,
+  `host_home`, deploy, environment, image and writable paths, and reject a
+  state directory that contains the storage root (it may live under the storage
+  root). A custom `bundle.deploy-dir` is validated at config load/bundle layout
+  and is a protected path for homes; the shell helpers enforce only the default
+  `<storage-root>/bundle` deploy path. `COMPUTEMCP_SLURM_TOOLS_DIR` and every
   `COMPUTEMCP_SLURM_PATH` site directory must be existing real directories
   whose final entry and every ancestor are owned by the helper account or root
   with no symlinks and no group/world write bits (a root-owned sticky `/tmp`
@@ -1863,10 +1909,13 @@ filters to that job. `POST /v1/sessions/{session}/write|read|resize`,
 optional `job_id`: a mismatched id is rejected with `400` `'job_id' does not
 match this session's job`, and a non-job session rejects any supplied `job_id`.
 Every operation revalidates the current target and queue grants (and job
-ownership/target for job-bound sessions); session creation revalidates after
-the creation awaits before publishing and cleans up the created process and
-connection if access changed in flight, and listing hides sessions whose
-target or job is no longer visible.
+ownership/target for job-bound sessions); session creation resolves the live
+client/config snapshot and a per-client revocation epoch, runs the job check
+first and the live recheck last before synchronous publication, so revoking
+target access or the client invalidates an in-flight creation even if the grant
+or client is restored before completion; a revoked or removed client publishes
+no PTY or channel and the created process and connection are cleaned up, and
+listing hides sessions whose target or job is no longer visible.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return only targets allowed by
 the caller's ACL. Admin/ACL denials use structured JSON `operation_denied` with

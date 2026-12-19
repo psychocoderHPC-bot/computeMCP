@@ -299,7 +299,10 @@ home base is the disjoint sibling
 resolves once to
 `<home_base>/<target>/queues/<queue>/environments/<environment>` (no
 dotted-environment suffix).  A storage root `/` cannot derive a default home
-base and requires an explicit `home_base`.  The helper adds `agents/<client>`
+base and requires an explicit `home_base` (the policy fallback rejects storage
+root `/` without one).  Canonical layout separation applies to all v2
+container/bundle targets, including non-Slurm/direct targets and dotted
+environments, not only Slurm.  The helper adds `agents/<client>`
 or `shared` below the base, mounts the resolved directory at
 `/home/<container_user>` (and keeps `/root` mapped to the same host home), and
 enforces `0700` on the home base/components.  The home path is keyed by client
@@ -312,12 +315,16 @@ State/deploy paths (`container.storage-root`, state/jobs/settings and deploy
 paths) must not equal or overlap (ancestor/descendant in either direction)
 configured environment homes (`home_base`, `host_home`, environment paths);
 the deploy directory must not overlap the target state path or equal root `/`,
-and root `/` overlaps every absolute path.  Config load, the deployment layout
-helper and the shell container/provision helpers reject that overlap
-(including home overlap with storage/environment/image/writable paths); a
-custom `bundle.deploy-dir` is validated at config load and layout, while the
-direct provision shell helper checks only the default `<storage-root>/bundle`
-path.  Same-UID protection relies on the separation plus 0600/0700 modes rather
+and root `/` overlaps every absolute path.  Config load, bundle resolution
+(deploy-layout recheck), the deployment layout helper and the shell
+container/provision helpers reject that overlap (including home overlap with
+storage/environment/image/writable paths).  The runtime helpers validate an
+explicit `COMPUTEMCP_STATE_DIR`/effective state directory against homes,
+`home_base`, `host_home`, deploy, environment, image and writable paths and
+reject a state directory containing the storage root (state may live under the
+storage root).  A custom `bundle.deploy-dir` is validated at config load/bundle
+layout, while the direct provision shell helper checks only the default
+`<storage-root>/bundle` path.  Same-UID protection relies on the separation plus 0600/0700 modes rather
 than UID isolation inside the container.  Configuration writers and the draft installer share the persistent
 `<config>.lock` (`<token>.lock` for token files); the installer preserves/checks
 config owner UID/GID, rejects untrusted owners/modes and retains referenced
@@ -442,7 +449,8 @@ accepts an absolute path or the exact runtime-resolvable prefixes `$HOME`,
 `$HOME/...`, `~`, `~/...` under the canonical path policy: other prefixes,
 control/disallowed characters, relative paths, `.`/`..` components, repeated
 slashes and root `/` are rejected, one trailing slash is normalized, and it
-must not overlap the target state path (config load and runtime layout). It
+must not overlap the target state path (config load, bundle resolution and
+runtime layout). It
 must be on storage visible to the login node and to the compute nodes: the
 batch step runs `computemcp-job.sh` and `computemcp-container.sh` there, so a
 per-node `/tmp` breaks multi-node and most batch setups.  Place the bundle files side
@@ -614,16 +622,16 @@ values.
 | `[targets.X.bundle]` key | Behavior |
 | --- | --- |
 | `source` | Which shipped bundle to deploy. Only canonical `computemcp-container` is accepted; the historical `computemcp-slurm` alias is rejected |
-| `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix, canonical path policy, no root `/` or state overlap), validated at config load and deployment layout and protected from homes; defaults to `<storage-root>/bundle`. The direct provision shell helper checks only the default deploy path for home overlap. Overwritten only when the content marker differs |
+| `deploy-dir` | Remote directory (absolute or exact `$HOME`/`~` prefix, canonical path policy, no root `/` or state overlap), validated at config load, bundle resolution and deployment layout and protected from homes; defaults to `<storage-root>/bundle`. The direct provision shell helper checks only the default deploy path for home overlap. Runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/environment/image/writable and reject state containing storage-root. Overwritten only when the content marker differs |
 | `auto-deploy` | `true` (default) re-deploys on a hash change; `false` pins the deployed copy |
 
 | `[targets.X.container]` key | Behavior |
 | --- | --- |
 | `runtime` | Selects the Apptainer or Docker code path |
-| `storage-root` | Base for the system state and sandbox directories; canonical v2 Slurm homes default to the disjoint sibling `<storage-root>-homes` (a root `/` storage root requires an explicit home base) |
+| `storage-root` | Base for the system state and sandbox directories; all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (a root `/` storage root requires an explicit home base; the policy fallback rejects it without one) |
 | `image` | Base image; `docker://` for Apptainer, plain reference for Docker |
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
-| `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; canonical v2 Slurm targets reject overlap with storage/environment/image/writable/state/deploy paths |
+| `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; all v2 container/bundle targets (including non-Slurm/direct and dotted environments) reject overlap with storage/environment/image/writable/state/deploy paths |
 | `sandbox` | Informational request flag; the helper reads the actual path |
 | `build-location` | `login` (default) builds the sandbox on the login/head node; `compute` builds it on the first allocated compute node (use on an architecture-mismatched partition such as an ARM partition with x86-64 login nodes). `compute` requires Slurm; on a non-Slurm target the helper warns and falls back to building on the login/remote node. It is meaningful for the Apptainer runtime; with the Docker runtime it is orthogonal because the image is pulled and started where it runs |
 
@@ -667,7 +675,7 @@ the system directory:
 | --- | --- |
 | `sandbox/` | Writable Apptainer sandbox for fakeroot jobs (Apptainer runtime) |
 | `state/` | Target-level state root |
-| (homes) | Canonical v2 Slurm environments default to the disjoint sibling `<storage-root>-homes` (see "Homes" below); a non-managed helper run may use the system-directory home |
+| (homes) | Canonical v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default to the disjoint sibling `<storage-root>-homes` (see "Homes" below); a non-managed helper run may use the system-directory home |
 | `state/jobs/<job_id>/` | Per-job record: Slurm id, cluster, mode, root mode, home, instance name, readiness node, container port, per-job settings, locks, logs and relay files |
 | `state/jobs/<job_id>/runtime/` | Per-job writable runtime directory bound into the instance (port file, Dropbear PID, `/run`, `/tmp`) |
 
@@ -680,7 +688,9 @@ file or a readiness marker.
 ## Homes
 
 The host directory mounted as the container home comes from
-`COMPUTEMCP_HOME_BASE`. For a managed config v2 queue-local environment the
+`COMPUTEMCP_HOME_BASE`. Canonical layout separation applies to all v2
+container/bundle targets, including non-Slurm/direct and dotted environments.
+For a managed config v2 queue-local environment the
 gateway resolves it to `<home_base>/<target>/queues/<queue>/environments/<environment>`
 or, when `home_base` is unset, to the disjoint sibling
 `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`; a

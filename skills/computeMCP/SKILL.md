@@ -335,11 +335,15 @@ computeMCP_job_test(target="rosi", queue="short", walltime="00:10:00",
   `srun` behavior or MPI.
 - Attempt budgets (default 5), minimum intervals (default 15 s) and rate limits
   apply; honor `Retry-After` and never create new drafts to reset limits. Fair
-  share includes active and durable waiting principals across window boundaries
-  (3-window/180 s TTL, bounded 128 per pool per bucket, oldest-waiter
-  protection, served removal; a lone principal uses the full limit when nobody
-  else is active/waiting), and draft TEST_ONLY consumes bind the explicit
-  policy snapshot. A failed test is never retried as a real submission. After a
+  share includes active and durable waiting principals; waiting entries store
+  their request cost and are recorded/refreshed only when it fits effective
+  pool and fair-share principal limits, oversized requests are denied without
+  waiting or reserving capacity, dynamic lower limits prune unservable waiters,
+  and servable entries persist across window boundaries (3-window/180 s TTL,
+  bounded 128 per pool per bucket, oldest-tier protection, served removal;
+  simultaneous denials share the oldest tier; a lone principal uses the full
+  limit when nobody else is active/waiting). Draft TEST_ONLY consumes bind the
+  explicit policy snapshot. A failed test is never retried as a real submission. After a
   rejected GPU/GRES representation, ask for or create a new revision with
   `previous` rather than editing the old revision.
 
@@ -506,15 +510,20 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   bounded durations, full-string identifiers, no target
   `login` key, no `provision_command` on canonical Slurm targets, exclusive
   queue node-shape equality, and no state/deploy overlap with configured homes
-  or environments (including deploy-dir state overlap and root `/`). Unset
-  `home_base` derives `<storage-root>-homes` outside the storage root (direct
-  shell fallback `<storage-root>-homes/<deployment_id>`), a storage root `/`
-  requires an explicit home base, resolved homes/`host_home` reject
+  or environments (including deploy-dir state overlap and root `/`). Canonical
+  layout separation applies to all v2 container/bundle targets including
+  non-Slurm/direct and dotted environments. Unset `home_base` derives
+  `<storage-root>-homes` outside the storage root (policy fallback
+  `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
+  direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
+  `/` requires an explicit home base, resolved homes/`host_home` reject
   bidirectional overlap with storage/environment/image/writable/state/deploy
-  paths, and setup/add-target default `home_base` to
+  paths, runtime helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective
+  state against homes/deploy/environment/image/writable and reject state
+  containing storage-root, and setup/add-target default `home_base` to
   `/scratch/USER/computemcp-homes`. A custom `bundle.deploy-dir` is validated
-  at config load/layout; the direct provision shell helper checks only the
-  default `<storage-root>/bundle` path.
+  at config load/bundle layout; the direct provision shell helper checks only
+  the default `<storage-root>/bundle` path.
 - Drafts on v2 targets return a canonical local config fragment plus a separate
   proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
   secrets and protected paths are omitted; drafts never install or grant
@@ -652,9 +661,14 @@ Rules:
 
 - The target route must already be open before `computeMCP_job_start`.
   Starting a job never opens a connection and never accepts a second factor.
-  If a call fails with `requires a live route connection` or
-  `route_not_connected`, ask the operator to run `target-open <target>` (with
-  `--2fa` when required), then retry.
+  The operator's `--2fa` authenticates only the SSH route login (password/OTP
+  or encrypted-key passphrase); there is no listener-side or per-channel 2FA
+  protocol, provisioning/listener/forward/mux channels run only after route
+  auth succeeds, a failed/missing/expired/replayed factor or wrong passphrase
+  opens none, container hops stay key-only, and sibling environments reuse an
+  authenticated shared login without a second factor. If a call fails with
+  `requires a live route connection` or `route_not_connected`, ask the operator
+  to run `target-open <target>` (with `--2fa` when required), then retry.
 - `kind="shared"` gets or creates the target's one shared job. It requires the
   pinned `shared-queue` default environment, `shared-use` plus the named
   environment grant, and for creation `shared-create = true` plus positive
@@ -695,9 +709,13 @@ Rules:
   `'job_id' is only valid on a Slurm job target` rather than silently using its
   container. Durable job records are schema 3/4 only; older schemas fail closed. On session operations, a supplied `job_id` must match the
   session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
-  Every session/PTY operation revalidates current target and queue grants (and
-  job ownership/target for job-bound sessions); creation revalidates after the
-  creation awaits before publishing and cleans up if access changed in flight.
+  Every session/PTY operation resolves the live client/config snapshot and
+  revalidates current target and queue grants (and job ownership/target for
+  job-bound sessions); revocation increments a per-client revocation epoch so
+  revoking target access or the client invalidates in-flight session creation
+  even if restored before completion, and creation runs the live recheck last
+  with no await gap before synchronous publication (no PTY/channel published;
+  created process/connection cleaned up).
 - `computeMCP_job_list` and `computeMCP_job_status` show your private jobs and
   the shared job. A foreign job id and an unknown id return the same
   `job not found` error.

@@ -123,14 +123,21 @@ timeout/max-output, `pagination.max <= 500` and positive
 text is bounded and memory parsing is exact rational; target `login` key,
 `provision_command` on canonical Slurm targets, `exclusive` queue node-shape
 mismatch, and state/deploy overlap with configured homes/environments or
-deploy-dir with state (root `/` rejected) are
-rejected. Unset `home_base` derives the disjoint sibling `<storage-root>-homes`
-(direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
-`/` requires an explicit home base, resolved homes/`host_home` reject
-bidirectional overlap with storage/environment/image/writable/state/deploy
-paths, setup/add-target default `home_base` to `/scratch/USER/computemcp-homes`,
-and a custom `bundle.deploy-dir` is validated at config/layout (the direct
-provision shell helper checks only the default `<storage-root>/bundle` path).
+deploy-dir with state (root `/` rejected) are rejected. Canonical layout
+separation applies to all v2 container/bundle targets, including non-Slurm/
+direct targets and dotted environments, not only Slurm. Unset `home_base`
+derives the disjoint sibling `<storage-root>-homes` (policy fallback
+`<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
+direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
+`/` requires an explicit home base (the policy fallback rejects it without one),
+resolved homes/`host_home` reject bidirectional overlap with
+storage/environment/image/writable/state/deploy paths, runtime helpers validate
+explicit `COMPUTEMCP_STATE_DIR`/effective state against homes/deploy/
+environment/image/writable and reject state containing storage-root,
+setup/add-target default `home_base` to `/scratch/USER/computemcp-homes`, and a
+custom `bundle.deploy-dir` is validated at config load/bundle layout (bundle
+resolution rechecks deploy layout fail-closed; the direct provision shell
+helper checks only the default `<storage-root>/bundle` path).
 Client-proposed draft associations stay provisional until an admin
 confirms them (clients cannot self-confirm; export/installer blocked until
 confirmed; legacy drafts fail `stale_draft`); installer shares `<config>.lock`,

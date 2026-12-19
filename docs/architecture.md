@@ -96,12 +96,20 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   queue stage (including rejection of queue-owned `partition`, `account`,
   `qos` and `time` in configured stages), and target-level `idle_stop` stops
   environment containers only.
-- **Second factors are ephemeral.** A `--2fa` prompt value is used once per
-  request, never persisted or logged, and never replayed on a re-prompt;
+- **Second factors authenticate the route login, not listeners or channels.**
+  A `--2fa` prompt value is submitted once to the SSH route-login interactive
+  authentication (password, keyboard-interactive OTP, or encrypted-key
+  passphrase), never persisted or logged, and never replayed on a re-prompt;
   interactive targets fail closed on route loss rather than reusing a rotated
-  factor. The token is not accepted on the command line. A route key with its
-  own passphrase is an agent credential (`agent_path`); the `--2fa` value is
-  then only the interactive factor.
+  factor. The token is not accepted on the command line. Provisioning and the
+  loopback listener/forward are installed only after route authentication
+  succeeds; failed, missing, expired or replayed authentication, a wrong key
+  passphrase, or mux/helper failure opens no listener, forward or channel and
+  runs no provisioning. There is no listener-side or per-channel 2FA protocol;
+  container hops stay key-only and shared-login reuse avoids a second factor
+  for sibling environments. A route key with its own passphrase is an agent
+  credential (`agent_path`); the `--2fa` value is then only the interactive
+  factor.
 - **Commands and recovery scripts are operator TOML, never client input.**
   `provision_command`, `close_command`, and `connect_command` run on the remote
   machine over the authenticated route connection and come only from the
@@ -537,10 +545,15 @@ decision (including both draft TEST_ONLY consume paths) to the request's exact
 policy snapshot under a lock so a concurrent reload cannot change limits
 mid-decision, and divide the
 pool limit dynamically/fairly across active and durable waiting principals
-while retaining the aggregate cap. Denied principals persist across window
-boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket with
-oldest-waiter protection and served removal; a lone principal uses the full
-limit when nobody else is active or waiting. Corrupt-state scope uses surviving target/pool metadata, stale
+while retaining the aggregate cap. Waiting entries store their request cost and
+are recorded or refreshed only when the cost fits both the effective pool limit
+and the fair-share principal limit; requests above either limit are denied
+without waiting or reserving capacity, and dynamic lower limits prune
+now-unservable waiters. Servable denials persist across window boundaries with
+3-window/180 s TTL, bounded 128 per pool per bucket with oldest-tier protection
+and served removal; older waiters retain priority and simultaneous denials
+share the oldest tier, and a lone principal uses the full limit when nobody
+else is active or waiting. Corrupt-state scope uses surviving target/pool metadata, stale
 `.tmp-*` job staging dirs are pruned after 1 h, and parsed inspection records
 have an 8 MiB/50000-record bound separate from the raw helper budget;
 inspection single-flight coalescing, per-principal cache bounds and cache-hit
@@ -576,30 +589,41 @@ protected settings last, verifies helper `environment_support`, and freezes the
 identity on schema-3 job records before dispatch. Deployment identity and the
 policy revision include `container.host_home` and target `clean_home`, so
 rotating either yields shared-reuse conflict and prior identities lacking those
-fields fail closed. State/deploy paths that equal or nest configured
-environment homes (`home_base`, `host_home`) or environment paths are
-rejected at config load, in the layout helper and by shell/container helpers in
-either direction; unset `home_base` derives the disjoint sibling
-`<storage-root>-homes` (`<storage-root>-homes/<deployment_id>` in direct shell
-fallback), a storage root `/` requires an explicit home base, and setup/
-add-target default `home_base` to `/scratch/USER/computemcp-homes`. The deploy
-directory must not overlap the target state path or equal root `/`, and root
-`/` overlaps every absolute path; the helpers also reject home overlap with
-storage, environment, image and writable paths. A custom `bundle.deploy-dir`
-is validated at config load/layout and protected from homes; the direct
-provision shell helper checks only the default `<storage-root>/bundle` path.
+fields fail closed. Canonical layout separation applies to all v2
+container/bundle targets, including non-Slurm/direct targets and dotted
+environments, not only Slurm; state/deploy paths that equal or nest configured
+environment homes (`home_base`, `host_home`) or environment paths are rejected
+at config load, in bundle resolution (deploy-layout recheck), in the layout
+helper and by shell/container helpers in either direction. Unset `home_base`
+derives the disjoint sibling `<storage-root>-homes` (policy fallback
+`<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
+direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
+`/` requires an explicit home base, and setup/add-target default `home_base` to
+`/scratch/USER/computemcp-homes`. The deploy directory must not overlap the
+target state path or equal root `/`, and root `/` overlaps every absolute path;
+the helpers also reject home overlap with storage, environment, image and
+writable paths. The runtime shell helpers validate explicit
+`COMPUTEMCP_STATE_DIR`/effective state against homes, `home_base`, `host_home`,
+deploy, environment, image and writable paths and reject a state directory
+containing the storage root. A custom `bundle.deploy-dir` is validated at
+config load/bundle layout and protected from homes; the shell helpers enforce
+only the default `<storage-root>/bundle` path.
 Same-UID protection relies on that separation plus 0600/0700
 modes. Reload advances the
 per-target generation and closes the old route/job/SFTP/PTY/forward state for
 connection-affecting target changes (next request redials with new config),
 preserves unchanged targets, and synchronously detaches and marks closed all
 PTY/session state for revoked or access-changed clients before any teardown
-await. Every PTY/session operation revalidates current target existence and
-client target/queue grants, job-bound operations also re-check current job
-ownership/target/queue authorization, session creation revalidates after the
-dial/PTY creation awaits before publishing (closing the created
-process/connection if revoked in flight), session listing filters no-longer-
-visible target/job sessions, and token-only rotation keeps sessions. Canonical
+await. Every PTY/session operation resolves the live client/config snapshot and
+revalidates current target existence and client target/queue grants;
+job-bound operations also re-check current job ownership/target/queue
+authorization. Revocation increments a per-client revocation epoch captured at
+operation start, so revoking target access or the client invalidates in-flight
+session creation even if the grant or client is restored before completion;
+creation runs the live recheck last with no await gap before synchronous
+publication, so no PTY/channel is published and the created process/connection
+is closed, session listing filters no-longer-visible target/job sessions, and
+token-only rotation keeps sessions. Canonical
 Slurm targets reject `provision_command` and are route-open only; shared
 creation/profile handles use an auto-renewing/released file lease and compare
 rendered argv fingerprints plus provision-env hooks. Config writers share
@@ -749,8 +773,12 @@ also live under the gateway state root (`<state_root>/rate/` and
 `<state_root>/drafts/`); rate events are clamped against backward clock steps
 and shared fairly across active and durable waiting principals (lone principal
 gets the full limit when nobody else is active/waiting, aggregate cap retained;
-denied principals survive window boundaries with 3-window/180 s TTL, bounded
-128 per pool per bucket, oldest-waiter protection, served removal) with each
+waiting entries store their request cost and are recorded/refreshed only when it
+fits the effective pool and fair-share principal limits, oversized requests are
+denied without waiting or reserving capacity, and dynamic lower limits prune
+unservable waiters; servable waiters survive window boundaries with
+3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and
+served removal, with simultaneous denials sharing the oldest tier) with each
 decision (including both draft TEST_ONLY consume paths) bound to its explicit
 policy snapshot. Draft store keeps an advisory per-principal index (list reconciles
 valid untracked records and prunes expired orphans) and prunes

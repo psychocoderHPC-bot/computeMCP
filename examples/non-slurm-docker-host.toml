@@ -7,6 +7,12 @@
 # block is the provisioner: the gateway deploys the bundle over the route
 # connection and runs it, so provision_command is not required.
 # provision-env runs trusted site setup before the container runtime is used.
+# Canonical layout separation applies to this non-Slurm v2 bundle target too:
+# homes/host-home/state/deploy/environment/image/writable paths must stay
+# disjoint, an explicit COMPUTEMCP_STATE_DIR/effective state is validated by
+# the runtime helpers and must not contain storage-root, and bundle resolution
+# rechecks the deploy layout (the shell helpers enforce the default
+# <storage-root>/bundle deploy path).
 #
 # This is a full loadable entry file (`config-version = 2`), not a fragment.
 # Replace placeholder aliases, keys, paths and tokens for a real site.
