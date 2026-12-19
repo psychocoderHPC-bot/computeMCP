@@ -20,12 +20,14 @@ import os
 import posixpath
 import re
 import sys
+import urllib.parse
 from contextvars import ContextVar
 from typing import Any, IO, Literal
 
 import aiohttp
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import StrictInt
 
 from .slurm_cli import (
@@ -185,6 +187,43 @@ def _local_validate(fn):
             default_code="invalid_request",
             default_message="invalid request",
         ) from None
+
+
+# One URL path identifier: target names share the gateway's target grammar;
+# job and session ids use the safe single-segment gateway identifiers (token
+# URL-safe session ids may begin with '-' or '_').  Slashes, query markers,
+# percent escapes, whitespace, control characters and dot segments are rejected
+# before any URL is built.
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
+
+
+def _quote_path_segment(value: object, field: str = "id") -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value in (".", "..")
+        or not _PATH_SEGMENT_RE.fullmatch(value)
+    ):
+        raise InterfaceError(
+            "invalid_request", f"'{field}' must be a single path identifier"
+        )
+    return urllib.parse.quote(value, safe="")
+
+
+def _quote_target_segment(value: object, field: str = "target") -> str:
+    selector = validate_target_selector(value, field)
+    return urllib.parse.quote(selector, safe="")
+
+
+def _reject_shared_selector(
+    field: str, value: object, supplied: frozenset[str]
+) -> None:
+    if value is not None or field in supplied:
+        raise InterfaceError(
+            "invalid_request",
+            f"'{field}' is not accepted for kind='shared'; shared jobs use "
+            "the pinned shared queue and default environment",
+        )
 
 
 async def _request_structured(
@@ -615,6 +654,62 @@ def _close_tool_schemas(server: MCPServer, names: tuple[str, ...]) -> None:
         tool.parameters = schema
 
 
+# Host-visible tool semantics: (read_only, destructive).  Read-only inspection/
+# preview/test/diagnose tools never mutate remote state; stop, exec, write,
+# remove, upload and close may destroy or overwrite state.
+_TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
+    "computeMCP_targets": (True, False),
+    "computeMCP_status": (True, False),
+    "computeMCP_exec": (False, True),
+    "computeMCP_job_start": (False, False),
+    "computeMCP_job_preview": (True, False),
+    "computeMCP_slurm": (True, False),
+    "computeMCP_target_draft": (False, False),
+    "computeMCP_job_test": (True, False),
+    "computeMCP_job_diagnose": (True, False),
+    "computeMCP_job_list": (True, False),
+    "computeMCP_job_status": (True, False),
+    "computeMCP_job_wait": (True, False),
+    "computeMCP_job_stop": (False, True),
+    "computeMCP_session_create": (False, False),
+    "computeMCP_session_write": (False, True),
+    "computeMCP_session_read": (False, False),
+    "computeMCP_session_resize": (False, False),
+    "computeMCP_session_close": (False, True),
+    "computeMCP_sessions": (True, False),
+    "computeMCP_file_read": (True, False),
+    "computeMCP_file_read_base64": (True, False),
+    "computeMCP_file_write": (False, True),
+    "computeMCP_file_list": (True, False),
+    "computeMCP_file_stat": (True, False),
+    "computeMCP_file_mkdir": (False, False),
+    "computeMCP_file_remove": (False, True),
+    "computeMCP_file_rename": (False, True),
+    "computeMCP_file_upload": (False, True),
+    "computeMCP_file_upload_tree": (False, True),
+    "computeMCP_file_download": (False, False),
+    "computeMCP_file_chmod": (False, True),
+}
+
+
+def _apply_tool_annotations(
+    server: MCPServer, semantics: dict[str, tuple[bool, bool]]
+) -> None:
+    """Attach read-only/destructive hints to every registered MCP tool."""
+    for name, (read_only, destructive) in semantics.items():
+        tool = server._tool_manager.get_tool(name)
+        if tool is None:  # pragma: no cover - registration guard
+            continue
+        object.__setattr__(
+            tool,
+            "annotations",
+            ToolAnnotations(
+                readOnlyHint=read_only,
+                destructiveHint=destructive,
+            ),
+        )
+
+
 def build_server(client: GatewayClient) -> MCPServer:
     mcp = MCPServer(
         "computeMCP",
@@ -719,7 +814,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         capability never grants access and is not permission to retry a real
         submission with optional flags removed.
         """
-        return await client.request("GET", f"/v1/targets/{target}")
+        selector = _local_validate(
+            lambda: _quote_target_segment(target)
+        )
+        return await client.request("GET", f"/v1/targets/{selector}")
 
     @mcp.tool()
     async def computeMCP_exec(
@@ -774,10 +872,15 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Start or submit a job on a target.
 
-        `kind="shared"` gets or creates the target's single shared job. Any
-        authorized client may start it, concurrent calls converge on one
-        job_id, and a settings conflict returns the existing job instead of
-        replacing it.
+        `kind="shared"` gets or creates the target's single shared job on the
+        pinned shared queue and default environment. Attach/use requires the
+        `shared-use` grant with the named environment grant on that queue;
+        creation additionally requires `shared-create` and positive target and
+        queue allowances. A client with those grants may start the shared job,
+        concurrent calls converge on one job_id, and a settings conflict
+        returns the existing job instead of replacing it. `queue` and
+        `walltime` are rejected locally for shared jobs because the shared plan
+        is pinned.
 
         `kind="private"` submits one private Slurm job owned by this client
         and consumes one quota slot; it is rejected on a non-Slurm target.
@@ -819,13 +922,19 @@ def build_server(client: GatewayClient) -> MCPServer:
         """
         supplied = _take_supplied_fields()
         selector = _local_validate(
-            lambda: validate_target_selector(target)
+            lambda: _quote_target_segment(target)
         )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
         supplied = supplied - {"target", "kind"}
         if kind == "shared":
             supplied = supplied - {"clean_home", "request_id"}
+            _local_validate(
+                lambda: _reject_shared_selector("queue", queue, supplied)
+            )
+            _local_validate(
+                lambda: _reject_shared_selector("walltime", walltime, supplied)
+            )
         body = _local_validate(
             lambda: build_plan_body(
                 overrides=overrides,
@@ -915,7 +1024,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         """
         supplied = _take_supplied_fields()
         selector = _local_validate(
-            lambda: validate_target_selector(target)
+            lambda: _quote_target_segment(target)
         )
         if kind not in ("private", "shared"):
             raise ValueError("kind must be 'private' or 'shared'")
@@ -1005,7 +1114,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         accepted for raw inspection; use a physical target name here.
         """
         selector = _local_validate(
-            lambda: validate_target_selector(target)
+            lambda: _quote_target_segment(target)
         )
         body = _local_validate(
             lambda: build_inspection_body(
@@ -1047,7 +1156,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         MCP tool.
         """
         selector = _local_validate(
-            lambda: validate_target_selector(source_target, "source_target")
+            lambda: _quote_target_segment(source_target, "source_target")
         )
         body = _local_validate(
             lambda: build_draft_body(
@@ -1094,7 +1203,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         the approved managed policy.
         """
         selector = _local_validate(
-            lambda: validate_target_selector(target)
+            lambda: _quote_target_segment(target)
         )
         body = _local_validate(
             lambda: build_sbatch_test_body(
@@ -1125,13 +1234,16 @@ def build_server(client: GatewayClient) -> MCPServer:
         error; this tool never exposes another principal's job or account data
         and never starts a diagnostic job.
         """
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
         body = _local_validate(
             lambda: build_diagnose_body(environment=environment)
         )
         return await _request_structured(
             client,
             "POST",
-            f"/v1/jobs/{job_id}/diagnose",
+            f"/v1/jobs/{segment}/diagnose",
             json=body,
         )
 
@@ -1152,7 +1264,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         A job belonging to another client and an unknown job id return the
         same `job not found` error.
         """
-        return await client.job_request("GET", f"/v1/jobs/{job_id}")
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        return await client.job_request("GET", f"/v1/jobs/{segment}")
 
     @mcp.tool()
     async def computeMCP_job_wait(job_id: str, timeout: float = 30.0) -> dict:
@@ -1171,9 +1286,12 @@ def build_server(client: GatewayClient) -> MCPServer:
                 "timeout must be a finite number between 0 and "
                 f"{JOB_WAIT_MAX_TIMEOUT:g} seconds"
             )
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
         return await client.job_request(
             "GET",
-            f"/v1/jobs/{job_id}",
+            f"/v1/jobs/{segment}",
             params={"wait": "true", "timeout": timeout},
             timeout=timeout + JOB_WAIT_MARGIN,
         )
@@ -1186,7 +1304,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         operator. Repeated requests are safe. A foreign and an unknown id
         return the same `job not found` error.
         """
-        return await client.job_request("POST", f"/v1/jobs/{job_id}/cancel")
+        segment = _local_validate(
+            lambda: _quote_path_segment(job_id, "job_id")
+        )
+        return await client.job_request("POST", f"/v1/jobs/{segment}/cancel")
 
     @mcp.tool()
     async def computeMCP_session_create(
@@ -1222,8 +1343,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"data": data}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "POST", f"/v1/sessions/{session_id}/write", json=body
+            "POST", f"/v1/sessions/{segment}/write", json=body
         )
 
     @mcp.tool()
@@ -1244,9 +1368,12 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"max_bytes": max_bytes, "wait": wait}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
             "POST",
-            f"/v1/sessions/{session_id}/read",
+            f"/v1/sessions/{segment}/read",
             json=body,
             # allow the gateway to hold the HTTP request while we wait
             timeout=(wait + 15) if wait else None,
@@ -1263,8 +1390,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         body: dict[str, Any] = {"columns": columns, "rows": rows}
         if job_id:
             body["job_id"] = job_id
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "POST", f"/v1/sessions/{session_id}/resize", json=body
+            "POST", f"/v1/sessions/{segment}/resize", json=body
         )
 
     @mcp.tool()
@@ -1276,8 +1406,11 @@ def build_server(client: GatewayClient) -> MCPServer:
         `job_id`, when supplied, must match the session's job.
         """
         params = {"job_id": job_id} if job_id else None
+        segment = _local_validate(
+            lambda: _quote_path_segment(session_id, "session_id")
+        )
         return await client.request(
-            "DELETE", f"/v1/sessions/{session_id}", params=params
+            "DELETE", f"/v1/sessions/{segment}", params=params
         )
 
     @mcp.tool()
@@ -1508,6 +1641,7 @@ def build_server(client: GatewayClient) -> MCPServer:
     _close_tool_schemas(
         mcp,
         (
+            "computeMCP_status",
             "computeMCP_job_start",
             "computeMCP_job_preview",
             "computeMCP_slurm",
@@ -1523,6 +1657,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_preview",
         ),
     )
+    _apply_tool_annotations(mcp, _TOOL_SEMANTICS)
     return mcp
 
 

@@ -438,6 +438,7 @@ async def test_slurm_tools_registered_with_closed_schemas():
 
     tools = {tool.name: tool for tool in await build_server(None).list_tools()}
     for name in (
+        "computeMCP_status",
         "computeMCP_slurm",
         "computeMCP_job_preview",
         "computeMCP_target_draft",
@@ -446,6 +447,14 @@ async def test_slurm_tools_registered_with_closed_schemas():
     ):
         assert name in tools, name
         assert tools[name].input_schema.get("additionalProperties") is False, name
+    assert tools["computeMCP_status"].input_schema["properties"].keys() == {
+        "target"
+    }
+    assert "shared-use" in (tools["computeMCP_job_start"].description or "")
+    assert "shared-create" in (tools["computeMCP_job_start"].description or "")
+    assert "pinned shared queue" in (
+        tools["computeMCP_job_start"].description or ""
+    )
     slurm = tools["computeMCP_slurm"].input_schema
     assert slurm["required"] == ["target", "operation"]
     assert slurm["properties"]["operation"]["enum"] == [
@@ -510,21 +519,48 @@ async def test_job_start_forwards_queue_walltime_and_preserves_legacy_body():
     )
     assert client.calls[-1][:3] == ("POST", "/v1/targets/rosi/sbatch", None)
 
-    # Shared start keeps its legacy field subset too.
+    # Shared jobs use the pinned shared plan; queue and walltime are rejected
+    # locally instead of being forwarded to the closed /shared schema.
     client.calls.clear()
     client.response = {
         "name": "rosi",
         "state": "connected",
         "job": {"job_id": "S1", "state": "pending"},
     }
-    await server.call_tool(
-        "computeMCP_job_start",
+    for rejected in (
         {"target": "rosi", "kind": "shared", "queue": "short"},
+        {"target": "rosi", "kind": "shared", "walltime": "01:00:00"},
+        {"target": "rosi", "kind": "shared", "queue": None},
+        {"target": "rosi", "kind": "shared", "walltime": None},
+    ):
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool("computeMCP_job_start", rejected)
+        assert "invalid_request" in str(excinfo.value)
+        assert "shared" in str(excinfo.value)
+    assert client.calls == []
+
+    # The minimal shared call stays body-less; environment is still accepted.
+    await server.call_tool(
+        "computeMCP_job_start", {"target": "rosi", "kind": "shared"}
     )
     assert client.calls[-1][:3] == (
         "POST",
         "/v1/targets/rosi/shared",
-        {"queue": "short"},
+        None,
+    )
+    client.calls.clear()
+    await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi",
+            "kind": "shared",
+            "environment": "development",
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/shared",
+        {"environment": "development"},
     )
 
 
@@ -791,6 +827,134 @@ async def test_status_passthrough_includes_slurm_capabilities():
 
 
 # -- CLI help surface ---------------------------------------------------------
+
+
+async def test_status_schema_rejects_extra_and_tools_carry_annotations():
+    from compute_mcp.mcp_server import build_server
+
+    tools = {tool.name: tool for tool in await build_server(None).list_tools()}
+    assert tools["computeMCP_status"].input_schema.get(
+        "additionalProperties"
+    ) is False
+    for name, tool in tools.items():
+        assert tool.annotations is not None, name
+        hints = tool.annotations.model_dump(by_alias=True)
+        assert "readOnlyHint" in hints and "destructiveHint" in hints, name
+        assert not (
+            hints["readOnlyHint"] is True and hints["destructiveHint"] is True
+        ), name
+
+    def hints(name):
+        return tools[name].annotations.model_dump(by_alias=True)
+
+    for name in (
+        "computeMCP_targets",
+        "computeMCP_status",
+        "computeMCP_job_preview",
+        "computeMCP_slurm",
+        "computeMCP_job_test",
+        "computeMCP_job_diagnose",
+        "computeMCP_job_list",
+        "computeMCP_job_status",
+        "computeMCP_job_wait",
+    ):
+        assert hints(name)["readOnlyHint"] is True, name
+        assert hints(name)["destructiveHint"] is False, name
+    for name in (
+        "computeMCP_job_stop",
+        "computeMCP_exec",
+        "computeMCP_session_close",
+        "computeMCP_file_remove",
+    ):
+        assert hints(name)["readOnlyHint"] is False, name
+        assert hints(name)["destructiveHint"] is True, name
+
+    client = RecordingClient()
+    server = build_server(client)
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_status", {"target": "rosi", "extra": 1}
+        )
+    assert "Extra inputs" in str(excinfo.value)
+    assert client.calls == []
+
+
+async def test_mcp_path_identifiers_reject_hostile_ids_before_request():
+    from compute_mcp.mcp_server import build_server
+
+    client = RecordingClient({"ok": True})
+    server = build_server(client)
+    hostile_jobs = (
+        "J/cancel?",
+        "../targets/hal/sbatch?",
+        "%2e%2e%2fcancel",
+        "job-1/../../x",
+        "job-1?x=1",
+        "..",
+        "",
+    )
+    hostile_sessions = (
+        "s/../../x?",
+        "s#frag",
+        "%2fs",
+        "s/../close",
+        ".",
+        "",
+    )
+    calls = (
+        [("computeMCP_status", {"target": "x/../../jobs/J/cancel?"})]
+        + [
+            ("computeMCP_job_diagnose", {"job_id": job_id})
+            for job_id in hostile_jobs
+        ]
+        + [
+            ("computeMCP_job_status", {"job_id": job_id})
+            for job_id in hostile_jobs
+        ]
+        + [
+            ("computeMCP_job_wait", {"job_id": job_id})
+            for job_id in hostile_jobs
+        ]
+        + [
+            ("computeMCP_job_stop", {"job_id": job_id})
+            for job_id in hostile_jobs
+        ]
+        + [
+            ("computeMCP_session_write", {"session_id": sid, "data": "x"})
+            for sid in hostile_sessions
+        ]
+        + [
+            ("computeMCP_session_read", {"session_id": sid})
+            for sid in hostile_sessions
+        ]
+        + [
+            ("computeMCP_session_resize", {
+                "session_id": sid, "columns": 1, "rows": 1,
+            })
+            for sid in hostile_sessions
+        ]
+        + [
+            ("computeMCP_session_close", {"session_id": sid})
+            for sid in hostile_sessions
+        ]
+    )
+    for tool, arguments in calls:
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(tool, arguments)
+        assert "invalid_request" in str(excinfo.value), (tool, arguments)
+    assert client.calls == []
+
+    # Safe single-segment identifiers still build the expected paths.
+    await server.call_tool(
+        "computeMCP_job_status", {"job_id": "job-abc_123"}
+    )
+    assert client.calls[-1][:2] == ("GET", "/v1/jobs/job-abc_123")
+    await server.call_tool(
+        "computeMCP_session_write", {"session_id": "-s_1", "data": "x"}
+    )
+    assert client.calls[-1][:2] == (
+        "POST", "/v1/sessions/-s_1/write",
+    )
 
 def test_mcp_cli_help_lists_tools_and_rejects_unknown_args(capsys):
     from compute_mcp import mcp_server

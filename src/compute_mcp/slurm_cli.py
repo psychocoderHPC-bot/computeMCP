@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import sys
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -72,9 +73,9 @@ _FORBIDDEN_COMMANDS = {
         "no native salloc fallback exists."
     ),
     "scancel": (
-        "scancel is not available through computeMCP-slurm. Use "
-        "'computeMCP-gatewayctl job-stop JOB_ID' (managed computeMCP IDs "
-        "only); no native scancel fallback exists."
+        "scancel is not available through computeMCP-slurm. Use the "
+        "computeMCP_job_stop(job_id) MCP tool (managed computeMCP IDs only); "
+        "no native scancel fallback exists."
     ),
     "scontrol": (
         "scontrol is not available through computeMCP-slurm. Use "
@@ -1040,7 +1041,7 @@ async def _execute_view(
         page = await _post_gateway(
             base,
             token,
-            f"/v1/targets/{selector}/slurm",
+            f"/v1/targets/{urllib.parse.quote(selector, safe='')}/slurm",
             body,
         )
     except GatewayHTTPError as exc:

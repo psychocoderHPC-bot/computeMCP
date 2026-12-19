@@ -2025,6 +2025,77 @@ async def test_control_approve_rejects_malformed_and_removed_grant_flags(monkeyp
             )
 
 
+async def test_control_approve_local_validation_is_structured_exit_2(
+    monkeypatch, capsys
+):
+    import compute_mcp.control as control_mod
+
+    calls = []
+
+    class NoCall:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, *a, **k):
+            calls.append((a, k))
+            raise AssertionError("gateway must not be contacted")
+
+        async def job_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+        async def slurm_request(self, *a, **k):
+            return await self.request(*a, **k)
+
+    monkeypatch.setattr(control_mod, "load_config", lambda *a, **k: make_config())
+    monkeypatch.setattr(control_mod, "_resolve_gateway", lambda *a, **k: "http://x")
+    monkeypatch.setattr(control_mod, "_resolve_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(control_mod, "Control", NoCall)
+
+    argv_cases = (
+        ["approve", "req", "--resource-limit", "pool-only"],
+        ["approve", "req", "--resource-limit", "rosi-site:max-active-jobs=2"],
+        ["approve", "req", "--access-target", "rosi=bogus=1"],
+        ["approve", "req", "--access-target", "rosi=max-jobs=-1"],
+        ["approve", "req", "--access-json", "not-json"],
+        ["approve", "req", "--access-json", "[]"],
+        [
+            "approve", "req", "--access-json", '{"rosi": {}}',
+            "--access-target", "rosi=max-jobs=1",
+        ],
+        [
+            "approve", "req",
+            "--access-target", "rosi=max-jobs=1",
+            "--access-target", "rosi=max-jobs=2",
+        ],
+        ["approve", "req", "--access-environment", "rosi:q-v100"],
+        ["approve", "req", "--access-environment", "*:q:development"],
+        ["approve", "req", "--access-queue-max-jobs", "rosi:q-v100"],
+        ["approve", "req", "--access-queue-test", "rosi:q-v100=maybe"],
+        ["approve", "req", "--access-queue-associations", "rosi:q"],
+        ["approve", "req", "--access-environment-limit", "rosi:development=-1"],
+        [
+            "approve", "req", "--access-target", "rosi=max-jobs=1",
+            "--resource-limit", "rosi-site:max-total-memory=not-a-memory",
+        ],
+    )
+    for argv in argv_cases:
+        capsys.readouterr()
+        args = build_parser().parse_args(["--config", "x.toml"] + argv)
+        with pytest.raises(SystemExit) as excinfo:
+            await control_mod._run(args)
+        assert excinfo.value.code == 2, argv
+        payload = json.loads(capsys.readouterr().err)
+        assert payload["code"] == "invalid_request", (argv, payload)
+        assert payload["message"], argv
+    assert calls == []
+
+
 # -- config v2 interface: selectors, access and clean-start CLI --------------
 
 

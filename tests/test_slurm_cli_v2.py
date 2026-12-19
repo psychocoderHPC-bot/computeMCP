@@ -2056,7 +2056,6 @@ async def test_mcp_presence_forwards_explicit_null_and_override_values():
         {
             "target": "rosi",
             "kind": "shared",
-            "queue": None,
             "clean_home": None,
             "request_id": None,
         },
@@ -2064,8 +2063,16 @@ async def test_mcp_presence_forwards_explicit_null_and_override_values():
     assert client.calls[-1][:3] == (
         "POST",
         "/v1/targets/rosi/shared",
-        {"queue": None},
+        None,
     )
+    client.calls.clear()
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_job_start",
+            {"target": "rosi", "kind": "shared", "queue": None},
+        )
+    assert "invalid_request" in str(excinfo.value)
+    assert client.calls == []
 
     # Explicit null override arguments and known-key null/boolean/float/
     # container values are forwarded unchanged to the gateway, which performs
@@ -2264,6 +2271,43 @@ async def test_cpu_preset_zero_gpu_override_cli_mcp_http_parity(
     finally:
         await runner.cleanup()
         await gw.stop()
+
+
+async def test_cli_new_routes_surface_structured_gateway_errors(
+    monkeypatch, capsys
+):
+    async with running_gateway() as (gateway, base):
+        cases = (
+            (
+                ["target-shared", "rosi", "--environment", "development"],
+                "/v1/targets/rosi/shared",
+                403,
+                {
+                    "code": "operation_denied",
+                    "message": "shared creation is not permitted",
+                },
+            ),
+            (
+                ["job-release", "J7", "--reason", "operator cleanup"],
+                "/v1/jobs/J7/release",
+                409,
+                {
+                    "code": "conflict",
+                    "message": "job has a scheduler id",
+                },
+            ),
+        )
+        for argv, path, status, payload in cases:
+            gateway.requests.clear()
+            gateway.set_error("POST", path, status, payload)
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as excinfo:
+                await _run_cli(monkeypatch, base, argv)
+            assert excinfo.value.code == 1, argv
+            err = json.loads(capsys.readouterr().err)
+            assert err["code"] == payload["code"], argv
+            assert err["message"] == payload["message"], argv
+            assert [req["path"] for req in gateway.requests] == [path], argv
 
 
 async def test_target_shared_dry_run_sets_kind_shared_on_v2_only(

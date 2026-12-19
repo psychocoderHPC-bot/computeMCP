@@ -707,6 +707,16 @@ def test_shim_rejects_sbatch_srun_salloc_and_unknown_flags_no_fallback_shell(
 # ---------------------------------------------------------------------------
 
 
+def test_scancel_rejection_names_mcp_job_stop_tool(capsys):
+    from compute_mcp import slurm_cli
+
+    assert slurm_cli.main(["--target", "rosi", "scancel", "123"]) == 2
+    err = capsys.readouterr().err
+    assert "computeMCP_job_stop" in err
+    assert "computeMCP-gatewayctl" not in err
+    assert "no native scancel" in err.lower()
+
+
 def test_shim_symlink_argv0_infers_view_and_rejects_native_names(
     tmp_path, monkeypatch, capsys
 ):

@@ -89,6 +89,16 @@ def _normalize_gateway_error(message: str) -> str:
     return message
 
 
+def _quote_path(value: object) -> str:
+    """Quote one URL path segment so '/', '?' and '%' cannot split routes."""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def _approval_error(message: str) -> InterfaceError:
+    """Local approval validation error (structured JSON, exit 2)."""
+    return InterfaceError("invalid_request", message)
+
+
 def _resolve_gateway(config: GatewayConfig, override: str | None) -> str:
     if override:
         return override.rstrip("/")
@@ -187,7 +197,7 @@ def _parse_resource_limits(args: argparse.Namespace) -> dict | None:
         key = key.strip()
         raw = raw.strip()
         if not sep or not sep2 or not pool or not key or not raw:
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --resource-limit {entry!r}: expected POOL:KEY=VALUE"
             )
         if raw.isdigit():
@@ -217,17 +227,17 @@ def _has_access_grant_flags(args: argparse.Namespace) -> bool:
 def _access_name(raw: str, entry: str, flag: str, what: str) -> str:
     value = raw.strip()
     if not value:
-        raise SystemExit(f"malformed {flag} {entry!r}: missing {what}")
+        raise _approval_error(f"malformed {flag} {entry!r}: missing {what}")
     try:
         return validate_target_name(value)
     except ConfigError as exc:
-        raise SystemExit(f"malformed {flag} {entry!r}: {exc}") from None
+        raise _approval_error(f"malformed {flag} {entry!r}: {exc}") from None
 
 
 def _access_bool(raw: str, entry: str, flag: str) -> bool:
     lowered = raw.strip().lower()
     if lowered not in ("true", "false"):
-        raise SystemExit(
+        raise _approval_error(
             f"malformed {flag} {entry!r}: expected true|false"
         )
     return lowered == "true"
@@ -237,11 +247,11 @@ def _access_int(raw: str, entry: str, flag: str) -> int:
     try:
         value = int(raw.strip(), 10)
     except ValueError:
-        raise SystemExit(
+        raise _approval_error(
             f"malformed {flag} {entry!r}: expected a non-negative integer"
         ) from None
     if value < 0:
-        raise SystemExit(
+        raise _approval_error(
             f"malformed {flag} {entry!r}: value must be non-negative"
         )
     return value
@@ -250,7 +260,7 @@ def _access_int(raw: str, entry: str, flag: str) -> int:
 def _access_target_table(tree: dict, target: str, entry: str, flag: str) -> dict:
     table = tree.setdefault(target, {})
     if not isinstance(table, dict):
-        raise SystemExit(f"malformed {flag} {entry!r}: target table conflict")
+        raise _approval_error(f"malformed {flag} {entry!r}: target table conflict")
     return table
 
 
@@ -260,10 +270,10 @@ def _access_queue_table(
     tdata = _access_target_table(tree, target, entry, flag)
     queues = tdata.setdefault("queues", {})
     if not isinstance(queues, dict):
-        raise SystemExit(f"malformed {flag} {entry!r}: queue table conflict")
+        raise _approval_error(f"malformed {flag} {entry!r}: queue table conflict")
     qtable = queues.setdefault(queue, {})
     if not isinstance(qtable, dict):
-        raise SystemExit(f"malformed {flag} {entry!r}: queue table conflict")
+        raise _approval_error(f"malformed {flag} {entry!r}: queue table conflict")
     return qtable
 
 
@@ -276,21 +286,23 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
             if attr != "access_json" and getattr(args, attr, None) is not None
         ]
         if other:
-            raise SystemExit(
+            raise _approval_error(
                 "cannot combine --access-json with other access grant flags"
             )
         try:
             parsed = json.loads(args.access_json)
         except (TypeError, ValueError):
-            raise SystemExit("malformed --access-json: invalid JSON") from None
+            raise _approval_error("malformed --access-json: invalid JSON") from None
         if not isinstance(parsed, dict):
-            raise SystemExit("malformed --access-json: expected a JSON object")
+            raise _approval_error(
+                "malformed --access-json: expected a JSON object"
+            )
         return parsed
     tree: dict = {}
     for entry in getattr(args, "access_target", None) or ():
         target_part, sep, rest = entry.partition("=")
         if not sep or not target_part.strip() or not rest.strip():
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --access-target {entry!r}: expected "
                 "TARGET=max-jobs=N,shared-create=BOOL"
             )
@@ -302,17 +314,17 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
             key = key_raw.strip().replace("_", "-")
             raw = raw.strip()
             if not eq or not key or not raw:
-                raise SystemExit(
+                raise _approval_error(
                     f"malformed --access-target {entry!r}: expected key=value "
                     "options (max-jobs, shared-create)"
                 )
             if key not in ("max-jobs", "shared-create"):
-                raise SystemExit(
+                raise _approval_error(
                     f"malformed --access-target {entry!r}: unsupported option "
                     f"{key_raw.strip()!r}"
                 )
             if key in tdata:
-                raise SystemExit(
+                raise _approval_error(
                     f"malformed --access-target {entry!r}: duplicate option {key!r}"
                 )
             if key == "max-jobs":
@@ -322,7 +334,7 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
     for entry in getattr(args, "access_environment", None) or ():
         parts = entry.split(":")
         if len(parts) != 3:
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --access-environment {entry!r}: expected "
                 "TARGET:QUEUE:ENVIRONMENT"
             )
@@ -336,7 +348,7 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
         )
         envs = qtable.setdefault("environments", [])
         if not isinstance(envs, list):
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --access-environment {entry!r}: environment conflict"
             )
         if env not in envs:
@@ -362,14 +374,14 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
             parts = left.split(":")
             if not eq or len(parts) != 2:
                 kind = "N" if parser is _access_int else "BOOL"
-                raise SystemExit(
+                raise _approval_error(
                     f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
                 )
             target = _access_name(parts[0], entry, flag, "target")
             queue = _access_name(parts[1], entry, flag, "queue")
             if not raw.strip():
                 kind = "N" if parser is _access_int else "BOOL"
-                raise SystemExit(
+                raise _approval_error(
                     f"malformed {flag} {entry!r}: expected TARGET:QUEUE={kind}"
                 )
             qtable = _access_queue_table(tree, target, queue, entry, flag)
@@ -378,7 +390,7 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
         left, eq, raw = entry.partition("=")
         parts = left.split(":")
         if not eq or len(parts) != 2 or not raw.strip():
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --access-environment-limit {entry!r}: expected "
                 "TARGET:ENVIRONMENT=N"
             )
@@ -393,7 +405,7 @@ def _parse_access_flags(args: argparse.Namespace) -> dict:
         )
         limits = tdata.setdefault("environment-limits", {})
         if not isinstance(limits, dict):
-            raise SystemExit(
+            raise _approval_error(
                 f"malformed --access-environment-limit {entry!r}: "
                 "environment limit conflict"
             )
@@ -1478,7 +1490,7 @@ async def _run(args: argparse.Namespace) -> int:
                     client_id=getattr(args, "client", None),
                 )
                 body = await control.request(
-                    "GET", f"/v1/targets/{urllib.parse.quote(target)}"
+                    "GET", f"/v1/targets/{_quote_path(target)}"
                 )
                 _emit_status_detail(args, body)
             else:
@@ -1488,7 +1500,9 @@ async def _run(args: argparse.Namespace) -> int:
             body = await control.request("GET", "/v1/clients")
             _emit_clients(args, body)
         elif cmd == "client":
-            body = await control.request("GET", f"/v1/clients/{args.name}")
+            body = await control.request(
+                "GET", f"/v1/clients/{_quote_path(args.name)}"
+            )
             _emit_client(args, body)
         elif cmd == "sessions":
             params = []
@@ -1511,34 +1525,41 @@ async def _run(args: argparse.Namespace) -> int:
             _emit(args, body, _render_enrollments)
         elif cmd == "approve":
             access_present = _has_access_grant_flags(args)
-            resource_limits = _parse_resource_limits(args)
-            if not access_present and resource_limits is not None:
-                raise SystemExit(
-                    "--resource-limit requires access grant flags"
-                )
-            payload: dict = {}
-            if access_present:
-                from .enrollment import EnrollmentError, normalize_enrollment_grants
-
-                access_tree = _parse_access_flags(args)
-                try:
-                    normalized = normalize_enrollment_grants(
-                        access=access_tree,
-                        resource_limits=resource_limits,
+            try:
+                resource_limits = _parse_resource_limits(args)
+                if not access_present and resource_limits is not None:
+                    raise _approval_error(
+                        "--resource-limit requires access grant flags"
                     )
-                except EnrollmentError as exc:
-                    raise SystemExit(str(exc)) from None
-                payload["access"] = normalized["access"]
-                if normalized.get("resource_limits"):
-                    payload["resource_limits"] = normalized["resource_limits"]
-                _reject_alias_target_keys(
-                    config,
-                    payload.get("access"),
-                    command="approve",
-                    client_id=getattr(args, "client", None),
-                )
+                payload: dict = {}
+                if access_present:
+                    from .enrollment import (
+                        EnrollmentError,
+                        normalize_enrollment_grants,
+                    )
+
+                    access_tree = _parse_access_flags(args)
+                    try:
+                        normalized = normalize_enrollment_grants(
+                            access=access_tree,
+                            resource_limits=resource_limits,
+                        )
+                    except EnrollmentError as exc:
+                        raise _approval_error(str(exc)) from None
+                    payload["access"] = normalized["access"]
+                    if normalized.get("resource_limits"):
+                        payload["resource_limits"] = normalized["resource_limits"]
+                    _reject_alias_target_keys(
+                        config,
+                        payload.get("access"),
+                        command="approve",
+                        client_id=getattr(args, "client", None),
+                    )
+            except InterfaceError as exc:
+                _fail_structured(exc.to_dict(), code=2)
             body = await control.request(
-                "POST", f"/v1/enroll-requests/{args.request_id}/approve",
+                "POST",
+                f"/v1/enroll-requests/{_quote_path(args.request_id)}/approve",
                 json_body=payload or None,
             )
             _emit(
@@ -1548,7 +1569,8 @@ async def _run(args: argparse.Namespace) -> int:
             )
         elif cmd == "deny":
             body = await control.request(
-                "POST", f"/v1/enroll-requests/{args.request_id}/deny"
+                "POST",
+                f"/v1/enroll-requests/{_quote_path(args.request_id)}/deny",
             )
             _emit(args, body, lambda b: f"denied {b['request_id']}")
         elif cmd == "target-connect":
@@ -1561,16 +1583,16 @@ async def _run(args: argparse.Namespace) -> int:
             if args.dry_run:
                 payload = _target_body(factor, overrides)
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=payload,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/connect",
+                    "POST", f"/v1/targets/{_quote_path(target)}/connect",
                     json_body=_target_body(factor, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_target(args, body)
         elif cmd == "target-refresh":
@@ -1583,16 +1605,16 @@ async def _run(args: argparse.Namespace) -> int:
             if getattr(args, "dry_run", False):
                 payload = _target_body(None, overrides)
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=payload,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/refresh",
+                    "POST", f"/v1/targets/{_quote_path(target)}/refresh",
                     json_body=_target_body(None, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_target(args, body)
         elif cmd == "target-stop":
@@ -1601,7 +1623,9 @@ async def _run(args: argparse.Namespace) -> int:
                 config, target, command=cmd,
                 client_id=getattr(args, "client", None),
             )
-            body = await control.request("POST", f"/v1/targets/{target}/stop")
+            body = await control.request(
+                "POST", f"/v1/targets/{_quote_path(target)}/stop"
+            )
             _emit(args, body, lambda b: f"{b['name']} -> {b['state']}")
         elif cmd == "target-open":
             target = _checked_selector(args.target)
@@ -1613,16 +1637,16 @@ async def _run(args: argparse.Namespace) -> int:
             if getattr(args, "dry_run", False):
                 # A dry-run must never open the route; reuse the preview path.
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=_target_body(None, overrides),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/open",
+                    "POST", f"/v1/targets/{_quote_path(target)}/open",
                     json_body=_target_body(factor, None),
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_route(args, body)
         elif cmd == "target-shared":
@@ -1655,19 +1679,19 @@ async def _run(args: argparse.Namespace) -> int:
             if args.dry_run:
                 # Same preview contract as target-sbatch; no route dial and no
                 # shared-job start or reuse happens on a dry-run.
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/preview",
+                body = await _structured_request(control,
+                    "POST", f"/v1/targets/{_quote_path(target)}/preview",
                     json_body=shared_preview,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_preview(args, body)
             else:
                 # The shared endpoint accepts the same allocation fields as
                 # target-sbatch; only the submit idempotency id stays private.
-                body = await control.request(
-                    "POST", f"/v1/targets/{args.target}/shared",
+                body = await _structured_request(control,
+                    "POST", f"/v1/targets/{_quote_path(target)}/shared",
                     json_body=shared_submit,
-                    timeout=_resolve_timeout(args, config, [args.target]),
+                    timeout=_resolve_timeout(args, config, [target]),
                 )
                 _emit_route_job(args, body)
         elif cmd == "target-sbatch":
@@ -1699,13 +1723,13 @@ async def _run(args: argparse.Namespace) -> int:
                 # calls keep their historical error text.
                 if alias_target:
                     body = await _structured_request(control,
-                        "POST", f"/v1/targets/{target}/preview",
+                        "POST", f"/v1/targets/{_quote_path(target)}/preview",
                         json_body=payload,
                         timeout=_resolve_timeout(args, config, [target]),
                     )
                 else:
                     body = await control.request(
-                        "POST", f"/v1/targets/{target}/preview",
+                        "POST", f"/v1/targets/{_quote_path(target)}/preview",
                         json_body=payload,
                         timeout=_resolve_timeout(args, config, [target]),
                     )
@@ -1721,13 +1745,13 @@ async def _run(args: argparse.Namespace) -> int:
                     or args.walltime is not None
                 ):
                     body = await _structured_request(control,
-                        "POST", f"/v1/targets/{target}/sbatch",
+                        "POST", f"/v1/targets/{_quote_path(target)}/sbatch",
                         json_body=payload,
                         timeout=_resolve_timeout(args, config, [target]),
                     )
                 else:
                     body = await control.request(
-                        "POST", f"/v1/targets/{target}/sbatch",
+                        "POST", f"/v1/targets/{_quote_path(target)}/sbatch",
                         json_body=payload,
                         timeout=_resolve_timeout(args, config, [target]),
                     )
@@ -1751,7 +1775,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(target)}/slurm",
+                f"/v1/targets/{_quote_path(target)}/slurm",
                 json_body=payload,
             )
             if args.json:
@@ -1784,7 +1808,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(source_target)}/drafts",
+                f"/v1/targets/{_quote_path(source_target)}/drafts",
                 json_body=payload,
             )
             if args.json:
@@ -1812,7 +1836,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/targets/{urllib.parse.quote(target)}/sbatch-test",
+                f"/v1/targets/{_quote_path(target)}/sbatch-test",
                 json_body=payload,
                 timeout=_resolve_timeout(args, config, [target]),
             )
@@ -1822,12 +1846,12 @@ async def _run(args: argparse.Namespace) -> int:
         elif cmd == "job-list":
             path = "/v1/jobs"
             if args.target:
-                path = f"{path}?target={urllib.parse.quote(args.target)}"
+                path = f"{path}?target={_quote_path(args.target)}"
             body = await control.request("GET", path)
             _emit_jobs(args, body)
         elif cmd == "job-status":
             body = await control.job_request(
-                "GET", f"/v1/jobs/{urllib.parse.quote(args.job_id)}"
+                "GET", f"/v1/jobs/{_quote_path(args.job_id)}"
             )
             _emit_job(args, body)
         elif cmd == "job-wait":
@@ -1850,7 +1874,7 @@ async def _run(args: argparse.Namespace) -> int:
                 )
             body = await control.job_request(
                 "GET",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}"
+                f"/v1/jobs/{_quote_path(args.job_id)}"
                 f"?wait=true&timeout={wait_for:g}",
                 timeout=wait_for + JOB_WAIT_MARGIN,
             )
@@ -1858,7 +1882,7 @@ async def _run(args: argparse.Namespace) -> int:
         elif cmd == "job-stop":
             body = await control.job_request(
                 "POST",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/cancel",
+                f"/v1/jobs/{_quote_path(args.job_id)}/cancel",
             )
             _emit_job(args, body)
         elif cmd == "job-release":
@@ -1868,9 +1892,9 @@ async def _run(args: argparse.Namespace) -> int:
             }
             if args.scheduler_evidence is not None:
                 payload["scheduler_evidence"] = args.scheduler_evidence
-            body = await control.job_request(
+            body = await _structured_request(control,
                 "POST",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/release",
+                f"/v1/jobs/{_quote_path(args.job_id)}/release",
                 json_body=payload,
             )
             _emit_job(args, body)
@@ -1883,7 +1907,7 @@ async def _run(args: argparse.Namespace) -> int:
                 _fail_structured(exc.to_dict(), code=2)
             body = await _structured_request(control,
                 "POST",
-                f"/v1/jobs/{urllib.parse.quote(args.job_id)}/diagnose",
+                f"/v1/jobs/{_quote_path(args.job_id)}/diagnose",
                 json_body=diag_body,
             )
             if args.json:
@@ -1907,9 +1931,11 @@ async def _client_action(
             command=f"client-{action}",
             client_id=getattr(args, "client", None),
         )
-    body = await control.request("GET", f"/v1/clients/{name}")
+    body = await control.request("GET", f"/v1/clients/{_quote_path(name)}")
     if action == "kill":
-        result = await control.request("DELETE", f"/v1/clients/{name}/sessions")
+        result = await control.request(
+            "DELETE", f"/v1/clients/{_quote_path(name)}/sessions"
+        )
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -1925,7 +1951,7 @@ async def _client_action(
         else None
     )
     for target in targets:
-        path = f"/v1/targets/{target}/{action}"
+        path = f"/v1/targets/{_quote_path(target)}/{action}"
         result = await control.request("POST", path, timeout=request_timeout)
         if args.json:
             print(json.dumps(result, indent=2))
