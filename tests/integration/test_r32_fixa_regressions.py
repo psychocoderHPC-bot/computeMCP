@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: René Widera
 #
 # SPDX-License-Identifier: ISC
-"""R32-FIX-A regressions: cluster-mismatch cancel proof, session revocation,
+"""Regressions for cluster-mismatch cancel proof, session revocation,
 fair-share waiting state, transport/fake-Slurm alignment."""
 
 from __future__ import annotations

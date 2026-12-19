@@ -312,7 +312,15 @@ BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
 COMPUTE_PROVISION_ENV="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
 if [ "$V2_ENV" = 1 ]; then
     if [ -z "${COMPUTEMCP_HOME_BASE:-}" ]; then
-        COMPUTEMCP_HOME_BASE="$ENVIRONMENT_DIR/home"
+        # Mirror the Python layout resolver and computemcp-container.sh: a
+        # derived queue-local home base is a sibling of the storage root, never
+        # a path nested inside the environment tree the container mounts
+        # read-write.
+        if [ "$STORAGE_ROOT" = / ]; then
+            echo "invalid queue environment layout: cannot derive a default home_base from container.storage-root '/'; set COMPUTEMCP_HOME_BASE or a non-root storage root" >&2
+            exit 2
+        fi
+        COMPUTEMCP_HOME_BASE="${STORAGE_ROOT}-homes/$DEPLOYMENT_ID"
     fi
     python3 - "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
         "$RECIPE_BUILD_REVISION" "$STORAGE_ROOT" "$ENVIRONMENT_DIR" \
@@ -448,9 +456,34 @@ elif clean_image or image_digest:
 elif not image:
     fail("fakeroot root mode requires an image")
 safe_path(home_base, "home base")
-for forbidden in (image_dir, "%s/writable/%s" % (environment_dir, generation)):
-    if home_base == forbidden or home_base.startswith(forbidden + "/"):
-        fail("home base overlaps image or writable paths")
+
+
+def contains(base, path):
+    if base == "/":
+        return path.startswith("/")
+    return path == base or path.startswith(base + "/")
+
+
+def overlaps(first, second):
+    return contains(first, second) or contains(second, first)
+
+
+# The container mounts the resolved per-job home read-write.  Reject any
+# ancestor/descendant overlap with the storage root, the environment tree, its
+# image or writable sandbox, the target state tree and the default bundle
+# deploy directory; container.sh enforces the same runtime rule.
+state_dir = "%s/%s/state" % (storage_root, system)
+deploy_dir = "%s/bundle" % storage_root
+for label, forbidden in (
+    ("storage-root", storage_root),
+    ("environment", environment_dir),
+    ("image", image_dir),
+    ("writable", "%s/writable/%s" % (environment_dir, generation)),
+    ("state", state_dir),
+    ("deploy", deploy_dir),
+):
+    if overlaps(home_base, forbidden):
+        fail("home base overlaps the %s path" % label)
 if build_location not in ("login", "compute"):
     fail("invalid build location")
 if runtime not in ("apptainer", "docker"):
@@ -551,7 +584,14 @@ select_home() {
     local EXPLICIT_BASE="${COMPUTEMCP_HOME_BASE:-}"
     if [ "$V2_ENV" = 1 ]; then
         local V2_BASE
-        V2_BASE="${EXPLICIT_BASE:-$ENVIRONMENT_DIR/home}"
+        # The v2 layout block above always resolves COMPUTEMCP_HOME_BASE to a
+        # validated safe base (explicit or the <storage-root>-homes sibling
+        # fallback), so never fall back to a path inside the environment tree.
+        V2_BASE="${EXPLICIT_BASE:-${COMPUTEMCP_HOME_BASE:-}}"
+        if [ -z "$V2_BASE" ]; then
+            echo "invalid queue environment layout: missing home base" >&2
+            exit 2
+        fi
         V2_BASE="$(expand_home_prefix "$V2_BASE")"
         HOST_HOME="$(resolve_home "$V2_BASE" "$JOB_KIND" "$CLIENT_ID" "$CLEAN_HOME")" || exit 2
         return 0

@@ -1386,3 +1386,75 @@ def test_no_home_base_fallback_starts_and_runtime_rejects_overlap(tmp_path):
         assert "home overlaps storage, environment, image or writable paths" in (
             rejected.stderr
         )
+
+
+def test_direct_v2_provision_safe_fallback_and_overlap_rejection(tmp_path):
+    """Direct v2 provision derives a sibling home base and rejects overlaps."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, state = _env_for(
+        target, plan, tmp_path, tools, job_id="direct-fb"
+    )
+    direct_env = dict(env)
+    direct_env.pop("COMPUTEMCP_HOME_BASE", None)
+    expected_base = (
+        f"{settings['COMPUTEMCP_STORAGE_ROOT']}-homes"
+        "/site/queues/q1/environments/dev"
+    )
+    prepared = _prepare(direct_env, tmp_path, "direct-fb")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    resolved = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {settings_file}; printf '%s|%s' "
+            '"$COMPUTEMCP_HOME_BASE" "$COMPUTEMCP_HOST_HOME"',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=direct_env,
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    base_value, home_value = resolved.stdout.split("|", 1)
+    assert base_value == expected_base
+    expected_home = Path(expected_base + "/agents/alpaka").resolve()
+    assert Path(home_value) == expected_home
+    assert expected_home.is_dir()
+    assert (expected_home.stat().st_mode & 0o777) == 0o700
+
+    log_path = tools["log"]
+    before_log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    storage_root = env["COMPUTEMCP_STORAGE_ROOT"]
+    environment_dir = env["COMPUTEMCP_ENVIRONMENT_DIR"]
+    generation = Path(env["COMPUTEMCP_IMAGE_DIR"]).name
+    forbidden = {
+        "storage-root": storage_root,
+        "environment": environment_dir,
+        "image": env["COMPUTEMCP_IMAGE_DIR"],
+        "writable": f"{environment_dir}/writable/{generation}",
+        "state-root": f"{storage_root}/site/state",
+        "state-job": env["COMPUTEMCP_STATE_DIR"],
+        "deploy": f"{storage_root}/bundle",
+        "ancestor": str(Path(storage_root).parent),
+    }
+    for label, bad_home in forbidden.items():
+        bad_env = dict(env)
+        bad_env["COMPUTEMCP_HOME_BASE"] = bad_home
+        rejected = _prepare(bad_env, tmp_path, f"bad-{label}")
+        assert rejected.returncode == 2, (
+            label,
+            rejected.returncode,
+            rejected.stderr,
+        )
+        assert "overlap" in rejected.stderr, (label, rejected.stderr)
+    after_log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+    assert after_log == before_log
+
+    root_env = dict(direct_env)
+    root_env["COMPUTEMCP_STORAGE_ROOT"] = "/"
+    rejected_root = _prepare(root_env, tmp_path, "bad-root")
+    assert rejected_root.returncode == 2
+    assert "cannot derive a default home_base" in rejected_root.stderr

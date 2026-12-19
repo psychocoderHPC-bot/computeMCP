@@ -1375,7 +1375,8 @@ async def test_home_base_clean_home_shared_clean_home_traversal_rebuild(
     finally:
         await env.gw.stop()
 
-    # Fallback without explicit home_base uses D/home under storage root.
+    # Fallback without explicit home_base uses a safe sibling root outside
+    # the storage/environment tree.
     fallback_dir = tmp_path / "fallback"
     fallback_text = B._config_text(fallback_dir).replace(
         f'home_base = "{fallback_dir / "homes"}"\n', ""
@@ -1407,13 +1408,12 @@ async def test_home_base_clean_home_shared_clean_home_traversal_rebuild(
             fallback_settings = env_fb.transport.submit_settings[-1]
             assert fallback_settings["COMPUTEMCP_HOME_BASE"] == str(
                 fallback_dir
-                / "storage"
+                / "storage-homes"
                 / "site"
                 / "queues"
                 / "q1"
                 / "environments"
                 / "dev"
-                / "home"
             )
     finally:
         await env_fb.gw.stop()

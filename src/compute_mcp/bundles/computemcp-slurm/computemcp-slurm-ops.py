@@ -3943,11 +3943,27 @@ def _validate_v2_settings(settings):
     if not home_base:
         raise RequestRejected("invalid_settings")
     home_base = _v2_safe_path(home_base)
-    for forbidden in (
-        image_dir,
-        "%s/writable/%s" % (environment_dir, generation),
-    ):
-        if home_base == forbidden or home_base.startswith(forbidden + "/"):
+    forbidden_paths = [
+        ("storage-root", storage_root),
+        ("environment", environment_dir),
+        ("image", image_dir),
+        ("writable", "%s/writable/%s" % (environment_dir, generation)),
+        ("state", "%s/%s/state" % (storage_root, system)),
+        ("deploy", "%s/bundle" % storage_root),
+    ]
+    state_dir_setting = settings.get("COMPUTEMCP_STATE_DIR", "")
+    if state_dir_setting:
+        forbidden_paths.append(
+            ("state", _v2_safe_path(state_dir_setting))
+        )
+
+    def _contains(base, path):
+        if base == "/":
+            return path.startswith("/")
+        return path == base or path.startswith(base + "/")
+
+    for _label, forbidden in forbidden_paths:
+        if _contains(home_base, forbidden) or _contains(forbidden, home_base):
             raise RequestRejected("invalid_settings")
     build_location = settings.get("COMPUTEMCP_BUILD_LOCATION", "login")
     if build_location not in ("login", "compute"):

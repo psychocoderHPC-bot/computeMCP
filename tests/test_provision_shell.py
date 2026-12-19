@@ -5791,3 +5791,86 @@ def test_pol15_container_rejects_home_overlapping_storage_root(tmp_path):
         )
         assert result.returncode == 2, (label, result.stdout, result.stderr)
         assert "overlap" in result.stderr, (label, result.stderr)
+
+
+def test_v2_provision_direct_safe_home_fallback_and_overlap_rejection(
+    tmp_path, stubs, fake_slurm_env
+):
+    """Direct v2 provision derives <storage-root>-homes/<deployment_id>."""
+    system = "v2fb"
+    workdir, storage, env = _fake_env(
+        tmp_path, stubs, fake_slurm_env, system, job_id="v2fb"
+    )
+    generation = "b" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable_root = environment_dir / "writable" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                writable_root / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        }
+    )
+    env.pop("COMPUTEMCP_HOME_BASE", None)
+    env.pop("COMPUTEMCP_HOST_HOME", None)
+
+    prepared = _run_provision(env, workdir, "prepare", "v2fb")
+    assert prepared.returncode == 0, prepared.stderr
+    expected_base = f"{storage}-homes/{deployment_id}"
+    job_state = _job_dir(storage, system, "v2fb")
+    assert (job_state / "home").read_text(encoding="utf-8").strip() == str(
+        (Path(expected_base) / "shared").resolve()
+    )
+    settings_text = (job_state / f"srun-{system}.settings").read_text(
+        encoding="utf-8"
+    )
+    assert "COMPUTEMCP_HOME_BASE" in settings_text
+    assert expected_base in settings_text
+
+    docker_log = workdir / "docker.log"
+    before_log = (
+        docker_log.read_text(encoding="utf-8") if docker_log.exists() else ""
+    )
+    for label, bad_home in (
+        ("storage", str(storage)),
+        ("environment", str(environment_dir)),
+        ("image", str(image_dir)),
+        ("writable", str(writable_root)),
+        ("state-root", str(storage / system / "state")),
+        ("state-job", str(job_state)),
+        ("deploy", str(storage / "bundle")),
+        ("ancestor", str(storage.parent)),
+    ):
+        bad_env = dict(env)
+        bad_env["COMPUTEMCP_HOME_BASE"] = bad_home
+        rejected = _run_provision(
+            bad_env, workdir, "prepare", f"bad-{label}"
+        )
+        assert rejected.returncode == 2, (
+            label,
+            rejected.returncode,
+            rejected.stderr,
+        )
+        assert "overlap" in rejected.stderr, (label, rejected.stderr)
+    after_log = docker_log.read_text(encoding="utf-8") if docker_log.exists() else ""
+    assert after_log == before_log
+
+    root_env = dict(env)
+    root_env["COMPUTEMCP_STORAGE_ROOT"] = "/"
+    rejected_root = _run_provision(root_env, workdir, "prepare", "bad-root")
+    assert rejected_root.returncode == 2
+    assert "cannot derive a default home_base" in rejected_root.stderr

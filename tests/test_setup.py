@@ -850,7 +850,7 @@ def test_commented_default_values_are_valid():
     assert '# build-location = "login"' in block
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in block
     assert '# host-home = "$HOME/computemcp/rosi/home"' in block
-    assert '# home_base = "/scratch/USER/computemcp/home"' in block
+    assert '# home_base = "/scratch/USER/computemcp-homes"' in block
     assert '# storage-root = "/scratch/USER/computemcp"' in block
     # Runtime-appropriate image per target: docker:// for Apptainer (which
     # cannot pull docker tags), plain tag for Docker.
@@ -882,6 +882,46 @@ def test_commented_default_values_are_valid():
     assert '# route_host_key_sha256 = "SHA256:REPLACE_WITH_FINGERPRINT"' in apptainer_block
     assert '# container_user = "ubuntu"' in docker_block
     assert '# container_user = "ubuntu"' in apptainer_block
+
+
+def test_default_generated_home_base_is_outside_default_storage_root(tmp_path):
+    from compute_mcp.bundle import environment_deployment_layout
+    from compute_mcp.config import ConfigError
+
+    answers = _full_target()
+    answers.container_storage_root = "/scratch/USER/computemcp"
+    answers.home_base = "/scratch/USER/computemcp-homes"
+    (tmp_path / "safe").mkdir()
+    cfg, _ = _write_and_load(tmp_path / "safe", answers)
+    target = cfg.targets["rosi"]
+    assert target.home_base == "/scratch/USER/computemcp-homes"
+    assert target.container.storage_root == "/scratch/USER/computemcp"
+    assert not target.home_base.startswith(
+        target.container.storage_root.rstrip("/") + "/"
+    )
+    layout = environment_deployment_layout(
+        target, "gpu-v100", "development", principal="alpaka"
+    )
+    expected_profile = next(
+        iter(
+            cfg.policy_snapshot.targets["rosi"].queues["gpu-v100"].environments
+        )
+    )
+    assert expected_profile == "development"
+    assert layout.home_base == (
+        "/scratch/USER/computemcp-homes/rosi/queues/gpu-v100/environments/development"
+    )
+    assert layout.environment_dir == (
+        "/scratch/USER/computemcp/rosi/queues/gpu-v100/environments/development"
+    )
+
+    # The old overlapping default must still fail closed at config load.
+    legacy = _full_target()
+    legacy.container_storage_root = "/scratch/USER/computemcp"
+    legacy.home_base = "/scratch/USER/computemcp/home"
+    (tmp_path / "bad").mkdir()
+    with pytest.raises(ConfigError, match="overlap"):
+        _write_and_load(tmp_path / "bad", legacy)
 
 
 def test_bootstrap_main_config_commented_defaults_parse_and_load(tmp_path):

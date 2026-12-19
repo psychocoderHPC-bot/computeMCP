@@ -186,7 +186,7 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                 "user": "agent",
                 "client_key": "/tmp/does-not-exist-key",
                 "cluster_id": "testcluster",
-                "home_base": f"{root}/home",
+                "home_base": f"{root}-homes",
                 "node": {"cpus": 64, "gpus": 4, "memory": "64000M"},
                 "allocation": {
                     "single-node": "gpu-proportional",
@@ -202,7 +202,7 @@ def managed_raw(storage_root: str | Path | None = None) -> dict:
                     "storage-root": root,
                     "image": "docker://ubuntu:24.04",
                     "gpus": ["nvidia"],
-                    "host-home": f"{root}/home",
+                    "host-home": f"{root}-host-home",
                 },
                 "slurm": {
                     "resource-pool": "rosi-pool",
@@ -1932,7 +1932,7 @@ sharing = "exclusive"
 auto_connect = false
 provision_timeout = 960.0
 root_mode = "fakeroot"
-home_base = "/scratch/operator/rosi-long/home"
+home_base = "/scratch/operator/rosi-long-homes"
 
 [targets.rosi-long.bundle]
 source = "computemcp-container"
@@ -1973,7 +1973,7 @@ runtime = "apptainer"
 storage-root = "/scratch/operator/rosi-long"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
-host-home = "/scratch/operator/rosi-long/home"
+host-home = "/scratch/operator/rosi-long-host-home"
 sandbox = true
 build-location = "login"
 

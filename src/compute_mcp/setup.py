@@ -1002,7 +1002,7 @@ TARGET_ROOT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("connect_backoff_initial", 1.0, "initial reconnect backoff seconds"),
     ("connect_backoff_max", 60.0, "maximum reconnect backoff seconds"),
     ("root_mode", "fakeroot", "fakeroot or clean for private container jobs"),
-    ("home_base", "/scratch/USER/computemcp/home", "host base for per-client homes"),
+    ("home_base", "/scratch/USER/computemcp-homes", "host base for per-client homes; keep outside storage-root"),
     ("clean_home", "benchmarks/run-42", "default private clean-home sub-path"),
     ("native_access", False, "explicit opt-in for containerless host access"),
     ("idle_stop", 0.0, "stop after idle seconds; 0 disables"),
@@ -1017,7 +1017,7 @@ TARGET_BUNDLE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("provision-env", [], "remote shell lines run before the container runtime"),
 )
 TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("storage-root", "/scratch/USER/computemcp", "remote root for sandbox, home and state"),
+    ("storage-root", "/scratch/USER/computemcp", "remote root for sandbox and state; v2 homes default to <root>-homes"),
     ("image", "docker://ubuntu:24.04", "base image reference"),
     ("gpus", [], "GPU vendors; empty is CPU-only"),
     ("host-home", "$HOME/computemcp/<target>/home", "host home trusted by the container"),
@@ -3787,8 +3787,9 @@ def collect_target(
         )
         answers.container_storage_root = wizard.ask(
             "Storage root",
-            description="absolute remote directory for sandbox, home and state; "
-            "must be visible to login and compute nodes, e.g. "
+            description="absolute remote directory for sandbox and state; "
+            "v2 homes default to a sibling <path>-homes directory; must be "
+            "visible to login and compute nodes, e.g. "
             "/scratch/USER/computemcp",
             default="/scratch/USER/computemcp",
             validator=_validate_remote_path,

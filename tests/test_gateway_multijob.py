@@ -409,7 +409,7 @@ def managed_raw() -> dict:
                     "storage-root": "/scratch/agent/rosi",
                     "image": "docker://ubuntu:24.04",
                     "gpus": ["nvidia"],
-                    "host-home": "/scratch/agent/rosi/home",
+                    "host-home": "/scratch/agent/rosi-host-home",
                 },
                 "slurm": {
                     "resource-pool": "rosi-pool",

@@ -306,7 +306,7 @@ def _worked_example_toml() -> str:
         auto_connect = false
         provision_timeout = 960.0
         root_mode = "fakeroot"
-        home_base = "/scratch/operator/rosi-long/home"
+        home_base = "/scratch/operator/rosi-long-homes"
 
         [targets.rosi-long.bundle]
         source = "computemcp-container"
@@ -316,7 +316,7 @@ def _worked_example_toml() -> str:
         storage-root = "/scratch/operator/rosi-long"
         image = "docker://ubuntu:24.04"
         gpus = ["nvidia"]
-        host-home = "/scratch/operator/rosi-long/home"
+        host-home = "/scratch/operator/rosi-long-host-home"
         sandbox = true
         build-location = "compute"
 

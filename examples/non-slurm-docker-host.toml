@@ -56,7 +56,7 @@ gpus = ["nvidia"]
 # Docker-only optional limits (comments only; 0 disables):
 # cpus = 1
 # memory = "20G"
-# host-home = "/scratch/USER/computemcp/home"
+# host-home = "/scratch/USER/computemcp-host-home"
 # sandbox = false
 # build-location = "login"  # compute requires Slurm
 

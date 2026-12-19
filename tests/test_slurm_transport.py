@@ -170,7 +170,7 @@ def _managed_settings_for_storage(
         "COMPUTEMCP_WRITABLE_SANDBOX_DIR": (
             f"{environment_dir}/writable/{SETTINGS_GENERATION}/agents/agent/sandbox"
         ),
-        "COMPUTEMCP_HOME_BASE": f"{environment_dir}/home",
+        "COMPUTEMCP_HOME_BASE": f"{storage_root}-homes/{SETTINGS_DEPLOYMENT_ID}",
         "COMPUTEMCP_ROOT_MODE": "fakeroot",
         "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
         "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
