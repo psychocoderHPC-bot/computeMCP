@@ -1888,6 +1888,22 @@ def test_qe22_alias_isolation_wildcards_revision_and_deployment_identity():
             duplicate_policy, "gpu-v100-int"
         )
     assert (
+        resolve_partition_selector(
+            duplicate_policy,
+            "gpu-v100-int",
+            permitted_queues=frozenset({"gpu-v100"}),
+        )
+        == "gpu-v100"
+    )
+    assert (
+        resolve_partition_selector(
+            duplicate_policy,
+            "gpu-v100-int",
+            permitted_queues=frozenset({"gpu-v100-dup"}),
+        )
+        == "gpu-v100-dup"
+    )
+    assert (
         resolve_partition_selector(duplicate_policy, "gpu-v100")
         == "gpu-v100"
     )

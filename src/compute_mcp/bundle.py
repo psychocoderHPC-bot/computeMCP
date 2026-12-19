@@ -2369,9 +2369,11 @@ def _build_inspect_payload(
         raise _RequestRejected("invalid_request_id")
     if request.op != "INSPECT":
         raise _RequestRejected("unsupported_operation", status="unsupported")
-    allowed_kinds = (
-        set(manifest.inspect_kinds) | set(INSPECT_KINDS)
-    )
+    allowed_kinds = frozenset(manifest.inspect_kinds)
+    if not allowed_kinds:
+        # An explicitly empty advertised list fails closed rather than
+        # falling back to the generic parser vocabulary.
+        raise _RequestRejected("unsupported_capability", status="unavailable")
     if not isinstance(request.kind, str) or request.kind not in allowed_kinds:
         raise _RequestRejected("unsupported_kind", status="unsupported")
     filters = request.filters

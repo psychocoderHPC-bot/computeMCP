@@ -859,6 +859,41 @@ def test_bootstrap_writes_slurm_account(tmp_path):
     assert '# job_transport = "direct"' in text
 
 
+def test_bootstrap_slurm_gpus_zero_reprompts_and_generated_config_loads(tmp_path):
+    answers = list(_bootstrap_answers())
+    idx = answers.index("24")
+    # Reject 0 at prompt time (node.gpus is positive) and accept the retry.
+    answers.insert(idx + 1, "0")
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(config_path, wizard=_wizard(answers))
+    assert rc == 0
+    cfg = load_config(config_path)
+    assert cfg.targets["rosi"].node.gpus == 4
+
+
+def test_bootstrap_slurm_gpus_blank_omits_node_gpus_and_loads(tmp_path):
+    answers = list(_bootstrap_answers())
+    idx = answers.index("24")
+    answers[idx + 1] = ""
+    config_path = tmp_path / "config.toml"
+    rc = run_bootstrap(config_path, wizard=_wizard(answers))
+    assert rc == 0
+    cfg = load_config(config_path)
+    assert cfg.targets["rosi"].node.cpus == 24
+    assert cfg.targets["rosi"].node.gpus is None
+    text = (tmp_path / "systems" / "rosi.toml").read_text()
+    node = tomllib.loads(text)["targets"]["rosi"].get("node", {})
+    assert "gpus" not in node
+    assert "# gpus = 4" in text  # commented discovery default only
+
+
+def test_render_target_rejects_non_positive_node_gpus():
+    target = _full_target()
+    target.node_gpus = 0
+    with pytest.raises(ConfigError, match="node.gpus"):
+        render_target_block(target)
+
+
 def test_bootstrap_job_transport_mux_is_asked_and_rendered(tmp_path):
     config_path = tmp_path / "config.toml"
     rc = run_bootstrap(

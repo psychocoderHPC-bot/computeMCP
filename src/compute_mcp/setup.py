@@ -2688,7 +2688,11 @@ def render_target_block(
                 lines.append(f"cpus = {answers.node_cpus}")
                 node_active.add("cpus")
             if answers.node_gpus is not None:
-                lines.append(f"gpus = {answers.node_gpus}")
+                gpus = _validate_positive_int(
+                    answers.node_gpus,
+                    f"target {answers.name!r} node.gpus",
+                )
+                lines.append(f"gpus = {gpus}")
                 node_active.add("gpus")
             if answers.node_memory not in (None, ""):
                 lines.append(
@@ -3780,9 +3784,10 @@ def collect_target(
             )
             answers.node_gpus = wizard.ask_int(
                 "GPUs per node",
-                description="scheduler-visible GPU units",
+                description="scheduler-visible GPU units; leave blank for a "
+                "CPU-only target (unset)",
                 default=None,
-                minimum=0,
+                minimum=1,
             )
             answers.node_memory = wizard.ask(
                 "Memory per node",

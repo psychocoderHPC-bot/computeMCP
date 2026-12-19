@@ -4047,6 +4047,7 @@ def resolve_partition_selector(
             name
             for name, queue in target_policy.queues.items()
             if queue.partition == selector
+            and (permitted_queues is None or name in permitted_queues)
         )
     )
     if not aliases:
@@ -4055,10 +4056,7 @@ def resolve_partition_selector(
         raise PlanInvalid(
             "physical partition selector is ambiguous; use a logical queue alias"
         )
-    alias = aliases[0]
-    if permitted_queues is not None and alias not in permitted_queues:
-        raise _not_found()
-    return alias
+    return aliases[0]
 
 
 def _effective_default_environment(

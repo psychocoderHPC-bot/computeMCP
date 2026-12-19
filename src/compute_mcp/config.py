@@ -48,6 +48,9 @@ LITERAL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 # reach platform-sized integer conversions.  Python integers do not wrap, but
 # billing/resource arithmetic is still bounded to keep costs representable.
 MAX_POLICY_COUNT = 2**31 - 1
+#: Absolute node-count ceiling shared with allocation planning, the provisioning
+#: helper environment (``COMPUTEMCP_MAX_NODES``) and typed Slurm submission.
+MAX_ALLOCATION_NODES = 100000
 MAX_POLICY_MEMORY_MIB = 2**63 - 1
 MAX_POLICY_MINUTES = 2**31 - 1
 MAX_CHARGED_RESOURCE = 2**63 - 1
@@ -589,6 +592,10 @@ class AllocationConfig:
             or self.max_nodes <= 0
         ):
             raise ConfigError(f"{prefix}max_nodes must be a positive integer")
+        if self.max_nodes is not None and self.max_nodes > MAX_ALLOCATION_NODES:
+            raise ConfigError(
+                f"{prefix}max_nodes must not exceed {MAX_ALLOCATION_NODES}"
+            )
 
 
 @dataclass(frozen=True)
@@ -2179,7 +2186,7 @@ class GatewayConfig:
     token_file: str | None = None
     config_path: str | None = None
     # Absolute paths of the TOML files merged to produce this configuration,
-    # in first-seen preorder (includes first, entry last).  Empty when the
+    # in first-seen preorder (includes only, entry excluded).  Empty when the
     # entry file has no ``include`` key.  Useful for diagnostics.
     include_paths: tuple[str, ...] = ()
     raw: dict = field(default_factory=dict, repr=False)
@@ -3393,6 +3400,9 @@ def _load_toml_files(
             raise ConfigError(
                 f"in {p}: 'include' must be a list of file path strings"
             )
+        # First-seen preorder: record a file when it is first visited, before
+        # descending into its own includes.
+        order.append(p)
         for entry in includes:
             child = Path(entry)
             if not child.is_absolute():
@@ -3429,15 +3439,15 @@ def _load_toml_files(
             _set_leaf(merged, leaf, val)
         visiting.pop()
         seen.add(p)
-        order.append(p)
 
     rec(root_path)
     # ``include_paths`` records only *included* files, not the entry (the
-    # entry is already reported via ``GatewayConfig.config_path``).  An
-    # include-free configuration yields an empty tuple, which also hands out
-    # the back-compat guarantee that "nothing was included".
-    if order and order[-1] == root_path:
-        order.pop()
+    # entry is already reported via ``GatewayConfig.config_path``).  With
+    # preorder the entry is first in the visited list.  An include-free
+    # configuration yields an empty tuple, which also hands out the
+    # back-compat guarantee that "nothing was included".
+    if order and order[0] == root_path:
+        order.pop(0)
     return merged, order, sources
 
 

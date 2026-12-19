@@ -1117,7 +1117,7 @@ def test_include_diamond_is_applied_once(tmp_path: Path):
         tmp_path,
         'include = ["a.toml", "b.toml"]\n',
         **{
-            "a.toml": '[targets.hal]\ninclude = ["common.toml"]\nnative_access = true\n[a]\nx = 1\n[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n',
+            "a.toml": 'include = ["common.toml"]\n[targets.hal]\nnative_access = true\n[a]\nx = 1\n[clients.ci]\ntoken = "abc"\ntargets = ["hal"]\n',
             "b.toml": 'include = ["common.toml"]\n[b]\ny = 2\n',
             "common.toml": 'transport = "direct"\nuser = "agent"\nhost_key_sha256 = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789"\nnative_access = true\n',
         },
@@ -1130,6 +1130,29 @@ def test_include_diamond_is_applied_once(tmp_path: Path):
         str(tmp_path / "b.toml"),
     )
     assert cfg.include_paths.count(str(tmp_path / "common.toml")) == 1
+
+
+def test_include_nested_files_use_first_seen_preorder(tmp_path: Path):
+    from compute_mcp.config import _load_toml_files
+
+    entry = _write_include_tree(
+        tmp_path,
+        'include = ["a.toml", "b.toml"]\n',
+        **{
+            "a.toml": 'include = ["c.toml"]\n[x]\na = 1\n',
+            "b.toml": "[y]\nb = 2\n",
+            "c.toml": "[z]\nc = 3\n",
+        },
+    )
+    merged, ordered, _sources = _load_toml_files(entry)
+    assert ordered == [
+        tmp_path / "a.toml",
+        tmp_path / "c.toml",
+        tmp_path / "b.toml",
+    ]
+    assert merged["x"]["a"] == 1
+    assert merged["y"]["b"] == 2
+    assert merged["z"]["c"] == 3
 
 
 def test_no_include_yields_empty_include_paths(tmp_path: Path):
@@ -1248,6 +1271,14 @@ def test_allocation_max_nodes_must_be_positive():
         parse_config(base_raw(allocation={"max-nodes": 0}))
     with pytest.raises(ConfigError, match="positive integer"):
         parse_config(base_raw(allocation={"default-gpus": True}))
+    assert (
+        parse_config(base_raw(allocation={"max-nodes": 100000}))
+        .targets["hal"]
+        .allocation.max_nodes
+        == 100000
+    )
+    with pytest.raises(ConfigError, match="must not exceed 100000"):
+        parse_config(base_raw(allocation={"max-nodes": 100001}))
 
 
 def test_allocation_unknown_key_rejected():

@@ -298,6 +298,9 @@ def test_multi_node_honors_explicit_full_mode():
 
 
 def test_max_nodes_ceiling_enforced():
+    with pytest.raises(ConfigError, match="must not exceed 100000"):
+        AllocationConfig(max_nodes=100001)
+    assert AllocationConfig(max_nodes=100000).max_nodes == 100000
     target = make_target(node=ROSI_NODE, alloc=AllocationConfig(max_nodes=2))
     compute_plan(target, {"nodes": 2})
     with pytest.raises(ConfigError, match="exceed max-nodes"):

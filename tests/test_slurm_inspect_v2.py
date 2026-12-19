@@ -971,21 +971,47 @@ async def test_qe04_duplicate_physical_aliases_reject_ambiguous_selector_never_u
     }
 
     calls = len(transport.calls)
-    for principal, operation in (
-        ("alpaka", "discover_partitions"),
-        ("restricted", "discover_partitions"),
-        ("alpaka", "own_associations"),
-    ):
-        with pytest.raises(PlanInvalid) as ambiguous:
-            await env.service.inspect(
-                env.snapshot,
-                principal,
-                "rosi",
-                operation,
-                partition="gpu-v100-int",
-                now=clock.now(),
-            )
-        assert ambiguous.value.code == "plan_invalid"
+    # Alpaka sees both aliases of the physical partition, so the physical
+    # selector stays ambiguous for it.
+    with pytest.raises(PlanInvalid) as ambiguous:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "discover_partitions",
+            partition="gpu-v100-int",
+            now=clock.now(),
+        )
+    assert ambiguous.value.code == "plan_invalid"
+    assert len(transport.calls) == calls
+    # Restricted sees only q-v100, so its visible alias set resolves uniquely.
+    restricted_physical = await env.service.inspect(
+        env.snapshot,
+        "restricted",
+        "rosi",
+        "discover_partitions",
+        partition="gpu-v100-int",
+        now=clock.now(),
+    )
+    restricted_single = rows_by_partition(restricted_physical.rows)["gpu-v100-int"]
+    assert restricted_single["queues"] == ["q-v100"]
+    assert set(restricted_physical.selection["queues"]) == {"q-v100"}
+    assert "q-v100-b" not in json.dumps(
+        restricted_physical.to_dict(), sort_keys=True
+    )
+    assert len(transport.calls) == calls + 1
+    # Association discovery is scoped to aliases granting associations (only
+    # "next"); the unpermitted partition is simply absent, not ambiguous.
+    with pytest.raises(PolicyError) as no_assoc_phys:
+        await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "own_associations",
+            partition="gpu-v100-int",
+            now=clock.now(),
+        )
+    assert no_assoc_phys.value.code == "not_found"
     with pytest.raises(PolicyError) as no_assoc:
         await env.service.inspect(
             env.snapshot,
@@ -996,7 +1022,7 @@ async def test_qe04_duplicate_physical_aliases_reject_ambiguous_selector_never_u
             now=clock.now(),
         )
     assert no_assoc.value.code == "operation_denied"
-    assert len(transport.calls) == calls
+    assert len(transport.calls) == calls + 1
 
     # A logical alias resolves without unioning the other alias's metadata.
     for alias, expected_envs in (

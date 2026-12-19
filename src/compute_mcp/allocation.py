@@ -41,6 +41,7 @@ from typing import Any, Mapping
 from .config import (
     ALLOCATION_MODES,
     MAPPING_VOCABULARY,
+    MAX_ALLOCATION_NODES,
     MAX_POLICY_COUNT,
     MAX_POLICY_MEMORY_MIB,
     MAX_POLICY_MINUTES,
@@ -64,9 +65,6 @@ PROTOCOL_OPTIONS = ("parsable", "quiet", "wrap")
 
 #: ``--set`` keys accepted by :func:`compute_plan`.
 OVERRIDE_KEYS = ("nodes", "gpus-per-node", "cpus-per-node", "mem-per-node", "mode")
-
-#: Absolute node-count ceiling shared with the typed helper and provisioner.
-MAX_ALLOCATION_NODES = 100000
 
 #: Default keys merged by :func:`merge_plan_defaults`.  Walltime is resolved
 #: separately by the policy layer; a ``walltime`` entry in a defaults mapping

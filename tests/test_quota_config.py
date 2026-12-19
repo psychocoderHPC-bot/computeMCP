@@ -987,21 +987,22 @@ def test_qe22_v2_split_include_aliases_dotted_access_wildcard_and_no_secrets(
     assert not ci2.may_use_queue_environment(
         "rosi", "gpu-v100-alt", "development"
     )
-    # Physical selector is ambiguous across the two aliases; client must name
-    # the logical alias rather than union grants.
+    # Physical selector is ambiguous across the two aliases, but filtering to
+    # the client's permitted/visible aliases leaves a unique resolution.
     from compute_mcp.slurm_policy import PlanInvalid, resolve_partition_selector
 
     with pytest.raises(PlanInvalid):
+        resolve_partition_selector(
+            loaded.policy_snapshot.targets["rosi"], physical
+        )
+    assert (
         resolve_partition_selector(
             loaded.policy_snapshot.targets["rosi"],
             physical,
             permitted_queues=frozenset({"gpu-v100"}),
         )
-    # Even a client granted one alias cannot resolve via the physical name.
-    with pytest.raises(PolicyError):
-        _resolve_v2_preview(
-            loaded.policy_snapshot, "ci2", physical, "development"
-        )
+        == "gpu-v100"
+    )
     # The logical alias still resolves for the granted environment.
     plan = _resolve_v2_preview(
         loaded.policy_snapshot, "ci2", "gpu-v100", "development"

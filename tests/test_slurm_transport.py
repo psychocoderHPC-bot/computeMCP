@@ -1148,6 +1148,60 @@ async def test_t04_bundle_manifest_revision_and_fixed_helper_path():
     assert "cluster" not in payload["filters"]
 
 
+async def test_transport_inspect_honors_manifest_inspect_kinds_and_empty_fails_closed(
+    tmp_path,
+):
+    import dataclasses
+
+    manifest = load_bundle_manifest("computemcp-slurm")
+    target = _target(tmp_path)
+    calls: list[dict] = []
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        calls.append(json.loads(bytes(stdin).decode("utf-8")))
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=_ok_response(code="ok", records=[], remote_cost=1),
+            stderr=b"",
+        )
+
+    restricted = dataclasses.replace(manifest, inspect_kinds=("partitions",))
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+        manifest=restricted,
+    )
+    # Generic INSPECT no longer widens an explicit restricted list.
+    denied = await client.inspect(
+        target, _inspect("restricted-jobs", kind="jobs")
+    )
+    assert denied.status == "unsupported"
+    assert denied.code == "unsupported_kind"
+    assert calls == []
+    allowed = await client.inspect(
+        target, _inspect("restricted-partitions", kind="partitions")
+    )
+    assert allowed.status == "ok"
+    assert [payload["kind"] for payload in calls] == ["partitions"]
+
+    empty = dataclasses.replace(manifest, inspect_kinds=())
+    empty_client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+        manifest=empty,
+    )
+    blocked = await empty_client.inspect(
+        target, _inspect("empty-partitions", kind="partitions")
+    )
+    assert blocked.status == "unavailable"
+    assert blocked.code == "unsupported_capability"
+    assert [payload["kind"] for payload in calls] == ["partitions"]
+
+
 async def test_inspect_filters_cluster_payload_validation(tmp_path):
     captured: list[dict] = []
 

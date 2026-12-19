@@ -41,6 +41,7 @@ from compute_mcp.slurm_policy import (
     StubQueue,
     deployment_digest_for,
     deployment_identity_for,
+    effective_pool_limits,
     effective_queue_max_jobs,
     effective_target_max_jobs,
     environment_limit,
@@ -1465,6 +1466,15 @@ def test_v2_recipe_precedence_no_synthetic_targets_and_target_pin_not_inherited(
 
 
 def test_v2_allocation_defaults_validation_clean_artifacts_and_gpu_clearing():
+    # Target and queue-local allocation.max-nodes share the absolute ceiling.
+    raw = _v2_raw()
+    raw["targets"]["site"]["allocation"]["max-nodes"] = 100001
+    with pytest.raises(ConfigError, match="must not exceed 100000"):
+        parse_config(raw)
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["allocation"] = {"max-nodes": 100001}
+    with pytest.raises(ConfigError, match="must not exceed 100000"):
+        parse_config(raw)
     # Allocation layer validation rejects inconsistent multi-node partial defaults.
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["environments"]["dev"].update(
@@ -1732,6 +1742,50 @@ def test_v2_client_access_limits_inheritance_stubs_and_environment_limits():
         "max-total-memory": 256000,
         "max-active-jobs": 2,
     }
+
+
+def test_v2_client_resource_limits_partition_cap_effective_min_and_visible_alias():
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1-alt"] = copy.deepcopy(
+        raw["targets"]["site"]["queues"]["q1"]
+    )
+    raw["targets"]["site"]["queues"]["q1-alt"]["environments"]["dev"][
+        "host_key_sha256"
+    ] = PIN_C
+    raw["targets"]["site"]["queues"]["q1-alt"]["default-environment"] = "dev"
+    raw["clients"]["ci"]["resource_limits"] = {
+        "pool": {"max-total-gpus": 8, "max-active-jobs": 4}
+    }
+    raw["resource_pools"]["pool"]["partitions"] = {
+        "p1": {"max-total-gpus": 4, "max-active-jobs": 2}
+    }
+    config = parse_config(raw)
+    policy = config.policy_snapshot.targets["site"]
+    assert policy.queues["q1"].partition == policy.queues["q1-alt"].partition
+    # Both aliases visible by default: ambiguous physical selector.
+    with pytest.raises(PlanInvalid):
+        resolve_partition_selector(policy, "p1")
+    # Filtering to one permitted/visible alias resolves it uniquely.
+    assert (
+        resolve_partition_selector(
+            policy, "p1", permitted_queues=frozenset({"q1"})
+        )
+        == "q1"
+    )
+    assert (
+        resolve_partition_selector(
+            policy, "p1", permitted_queues=frozenset({"q1-alt"})
+        )
+        == "q1-alt"
+    )
+    # Client limits above a partition cap load successfully and are clamped by
+    # the documented effective min across pool maximum, partition cap and
+    # client resource_limits.
+    client_policy = config.policy_snapshot.clients["ci"]
+    pool = config.policy_snapshot.pools["pool"]
+    effective = effective_pool_limits(pool, client_policy, "p1")
+    assert effective.max_total_gpus == 4
+    assert effective.max_active_jobs == 2
 
 
 def test_v2_append_client_resource_limits_accepts_memory_strings_and_caps(
