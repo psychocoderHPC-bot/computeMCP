@@ -2752,3 +2752,208 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
     finally:
         await env.gw.stop()
         await env.harness.close()
+
+
+class _LocalSessionProcess:
+    def __init__(self):
+        self._closed = asyncio.Event()
+        self._stdout_wait = asyncio.Event()
+        self.terminated = 0
+        self.written = []
+        self.sizes = []
+        self.exit_status = None
+
+    @property
+    def stdout(self):
+        return self
+
+    async def read(self, size=-1):
+        await self._stdout_wait.wait()
+        return b""
+
+    @property
+    def stdin(self):
+        return self
+
+    def write(self, data):
+        self.written.append(bytes(data))
+
+    @property
+    def channel(self):
+        return self
+
+    def change_terminal_size(self, columns, rows):
+        self.sizes.append((columns, rows))
+
+    def terminate(self):
+        self.terminated += 1
+        self._closed.set()
+        self._stdout_wait.set()
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+
+async def test_paused_session_create_revocation_during_backend_create(
+    tmp_path,
+):
+    env = await open_managed_gateway(tmp_path)
+    client = await managed_client(env.gw)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    processes = []
+
+    async def fake_create_session(conn, cwd, columns, rows):
+        process = _LocalSessionProcess()
+        processes.append(process)
+        entered.set()
+        await release.wait()
+        return process
+
+    async def fake_job_provider(name, job_id):
+        assert job_id == shared_id
+        return env.gw.config.targets[name], object()
+
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/shared", headers=auth("tok-a"), json={}
+        )
+        assert resp.status == 200, await resp.text()
+        shared_id = (await resp.json())["job_id"]
+        env.gw.backend.create_session = fake_create_session
+        env.gw.sessions.job_provider = fake_job_provider
+        create_task = asyncio.create_task(
+            client.post(
+                "/v1/sessions",
+                headers=auth("tok-a"),
+                json={"target": "rosi"},
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        revoked = managed_raw()
+        revoked["clients"]["A"]["access"]["rosi"].pop("queues", None)
+        revoked["clients"]["A"]["access"]["rosi"].pop("shared-create", None)
+        await env.gw.apply_config(parse_config(revoked))
+        # Target access is retained; only the queue grant was removed.
+        assert "rosi" in env.gw.config.clients["A"].slurm_policy.access
+        release.set()
+        resp = await asyncio.wait_for(create_task, timeout=5)
+        assert resp.status == 404, await resp.text()
+        assert env.gw.sessions.count_for_client("A") == 0
+        assert len(processes) == 1
+        assert processes[0].terminated >= 1
+    finally:
+        release.set()
+        await client.close()
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_session_rechecks_job_grant_after_revocation_and_during_read(
+    tmp_path,
+):
+    from compute_mcp.ssh_backend import ManagedSession
+
+    env = await open_managed_gateway(tmp_path)
+    client = await managed_client(env.gw)
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/shared", headers=auth("tok-a"), json={}
+        )
+        assert resp.status == 200, await resp.text()
+        shared_id = (await resp.json())["job_id"]
+        processes = []
+
+        async def fake_create_session(conn, cwd, columns, rows):
+            process = _LocalSessionProcess()
+            processes.append(process)
+            return process
+
+        async def fake_job_provider(name, job_id):
+            return env.gw.config.targets[name], object()
+
+        env.gw.backend.create_session = fake_create_session
+        env.gw.sessions.job_provider = fake_job_provider
+        resp = await client.post(
+            "/v1/sessions",
+            headers=auth("tok-a"),
+            json={"target": "rosi"},
+        )
+        assert resp.status == 200, await resp.text()
+        session_id = (await resp.json())["session_id"]
+
+        # A waiting read must be denied, not return buffered data, when the
+        # queue grant is revoked while the request is awaiting output.
+        read_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/read",
+                headers=auth("tok-a"),
+                json={"max_bytes": 0, "wait": 2.0},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not read_task.done()
+        revoked = managed_raw()
+        revoked["clients"]["A"]["access"]["rosi"].pop("queues", None)
+        revoked["clients"]["A"]["access"]["rosi"].pop("shared-create", None)
+        await env.gw.apply_config(parse_config(revoked))
+        read_resp = await asyncio.wait_for(read_task, timeout=5)
+        assert read_resp.status == 404, await read_resp.text()
+        assert env.gw.sessions.count_for_client("A") == 0
+
+        # Simulate a session that escaped synchronous detachment: target ACL
+        # is still valid but the shared job queue grant is gone.  Every PTY
+        # operation and the list view must recheck the job authorization.
+        escaped_process = _LocalSessionProcess()
+        escaped = ManagedSession(
+            id="escaped-session",
+            client_id="A",
+            target="rosi",
+            process=escaped_process,
+            created_at=0.0,
+            last_activity=0.0,
+            job_id=shared_id,
+        )
+        env.gw.sessions._sessions[escaped.id] = escaped
+        for method, path, payload in (
+            ("GET", f"/v1/sessions/{escaped.id}", None),
+            (
+                "POST",
+                f"/v1/sessions/{escaped.id}/write",
+                {"data": "echo leaked\n"},
+            ),
+            (
+                "POST",
+                f"/v1/sessions/{escaped.id}/read",
+                {"max_bytes": 0},
+            ),
+            (
+                "POST",
+                f"/v1/sessions/{escaped.id}/resize",
+                {"columns": 80, "rows": 24},
+            ),
+            ("DELETE", f"/v1/sessions/{escaped.id}", None),
+        ):
+            if method == "GET":
+                response = await client.get(path, headers=auth("tok-a"))
+            elif method == "DELETE":
+                response = await client.delete(path, headers=auth("tok-a"))
+            else:
+                response = await client.post(
+                    path, headers=auth("tok-a"), json=payload
+                )
+            assert response.status == 404, (
+                path,
+                response.status,
+                await response.text(),
+            )
+        listed = await client.get("/v1/sessions", headers=auth("tok-a"))
+        assert listed.status == 200
+        assert (await listed.json())["sessions"] == []
+        assert escaped.id in env.gw.sessions._sessions
+        assert escaped_process.written == []
+        assert escaped_process.sizes == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+        await env.harness.close()

@@ -2782,6 +2782,215 @@ def test_rate_limiter_gives_each_principal_a_share_below_pool_budget(tmp_path):
     assert limited.consume("pool", "B", "inspections", 1, now=100.0).allowed is False
 
 
+def _fair_snapshot(limit: int = 4):
+    raw = v2_raw()
+    raw["resource_pools"]["pool"]["max-inspections-per-minute"] = limit
+    _, snapshot = snapshot_for(raw)
+    return snapshot
+
+
+def test_rate_limiter_waiting_principal_survives_boundary_and_is_served(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(4)
+    root = tmp_path / "state"
+    limiter = jobs.RateLimiter(root, snapshot)
+    # A alone uses the full configured allowance.
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    denied_b = limiter.consume("pool", "B", "inspections", 1, now=100.0)
+    assert denied_b.allowed is False
+    assert denied_b.retry_after == 60
+
+    # Waiting state is durable across a process restart.
+    restarted = jobs.RateLimiter(root, snapshot)
+    boundary_results = [
+        restarted.consume("pool", "A", "inspections", 1, now=160.0).allowed
+        for _ in range(4)
+    ]
+    assert sum(boundary_results) == 2
+    # B is prioritized and served in the new window instead of being starved.
+    assert restarted.consume(
+        "pool", "B", "inspections", 1, now=160.0
+    ).allowed
+    # Aggregate cap still holds after B is served.
+    assert restarted.consume(
+        "pool", "B", "inspections", 1, now=160.0
+    ).allowed
+    denied_c = restarted.consume("pool", "C", "inspections", 1, now=160.0)
+    assert denied_c.allowed is False
+    assert denied_c.retry_after == 60
+
+
+def test_rate_limiter_repeated_boundary_fairness_and_waiting_expiry(tmp_path):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    # Boundary 1 and boundary 2 both keep A below the full budget while B is
+    # still waiting (B was denied at t=100 and waiting persists across them).
+    for boundary in (160.0, 220.0):
+        allowed = sum(
+            limiter.consume(
+                "pool", "A", "inspections", 1, now=boundary
+            ).allowed
+            for _ in range(4)
+        )
+        assert allowed == 2, boundary
+    # Once B's waiting entry expires (denied t=100 + waiting_seconds=180),
+    # a lone A can again use the full configured allowance.
+    expiry_time = 100.0 + limiter.waiting_seconds + 1.0
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=expiry_time
+        ).allowed
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=expiry_time
+    ).allowed
+
+
+def test_rate_limiter_no_waiting_lone_principal_keeps_full_limit(tmp_path):
+    snapshot = _fair_snapshot(4)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    denied = limiter.consume("pool", "A", "inspections", 1, now=100.0)
+    assert denied.allowed is False
+    assert denied.retry_after == 60
+    # Restart and crossing the boundary: A is the only principal and is not
+    # constrained by a phantom waiting principal.
+    restarted = jobs.RateLimiter(tmp_path / "state", snapshot)
+    for _ in range(4):
+        assert restarted.consume(
+            "pool", "A", "inspections", 1, now=161.0
+        ).allowed
+
+
+def test_rate_limiter_limit_one_waiting_queue_order_without_starvation(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(1)
+    limiter = jobs.RateLimiter(tmp_path / "state", snapshot)
+    assert limiter.consume(
+        "pool", "A", "inspections", 1, now=100.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    # At the boundary A cannot jump the waiting queue even if A is denied and
+    # immediately retries; the older denied principal B is served first.
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=160.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=160.0
+    ).allowed
+    assert limiter.consume(
+        "pool", "B", "inspections", 1, now=160.0
+    ).allowed
+    assert not limiter.consume(
+        "pool", "A", "inspections", 1, now=160.0
+    ).allowed
+    # A is still durably waiting and is served on the next boundary.
+    assert limiter.consume(
+        "pool", "A", "inspections", 1, now=221.0
+    ).allowed
+
+
+def test_rate_limiter_waiting_state_bounded_and_multi_principal_share(
+    tmp_path,
+):
+    snapshot = _fair_snapshot(4)
+    root = tmp_path / "state"
+    limiter = jobs.RateLimiter(root, snapshot)
+    # Fill the window with one event per principal from a bounded set.
+    assert limiter.consume("pool", "A", "inspections", 1, now=100.0).allowed
+    assert limiter.consume("pool", "B", "inspections", 1, now=100.0).allowed
+    assert limiter.consume("pool", "C", "inspections", 1, now=100.0).allowed
+    # A fourth principal fills the aggregate cap.
+    assert limiter.consume("pool", "D", "inspections", 1, now=100.0).allowed
+    denied = limiter.consume("pool", "E", "inspections", 1, now=100.0)
+    assert denied.allowed is False
+    state = json.loads(limiter.state_path("pool").read_text(encoding="utf-8"))
+    waiting = state.get("waiting", [])
+    assert any(
+        entry["principal"] == "E" and entry["bucket"] == "inspections"
+        for entry in waiting
+    )
+    # Many distinct denied principals stay bounded by the per-bucket cap.
+    for index in range(jobs.RATE_WAITING_MAX_PER_BUCKET + 20):
+        principal = f"P{index:04d}"
+        assert not limiter.consume(
+            "pool", principal, "inspections", 1, now=100.0
+        ).allowed
+    state = json.loads(limiter.state_path("pool").read_text(encoding="utf-8"))
+    waiting = [
+        entry
+        for entry in state.get("waiting", [])
+        if entry["bucket"] == "inspections"
+    ]
+    assert len(waiting) <= jobs.RATE_WAITING_MAX_PER_BUCKET
+    # Dynamic share: with A, B, C, D active a new window splits the budget and
+    # the aggregate cap remains exactly 4.
+    restarted = jobs.RateLimiter(root, snapshot)
+    first = sum(
+        1
+        for principal in ("A", "B", "C", "D")
+        if restarted.consume(
+            "pool", principal, "inspections", 1, now=500.0
+        ).allowed
+    )
+    assert first == 4
+    assert not restarted.consume(
+        "pool", "A", "inspections", 1, now=500.0
+    ).allowed
+
+
+def test_rate_limiter_waiting_boundary_concurrency(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    snapshot = _fair_snapshot(4)
+    root = tmp_path / "state"
+    limiter = jobs.RateLimiter(root, snapshot)
+    for _ in range(4):
+        assert limiter.consume(
+            "pool", "A", "inspections", 1, now=100.0
+        ).allowed
+    assert not limiter.consume(
+        "pool", "B", "inspections", 1, now=100.0
+    ).allowed
+    barrier = threading.Barrier(8)
+    principals = ["A"] * 4 + ["B"] * 4
+
+    def worker(principal: str) -> bool:
+        local = jobs.RateLimiter(root, snapshot)
+        barrier.wait(timeout=10)
+        return local.consume(
+            "pool", principal, "inspections", 1, now=160.0
+        ).allowed
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, principals))
+    assert sum(results) == 4
+    assert sum(
+        result for principal, result in zip(principals, results)
+        if principal == "A"
+    ) <= 2
+    assert sum(
+        result for principal, result in zip(principals, results)
+        if principal == "B"
+    ) <= 2
+
+
 def test_corrupt_store_scope_uses_surviving_target_and_pool(tmp_path):
     _, snapshot = snapshot_for(v2_raw())
     store = JobStore(tmp_path / "state")

@@ -1498,9 +1498,20 @@ def _cmd_scancel(state_dir, argv):
     options, positional = _parse_options(
         args,
         frozenset(
-            {"user", "name", "state", "signal", "account", "qos", "partition", "nodelist"}
+            {
+                "user",
+                "name",
+                "state",
+                "signal",
+                "account",
+                "qos",
+                "partition",
+                "nodelist",
+                "clusters",
+                "cluster",
+            }
         ),
-        {"u": "user", "n": "name", "t": "state", "s": "signal"},
+        {"u": "user", "n": "name", "t": "state", "s": "signal", "M": "clusters"},
     )
     ids = set()
     for item in positional:
@@ -1511,6 +1522,12 @@ def _cmd_scancel(state_dir, argv):
     user = _last(options, "user")
     name = _last(options, "name")
     state_filter = _last(options, "state")
+    clusters = _last(options, "clusters") or _last(options, "cluster")
+    selected_clusters = None
+    if clusters:
+        selected_clusters = {
+            part.strip() for part in str(clusters).split(",") if part.strip()
+        }
     selected_states = None
     if state_filter:
         selected_states = {
@@ -1521,8 +1538,17 @@ def _cmd_scancel(state_dir, argv):
 
     cancelled = []
     with _transaction(state_dir) as state:
+        default_cluster = str(state.get("cluster", _cluster()))
         for key, job in state["jobs"].items():
             if ids and key not in ids:
+                continue
+            job_cluster = job.get("cluster")
+            if job_cluster is None:
+                job_cluster = default_cluster
+            if (
+                selected_clusters is not None
+                and str(job_cluster) not in selected_clusters
+            ):
                 continue
             if user is not None and job.get("user") != str(user):
                 continue
@@ -1538,7 +1564,10 @@ def _cmd_scancel(state_dir, argv):
             job["updated_at"] = stamp
             cancelled.append(job.get("id"))
 
-    if ids and not cancelled and user is None and name is None and state_filter is None:
+    if ids and not cancelled and (
+        user is None and name is None and state_filter is None
+        or selected_clusters is not None
+    ):
         _append_log(
             state_dir,
             "scancel",
@@ -1547,6 +1576,7 @@ def _cmd_scancel(state_dir, argv):
             exit_code=1,
             error="no matching job",
             requested=sorted(ids),
+            clusters=sorted(selected_clusters) if selected_clusters else None,
         )
         sys.stderr.write(
             "scancel: error: Invalid job id specification %s\n"
@@ -1561,6 +1591,7 @@ def _cmd_scancel(state_dir, argv):
         result="ok",
         exit_code=0,
         cancelled=cancelled,
+        clusters=sorted(selected_clusters) if selected_clusters else None,
     )
     return 0
 

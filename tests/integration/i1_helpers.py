@@ -1235,6 +1235,7 @@ class StubSlurmTransport:
         self.submissions = 0
         self.cancels = 0
         self.observed = 0
+        self.observe_calls: list[dict[str, Any]] = []
 
     def capabilities(self, target=None):
         return {
@@ -1330,9 +1331,15 @@ class StubSlurmTransport:
         settings=None,
         settings_path=None,
         timeout_s=None,
+        cluster: str | None = None,
         timeout=None,
     ):
         self.submissions += 1
+        resolved_cluster = (
+            cluster
+            if isinstance(cluster, str) and cluster.strip()
+            else self.cluster
+        )
         self._append(
             {
                 "target": getattr(target, "name", str(target)),
@@ -1341,6 +1348,7 @@ class StubSlurmTransport:
                 "plan_digest": getattr(plan, "plan_digest", None),
                 "settings": dict(settings) if settings else None,
                 "settings_path": settings_path,
+                "cluster": cluster,
             }
         )
         return RemoteResult(
@@ -1349,7 +1357,7 @@ class StubSlurmTransport:
             records=(
                 {
                     "scheduler_id": self.scheduler_id,
-                    "cluster": self.cluster,
+                    "cluster": resolved_cluster,
                     "managed_job_id": managed_job_id,
                 },
             ),
@@ -1370,9 +1378,23 @@ class StubSlurmTransport:
         partition=None,
         cluster=None,
         site_user=None,
+        accounting_lookback_seconds: int | None = None,
         timeout=None,
     ):
         self.observed += 1
+        self.observe_calls.append(
+            {
+                "request_id": request_id,
+                "managed_job_id": managed_job_id,
+                "scheduler_id": scheduler_id,
+                "plan_digest": plan_digest,
+                "correlation_token": correlation_token,
+                "partition": partition,
+                "cluster": cluster,
+                "site_user": site_user,
+                "accounting_lookback_seconds": accounting_lookback_seconds,
+            }
+        )
         row = {
             "source": "squeue",
             "scheduler_id": scheduler_id or self.scheduler_id,
@@ -1543,6 +1565,7 @@ class StubSlurmTransport:
                 managed_job_id=request.managed_job_id or "job",
                 correlation_token=request.correlation_token or "tok",
                 request_id=request.request_id,
+                cluster=request.cluster,
             )
         if request.op == "OBSERVE":
             return await self.observe_job(
@@ -1554,6 +1577,9 @@ class StubSlurmTransport:
                 partition=request.partition,
                 cluster=request.cluster,
                 site_user=request.site_user,
+                accounting_lookback_seconds=getattr(
+                    request, "accounting_lookback_seconds", None
+                ),
             )
         return await self.cancel_job(
             target,

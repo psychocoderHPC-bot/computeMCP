@@ -32,6 +32,9 @@ JobConnectionProvider = Callable[
 # (target name, job_id) -> authorized.  Must return False for both an unknown id
 # and an id owned by another client, and runs before any connection I/O.
 JobAuthorizer = Callable[[str, str], Awaitable[bool]]
+# Revalidates current target and job/queue authorization before an operation;
+# raises JobAccessError (or SessionNotFound) when revoked.
+AccessRecheck = Callable[[], Awaitable[None]]
 
 
 class SessionError(RuntimeError):
@@ -201,6 +204,21 @@ class SessionManager:
         if not allowed:
             raise JobAccessError()
 
+    async def _recheck_operation(
+        self, session: ManagedSession, recheck: AccessRecheck | None
+    ) -> None:
+        if recheck is not None:
+            await recheck()
+        elif session.job_id is not None:
+            await self._authorize_job(session.target, session.job_id)
+
+    @staticmethod
+    async def _discard_process(process: asyncssh.SSHClientProcess) -> None:
+        with contextlib.suppress(BaseException):
+            process.terminate()
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(process.wait_closed(), timeout=3)
+
     async def create(
         self,
         client_id: str,
@@ -210,6 +228,7 @@ class SessionManager:
         rows: int,
         *,
         job_id: str | None = None,
+        recheck: AccessRecheck | None = None,
     ) -> ManagedSession:
         if len(self._client_sessions(client_id)) >= self.config.max_per_client:
             raise SessionLimitError("per-client session limit reached")
@@ -228,8 +247,11 @@ class SessionManager:
                     "job-scoped session requested but no job provider is configured"
                 )
             await self._authorize_job(target.name, job_id)
+        if recheck is not None:
+            await recheck()
 
         dedicated_conn = None
+        process = None
         try:
             if job_id is not None:
                 _, conn = await self.job_provider(target.name, job_id)
@@ -239,9 +261,24 @@ class SessionManager:
             else:
                 _, conn = await self.provider(target.name)
             process = await self.backend.create_session(conn, cwd, columns, rows)
-        except Exception:
+            # Revalidate target and job/queue authorization after the awaits
+            # and before publishing the session.  A config reload may revoke
+            # the client while the backend is creating the PTY.
+            try:
+                if recheck is not None:
+                    await recheck()
+                if job_id is not None:
+                    await self._authorize_job(target.name, job_id)
+            except BaseException:
+                await self._discard_process(process)
+                process = None
+                raise
+        except BaseException:
             if dedicated_conn is not None:
-                await self.backend.close_connection(dedicated_conn)
+                conn = dedicated_conn
+                dedicated_conn = None
+                with contextlib.suppress(BaseException):
+                    await self.backend.close_connection(conn)
             raise
         now = time.time()
         session_id = secrets.token_urlsafe(18)
@@ -285,8 +322,20 @@ class SessionManager:
     async def close_all_for_client(self, client_id: str, reason: str = "admin") -> int:
         return await self.revoke_clients([client_id], reason=reason)
 
-    async def write(self, session_id: str, client_id: str, data: str | bytes) -> int:
+    async def write(
+        self,
+        session_id: str,
+        client_id: str,
+        data: str | bytes,
+        *,
+        recheck: AccessRecheck | None = None,
+    ) -> int:
         session = self._get(session_id, client_id)
+        if session.closed:
+            raise SessionError("session is closed")
+        await self._recheck_operation(session, recheck)
+        if self._sessions.get(session_id) is not session:
+            raise SessionNotFound(session_id)
         if session.closed:
             raise SessionError("session is closed")
         payload = data.encode() if isinstance(data, str) else data
@@ -300,8 +349,13 @@ class SessionManager:
         client_id: str,
         max_bytes: int,
         wait: float = 0.0,
+        *,
+        recheck: AccessRecheck | None = None,
     ) -> dict:
         session = self._get(session_id, client_id)
+        await self._recheck_operation(session, recheck)
+        if self._sessions.get(session_id) is not session:
+            raise SessionNotFound(session_id)
         session.last_activity = time.time()
         if wait > 0:
             # Block until there is new output, the session closes, or timeout,
@@ -314,6 +368,12 @@ class SessionManager:
                 and time.monotonic() < deadline
             ):
                 await asyncio.sleep(0.1)
+        # Revalidate after any wait before returning/draining buffered output:
+        # a revocation during the wait detaches the session and must not leak
+        # already-buffered data.
+        await self._recheck_operation(session, recheck)
+        if self._sessions.get(session_id) is not session:
+            raise SessionNotFound(session_id)
         buf = session.output_buffer
         if max_bytes <= 0:
             chunk = bytes(buf)
@@ -330,19 +390,41 @@ class SessionManager:
             "buffered_bytes": len(buf),
         }
 
-    async def resize(self, session_id: str, client_id: str, columns: int, rows: int) -> None:
+    async def resize(
+        self,
+        session_id: str,
+        client_id: str,
+        columns: int,
+        rows: int,
+        *,
+        recheck: AccessRecheck | None = None,
+    ) -> None:
         session = self._get(session_id, client_id)
         if not (1 <= columns <= 1000) or not (1 <= rows <= 1000):
             raise SessionError("invalid terminal size")
+        await self._recheck_operation(session, recheck)
+        if self._sessions.get(session_id) is not session:
+            raise SessionNotFound(session_id)
         session.process.channel.change_terminal_size(columns, rows)
         session.last_activity = time.time()
 
-    async def close(self, session_id: str, owner: str | None, reason: str = "closed") -> None:
+    async def close(
+        self,
+        session_id: str,
+        owner: str | None,
+        reason: str = "closed",
+        *,
+        recheck: AccessRecheck | None = None,
+    ) -> None:
         session = self._sessions.get(session_id)
         if session is None:
             raise SessionNotFound(session_id)
         if owner is not None and session.client_id != owner:
             raise SessionForbidden(session_id)
+        if recheck is not None:
+            await recheck()
+        if self._sessions.get(session_id) is not session:
+            raise SessionNotFound(session_id)
         closed_session, reader = self._detach_session(session_id)
         await self._finish_session_close(closed_session, reader, reason)
 

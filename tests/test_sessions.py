@@ -149,8 +149,9 @@ async def test_job_id_is_forwarded_and_recorded():
     assert session.job_id == "A"
     assert harness.job_calls == [("slurm", "A")]
     assert harness.provider_calls == []
-    # Authorization runs before the connection provider.
-    assert harness.authorize_calls == [("slurm", "A")]
+    # Authorization runs before the connection provider and is revalidated
+    # after the backend PTY creation before the session is published.
+    assert harness.authorize_calls == [("slurm", "A"), ("slurm", "A")]
     public = harness.manager.list("c")
     assert public and public[0]["job_id"] == "A"
     await _cleanup(harness)
@@ -230,3 +231,100 @@ async def test_close_for_job_is_idempotent_and_target_wide_close_still_works():
     await harness.manager.close_for_target("slurm", reason="route lost")
     assert harness.manager._sessions == {}
     assert session_b.process.terminated == 1
+
+async def test_paused_create_rechecks_authorization_and_cleans_up():
+    harness = Harness()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_create = harness.backend.create_session
+
+    async def paused_create(conn, cwd, columns, rows):
+        entered.set()
+        await release.wait()
+        return await original_create(conn, cwd, columns, rows)
+
+    harness.backend.create_session = paused_create
+    allowed = {"value": True}
+
+    async def authorizer(target, job_id):
+        harness.authorize_calls.append((target, job_id))
+        return allowed["value"]
+
+    harness.manager.job_authorizer = authorizer
+    task = asyncio.create_task(harness.create(job_id="A"))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    allowed["value"] = False
+    release.set()
+    with pytest.raises(JobAccessError):
+        await asyncio.wait_for(task, timeout=5)
+    assert harness.manager._sessions == {}
+    assert harness.manager._readers == {}
+    assert len(harness.backend.created) == 1
+    process = harness.backend.created[0][4]
+    assert process.terminated == 1
+    assert harness.authorize_calls == [("slurm", "A"), ("slurm", "A")]
+
+
+async def test_paused_create_recheck_callback_cleanup_on_revocation():
+    harness = Harness()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_create = harness.backend.create_session
+
+    async def paused_create(conn, cwd, columns, rows):
+        entered.set()
+        await release.wait()
+        return await original_create(conn, cwd, columns, rows)
+
+    harness.backend.create_session = paused_create
+    allowed = {"value": True}
+
+    async def recheck():
+        if not allowed["value"]:
+            raise JobAccessError()
+
+    task = asyncio.create_task(
+        harness.manager.create(
+            "c", harness.target, None, 80, 24, job_id="A", recheck=recheck
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    allowed["value"] = False
+    release.set()
+    with pytest.raises(JobAccessError):
+        await asyncio.wait_for(task, timeout=5)
+    assert harness.manager._sessions == {}
+    process = harness.backend.created[0][4]
+    assert process.terminated == 1
+
+
+async def test_session_operations_recheck_authorization_before_use():
+    harness = Harness()
+    session = await harness.create(job_id="A")
+    allowed = {"value": True}
+
+    async def recheck():
+        if not allowed["value"]:
+            raise JobAccessError()
+
+    allowed["value"] = False
+    with pytest.raises(JobAccessError):
+        await harness.manager.write(
+            session.id, "c", "echo no\n", recheck=recheck
+        )
+    with pytest.raises(JobAccessError):
+        await harness.manager.read(session.id, "c", 0, recheck=recheck)
+    with pytest.raises(JobAccessError):
+        await harness.manager.resize(
+            session.id, "c", 100, 30, recheck=recheck
+        )
+    with pytest.raises(JobAccessError):
+        await harness.manager.close(
+            session.id, owner="c", recheck=recheck
+        )
+    # Denied operations did not mutate, write or detach the session.
+    assert session.id in harness.manager._sessions
+    assert not session.closed
+    assert session.process.stdin.written == []
+    assert session.process.channel.sizes == []
+    await _cleanup(harness)

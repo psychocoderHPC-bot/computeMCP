@@ -213,6 +213,12 @@ def _coerce_preset_parent_chain(value: object) -> tuple[str, ...]:
 RATE_WINDOW_SECONDS = 60
 OPERATOR_RESERVE_PER_POOL_PER_MINUTE = 120
 RATE_BUCKETS = ("submissions", "inspections", "tests")
+#: A denied principal stays in the durable waiting set across window
+#: boundaries long enough to be served in the following rolling window.
+RATE_WAITING_TTL_MULTIPLIER = 3
+#: Bound persisted waiting principals per pool/bucket (oldest expiry evicted)
+#: so repeated denied requests cannot grow the rate state without bound.
+RATE_WAITING_MAX_PER_BUCKET = 128
 OPERATOR_PRINCIPAL = RESERVED_OPERATOR_CLIENT_ID
 OPERATOR_BUCKET = RESERVED_OPERATOR_CLIENT_ID
 
@@ -6198,6 +6204,7 @@ class RateLimiter:
         self._snapshot_lock = threading.RLock()
         self._limits = limits
         self.window_seconds = window_seconds
+        self.waiting_seconds = window_seconds * RATE_WAITING_TTL_MULTIPLIER
         self.operator_reserve = operator_reserve
 
     def set_snapshot(self, snapshot: Any) -> None:
@@ -6241,9 +6248,11 @@ class RateLimiter:
             return getattr(entry, attr, None)
         return None
 
-    def _load_events(self, pool_id: str, path: Path) -> list[dict[str, Any]]:
+    def _load_state(
+        self, pool_id: str, path: Path
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not path.exists():
-            return []
+            return [], []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -6281,18 +6290,122 @@ class RateLimiter:
                     "cost": cost,
                 }
             )
-        return parsed
+        waiting_raw = raw.get("waiting", [])
+        if not isinstance(waiting_raw, list):
+            raise _CorruptRateState()
+        waiting: list[dict[str, Any]] = []
+        for entry in waiting_raw:
+            if not isinstance(entry, dict):
+                raise _CorruptRateState()
+            until = entry.get("until")
+            since = entry.get("since", 0.0)
+            principal = entry.get("principal")
+            bucket = entry.get("bucket")
+            if (
+                isinstance(until, bool)
+                or not isinstance(until, (int, float))
+                or not math.isfinite(float(until))
+            ):
+                raise _CorruptRateState()
+            if (
+                isinstance(since, bool)
+                or not isinstance(since, (int, float))
+                or not math.isfinite(float(since))
+            ):
+                raise _CorruptRateState()
+            if not isinstance(principal, str) or not principal:
+                raise _CorruptRateState()
+            if bucket not in RATE_BUCKETS:
+                raise _CorruptRateState()
+            waiting.append(
+                {
+                    "principal": principal,
+                    "bucket": bucket,
+                    "until": float(until),
+                    "since": float(since),
+                }
+            )
+        return parsed, waiting
 
-    def _save_events(
-        self, pool_id: str, path: Path, events: list[dict[str, Any]]
+    def _load_events(self, pool_id: str, path: Path) -> list[dict[str, Any]]:
+        return self._load_state(pool_id, path)[0]
+
+    def _save_state(
+        self,
+        pool_id: str,
+        path: Path,
+        events: list[dict[str, Any]],
+        waiting: list[dict[str, Any]],
     ) -> None:
         self.rate_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with contextlib.suppress(OSError):
             os.chmod(self.rate_dir, 0o700)
-        _atomic_write_json(
-            path,
-            {"version": 1, "pool_id": pool_id, "events": events},
-        )
+        payload: dict[str, Any] = {
+            "version": 1,
+            "pool_id": pool_id,
+            "events": events,
+        }
+        if waiting:
+            payload["waiting"] = waiting
+        _atomic_write_json(path, payload)
+
+    def _save_events(
+        self, pool_id: str, path: Path, events: list[dict[str, Any]]
+    ) -> None:
+        self._save_state(pool_id, path, events, [])
+
+    def _update_waiting(
+        self,
+        waiting: list[dict[str, Any]],
+        principal: str,
+        bucket: str,
+        now: float,
+        *,
+        served: bool,
+    ) -> list[dict[str, Any]]:
+        existing_since = None
+        filtered = []
+        for entry in waiting:
+            if (
+                entry["principal"] == principal
+                and entry["bucket"] == bucket
+            ):
+                existing_since = entry.get("since", 0.0)
+                continue
+            filtered.append(entry)
+        if not served:
+            since = float(now) if existing_since is None else float(existing_since)
+            filtered.append(
+                {
+                    "principal": principal,
+                    "bucket": bucket,
+                    "until": float(now) + float(self.waiting_seconds),
+                    "since": since,
+                }
+            )
+            bucket_entries = [
+                entry for entry in filtered if entry["bucket"] == bucket
+            ]
+            excess = len(bucket_entries) - RATE_WAITING_MAX_PER_BUCKET
+            if excess > 0:
+                ordered = sorted(
+                    bucket_entries,
+                    key=lambda entry: (
+                        entry["principal"] == principal,
+                        entry.get("since", entry["until"]),
+                        entry["principal"],
+                    ),
+                )
+                evicted = {
+                    (entry["principal"], entry["bucket"])
+                    for entry in ordered[:excess]
+                }
+                filtered = [
+                    entry
+                    for entry in filtered
+                    if (entry["principal"], entry["bucket"]) not in evicted
+                ]
+        return filtered
 
     def _retry_after_for(
         self,
@@ -6338,7 +6451,7 @@ class RateLimiter:
             raise ValueError("cost must be a positive integer")
         path = self.state_path(pool_id)
         try:
-            events = self._load_events(pool_id, path)
+            events, waiting = self._load_state(pool_id, path)
         except _CorruptRateState:
             return RateDecision(False, None, bucket, cost)
         now_value = float(now)
@@ -6351,9 +6464,10 @@ class RateLimiter:
                 clamped = True
         cutoff = now_value - self.window_seconds
         retained = [entry for entry in events if entry["t"] > cutoff]
+        waiting = [entry for entry in waiting if entry["until"] > now_value]
         if clamped:
             try:
-                self._save_events(pool_id, path, retained)
+                self._save_state(pool_id, path, retained, waiting)
             except OSError:
                 return RateDecision(False, None, bucket, cost)
         policy_snapshot = self._resolve_snapshot(snapshot)
@@ -6379,7 +6493,7 @@ class RateLimiter:
                 }
             )
             try:
-                self._save_events(pool_id, path, retained)
+                self._save_state(pool_id, path, retained, waiting)
             except OSError:
                 return RateDecision(False, None, bucket, cost)
             return RateDecision(True, None, bucket, cost)
@@ -6397,26 +6511,70 @@ class RateLimiter:
             if not operator_principal_allowed(policy_snapshot, entry["principal"])
             and entry["bucket"] == bucket
         ]
-        # A policy snapshot carries a pool-wide budget.  Split that budget
-        # fairly across the principals active in this rolling window so one
-        # client cannot monopolise the pool while another is using it, but a
-        # lone principal can still use the full configured allowance.  The
-        # standalone ``limits=`` mapping used by direct callers keeps one
-        # shared cap for compatibility.
-        if policy_snapshot is not None and limit > 1:
-            active_principals = {
-                entry["principal"]
-                for entry in retained
-                if entry["bucket"] == bucket
-                and not operator_principal_allowed(
-                    policy_snapshot, entry["principal"]
-                )
+        # A policy snapshot (or direct ``limits=`` budget) carries a
+        # pool-wide cap.  Split that budget fairly across the principals
+        # active in this rolling window AND the principals that were denied and
+        # are still waiting for service.  The durable waiting set prevents one
+        # principal from consuming the whole budget at every window boundary
+        # while another principal is denied.  A lone principal with nobody
+        # waiting still uses the full configured allowance, and the aggregate
+        # cap below remains authoritative.
+        waiting_bucket = [
+            entry
+            for entry in waiting
+            if entry["bucket"] == bucket
+            and not operator_principal_allowed(
+                policy_snapshot, entry["principal"]
+            )
+        ]
+        waiting_principals = {
+            entry["principal"] for entry in waiting_bucket
+        }
+        active_principals = {
+            entry["principal"]
+            for entry in retained
+            if entry["bucket"] == bucket
+            and not operator_principal_allowed(
+                policy_snapshot, entry["principal"]
+            )
+        }
+        active_principals |= waiting_principals
+        active_principals.add(principal)
+        share_count = len(active_principals)
+        base_limit = (
+            max(1, (limit + share_count - 1) // share_count)
+            if limit > 1
+            else limit
+        )
+        waiting_since = {
+            entry["principal"]: entry.get("since", entry["until"])
+            for entry in waiting_bucket
+        }
+        if principal in waiting_principals:
+            current_since = waiting_since.get(principal, now_value)
+            older_waiters = {
+                name
+                for name, since in waiting_since.items()
+                if name != principal and since < current_since
             }
-            active_principals.add(principal)
-            share_count = len(active_principals)
-            principal_limit = max(1, (limit + share_count - 1) // share_count)
+            if not older_waiters:
+                # The oldest waiting tier (including simultaneous denials)
+                # keeps its fair share without yielding to newer waiters.
+                principal_limit = base_limit
+            else:
+                # A newer waiter cannot jump ahead of older denied
+                # principals; reserve one unit for each of them.
+                capacity_for_current = max(0, limit - len(older_waiters))
+                principal_limit = min(base_limit, capacity_for_current)
         else:
-            principal_limit = limit
+            waiting_others = waiting_principals - {principal}
+            if waiting_others:
+                # Reserve one unit for every waiting principal when the
+                # configured budget is too small to split evenly.
+                capacity_for_current = max(0, limit - len(waiting_others))
+                principal_limit = min(base_limit, capacity_for_current)
+            else:
+                principal_limit = base_limit
         retry_values: list[int | None] = [
             self._retry_after_for(
                 principal_events, principal_limit, cost, now_value
@@ -6425,7 +6583,25 @@ class RateLimiter:
         ]
         retries = [value for value in retry_values if value is not None]
         if retries:
+            waiting = self._update_waiting(
+                waiting,
+                principal,
+                bucket,
+                now_value,
+                served=False,
+            )
+            try:
+                self._save_state(pool_id, path, retained, waiting)
+            except OSError:
+                return RateDecision(False, None, bucket, cost)
             return RateDecision(False, max(retries), bucket, cost)
+        waiting = self._update_waiting(
+            waiting,
+            principal,
+            bucket,
+            now_value,
+            served=True,
+        )
         retained.append(
             {
                 "t": float(now),
@@ -6435,7 +6611,7 @@ class RateLimiter:
             }
         )
         try:
-            self._save_events(pool_id, path, retained)
+            self._save_state(pool_id, path, retained, waiting)
         except OSError:
             return RateDecision(False, None, bucket, cost)
         return RateDecision(True, None, bucket, cost)

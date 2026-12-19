@@ -3816,8 +3816,16 @@ class Gateway:
         return None, None
 
     @staticmethod
-    def _submit_outcome_cancel_proven(outcome: object) -> bool:
-        """Whether a helper response already reports a proven safe cancel."""
+    def _submit_outcome_cancel_proven(
+        outcome: object, scheduler_id: str | None = None
+    ) -> bool:
+        """Whether a response explicitly proves a safe authoritative cancel.
+
+        Generic ``status=ok`` / ``code=cancel_requested`` / a helper CANCEL
+        row with ``cancel_requested=True`` only means scancel was accepted; it
+        is not terminal proof and never releases the charge.  An explicit
+        ``cancel_unproven is False`` together with proof fields is required.
+        """
         for warning in getattr(outcome, "warnings", ()) or ():
             lowered_warning = str(warning).lower()
             if "cancel" in lowered_warning and any(
@@ -3825,6 +3833,7 @@ class Gateway:
                 for marker in ("unavailable", "fail", "reject", "timeout", "unproven")
             ):
                 return False
+        allowed_proof = ("ok", "success", "cancel_requested", "cancelled", "already_terminal")
         proven = False
         for record in getattr(outcome, "records", ()) or ():
             if not isinstance(record, Mapping):
@@ -3837,37 +3846,41 @@ class Gateway:
                 or record.get("cancel_rejected") is True
             ):
                 return False
+            # Explicit authoritative proof only; missing or generic fields
+            # (including the real helper CANCEL response) stay unproven.
+            if record.get("cancel_unproven") is not False:
+                continue
+            if record.get("cancel_requested") is False:
+                return False
+            record_sid = record.get("scheduler_id")
+            if record_sid is None:
+                record_sid = record.get("slurm_job_id")
+            if (
+                scheduler_id is not None
+                and record_sid is not None
+                and str(record_sid).strip() != str(scheduler_id).strip()
+            ):
+                continue
             status = record.get("cancel_status")
+            code = record.get("cancel_code")
+            status_ok = False
+            code_ok = False
             if isinstance(status, str) and status.strip():
                 lowered = status.strip().lower()
-                if lowered not in (
-                    "ok",
-                    "success",
-                    "cancel_requested",
-                    "cancelled",
-                ):
+                if lowered not in allowed_proof:
                     return False
-                proven = True
-            code = record.get("cancel_code")
+                status_ok = True
             if isinstance(code, str) and code.strip():
                 lowered_code = code.strip().lower()
-                if lowered_code in (
-                    "cancel_requested",
-                    "cancelled",
-                    "already_terminal",
-                    "ok",
-                ):
-                    proven = True
-                else:
+                if lowered_code not in allowed_proof:
                     return False
-            if record.get("cancel_requested") is True:
+                code_ok = True
+            if (
+                record.get("cancel_requested") is True
+                or status_ok
+                or code_ok
+            ):
                 proven = True
-            elif record.get("cancel_requested") is False and proven:
-                return False
-        if str(getattr(outcome, "status", "") or "") == "ok" and str(
-            getattr(outcome, "code", "") or ""
-        ) in ("cancel_requested", "cancelled", "already_terminal"):
-            proven = True
         return proven
 
     async def _cancel_mismatched_submission(
@@ -3935,7 +3948,9 @@ class Gateway:
                 outcome = await outcome
             status = str(getattr(outcome, "status", "") or "")
             code = str(getattr(outcome, "code", "") or "")
-            if status != "ok":
+            if status != "ok" or not self._submit_outcome_cancel_proven(
+                outcome, scheduler_id
+            ):
                 log.warning(
                     "job %s: mismatch cleanup cancel unproven status=%s code=%s",
                     record.job_id,
@@ -3943,13 +3958,6 @@ class Gateway:
                     code,
                 )
                 return False
-            for rec in getattr(outcome, "records", ()) or ():
-                if isinstance(rec, Mapping) and rec.get("cancel_requested") is False:
-                    log.warning(
-                        "job %s: mismatch cleanup cancel did not confirm",
-                        record.job_id,
-                    )
-                    return False
             return True
         except Exception as exc:  # noqa: BLE001 - unproven cancel keeps charge
             log.warning(
@@ -5505,7 +5513,31 @@ class Gateway:
                 text="'job_id' does not match this session's job"
             )
 
-    def _session_for_job_check(
+    def _session_access_recheck(
+        self,
+        client: Client,
+        target: str,
+        job_id: str | None,
+        *,
+        admin: bool = False,
+    ):
+        async def check() -> None:
+            if (
+                target not in self.config.targets
+                or not self._client_may_access_target(client, target)
+            ):
+                raise JobAccessError()
+            if job_id is not None and not (admin and client.is_admin):
+                try:
+                    record = self._authorized_job(client, job_id)
+                except web.HTTPNotFound as exc:
+                    raise JobAccessError() from exc
+                if record.target != target:
+                    raise JobAccessError()
+
+        return check
+
+    async def _session_for_job_check(
         self,
         client: Client,
         request: web.Request,
@@ -5524,6 +5556,15 @@ class Gateway:
         ):
             raise SessionNotFound(request.match_info["session"])
         self._validate_session_job_id(session, self._request_job_id(request, body))
+        if session.job_id is not None and not (admin and client.is_admin):
+            try:
+                record = self._authorized_job(client, session.job_id)
+            except web.HTTPNotFound:
+                raise SessionNotFound(
+                    request.match_info["session"]
+                ) from None
+            if record.target != session.target:
+                raise SessionNotFound(request.match_info["session"])
         return session
 
     def _file_is_job_scoped(self, target_name: str | None) -> bool:
@@ -11533,6 +11574,9 @@ class Gateway:
                 columns=_body_int(body, "columns", default=160),
                 rows=_body_int(body, "rows", default=50),
                 job_id=job_id,
+                recheck=self._session_access_recheck(
+                    client, target.name, job_id
+                ),
             )
         except JobAccessError:
             raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
@@ -11586,15 +11630,33 @@ class Gateway:
                     target, client_filter, job_id=job_id
                 )}
             )
-        return web.json_response(
-            {"sessions": self.sessions.list(
-                client.client_id, target, job_id=job_id
-            )}
-        )
+        visible = []
+        for item in self.sessions.list(
+            client.client_id, target, job_id=job_id
+        ):
+            session_target = item.get("target")
+            session_job = item.get("job_id")
+            if (
+                not isinstance(session_target, str)
+                or session_target not in self.config.targets
+                or not self._client_may_access_target(client, session_target)
+            ):
+                continue
+            if session_job is not None:
+                try:
+                    record = self._authorized_job(client, session_job)
+                except web.HTTPNotFound:
+                    continue
+                if record.target != session_target:
+                    continue
+            visible.append(item)
+        return web.json_response({"sessions": visible})
 
     async def h_session_get(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        session = self._session_for_job_check(client, request, admin=client.is_admin)
+        session = await self._session_for_job_check(
+            client, request, admin=client.is_admin
+        )
         return web.json_response(
             {
                 "session_id": session.id,
@@ -11613,9 +11675,14 @@ class Gateway:
         data = body.get("data", "")
         if not isinstance(data, str):
             raise PolicyError("invalid_request", "'data' must be a string")
-        self._session_for_job_check(client, request, body)
+        session = await self._session_for_job_check(client, request, body)
         written = await self.sessions.write(
-            request.match_info["session"], client.client_id, data
+            request.match_info["session"],
+            client.client_id,
+            data,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response({"written": written})
 
@@ -11628,9 +11695,15 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "'max_bytes' must be non-negative"
             )
-        self._session_for_job_check(client, request, body)
+        session = await self._session_for_job_check(client, request, body)
         result = await self.sessions.read(
-            request.match_info["session"], client.client_id, max_bytes, wait=wait
+            request.match_info["session"],
+            client.client_id,
+            max_bytes,
+            wait=wait,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response(result)
 
@@ -11639,20 +11712,34 @@ class Gateway:
         body = await _read_closed_json(request)
         columns = _body_int(body, "columns", required=True)
         rows = _body_int(body, "rows", required=True)
-        self._session_for_job_check(client, request, body)
+        session = await self._session_for_job_check(client, request, body)
         await self.sessions.resize(
             request.match_info["session"],
             client.client_id,
             columns,
             rows,
+            recheck=self._session_access_recheck(
+                client, session.target, session.job_id
+            ),
         )
         return web.json_response({"resized": True})
 
     async def h_session_delete(self, request: web.Request) -> web.Response:
         client = self._auth(request)
-        self._session_for_job_check(client, request, admin=client.is_admin)
+        session = await self._session_for_job_check(
+            client, request, admin=client.is_admin
+        )
         owner = None if client.is_admin else client.client_id
-        await self.sessions.close(request.match_info["session"], owner=owner)
+        recheck = (
+            None
+            if client.is_admin
+            else self._session_access_recheck(
+                client, session.target, session.job_id
+            )
+        )
+        await self.sessions.close(
+            request.match_info["session"], owner=owner, recheck=recheck
+        )
         return web.json_response({"closed": True})
 
     # -- operator / admin endpoints ---------------------------------------

@@ -4289,7 +4289,25 @@ async def test_scheduler_cluster_mismatch_rejected_at_submit(
         outcome.records[0]["cluster"] = "othercluster"
         return outcome
 
+    async def proven_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="ok",
+            code="cancel_requested",
+            records=[
+                {
+                    "scheduler_id": kwargs["scheduler_id"],
+                    "cluster": kwargs.get("cluster"),
+                    "cancel_requested": True,
+                    "cancel_status": "ok",
+                    "cancel_code": "cancel_requested",
+                    "cancel_unproven": False,
+                }
+            ],
+        )
+
     transport.submit_plan = mismatched_submit
+    transport.cancel_job = proven_cancel
     env = await open_gateway(tmp_path, raw=raw, transport=transport)
     client = await http_client(env.gw, env.gw.create_app())
     try:
@@ -4311,6 +4329,121 @@ async def test_scheduler_cluster_mismatch_rejected_at_submit(
         assert transport.cancel_calls[0]["cluster"] == "othercluster"
         records = env.gw.job_store.scan()
         assert all(record.charged is False for record in records)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_scheduler_cluster_mismatch_generic_cancel_response_keeps_charged(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    original_submit = transport.submit_plan
+
+    async def mismatched_submit(target, plan, **kwargs):
+        outcome = await original_submit(target, plan, **kwargs)
+        outcome.records[0]["cluster"] = "othercluster"
+        return outcome
+
+    async def generic_cancel(target, **kwargs):
+        # Exact shape returned by the real bundled helper CANCEL op: status ok
+        # plus cancel_requested=True is only scancel acceptance, not proof.
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="ok",
+            code="cancel_requested",
+            records=[
+                {
+                    "scheduler_id": kwargs["scheduler_id"],
+                    "cancel_requested": True,
+                }
+            ],
+        )
+
+    transport.submit_plan = mismatched_submit
+    transport.cancel_job = generic_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "mismatch-generic-cancel",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "55555"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert record.state != jobcore.TERMINAL
+        assert len(transport.cancel_calls) == 1
+        assert transport.cancel_calls[0]["cluster"] == "othercluster"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_scheduler_cluster_mismatch_cancel_retry_generic_still_unproven(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    original_submit = transport.submit_plan
+
+    async def mismatched_submit(target, plan, **kwargs):
+        outcome = await original_submit(target, plan, **kwargs)
+        outcome.records[0]["cluster"] = "othercluster"
+        return outcome
+
+    def retry_generic_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        if len(transport.cancel_calls) == 1:
+            raise TypeError("legacy adapter signature")
+        return SimpleNamespace(
+            status="ok",
+            code="cancel_requested",
+            records=[
+                {
+                    "scheduler_id": kwargs["scheduler_id"],
+                    "cancel_requested": True,
+                }
+            ],
+        )
+
+    transport.submit_plan = mismatched_submit
+    transport.cancel_job = retry_generic_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "mismatch-retry-generic",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "55555"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert record.state != jobcore.TERMINAL
+        assert len(transport.cancel_calls) == 2
     finally:
         await client.close()
         await env.gw.stop()
