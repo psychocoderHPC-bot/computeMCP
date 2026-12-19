@@ -2235,3 +2235,216 @@ async def test_accounting_inspect_threads_federated_cluster_filter(tmp_path):
     )
     assert local_page.unavailable is False
     assert local_transport.calls[-1].request.filters.cluster is None
+
+
+async def test_inspect_threads_cluster_filter_for_route_and_record_operations(
+    tmp_path,
+):
+    """Route/record cluster scopes every helper-backed INSPECT operation.
+
+    The helper gained --clusters/cluster filters for sinfo, squeue and
+    sacctmgr; the inspection service must pass the target policy cluster (or
+    an unambiguous record cluster) for partitions, jobs, diagnose, discovery
+    and associations.  Targets/records without a cluster keep the historical
+    local scope (filters.cluster None).
+    """
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    snap = snapshot_for(raw)
+    rec = make_job_record(
+        "alpaka",
+        request_id="cluster-route",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="510",
+    )
+    rec.cluster = "testcluster"
+
+    def handler(target, request):
+        if request.kind in ("partitions", "discover_partitions"):
+            return result(partition_rows())
+        if request.kind == "own_associations":
+            return result(association_rows())
+        return result([managed_job(rec, scheduler_id="510")])
+
+    transport = StubTransport(handler)
+    env = make_service(
+        tmp_path / "route-cluster",
+        snapshot=snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "partitions", now=clock.now()
+    )
+    assert page.unavailable is False
+    assert transport.calls[-1].request.kind == "partitions"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    jobs = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "jobs", now=clock.now()
+    )
+    assert jobs.unavailable is False
+    assert [row["managed_job_id"] for row in jobs.rows] == [rec.job_id]
+    assert transport.calls[-1].request.kind == "jobs"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    diag = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "diagnose",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert diag.unavailable is False
+    assert transport.calls[-1].request.kind == "diagnose"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    discover = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "discover_partitions",
+        partition="gpu-v100-int",
+        now=clock.now(),
+    )
+    assert discover.unavailable is False
+    assert transport.calls[-1].request.kind == "discover_partitions"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    assoc = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "own_associations",
+        partition="next",
+        now=clock.now(),
+    )
+    assert assoc.unavailable is False
+    assert transport.calls[-1].request.kind == "own_associations"
+    assert transport.calls[-1].request.filters.cluster == "testcluster"
+
+    # Local target/record without a tracked cluster keeps filters.cluster None
+    # so the helper defaults to the local scheduler in every operation.
+    local_snap = snapshot_for()
+    local_rec = make_job_record(
+        "alpaka",
+        request_id="cluster-local",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="511",
+    )
+
+    def local_handler(target, request):
+        if request.kind in ("partitions", "discover_partitions"):
+            return result(partition_rows())
+        if request.kind == "own_associations":
+            return result(association_rows())
+        return result([managed_job(local_rec, scheduler_id="511")])
+
+    local_transport = StubTransport(local_handler)
+    local_env = make_service(
+        tmp_path / "local-cluster",
+        snapshot=local_snap,
+        transport=local_transport,
+        store=MemoryStore([local_rec]),
+    )
+    for operation, kwargs in (
+        ("partitions", {}),
+        ("jobs", {}),
+        ("diagnose", {"job_id": local_rec.job_id}),
+        (
+            "discover_partitions",
+            {"partition": "gpu-v100-int"},
+        ),
+        ("own_associations", {"partition": "next"}),
+    ):
+        result_page = await local_env.service.inspect(
+            local_env.snapshot,
+            "alpaka",
+            "rosi",
+            operation,
+            now=clock.now(),
+            **kwargs,
+        )
+        assert result_page.unavailable is False
+        assert local_transport.calls[-1].request.kind == operation
+        assert local_transport.calls[-1].request.filters.cluster is None
+
+    # Without a target cluster, a single record cluster still scopes squeue;
+    # mixed record clusters fall back to the historical unscoped query.
+    record_only = make_job_record(
+        "alpaka",
+        request_id="record-cluster",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="512",
+    )
+    record_only.cluster = "reccluster"
+    record_snap = snapshot_for()
+
+    def record_handler(target, request):
+        if request.kind in ("partitions", "discover_partitions"):
+            return result(partition_rows())
+        if request.kind == "own_associations":
+            return result(association_rows())
+        return result([managed_job(record_only, scheduler_id="512")])
+
+    record_transport = StubTransport(record_handler)
+    record_env = make_service(
+        tmp_path / "record-cluster",
+        snapshot=record_snap,
+        transport=record_transport,
+        store=MemoryStore([record_only]),
+    )
+    for operation, kwargs in (
+        ("jobs", {}),
+        ("diagnose", {"job_id": record_only.job_id}),
+    ):
+        result_page = await record_env.service.inspect(
+            record_env.snapshot,
+            "alpaka",
+            "rosi",
+            operation,
+            now=clock.now(),
+            **kwargs,
+        )
+        assert result_page.unavailable is False
+        assert (
+            record_transport.calls[-1].request.filters.cluster == "reccluster"
+        )
+
+    other = make_job_record(
+        "alpaka",
+        request_id="other-cluster",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="513",
+    )
+    other.cluster = "othercluster"
+    mixed_transport = StubTransport(
+        lambda target, request: result(
+            [
+                managed_job(record_only, scheduler_id="512"),
+                managed_job(other, scheduler_id="513"),
+            ]
+        )
+    )
+    mixed_env = make_service(
+        tmp_path / "mixed-cluster",
+        snapshot=record_snap,
+        transport=mixed_transport,
+        store=MemoryStore([record_only, other]),
+    )
+    mixed = await mixed_env.service.inspect(
+        mixed_env.snapshot, "alpaka", "rosi", "jobs", now=clock.now()
+    )
+    assert mixed.unavailable is False
+    assert len(mixed.rows) == 2
+    assert mixed_transport.calls[-1].request.filters.cluster is None

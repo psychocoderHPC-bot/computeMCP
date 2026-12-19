@@ -70,6 +70,7 @@ from .jobs import (
     parse_scheduler_timestamp,
     scheduler_state_class,
     scheduler_state_is_terminal,
+    target_config_cluster_id,
     validate_job_id,
     verify_managed_binding_records,
     verify_managed_binding_row,
@@ -2118,6 +2119,80 @@ def _filters(
     }
 
 
+def _route_inspect_cluster(
+    target_config: object | None, target_policy: TargetSlurmPolicy
+) -> str | None:
+    """Cluster that scopes a route-level INSPECT query, if one is configured.
+
+    The validated policy cluster id wins; legacy/programmatic targets fall back
+    to the target config value.  ``None`` keeps the historical local scope.
+    """
+    policy_cluster = target_policy.cluster_id
+    if policy_cluster is not None:
+        text = str(policy_cluster).strip()
+        if text:
+            return text
+    config_cluster = target_config_cluster_id(target_config)
+    if config_cluster is not None:
+        text = str(config_cluster).strip()
+        if text:
+            return text
+    return None
+
+
+def _record_inspect_cluster(
+    target_config: object | None,
+    target_policy: TargetSlurmPolicy,
+    record: JobRecord,
+    expectation: ManagedBindingExpectation | None = None,
+) -> str | None:
+    """Cluster for a single-record INSPECT (route policy or record identity)."""
+    route_cluster = _route_inspect_cluster(target_config, target_policy)
+    if route_cluster is not None:
+        return route_cluster
+    candidates = (
+        expectation.cluster if expectation is not None else None,
+        record.cluster,
+    )
+    for candidate in candidates:
+        if candidate is not None:
+            text = str(candidate).strip()
+            if text:
+                return text
+    return None
+
+
+def _jobs_inspect_cluster(
+    target_config: object | None,
+    target_policy: TargetSlurmPolicy,
+    candidate_bindings: Sequence[
+        tuple[JobRecord, ManagedBindingExpectation]
+    ],
+) -> str | None:
+    """Cluster for a multi-record INSPECT jobs query.
+
+    A route/policy cluster applies to every verified candidate.  Without one,
+    only an unambiguous single record cluster scopes the query; mixed or
+    unset clusters preserve the historical unscoped behavior.
+    """
+    route_cluster = _route_inspect_cluster(target_config, target_policy)
+    if route_cluster is not None:
+        return route_cluster
+    if not candidate_bindings:
+        return None
+    clusters: set[str | None] = set()
+    for record, expectation in candidate_bindings:
+        cluster = expectation.cluster
+        if cluster is None:
+            cluster = record.cluster
+        clusters.add(str(cluster).strip() if cluster is not None else None)
+    if len(clusters) == 1:
+        only = next(iter(clusters))
+        if only:
+            return only
+    return None
+
+
 def _require_inspect_operation(
     target_policy: TargetSlurmPolicy, operation: str
 ) -> None:
@@ -3272,7 +3347,11 @@ class SlurmInspectionService:
             else None
         )
         metadata = selection["queues"] if selection is not None else None
-        filters = _filters(partition=rpc_partition, queue=queue_name)
+        filters = _filters(
+            partition=rpc_partition,
+            queue=queue_name,
+            cluster=_route_inspect_cluster(target_config, target_policy),
+        )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
@@ -3475,7 +3554,13 @@ class SlurmInspectionService:
             if expected is None:
                 raise _LocalUnavailable()
             candidate_bindings.append((record, expected))
-        filters = _filters(partition=rpc_partition, queue=queue_name)
+        filters = _filters(
+            partition=rpc_partition,
+            queue=queue_name,
+            cluster=_jobs_inspect_cluster(
+                target_config, target_policy, candidate_bindings
+            ),
+        )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
         )
@@ -3918,7 +4003,11 @@ class SlurmInspectionService:
             raise _LocalUnavailable()
         expected_partition = expected.partition
         filters = _filters(
-            managed_job_id=record.job_id, scheduler_id=scheduler_id
+            managed_job_id=record.job_id,
+            scheduler_id=scheduler_id,
+            cluster=_record_inspect_cluster(
+                target_config, target_policy, record, expected
+            ),
         )
         timeout, max_output, cache_seconds = _inspect_policy_values(
             target_policy
@@ -4060,6 +4149,7 @@ class SlurmInspectionService:
         snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
         principal: str = context["principal"]  # type: ignore[assignment]
         target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
         target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
@@ -4082,7 +4172,10 @@ class SlurmInspectionService:
                 context, scoped_aliases, partition_map, requested
             )
             allowed_filter: set[str] | None = allowed_set
-            filters = _filters(partition=physical_requested)
+            filters = _filters(
+                partition=physical_requested,
+                cluster=_route_inspect_cluster(target_config, target_policy),
+            )
             selection = _v2_selection(
                 context, env_filter, None, metadata_aliases
             )
@@ -4140,6 +4233,7 @@ class SlurmInspectionService:
         snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
         principal: str = context["principal"]  # type: ignore[assignment]
         target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
         target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
         client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
         route_key: str = context["route_key"]  # type: ignore[assignment]
@@ -4163,7 +4257,10 @@ class SlurmInspectionService:
             allowed_parts: frozenset[str] | None = frozenset(
                 allowed_filter_v2
             )
-            filters = _filters(partition=physical_requested)
+            filters = _filters(
+                partition=physical_requested,
+                cluster=_route_inspect_cluster(target_config, target_policy),
+            )
             selection = _v2_selection(
                 context, env_filter, None, metadata_aliases
             )
