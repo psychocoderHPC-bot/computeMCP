@@ -282,6 +282,13 @@ class InspectionPage:
     zero_capacity: bool
     selection: Mapping[str, object] | None = None
     code: str | None = None
+    #: True when more rows exist beyond the configured cursor offset cap.
+    #: Consumers must not treat such a page as a complete result set.
+    incomplete: bool = False
+
+    @property
+    def cap_exceeded(self) -> bool:
+        return self.incomplete
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -298,6 +305,8 @@ class InspectionPage:
             payload["selection"] = _copy_value(dict(self.selection))
         if self.code is not None:
             payload["code"] = self.code
+        if self.incomplete:
+            payload["incomplete"] = True
         return payload
 
 
@@ -2986,15 +2995,17 @@ class SlurmInspectionService:
                 "inspection rate limiting is unavailable",
             )
         try:
-            setter = getattr(limiter, "set_snapshot", None)
-            if callable(setter):
-                setter(snapshot)
+            # Bind the decision to the caller's exact policy snapshot instead
+            # of mutating the shared limiter snapshot: a concurrent reload or
+            # inspection must never change limits mid-decision or be
+            # overwritten by an older inspection.
             decision = limiter.consume(
                 prepared.pool_id,
                 prepared.principal,
                 prepared.bucket,
                 prepared.cost,
                 now=when,
+                snapshot=snapshot,
             )
         except PolicyError:
             raise
@@ -4622,15 +4633,21 @@ class SlurmInspectionService:
         end = offset + page_size
         sliced = view.rows[offset:end]
         next_cursor: str | None = None
-        if end < len(view.rows) and end <= max_offset:
-            next_cursor = self._encode_cursor(
-                prepared,
-                snapshot,
-                offset=end,
-                when=when,
-                ttl=cursor_ttl,
-                digest=self._view_digest(view),
-            )
+        incomplete = False
+        if end < len(view.rows):
+            if end <= max_offset:
+                next_cursor = self._encode_cursor(
+                    prepared,
+                    snapshot,
+                    offset=end,
+                    when=when,
+                    ttl=cursor_ttl,
+                    digest=self._view_digest(view),
+                )
+            else:
+                # More rows exist but the configured cursor offset cap forbids
+                # issuing another cursor.  Never report this page as complete.
+                incomplete = True
         return InspectionPage(
             operation=operation,
             observed_at=view.observed_at,
@@ -4641,6 +4658,8 @@ class SlurmInspectionService:
             unavailable=False,
             zero_capacity=view.zero_capacity,
             selection=prepared.selection,
+            code="cursor_max_offset_exceeded" if incomplete else None,
+            incomplete=incomplete,
         )
 
     async def inventory(

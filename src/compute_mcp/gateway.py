@@ -2469,9 +2469,8 @@ class Gateway:
             return True
         return self._private_job_visible(client, record)
 
-    @staticmethod
-    def _shared_record_matches_plan(record: "jobcore.JobRecord", plan) -> bool:
-        if not Gateway._record_is_managed(record):
+    def _shared_record_matches_plan(self, record: "jobcore.JobRecord", plan) -> bool:
+        if not self._record_is_managed(record):
             return False
         if record.queue != plan.queue:
             return False
@@ -2573,6 +2572,37 @@ class Gateway:
             and stored_renderer != plan_renderer
         ):
             return False
+        # Operator provision-env hooks are part of the shareable profile even
+        # when they do not affect the rendered sbatch/srun argv.  Recompute the
+        # exact persisted hook strings for the current plan/config so reload
+        # changes to either COMPUTEMCP_PROVISION_ENV (login) or
+        # COMPUTEMCP_COMPUTE_PROVISION_ENV (compute, including login hooks when
+        # building on compute) force a shared_profile_conflict instead of
+        # silently reusing a job rendered with the old hooks.
+        target = self.config.targets.get(record.target)
+        if target is None:
+            return False
+        try:
+            expected_env = self._provision_env_from_plan(
+                target,
+                plan,
+                principal=record.owner_client_id,
+                kind=record.kind,
+            )
+        except Exception:  # noqa: BLE001 - fail closed on unrenderable hooks
+            return False
+        for hook_key in (
+            "COMPUTEMCP_PROVISION_ENV",
+            "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+        ):
+            stored_hook = settings.get(hook_key, "")
+            expected_hook = expected_env.get(hook_key, "")
+            if not isinstance(stored_hook, str) or not isinstance(
+                expected_hook, str
+            ):
+                return False
+            if stored_hook != expected_hook:
+                return False
         return True
 
     def _quota_remaining(
@@ -3461,6 +3491,67 @@ class Gateway:
             raise jobcore.SchedulerRejected("stale_policy")
         return target_cfg
 
+    @staticmethod
+    def _managed_submit_constraints(plan) -> Mapping[str, Any] | None:
+        """Build the helper-compatible constraint payload from an effective plan.
+
+        Mirrors the real helper's constraint contract (account/qos, partition,
+        per-node resources and explicit site-default bits) so live helper
+        partition/constraint validation runs on every managed submission.
+        """
+        association = getattr(plan, "association", None)
+        resources = getattr(plan, "resources", None)
+        node_shape = getattr(plan, "node_shape", None)
+        if association is None or resources is None:
+            return None
+        nodes = int(getattr(resources, "nodes", 0) or 0)
+        if nodes <= 0:
+            return None
+
+        def _per_node(attr: str, shape_attr: str) -> int | None:
+            total = getattr(resources, attr, None)
+            if total is None:
+                total = getattr(node_shape, shape_attr, None)
+            if total is None:
+                return None
+            value = int(total)
+            if value < 0 or value % nodes != 0:
+                return None
+            return value // nodes
+
+        gpus_per_node = _per_node("gpus", "gpus")
+        cpus_per_node = _per_node("cpus", "cpus")
+        mem_mib_per_node = _per_node("memory_mib", "memory_mib")
+        if (
+            gpus_per_node is None
+            or cpus_per_node is None
+            or mem_mib_per_node is None
+        ):
+            return None
+        use_site_account = getattr(association, "use_site_account", False)
+        use_site_qos = getattr(association, "use_site_qos", False)
+        if not isinstance(use_site_account, bool) or not isinstance(
+            use_site_qos, bool
+        ):
+            return None
+        partition = getattr(plan, "partition", None)
+        if not isinstance(partition, str) or not partition:
+            return None
+        account = None if use_site_account else getattr(association, "account", None)
+        qos = None if use_site_qos else getattr(association, "qos", None)
+        return {
+            "account": account,
+            "partition": partition,
+            "qos": qos,
+            "time_minutes": int(getattr(plan, "walltime_minutes", 0)),
+            "nodes": nodes,
+            "gpus_per_node": gpus_per_node,
+            "cpus_per_node": cpus_per_node,
+            "mem_mib_per_node": mem_mib_per_node,
+            "use_site_account": use_site_account,
+            "use_site_qos": use_site_qos,
+        }
+
     async def _dispatch_managed_submit_plan(
         self, record: "jobcore.JobRecord", plan
     ) -> str:
@@ -3572,10 +3663,11 @@ class Gateway:
                         sbatch_argv=tuple(rendered.sbatch_argv),
                         sbatch_script=rendered.sbatch_script or b"",
                         renderer_revision=rendered.renderer_revision,
-                        constraints=None,
+                        constraints=self._managed_submit_constraints(plan),
                         settings=record.settings,
                         settings_path=record.settings_path,
                         timeout_s=timeout_s,
+                        partition=getattr(plan, "partition", None),
                         cluster=expected_cluster,
                     ),
                     timeout=float(timeout_s) + 10.0,
@@ -3591,46 +3683,191 @@ class Gateway:
         status = str(getattr(outcome, "status", "") or "")
         code = str(getattr(outcome, "code", "") or "")
         if status == "ok":
-            records = getattr(outcome, "records", ()) or ()
-            first = records[0] if records else None
-            if isinstance(first, Mapping):
-                sid = first.get("scheduler_id") or first.get("slurm_job_id")
-                cluster = first.get("cluster")
-                if isinstance(sid, str) and sid.isdigit():
-                    returned_cluster = (
-                        cluster.strip()
-                        if isinstance(cluster, str) and cluster.strip()
-                        else None
+            sid, returned_cluster = self._submit_allocation_from_outcome(
+                outcome
+            )
+            if sid is not None:
+                expected_cluster = jobcore.target_config_cluster_id(target_cfg)
+                if (
+                    isinstance(expected_cluster, str)
+                    and expected_cluster.strip()
+                    and returned_cluster is not None
+                    and returned_cluster != expected_cluster.strip()
+                ):
+                    # The scheduler accepted the job on a cluster that the
+                    # configured binding cannot address later.  Cancel only
+                    # when the helper proves it succeeded; otherwise persist
+                    # the accepted binding as an uncertain charged record so
+                    # reconciliation never loses a live job.
+                    cancel_ok = await self._cancel_mismatched_submission(
+                        target_cfg,
+                        record,
+                        sid,
+                        returned_cluster,
                     )
-                    expected_cluster = jobcore.target_config_cluster_id(
-                        target_cfg
-                    )
-                    if (
-                        isinstance(expected_cluster, str)
-                        and expected_cluster.strip()
-                        and returned_cluster is not None
-                        and returned_cluster != expected_cluster.strip()
-                    ):
-                        # The scheduler accepted the job on a cluster that the
-                        # configured binding cannot address later.  Best-effort
-                        # cancel with the returned scheduler cluster, then fail
-                        # the submission clearly before persisting a bound job.
-                        await self._cancel_mismatched_submission(
-                            target_cfg,
-                            record,
-                            sid,
-                            returned_cluster,
-                        )
+                    if cancel_ok:
                         raise jobcore.SchedulerRejected("cluster_mismatch")
-                    if returned_cluster is not None:
-                        return f"{sid};{returned_cluster}"
-                    return sid
+                    return f"{sid};{returned_cluster}"
+                if returned_cluster is not None:
+                    return f"{sid};{returned_cluster}"
+                return sid
             raise RuntimeError("managed submit acknowledgment malformed")
+        if status == "inconclusive" and code == "cluster_mismatch":
+            # Real helpers report a mismatched sbatch ack as inconclusive with
+            # the parsed allocation id/cluster (and optionally the outcome of
+            # their own safe cancel attempt).  Use every returned binding to
+            # either prove cancellation and reject, or retain the accepted job
+            # as an uncertain charged record for reconciliation.
+            sid, returned_cluster = self._submit_allocation_from_outcome(
+                outcome
+            )
+            if sid is not None and returned_cluster is not None:
+                cancel_proven = self._submit_outcome_cancel_proven(outcome)
+                if not cancel_proven:
+                    cancel_proven = await self._cancel_mismatched_submission(
+                        target_cfg,
+                        record,
+                        sid,
+                        returned_cluster,
+                    )
+                if cancel_proven:
+                    raise jobcore.SchedulerRejected("cluster_mismatch")
+                return f"{sid};{returned_cluster}"
+            raise jobcore.SchedulerUncertain(
+                "cluster_mismatch",
+                "helper reported cluster_mismatch without a usable allocation binding",
+            )
         if status in ("rejected", "unsupported"):
             raise jobcore.SchedulerRejected(code or status)
         raise RuntimeError(
             f"managed submit {status}: {code}".strip()
         )
+
+    @staticmethod
+    def _submit_allocation_from_outcome(
+        outcome: object,
+    ) -> tuple[str | None, str | None]:
+        """Extract a validated numeric scheduler id and cluster from a response."""
+        def _parse(record: Mapping[str, Any]) -> tuple[str, str | None] | None:
+            sid_raw = record.get("scheduler_id")
+            if sid_raw is None:
+                sid_raw = record.get("slurm_job_id")
+            if sid_raw is None:
+                sid_raw = record.get("allocation_id")
+            if sid_raw is None:
+                sid_raw = record.get("job_id")
+            if isinstance(sid_raw, bool):
+                return None
+            if isinstance(sid_raw, int):
+                sid = str(sid_raw)
+            elif isinstance(sid_raw, str):
+                sid = sid_raw.strip()
+            else:
+                return None
+            if not sid.isdigit():
+                return None
+            cluster_raw = record.get("cluster")
+            if cluster_raw is None:
+                cluster_raw = record.get("cluster_id")
+            cluster = (
+                cluster_raw.strip()
+                if isinstance(cluster_raw, str) and cluster_raw.strip()
+                else None
+            )
+            return sid, cluster
+
+        records = getattr(outcome, "records", ()) or ()
+        fallback: tuple[str | None, str | None] = (None, None)
+        for record in records:
+            if not isinstance(record, Mapping):
+                continue
+            parsed = _parse(record)
+            if parsed is None:
+                continue
+            sid, cluster = parsed
+            if cluster is not None:
+                return sid, cluster
+            if fallback[0] is None:
+                fallback = (sid, None)
+        if fallback[0] is not None:
+            return fallback
+        # Some injected transports place the fields directly on the outcome.
+        top = getattr(outcome, "scheduler_id", None)
+        if top is None:
+            top = getattr(outcome, "slurm_job_id", None)
+        if isinstance(top, bool):
+            top = None
+        if isinstance(top, int):
+            sid = str(top)
+        elif isinstance(top, str):
+            sid = top.strip()
+        else:
+            sid = ""
+        cluster_raw = getattr(outcome, "cluster", None)
+        if cluster_raw is None:
+            cluster_raw = getattr(outcome, "cluster_id", None)
+        cluster = (
+            cluster_raw.strip()
+            if isinstance(cluster_raw, str) and cluster_raw.strip()
+            else None
+        )
+        if sid.isdigit():
+            return sid, cluster
+        return None, None
+
+    @staticmethod
+    def _submit_outcome_cancel_proven(outcome: object) -> bool:
+        """Whether a helper response already reports a proven safe cancel."""
+        for warning in getattr(outcome, "warnings", ()) or ():
+            lowered_warning = str(warning).lower()
+            if "cancel" in lowered_warning and any(
+                marker in lowered_warning
+                for marker in ("unavailable", "fail", "reject", "timeout", "unproven")
+            ):
+                return False
+        proven = False
+        for record in getattr(outcome, "records", ()) or ():
+            if not isinstance(record, Mapping):
+                continue
+            if (
+                record.get("cancel_ok") is False
+                or record.get("cancel_proven") is False
+                or record.get("cancel_unavailable") is True
+                or record.get("cancel_rejected") is True
+            ):
+                return False
+            status = record.get("cancel_status")
+            if isinstance(status, str) and status.strip():
+                lowered = status.strip().lower()
+                if lowered not in (
+                    "ok",
+                    "success",
+                    "cancel_requested",
+                    "cancelled",
+                ):
+                    return False
+                proven = True
+            code = record.get("cancel_code")
+            if isinstance(code, str) and code.strip():
+                lowered_code = code.strip().lower()
+                if lowered_code in (
+                    "cancel_requested",
+                    "cancelled",
+                    "already_terminal",
+                    "ok",
+                ):
+                    proven = True
+                else:
+                    return False
+            if record.get("cancel_requested") is True:
+                proven = True
+            elif record.get("cancel_requested") is False and proven:
+                return False
+        if str(getattr(outcome, "status", "") or "") == "ok" and str(
+            getattr(outcome, "code", "") or ""
+        ) in ("cancel_requested", "cancelled", "already_terminal"):
+            proven = True
+        return proven
 
     async def _cancel_mismatched_submission(
         self,
@@ -3638,8 +3875,13 @@ class Gateway:
         record: "jobcore.JobRecord",
         scheduler_id: str,
         cluster: str,
-    ) -> None:
-        """Best-effort cleanup when sbatch returned an unexpected cluster."""
+    ) -> bool:
+        """Attempt cleanup when sbatch returned an unexpected cluster.
+
+        Returns True only when the scheduler cancellation is proven successful.
+        Any unavailable, rejected, timed-out or ambiguous result returns False
+        so the caller retains the accepted scheduler binding and charge.
+        """
         transport = self._slurm_transport()
         request_id = "cancel-mismatch-" + uuid.uuid4().hex
         kwargs: dict[str, Any] = {
@@ -3670,32 +3912,51 @@ class Gateway:
             else:
                 lifecycle = getattr(transport, "lifecycle", None)
                 if not callable(lifecycle):
-                    return
+                    return False
                 from .bundle import LifecycleRequest
 
-                payload = dict(kwargs)
-                timeout = payload.pop("timeout")
-                payload.pop("request_id", None)
                 outcome = lifecycle(
                     target_cfg,
-                    LifecycleRequest(op="CANCEL", **payload),
-                    timeout=timeout,
+                    LifecycleRequest(
+                        request_id=request_id,
+                        op="CANCEL",
+                        managed_job_id=record.job_id,
+                        scheduler_id=scheduler_id,
+                        plan_digest=record.plan_digest,
+                        correlation_token=record.correlation_token,
+                        partition=record.partition,
+                        cluster=cluster,
+                        site_user=kwargs["site_user"],
+                    ),
+                    timeout=kwargs["timeout"],
                 )
             if inspect.isawaitable(outcome):
                 outcome = await outcome
-            if str(getattr(outcome, "status", "")) != "ok":
+            status = str(getattr(outcome, "status", "") or "")
+            code = str(getattr(outcome, "code", "") or "")
+            if status != "ok":
                 log.warning(
-                    "job %s: mismatch cleanup cancel status=%s code=%s",
+                    "job %s: mismatch cleanup cancel unproven status=%s code=%s",
                     record.job_id,
-                    getattr(outcome, "status", ""),
-                    getattr(outcome, "code", ""),
+                    status,
+                    code,
                 )
-        except Exception as exc:  # noqa: BLE001 - original mismatch still wins
+                return False
+            for rec in getattr(outcome, "records", ()) or ():
+                if isinstance(rec, Mapping) and rec.get("cancel_requested") is False:
+                    log.warning(
+                        "job %s: mismatch cleanup cancel did not confirm",
+                        record.job_id,
+                    )
+                    return False
+            return True
+        except Exception as exc:  # noqa: BLE001 - unproven cancel keeps charge
             log.warning(
                 "job %s: mismatch cleanup cancel failed: %s",
                 record.job_id,
                 type(exc).__name__,
             )
+            return False
 
     async def _managed_attach_dispatch(
         self, record: "jobcore.JobRecord"
@@ -5254,6 +5515,13 @@ class Gateway:
         session = self.sessions.get_public(
             request.match_info["session"], client.client_id, admin=admin
         )
+        # Recheck current grants on every PTY operation; a reload may have
+        # narrowed this client's target/queue access while a teardown awaited.
+        if (
+            session.target not in self.config.targets
+            or not self._client_may_access_target(client, session.target)
+        ):
+            raise SessionNotFound(request.match_info["session"])
         self._validate_session_job_id(session, self._request_job_id(request, body))
         return session
 
@@ -8347,6 +8615,10 @@ class Gateway:
             self.config = prepared
             self.policy_snapshot = snapshot
             self.auth.replace_clients(self.config.clients)
+            # Detach every session of a revoked/changed client synchronously
+            # before any await: a sequential teardown must not leave another
+            # revoked client able to read/write its still-mapped PTY.
+            revoked_detached = self.sessions.detach_clients(revoked_clients)
             if self.rate_limiter is not None:
                 self.rate_limiter.set_snapshot(snapshot)
             elif self.job_store is not None:
@@ -8459,11 +8731,10 @@ class Gateway:
             # sessions for that principal; their next write/read sees a closed
             # session, and every new request re-authenticates against the new
             # access tree.  Token-only rotation keeps existing sessions.
-            for client_id in revoked_clients:
-                with contextlib.suppress(Exception):
-                    await self.sessions.close_all_for_client(
-                        client_id, reason="access changed"
-                    )
+            if revoked_detached:
+                await self.sessions.finish_detached(
+                    revoked_detached, reason="access changed"
+                )
         return report
 
     @staticmethod
@@ -8869,12 +9140,36 @@ class Gateway:
             raise PolicyError("route_closed", str(exc)) from exc
         manager = self._ensure_jobs()
         async with self._shared_lock(name):
-            file_lock = await asyncio.to_thread(
-                manager.store.shared_lock,
-                name,
-                client.client_id,
-                lease_seconds=self.SHARED_LOCK_LEASE_SECONDS,
+            acquire_task = asyncio.create_task(
+                asyncio.to_thread(
+                    manager.store.shared_lock,
+                    name,
+                    client.client_id,
+                    lease_seconds=self.SHARED_LOCK_LEASE_SECONDS,
+                    auto_renew=False,
+                )
             )
+            try:
+                file_lock = await asyncio.shield(acquire_task)
+            except asyncio.CancelledError:
+                def _release_late_lock(task: asyncio.Task) -> None:
+                    if task.cancelled():
+                        return
+                    try:
+                        late_lock = task.result()
+                    except BaseException:
+                        return
+                    with contextlib.suppress(Exception):
+                        late_lock.release()
+
+                acquire_task.add_done_callback(_release_late_lock)
+                raise
+            except BaseException:
+                if acquire_task.done() and not acquire_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        late_lock = acquire_task.result()
+                        late_lock.release()
+                raise
             renew_stop = asyncio.Event()
 
             async def _renew_shared_lock() -> None:
@@ -9009,7 +9304,10 @@ class Gateway:
                 renew_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await renew_task
-                await asyncio.to_thread(file_lock.release)
+                # Release synchronously so a cancellation delivered while the
+                # request unwinds cannot abandon a held lock.
+                with contextlib.suppress(Exception):
+                    file_lock.release()
 
     async def target_shared(
         self,

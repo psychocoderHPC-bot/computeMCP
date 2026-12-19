@@ -17,6 +17,7 @@ import errno
 import json
 import multiprocessing
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -1989,6 +1990,7 @@ def test_reconcile_uncertain_transition_rechecks_in_flight_under_guard(
         "null_start_ticks_expired",
         "malformed_start_ticks_expired",
         "proc_unavailable_expired",
+        "live_pid_expired_lease",
     ],
 )
 def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
@@ -2036,6 +2038,10 @@ def test_stale_dispatch_lease_allows_operator_release_and_reconcile(
             lease["lease_until"] = time.time() - 60.0
         elif branch == "proc_unavailable_expired":
             monkeypatch.setattr(jobs, "_proc_start_ticks", lambda pid: None)
+            lease["lease_until"] = time.time() - 60.0
+        elif branch == "live_pid_expired_lease":
+            # A still-live same-process pid with matching start ticks must not
+            # keep the dispatch gate closed past the durable lease deadline.
             lease["lease_until"] = time.time() - 60.0
         else:
             lease["host"] = "remote-host"
@@ -2293,3 +2299,71 @@ async def test_terminal_conflicting_ack_crash_before_record_save_recovers_both_i
     assert finished.state == jobs.TERMINAL
     assert finished.charged is False
     assert quota.counted("A", "rosi") == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_authorize_dispatch_releases_intent_and_lease(
+    tmp_path, monkeypatch
+):
+    raw = _single_limit_raw()
+    _cfg, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "cancel-auth")
+    scheduler = ManagedScheduler()
+    quota = QuotaManager({}, default_limit=100)
+    manager = JobManager(store, scheduler, quota)
+    request = PlanInput(
+        principal="A",
+        target="rosi",
+        queue="short",
+        request_id="cancel-during-auth",
+    )
+    plan = resolve_effective_plan(snapshot, request, mode="submit")
+    entered = threading.Event()
+    release = threading.Event()
+    real_authorize = store.authorize_dispatch
+
+    def delayed_authorize(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return real_authorize(*args, **kwargs)
+
+    monkeypatch.setattr(store, "authorize_dispatch", delayed_authorize)
+    task = asyncio.create_task(manager.submit_managed(plan, request, snapshot))
+    while not entered.is_set():
+        await asyncio.sleep(0.005)
+    task.cancel()
+    # Let the worker thread finish persisting the submitting marker after the
+    # waiter was cancelled; fenced cancellation cleanup must still release it.
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert scheduler.submit_calls == 0
+    records = store.scan()
+    assert len(records) == 1
+    job_id = records[0].job_id
+    record = store.load_record(job_id)
+    assert record.state == jobs.TERMINAL
+    assert record.charged is False
+    assert record.slurm_job_id is None
+    assert record.terminal_reason == (
+        "dispatch_aborted: submit_cancelled_before_dispatch"
+    )
+    submission = store.load_submission(job_id)
+    assert submission is not None
+    assert submission["status"] == "aborted"
+    assert submission["dispatch_state"] == "aborted"
+    assert submission["dispatch_lease"] is None
+    assert jobs._submission_dispatch_in_flight(submission) is False
+    assert quota.counted("A", "rosi") == 0
+
+    # Neither reconciliation nor operator release is stuck on a phantom lease.
+    report = await manager.reconcile_job(job_id)
+    assert report.terminal == 1
+    assert store.load_record(job_id).state == jobs.TERMINAL
+    released = await manager.operator_release(
+        job_id,
+        reason="cancelled before dispatch",
+        operator="admin",
+    )
+    assert released.state == jobs.TERMINAL
+    assert released.charged is False

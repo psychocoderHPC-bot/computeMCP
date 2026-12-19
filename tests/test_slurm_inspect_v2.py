@@ -2977,3 +2977,130 @@ async def test_jobs_inspection_offloads_store_scan_and_charges_cache_hits(
         and entry["bucket"] == "inspections"
     ]
     assert len(charged) == 2
+
+
+# ---------------------------------------------------------------------------
+# R30 regressions: rate-limit snapshot isolation and cursor cap marker
+# ---------------------------------------------------------------------------
+
+
+class _BlockingConsumeLimiter(RateLimiter):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen_snapshots = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._blocked_once = False
+
+    def consume(
+        self, pool_id, principal, bucket, cost, *, now=None, snapshot=None
+    ):
+        self.seen_snapshots.append(snapshot)
+        if not self._blocked_once:
+            self._blocked_once = True
+            self.entered.set()
+            assert self.release.wait(timeout=5.0)
+        return super().consume(
+            pool_id, principal, bucket, cost, now=now, snapshot=snapshot
+        )
+
+
+async def test_reload_during_inspection_consume_uses_exact_snapshot(tmp_path):
+    raw_old = base_v2_raw()
+    raw_old["resource_pools"]["rosi-site"]["max-inspections-per-minute"] = 1
+    raw_new = base_v2_raw()
+    raw_new["resource_pools"]["rosi-site"]["max-inspections-per-minute"] = 100
+    snap_old = snapshot_for(raw_old)
+    snap_new = snapshot_for(raw_new)
+    limiter = _BlockingConsumeLimiter(tmp_path / "state", snapshot=snap_new)
+    transport = StubTransport(lambda target, request: result(partition_rows()))
+    env = make_service(
+        tmp_path / "svc",
+        snapshot=snap_old,
+        transport=transport,
+        limiter=limiter,
+    )
+    task = asyncio.create_task(
+        env.service.inspect(
+            snap_old, "alpaka", "rosi", "partitions", now=EPOCH
+        )
+    )
+    while not limiter.entered.is_set():
+        await asyncio.sleep(0.005)
+    # A reload publishes a new policy snapshot while consume is in flight.
+    limiter.set_snapshot(snap_new)
+    limiter.release.set()
+    first = await task
+    assert first.unavailable is False
+    assert limiter.seen_snapshots[0] is snap_old
+    assert limiter._resolve_snapshot(None) is snap_new
+    # The old snapshot's limit (1/min) still governs the next decision even
+    # though the shared limiter snapshot was replaced by a high-limit policy.
+    with pytest.raises(PolicyError) as limited:
+        await env.service.inspect(
+            snap_old, "alpaka", "rosi", "partitions", now=EPOCH
+        )
+    assert limited.value.code == "rate_limited"
+
+
+async def test_inspection_cursor_max_offset_cap_marks_incomplete(tmp_path):
+    raw = base_v2_raw()
+    raw["pagination"] = {
+        "default": 1,
+        "max": 1,
+        "cursor-ttl-seconds": 600,
+        "cursor-max-offset": 1,
+    }
+    snap = snapshot_for(raw)
+    rows = partition_rows(("gpu-v100-int", "gpu-h100", "cpu-new"))
+    transport = StubTransport(lambda target, request: result(rows))
+    env = make_service(tmp_path, snapshot=snap, transport=transport)
+    clock = FakeClock()
+    first = await env.service.inspect(
+        env.snapshot, "alpaka", "rosi", "partitions", now=clock.now()
+    )
+    assert len(first.rows) == 1
+    assert first.next_cursor is not None
+    assert first.incomplete is False
+    second = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        cursor=first.next_cursor,
+        now=clock.now(),
+    )
+    assert len(second.rows) == 1
+    assert second.next_cursor is None
+    assert second.incomplete is True
+    assert second.cap_exceeded is True
+    assert second.code == "cursor_max_offset_exceeded"
+    payload = second.to_dict()
+    assert payload["incomplete"] is True
+    assert payload["code"] == "cursor_max_offset_exceeded"
+
+    # Exact boundary: when the second page ends the result set there is no
+    # cap violation and the page remains complete.
+    raw_two = copy.deepcopy(raw)
+    snap_two = snapshot_for(raw_two)
+    two_rows = partition_rows(("gpu-v100-int", "gpu-h100"))
+    env_two = make_service(
+        tmp_path / "two",
+        snapshot=snap_two,
+        transport=StubTransport(lambda target, request: result(two_rows)),
+    )
+    first_two = await env_two.service.inspect(
+        env_two.snapshot, "alpaka", "rosi", "partitions", now=clock.now()
+    )
+    assert first_two.next_cursor is not None
+    second_two = await env_two.service.inspect(
+        env_two.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        cursor=first_two.next_cursor,
+        now=clock.now(),
+    )
+    assert second_two.next_cursor is None
+    assert second_two.incomplete is False
+    assert "incomplete" not in second_two.to_dict()

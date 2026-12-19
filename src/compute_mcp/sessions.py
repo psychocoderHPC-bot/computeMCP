@@ -15,7 +15,7 @@ import contextlib
 import logging
 import secrets
 import time
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable
 
 import asyncssh
 
@@ -86,23 +86,101 @@ class SessionManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._janitor
             self._janitor = None
-        for session_id in list(self._sessions):
-            await self.close(session_id, owner=None)
+        detached = self._detach_matching(lambda _session: True)
+        await self.finish_detached(detached, reason="closed")
 
     async def close_for_target(self, target: str, reason: str = "tunnel lost") -> None:
-        for session_id, session in list(self._sessions.items()):
-            if session.target == target:
-                await self.close(session_id, owner=None, reason=reason)
+        detached = self._detach_matching(lambda session: session.target == target)
+        await self.finish_detached(detached, reason=reason)
 
     async def close_for_job(self, job_id: str, reason: str = "job stopped") -> int:
         """Close only sessions bound to *job_id*; other jobs keep running."""
-        closed = 0
-        for session_id, session in list(self._sessions.items()):
-            if session.job_id == job_id:
-                with contextlib.suppress(SessionError):
-                    await self.close(session_id, owner=None, reason=reason)
-                    closed += 1
-        return closed
+        detached = self._detach_matching(lambda session: session.job_id == job_id)
+        await self.finish_detached(detached, reason=reason)
+        return len(detached)
+
+    def _detach_session(
+        self, session_id: str
+    ) -> tuple[ManagedSession, asyncio.Task | None]:
+        """Synchronously remove and mark one session closed before any await."""
+        session = self._sessions.pop(session_id, None)
+        if session is None:
+            raise SessionNotFound(session_id)
+        session.closed = True
+        reader = self._readers.pop(session_id, None)
+        if reader is not None:
+            reader.cancel()
+        return session, reader
+
+    def _detach_matching(
+        self, predicate: Callable[[ManagedSession], bool]
+    ) -> list[tuple[ManagedSession, asyncio.Task | None]]:
+        ids = [
+            session_id
+            for session_id, session in list(self._sessions.items())
+            if predicate(session)
+        ]
+        detached: list[tuple[ManagedSession, asyncio.Task | None]] = []
+        for session_id in ids:
+            try:
+                detached.append(self._detach_session(session_id))
+            except SessionNotFound:
+                continue
+        return detached
+
+    def detach_clients(
+        self, client_ids: Iterable[str]
+    ) -> list[tuple[ManagedSession, asyncio.Task | None]]:
+        """Synchronously detach every session owned by *client_ids*.
+
+        Callers revoke access by detaching all affected sessions before the
+        first await, so no other revoked client can use a still-queued PTY
+        while one teardown waits on remote I/O.  Finish them with
+        :meth:`finish_detached`.
+        """
+        wanted = {str(client_id) for client_id in client_ids}
+        if not wanted:
+            return []
+        return self._detach_matching(
+            lambda session: session.client_id in wanted
+        )
+
+    async def finish_detached(
+        self,
+        detached: Iterable[tuple[ManagedSession, asyncio.Task | None]],
+        *,
+        reason: str = "closed",
+    ) -> None:
+        for session, reader in list(detached):
+            with contextlib.suppress(Exception):
+                await self._finish_session_close(session, reader, reason)
+
+    async def revoke_clients(
+        self, client_ids: Iterable[str], reason: str = "access changed"
+    ) -> int:
+        detached = self.detach_clients(client_ids)
+        await self.finish_detached(detached, reason=reason)
+        return len(detached)
+
+    async def _finish_session_close(
+        self,
+        session: ManagedSession,
+        reader: asyncio.Task | None,
+        reason: str,
+    ) -> None:
+        if reader is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+        with contextlib.suppress(Exception):
+            session.process.terminate()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(session.process.wait_closed(), timeout=3)
+        if session.dedicated_conn is not None:
+            conn = session.dedicated_conn
+            session.dedicated_conn = None
+            with contextlib.suppress(Exception):
+                await self.backend.close_connection(conn)
+        log.info("session %s closed (%s)", session.id, reason)
 
     # -- operations --------------------------------------------------------
     def _client_sessions(self, client_id: str) -> list[ManagedSession]:
@@ -205,11 +283,7 @@ class SessionManager:
         return self._get(session_id, client_id, admin=admin)
 
     async def close_all_for_client(self, client_id: str, reason: str = "admin") -> int:
-        ids = [s.id for s in self._sessions.values() if s.client_id == client_id]
-        for session_id in ids:
-            with contextlib.suppress(SessionError):
-                await self.close(session_id, owner=None, reason=reason)
-        return len(ids)
+        return await self.revoke_clients([client_id], reason=reason)
 
     async def write(self, session_id: str, client_id: str, data: str | bytes) -> int:
         session = self._get(session_id, client_id)
@@ -264,26 +338,13 @@ class SessionManager:
         session.last_activity = time.time()
 
     async def close(self, session_id: str, owner: str | None, reason: str = "closed") -> None:
-        session = self._sessions.pop(session_id, None)
+        session = self._sessions.get(session_id)
         if session is None:
             raise SessionNotFound(session_id)
         if owner is not None and session.client_id != owner:
-            self._sessions[session_id] = session
             raise SessionForbidden(session_id)
-        session.closed = True
-        reader = self._readers.pop(session_id, None)
-        if reader is not None:
-            reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reader
-        with contextlib.suppress(Exception):
-            session.process.terminate()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(session.process.wait_closed(), timeout=3)
-        if session.dedicated_conn is not None:
-            await self.backend.close_connection(session.dedicated_conn)
-            session.dedicated_conn = None
-        log.info("session %s closed (%s)", session_id, reason)
+        closed_session, reader = self._detach_session(session_id)
+        await self._finish_session_close(closed_session, reader, reason)
 
     def _public(self, s: ManagedSession, now: float) -> dict:
         return {

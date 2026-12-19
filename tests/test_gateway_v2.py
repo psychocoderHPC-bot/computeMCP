@@ -20,6 +20,7 @@ import dataclasses
 import json
 import logging
 import textwrap
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3990,7 +3991,23 @@ async def test_shared_profile_fingerprint_detects_association_and_stage_conflict
     def mutate_stage(raw):
         raw["targets"]["rosi"]["slurm"]["sbatch"]["constraint"] = "gpu"
 
-    cases = [("account", mutate_account), ("qos", mutate_qos), ("stage", mutate_stage)]
+    def mutate_compute_hook(raw):
+        raw["targets"]["rosi"]["queues"]["q-v100"]["provision-env"][
+            "compute"
+        ].append("module load hdf5")
+
+    def mutate_login_hook(raw):
+        raw["targets"]["rosi"]["queues"]["q-v100"]["provision-env"][
+            "login"
+        ].append("module load cmake")
+
+    cases = [
+        ("account", mutate_account),
+        ("qos", mutate_qos),
+        ("stage", mutate_stage),
+        ("compute-hook", mutate_compute_hook),
+        ("login-hook", mutate_login_hook),
+    ]
     for label, mutate in cases:
         raw = shared_raw()
         env = await open_gateway(
@@ -4960,6 +4977,457 @@ async def test_http_draft_create_admin_confirmed_association_field(tmp_path):
         )
         assert exported.status == 200, await exported.text()
         assert (await exported.json())["installer"] is not None
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+# ---------------------------------------------------------------------------
+# R30 regressions: revocation window, shared-lock cancel, SUBMIT payload,
+# helper cluster-mismatch responses
+# ---------------------------------------------------------------------------
+
+
+class _BlockingCloseProcess(_DummyProcess):
+    def __init__(self, entered: asyncio.Event, release: asyncio.Event):
+        super().__init__()
+        self._wait_entered = entered
+        self._wait_release = release
+
+    async def wait_closed(self):
+        self._wait_entered.set()
+        await self._wait_release.wait()
+
+
+async def test_concurrent_revocation_blocks_other_client_during_close_wait(
+    tmp_path,
+):
+    raw = gateway_raw()
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    client = await http_client(env.gw, env.gw.create_app())
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        processes = []
+
+        async def fake_create_session(conn, cwd, columns, rows):
+            if not processes:
+                process = _BlockingCloseProcess(entered, release)
+            else:
+                process = _DummyProcess()
+            processes.append(process)
+            return process
+
+        async def fake_provider(name):
+            return env.gw.config.targets[name], object()
+
+        env.gw.backend.create_session = fake_create_session
+        env.gw.sessions.provider = fake_provider
+        target = env.gw.config.targets["rosi"]
+        session_a = await env.gw.sessions.create(
+            "alpaka", target, None, 80, 24
+        )
+        session_b = await env.gw.sessions.create(
+            "restricted", target, None, 80, 24
+        )
+        assert isinstance(processes[0], _BlockingCloseProcess)
+
+        revoked = copy.deepcopy(raw)
+        for client_id in ("alpaka", "restricted"):
+            revoked["clients"][client_id]["access"]["rosi"].pop(
+                "queues", None
+            )
+        apply_task = asyncio.create_task(
+            env.gw.apply_config(parse_config(revoked))
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        # Both revoked sessions were detached synchronously before the first
+        # close began waiting on remote I/O; the still-valid restricted token
+        # cannot read/write its PTY while alpaka's close awaits.
+        assert session_b.id not in env.gw.sessions._sessions
+        for path, payload in (
+            (
+                f"/v1/sessions/{session_b.id}/write",
+                {"data": "echo leaked\n"},
+            ),
+            (f"/v1/sessions/{session_b.id}/read", {"max_bytes": 0}),
+            (
+                f"/v1/sessions/{session_b.id}/resize",
+                {"columns": 80, "rows": 24},
+            ),
+        ):
+            resp = await client.post(
+                path, headers=auth("tok-restricted"), json=payload
+            )
+            assert resp.status == 404, (path, resp.status, await resp.text())
+        getter = await client.get(
+            f"/v1/sessions/{session_b.id}",
+            headers=auth("tok-restricted"),
+        )
+        assert getter.status == 404
+        release.set()
+        await asyncio.wait_for(apply_task, timeout=5)
+        assert session_a.closed is True
+        assert session_b.closed is True
+        assert session_a.id not in env.gw.sessions._sessions
+        assert session_b.id not in env.gw.sessions._sessions
+        assert env.gw.sessions.count_for_client("alpaka") == 0
+        assert env.gw.sessions.count_for_client("restricted") == 0
+    finally:
+        release.set()
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_cancelled_shared_lock_acquisition_releases_late_lock(
+    tmp_path, monkeypatch
+):
+    raw = shared_raw()
+    env = await open_gateway(tmp_path, raw=raw, admin=True)
+    try:
+        client_obj = env.gw.auth.authenticate_bearer("Bearer tok-alpaka")
+        manager = env.gw._ensure_jobs()
+        store = manager.store
+        real_shared_lock = store.shared_lock
+        started = threading.Event()
+        allow = threading.Event()
+        acquired = threading.Event()
+        seen_auto_renew = []
+
+        def delayed_shared_lock(target, owner, **kwargs):
+            seen_auto_renew.append(kwargs.get("auto_renew"))
+            started.set()
+            assert allow.wait(timeout=5.0)
+            lock = real_shared_lock(target, owner, **kwargs)
+            acquired.set()
+            return lock
+
+        monkeypatch.setattr(store, "shared_lock", delayed_shared_lock)
+        task = asyncio.create_task(
+            env.gw._target_shared_managed(
+                "rosi",
+                client_obj,
+                overrides=None,
+                parameters=None,
+                root_mode=None,
+                clean_home=None,
+                queue=None,
+            )
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Let the acquisition thread complete after the waiter was cancelled;
+        # the late lock must be released, not left renewed forever.
+        allow.set()
+        while not acquired.is_set():
+            await asyncio.sleep(0.005)
+        for _ in range(300):
+            if not store.shared_lock_path("rosi").exists():
+                break
+            await asyncio.sleep(0.01)
+        assert not store.shared_lock_path("rosi").exists()
+        assert seen_auto_renew == [False]
+        lock = real_shared_lock(
+            "rosi", "other-client", timeout=1.0, auto_renew=False
+        )
+        lock.release()
+    finally:
+        allow.set()
+        await env.gw.stop()
+
+
+async def test_scheduler_cluster_mismatch_cancel_unavailable_keeps_charged(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+    original_submit = transport.submit_plan
+
+    async def mismatched_submit(target, plan, **kwargs):
+        outcome = await original_submit(target, plan, **kwargs)
+        outcome.records[0]["cluster"] = "othercluster"
+        return outcome
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = mismatched_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "mismatch-cancel-unavailable",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "55555"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert record.state != jobcore.TERMINAL
+        assert len(transport.cancel_calls) == 1
+        assert transport.cancel_calls[0]["cluster"] == "othercluster"
+        # Safe reconciliation keeps the accepted binding and charge.
+        report = await env.gw._ensure_jobs().reconcile_job(record.job_id)
+        assert report.total == 1
+        still = env.gw.job_store.load_record(record.job_id)
+        assert still.charged is True
+        assert still.slurm_job_id == "55555"
+        assert still.state != jobcore.TERMINAL
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_helper_inconclusive_cluster_mismatch_retains_charged_binding(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {"scheduler_id": "77777", "cluster": "othercluster"}
+            ],
+        )
+
+    async def unavailable_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        return SimpleNamespace(
+            status="unavailable", code="scancel_unavailable", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unavailable_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "helper-inconclusive-mismatch",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id == "77777"
+        assert record.cluster == "othercluster"
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert transport.cancel_calls
+        assert transport.cancel_calls[0]["cluster"] == "othercluster"
+        await env.gw._ensure_jobs().reconcile_job(record.job_id)
+        still = env.gw.job_store.load_record(record.job_id)
+        assert still.charged is True
+        assert still.slurm_job_id == "77777"
+        assert still.state != jobcore.TERMINAL
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_helper_inconclusive_cluster_mismatch_proven_cancel_rejects(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        return SimpleNamespace(
+            status="inconclusive",
+            code="cluster_mismatch",
+            records=[
+                {
+                    "scheduler_id": "77778",
+                    "cluster": "othercluster",
+                    "cancel_requested": True,
+                    "cancel_status": "ok",
+                    "cancel_code": "cancel_requested",
+                }
+            ],
+        )
+
+    async def unexpected_cancel(target, **kwargs):
+        transport.cancel_calls.append(kwargs)
+        raise AssertionError("helper-reported cancel must not be re-run")
+
+    transport.submit_plan = inconclusive_submit
+    transport.cancel_job = unexpected_cancel
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "helper-proven-cancel",
+            },
+        )
+        assert resp.status == 409, await resp.text()
+        assert (await resp.json())["code"] == "cluster_mismatch"
+        assert transport.cancel_calls == []
+        records = env.gw.job_store.scan()
+        assert all(record.charged is False for record in records)
+        assert all(record.state == jobcore.TERMINAL for record in records)
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_helper_inconclusive_cluster_mismatch_without_id_marks_uncertain(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    transport = FakeTransport()
+
+    async def inconclusive_submit(target, plan, **kwargs):
+        return SimpleNamespace(
+            status="inconclusive", code="cluster_mismatch", records=()
+        )
+
+    transport.submit_plan = inconclusive_submit
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "helper-mismatch-no-id",
+            },
+        )
+        assert resp.status == 503, await resp.text()
+        records = env.gw.job_store.scan()
+        assert len(records) == 1
+        record = env.gw.job_store.load_record(records[0].job_id)
+        assert record.charged is True
+        assert record.slurm_job_id is None
+        assert record.uncertainty_code == "cluster_mismatch"
+        assert record.state == jobcore.SUBMISSION_UNKNOWN
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_gateway_lifecycle_submit_payload_carries_partition_constraints(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["cluster_id"] = "testcluster"
+    queue = raw["targets"]["rosi"]["queues"]["q-v100"]
+    queue.pop("account", None)
+    queue.pop("qos", None)
+    queue["use-site-account"] = True
+    queue["use-site-qos"] = True
+
+    class _LifecycleOnlyTransport(FakeTransport):
+        submit_plan = None
+
+        def __init__(self):
+            super().__init__()
+            self.lifecycle_requests = []
+
+        async def lifecycle(self, target, request, *, timeout=None):
+            self.lifecycle_requests.append(request)
+            if request.op == "SUBMIT":
+                return SimpleNamespace(
+                    status="ok",
+                    code="submitted",
+                    records=[
+                        {"scheduler_id": "61001", "cluster": "testcluster"}
+                    ],
+                )
+            if request.op == "OBSERVE":
+                return SimpleNamespace(
+                    status="ok",
+                    code="ok",
+                    records=[
+                        {
+                            "scheduler_id": request.scheduler_id,
+                            "cluster": "testcluster",
+                            "state": "PENDING",
+                        }
+                    ],
+                )
+            if request.op == "CANCEL":
+                return SimpleNamespace(
+                    status="ok",
+                    code="cancel_requested",
+                    records=[
+                        {
+                            "scheduler_id": request.scheduler_id,
+                            "cancel_requested": True,
+                        }
+                    ],
+                )
+            return SimpleNamespace(status="ok", code="ok", records=())
+
+    transport = _LifecycleOnlyTransport()
+    env = await open_gateway(tmp_path, raw=raw, transport=transport)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "lifecycle-payload",
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        submits = [
+            request
+            for request in transport.lifecycle_requests
+            if request.op == "SUBMIT"
+        ]
+        assert len(submits) == 1
+        request = submits[0]
+        assert request.partition == "gpu-v100-int"
+        assert request.cluster == "testcluster"
+        constraints = request.constraints
+        assert isinstance(constraints, dict)
+        assert constraints["partition"] == "gpu-v100-int"
+        assert constraints["use_site_account"] is True
+        assert constraints["use_site_qos"] is True
+        assert constraints["account"] is None
+        assert constraints["qos"] is None
+        assert constraints["nodes"] == 1
+        assert constraints["gpus_per_node"] == 1
+        assert constraints["cpus_per_node"] == 12
+        assert constraints["mem_mib_per_node"] == 75000
+        assert constraints["time_minutes"] == 120
     finally:
         await client.close()
         await env.gw.stop()

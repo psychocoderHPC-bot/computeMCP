@@ -372,6 +372,21 @@ class SchedulerRejected(Exception):
     """
 
 
+class SchedulerUncertain(Exception):
+    """Raised by a :class:`Scheduler` when an accepted outcome is ambiguous.
+
+    Unlike :class:`SchedulerRejected`, this never releases the durable charge.
+    The manager records an uncertain submission with the supplied stable code so
+    reconciliation can resolve it safely (for example a cluster mismatch
+    reported without a usable scheduler binding).
+    """
+
+    def __init__(self, code: str = "submit_uncertain", reason: str | None = None) -> None:
+        super().__init__(reason or code)
+        self.code = code
+        self.reason = reason or code
+
+
 class SubmissionRejected(JobError):
     """The scheduler definitively refused the submission."""
 
@@ -4039,6 +4054,63 @@ class JobStore:
                 return record
             return self._abort_unsent_locked(record, code, when)
 
+    def abort_cancelled_dispatch(
+        self,
+        job_id: str,
+        dispatch_token: str,
+        *,
+        code: str = "submit_cancelled_before_dispatch",
+        now: float | None = None,
+    ) -> JobRecord:
+        """Release an intent whose dispatch task was cancelled in authorize.
+
+        The caller only invokes this while unwinding before ``scheduler.submit``
+        was reached, so the remote job is proven absent.  The clear is fenced to
+        the exact dispatch token and refuses any record carrying scheduler
+        evidence; it releases the charge and dispatch lease exactly once.
+        """
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        if not isinstance(dispatch_token, str) or not dispatch_token:
+            return self.load_record(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state == TERMINAL or record.slurm_job_id:
+                return record
+            if (
+                record.conflicting_slurm_job_ids
+                or record.resolved_slurm_job_ids
+            ):
+                return record
+            if record.state not in (SUBMITTING, SUBMISSION_UNKNOWN):
+                return record
+            submission = self.load_submission(job_id)
+            if not isinstance(submission, Mapping):
+                return record
+            if submission.get("dispatch_token") != dispatch_token:
+                return record
+            status = submission.get("status")
+            dispatch_state = submission.get("dispatch_state")
+            if not (
+                _submission_is_unsent(submission)
+                or (
+                    status == "submitting"
+                    and dispatch_state == "submitting"
+                )
+            ):
+                return record
+            persisted = self.load_scheduler(job_id)
+            if isinstance(persisted, Mapping):
+                if _valid_slurm_id(persisted.get("slurm_job_id")):
+                    return record
+                raw_ids = persisted.get("conflicting_slurm_job_ids")
+                if isinstance(raw_ids, (list, tuple)) and any(
+                    _valid_slurm_id(item) for item in raw_ids
+                ):
+                    return record
+            return self._abort_unsent_locked(record, code, when)
+
     def _cleanup_failed_authorization(
         self, job_id: str, dispatch_token: str, *, now: float
     ) -> JobRecord | None:
@@ -6123,12 +6195,20 @@ class RateLimiter:
         self.state_root = Path(state_root)
         self.rate_dir = self.state_root / "rate"
         self._snapshot = snapshot
+        self._snapshot_lock = threading.RLock()
         self._limits = limits
         self.window_seconds = window_seconds
         self.operator_reserve = operator_reserve
 
     def set_snapshot(self, snapshot: Any) -> None:
-        self._snapshot = snapshot
+        with self._snapshot_lock:
+            self._snapshot = snapshot
+
+    def _resolve_snapshot(self, snapshot: Any = None) -> Any:
+        if snapshot is not None:
+            return snapshot
+        with self._snapshot_lock:
+            return self._snapshot
 
     def state_path(self, pool_id: str) -> Path:
         if not isinstance(pool_id, str) or not pool_id.strip():
@@ -6141,7 +6221,7 @@ class RateLimiter:
     def _limit_for(
         self, pool_id: str, bucket: str, snapshot: Any = None
     ) -> int | None:
-        policy_snapshot = snapshot if snapshot is not None else self._snapshot
+        policy_snapshot = self._resolve_snapshot(snapshot)
         attr = {
             "submissions": "max_submissions_per_minute",
             "inspections": "max_inspections_per_minute",
@@ -6276,7 +6356,7 @@ class RateLimiter:
                 self._save_events(pool_id, path, retained)
             except OSError:
                 return RateDecision(False, None, bucket, cost)
-        policy_snapshot = snapshot if snapshot is not None else self._snapshot
+        policy_snapshot = self._resolve_snapshot(snapshot)
         limit = self._limit_for(pool_id, bucket, policy_snapshot)
         if operator_principal_allowed(policy_snapshot, principal):
             operator_events = [
@@ -6368,14 +6448,20 @@ class RateLimiter:
         cost: int,
         *,
         now: float | None = None,
+        snapshot: Any = None,
     ) -> RateDecision:
-        """Check and persist one rate charge under the pool guard."""
+        """Check and persist one rate charge under the pool guard.
+
+        An explicit *snapshot* binds this decision to the caller's policy
+        revision; it never mutates the shared limiter snapshot, so concurrent
+        reloads cannot change an in-flight decision's limits.
+        """
         when = _now() if now is None else float(now)
         if bucket not in RATE_BUCKETS:
             raise ValueError(f"invalid rate-limit bucket: {bucket!r}")
         with JobStore(self.state_root).pool_lock(pool_id).hold():
             return self._consume_locked(
-                None, pool_id, principal, bucket, cost, now=when
+                snapshot, pool_id, principal, bucket, cost, now=when
             )
 
 
@@ -6897,7 +6983,11 @@ def _submission_dispatch_in_flight(
             if recorded_valid and live_valid:
                 if recorded_ticks != live_ticks:
                     return False
-                return True
+                # A live process that matches the recorded identity still
+                # cannot hold the dispatch gate past the durable lease
+                # deadline; otherwise a cancelled/disconnected dispatch task in
+                # the same process blocks recovery and operator release forever.
+                return _lease_is_active()
             # A live local pid with unverifiable/missing start ticks cannot own
             # the gate past the durable lease deadline.  Honor the deadline so
             # crash recovery and operator release are not blocked forever.
@@ -7342,6 +7432,15 @@ class JobManager:
             if rejected.state == TERMINAL:
                 await self.quota.release(record.job_id, definitive=True)
             raise SubmissionRejected(rejected, exc) from exc
+        except SchedulerUncertain as exc:
+            uncertain = self.store.record_uncertain(
+                record.job_id,
+                code=exc.code or "submit_uncertain",
+                reason=exc.reason,
+                now=self._now(),
+            )
+            await self.quota.mark(uncertain.job_id, uncertain.state)
+            raise SubmissionUncertain(uncertain, exc) from exc
         except asyncio.CancelledError:
             self.store.record_uncertain(
                 record.job_id,
@@ -7468,14 +7567,39 @@ class JobManager:
             raise AdmissionDenied(admission.code or "admission_denied")
         record = admission.record
         token = admission.dispatch_token or ""
-        try:
-            decision = await asyncio.to_thread(
+        auth_task = asyncio.create_task(
+            asyncio.to_thread(
                 self.store.authorize_dispatch,
                 record.job_id,
                 token,
                 snapshot,
                 now=self._now(),
             )
+        )
+        try:
+            decision = await asyncio.shield(auth_task)
+        except asyncio.CancelledError:
+            # The worker thread may still persist the submitting marker.  Wait
+            # for it to settle without being cancelled again, then release the
+            # durable intent fenced to our dispatch token: scheduler.submit was
+            # never reached, so no remote job can exist.
+            while not auth_task.done():
+                try:
+                    await asyncio.shield(auth_task)
+                except asyncio.CancelledError:
+                    continue
+            with contextlib.suppress(BaseException):
+                auth_task.result()
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    self.store.abort_cancelled_dispatch,
+                    record.job_id,
+                    token,
+                    now=self._now(),
+                )
+            with contextlib.suppress(Exception):
+                await self.quota.release(record.job_id, definitive=True)
+            raise
         except Exception:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
@@ -7506,6 +7630,16 @@ class JobManager:
                     now=self._now(),
                 )
                 raise SubmissionRejected(record, exc) from exc
+            except SchedulerUncertain as exc:
+                uncertain = await asyncio.to_thread(
+                    self.store.record_uncertain,
+                    record.job_id,
+                    code=exc.code or "submit_uncertain",
+                    reason=exc.reason,
+                    now=self._now(),
+                )
+                await self.quota.mark(uncertain.job_id, uncertain.state)
+                raise SubmissionUncertain(uncertain, exc) from exc
             except asyncio.CancelledError:
                 self.store.record_uncertain(
                     record.job_id,
